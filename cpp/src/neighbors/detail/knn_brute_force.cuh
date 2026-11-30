@@ -233,8 +233,8 @@ void tiled_brute_force_knn(const raft::resources& handle,
                              &beta,
                              temp_distances.data(),
                              static_cast<int>(current_centroid_size),
-                             stream.get(),
-                             col_norms + j);
+                             col_norms + j,
+                             stream.get());
         }
       }
       if (!l2_scored) {
