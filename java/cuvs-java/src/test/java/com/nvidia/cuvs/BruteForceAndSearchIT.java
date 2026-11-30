@@ -5,15 +5,23 @@
 package com.nvidia.cuvs;
 
 import static com.carrotsearch.randomizedtesting.RandomizedTest.assumeTrue;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import com.nvidia.cuvs.CagraIndexParams.CuvsDistanceType;
 import com.nvidia.cuvs.spi.CuVSProvider;
-import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Comparator;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.LongToIntFunction;
 import org.junit.After;
 import org.junit.Before;
@@ -49,10 +57,23 @@ public class BruteForceAndSearchIT extends CuVSTestCase {
   private static void indexAndQueryOnce(
       CuVSResources resources, BruteForceQuery cuvsQuery, List<Map<Integer, Float>> expectedResults)
       throws Throwable {
-    // Set index parameters
-    BruteForceIndexParams indexParams =
-        new BruteForceIndexParams.Builder().withNumWriterThreads(32).build();
+    indexAndQueryOnce(
+        resources,
+        new BruteForceIndexParams.Builder().withNumWriterThreads(32).build(),
+        cuvsQuery,
+        actual -> checkResults(expectedResults, actual));
+  }
 
+  /**
+   * Builds an index, serializes and reloads it, and passes the results of searching both the
+   * reloaded and the original index to {@code check}.
+   */
+  private static void indexAndQueryOnce(
+      CuVSResources resources,
+      BruteForceIndexParams indexParams,
+      BruteForceQuery cuvsQuery,
+      Consumer<List<Map<Integer, Float>>> check)
+      throws Throwable {
     // Create the index with the dataset
     try (BruteForceIndex index =
         BruteForceIndex.newBuilder(resources)
@@ -61,26 +82,28 @@ public class BruteForceAndSearchIT extends CuVSTestCase {
             .build()) {
 
       // Saving the index on to the disk.
-      String indexFileName = UUID.randomUUID() + ".bf";
-      try (var outputStream = new FileOutputStream(indexFileName)) {
-        index.serialize(outputStream);
+      Path indexFile = Path.of(UUID.randomUUID() + ".bf");
+      try {
+        try (var outputStream = Files.newOutputStream(indexFile)) {
+          index.serialize(outputStream);
+        }
+
+        // Loading a BRUTEFORCE index from disk.
+        try (var inputStream = Files.newInputStream(indexFile);
+            BruteForceIndex loadedIndex =
+                BruteForceIndex.newBuilder(resources).from(inputStream).build()) {
+
+          // search the loaded index
+          SearchResults results = loadedIndex.search(cuvsQuery);
+          check.accept(results.getResults());
+
+          // search the first index
+          results = index.search(cuvsQuery);
+          check.accept(results.getResults());
+        }
+      } finally {
+        Files.deleteIfExists(indexFile);
       }
-
-      // Loading a BRUTEFORCE index from disk.
-      Path indexFile = Path.of(indexFileName);
-      try (var inputStream = Files.newInputStream(indexFile);
-          BruteForceIndex loadedIndex =
-              BruteForceIndex.newBuilder(resources).from(inputStream).build()) {
-
-        // search the loaded index
-        SearchResults results = loadedIndex.search(cuvsQuery);
-        checkResults(expectedResults, results.getResults());
-
-        // search the first index
-        results = index.search(cuvsQuery);
-        checkResults(expectedResults, results.getResults());
-      }
-      Files.deleteIfExists(indexFile);
     }
   }
 
@@ -138,6 +161,126 @@ public class BruteForceAndSearchIT extends CuVSTestCase {
         indexAndQueryOnce(resources, cuvsQuery, expectedResultsWithFiltering);
       }
     }
+  }
+
+  /**
+   * Builds with each metric that a dense float index is commonly searched with and checks the
+   * neighbors, their order and their distances against an exact computation, also after a
+   * serialization round trip, which must keep the metric.
+   */
+  @Test
+  public void testMetrics() throws Throwable {
+    for (CuvsDistanceType metric : BRUTE_FORCE_METRICS) {
+      checkMetric(metric, 3, null);
+    }
+  }
+
+  /**
+   * Asks for more neighbors than the index has rows, so the search pads the results. The padding
+   * must not show up as results.
+   */
+  @Test
+  public void testMetricsWithTopKAboveRowCount() throws Throwable {
+    for (CuvsDistanceType metric : BRUTE_FORCE_METRICS) {
+      checkMetric(metric, dataset.length + 2, null);
+    }
+  }
+
+  /**
+   * Filters out all but two documents and asks for three, so one result slot stays empty. Empty
+   * slots carry the farthest possible distance, which is the lowest float for InnerProduct, and
+   * must not show up as results.
+   */
+  @Test
+  public void testMetricsWithFilterLeavingEmptySlots() throws Throwable {
+    BitSet prefilter = new BitSet(dataset.length);
+    prefilter.set(0);
+    prefilter.set(3);
+    for (CuvsDistanceType metric : BRUTE_FORCE_METRICS) {
+      checkMetric(metric, 3, prefilter);
+    }
+  }
+
+  @Test
+  public void testDefaultMetricIsL2Expanded() {
+    assertEquals(
+        CuvsDistanceType.L2Expanded, new BruteForceIndexParams.Builder().build().getMetric());
+  }
+
+  /**
+   * The other metrics fail in a filtered search, need a metric argument the API does not take, or
+   * are not supported by brute force at all, so the builder rejects them up front.
+   */
+  @Test
+  public void testUnsupportedMetricsAreRejected() {
+    var unsupported = EnumSet.complementOf(EnumSet.copyOf(BRUTE_FORCE_METRICS));
+    assertTrue(unsupported.contains(CuvsDistanceType.LpUnexpanded));
+    assertTrue(unsupported.contains(CuvsDistanceType.L2SqrtExpanded));
+    for (CuvsDistanceType metric : unsupported) {
+      var builder = new BruteForceIndexParams.Builder();
+      var e = assertThrows(IllegalArgumentException.class, () -> builder.withMetric(metric));
+      assertTrue(e.getMessage(), e.getMessage().contains(metric.name()));
+    }
+    assertThrows(
+        NullPointerException.class, () -> new BruteForceIndexParams.Builder().withMetric(null));
+  }
+
+  private static void checkMetric(CuvsDistanceType metric, int topK, BitSet prefilter)
+      throws Throwable {
+    List<Map<Integer, Float>> expected = exactTopK(metric, topK, prefilter);
+    BruteForceIndexParams indexParams =
+        new BruteForceIndexParams.Builder().withNumWriterThreads(32).withMetric(metric).build();
+    try (CuVSResources resources = CheckedCuVSResources.create()) {
+      BruteForceQuery.Builder queryBuilder =
+          new BruteForceQuery.Builder(resources)
+              .withTopK(topK)
+              .withQueryVectors(queries)
+              .withMapping(SearchResults.IDENTITY_MAPPING);
+      if (prefilter != null) {
+        queryBuilder.withPrefilters(new BitSet[] {prefilter}, dataset.length);
+      }
+      indexAndQueryOnce(
+          resources,
+          indexParams,
+          queryBuilder.build(),
+          actual -> {
+            checkResults(expected, actual);
+            for (int q = 0; q < expected.size(); q++) {
+              assertEquals(
+                  metric + ": result order of query " + q,
+                  new ArrayList<>(expected.get(q).keySet()),
+                  new ArrayList<>(actual.get(q).keySet()));
+            }
+          });
+    }
+  }
+
+  /**
+   * Returns, for each query, the {@code topK} nearest documents that pass {@code prefilter},
+   * closest first, with their distances in {@code metric}.
+   */
+  private static List<Map<Integer, Float>> exactTopK(
+      CuvsDistanceType metric, int topK, BitSet prefilter) {
+    List<Map<Integer, Float>> expected = new ArrayList<>();
+    for (float[] query : queries) {
+      Map<Integer, Double> distances = new LinkedHashMap<>();
+      for (int doc = 0; doc < dataset.length; doc++) {
+        if (prefilter == null || prefilter.get(doc)) {
+          distances.put(doc, exactDistance(metric, query, dataset[doc]));
+        }
+      }
+      Comparator<Map.Entry<Integer, Double>> closestFirst = Map.Entry.comparingByValue();
+      if (metric == CuvsDistanceType.InnerProduct) {
+        closestFirst = closestFirst.reversed();
+      }
+      Map<Integer, Float> topKOfQuery = new LinkedHashMap<>();
+      distances.entrySet().stream()
+          .sorted(closestFirst)
+          .limit(topK)
+          .forEach(e -> topKOfQuery.put(e.getKey(), e.getValue().floatValue()));
+      expected.add(topKOfQuery);
+    }
+    return expected;
   }
 
   /**

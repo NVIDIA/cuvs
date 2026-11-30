@@ -5,12 +5,16 @@
 package com.nvidia.cuvs;
 
 import static com.carrotsearch.randomizedtesting.RandomizedTest.assumeTrue;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import com.carrotsearch.randomizedtesting.RandomizedRunner;
+import com.nvidia.cuvs.CagraIndexParams.CuvsDistanceType;
 import com.nvidia.cuvs.spi.CuVSProvider;
 import java.lang.invoke.MethodHandles;
+import java.util.Arrays;
 import java.util.BitSet;
-import java.util.List;
+import java.util.Map;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -57,6 +61,7 @@ public class BruteForceRandomizedIT extends CuVSTestCase {
     int numQueries = random.nextInt(NUM_QUERIES_LIMIT) + 1;
     int topK = Math.min(random.nextInt(TOP_K_LIMIT) + 1, datasetSize);
     boolean usePrefilter = random.nextBoolean();
+    CuvsDistanceType metric = BRUTE_FORCE_METRICS.get(random.nextInt(BRUTE_FORCE_METRICS.size()));
     if (datasetSize < topK) datasetSize = topK;
 
     BitSet[] prefilters = null;
@@ -80,6 +85,7 @@ public class BruteForceRandomizedIT extends CuVSTestCase {
     log.debug("Dataset size: {}x{}", datasetSize, dimensions);
     log.debug("Query size: {}x{}", numQueries, dimensions);
     log.debug("TopK: {}", topK);
+    log.debug("Metric: {}", metric);
     log.debug("Use native memory dataset? " + useNativeMemoryDataset);
 
     // Debugging: Log dataset and queries
@@ -99,9 +105,6 @@ public class BruteForceRandomizedIT extends CuVSTestCase {
     assert dimensions > 0 : "Invalid dimensions.";
     assert topK > 0 && topK <= datasetSize : "Invalid topK value.";
 
-    // Generate expected results using brute force
-    List<List<Integer>> expected = generateExpectedResults(topK, vectors, queries, prefilters, log);
-
     // Create CuVS index and query
     try (CuVSResources resources = CheckedCuVSResources.create()) {
 
@@ -113,7 +116,7 @@ public class BruteForceRandomizedIT extends CuVSTestCase {
               .build();
 
       BruteForceIndexParams indexParams =
-          new BruteForceIndexParams.Builder().withNumWriterThreads(32).build();
+          new BruteForceIndexParams.Builder().withNumWriterThreads(32).withMetric(metric).build();
 
       BruteForceIndex index;
       if (useNativeMemoryDataset) {
@@ -138,7 +141,74 @@ public class BruteForceRandomizedIT extends CuVSTestCase {
       log.trace("Index built successfully. Executing search...");
       SearchResults results = index.search(query);
 
-      compareResults(results, expected, topK, datasetSize, numQueries);
+      checkAgainstExact(metric, results, vectors, queries, prefilters, topK);
     }
+  }
+
+  /**
+   * Checks each query's results against distances computed in double: every result passes the
+   * filter, is reported with its true distance, is at least as close as the true k-th neighbor,
+   * and comes in closest-first order; and the search returns min(topK, rows passing the filter)
+   * results. Comparing distances rather than ids keeps the check stable under ties.
+   */
+  private static void checkAgainstExact(
+      CuvsDistanceType metric,
+      SearchResults results,
+      float[][] vectors,
+      float[][] queries,
+      BitSet[] prefilters,
+      int topK) {
+    // InnerProduct is the only supported metric where a larger value is closer.
+    int closer = metric == CuvsDistanceType.InnerProduct ? -1 : 1;
+    for (int q = 0; q < queries.length; q++) {
+      float[] query = queries[q];
+      BitSet filter = prefilters == null ? null : prefilters[q];
+      double[] exact = new double[vectors.length];
+      double[] passing = new double[vectors.length];
+      int numPassing = 0;
+      for (int i = 0; i < vectors.length; i++) {
+        exact[i] = exactDistance(metric, query, vectors[i]);
+        if (filter == null || filter.get(i)) {
+          passing[numPassing++] = closer * exact[i];
+        }
+      }
+      Arrays.sort(passing, 0, numPassing);
+      int expectedCount = Math.min(topK, numPassing);
+
+      Map<Integer, Float> result = results.getResults().get(q);
+      assertEquals(metric + ": result count of query " + q, expectedCount, result.size());
+      double previous = Double.NEGATIVE_INFINITY;
+      for (Map.Entry<Integer, Float> e : result.entrySet()) {
+        int id = e.getKey();
+        String what = metric + ": query " + q + ", id " + id;
+        assertTrue(what + " out of range", id >= 0 && id < vectors.length);
+        assertTrue(what + " filtered out", filter == null || filter.get(id));
+        double tolerance = tolerance(metric, query, vectors[id]);
+        assertEquals(what + " distance", exact[id], e.getValue(), tolerance);
+        assertTrue(
+            what + " is farther than the k-th neighbor",
+            closer * exact[id] <= passing[expectedCount - 1] + tolerance);
+        assertTrue(what + " out of order", closer * e.getValue() >= previous - tolerance);
+        previous = closer * e.getValue();
+      }
+    }
+  }
+
+  /**
+   * How far a float32 GPU distance may be from the exact one. L2Expanded and InnerProduct are
+   * computed from dot products and norms, so their error scales with the vectors' magnitude, not
+   * with the distance.
+   */
+  private static double tolerance(CuvsDistanceType metric, float[] a, float[] b) {
+    double normA = 0, normB = 0;
+    for (int i = 0; i < a.length; i++) {
+      normA += (double) a[i] * a[i];
+      normB += (double) b[i] * b[i];
+    }
+    return switch (metric) {
+      case L2Expanded -> 1e-4 * (normA + normB);
+      case InnerProduct -> 1e-4 * Math.sqrt(normA * normB);
+      default -> 1e-4;
+    };
   }
 }
