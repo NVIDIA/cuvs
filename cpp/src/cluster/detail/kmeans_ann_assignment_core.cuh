@@ -143,11 +143,9 @@ void build_ann_index(raft::resources const& handle,
       // The broadcast is in place; the root only reads its graph.
       auto* graph = const_cast<uint32_t*>(ann_index.graph().data_handle());
       comms.bcast(graph, count, CUVS_KMEANS_COMM_ROOT);
-      raft::resource::sync_stream(handle);
     } else {
       auto recv_graph = raft::make_device_matrix<uint32_t, int64_t>(handle, n_clusters, degree);
       comms.bcast(recv_graph.data_handle(), count, CUVS_KMEANS_COMM_ROOT);
-      raft::resource::sync_stream(handle);
       ann_index.attach_graph(
         handle, ann_params.search_params, centroids, n_clusters, n_features, std::move(recv_graph));
     }
