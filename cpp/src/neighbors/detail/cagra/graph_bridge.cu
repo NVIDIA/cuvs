@@ -880,6 +880,7 @@ void bridge_host_graph(raft::resources const& res,
       sizes = component_sizes(res, d_labels.view(), d_sizes.view());
     };
     relabel();
+    if (sizes.size() <= 1) { return; }
 
     for (int pass = 0; pass < kMaxPasses && sizes.size() > 1; pass++) {
       const auto start      = std::chrono::steady_clock::now();
@@ -1136,9 +1137,10 @@ CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(uint8_t)
 
 namespace cuvs::neighbors::cagra::helpers {
 
-bool bridge_enabled()
+bool bridge_enabled(bool guarantee_connectivity)
 {
-  return detail::graph::bridge_mode_from_env() != detail::graph::bridge_mode::off;
+  return !guarantee_connectivity &&
+         detail::graph::bridge_mode_from_env() != detail::graph::bridge_mode::off;
 }
 
 }  // namespace cuvs::neighbors::cagra::helpers

@@ -88,7 +88,9 @@ std::tuple<size_t, size_t, size_t, size_t> optimize_workspace_size(size_t n_rows
     combine_dev_fixed += 2 * batch_size * sizeof(uint32_t);  // d_mst_graph_num_edges(2*batch)
   }
   size_t combine_dev = combine_dev_fixed;
-  combine_dev += n_rows * index_size;  // d_uf_parent (connectivity check)
+  if (!mst_optimize) {
+    combine_dev += n_rows * index_size;  // d_uf_parent (connectivity check)
+  }
 
   size_t debug_host_size = 0;
   if (raft::default_logger().should_log(rapids_logger::level_enum::debug)) {
@@ -141,16 +143,13 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
     cuvs::neighbors::ivf_pq::helpers::compressed_dataset_size(res, dataset, params.build_params);
   size_t graph_host_mem = n_rows * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
-  const bool bridge = bridge_enabled();
+  const bool bridge = bridge_enabled(guarantee_connectivity);
   auto [host_workspace_size,
         gpu_workspace_size,
         host_workspace_size_fixed,
         gpu_workspace_size_fixed] =
-    cuvs::neighbors::cagra::helpers::optimize_workspace_size(n_rows,
-                                                             graph_degree,
-                                                             intermediate_graph_degree,
-                                                             sizeof(uint32_t),
-                                                             guarantee_connectivity && !bridge);
+    cuvs::neighbors::cagra::helpers::optimize_workspace_size(
+      n_rows, graph_degree, intermediate_graph_degree, sizeof(uint32_t), guarantee_connectivity);
   const size_t bridge_gpu_mem =
     bridge ? bridge_workspace_size(n_rows, dim, dtype_size, graph_degree) : 0;
 
@@ -220,13 +219,13 @@ inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources cons
   auto [nnd_host, nnd_dev] = cuvs::neighbors::nn_descent::build_mem_usage(
     res, dataset, intermediate_graph_degree, sizeof(uint32_t));
 
-  const bool bridge = bridge_enabled();
+  const bool bridge = bridge_enabled(guarantee_connectivity);
   auto [host_workspace_size, gpu_workspace_size, host_ws_fixed, gpu_ws_fixed] =
     cuvs::neighbors::cagra::helpers::optimize_workspace_size(dataset.extent(0),
                                                              graph_degree,
                                                              intermediate_graph_degree,
                                                              sizeof(uint32_t),
-                                                             guarantee_connectivity && !bridge);
+                                                             guarantee_connectivity);
   const size_t bridge_gpu_mem =
     bridge ? bridge_workspace_size(
                dataset.extent(0), dataset.extent(1), cuda_data_type_size(dtype), graph_degree)

@@ -1049,12 +1049,8 @@ bool ace_check_use_disk_mode(raft::resources const& res,
   size_t sub_partition_size =
     static_cast<size_t>(imbalance_factor * vector_expansion_factor *
                         raft::div_rounding_up_safe(dataset_size, n_partitions));
-  const auto workspace_sizes =
-    helpers::optimize_workspace_size(sub_partition_size,
-                                     graph_degree,
-                                     intermediate_degree,
-                                     sizeof(IdxT),
-                                     guarantee_connectivity && !helpers::bridge_enabled());
+  const auto workspace_sizes = helpers::optimize_workspace_size(
+    sub_partition_size, graph_degree, intermediate_degree, sizeof(IdxT), guarantee_connectivity);
   const auto opt_host_ws_total = std::get<0>(workspace_sizes);
   const auto opt_dev_ws_total  = std::get<1>(workspace_sizes);
 
@@ -1183,11 +1179,8 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
         gpu_workspace_size_total,
         host_workspace_size_fixed,
         gpu_workspace_size_fixed] =
-    helpers::optimize_workspace_size(sub_partition_size,
-                                     graph_degree,
-                                     intermediate_degree,
-                                     sizeof(IdxT),
-                                     guarantee_connectivity && !helpers::bridge_enabled());
+    helpers::optimize_workspace_size(
+      sub_partition_size, graph_degree, intermediate_degree, sizeof(IdxT), guarantee_connectivity);
 
   // Check host memory requirements
   size_t disk_mode_host_required = mem.partition_labels_size + mem.id_mapping_size +
@@ -1276,14 +1269,13 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
     size_t new_sub_partition_size =
       static_cast<size_t>(imbalance_factor * vector_expansion_factor *
                           raft::div_rounding_up_safe(dataset_size, n_partitions));
-    const auto updated_workspace =
-      helpers::optimize_workspace_size(new_sub_partition_size,
-                                       graph_degree,
-                                       intermediate_degree,
-                                       sizeof(IdxT),
-                                       guarantee_connectivity && !helpers::bridge_enabled());
-    const auto new_opt_host_ws = std::get<0>(updated_workspace);
-    const auto new_opt_dev_ws  = std::get<1>(updated_workspace);
+    const auto updated_workspace = helpers::optimize_workspace_size(new_sub_partition_size,
+                                                                    graph_degree,
+                                                                    intermediate_degree,
+                                                                    sizeof(IdxT),
+                                                                    guarantee_connectivity);
+    const auto new_opt_host_ws   = std::get<0>(updated_workspace);
+    const auto new_opt_dev_ws    = std::get<1>(updated_workspace);
 
     mem.sub_dataset_size = new_sub_partition_size * dataset_dim * sizeof(T);
     mem.sub_graph_size =
@@ -1759,7 +1751,7 @@ auto build_ace(raft::resources const& res, const index_params& params, DatasetVi
 
     // The partition graphs are bridged by their builds; this joins the partitions.
     if constexpr (std::is_same_v<IdxT, uint32_t>) {
-      if (!use_disk_mode && helpers::bridge_enabled()) {
+      if (!use_disk_mode && helpers::bridge_enabled(params.guarantee_connectivity)) {
         graph::bridge_components(res,
                                  params.metric,
                                  dataset_view.data_handle(),
