@@ -43,7 +43,7 @@ inline auto filter_tile() -> std::optional<fused_filter_tile>
 
 /** Byte offsets for the buffers reused by each row batch on the handle's stream. */
 struct workspace_layout {
-  std::size_t bitmap = 0, filter_rows = 0, offsets = 0, winners = 0, scan = 0;
+  std::size_t bitmap = 0, filter_rows = 0, offsets = 0, winners = 0, bounds = 0, scan = 0;
   std::size_t scan_bytes  = 0;
   std::size_t total_bytes = 0;
 
@@ -64,6 +64,7 @@ struct workspace_layout {
     bitmap                   = take(batch_rows * kBitmapWordsPerRow * sizeof(uint32_t));
     offsets                  = take((batch_rows + 1) * sizeof(uint32_t));
     winners                  = take(batch_rows * sizeof(packed_winner));
+    bounds                   = take(batch_rows * sizeof(float));
     scan_bytes               = row_scan_workspace_size(batch_rows);
     scan                     = take(scan_bytes);
     if (copy_rows) { filter_rows = take(batch_rows * kFilterCopyDim * sizeof(half)); }
@@ -113,7 +114,7 @@ inline std::size_t pruned_top_1_nn_workspace_size(int64_t m, int64_t row_batch_s
  * centroid batch tightening b for the next. All batches reuse the workspace on the handle's stream.
  *
  * @param output      in: each row's current neighbor (nearest_idx); out: its nearest neighbor and
- *                    squared distance
+ *                    optionally its squared distance (nearest_dist may be null)
  * @param x           [m, k] row-major
  * @param y           [n, k] row-major
  * @param y_fp16      [n, kFilterCopyDim]: y's first dims in FP16, for float; ignored for half
@@ -168,12 +169,12 @@ void pruned_top_1_nn(raft::resources const& handle,
   }
   auto* offsets = reinterpret_cast<uint32_t*>(ws + layout.offsets);
   auto* winners = reinterpret_cast<packed_winner*>(ws + layout.winners);
+  auto* bounds  = reinterpret_cast<float*>(ws + layout.bounds);
   auto* bitmap  = reinterpret_cast<uint32_t*>(ws + layout.bitmap);
   for (int64_t i = 0; i < m; i += row_batch_size) {
     const int64_t n_rows = std::min(row_batch_size, m - i);
     const DataT* rows    = x + i * k;
     uint32_t* row_labels = output.nearest_idx + i;
-    float* row_dist      = output.nearest_dist + i;
     // Each row's bound: its distance to its current neighbor
     const half* x_filter;
     const float* row_norms = xn + i;
@@ -211,7 +212,7 @@ void pruned_top_1_nn(raft::resources const& handle,
                         offsets,
                         ws + layout.scan,
                         layout.scan_bytes,
-                        row_dist,
+                        bounds,
                         winners);
     }
     {
@@ -224,7 +225,7 @@ void pruned_top_1_nn(raft::resources const& handle,
                           n_rows,
                           winners,
                           row_labels,
-                          row_dist);
+                          output.nearest_dist ? output.nearest_dist + i : nullptr);
     }
   }
 #else

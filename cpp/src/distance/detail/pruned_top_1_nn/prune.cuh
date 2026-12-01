@@ -549,7 +549,7 @@ RAFT_KERNEL prune_kernel(const T* rows,
   }
 }
 
-/** Publish the final labels and distances after the last centroid batch. */
+/** Publish the final labels and any requested distances after the last centroid batch. */
 RAFT_KERNEL unpack_winners_kernel(int64_t n_rows,
                                   const packed_winner* winners,
                                   uint32_t* labels,
@@ -559,7 +559,7 @@ RAFT_KERNEL unpack_winners_kernel(int64_t n_rows,
   if (row < n_rows) {
     const packed_winner winner = winners[row];
     labels[row]                = static_cast<uint32_t>(winner);
-    dist[row]                  = winner_distance(winner);
+    if (dist != nullptr) { dist[row] = winner_distance(winner); }
   }
 }
 

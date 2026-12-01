@@ -145,10 +145,6 @@ class pruned_assignment {
         handle,
         raft::resource::get_workspace_resource_ref(handle),
         raft::make_extents<int64_t>(n_clusters))),
-      dist_(raft::make_device_mdarray<float, int64_t>(
-        handle,
-        raft::resource::get_workspace_resource_ref(handle),
-        raft::make_extents<int64_t>(n_rows_))),
       filter_centroids_(raft::make_device_mdarray<half, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
@@ -186,7 +182,7 @@ class pruned_assignment {
       kernel_centroids = centroids.data_handle();
     }
     cuvs::distance::pruned_top_1_nn<T>(handle_,
-                                       {labels.data_handle(), dist_.data_handle()},
+                                       {labels.data_handle(), nullptr},
                                        X_.data_handle(),
                                        kernel_centroids,
                                        filter_centroids_.data_handle(),
@@ -267,7 +263,7 @@ class pruned_assignment {
   const raft::resources& handle_;
   raft::device_matrix_view<const T, int64_t> X_;
   int64_t n_rows_, dim_, n_clusters_, filter_dim_;
-  raft::device_vector<float, int64_t> row_norms_, centroid_norms_, dist_;
+  raft::device_vector<float, int64_t> row_norms_, centroid_norms_;
   raft::device_matrix<half, int64_t> filter_centroids_;
   int64_t row_batch_size_;
   raft::device_vector<char, int64_t> workspace_;
