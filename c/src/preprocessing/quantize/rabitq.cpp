@@ -15,6 +15,7 @@
 
 #include "../../core/exceptions.hpp"
 #include "../../core/interop.hpp"
+#include "../../../../cpp/src/preprocessing/quantize/detail/rabitq/pipeline.cuh"
 
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -81,6 +82,7 @@ rabitq::encoder* _encoder_ptr(cuvsRabitqEncoder_t encoder)
 void _expect_device(DLManagedTensor* tensor, char const* name)
 {
   if (tensor == nullptr) { RAFT_FAIL("%s must not be NULL", name); }
+  RAFT_EXPECTS(tensor->dl_tensor.byte_offset == 0, "RaBitQ tensors must have zero byte_offset");
   if (!cuvs::core::is_dlpack_device_compatible(tensor->dl_tensor)) {
     RAFT_FAIL("%s must be accessible on device memory", name);
   }
@@ -89,6 +91,7 @@ void _expect_device(DLManagedTensor* tensor, char const* name)
 void _expect_float32_dtype(DLManagedTensor* tensor, char const* name)
 {
   if (tensor == nullptr) { RAFT_FAIL("%s must not be NULL", name); }
+  RAFT_EXPECTS(tensor->dl_tensor.byte_offset == 0, "RaBitQ tensors must have zero byte_offset");
   auto dtype = tensor->dl_tensor.dtype;
   if (dtype.code != kDLFloat || dtype.bits != 32) {
     RAFT_FAIL("Unsupported %s DLtensor dtype: %d and bits: %d", name, dtype.code, dtype.bits);
@@ -127,6 +130,7 @@ template <typename T, typename Extents>
 auto _saved_state(DLManagedTensor* state) -> std::pair<T const*, Extents>
 {
   if (state == nullptr) { RAFT_FAIL("state must not be NULL"); }
+  RAFT_EXPECTS(state->dl_tensor.byte_offset == 0, "RaBitQ state must have zero byte_offset");
   if (cuvs::core::is_dlpack_device_compatible(state->dl_tensor)) {
     auto v = cuvs::core::from_dlpack<raft::device_mdspan<T const, Extents, raft::row_major>>(state);
     return {v.data_handle(), v.extents()};
@@ -163,14 +167,14 @@ void _transform(cuvsResources_t res,
   _expect_device(codes_tensor, "codes");
 
   _with_dataset(dataset_tensor, [&](auto dataset) {
-    rabitq::transform(*res_ptr,
-                      *q,
-                      *r,
-                      dataset,
-                      _optional_centroid(centroid_tensor, "centroid"),
-                      cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
-                      cuvs::core::from_dlpack<out_vector_mdspan_type>(delta_tensor),
-                      cuvs::core::from_dlpack<out_vector_mdspan_type>(vl_tensor));
+    rabitq::detail::quantize_into<CodeT>(
+      *res_ptr,
+      {r->view(), *q, _optional_centroid(centroid_tensor, "centroid")},
+      dataset,
+      {cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
+       std::nullopt,
+       cuvs::core::from_dlpack<out_vector_mdspan_type>(delta_tensor),
+       cuvs::core::from_dlpack<out_vector_mdspan_type>(vl_tensor)});
   });
 }
 
@@ -191,13 +195,12 @@ void _transform_full(cuvsResources_t res,
   _expect_device(codes_tensor, "codes");
 
   _with_dataset(dataset_tensor, [&](auto dataset) {
-    rabitq::transform(*res_ptr,
-                      *q,
-                      *r,
-                      dataset,
-                      _optional_centroid(centroid_tensor, "centroid"),
-                      cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
-                      cuvs::core::from_dlpack<out_matrix_mdspan_type>(factors_tensor));
+    rabitq::detail::quantize_into<CodeT>(
+      *res_ptr,
+      {r->view(), *q, _optional_centroid(centroid_tensor, "centroid")},
+      dataset,
+      {cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
+       cuvs::core::from_dlpack<out_matrix_mdspan_type>(factors_tensor)});
   });
 }
 
@@ -217,12 +220,15 @@ void _transform_residuals(cuvsResources_t res,
   _expect_float32(vl_tensor, "vl");
   _expect_device(codes_tensor, "codes");
 
-  rabitq::transform_residuals(*res_ptr,
-                              *q,
-                              cuvs::core::from_dlpack<in_matrix_mdspan_type>(residuals_tensor),
-                              cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
-                              cuvs::core::from_dlpack<out_vector_mdspan_type>(delta_tensor),
-                              cuvs::core::from_dlpack<out_vector_mdspan_type>(vl_tensor));
+  rabitq::detail::quantize_into<CodeT>(
+    *res_ptr,
+    {{}, *q},
+    cuvs::core::from_dlpack<in_matrix_mdspan_type>(residuals_tensor),
+    {cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
+     std::nullopt,
+     cuvs::core::from_dlpack<out_vector_mdspan_type>(delta_tensor),
+     cuvs::core::from_dlpack<out_vector_mdspan_type>(vl_tensor)},
+    true);
 }
 
 template <typename CodeT>
@@ -240,13 +246,14 @@ void _transform_residuals_full(cuvsResources_t res,
   _expect_float32(factors_tensor, "factors");
   _expect_device(codes_tensor, "codes");
 
-  rabitq::transform_residuals(
+  rabitq::detail::quantize_into<CodeT>(
     *res_ptr,
-    *q,
+    {{}, *q},
     cuvs::core::from_dlpack<in_matrix_mdspan_type>(residuals_tensor),
-    _optional_centroid(rotated_centroid_tensor, "rotated_centroid"),
-    cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
-    cuvs::core::from_dlpack<out_matrix_mdspan_type>(factors_tensor));
+    {cuvs::core::from_dlpack<codes_mdspan_type<CodeT>>(codes_tensor),
+     cuvs::core::from_dlpack<out_matrix_mdspan_type>(factors_tensor)},
+    true,
+    _optional_centroid(rotated_centroid_tensor, "rotated_centroid"));
 }
 
 }  // namespace
@@ -306,7 +313,7 @@ extern "C" cuvsError_t cuvsRabitqRotatorMake(cuvsResources_t res,
     if (rotator == nullptr) { RAFT_FAIL("rotator is not allocated"); }
     auto res_ptr          = reinterpret_cast<raft::resources*>(res);
     auto quantizer_params = _convert_params(params);
-    auto* ret = new rabitq::rotator(rabitq::make_rotator(*res_ptr, quantizer_params, dim));
+    auto* ret = new rabitq::rotator(rabitq::detail::make_rotator(*res_ptr, quantizer_params, dim));
     delete reinterpret_cast<rabitq::rotator<float>*>(rotator->addr);
     rotator->addr = reinterpret_cast<uintptr_t>(ret);
   });
@@ -326,7 +333,7 @@ extern "C" cuvsError_t cuvsRabitqRotatorMakeFromState(cuvsResources_t res,
       case CUVS_RABITQ_ROTATOR_KIND_MATMUL: {
         auto [src, ext] = _saved_state<float, raft::matrix_extent<int64_t>>(state);
         const int64_t D = ext.extent(0);
-        RAFT_EXPECTS(D > 0 && D % 32 == 0 && ext.extent(1) == D,
+        RAFT_EXPECTS(D > 0 && D < 65536 && D % 32 == 0 && ext.extent(1) == D,
                      "matmul state must be a padded_dim x padded_dim matrix, padded_dim a "
                      "positive multiple of 32");
         ret->kind            = rabitq::rotator_kind::matmul;
@@ -340,7 +347,7 @@ extern "C" cuvsError_t cuvsRabitqRotatorMakeFromState(cuvsResources_t res,
         auto [src, ext]     = _saved_state<uint8_t, raft::vector_extent<int64_t>>(state);
         const int64_t bytes = ext.extent(0);
         // flip_bits holds 4 * padded_dim / 8 bytes, so padded_dim = 2 * bytes.
-        RAFT_EXPECTS(bytes > 0 && (2 * bytes) % 32 == 0,
+        RAFT_EXPECTS(bytes > 0 && bytes < 32768 && (2 * bytes) % 32 == 0,
                      "fht_kac state must hold 4 * padded_dim / 8 bytes, padded_dim a positive "
                      "multiple of 32");
         ret->kind       = rabitq::rotator_kind::fht_kac;
@@ -367,7 +374,7 @@ extern "C" cuvsError_t cuvsRabitqEncoderMake(cuvsResources_t res,
     if (encoder == nullptr) { RAFT_FAIL("encoder is not allocated"); }
     auto res_ptr          = reinterpret_cast<raft::resources*>(res);
     auto quantizer_params = _convert_params(params);
-    auto* ret = new rabitq::encoder(rabitq::make_encoder(*res_ptr, quantizer_params, dim));
+    auto* ret = new rabitq::encoder(rabitq::detail::make_encoder(*res_ptr, quantizer_params, dim));
     delete reinterpret_cast<rabitq::encoder*>(encoder->addr);
     encoder->addr = reinterpret_cast<uintptr_t>(ret);
   });
@@ -384,15 +391,15 @@ extern "C" cuvsError_t cuvsRabitqQuantizerMake(cuvsResources_t res,
     if (encoder == nullptr) { RAFT_FAIL("encoder is not allocated"); }
     auto res_ptr          = reinterpret_cast<raft::resources*>(res);
     auto quantizer_params = _convert_params(params);
-    auto built            = rabitq::make_quantizer(*res_ptr, quantizer_params, dim);
-
-    auto* new_rotator = new rabitq::rotator(std::move(built.rotator));
-    auto* new_encoder = new rabitq::encoder(built.encoder);
+    auto new_rotator = std::make_unique<rabitq::rotator<float>>(
+      rabitq::detail::make_rotator(*res_ptr, quantizer_params, dim));
+    auto new_encoder = std::make_unique<rabitq::encoder>(
+      rabitq::detail::make_encoder(*res_ptr, quantizer_params, dim));
 
     delete reinterpret_cast<rabitq::rotator<float>*>(rotator->addr);
     delete reinterpret_cast<rabitq::encoder*>(encoder->addr);
-    rotator->addr = reinterpret_cast<uintptr_t>(new_rotator);
-    encoder->addr = reinterpret_cast<uintptr_t>(new_encoder);
+    rotator->addr = reinterpret_cast<uintptr_t>(new_rotator.release());
+    encoder->addr = reinterpret_cast<uintptr_t>(new_encoder.release());
   });
 }
 
@@ -409,7 +416,7 @@ extern "C" cuvsError_t cuvsRabitqRotate(cuvsResources_t res,
     _expect_float32(out_tensor, "out");
 
     rabitq::rotate(*res_ptr,
-                   *r,
+                   r->view(),
                    cuvs::core::from_dlpack<in_matrix_mdspan_type>(in_tensor),
                    cuvs::core::from_dlpack<out_matrix_mdspan_type>(out_tensor));
   });
