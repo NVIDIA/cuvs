@@ -50,7 +50,9 @@ def make_kernel(*, gpu_code: str, occupancy: int | None = None):
         row_norm = ct.load(
             row_norms, index=(row_tile,), shape=(tm,), padding_mode=zero_pad
         )[:, None]
-        winners = ct.load(best, index=(row_tile,), shape=(tm,), padding_mode=zero_pad)
+        winners = ct.load(
+            best, index=(row_tile,), shape=(tm,), padding_mode=zero_pad
+        )
         bits = ct.bitwise_rshift(winners, 32).astype(ct.uint32)
         threshold = ct.bitcast(bits, ct.float32)[:, None] * ratio
         shifts = ct.arange(32, dtype=ct.uint32)[None, None, :]
@@ -86,7 +88,9 @@ def make_kernel(*, gpu_code: str, occupancy: int | None = None):
             keep = (dist < threshold) & (centroid_ids < n_centroids)
             # Each group of 32 predicates contributes distinct bits to one bitmap word.
             mask = ct.reshape(keep, (tm, tn // 32, 32)).astype(ct.uint32)
-            words = ct.sum(ct.bitwise_lshift(mask, shifts), axis=2).astype(ct.uint32)
+            words = ct.sum(ct.bitwise_lshift(mask, shifts), axis=2).astype(
+                ct.uint32
+            )
             ct.store(bitmap, index=(row_tile, centroid_tile), tile=words)
 
     return fused_filter
