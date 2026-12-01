@@ -10,16 +10,20 @@
 #include "../ivf_flat/ivf_flat_build.cuh"
 #include "../ivf_flat/ivf_flat_interleaved_scan_ext.cuh"
 #include "refine_common.hpp"
+#include "refine_direct.cuh"
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
+#include <limits>
 #include <optional>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/matrix/init.cuh>
+#include <type_traits>
 
 namespace cuvs::neighbors {
 
@@ -42,11 +46,6 @@ void refine_device(
   matrix_idx dim          = dataset.extent(1);
   uint32_t k              = static_cast<uint32_t>(indices.extent(1));
 
-  // TODO: this restriction could be lifted with some effort
-  RAFT_EXPECTS(k <= raft::matrix::detail::select::warpsort::kMaxCapacity,
-               "k must be less than topk::kMaxCapacity (%d).",
-               raft::matrix::detail::select::warpsort::kMaxCapacity);
-
   cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "neighbors::refine(%zu, %u)", size_t(n_queries), uint32_t(n_candidates));
 
@@ -56,6 +55,48 @@ void refine_device(
                      indices.extents(),
                      distances.extents(),
                      metric);
+
+  if constexpr (std::is_same_v<data_t, float> && std::is_same_v<distance_t, float>) {
+    using Metric = cuvs::distance::DistanceType;
+    if ((metric == Metric::L2Unexpanded || metric == Metric::InnerProduct) && k > 0 &&
+        static_cast<uint64_t>(n_candidates) <= std::numeric_limits<uint32_t>::max() &&
+        n_queries > 0 && n_queries <= std::numeric_limits<int>::max() && dim > 0 &&
+        dim <= std::numeric_limits<int>::max() - 4) {
+      // The direct kernel reads candidate IDs while writing results. Preserve the staged path
+      // when the input and output ID buffers overlap.
+      const auto input_begin  = reinterpret_cast<uintptr_t>(neighbor_candidates.data_handle());
+      const auto output_begin = reinterpret_cast<uintptr_t>(indices.data_handle());
+      const auto input_size   = static_cast<uint64_t>(n_queries) * n_candidates;
+      const auto output_size  = static_cast<uint64_t>(n_queries) * k;
+      const bool disjoint     = input_begin <= output_begin
+                                  ? (output_begin - input_begin) / sizeof(idx_t) >= input_size
+                                  : (input_begin - output_begin) / sizeof(idx_t) >= output_size;
+      if (disjoint) {
+        const auto model  = get_refine_device_model<idx_t>();
+        const auto config = choose_refine_config(model, n_queries, dim, n_candidates, k);
+        direct_refine(config,
+                      model.grid_limit,
+                      dataset.data_handle(),
+                      queries.data_handle(),
+                      neighbor_candidates.data_handle(),
+                      static_cast<uint32_t>(n_queries),
+                      static_cast<int>(dim),
+                      static_cast<uint32_t>(n_candidates),
+                      k,
+                      metric == Metric::InnerProduct,
+                      indices.data_handle(),
+                      distances.data_handle(),
+                      raft::resource::get_cuda_stream(handle),
+                      raft::resource::get_workspace_resource_ref(handle));
+        return;
+      }
+    }
+  }
+
+  // The IVF-Flat fallback uses warp-sort, which has a smaller output capacity.
+  RAFT_EXPECTS(k <= raft::matrix::detail::select::warpsort::kMaxCapacity,
+               "k must be less than topk::kMaxCapacity (%d).",
+               raft::matrix::detail::select::warpsort::kMaxCapacity);
 
   // The refinement search can be mapped to an IVF flat search:
   // - We consider that the candidate vectors form a cluster, separately for each query.
