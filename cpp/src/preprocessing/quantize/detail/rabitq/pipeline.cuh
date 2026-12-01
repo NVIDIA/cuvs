@@ -22,17 +22,4 @@ void quantize_into(
   bool residual_input                                                            = false,
   std::optional<raft::device_vector_view<const float, int64_t>> rotated_centroid = std::nullopt);
 
-/// Rotate and optionally center raw rows, then encode into the dataset's outputs.
-/// residuals and rotated_centroid are temporary workspace, never retained by outputs.
-template <typename CodeT>
-void quantize_data(raft::resources const& res,
-                   raft::device_matrix_view<const float, int64_t> data,
-                   quantizer_view<const float> state,
-                   raft::device_matrix_view<CodeT, int64_t> codes,
-                   std::optional<raft::device_matrix_view<float, int64_t>> factors,
-                   raft::device_matrix_view<float, int64_t> residuals,
-                   raft::device_vector_view<float, int64_t> rotated_centroid,
-                   float* delta,
-                   float* vl);
-
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail
