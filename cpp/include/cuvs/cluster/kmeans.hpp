@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include <cuvs/core/cuda_fp16.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -310,6 +311,39 @@ struct balanced_params : base_params {
  * @defgroup kmeans k-means clustering APIs
  * @{
  */
+
+/**
+ * @brief Fit single-GPU KMeans to native FP16 device input.
+ *
+ * Centroids, sample weights, centroid accumulation, norms and inertia are FP32.
+ * Assignment uses AUTO with a reusable FP16 centroid shadow, refreshed after each
+ * centroid update. If native FP16 assignment is unavailable, bounded input chunks
+ * use the existing FP32 AUTO path. Final inertia uses the authoritative FP32 centroids.
+ * Array and Random initialization do not promote the full dataset; KMeans++ uses
+ * an initialization-only FP32 copy. ANN assignment and multi-GPU handles are unsupported.
+ */
+void fit(raft::resources const& handle,
+         const cuvs::cluster::kmeans::params& params,
+         raft::device_matrix_view<const half, int> X,
+         std::optional<raft::device_vector_view<const float, int>> sample_weight,
+         raft::device_matrix_view<float, int> centroids,
+         raft::host_scalar_view<float> inertia,
+         raft::host_scalar_view<int> n_iter);
+
+/** @brief Native FP16 single-GPU fit with int64 extents and FP32 centroid arithmetic.
+ * @see fit(raft::resources const&, const cuvs::cluster::kmeans::params&,
+ * raft::device_matrix_view<const half, int>,
+ * std::optional<raft::device_vector_view<const float, int>>,
+ * raft::device_matrix_view<float, int>, raft::host_scalar_view<float>,
+ * raft::host_scalar_view<int>)
+ */
+void fit(raft::resources const& handle,
+         const cuvs::cluster::kmeans::params& params,
+         raft::device_matrix_view<const half, int64_t> X,
+         std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+         raft::device_matrix_view<float, int64_t> centroids,
+         raft::host_scalar_view<float> inertia,
+         raft::host_scalar_view<int64_t> n_iter);
 
 /**
  * @brief Find clusters with k-means algorithm using batched processing of host data.
