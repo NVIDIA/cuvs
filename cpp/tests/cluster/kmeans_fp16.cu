@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "../../src/cluster/detail/kmeans_emeans.cuh"
 #include "../../src/cluster/detail/kmeans_fp16_input.cuh"
 #include "../../src/distance/top_1_nn.cuh"
 #include <cuvs/cluster/kmeans.hpp>
@@ -167,6 +168,159 @@ TEST(KMeansFp16, RejectsInt32StorageOverflowBeforeReadingInput)
                    raft::make_host_scalar_view(&inertia),
                    raft::make_host_scalar_view(&iterations)),
                raft::logic_error);
+}
+
+template <typename IndexT>
+void run_fp16_emeans(int dimensions)
+{
+  // The moving decision boundary changes assignments between logical batches. Reusing the
+  // initial centroid shadow would therefore fail even though the finalizer computes exact means.
+  constexpr IndexT n = 13, k = 2;
+  const IndexT d           = dimensions;
+  const float positions[n] = {0, .25f, 2.5f, 5, 7.5f, 8, 4.25f, 3.75f, 1, 7, 2, 6, 4};
+  std::vector<half> input(n * d);
+  std::vector<float> initial(k * d), actual(k * d);
+  for (IndexT row = 0; row < n; ++row) {
+    std::fill_n(input.begin() + row * d, d, half(positions[row]));
+  }
+  std::fill_n(initial.begin(), d, 0.f);
+  std::fill_n(initial.begin() + d, d, 8.f);
+  rmm::cuda_stream stream;
+  raft::resources handle;
+  raft::resource::set_cuda_stream(handle, stream.view());
+  auto x       = raft::make_device_matrix<half, IndexT>(handle, n, d);
+  auto centers = raft::make_device_matrix<float, IndexT>(handle, k, d);
+  // Availability depends on pointer alignment, not values. This allocation models the
+  // implementation's aligned FP16 centroid shadow without inspecting its private storage.
+  auto shadow = raft::make_device_matrix<half, IndexT>(handle, k, d);
+  raft::update_device(x.data_handle(), input.data(), input.size(), stream.view());
+  raft::update_device(centers.data_handle(), initial.data(), initial.size(), stream.view());
+  params p;
+  p.n_clusters = k;
+  p.init       = params::Array;
+  p.emeans.emplace();
+  p.emeans->epochs           = 1.5;
+  p.emeans->batch_size       = 5;
+  p.emeans->alpha0           = .5;
+  p.emeans->unused_threshold = 0;
+  auto schedule              = detail::resolve_emeans(*p.emeans, n, d, k);
+  std::vector<float> running{0, 8}, mass(k, 0x1p-16f), closing(k, 0);
+  std::vector<int> closing_count(k, 0);
+  uint64_t step = 0;
+  std::mt19937 run_rng(0);
+  const uint64_t run_seed = run_rng();
+  std::vector<IndexT> order(n);
+  for (size_t epoch = 0; epoch < schedule.epoch_rows.size(); ++epoch) {
+    std::iota(order.begin(), order.end(), IndexT{0});
+    std::mt19937 epoch_rng(static_cast<uint32_t>(run_seed * 1000003 + epoch));
+    std::shuffle(order.begin(), order.end(), epoch_rng);
+    for (IndexT offset = 0; offset < schedule.epoch_rows[epoch];) {
+      const IndexT rows = std::min<IndexT>(5, schedule.epoch_rows[epoch] - offset);
+      auto plan         = cuvs::distance::probe_top_1_nn(handle,
+                                                 x.data_handle(),
+                                                 shadow.data_handle(),
+                                                 rows,
+                                                 k,
+                                                 d,
+                                                 cuvs::distance::detail::Top1nnTuning{},
+                                                 cuvs::distance::DistanceType::L2Expanded,
+                                                 cuvs::distance::detail::Top1nnBackend::Auto);
+      float represented[k];
+      for (IndexT c = 0; c < k; ++c) {
+        represented[c] = plan.available ? float(half(running[c])) : running[c];
+      }
+      float sums[k]{}, counts[k]{};
+      for (IndexT row = offset; row < offset + rows; ++row) {
+        float a         = positions[order[row]] - represented[0],
+              b         = positions[order[row]] - represented[1];
+        const int label = b * b < a * a ? 1 : 0;
+        sums[label] += positions[order[row]];
+        counts[label]++;
+      }
+      const float alpha = static_cast<float>(schedule.alpha(step++));
+      for (IndexT c = 0; c < k; ++c) {
+        const float incoming = alpha * counts[c], retained = (1 - alpha) * mass[c];
+        mass[c] = retained + incoming;
+        if (counts[c]) { running[c] += incoming / mass[c] * (sums[c] / counts[c] - running[c]); }
+        if (epoch + 1 == schedule.epoch_rows.size()) {
+          closing[c] += sums[c];
+          closing_count[c] += static_cast<int>(counts[c]);
+        }
+      }
+      offset += rows;
+    }
+  }
+  for (IndexT c = 0; c < k; ++c) {
+    if (closing_count[c]) { running[c] = closing[c] / closing_count[c]; }
+  }
+  float inertia{};
+  IndexT iterations{};
+  fit(handle,
+      p,
+      raft::make_const_mdspan(x.view()),
+      std::optional<raft::device_vector_view<const float, IndexT>>{},
+      centers.view(),
+      raft::make_host_scalar_view(&inertia),
+      raft::make_host_scalar_view(&iterations));
+  raft::update_host(actual.data(), centers.data_handle(), actual.size(), stream.view());
+  raft::resource::sync_stream(handle);
+  EXPECT_EQ(iterations, 2);
+  double expected_inertia = 0;
+  for (auto position : positions) {
+    double a = double(position) - running[0], b = double(position) - running[1];
+    expected_inertia += std::min(a * a, b * b) * d;
+  }
+  EXPECT_NEAR(inertia, expected_inertia, std::max(1e-4, expected_inertia * 2e-5));
+  for (IndexT c = 0; c < k; ++c) {
+    for (IndexT col = 0; col < d; ++col) {
+      EXPECT_NEAR(actual[c * d + col], running[c], 1e-6);
+    }
+  }
+}
+
+TEST(KMeansFp16, EMeansAlignedInt64) { run_fp16_emeans<int64_t>(96); }
+TEST(KMeansFp16, EMeansRelaxedInt32) { run_fp16_emeans<int>(19); }
+
+TEST(KMeansFp16, EMeansRevivalSurvivesRounding)
+{
+  rmm::cuda_stream stream;
+  raft::resources handle;
+  raft::resource::set_cuda_stream(handle, stream.view());
+  auto centers   = raft::make_device_matrix<float, int>(handle, 2, 3);
+  auto masses    = raft::make_device_vector<float, int>(handle, 2);
+  auto donors    = raft::make_device_vector<int, int>(handle, 1);
+  auto targets   = raft::make_device_vector<int, int>(handle, 1);
+  auto unused    = raft::make_device_vector<int, int>(handle, 1);
+  const int from = 0, to = 1, count = 1;
+  raft::update_device(donors.data_handle(), &from, 1, stream.view());
+  raft::update_device(targets.data_handle(), &to, 1, stream.view());
+  raft::update_device(unused.data_handle(), &count, 1, stream.view());
+  for (float value : {0.f, 1.f, -1.f}) {
+    std::vector<float> input{value, value, value, -5.f, -5.f, -5.f}, mass{8, 0};
+    raft::update_device(centers.data_handle(), input.data(), input.size(), stream.view());
+    raft::update_device(masses.data_handle(), mass.data(), mass.size(), stream.view());
+    raft::launch_kernel(handle,
+                        1u,
+                        256,
+                        detail::emeans_split<float, int, half>,
+                        centers.data_handle(),
+                        masses.data_handle(),
+                        donors.data_handle(),
+                        targets.data_handle(),
+                        unused.data_handle(),
+                        2,
+                        3);
+    raft::update_host(input.data(), centers.data_handle(), input.size(), stream.view());
+    raft::update_host(mass.data(), masses.data_handle(), mass.size(), stream.view());
+    stream.synchronize();
+    bool distinct = false;
+    for (int j = 0; j < 3; ++j) {
+      distinct |= float(half(input[j])) != float(half(input[3 + j]));
+    }
+    EXPECT_TRUE(distinct) << value;
+    EXPECT_EQ(mass[0], 4);
+    EXPECT_EQ(mass[1], 4);
+  }
 }
 
 TEST(KMeansFp16, RejectsAnnAssignment)

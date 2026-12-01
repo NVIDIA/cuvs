@@ -5,17 +5,32 @@
 #pragma once
 
 #include "kmeans_common.cuh"
+#include "kmeans_emeans.cuh"
 
 #include <raft/linalg/coalesced_reduction.cuh>
 #include <raft/linalg/unary_op.cuh>
 
 namespace cuvs::cluster::kmeans::detail {
 
+// Split separation must survive assignment rounding: 1*(1 +/- 1e-4) both round to 1 in FP16.
+template <>
+__device__ inline half emeans_next_value(half value)
+{
+  unsigned short bits  = __half_as_ushort(value);
+  const auto magnitude = bits & 0x7fff;
+  unsigned short next  = magnitude == 0 ? 1 : (bits & 0x8000 ? bits - 1 : bits + 1);
+  // At the largest finite positive value, move inward instead of producing infinity.
+  if ((next & 0x7fff) >= 0x7c00) {
+    next = magnitude == 0 ? 0x8001 : (bits & 0x8000 ? bits + 1 : bits - 1);
+  }
+  return __ushort_as_half(next);
+}
+
 // Owns only the low-precision assignment representation and bounded fallback scratch.
 // The training loop continues to own FP32 centroids, statistics and convergence state.
 // For example, a centroid at 1.0001 remains FP32 state even though assignment sees its
-// FP16-rounded shadow. Refresh that shadow once per Lloyd iteration; physical chunks
-// within the iteration all consume the same frozen representation.
+// FP16-rounded shadow. Refresh that shadow once per Lloyd iteration or logical EMA batch;
+// physical chunks within the batch all consume the same frozen representation.
 template <typename IndexT>
 class fp16_kmeans_input {
  public:
@@ -81,7 +96,8 @@ class fp16_kmeans_input {
                raft::device_vector_view<float, IndexT> counts,
                raft::device_scalar_view<float> cost,
                rmm::device_uvector<char>& reduction_workspace,
-               raft::device_scalar_view<float> batch_cost)
+               raft::device_scalar_view<float> batch_cost,
+               bool collect_cost = true)
   {
     using namespace cuvs::distance;
     const auto stream = raft::resource::get_cuda_stream(handle);
@@ -129,14 +145,15 @@ class fp16_kmeans_input {
           reduction_workspace,
           batch_cost,
           distance::detail::Top1nnBackend::Auto,
-          nullptr);
+          nullptr,
+          collect_cost);
         offset += size;
       }
       return;
     }
     if (output.size() < plan.output_bytes) output.resize(plan.output_bytes, stream);
     if (workspace.size() < plan.workspace_bytes) workspace.resize(plan.workspace_bytes, stream);
-    // A data batch can start at any row, even when every FP16 input row is aligned.
+    // A logical batch can start at any row, even when every FP16 input row is aligned.
     // Preserve the primitive's norm-alignment contract without copying aligned slices.
     auto* row_norms = input_norms.data_handle();
     if (reinterpret_cast<std::uintptr_t>(row_norms) % plan.norm_alignment != 0) {
@@ -173,6 +190,7 @@ class fp16_kmeans_input {
       compute_centroid_adjustments(
         handle, input, weights, labels, clusters, sums, counts, reduction_workspace, false);
     });
+    if (!collect_cost) { return; }
     weightAndComputeClusterCost<float, IndexT, half>(
       handle, result, weights, metric, workspace, batch_cost);
     raft::linalg::add(

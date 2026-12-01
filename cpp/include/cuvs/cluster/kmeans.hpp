@@ -34,6 +34,22 @@ struct base_params {
  * @{
  */
 
+/** Optional e-means training parameters. Assignment uses the existing KMeans backends. */
+struct emeans_params {
+  /** Epoch budget, including fractional epochs. The final epoch is full when epochs >= 1. */
+  double epochs = 5;
+  /** Logical minibatch size, independent of assignment tiles and host transfer buffers.
+   * Zero selects the e-means dimension-dependent batch-size recipe.
+   */
+  int64_t batch_size = 0;
+  /** Initial EMA step in (0, 1]; zero selects the e-means recipe. Cosine decay ends at 10%. */
+  double alpha0 = 0;
+  /** Revival threshold relative to average EMA mass. -1 selects 0 for dimension <= 2,
+   * otherwise 0.1. Zero disables donor splitting, which otherwise runs every five updates.
+   */
+  double unused_threshold = -1;
+};
+
 /**
  * CAGRA settings for the optional approximate nearest-centroid assignment of Lloyd's k-means (see
  * `params::use_ann_for_assignment`): the build parameters of the CAGRA index over the centroids
@@ -199,6 +215,16 @@ struct params : base_params {
    */
   int64_t device_buffer_samples = 0;
 
+  /** Opt in to single-GPU, unweighted e-means using the existing float/double APIs.
+   * Initialization and n_init are unchanged; epochs replaces max_iter/tol, and n_iter reports
+   * completed (possibly fractional) passes. Each epoch uses a fresh seeded permutation of all
+   * source rows. Centroids are frozen across each logical minibatch, regardless of transfer tiling.
+   * Final centroids are means of the last pass's assignments; final inertia is evaluated against
+   * those centroids, not the last-pass assignments. Combining this mode with ANN assignment is
+   * not supported. Default nullopt preserves Lloyd training.
+   */
+  std::optional<emeans_params> emeans = std::nullopt;
+
   /**
    * Use approximate nearest neighbor search (a CAGRA index built over the centroids) instead of
    * brute force for the nearest-centroid assignment (E-step) of `fit` and `predict`.
@@ -313,7 +339,7 @@ struct balanced_params : base_params {
  */
 
 /**
- * @brief Fit single-GPU KMeans to native FP16 device input.
+ * @brief Fit single-GPU KMeans or e-means to native FP16 device input.
  *
  * Centroids, sample weights, centroid accumulation, norms and inertia are FP32.
  * Assignment uses AUTO with a reusable FP16 centroid shadow, refreshed after each
@@ -321,6 +347,7 @@ struct balanced_params : base_params {
  * use the existing FP32 AUTO path. Final inertia uses the authoritative FP32 centroids.
  * Array and Random initialization do not promote the full dataset; KMeans++ uses
  * an initialization-only FP32 copy. ANN assignment and multi-GPU handles are unsupported.
+ * The e-means restrictions documented by params::emeans also apply.
  */
 void fit(raft::resources const& handle,
          const cuvs::cluster::kmeans::params& params,
