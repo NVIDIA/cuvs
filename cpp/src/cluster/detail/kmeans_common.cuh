@@ -315,9 +315,9 @@ void computeClusterCost(raft::resources const& handle,
                      reduction_op);
 }
 
-template <typename DataT, typename IndexT>
+template <typename DataT, typename IndexT, typename InputT = DataT>
 void weightAndComputeClusterCost(raft::resources const& handle,
-                                 const MinClusterAndDistanceResult<DataT, IndexT>& result,
+                                 const MinClusterAndDistanceResult<InputT, IndexT>& result,
                                  raft::device_vector_view<const DataT, IndexT> weights,
                                  cuvs::distance::DistanceType metric,
                                  rmm::device_uvector<char>& workspace,
@@ -624,10 +624,10 @@ void countSamplesInCluster(raft::resources const& handle,
  *                                  if false, this call's contribution is accumulated into the
  *                                  existing `centroid_sums`
  */
-template <typename DataT, typename IndexT, typename LabelsIterator>
+template <typename DataT, typename IndexT, typename LabelsIterator, typename InputT>
 void compute_centroid_adjustments(
   raft::resources const& handle,
-  raft::device_matrix_view<const DataT, IndexT, raft::row_major> X,
+  raft::device_matrix_view<const InputT, IndexT, raft::row_major> X,
   raft::device_vector_view<const DataT, IndexT> sample_weights,
   LabelsIterator cluster_labels,
   IndexT n_clusters,
