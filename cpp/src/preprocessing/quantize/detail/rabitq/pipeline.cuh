@@ -11,8 +11,6 @@
 namespace cuvs::preprocessing::quantize::rabitq::detail {
 
 // Shared by the allocating C++ API and the existing C caller-buffer API.
-CUVS_EXPORT auto make_rotator(raft::resources const& res, params const& p, int64_t dim)
-  -> rotator<float>;
 CUVS_EXPORT auto make_encoder(raft::resources const& res, params const& p, int64_t dim) -> encoder;
 
 template <typename CodeT, typename Accessor>

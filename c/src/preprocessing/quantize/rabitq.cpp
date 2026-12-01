@@ -313,7 +313,8 @@ extern "C" cuvsError_t cuvsRabitqRotatorMake(cuvsResources_t res,
     if (rotator == nullptr) { RAFT_FAIL("rotator is not allocated"); }
     auto res_ptr          = reinterpret_cast<raft::resources*>(res);
     auto quantizer_params = _convert_params(params);
-    auto* ret = new rabitq::rotator(rabitq::detail::make_rotator(*res_ptr, quantizer_params, dim));
+    auto* ret = new rabitq::rotator(cuvs::preprocessing::rotation::make_rotator(
+        *res_ptr, dim, quantizer_params.rotator, quantizer_params.seed));
     delete reinterpret_cast<rabitq::rotator<float>*>(rotator->addr);
     rotator->addr = reinterpret_cast<uintptr_t>(ret);
   });
@@ -392,7 +393,8 @@ extern "C" cuvsError_t cuvsRabitqQuantizerMake(cuvsResources_t res,
     auto res_ptr          = reinterpret_cast<raft::resources*>(res);
     auto quantizer_params = _convert_params(params);
     auto new_rotator = std::make_unique<rabitq::rotator<float>>(
-      rabitq::detail::make_rotator(*res_ptr, quantizer_params, dim));
+      cuvs::preprocessing::rotation::make_rotator(
+        *res_ptr, dim, quantizer_params.rotator, quantizer_params.seed));
     auto new_encoder = std::make_unique<rabitq::encoder>(
       rabitq::detail::make_encoder(*res_ptr, quantizer_params, dim));
 

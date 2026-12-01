@@ -10,6 +10,8 @@
 namespace CUVS_EXPORT cuvs {
 namespace preprocessing::quantize::rabitq {
 
+using rotation::rotate;
+
 /** @defgroup rabitq RaBitQ quantizer utilities
  * @{ */
 
@@ -130,40 +132,6 @@ auto quantize_residuals(raft::resources const& res,
                         raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
                         factor_mode mode = factor_mode::distance)
   -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>;
-
-/**
- * @brief Zero-pads rows if needed and applies the random rotation.
- *
- * Input must be `n_rows x dim`, with `1 <= dim <= rotator::padded_dim`;
- * missing columns are zero-filled before rotation. Output must be
- * `n_rows x rotator::padded_dim`. In-place operation
- * (`in.data_handle() == out.data_handle()`) requires already-padded input and
- * is supported by `rotator_kind::fht_kac` only.
- *
- * Zero-padding is implicit in the matrix multiplication or fused into the FHT
- * input loads; no separate padding kernel or temporary buffer is needed.
- *
- * Use this to rotate queries or externally computed centroids so that they live
- * in the same rotated space as the codes.
- *
- * Usage example:
- * @code{.cpp}
- * auto rotated = raft::make_device_matrix<float, int64_t>(res, n_queries, rotator.padded_dim);
- * cuvs::preprocessing::quantize::rabitq::rotate(res, rotator, queries, rotated.view());
- * @endcode
- *
- * @param[in] res raft resource
- * @param[in] rotator a RaBitQ rotator
- * @param[in] in a row-major `n_rows x dim` matrix view on device, `1 <= dim <= padded_dim`
- * @param[out] out a row-major `n_rows x padded_dim` matrix view on device
- *
- * Power-of-two FHT warp execution requires 16-byte aligned output and,
- * for full-width input, 16-byte aligned input. Unsupported alignment throws.
- */
-void rotate(raft::resources const& res,
-            rotator_view<const float> rotator,
-            raft::device_matrix_view<const float, int64_t, raft::row_major> in,
-            raft::device_matrix_view<float, int64_t, raft::row_major> out);
 
 /** @} */  // end of group rabitq
 

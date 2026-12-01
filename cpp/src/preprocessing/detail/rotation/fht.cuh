@@ -41,7 +41,7 @@
 #include <raft/util/pow2_utils.cuh>
 #include <type_traits>
 
-namespace cuvs::preprocessing::quantize::rabitq::detail {
+namespace cuvs::preprocessing::rotation::detail {
 
 namespace fht {
 
@@ -740,10 +740,10 @@ inline void dispatch_fused_rotate(const float* input,
   if (n_rows <= 0) return;
   if (log_dim >= 7 && log_dim <= 11 && n_rows >= warp_path_min_rows()) {
     RAFT_EXPECTS(reinterpret_cast<uintptr_t>(output) % alignof(float4) == 0,
-                 "rabitq: FHT warp output must be 16-byte aligned");
+                 "rotation: FHT warp output must be 16-byte aligned");
     RAFT_EXPECTS(
       input_dim != (1 << log_dim) || reinterpret_cast<uintptr_t>(input) % alignof(float4) == 0,
-      "rabitq: full-width FHT warp input must be 16-byte aligned");
+      "rotation: full-width FHT warp input must be 16-byte aligned");
     dispatch_log_dim<7, 11>(log_dim, [&](auto K) {
       launch_warp_rotate<K.value>(input, output, flip, n_rows, input_dim, total_scale, stream);
     });
@@ -789,4 +789,4 @@ inline void dispatch_fused_rotate_nonpow2(const float* input,
 
 }  // namespace fht
 
-}  // namespace cuvs::preprocessing::quantize::rabitq::detail
+}  // namespace cuvs::preprocessing::rotation::detail

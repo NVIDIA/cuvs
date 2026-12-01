@@ -175,38 +175,3 @@ Input rows must have state.encoder.padded_dim columns and already have the rotat
 `cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>`
 
 an owning device dataset with the original logical dimension
-
-<a id="preprocessing-quantize-rabitq-rotate"></a>
-### preprocessing::quantize::rabitq::rotate
-
-Zero-pads rows if needed and applies the random rotation.
-
-```cpp
-void rotate(raft::resources const& res,
-rotator_view<const float> rotator,
-raft::device_matrix_view<const float, int64_t, raft::row_major> in,
-raft::device_matrix_view<float, int64_t, raft::row_major> out);
-```
-
-Input must be `n_rows x dim`, with `1 <= dim <= rotator::padded_dim`; missing columns are zero-filled before rotation. Output must be `n_rows x rotator::padded_dim`. In-place operation (`in.data_handle() == out.data_handle()`) requires already-padded input and is supported by `rotator_kind::fht_kac` only.
-
-Zero-padding is implicit in the matrix multiplication or fused into the FHT input loads; no separate padding kernel or temporary buffer is needed.
-
-Use this to rotate queries or externally computed centroids so that they live in the same rotated space as the codes.
-
-Usage example:
-
-Power-of-two FHT warp execution requires 16-byte aligned output and, for full-width input, 16-byte aligned input. Unsupported alignment throws.
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` | raft resource |
-| `rotator` | in | `rotator_view<const float>` | a RaBitQ rotator |
-| `in` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | a row-major `n_rows x dim` matrix view on device, `1 <= dim <= padded_dim` |
-| `out` | out | `raft::device_matrix_view<float, int64_t, raft::row_major>` | a row-major `n_rows x padded_dim` matrix view on device |
-
-**Returns**
-
-`void`

@@ -101,20 +101,6 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     return h;
   }
 
-  static std::vector<double> row_norms(const std::vector<float>& h, int64_t rows, int64_t cols)
-  {
-    std::vector<double> norms(rows);
-    for (int64_t i = 0; i < rows; ++i) {
-      double sum = 0.0;
-      for (int64_t j = 0; j < cols; ++j) {
-        const double v = h[static_cast<size_t>(i) * static_cast<size_t>(cols) + j];
-        sum += v * v;
-      }
-      norms[i] = std::sqrt(sum);
-    }
-    return norms;
-  }
-
   /** The two peers must agree on the documented padding rule. */
   void verify_shape(rotator_view<const float> rot, encoder const& quant)
   {
@@ -272,100 +258,6 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     }
     p.ex_bits = 9;
     EXPECT_THROW(quantize<CodeT>(handle_, p, empty), raft::logic_error);
-  }
-
-  void testRotate()
-  {
-    const auto p = make_params();
-    auto empty =
-      raft::make_device_matrix_view<const float, int64_t>(dataset_.data_handle(), 0, ps_.dim);
-    auto encoded     = quantize<CodeT>(handle_, p, empty);
-    auto rot         = encoded.const_manifest_view().rotator;
-    const int64_t pd = rot.padded_dim;
-    const int64_t n  = ps_.rows;
-
-    auto in  = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
-    auto out = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
-    raft::random::RngState r(4242ULL);
-    raft::random::uniform(handle_, r, in.data_handle(), in.size(), -1.0f, 1.0f);
-    RAFT_CUDA_TRY(cudaMemsetAsync(out.data_handle(), 0, out.size() * sizeof(float), stream_));
-    raft::resource::sync_stream(handle_, stream_);
-
-    rotate(handle_, rot, raft::make_const_mdspan(in.view()), out.view());
-    raft::resource::sync_stream(handle_, stream_);
-
-    auto h_in      = to_host(in.data_handle(), in.size());
-    auto h_out     = to_host(out.data_handle(), out.size());
-    auto norms_in  = row_norms(h_in, n, pd);
-    auto norms_out = row_norms(h_out, n, pd);
-    for (int64_t i = 0; i < n; ++i) {
-      ASSERT_GT(norms_in[i], 0.0) << " row " << i;
-      // Orthogonal transform: ||Rx|| == ||x||. The tolerance is float32 slack
-      // over pd accumulations, not a modelling allowance.
-      ASSERT_NEAR(norms_out[i], norms_in[i], 1e-3 * norms_in[i]) << " row " << i;
-    }
-
-    // ...and it must actually mix the coordinates rather than copy them.
-    size_t n_same = 0;
-    for (size_t i = 0; i < h_in.size(); ++i) {
-      if (h_in[i] == h_out[i]) { ++n_same; }
-    }
-    EXPECT_LT(n_same, h_in.size() / 2) << "rotate() left most coordinates untouched";
-
-    if (ps_.rotator_type == rotator_kind::fht_kac) {
-      // In-place rotation is documented as supported for fht_kac only.
-      auto inplace = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
-      raft::copy(inplace.data_handle(), in.data_handle(), in.size(), stream_);
-      raft::resource::sync_stream(handle_, stream_);
-      rotate(handle_, rot, raft::make_const_mdspan(inplace.view()), inplace.view());
-      raft::resource::sync_stream(handle_, stream_);
-      ASSERT_TRUE(devArrMatch(out.data_handle(),
-                              inplace.data_handle(),
-                              out.size(),
-                              cuvs::CompareApprox<float>(1e-5f),
-                              stream_));
-    } else {
-      EXPECT_THROW(rotate(handle_, rot, raft::make_const_mdspan(in.view()), in.view()),
-                   raft::logic_error);
-    }
-
-    // Compare automatic padding with explicitly zero-padded rows. Keep the
-    // row count unchanged so matmul uses the same GEMM shape in both calls.
-    const int64_t dim = static_cast<int64_t>(ps_.dim) - 1;
-    auto unpadded     = raft::make_device_matrix<float, int64_t>(handle_, n, dim);
-    auto automatic    = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
-    std::vector<float> h_unpadded(n * dim);
-    std::vector<float> h_padded(n * pd, 0.0f);
-    for (int64_t row = 0; row < n; ++row) {
-      for (int64_t col = 0; col < dim; ++col) {
-        h_unpadded[row * dim + col] = h_padded[row * pd + col] = h_in[row * pd + col];
-      }
-    }
-    raft::update_device(unpadded.data_handle(), h_unpadded.data(), h_unpadded.size(), stream_);
-    raft::update_device(in.data_handle(), h_padded.data(), h_padded.size(), stream_);
-    rotate(handle_, rot, raft::make_const_mdspan(in.view()), out.view());
-    rotate(handle_, rot, raft::make_const_mdspan(unpadded.view()), automatic.view());
-    ASSERT_TRUE(devArrMatch(out.data_handle(),
-                            automatic.data_handle(),
-                            out.size(),
-                            cuvs::CompareApprox<float>(1e-5f),
-                            stream_));
-
-    auto unpadded_out = raft::make_device_matrix_view<float, int64_t>(out.data_handle(), n, dim);
-    EXPECT_THROW(rotate(handle_, rot, raft::make_const_mdspan(unpadded.view()), unpadded_out),
-                 raft::logic_error);
-    // Expanding tightly packed rows in place would overwrite unread input rows.
-    auto aliased_in =
-      raft::make_device_matrix_view<const float, int64_t>(out.data_handle(), n, dim);
-    EXPECT_THROW(rotate(handle_, rot, aliased_in, out.view()), raft::logic_error);
-    auto too_wide =
-      raft::make_device_matrix_view<const float, int64_t>(in.data_handle(), n, pd + 1);
-    EXPECT_THROW(rotate(handle_, rot, too_wide, out.view()), raft::logic_error);
-    auto zero_width = raft::make_device_matrix_view<const float, int64_t>(in.data_handle(), n, 0);
-    EXPECT_THROW(rotate(handle_, rot, zero_width, out.view()), raft::logic_error);
-    auto fewer_rows = raft::make_device_matrix_view<float, int64_t>(out.data_handle(), n - 1, pd);
-    EXPECT_THROW(rotate(handle_, rot, raft::make_const_mdspan(in.view()), fewer_rows),
-                 raft::logic_error);
   }
 
   void testTransform()
@@ -590,12 +482,10 @@ const std::vector<RabitqQuantizationInputs> generate_inputs_wide()
 
 typedef RabitqQuantizationTest<uint8_t> RabitqQuantizationTest_uint8t;
 TEST_P(RabitqQuantizationTest_uint8t, Init) { this->testInit(); }
-TEST_P(RabitqQuantizationTest_uint8t, Rotate) { this->testRotate(); }
 TEST_P(RabitqQuantizationTest_uint8t, Transform) { this->testTransform(); }
 
 typedef RabitqQuantizationTest<uint16_t> RabitqQuantizationTest_uint16t;
 TEST_P(RabitqQuantizationTest_uint16t, Init) { this->testInit(); }
-TEST_P(RabitqQuantizationTest_uint16t, Rotate) { this->testRotate(); }
 TEST_P(RabitqQuantizationTest_uint16t, Transform) { this->testTransform(); }
 
 INSTANTIATE_TEST_CASE_P(RabitqQuantizationTest,
@@ -637,6 +527,8 @@ TEST(RabitqQuantizationBasicTest, Validation)
                raft::logic_error);
   auto bad = raft::make_device_matrix_view<const float, int64_t>(input.data_handle(), 0, 0);
   EXPECT_THROW(quantize(handle, p, bad), raft::logic_error);
+  auto too_wide = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 65505);
+  EXPECT_THROW(quantize(handle, p, too_wide), raft::logic_error);
   p.coarse_samples = 0;
   EXPECT_THROW(quantize(handle, p, data), raft::logic_error);
   p.coarse_samples = 64;
@@ -664,33 +556,6 @@ TEST(RabitqQuantizationBasicTest, Validation)
     EXPECT_EQ(empty.data_const_view().factors.has_value(), mode != factor_mode::reconstruction);
     EXPECT_EQ(empty.data_const_view().delta.has_value(), mode != factor_mode::distance);
   }
-}
-
-TEST(RabitqQuantizationBasicTest, RotationBufferValidation)
-{
-  raft::resources handle;
-  params p;
-  p.use_fast             = false;
-  auto seed              = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 128);
-  auto encoded           = quantize(handle, p, seed);
-  auto rot               = encoded.const_manifest_view().rotator;
-  constexpr int64_t rows = 1000, width = 128;
-  auto storage = raft::make_device_vector<float, int64_t>(handle, 3 * rows * width + 4);
-  auto* base   = storage.data_handle();
-  auto input   = raft::make_device_matrix_view<const float, int64_t>(base, rows, width);
-  auto output = raft::make_device_matrix_view<float, int64_t>(base + rows * width + 1, rows, width);
-  EXPECT_THROW(rotate(handle, rot, input, output), raft::logic_error);
-  output      = raft::make_device_matrix_view<float, int64_t>(base + rows * width + 4, rows, width);
-  auto offset = raft::make_device_matrix_view<const float, int64_t>(base + 1, rows, width);
-  EXPECT_THROW(rotate(handle, rot, offset, output), raft::logic_error);
-  auto compact = raft::make_device_matrix_view<const float, int64_t>(base, rows, 127);
-  auto overlap = raft::make_device_matrix_view<float, int64_t>(base + 4, rows, width);
-  EXPECT_THROW(rotate(handle, rot, compact, overlap), raft::logic_error);
-  auto too_wide = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 65505);
-  EXPECT_THROW(quantize(handle, p, too_wide), raft::logic_error);
-  auto bad_rot       = rot;
-  bad_rot.padded_dim = 65536;
-  EXPECT_THROW(rotate(handle, bad_rot, input, output), raft::logic_error);
 }
 
 TEST(RabitqQuantizationBasicTest, EmptyInput)

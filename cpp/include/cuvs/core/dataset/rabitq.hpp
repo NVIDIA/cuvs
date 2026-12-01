@@ -14,6 +14,7 @@
 
 #include <cuvs/core/dataset/type.hpp>
 #include <cuvs/core/export.hpp>
+#include <cuvs/preprocessing/rotate.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -24,24 +25,15 @@ namespace preprocessing {
 namespace quantize {
 namespace rabitq {
 
+using rotation::rotator;
+using rotation::rotator_kind;
+using rotation::rotator_view;
+
 /**
  * @defgroup rabitq_types RaBitQ representation types
  *
  * @{
  */
-
-/**
- * @brief Random-rotation implementation used before quantization.
- *
- * Both kinds produce an orthogonal transform of the padded working dimension;
- * they differ only in cost and in the amount of state they carry.
- */
-enum class rotator_kind : uint8_t {
-  /** Dense `padded_dim x padded_dim` random orthogonal matrix (cuBLAS GEMM), O(n * dim^2). */
-  matmul,
-  /** Fast Hadamard Transform combined with Kac's walk, O(n * dim * log(dim)). */
-  fht_kac
-};
 
 /**
  * @brief Rule used to derive the per-vector reconstruction scale `delta`.
@@ -108,102 +100,6 @@ struct params {
   uint32_t coarse_samples = 64;
   /** Number of samples in the refinement stage of the per-vector rescale search. */
   uint32_t fine_samples = 64;
-};
-
-/**
- * @brief Non-owning view of a rotator, with the constness semantics of an mdspan:
- * `rotator_view<T>` can modify the rotation state, `rotator_view<const T>` cannot.
- *
- * @tparam T element type of the rotation matrix, possibly const
- */
-template <typename T = float>
-struct rotator_view {
-  using flip_type = std::conditional_t<std::is_const_v<T>, const uint8_t, uint8_t>;
-
-  /** Which implementation the state below belongs to. */
-  rotator_kind kind = rotator_kind::fht_kac;
-  /** Working dimension: `dim` rounded up to a multiple of 32. */
-  int64_t padded_dim = 0;
-  /** See rotator::rotation_matrix. */
-  raft::device_matrix_view<T, int64_t, raft::row_major> rotation_matrix;
-  /** See rotator::flip_bits. */
-  raft::device_vector_view<flip_type, int64_t> flip_bits;
-
-  /** A mutable view decays to the read-only one, the way an mdspan does. */
-  template <typename U>
-    requires(!std::is_const_v<T> && std::is_same_v<U, const T>)
-  operator rotator_view<U>() const noexcept  // NOLINT(google-explicit-constructor)
-  {
-    return {kind,
-            padded_dim,
-            raft::make_const_mdspan(rotation_matrix),
-            raft::make_const_mdspan(flip_bits)};
-  }
-};
-
-/**
- * @brief Random rotation applied to the data before quantization.
- *
- * The rotator carries no learned information - its state is drawn from
- * `params::seed` - but it *is* part of the code representation: codes produced
- * with one rotator are only comparable to queries transformed by the very same
- * rotator. There is deliberately no serialization API here, so the caller owns
- * this object and is responsible for keeping it alongside the codes, by
- * embedding the buffers below in its own index format. Quantizing again with
- * the same `params` reproduces the rotation state only with the same padded
- * width, GPU model and library version.
- *
- * A rotator is an independent peer of the encoder: neither contains the
- * other, and a single rotator may be shared by several encoders.
- *
- * @tparam T element type of the rotation matrix
- */
-template <typename T = float>
-struct rotator {
-  static_assert(!std::is_const_v<T>, "An owning rotator cannot hold const elements.");
-
-  /** Which implementation the state below belongs to. */
-  rotator_kind kind = rotator_kind::fht_kac;
-  /**
-   * Working dimension: `dim` rounded up to a multiple of 32.
-   *
-   * This is the rotator's full identity alongside `kind` and the state below —
-   * both transforms operate purely on the padded width (`fht_kac` derives its
-   * segment size as `2^floor_log2(padded_dim)`), so the original unpadded `dim`
-   * is not part of the rotator.
-   */
-  int64_t padded_dim = 0;
-  /**
-   * `padded_dim x padded_dim` row-major random orthogonal matrix `R`; rotate()
-   * maps each row `x` to `R pad(x)`. Empty unless `kind == rotator_kind::matmul`.
-   */
-  raft::device_matrix<T, int64_t, raft::row_major> rotation_matrix;
-  /**
-   * Packed sign bits of the four Kac's-walk passes (`4 * padded_dim / 8` bytes).
-   * Empty unless `kind == rotator_kind::fht_kac`.
-   */
-  raft::device_vector<uint8_t, int64_t> flip_bits;
-
-  /** @brief Construct an empty (uninitialized) rotator. */
-  explicit rotator(raft::resources const& res)
-    : rotation_matrix(raft::make_device_matrix<T, int64_t, raft::row_major>(res, 0, 0)),
-      flip_bits(raft::make_device_vector<uint8_t, int64_t>(res, 0))
-  {
-  }
-
-  using view_type       = rotator_view<T>;
-  using const_view_type = rotator_view<const T>;
-
-  /** A non-owning view of the rotator. */
-  [[nodiscard]] auto view() noexcept -> view_type
-  {
-    return {kind, padded_dim, rotation_matrix.view(), flip_bits.view()};
-  }
-  /** A read-only non-owning view of the rotator. */
-  [[nodiscard]] auto view() const noexcept -> const_view_type
-  {
-    return {kind, padded_dim, rotation_matrix.view(), flip_bits.view()};
-  }
 };
 
 /**

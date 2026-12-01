@@ -8,9 +8,9 @@
 // fused quantizer entry points, including centroid subtraction.
 //
 
+#include "../../../detail/rotation/rotator.cuh"
 #include "pipeline.cuh"
 #include "quantize.cuh"
-#include "rotator.cuh"
 
 #include <raft/core/error.hpp>
 #include <raft/core/operators.hpp>
@@ -37,9 +37,9 @@ void prepare_residuals(raft::resources const& res,
 {
   const int64_t D = rotator.padded_dim;
   auto stream     = raft::resource::get_cuda_stream(res);
-  detail::rotate(res, rotator, data, residuals);
+  rotation::detail::rotate(res, rotator, data, residuals);
   if (centroid.has_value()) {
-    detail::rotate(
+    rotation::detail::rotate(
       res,
       rotator,
       raft::make_device_matrix_view<const float, int64_t>(

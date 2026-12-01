@@ -4,10 +4,10 @@
  */
 
 #include "../../neighbors/detail/ann_utils.cuh"
+#include "../detail/rotation/rotator.cuh"
 #include "./detail/rabitq/pipeline.cuh"
 #include "./detail/rabitq/quantize.cuh"
 #include "./detail/rabitq/rescale_search.cuh"
-#include "./detail/rabitq/rotator.cuh"
 
 #include <cuvs/preprocessing/quantize/rabitq.hpp>
 
@@ -38,24 +38,6 @@ constexpr uint32_t kMaxExBits = 8;
 
 /** Number of per-vector distance factors. */
 constexpr int64_t kNumFactors = 3;
-
-void check_rotator(rotator_view<const float> rot)
-{
-  RAFT_EXPECTS(rot.kind == rotator_kind::matmul || rot.kind == rotator_kind::fht_kac,
-               "rabitq: unsupported rotator kind");
-  RAFT_EXPECTS(rot.padded_dim > 0,
-               "rabitq: rotator is not initialized (padded_dim == 0); use quantize()");
-  RAFT_EXPECTS(rot.padded_dim < 65536, "rabitq: padded rotation width must be below 65536");
-  RAFT_EXPECTS(rot.padded_dim % 32 == 0, "rabitq: rotator.padded_dim must be a multiple of 32");
-  if (rot.kind == rotator_kind::matmul) {
-    RAFT_EXPECTS(rot.rotation_matrix.extent(0) == rot.padded_dim &&
-                   rot.rotation_matrix.extent(1) == rot.padded_dim,
-                 "rabitq: rotator.rotation_matrix must be padded_dim x padded_dim");
-  } else {
-    RAFT_EXPECTS(rot.flip_bits.extent(0) == detail::flip_bytes(rot.padded_dim),
-                 "rabitq: rotator.flip_bits must hold flip_bytes(padded_dim) bytes");
-  }
-}
 
 /**
  * Calculate the number of rows per internal quantize() batch.
@@ -187,10 +169,10 @@ void check_params(params const& p)
 void check_state(quantizer_view<const float> state)
 {
   check_params(state.encoder.params_quantizer);
-  check_rotator(state.rotator);
+  rotation::detail::check_rotator(state.rotator);
   RAFT_EXPECTS(state.encoder.dim > 0 && state.encoder.dim <= std::numeric_limits<int>::max() - 31,
                "rabitq: logical dimension must be positive and permit padding in int");
-  RAFT_EXPECTS(state.encoder.padded_dim == detail::padded_dim(state.encoder.dim) &&
+  RAFT_EXPECTS(state.encoder.padded_dim == rotation::detail::padded_dim(state.encoder.dim) &&
                  state.rotator.padded_dim == state.encoder.padded_dim,
                "rabitq: encoder and rotator dimensions must match");
   if (state.encoder.params_quantizer.use_fast) {
@@ -208,30 +190,6 @@ void check_state(quantizer_view<const float> state)
 
 namespace detail {
 
-auto make_rotator(raft::resources const& res, params const& params, int64_t dim) -> rotator<float>
-{
-  RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
-               "rabitq::make_rotator: dim must be positive");
-  check_params(params);
-
-  rotator<float> rot{res};
-  rot.kind       = params.rotator;
-  rot.padded_dim = detail::padded_dim(dim);
-  RAFT_EXPECTS(rot.padded_dim < 65536, "rabitq: padded rotation width must be below 65536");
-
-  auto stream = raft::resource::get_cuda_stream(res);
-  if (rot.kind == rotator_kind::matmul) {
-    rot.rotation_matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(
-      res, rot.padded_dim, rot.padded_dim);
-    detail::init_state_matmul(res, params.seed, rot.rotation_matrix.view());
-  } else {
-    rot.flip_bits =
-      raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(rot.padded_dim));
-    detail::init_state_fht_kac(stream.get(), params.seed, rot.flip_bits.view());
-  }
-  return rot;
-}
-
 // RaBitQ needs no training data: `res` only supplies the stream, the workspace
 // memory resource and the device properties used by the scaling-factor
 // estimator below (and is unused when `params.use_fast` is false).
@@ -244,7 +202,7 @@ encoder make_encoder(raft::resources const& res, params const& params, int64_t d
   encoder q;
   q.params_quantizer = params;
   q.dim              = dim;
-  q.padded_dim       = detail::padded_dim(dim);
+  q.padded_dim       = rotation::detail::padded_dim(dim);
   RAFT_EXPECTS(q.padded_dim < 65536, "rabitq: padded rotation width must be below 65536");
   // RaBitQ is data-oblivious: the only thing to "learn" is the shared scaling
   // factor of the fast path, and it is estimated from random probe vectors.
@@ -268,7 +226,7 @@ auto make_quantizer(raft::resources const& res, params const& params, int64_t di
   -> quantizer<float>
 {
   quantizer<float> q{res};
-  q.rotator = detail::make_rotator(res, params, dim);
+  q.rotator = rotation::make_rotator(res, dim, params.rotator, params.seed);
   q.encoder = detail::make_encoder(res, params, dim);
   return q;
 }
@@ -311,7 +269,7 @@ void check_request(params const& p,
   check_params(p);
   RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
                "rabitq: logical dimension must be positive and permit padding in int");
-  const auto padded = detail::padded_dim(dim);
+  const auto padded = rotation::detail::padded_dim(dim);
   RAFT_EXPECTS(padded < 65536, "rabitq: padded rotation width must be below 65536");
   RAFT_EXPECTS(mode == factor_mode::distance || mode == factor_mode::reconstruction ||
                  mode == factor_mode::distance_and_reconstruction,
@@ -387,7 +345,8 @@ void quantize_into(
   check_request<CodeT>(
     state.encoder.params_quantizer, state.encoder.dim, input, mode, state.centroid, residual_input);
   const auto rows = input.extent(0), dim = state.encoder.dim, padded = state.encoder.padded_dim;
-  RAFT_EXPECTS(padded == detail::padded_dim(dim), "rabitq: encoder padded dimension is invalid");
+  RAFT_EXPECTS(padded == rotation::detail::padded_dim(dim),
+               "rabitq: encoder padded dimension is invalid");
   if (!residual_input || state.centroid) { check_state(state); }
   RAFT_EXPECTS(
     !state.encoder.params_quantizer.use_fast ||
@@ -629,33 +588,5 @@ template CUVS_EXPORT auto quantize_residuals<uint16_t>(
   quantizer_view<const float>,
   raft::device_matrix_view<const float, int64_t>,
   factor_mode) -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
-
-void rotate(raft::resources const& res,
-            rotator_view<const float> rotator,
-            raft::device_matrix_view<const float, int64_t, raft::row_major> in,
-            raft::device_matrix_view<float, int64_t, raft::row_major> out)
-{
-  check_rotator(rotator);
-  const int64_t n_rows = in.extent(0);
-  RAFT_EXPECTS(n_rows >= 0 && n_rows <= std::numeric_limits<int>::max(),
-               "rabitq::rotate: row count must fit in int");
-  RAFT_EXPECTS(out.extent(0) == n_rows, "rabitq::rotate: in and out must have the same row count");
-  RAFT_EXPECTS(in.extent(1) > 0 && in.extent(1) <= rotator.padded_dim,
-               "rabitq::rotate: input width must be in [1, rotator.padded_dim]");
-  RAFT_EXPECTS(out.extent(1) == rotator.padded_dim,
-               "rabitq::rotate: output width must equal rotator.padded_dim");
-  if (n_rows == 0) { return; }
-  const auto input_begin  = reinterpret_cast<uintptr_t>(in.data_handle());
-  const auto output_begin = reinterpret_cast<uintptr_t>(out.data_handle());
-  const auto input_bytes  = static_cast<uint64_t>(in.size()) * sizeof(float);
-  const auto output_bytes = static_cast<uint64_t>(out.size()) * sizeof(float);
-  const bool disjoint     = input_begin <= output_begin ? output_begin - input_begin >= input_bytes
-                                                        : input_begin - output_begin >= output_bytes;
-  RAFT_EXPECTS(disjoint || (input_begin == output_begin && in.extent(1) == rotator.padded_dim &&
-                            detail::supports_inplace_rotate(rotator)),
-               "rabitq::rotate: overlapping views require exact in-place, already-padded input and "
-               "rotator_kind::fht_kac");
-  detail::rotate(res, rotator, in, out);
-}
 
 }  // namespace cuvs::preprocessing::quantize::rabitq
