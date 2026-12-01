@@ -1015,7 +1015,7 @@ auto gpipnn_build_graph(raft::resources const& res,
   // standard one and is fine to use as is.
   RAFT_EXPECTS(stride == dim,
                "GPiPNN graph build requires contiguous dataset rows, but this dataset's rows are "
-               "padded to a stride of %zu for %zu columns. Pass a device_standard_dataset_view "
+               "padded to a stride of %zu for %zu columns. Pass a device_contiguous_dataset_view "
                "over a contiguous matrix rather than a padded dataset, or select a different "
                "CAGRA graph build algorithm.",
                static_cast<size_t>(stride),
@@ -1234,7 +1234,7 @@ auto build_from_host_matrix(raft::resources const& res,
   if (std::holds_alternative<cagra::graph_build_params::gpipnn_params>(knn_build_params)) {
     RAFT_FAIL(
       "GPiPNN graph build requires a device-resident dataset, but this one is host-resident. "
-      "Copy it to device and pass a device_standard_dataset_view, or select a different CAGRA "
+      "Copy it to device and pass a device_contiguous_dataset_view, or select a different CAGRA "
       "graph build algorithm. Host datasets can use IVF-PQ or NN-descent graph construction.");
   }
 

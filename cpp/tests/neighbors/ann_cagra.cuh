@@ -392,7 +392,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -618,7 +618,7 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -840,7 +840,7 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -1236,7 +1236,7 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -1502,7 +1502,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
