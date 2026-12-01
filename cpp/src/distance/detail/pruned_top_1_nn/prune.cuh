@@ -502,6 +502,7 @@ RAFT_KERNEL prune_kernel(const T* rows,
       }
       span_count = count;
     }
+    // All warps have consumed the previous chunk's pairs before decoding can overwrite them.
     __syncthreads();
 
     // Each warp decodes one row span at a time into the CTA's shared pair buffer.
@@ -544,8 +545,6 @@ RAFT_KERNEL prune_kernel(const T* rows,
                                          kept_distance[local_warp],
                                          kept_bound[local_warp]);
     }
-    // Finish consuming the decoded pairs before the next chunk reuses the shared buffers.
-    __syncthreads();
   }
 }
 
