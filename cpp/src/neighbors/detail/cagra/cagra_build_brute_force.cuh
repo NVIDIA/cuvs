@@ -38,12 +38,25 @@ inline size_t brute_force_host_chunk_size(
   // 5 lists are explicit allocations; the final 2 are a conservative allowance,
   // not an exact scratch requirement of the selection library.
   auto const result_bytes_per_row = 7 * top_k * (sizeof(int64_t) + sizeof(float));
-  // Bound the query tile by the whole dataset (up to the search limit of 1024),
-  // rather than the unknown chunk size. This may overestimate scratch, never underestimate it.
+  // Reserve intermediate top-k buffers and norms separately from the distance tile.
   auto const scratch_bytes_per_row =
     std::min(rows, size_t{1024}) * (sizeof(int64_t) + 2 * sizeof(float)) + 2 * sizeof(float);
   auto const bytes_per_row = data_bytes_per_row + result_bytes_per_row + scratch_bytes_per_row;
-  return std::min(rows, free_bytes / bytes_per_row);
+  // chooseTileSize can grow the query tile to the full chunk, requiring a complete
+  // chunk x chunk float distance tile in addition to the live buffers above.
+  size_t lower = 0;
+  size_t upper = std::min(rows, free_bytes / bytes_per_row);
+  while (lower < upper) {
+    auto const chunk           = lower + (upper - lower) / 2 + 1;
+    auto const remaining_bytes = free_bytes - chunk * bytes_per_row;
+    // Divide instead of forming chunk * chunk * sizeof(float), which may overflow.
+    if (chunk <= remaining_bytes / sizeof(float) / chunk) {
+      lower = chunk;
+    } else {
+      upper = chunk - 1;
+    }
+  }
+  return lower;
 }
 
 template <typename T, typename IdxT, typename Layout, typename Accessor>
