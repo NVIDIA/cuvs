@@ -1569,7 +1569,6 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/rotate.cu
     src/preprocessing/quantize/detail/rabitq/rescale_search.cu
     src/preprocessing/quantize/detail/rabitq/quantize.cu
-    src/preprocessing/quantize/detail/rabitq/pipeline.cu
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
     ${select_k_inst_files}

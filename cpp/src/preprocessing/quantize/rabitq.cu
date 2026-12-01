@@ -14,9 +14,11 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/host_mdspan.hpp>
+#include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/device_properties.hpp>
+#include <raft/matrix/linewise_op.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 
 #include <cuda_runtime.h>
@@ -374,7 +376,7 @@ void quantize_into(
       workspace,
       raft::make_extents<int64_t>(
         factors.has_value() || (!residual_input && state.centroid) ? padded : 0));
-    if (residual_input && factors) {
+    if (rotated_c.extent(0) != 0) {
       if (rotated_centroid) {
         raft::copy(rotated_c.data_handle(), rotated_centroid->data_handle(), padded, stream);
       } else if (state.centroid) {
@@ -397,30 +399,31 @@ void quantize_into(
         f = raft::make_device_matrix_view<float, int64_t>(
           factors->data_handle() + start * kNumFactors, count, kNumFactors);
       }
-      float* d = delta ? delta->data_handle() + start : nullptr;
-      float* v = vl ? vl->data_handle() + start : nullptr;
-      if (residual_input) {
-        detail::quantize_on_residuals(
-          stream.get(),
-          raft::make_device_matrix_view<const float, int64_t>(data, count, padded),
-          raft::make_const_mdspan(rotated_c.view()),
-          state.encoder,
-          out,
-          f,
-          d,
-          v);
-      } else {
-        detail::quantize_data(
+      float* d       = delta ? delta->data_handle() + start : nullptr;
+      float* v       = vl ? vl->data_handle() + start : nullptr;
+      auto residuals = raft::make_device_matrix_view<const float, int64_t>(
+        residual_input ? data : scratch.data_handle(), count, padded);
+      if (!residual_input) {
+        auto prepared =
+          raft::make_device_matrix_view<float, int64_t>(scratch.data_handle(), count, padded);
+        rotation::detail::rotate(
           res,
+          state.rotator,
           raft::make_device_matrix_view<const float, int64_t>(data, count, dim),
-          state,
-          out,
-          f,
-          raft::make_device_matrix_view<float, int64_t>(scratch.data_handle(), count, padded),
-          rotated_c.view(),
-          d,
-          v);
+          prepared);
+        if (state.centroid) {
+          raft::matrix::linewise_op<raft::Apply::ALONG_ROWS>(
+            res, residuals, prepared, raft::sub_op{}, raft::make_const_mdspan(rotated_c.view()));
+        }
       }
+      detail::quantize_on_residuals(stream.get(),
+                                    residuals,
+                                    raft::make_const_mdspan(rotated_c.view()),
+                                    state.encoder,
+                                    out,
+                                    f,
+                                    d,
+                                    v);
     });
   }
 }
