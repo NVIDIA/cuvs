@@ -40,7 +40,7 @@ namespace cuvs::distance::detail::pruned_nn {
 
 // Default filter prefix (d').
 constexpr uint32_t kPartialDim = 256;
-// FP16 staging pitch for float inputs, shared by all supported prefixes.
+// Staging pitch for converted inputs, shared by all supported prefixes.
 constexpr uint32_t kFilterCopyDim = kPartialDim;
 
 /** ADSampling's margin, the eps0 of adsampling_ratio. */
@@ -64,61 +64,32 @@ __host__ __device__ inline float adsampling_ratio(uint32_t i, uint32_t dim, floa
 }
 
 /**
- * Squared norm of each of n rows (row stride `stride`) over their first `cols` dims; a warp per
- * row. Not raft::linalg::rowNorm: raft's row reductions take whole contiguous rows (row length =
- * stride), and masking the other columns would still read them all. When copying, pack the first
- * `copy_cols` dims as FP16 and compute the norm from those rounded values.
+ * Squared norm over the first `cols` elements of each row, with one warp per row. The separate
+ * row stride lets the kernel read only the prefix of each vector.
  */
-template <typename T, typename Copy = std::nullptr_t>
-RAFT_KERNEL squared_norms_kernel(const T* __restrict__ rows,
-                                 int64_t n,
-                                 int64_t stride,
-                                 int64_t cols,
-                                 float* __restrict__ out,
-                                 Copy copy,
-                                 int64_t copy_cols)
+template <typename T>
+RAFT_KERNEL squared_norms_kernel(
+  const T* __restrict__ rows, int64_t n, int64_t stride, int64_t cols, float* __restrict__ out)
 {
   const int64_t row = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) / raft::warp_size();
   if (row >= n) { return; }
-  float s              = 0.f;
-  constexpr bool kCopy = !std::is_same_v<Copy, std::nullptr_t>;
-  for (int64_t j = threadIdx.x % raft::warp_size(); j < (kCopy ? copy_cols : cols);
-       j += raft::warp_size()) {
-    float v = static_cast<float>(rows[row * stride + j]);
-    if constexpr (kCopy) {
-      const half h              = static_cast<half>(v);
-      copy[row * copy_cols + j] = h;
-      v                         = __half2float(h);
-    }
-    if (j < cols) { s += v * v; }
+  float s = 0.f;
+  for (int64_t j = threadIdx.x % raft::warp_size(); j < cols; j += raft::warp_size()) {
+    const float v = static_cast<float>(rows[row * stride + j]);
+    s += v * v;
   }
   s = raft::warpReduce(s);
   if (threadIdx.x % raft::warp_size() == 0) { out[row] = s; }
 }
 
-template <typename T, typename Copy = std::nullptr_t>
-void squared_norms(const raft::resources& handle,
-                   const T* rows,
-                   int64_t n,
-                   int64_t stride,
-                   int64_t cols,
-                   float* out,
-                   Copy copy         = nullptr,
-                   int64_t copy_cols = 0)
+template <typename T>
+void squared_norms(
+  const raft::resources& handle, const T* rows, int64_t n, int64_t stride, int64_t cols, float* out)
 {
   constexpr uint32_t kThreads = 256;
   const auto blocks           = raft::ceildiv<int64_t>(n * raft::warp_size(), kThreads);
-  raft::launch_kernel(handle,
-                      blocks,
-                      kThreads,
-                      squared_norms_kernel<T, Copy>,
-                      rows,
-                      n,
-                      stride,
-                      cols,
-                      out,
-                      copy,
-                      copy_cols);
+  raft::launch_kernel(
+    handle, blocks, kThreads, squared_norms_kernel<T>, rows, n, stride, cols, out);
 }
 
 using packed_winner = long long;
@@ -134,16 +105,15 @@ __device__ __forceinline__ float winner_distance(packed_winner winner)
   return __uint_as_float(static_cast<uint32_t>(winner >> 32));
 }
 
-/** Each row's squared distance to its assigned centroid; optionally pack its filter dims as FP16.
- */
-template <bool Copy, typename T, typename C, typename Distance>
+/** Compute the distance to the assigned centroid and optionally stage the row prefix. */
+template <typename T, typename C, typename Distance, typename FilterT>
 RAFT_KERNEL distance_to_assigned_and_copy_kernel(const T* __restrict__ rows,
                                                  int64_t n,
                                                  const C* __restrict__ centroids,
                                                  int64_t dim,
                                                  const uint32_t* __restrict__ labels,
                                                  Distance* __restrict__ dist,
-                                                 half* __restrict__ filter_rows)
+                                                 FilterT* __restrict__ filter_rows)
 {
   const int64_t row = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) / raft::warp_size();
   if (row >= n) { return; }
@@ -154,8 +124,10 @@ RAFT_KERNEL distance_to_assigned_and_copy_kernel(const T* __restrict__ rows,
     const float value = static_cast<float>(row_data[j]);
     const float diff  = value - static_cast<float>(assigned_centroid[j]);
     distance += diff * diff;
-    if constexpr (Copy) {
-      if (j < kFilterCopyDim) { filter_rows[row * kFilterCopyDim + j] = static_cast<half>(value); }
+    if constexpr (!std::is_void_v<FilterT>) {
+      if (j < kFilterCopyDim) {
+        filter_rows[row * kFilterCopyDim + j] = static_cast<FilterT>(value);
+      }
     }
   }
   distance = raft::warpReduce(distance);
@@ -168,7 +140,7 @@ RAFT_KERNEL distance_to_assigned_and_copy_kernel(const T* __restrict__ rows,
   }
 }
 
-template <bool Copy = false, typename T, typename C, typename Distance>
+template <typename T, typename C, typename Distance, typename FilterT = void>
 void distance_to_assigned(const raft::resources& handle,
                           const T* rows,
                           int64_t n,
@@ -176,14 +148,14 @@ void distance_to_assigned(const raft::resources& handle,
                           int64_t dim,
                           const uint32_t* labels,
                           Distance* dist,
-                          half* filter_rows = nullptr)
+                          FilterT* filter_rows = nullptr)
 {
   constexpr uint32_t kThreads = 256;
   const auto blocks           = raft::ceildiv<int64_t>(n * raft::warp_size(), kThreads);
   raft::launch_kernel(handle,
                       blocks,
                       kThreads,
-                      distance_to_assigned_and_copy_kernel<Copy, T, C, Distance>,
+                      distance_to_assigned_and_copy_kernel<T, C, Distance, FilterT>,
                       rows,
                       n,
                       centroids,

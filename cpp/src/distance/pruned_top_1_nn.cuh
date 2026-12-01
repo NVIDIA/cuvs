@@ -42,12 +42,13 @@ inline auto filter_tile() -> std::optional<fused_filter_tile>
 }
 
 /** Byte offsets for the buffers reused by each row batch on the handle's stream. */
+template <typename DataT, typename FilterT>
 struct workspace_layout {
   std::size_t bitmap = 0, filter_rows = 0, offsets = 0, winners = 0, bounds = 0, scan = 0;
   std::size_t scan_bytes  = 0;
   std::size_t total_bytes = 0;
 
-  workspace_layout(int64_t m, bool copy_rows, int64_t row_batch_size)
+  workspace_layout(int64_t m, int64_t row_batch_size)
   {
     RAFT_EXPECTS(filter_tile().has_value(), "Pruned 1-NN needs the fused filter's cuTile kernel");
     RAFT_EXPECTS(row_batch_size > 0 &&
@@ -67,7 +68,9 @@ struct workspace_layout {
     bounds                   = take(batch_rows * sizeof(float));
     scan_bytes               = row_scan_workspace_size(batch_rows);
     scan                     = take(scan_bytes);
-    if (copy_rows) { filter_rows = take(batch_rows * kFilterCopyDim * sizeof(half)); }
+    if constexpr (!std::is_same_v<DataT, FilterT>) {
+      filter_rows = take(batch_rows * kFilterCopyDim * sizeof(FilterT));
+    }
   }
 };
 
@@ -84,11 +87,10 @@ inline bool is_pruned_top_1_nn_available(int64_t k)
 }
 
 /** The workspace pruned_top_1_nn needs for m rows at the given batch size. */
-template <typename DataT>
+template <typename DataT, typename FilterT = half>
 inline std::size_t pruned_top_1_nn_workspace_size(int64_t m, int64_t row_batch_size)
 {
-  return detail::pruned_nn::workspace_layout(m, !std::is_same_v<DataT, half>, row_batch_size)
-    .total_bytes;
+  return detail::pruned_nn::workspace_layout<DataT, FilterT>(m, row_batch_size).total_bytes;
 }
 
 /**
@@ -117,19 +119,22 @@ inline std::size_t pruned_top_1_nn_workspace_size(int64_t m, int64_t row_batch_s
  *                    optionally its squared distance (nearest_dist may be null)
  * @param x           [m, k] row-major
  * @param y           [n, k] row-major
- * @param y_fp16      [n, kFilterCopyDim]: y's first dims in FP16, for float; ignored for half
+ * @param filter_centroids [n, kFilterCopyDim] converted y prefixes, used when DataT differs
+ *                         from FilterT. Otherwise y supplies the full-width filter rows.
  * @param xn          [m] squared norms of the original x over the first PartialDim dims
  * @param yn          [n] squared norms of the FP16 filter centroids over the first PartialDim dims
  * @param row_batch_size rows per batch, matching workspace sizing
- * @param workspace   pruned_top_1_nn_workspace_size<DataT>(m, row_batch_size) bytes,
+ * @param workspace   pruned_top_1_nn_workspace_size<DataT, FilterT>(m, row_batch_size) bytes,
  *                    16-byte aligned
  */
-template <typename DataT, uint32_t PartialDim = detail::pruned_nn::kPartialDim>
+template <typename DataT,
+          uint32_t PartialDim = detail::pruned_nn::kPartialDim,
+          typename FilterT    = half>
 void pruned_top_1_nn(raft::resources const& handle,
                      Top1nnOutput<uint32_t, float> output,
                      const DataT* x,
                      const DataT* y,
-                     const half* y_fp16,
+                     const FilterT* filter_centroids,
                      const float* xn,
                      const float* yn,
                      int64_t m,
@@ -143,30 +148,26 @@ void pruned_top_1_nn(raft::resources const& handle,
                 "Pruned 1-NN supports float and half");
 #if CUVS_CUTILE_ENABLED
   using namespace detail::pruned_nn;
-  constexpr bool kHalf = std::is_same_v<DataT, half>;
+  constexpr bool kCopyRows = !std::is_same_v<DataT, FilterT>;
+  static_assert(std::is_same_v<FilterT, half>, "The fused filter currently requires FP16 inputs");
   static_assert(PartialDim > 0 && PartialDim <= kFilterCopyDim);
   RAFT_EXPECTS(is_pruned_top_1_nn_available(k),
                "Pruned 1-NN needs the fused filter's cuTile kernel and a positive tail after %u "
                "dims",
                kPartialDim);
   RAFT_EXPECTS(m > 0 && n > 0, "Pruned 1-NN needs rows in x and y");
-  RAFT_EXPECTS(kHalf || y_fp16 != nullptr,
-               "Pruned 1-NN on float needs an FP16 copy of y's first dims");
+  RAFT_EXPECTS(!kCopyRows || filter_centroids != nullptr,
+               "Pruned 1-NN needs converted centroid prefixes when staging rows");
   RAFT_EXPECTS(xn != nullptr && yn != nullptr, "Pruned 1-NN needs row and centroid norms");
   RAFT_EXPECTS(std::min(m, row_batch_size) <= kMaxPairRows,
                "Pruned 1-NN row batch is too large for packed pair IDs");
-  const workspace_layout layout(m, !kHalf, row_batch_size);
+  const workspace_layout<DataT, FilterT> layout(m, row_batch_size);
   RAFT_EXPECTS(workspace_bytes >= layout.total_bytes, "Pruned 1-NN's workspace is too small");
   auto* ws = static_cast<char*>(workspace);
 
-  // The filter reads FP16 rows: half data whole, float data's FP16 copies of its first dims
-  const int64_t filter_dim = kHalf ? k : kFilterCopyDim;
-  const half* y_filter     = nullptr;
-  if constexpr (kHalf) {
-    y_filter = y;
-  } else {
-    y_filter = y_fp16;
-  }
+  const int64_t filter_dim = kCopyRows ? kFilterCopyDim : k;
+  const FilterT* y_filter  = filter_centroids;
+  if constexpr (!kCopyRows) { y_filter = y; }
   auto* offsets = reinterpret_cast<uint32_t*>(ws + layout.offsets);
   auto* winners = reinterpret_cast<packed_winner*>(ws + layout.winners);
   auto* bounds  = reinterpret_cast<float*>(ws + layout.bounds);
@@ -176,15 +177,15 @@ void pruned_top_1_nn(raft::resources const& handle,
     const DataT* rows    = x + i * k;
     uint32_t* row_labels = output.nearest_idx + i;
     // Each row's bound: its distance to its current neighbor
-    const half* x_filter;
+    const FilterT* x_filter;
     const float* row_norms = xn + i;
-    if constexpr (kHalf) {
-      x_filter = rows;
-      distance_to_assigned(handle, rows, n_rows, y, k, row_labels, winners);
-    } else {
-      auto* batch_rows = reinterpret_cast<half*>(ws + layout.filter_rows);
-      distance_to_assigned<true>(handle, rows, n_rows, y, k, row_labels, winners, batch_rows);
+    if constexpr (kCopyRows) {
+      auto* batch_rows = reinterpret_cast<FilterT*>(ws + layout.filter_rows);
+      distance_to_assigned(handle, rows, n_rows, y, k, row_labels, winners, batch_rows);
       x_filter = batch_rows;
+    } else {
+      distance_to_assigned(handle, rows, n_rows, y, k, row_labels, winners);
+      x_filter = rows;
     }
     for (int64_t j = 0; j < n; j += kCentroidBatchSize) {
       const int64_t n_centroids = std::min<int64_t>(kCentroidBatchSize, n - j);

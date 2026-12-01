@@ -119,6 +119,9 @@ void predict(const raft::resources& handle,
  */
 template <typename T>
 class pruned_assignment {
+  using FilterT                   = half;
+  static constexpr bool kCopyRows = !std::is_same_v<T, FilterT>;
+
  public:
   pruned_assignment(const raft::resources& handle,
                     raft::device_matrix_view<const T, int64_t> X,
@@ -136,7 +139,7 @@ class pruned_assignment {
       n_rows_(X.extent(0)),
       dim_(X.extent(1)),
       n_clusters_(n_clusters),
-      filter_dim_(std::is_same_v<T, half> ? dim_ : pruned_nn::kFilterCopyDim),
+      filter_dim_(kCopyRows ? pruned_nn::kFilterCopyDim : dim_),
       row_norms_(raft::make_device_mdarray<float, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
@@ -145,7 +148,7 @@ class pruned_assignment {
         handle,
         raft::resource::get_workspace_resource_ref(handle),
         raft::make_extents<int64_t>(n_clusters))),
-      filter_centroids_(raft::make_device_mdarray<half, int64_t>(
+      filter_centroids_(raft::make_device_mdarray<FilterT, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
         raft::make_extents<int64_t>(n_clusters, filter_dim_))),
@@ -154,7 +157,7 @@ class pruned_assignment {
         handle,
         raft::resource::get_workspace_resource_ref(handle),
         raft::make_extents<int64_t>(
-          cuvs::distance::pruned_top_1_nn_workspace_size<T>(n_rows_, row_batch_size_))))
+          cuvs::distance::pruned_top_1_nn_workspace_size<T, FilterT>(n_rows_, row_batch_size_))))
   {
     // The input rows do not change between iterations, so cache their filter norms once.
     pruned_nn::squared_norms(
@@ -167,19 +170,24 @@ class pruned_assignment {
   void assign(raft::device_matrix_view<const float, int64_t> centroids,
               raft::device_vector_view<uint32_t, int64_t> labels)
   {
+    const auto* source = centroids.data_handle();
+    const auto dim     = dim_;
+    raft::linalg::map_offset(handle_, filter_centroids_.view(), [=] __device__(int64_t i) {
+      constexpr int64_t prefix = pruned_nn::kFilterCopyDim;
+      const auto offset        = kCopyRows ? (i / prefix) * dim + i % prefix : i;
+      return static_cast<FilterT>(source[offset]);
+    });
     pruned_nn::squared_norms(handle_,
-                             centroids.data_handle(),
-                             n_clusters_,
-                             dim_,
-                             pruned_nn::kPartialDim,
-                             centroid_norms_.data_handle(),
                              filter_centroids_.data_handle(),
-                             filter_dim_);
+                             n_clusters_,
+                             filter_dim_,
+                             pruned_nn::kPartialDim,
+                             centroid_norms_.data_handle());
     const T* kernel_centroids = nullptr;
-    if constexpr (std::is_same_v<T, half>) {
-      kernel_centroids = filter_centroids_.data_handle();
-    } else {
+    if constexpr (kCopyRows) {
       kernel_centroids = centroids.data_handle();
+    } else {
+      kernel_centroids = filter_centroids_.data_handle();
     }
     cuvs::distance::pruned_top_1_nn<T>(handle_,
                                        {labels.data_handle(), nullptr},
@@ -264,7 +272,7 @@ class pruned_assignment {
   raft::device_matrix_view<const T, int64_t> X_;
   int64_t n_rows_, dim_, n_clusters_, filter_dim_;
   raft::device_vector<float, int64_t> row_norms_, centroid_norms_;
-  raft::device_matrix<half, int64_t> filter_centroids_;
+  raft::device_matrix<FilterT, int64_t> filter_centroids_;
   int64_t row_batch_size_;
   raft::device_vector<char, int64_t> workspace_;
 };
