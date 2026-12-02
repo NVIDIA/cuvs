@@ -50,6 +50,10 @@
         {
           "query_type": "uint8_t",
           "query_abbrev": "u8"
+        },
+        {
+          "query_type": "int8_t",
+          "query_abbrev": "i8"
         }
       ]
     },

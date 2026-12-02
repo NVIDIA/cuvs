@@ -916,7 +916,7 @@ if(NOT BUILD_CPU_ONLY)
   )
   generate_jit_lto_kernels(
     jit_lto_files
-    NAME_FORMAT "cagra_dist_op_@metric_tag@"
+    NAME_FORMAT "cagra_dist_op_@metric_tag@_query_@query_abbrev@"
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/dist_op_matrix.json"
     KERNEL_INPUT_FILE
