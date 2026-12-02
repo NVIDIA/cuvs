@@ -33,6 +33,9 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   using CodebookTag        = CodebookTag_;
   using SampleFilterJitTag = SampleFilterJitTag_;
 
+  static constexpr bool byte_query = std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_i8> ||
+                                     std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_u8>;
+
   explicit CagraPlannerBase(std::string entrypoint, rtcx::launcher_jit_cache& jit_cache)
     : rtcx::algorithm_planner(std::move(entrypoint), jit_cache)
   {
@@ -202,14 +205,10 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
 
   void add_dist_op_device_function(cuvs::distance::DistanceType metric)
   {
-    // dist_op_matrix.json pairs tag_metric_hamming with uint8 query (tag_u8) only; L2/IP/L1 use
-    // float query (tag_f). A single switch over metric would still instantiate every case for each
-    // QueryTag, pulling in fragment types that have no fatbin (e.g. tag_u8 + L2).
-    if constexpr (std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_u8>) {
+    // Only Hamming has byte-query fragments. Other standard metrics use float queries.
+    if constexpr (byte_query) {
       if (metric != cuvs::distance::DistanceType::BitwiseHamming) {
-        RAFT_FAIL(
-          "CAGRA JIT uint8 query layout (tag_u8) only supports BitwiseHamming for dist_op "
-          "fragments");
+        RAFT_FAIL("CAGRA JIT byte queries only support BitwiseHamming metric");
       }
       this->add_static_fragment<fragment_tag_dist_op<QueryTag, DistanceTag, tag_metric_hamming>>();
     } else {
@@ -226,10 +225,7 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
             fragment_tag_dist_op<QueryTag, DistanceTag, tag_metric_inner_product>>();
           break;
         case cuvs::distance::DistanceType::BitwiseHamming:
-          // Matrix only emits hamming dist_op for tag_u8; float-query layout is not built.
-          RAFT_FAIL(
-            "CAGRA JIT BitwiseHamming dist_op is only registered for uint8_t data / tag_u8 query "
-            "layout");
+          RAFT_FAIL("CAGRA JIT BitwiseHamming is only registered for int8_t or uint8_t queries");
           break;
         case cuvs::distance::DistanceType::L1:
           this->add_static_fragment<fragment_tag_dist_op<QueryTag, DistanceTag, tag_metric_l1>>();
@@ -255,10 +251,8 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                                                                               NormT>>();
         });
     };
-    // tag_u8 is only used for BitwiseHamming query layout; cosine norm fragments are built for
-    // float query tag. Use if constexpr so we do not instantiate tag_norm_cosine with tag_u8
-    // (a runtime metric check would still pull in those template specializations).
-    if constexpr (std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_u8>) {
+    // Hamming uses raw bit string layout. Only float queries have cosine normalization fragments.
+    if constexpr (byte_query) {
       go.template operator()<tag_norm_noop>();
     } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
       go.template operator()<tag_norm_cosine>();
