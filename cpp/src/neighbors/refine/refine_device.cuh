@@ -23,6 +23,7 @@
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/matrix/init.cuh>
+#include <rmm/error.hpp>
 #include <type_traits>
 
 namespace cuvs::neighbors {
@@ -83,38 +84,48 @@ void refine_device(
                    ? (output_address - input_address) / sizeof(float) < size
                    : (input_address - output_address) / sizeof(float) < output_size;
         };
-        // Defer writes to aliased inputs until all blocks have finished reading them.
-        std::optional<rmm::device_uvector<float>> staged_distances;
-        if (overlaps_distances(dataset.data_handle(),
-                               static_cast<uint64_t>(dataset.extent(0)) * dim) ||
-            overlaps_distances(queries.data_handle(), static_cast<uint64_t>(n_queries) * dim)) {
-          staged_distances.emplace(output_size, stream, workspace);
-          output_distances = staged_distances->data();
-        }
+        const bool queries_overlap =
+          overlaps_distances(queries.data_handle(), static_cast<uint64_t>(n_queries) * dim);
         const auto model  = get_refine_device_model<idx_t>();
         const auto config = choose_refine_config(model, n_queries, dim, n_candidates, k);
-        direct_refine(config,
-                      model.grid_limit,
-                      dataset.data_handle(),
-                      queries.data_handle(),
-                      neighbor_candidates.data_handle(),
-                      static_cast<uint32_t>(n_queries),
-                      static_cast<int>(dim),
-                      static_cast<uint32_t>(n_candidates),
-                      k,
-                      metric == Metric::InnerProduct,
-                      indices.data_handle(),
-                      output_distances,
-                      stream,
-                      workspace);
-        if (staged_distances) {
-          RAFT_CUDA_TRY(cudaMemcpyAsync(distances.data_handle(),
-                                        output_distances,
-                                        output_size * sizeof(float),
-                                        cudaMemcpyDeviceToDevice,
-                                        stream.get()));
+        try {
+          // Defer writes to aliased inputs until all blocks have finished reading them.
+          std::optional<rmm::device_uvector<float>> staged_distances;
+          if (queries_overlap ||
+              overlaps_distances(dataset.data_handle(),
+                                 static_cast<uint64_t>(dataset.extent(0)) * dim)) {
+            staged_distances.emplace(output_size, stream, workspace);
+            output_distances = staged_distances->data();
+          }
+          direct_refine(config,
+                        model.grid_limit,
+                        dataset.data_handle(),
+                        queries.data_handle(),
+                        neighbor_candidates.data_handle(),
+                        static_cast<uint32_t>(n_queries),
+                        static_cast<int>(dim),
+                        static_cast<uint32_t>(n_candidates),
+                        k,
+                        metric == Metric::InnerProduct,
+                        indices.data_handle(),
+                        output_distances,
+                        stream,
+                        workspace);
+          if (staged_distances) {
+            RAFT_CUDA_TRY(cudaMemcpyAsync(distances.data_handle(),
+                                          output_distances,
+                                          output_size * sizeof(float),
+                                          cudaMemcpyDeviceToDevice,
+                                          stream.get()));
+          }
+          return;
+        } catch (const rmm::bad_alloc&) {
+          // Direct refinement reserves scratch before launching kernels. IVF-Flat stages
+          // candidates, but still reads queries while writing distances.
+          if (queries_overlap || k > raft::matrix::detail::select::warpsort::kMaxCapacity) {
+            throw;
+          }
         }
-        return;
       }
     }
   }

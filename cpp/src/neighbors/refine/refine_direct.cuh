@@ -299,6 +299,10 @@ auto get_refine_device_model()
 
   cudaDeviceProp props;
   RAFT_CUDA_TRY(cudaGetDeviceProperties(&props, device));
+  int clock_khz;
+  int memory_clock_khz;
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, device));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device));
   refine_device_model<IdxT> model{};
 
   const auto configs = refine_configs<IdxT>();
@@ -311,9 +315,9 @@ auto get_refine_device_model()
     &model.merge_blocks, merge_refine_runs<IdxT>, refine_merge_threads, 0));
   model.sms        = props.multiProcessorCount;
   model.grid_limit = props.maxGridSize[0];
-  model.core_hz    = std::max(1, props.clockRate) * 1000.0;
+  model.core_hz    = std::max(1, clock_khz) * 1000.0;
   model.memory_bytes_per_second =
-    std::max(1.0, props.memoryClockRate * 2000.0 * props.memoryBusWidth / 8);
+    std::max(1.0, memory_clock_khz * 2000.0 * props.memoryBusWidth / 8);
   models.emplace(device, model);
   return model;
 }

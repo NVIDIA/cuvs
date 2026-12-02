@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/refine.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/itertools.hpp>
 
@@ -251,7 +252,8 @@ TEST(DeviceRefine, DistancesOverlapInput)
   auto candidates           = raft::make_device_matrix<int64_t, int64_t>(handle, 2, 1);
   auto indices              = raft::make_device_matrix<int64_t, int64_t>(handle, 2, 1);
   const float rows[]        = {9, 2, 3};
-  const float queries[]     = {1, 3, 0};
+  const float queries[]     = {1, 4, 0};
+  const float expected[]    = {1, 4};
   const int64_t input_ids[] = {1, 1};
   const auto query_view =
     raft::make_device_matrix_view<const float, int64_t>(query_storage.data_handle(), 2, 1);
@@ -273,9 +275,49 @@ TEST(DeviceRefine, DistancesOverlapInput)
     raft::copy(actual_ids, indices.data_handle(), 2, stream);
     raft::resource::sync_stream(handle);
     for (int i = 0; i < 2; ++i) {
-      EXPECT_FLOAT_EQ(actual_scores[i], 1.0f);
+      EXPECT_FLOAT_EQ(actual_scores[i], expected[i]);
       EXPECT_EQ(actual_ids[i], 1);
     }
+  }
+}
+
+TEST(DeviceRefine, LimitedWorkspace)
+{
+  raft::resources handle;
+  raft::resource::set_workspace_to_global_resource(handle, 8 * 1024);
+  const auto stream       = raft::resource::get_cuda_stream(handle);
+  constexpr int64_t count = 1025;
+  constexpr int64_t dim   = 32;
+  constexpr int64_t k     = 256;
+  auto dataset            = raft::make_device_matrix<float, int64_t>(handle, count, dim);
+  auto queries            = raft::make_device_matrix<float, int64_t>(handle, 1, dim);
+  auto candidates         = raft::make_device_matrix<int64_t, int64_t>(handle, 1, count);
+  auto indices            = raft::make_device_matrix<int64_t, int64_t>(handle, 1, k);
+  auto distances          = raft::make_device_matrix<float, int64_t>(handle, 1, k);
+  std::vector<float> rows(count * dim, 0.0f);
+  std::vector<float> query(dim, 0.0f);
+  std::vector<int64_t> input_ids(count);
+  for (int64_t i = 0; i < count; ++i) {
+    rows[i * dim] = static_cast<float>(i);
+    input_ids[i]  = i;
+  }
+  raft::copy(dataset.data_handle(), rows.data(), rows.size(), stream);
+  raft::copy(queries.data_handle(), query.data(), query.size(), stream);
+  raft::copy(candidates.data_handle(), input_ids.data(), input_ids.size(), stream);
+  refine(handle,
+         raft::make_const_mdspan(dataset.view()),
+         raft::make_const_mdspan(queries.view()),
+         raft::make_const_mdspan(candidates.view()),
+         indices.view(),
+         distances.view());
+  std::vector<float> scores(k);
+  std::vector<int64_t> ids(k);
+  raft::copy(scores.data(), distances.data_handle(), k, stream);
+  raft::copy(ids.data(), indices.data_handle(), k, stream);
+  raft::resource::sync_stream(handle);
+  for (int64_t i = 0; i < k; ++i) {
+    EXPECT_EQ(ids[i], i);
+    EXPECT_FLOAT_EQ(scores[i], static_cast<float>(i * i));
   }
 }
 
