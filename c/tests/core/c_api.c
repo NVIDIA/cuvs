@@ -89,6 +89,25 @@ int main()
   cuvsError_t free_error_pinned = cuvsRMMHostFree(ptr3, 1024);
   if (free_error_pinned == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
+  // Pinned host pool: allocations come from the pool
+  error = cuvsRMMPinnedHostPoolEnable(4096);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  void* ptr4;
+  error = cuvsRMMHostAlloc(&ptr4, 1024);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  // A request larger than the pool fails instead of falling back to unpooled memory
+  void* ptr5;
+  error = cuvsRMMHostAlloc(&ptr5, 8192);
+  if (error != CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  error = cuvsRMMHostFree(ptr4, 1024);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  error = cuvsRMMPinnedHostPoolDisable();
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
   // Destroy resources
   error = cuvsResourcesDestroy(res);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
