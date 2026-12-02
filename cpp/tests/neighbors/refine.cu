@@ -210,6 +210,75 @@ TEST(DeviceRefine, MergesPartialTilesAtFullOutputWidth)
   }
 }
 
+TEST(DeviceRefine, InnerProductRecoversFromLaneOverflow)
+{
+  raft::resources handle;
+  const auto stream     = raft::resource::get_cuda_stream(handle);
+  auto dataset          = raft::make_device_matrix<float, int64_t>(handle, 2, 9);
+  auto queries          = raft::make_device_matrix<float, int64_t>(handle, 1, 9);
+  auto candidates       = raft::make_device_matrix<int64_t, int64_t>(handle, 1, 2);
+  auto indices          = raft::make_device_matrix<int64_t, int64_t>(handle, 1, 1);
+  auto distances        = raft::make_device_matrix<float, int64_t>(handle, 1, 1);
+  constexpr float large = 0x1p127f;
+  const float rows[]  = {large, -large, 0, 0, large, -large, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f};
+  const float query[] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+  const int64_t input_ids[] = {0, 1};
+  raft::copy(dataset.data_handle(), rows, 18, stream);
+  raft::copy(queries.data_handle(), query, 9, stream);
+  raft::copy(candidates.data_handle(), input_ids, 2, stream);
+  refine(handle,
+         raft::make_const_mdspan(dataset.view()),
+         raft::make_const_mdspan(queries.view()),
+         raft::make_const_mdspan(candidates.view()),
+         indices.view(),
+         distances.view(),
+         cuvs::distance::DistanceType::InnerProduct);
+  float score;
+  int64_t id;
+  raft::copy(&score, distances.data_handle(), 1, stream);
+  raft::copy(&id, indices.data_handle(), 1, stream);
+  raft::resource::sync_stream(handle);
+  EXPECT_EQ(id, 0);
+  EXPECT_FLOAT_EQ(score, 1.0f);
+}
+
+TEST(DeviceRefine, DistancesOverlapInput)
+{
+  raft::resources handle;
+  const auto stream         = raft::resource::get_cuda_stream(handle);
+  auto dataset              = raft::make_device_matrix<float, int64_t>(handle, 3, 1);
+  auto query_storage        = raft::make_device_vector<float, int64_t>(handle, 3);
+  auto candidates           = raft::make_device_matrix<int64_t, int64_t>(handle, 2, 1);
+  auto indices              = raft::make_device_matrix<int64_t, int64_t>(handle, 2, 1);
+  const float rows[]        = {9, 2, 3};
+  const float queries[]     = {1, 3, 0};
+  const int64_t input_ids[] = {1, 1};
+  const auto query_view =
+    raft::make_device_matrix_view<const float, int64_t>(query_storage.data_handle(), 2, 1);
+  raft::copy(candidates.data_handle(), input_ids, 2, stream);
+
+  for (auto* input : {dataset.data_handle(), query_storage.data_handle()}) {
+    raft::copy(dataset.data_handle(), rows, 3, stream);
+    raft::copy(query_storage.data_handle(), queries, 3, stream);
+    auto distances = raft::make_device_matrix_view<float, int64_t>(input + 1, 2, 1);
+    refine(handle,
+           raft::make_const_mdspan(dataset.view()),
+           query_view,
+           raft::make_const_mdspan(candidates.view()),
+           indices.view(),
+           distances);
+    float actual_scores[2];
+    int64_t actual_ids[2];
+    raft::copy(actual_scores, distances.data_handle(), 2, stream);
+    raft::copy(actual_ids, indices.data_handle(), 2, stream);
+    raft::resource::sync_stream(handle);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_FLOAT_EQ(actual_scores[i], 1.0f);
+      EXPECT_EQ(actual_ids[i], 1);
+    }
+  }
+}
+
 TEST(DeviceRefine, MissingCandidates)
 {
   raft::resources handle;

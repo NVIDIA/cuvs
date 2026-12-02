@@ -72,6 +72,25 @@ void refine_device(
                                   ? (output_begin - input_begin) / sizeof(idx_t) >= input_size
                                   : (input_begin - output_begin) / sizeof(idx_t) >= output_size;
       if (disjoint) {
+        const auto stream             = raft::resource::get_cuda_stream(handle);
+        const auto workspace          = raft::resource::get_workspace_resource_ref(handle);
+        auto* output_distances        = distances.data_handle();
+        const auto overlaps_distances = [&](const float* input, uint64_t size) {
+          if (size == 0) { return false; }
+          const auto input_address  = reinterpret_cast<uintptr_t>(input);
+          const auto output_address = reinterpret_cast<uintptr_t>(output_distances);
+          return input_address <= output_address
+                   ? (output_address - input_address) / sizeof(float) < size
+                   : (input_address - output_address) / sizeof(float) < output_size;
+        };
+        // Defer writes to aliased inputs until all blocks have finished reading them.
+        std::optional<rmm::device_uvector<float>> staged_distances;
+        if (overlaps_distances(dataset.data_handle(),
+                               static_cast<uint64_t>(dataset.extent(0)) * dim) ||
+            overlaps_distances(queries.data_handle(), static_cast<uint64_t>(n_queries) * dim)) {
+          staged_distances.emplace(output_size, stream, workspace);
+          output_distances = staged_distances->data();
+        }
         const auto model  = get_refine_device_model<idx_t>();
         const auto config = choose_refine_config(model, n_queries, dim, n_candidates, k);
         direct_refine(config,
@@ -85,9 +104,16 @@ void refine_device(
                       k,
                       metric == Metric::InnerProduct,
                       indices.data_handle(),
-                      distances.data_handle(),
-                      raft::resource::get_cuda_stream(handle),
-                      raft::resource::get_workspace_resource_ref(handle));
+                      output_distances,
+                      stream,
+                      workspace);
+        if (staged_distances) {
+          RAFT_CUDA_TRY(cudaMemcpyAsync(distances.data_handle(),
+                                        output_distances,
+                                        output_size * sizeof(float),
+                                        cudaMemcpyDeviceToDevice,
+                                        stream.get()));
+        }
         return;
       }
     }

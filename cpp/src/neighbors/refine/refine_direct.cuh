@@ -141,6 +141,14 @@ __global__ void direct_refine_kernel(const float* dataset,
       }
       // Negate inner products so both metrics use an ascending sort.
       if (lane == 0) {
+        if (inner_product && !isfinite(sum)) {
+          // A lane can overflow before terms in other lanes cancel it. Recompute in feature order.
+          double wide_sum = 0.0;
+          for (int d = 0; d < dim; ++d) {
+            wide_sum += static_cast<double>(query[d]) * static_cast<double>(row[d]);
+          }
+          sum = static_cast<float>(wide_sum);
+        }
         scratch.scores[c] =
           isnan(sum) ? CUDART_INF_F : (sum == 0.0f ? 0.0f : (inner_product ? -sum : sum));
       }
