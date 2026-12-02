@@ -376,10 +376,13 @@ TEST(DeviceRefine, LimitedWorkspace)
   constexpr int64_t dim   = 32;
   constexpr int64_t k     = 256;
   auto dataset            = raft::make_device_matrix<float, int64_t>(handle, count, dim);
-  auto queries            = raft::make_device_matrix<float, int64_t>(handle, 1, dim);
   auto candidates         = raft::make_device_matrix<int64_t, int64_t>(handle, 1, count);
   auto indices            = raft::make_device_matrix<int64_t, int64_t>(handle, 1, k);
   auto distances          = raft::make_device_matrix<float, int64_t>(handle, 1, k);
+  // The fallback writes 64-bit IDs after the scan has finished reading this query.
+  static_assert(dim * sizeof(float) <= k * sizeof(int64_t));
+  auto queries = raft::make_device_matrix_view<float, int64_t>(
+    reinterpret_cast<float*>(indices.data_handle()), 1, dim);
   std::vector<float> rows(count * dim, 0.0f);
   std::vector<float> query(dim, 0.0f);
   std::vector<int64_t> input_ids(count);
@@ -404,7 +407,7 @@ TEST(DeviceRefine, LimitedWorkspace)
   raft::resource::set_workspace_resource(handle, raft::mr::device_resource{workspace});
   refine(handle,
          raft::make_const_mdspan(dataset.view()),
-         raft::make_const_mdspan(queries.view()),
+         raft::make_const_mdspan(queries),
          raft::make_const_mdspan(candidates.view()),
          indices.view(),
          distances.view());

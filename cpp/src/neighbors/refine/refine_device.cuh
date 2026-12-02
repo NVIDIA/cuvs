@@ -119,10 +119,12 @@ void refine_device(
         }
         return;
       } catch (const rmm::bad_alloc&) {
-        // Direct refinement reserves scratch before launching kernels. IVF-Flat gathers
-        // candidate IDs and vectors up front, but still reads queries while writing outputs.
+        // Direct refinement reserves scratch before launching kernels. The IVF-Flat scan
+        // writes distances and 32-bit indices while reading queries. Wider indices are
+        // written during postprocessing, after the scan.
         if (k > raft::matrix::detail::select::warpsort::kMaxCapacity ||
-            overlaps(indices, queries) || overlaps(distances, queries)) {
+            (sizeof(idx_t) == sizeof(uint32_t) && overlaps(indices, queries)) ||
+            overlaps(distances, queries)) {
           throw;
         }
       }
