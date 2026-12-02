@@ -226,26 +226,6 @@ public interface CuVSProvider {
   }
 
   /**
-   * Computes per-index write offsets for a bitset-filtered merged dataset buffer.
-   *
-   * <p>See {@link CagraIndex#mergedDatasetOffsets(CagraIndex[], BitSet)} for the full contract.
-   * This is declared as a {@code default} method for the same binary-compatibility reason as
-   * {@link #mergeCagraIndexes(CagraIndex[], long, BitSet, CagraIndexParams)}; the default
-   * implementation throws {@link UnsupportedOperationException}.
-   *
-   * @param indexes Array of CAGRA indexes that will be merged
-   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
-   *               {@code indexes} order) survive; a set bit keeps the row
-   * @return Array of {@code indexes.length + 1} entries, as described in {@link
-   *         CagraIndex#mergedDatasetOffsets(CagraIndex[], BitSet)}
-   * @throws Throwable if an error occurs
-   */
-  default long[] cagraMergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) throws Throwable {
-    throw new UnsupportedOperationException(
-        "cagraMergedDatasetOffsets is not supported by " + getClass().getName());
-  }
-
-  /**
    * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a newly
    * allocated, owning padded dataset.
    *

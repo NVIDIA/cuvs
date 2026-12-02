@@ -1121,9 +1121,8 @@ public class CagraBuildAndSearchIT extends CuVSTestCase {
   }
 
   /**
-   * Same as {@link #testFilteredMerge()}, except the merged dataset and its offsets are built with
-   * {@link CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)} and {@link
-   * CagraIndex#mergedDatasetOffsets(CagraIndex[], BitSet)} instead of by hand.
+   * Same as {@link #testFilteredMerge()}, except the merged dataset is built with {@link
+   * CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)} instead of by hand.
    */
   @Test
   public void testConcatenateAndFilterDatasetsMerge() throws Throwable {
@@ -1195,11 +1194,6 @@ public class CagraBuildAndSearchIT extends CuVSTestCase {
         assertEquals("Input index sizes", 3, index2.size());
 
         CagraIndex[] indexes = new CagraIndex[] {index1, index2};
-
-        long[] filteredOffsets = CagraIndex.mergedDatasetOffsets(indexes, rowFilter);
-        assertEquals(3, filteredOffsets.length);
-        assertEquals(0L, filteredOffsets[0]);
-        assertEquals(rowFilter.cardinality(), filteredOffsets[2]);
 
         try (var filteredDataset = CagraIndex.concatenateAndFilterDatasets(indexes, rowFilter)) {
           try (CagraIndex mergedIndex =

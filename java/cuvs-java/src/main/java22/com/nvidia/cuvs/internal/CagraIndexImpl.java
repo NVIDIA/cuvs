@@ -11,6 +11,7 @@ import static com.nvidia.cuvs.internal.common.LinkerHelper.C_FLOAT_BYTE_SIZE;
 import static com.nvidia.cuvs.internal.common.LinkerHelper.C_INT;
 import static com.nvidia.cuvs.internal.common.LinkerHelper.C_INT_BYTE_SIZE;
 import static com.nvidia.cuvs.internal.common.Util.CudaMemcpyKind.DEVICE_TO_HOST;
+import static com.nvidia.cuvs.internal.common.Util.CudaMemcpyKind.HOST_TO_DEVICE;
 import static com.nvidia.cuvs.internal.common.Util.buildMemorySegment;
 import static com.nvidia.cuvs.internal.common.Util.checkCuVSError;
 import static com.nvidia.cuvs.internal.common.Util.prepareTensor;
@@ -19,6 +20,7 @@ import static com.nvidia.cuvs.internal.panama.headers_h.*;
 import com.nvidia.cuvs.*;
 import com.nvidia.cuvs.CagraIndexParams.CagraGraphBuildAlgo;
 import com.nvidia.cuvs.internal.common.CloseableHandle;
+import com.nvidia.cuvs.internal.common.CloseableRMMAllocation;
 import com.nvidia.cuvs.internal.common.CompositeCloseableHandle;
 import com.nvidia.cuvs.internal.common.OmpThreadScope;
 import com.nvidia.cuvs.internal.common.Prefilters;
@@ -1251,41 +1253,6 @@ public class CagraIndexImpl implements CagraIndex {
   }
 
   /**
-   * Computes per-index write offsets for a bitset-filtered merged dataset buffer. See {@link
-   * CagraIndex#mergedDatasetOffsets(CagraIndex[], BitSet)}.
-   */
-  public static long[] mergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) {
-    CuVSResources resources = requireSameResources(indexes);
-    try (var localArena = Arena.ofConfined();
-        var resourcesAccessor = resources.access()) {
-      var cuvsRes = resourcesAccessor.handle();
-      var datasetHandles = new ArrayList<MemorySegment>(indexes.length);
-      try {
-        MemorySegment datasetsSegment = buildDatasetsSegment(localArena, indexes, datasetHandles);
-
-        SequenceLayout offsetsLayout = MemoryLayout.sequenceLayout(indexes.length + 1, int64_t);
-        MemorySegment offsetsOut = localArena.allocate(offsetsLayout);
-
-        try (var nativeFilter =
-            uploadBitsetFilter(cuvsRes, localArena, filter, totalRows(indexes))) {
-          checkCuVSError(
-              cuvsMergedDatasetOffsets(
-                  cuvsRes, datasetsSegment, indexes.length, nativeFilter.segment, offsetsOut),
-              "cuvsMergedDatasetOffsets");
-        }
-
-        long[] offsets = new long[indexes.length + 1];
-        MemorySegment.copy(offsetsOut, int64_t, 0, offsets, 0, offsets.length);
-        return offsets;
-      } finally {
-        for (MemorySegment ds : datasetHandles) {
-          checkCuVSError(cuvsDatasetDestroy(ds), "cuvsDatasetDestroy");
-        }
-      }
-    }
-  }
-
-  /**
    * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a newly
    * allocated, owning padded dataset. See {@link CagraIndex#concatenateDatasets(CagraIndex[])}.
    */
@@ -1368,8 +1335,7 @@ public class CagraIndexImpl implements CagraIndex {
   /**
    * Gets a non-owning {@code cuvsDataset_t} handle for each index via
    * {@code cuvsCagraIndexGetDatasetHandle}, stores them in {@code datasetsOut}, and returns a
-   * native array of those handles suitable for passing to {@code cuvsMergedDatasetOffsets}
-   * or {@code cuvsConcatenateDatasets}. The caller is responsible for destroying every handle
+   * native array of those handles suitable for passing to {@code cuvsConcatenateDatasets}. The caller is responsible for destroying every handle
    * in {@code datasetsOut} (via {@code cuvsDatasetDestroy}) when the call is complete.
    */
   private static MemorySegment buildDatasetsSegment(

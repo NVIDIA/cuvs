@@ -658,34 +658,6 @@ for the resulting index's lifetime.
 | --- | --- | --- |
 | `index` | `cuvs.cagra.Index` |  |
 
-## merged_dataset_offsets
-
-`@auto_sync_resources`
-
-```python
-def merged_dataset_offsets(indices, filter=None, resources=None)
-```
-
-Compute per-index starting row offsets for use with ``concatenate_datasets``.
-
-Only needed when calling ``concatenate_datasets`` with a bitset ``filter``
-to build the merged dataset, so the filtered row counts are accounted for
-correctly.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `indices` | `list[Index]` | Input CAGRA indices. |
-| `filter` | `Optional cuvs.neighbors.filters.Prefilter` | Bitset filter applied during dataset concatenation. (default None) |
-| `resources` | `cuvs.common.Resources, optional` |  |
-
-**Returns**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `offsets` | `numpy.ndarray of dtype int64, shape (len(indices) + 1,)` |  |
-
 ## save
 
 `@auto_sync_resources`

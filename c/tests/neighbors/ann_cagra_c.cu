@@ -1354,9 +1354,9 @@ TEST(CagraC, ConcatenateDatasetsMergeSearch)
     EXPECT_NEAR(distance_host, 0.0f, 1e-6);
   }
 
-  // --- Filtered: cuvsConcatenateDatasets() + cuvsMergedDatasetOffsets()
-  // together build the merged buffer and its offsets, dropping global row 6 (the query's own
-  // exact match) so the merged index must fall back to a different nearest neighbor. ---
+  // --- Filtered: cuvsConcatenateDatasets() builds the merged buffer, dropping global row 6 (the
+  // query's own exact match) so the merged index must fall back to a different nearest
+  // neighbor. ---
   rmm::device_uvector<uint32_t> removed_d(1, stream);
   // Bitset semantics: a SET bit means the row survives. Set bits 0-5, clear bit 6, so only
   // global row 6 (the query's own exact match) is removed.
@@ -1377,13 +1377,6 @@ TEST(CagraC, ConcatenateDatasetsMergeSearch)
   cuvsFilter bitset_filter;
   bitset_filter.type = BITSET;
   bitset_filter.addr = (uintptr_t)&removed_tensor;
-
-  int64_t filtered_offsets[3];
-  ASSERT_EQ(
-    cuvsMergedDatasetOffsets(res, dataset_array, 2, bitset_filter, filtered_offsets),
-    CUVS_SUCCESS);
-  EXPECT_EQ(filtered_offsets[0], 0);
-  EXPECT_EQ(filtered_offsets[2], 6);  // 7 rows minus the 1 removed
 
   cuvsDataset_t filtered_dataset;
   ASSERT_EQ(

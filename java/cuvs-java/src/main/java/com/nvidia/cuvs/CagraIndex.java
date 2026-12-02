@@ -444,28 +444,6 @@ public interface CagraIndex extends AutoCloseable {
   }
 
   /**
-   * Computes per-index write offsets for a bitset-filtered merged dataset buffer.
-   *
-   * <p>This is only needed when building a filtered {@code mergedDataset} by hand via
-   * {@link #concatenateAndFilterDatasets(CagraIndex[], BitSet)}: the number of surviving rows per
-   * index cannot be derived any other way. The returned offsets are for use with
-   * {@link #concatenateAndFilterDatasets} only; the {@link #merge} API no longer requires them.
-   *
-   * @param indexes Array of CAGRA indexes that will be merged
-   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
-   *               {@code indexes} order) survive; a set bit keeps the row
-   * @return Array of {@code indexes.length + 1} entries; entry {@code i} is the row at which
-   *         {@code indexes[i]}'s surviving rows start in the merged buffer, and the last entry is
-   *         the merged buffer's total row count
-   * @throws Throwable if an error occurs
-   */
-  static long[] mergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) throws Throwable {
-    validateIndexes(indexes);
-    Objects.requireNonNull(filter);
-    return CuVSProvider.provider().cagraMergedDatasetOffsets(indexes, filter);
-  }
-
-  /**
    * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a
    * freshly allocated, owning padded dataset, for use as {@code mergedDataset} in
    * {@link #merge(CagraIndex[], PaddedDataset)}.

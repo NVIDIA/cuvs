@@ -38,10 +38,10 @@ pub use crate::neighbors::filters::{Bitset, Filter};
 
 _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:24`_
 
-## index::\{DeserializedIndex, Index, merged_dataset_offsets\}
+## index::\{DeserializedIndex, Index\}
 
 ```rust
-pub use index::{DeserializedIndex, Index, merged_dataset_offsets};
+pub use index::{DeserializedIndex, Index};
 ```
 
 _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:25`_

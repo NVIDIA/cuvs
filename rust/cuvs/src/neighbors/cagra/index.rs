@@ -439,59 +439,6 @@ impl DeserializedIndex<Dataset> {
     }
 }
 
-/// Computes per-index row offsets within a to-be-built merge buffer.
-///
-/// `cuvsCagraMerge`/`Index::merge` require the caller to have already
-/// concatenated every input index's dataset (in `indices` order, applying
-/// `filter` if any) into a single buffer, and to know each index's starting
-/// row within it. For an unfiltered merge those offsets are just the
-/// cumulative row counts of `indices`, so this function is unnecessary. For a
-/// bitset `filter`, the number of surviving rows per index cannot be derived
-/// any other way, so call this first.
-///
-/// Returns a `Vec` of `indices.len() + 1` entries: entry `i` is the row at
-/// which `indices[i]`'s surviving rows must start in the merged buffer; the
-/// last entry is the total row count of the merged buffer.
-pub fn merged_dataset_offsets(
-    res: &Resources,
-    indices: &[&Index<'_>],
-    filter: Option<&Filter<'_, Bitset>>,
-) -> Result<Vec<i64>> {
-    let mut datasets: Vec<ffi::cuvsDataset_t> = Vec::with_capacity(indices.len());
-    for index in indices {
-        let mut ds: ffi::cuvsDataset_t = std::ptr::null_mut();
-        if let Err(e) =
-            check_cuvs(unsafe { ffi::cuvsCagraIndexGetDatasetHandle(index.handle.raw(), &mut ds) })
-        {
-            for d in &datasets {
-                unsafe { ffi::cuvsDatasetDestroy(*d) };
-            }
-            return Err(CagraError::Library(e));
-        }
-        datasets.push(ds);
-    }
-
-    let mut offsets = vec![0i64; indices.len() + 1];
-    let result = with_filter(filter, |c_filter| {
-        check_cuvs(unsafe {
-            ffi::cuvsMergedDatasetOffsets(
-                res.handle(),
-                datasets.as_mut_ptr(),
-                datasets.len(),
-                c_filter,
-                offsets.as_mut_ptr(),
-            )
-        })
-    });
-
-    for d in &datasets {
-        unsafe { ffi::cuvsDatasetDestroy(*d) };
-    }
-    result?;
-
-    Ok(offsets)
-}
-
 fn search_impl(
     handle: &IndexHandle,
     res: &Resources,
@@ -992,52 +939,5 @@ mod tests {
         .expect("merge_with_params failed");
 
         search_and_verify_self_neighbors(&res, &merged_index, &merged_host, 4, 10);
-    }
-
-    #[test]
-    fn merged_dataset_offsets_without_filter_is_cumulative_sizes() {
-        let res = Resources::new().unwrap();
-        let build_params = IndexParams::builder().build().unwrap();
-
-        let n1 = N_DATAPOINTS;
-        let n2 = N_DATAPOINTS;
-        let dataset_a =
-            ndarray::Array::<f32, _>::random((n1, N_FEATURES), Uniform::new(0., 1.0).unwrap());
-        let dataset_b =
-            ndarray::Array::<f32, _>::random((n2, N_FEATURES), Uniform::new(0., 1.0).unwrap());
-        let device_a = DeviceTensor::from_host(&res, &dataset_a).unwrap();
-        let device_b = DeviceTensor::from_host(&res, &dataset_b).unwrap();
-
-        let index_a = Index::build(&res, &build_params, &device_a).unwrap();
-        let index_b = Index::build(&res, &build_params, &device_b).unwrap();
-
-        let offsets = merged_dataset_offsets(&res, &[&index_a, &index_b], None).unwrap();
-        assert_eq!(offsets, vec![0, n1 as i64, (n1 + n2) as i64]);
-    }
-
-    #[test]
-    fn merged_dataset_offsets_reflects_bitset_filter() {
-        let res = Resources::new().unwrap();
-        let build_params = IndexParams::builder().build().unwrap();
-
-        let n_datapoints = N_DATAPOINTS;
-        let dataset = ndarray::Array::<f32, _>::random(
-            (n_datapoints, N_FEATURES),
-            Uniform::new(0., 1.0).unwrap(),
-        );
-        let dataset_device = DeviceTensor::from_host(&res, &dataset).unwrap();
-        let index = Index::build(&res, &build_params, &dataset_device).unwrap();
-
-        // Keep only the first half of the rows.
-        let n_words = n_datapoints.div_ceil(32);
-        let mut bitset_host = ndarray::Array::<u32, _>::zeros(ndarray::Ix1(n_words));
-        for i in 0..n_datapoints / 2 {
-            bitset_host[i / 32] |= 1u32 << (i % 32);
-        }
-        let bitset = DeviceTensor::from_host(&res, &bitset_host).unwrap();
-        let filter = Filter::<Bitset>::new(&bitset).unwrap();
-
-        let offsets = merged_dataset_offsets(&res, &[&index], Some(&filter)).unwrap();
-        assert_eq!(offsets, vec![0, (n_datapoints / 2) as i64]);
     }
 }

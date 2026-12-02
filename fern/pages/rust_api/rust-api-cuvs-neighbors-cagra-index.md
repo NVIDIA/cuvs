@@ -373,29 +373,3 @@ Search a padded deserialized index with a row-level bitset filter.
 _Source: `rust/cuvs/src/neighbors/cagra/index.rs:398`_
 
 _Source: `rust/cuvs/src/neighbors/cagra/index.rs:58`_
-
-## merged_dataset_offsets
-
-```rust
-pub fn merged_dataset_offsets(
-res: &Resources,
-indices: &[&Index<'_>],
-filter: Option<&Filter<'_, Bitset>>,
-) -> Result<Vec<i64>>
-```
-
-Computes per-index row offsets within a to-be-built merge buffer.
-
-`cuvsCagraMerge`/`Index::merge` require the caller to have already
-concatenated every input index's dataset (in `indices` order, applying
-`filter` if any) into a single buffer, and to know each index's starting
-row within it. For an unfiltered merge those offsets are just the
-cumulative row counts of `indices`, so this function is unnecessary. For a
-bitset `filter`, the number of surviving rows per index cannot be derived
-any other way, so call this first.
-
-Returns a `Vec` of `indices.len() + 1` entries: entry `i` is the row at
-which `indices[i]`'s surviving rows must start in the merged buffer; the
-last entry is the total row count of the merged buffer.
-
-_Source: `rust/cuvs/src/neighbors/cagra/index.rs:455`_

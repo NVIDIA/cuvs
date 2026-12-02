@@ -3507,29 +3507,6 @@ struct merge_params {
   uint32_t leaf_degree   = 4;
 };
 
-/** @brief Compute per-index write offsets for a filtered merged dataset buffer.
- *
- * When calling `concatenate_datasets()` with a bitset `row_filter`, the number of surviving rows
- * per index cannot be derived from the index sizes alone. Use this helper to compute the starting
- * row offset of each index's surviving rows in the concatenated buffer.
- *
- * For `row_filter = none_sample_filter{}`, the offsets are just the cumulative `index->size()`
- * values and this function is not needed.
- *
- * @param[in] res RAFT resources.
- * @param[in] datasets Dataset views from the indices to be concatenated.
- * @param[in] row_filter Row filter to be applied. Only `none_sample_filter` and `bitset_filter`
- * are supported.
- * @return A vector of `datasets.size() + 1` offsets: entry `i` is the row at which
- * `datasets[i]`'s surviving rows start in the concatenated buffer; the last entry is the total
- * surviving row count.
- */
-template <cuvs::neighbors::ann_dataset_view DatasetViewT>
-auto merged_dataset_offsets(raft::resources const& res,
-                            std::vector<DatasetViewT> const& datasets,
-                            const cuvs::neighbors::filtering::base_filter& row_filter)
-  -> std::vector<int64_t>;
-
 /** @brief Merge multiple physical CAGRA indices into one.
  *
  * The caller is responsible for concatenating every input index's dataset into a single
@@ -3578,19 +3555,61 @@ auto merged_dataset_offsets(raft::resources const& res,
  * (one row per vector, same dimension and stride as the input datasets).
  * @return The merged physical CAGRA index.
  */
-template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
-           std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,
-           DatasetViewT merged_dataset) -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>;
+           std::vector<cuvs::neighbors::cagra::device_padded_index<float, uint32_t>*>& indices,
+           cuvs::neighbors::device_padded_dataset_view<float, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_padded_index<float, uint32_t>;
 
-template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
-           std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,
-           DatasetViewT merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params)
-  -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>;
+           std::vector<cuvs::neighbors::cagra::device_standard_index<float, uint32_t>*>& indices,
+           cuvs::neighbors::device_standard_dataset_view<float, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_standard_index<float, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_padded_index<half, uint32_t>*>& indices,
+           cuvs::neighbors::device_padded_dataset_view<half, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_padded_index<half, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_standard_index<half, uint32_t>*>& indices,
+           cuvs::neighbors::device_standard_dataset_view<half, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_standard_index<half, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>*>& indices,
+           cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>*>& indices,
+           cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>*>& indices,
+           cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>;
+
+auto merge(raft::resources const& res,
+           const cuvs::neighbors::cagra::index_params& params,
+           std::vector<cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>*>& indices,
+           cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> merged_dataset,
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
+  -> cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>;
 
 /**
  * @}
@@ -5165,8 +5184,7 @@ namespace neighbors {
  * parameter controls the layout of the result (default: `device_padded_dataset`, CAGRA-padded).
  * Pass `device_standard_dataset` to produce a standard (contiguous row-major) output. The input
  * view type and the chosen output type must share the same row stride. Convenience helper for the
- * CAGRA `merge()` workflow; call `cagra::merged_dataset_offsets()` with the same `row_filter` to
- * get the matching offsets.
+ * CAGRA `merge()` workflow.
  *
  * @param[in] res RAFT resources.
  * @param[in] datasets Dataset views to concatenate, in the order they will appear in the merged

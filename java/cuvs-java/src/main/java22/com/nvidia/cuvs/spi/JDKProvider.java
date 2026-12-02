@@ -329,11 +329,6 @@ final class JDKProvider implements CuVSProvider {
   }
 
   @Override
-  public long[] cagraMergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) {
-    return CagraIndexImpl.mergedDatasetOffsets(indexes, filter);
-  }
-
-  @Override
   public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) {
     return CagraIndexImpl.concatenateDatasets(indexes);
   }

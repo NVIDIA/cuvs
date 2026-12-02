@@ -225,12 +225,6 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
     cuvsError_t cuvsCagraMergeParamsCreate(cuvsCagraMergeParams_t* params)
     cuvsError_t cuvsCagraMergeParamsDestroy(cuvsCagraMergeParams_t params)
 
-    cuvsError_t cuvsMergedDatasetOffsets(cuvsResources_t res,
-                                              cuvsDataset_t* datasets,
-                                              size_t num_datasets,
-                                              cuvsFilter filter,
-                                              int64_t* offsets)
-
     cuvsError_t cuvsCagraMerge_v2(cuvsResources_t res,
                                   cuvsCagraIndexParams_t params,
                                   cuvsCagraIndex_t* indices,

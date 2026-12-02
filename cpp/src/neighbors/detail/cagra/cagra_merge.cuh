@@ -39,85 +39,6 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
-/** Per-dataset write offsets into a merged dataset buffer, length `datasets.size() + 1`. Entry
- *  `i` is the row at which caller-concatenated data for `datasets[i]` must start. For
- *  `row_filter = none_sample_filter`, offsets are just the cumulative sizes of `datasets` --
- *  callers can compute those directly and do not need this function. For a bitset `row_filter`,
- *  the per-dataset surviving row counts are found by copying the filter's bitset words to host
- *  and counting set bits in each dataset's row range — O(total_rows/32) host memory vs O(surviving)
- *  for CSR materialization. */
-template <cuvs::neighbors::ann_dataset_view DatasetViewT>
-std::vector<int64_t> merged_dataset_offsets(
-  raft::resources const& handle,
-  std::vector<DatasetViewT> const& datasets,
-  cuvs::neighbors::filtering::base_filter const& row_filter)
-{
-  std::vector<int64_t> offsets;
-  offsets.reserve(datasets.size() + 1);
-  offsets.push_back(0);
-  for (auto const& ds : datasets) {
-    offsets.push_back(offsets.back() + static_cast<int64_t>(ds.n_rows()));
-  }
-
-  if (row_filter.get_filter_type() == cuvs::neighbors::filtering::FilterType::None) {
-    return offsets;
-  }
-  RAFT_EXPECTS(row_filter.get_filter_type() == cuvs::neighbors::filtering::FilterType::Bitset,
-               "Only none and bitset filters are supported by cagra::merged_dataset_offsets");
-
-  auto const& actual_filter =
-    dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>&>(row_filter);
-  auto const bv = actual_filter.view();
-
-  // Copy bitset words to host — O(total_rows/32) bytes vs O(surviving_rows*4) for CSR.
-  auto const n_words = static_cast<int64_t>(bv.n_elements());
-  std::vector<uint32_t> words_h(static_cast<std::size_t>(n_words));
-  raft::copy(words_h.data(), bv.data(), n_words, raft::resource::get_cuda_stream(handle));
-  raft::resource::sync_stream(handle);
-
-  // Build cumulative popcount prefix: prefix[i] = set bits in words [0, i).
-  std::vector<int64_t> prefix(static_cast<std::size_t>(n_words + 1), int64_t{0});
-  for (int64_t w = 0; w < n_words; ++w) {
-    prefix[w + 1] = prefix[w] + std::popcount(words_h[w]);
-  }
-
-  // For bit position b, count set bits in [0, b) using the prefix array plus a partial-word mask.
-  auto count_before = [&](int64_t b) -> int64_t {
-    int64_t w = b / 32;
-    int64_t r = b % 32;
-    int64_t c = prefix[w];
-    if (r > 0) { c += std::popcount(words_h[w] & ((uint32_t{1} << r) - 1)); }
-    return c;
-  };
-
-  std::vector<int64_t> filtered_offsets;
-  filtered_offsets.reserve(offsets.size());
-  for (int64_t boundary : offsets) {
-    filtered_offsets.push_back(count_before(boundary));
-  }
-  return filtered_offsets;
-}
-
-/** Validate that `offsets` is a well-formed length-`indices.size() + 1` boundary vector ending at
- *  `final_rows`: starts at 0, non-decreasing, and the caller-supplied row counts stay in range. */
-inline void validate_merge_offsets(std::vector<int64_t> const& offsets,
-                                   std::size_t num_indices,
-                                   int64_t final_rows)
-{
-  RAFT_EXPECTS(offsets.size() == num_indices + 1,
-               "offsets must have indices.size() + 1 (%zu) entries, got %zu",
-               num_indices + 1,
-               offsets.size());
-  RAFT_EXPECTS(offsets.front() == 0, "offsets[0] must be 0");
-  for (std::size_t i = 0; i + 1 < offsets.size(); ++i) {
-    RAFT_EXPECTS(offsets[i] <= offsets[i + 1], "offsets must be non-decreasing");
-  }
-  RAFT_EXPECTS(offsets.back() == final_rows,
-               "offsets.back() (%ld) must equal merged_dataset's row count (%ld)",
-               long(offsets.back()),
-               long(final_rows));
-}
-
 /** Validate a vector of dataset views for concatenation: every view must be non-empty and share
  *  the same dimension and row stride. Returns that shared (dim, stride). */
 template <cuvs::neighbors::ann_dataset_view DatasetViewT>
@@ -171,8 +92,7 @@ void copy_datasets_into(raft::resources const& handle,
 
 /** Concatenate `datasets` (in order) into a freshly allocated, CAGRA-padded, owning device
  *  dataset, optionally retaining only the rows selected by `row_filter`. Convenience helper for
- *  building `merge()`'s `merged_dataset` argument; call `merged_dataset_offsets()` with the same
- *  `row_filter` to get the matching `offsets`.
+ *  building `merge()`'s `merged_dataset` argument.
  *
  *  When `row_filter` is `none_sample_filter`, all rows are copied. When it is a bitset filter,
  *  only surviving rows are gathered (peak device memory is the output buffer sized to the
@@ -649,19 +569,6 @@ auto merge(raft::resources const& handle,
 
   return merge_fastener<T, IdxT, DatasetViewT>(
     handle, params, merge_params, indices, merged_dataset, preflight);
-}
-
-/** AUTO-algorithm convenience overload matching the base `merge` signature. */
-template <class T, class IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
-auto merge(raft::resources const& handle,
-           cagra::index_params const& params,
-           std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,
-           DatasetViewT merged_dataset) -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>
-{
-  // Fully qualified: an unqualified call also finds cuvs::neighbors::cagra::merge via ADL on the
-  // index arguments, which is ambiguous with this overload.
-  return cuvs::neighbors::cagra::detail::merge<T, IdxT, DatasetViewT>(
-    handle, params, indices, merged_dataset, cagra::merge_params{});
 }
 
 }  // namespace cuvs::neighbors::cagra::detail

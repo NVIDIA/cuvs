@@ -93,11 +93,6 @@ final class UnsupportedProvider implements CuVSProvider {
   }
 
   @Override
-  public long[] cagraMergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) {
-    throw new UnsupportedOperationException(reasons);
-  }
-
-  @Override
   public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) {
     throw new UnsupportedOperationException(reasons);
   }

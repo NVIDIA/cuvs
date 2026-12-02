@@ -22,7 +22,7 @@ mod params;
 
 pub use crate::dataset::{CuvsDataset, Dataset, DatasetKind, DatasetView, PaddedDataset};
 pub use crate::neighbors::filters::{Bitset, Filter};
-pub use index::{DeserializedIndex, Index, merged_dataset_offsets};
+pub use index::{DeserializedIndex, Index};
 pub use params::{IndexParams, MergeParams, SearchParams};
 
 use crate::dlpack::DLPackError;

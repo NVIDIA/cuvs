@@ -1335,48 +1335,6 @@ static auto validate_datasets_for_concat(cuvsDataset_t* datasets,
   return layout;
 }
 
-template <typename T>
-void _merged_dataset_offsets(cuvsResources_t res,
-                             cuvsDataset_t* datasets,
-                             size_t num_datasets,
-                             cuvsFilter filter,
-                             int64_t* offsets)
-{
-  auto res_ptr = reinterpret_cast<raft::resources*>(res);
-  auto layout =
-    validate_datasets_for_concat(datasets, num_datasets, "cuvsMergedDatasetOffsets");
-
-  auto compute = [&](auto const& dataset_views) {
-    int64_t total_rows = 0;
-    for (auto const& v : dataset_views) { total_rows += static_cast<int64_t>(v.n_rows()); }
-    with_row_filter(filter, total_rows, [&](auto const& row_filter) {
-      auto result =
-        cuvs::neighbors::cagra::merged_dataset_offsets(*res_ptr, dataset_views, row_filter);
-      std::copy(result.begin(), result.end(), offsets);
-    });
-  };
-
-  if (layout == CUVS_DATASET_LAYOUT_PADDED) {
-    using OwnerT = cuvs::neighbors::device_padded_dataset<T, int64_t>;
-    using ViewT  = cuvs::neighbors::device_padded_dataset_view<T, int64_t>;
-    std::vector<ViewT> views;
-    views.reserve(num_datasets);
-    for (size_t i = 0; i < num_datasets; ++i) {
-      with_dataset_view<OwnerT, ViewT>(datasets[i], [&](auto const& v) { views.push_back(v); });
-    }
-    compute(views);
-  } else {
-    using OwnerT = cuvs::neighbors::device_standard_dataset<T, int64_t>;
-    using ViewT  = cuvs::neighbors::device_standard_dataset_view<T, int64_t>;
-    std::vector<ViewT> views;
-    views.reserve(num_datasets);
-    for (size_t i = 0; i < num_datasets; ++i) {
-      with_dataset_view<OwnerT, ViewT>(datasets[i], [&](auto const& v) { views.push_back(v); });
-    }
-    compute(views);
-  }
-}
-
 /** Bind a freshly built owning dataset to a new `cuvsDataset_t` handle. `layout` must match the
  *  concrete type of `OwnerT` (PADDED for `device_padded_dataset`, STANDARD for
  *  `device_standard_dataset`). */
@@ -2496,40 +2454,6 @@ extern "C" cuvsError_t cuvsCagraMerge(cuvsResources_t res,
     res, params, nullptr, indices, num_indices, filter, merged_dataset, output_index);
 }
 #pragma GCC diagnostic pop
-
-extern "C" cuvsError_t cuvsMergedDatasetOffsets(cuvsResources_t res,
-                                                     cuvsDataset_t* datasets,
-                                                     size_t num_datasets,
-                                                     cuvsFilter filter,
-                                                     int64_t* offsets)
-{
-  return cuvs::core::translate_exceptions([=] {
-    RAFT_EXPECTS(datasets != nullptr && num_datasets > 0,
-                 "datasets array cannot be null or empty");
-    RAFT_EXPECTS(datasets[0] != nullptr && datasets[0]->addr != 0,
-                 "All input datasets must be non-null");
-    RAFT_EXPECTS(offsets != nullptr, "offsets must not be null");
-
-    auto dtype = datasets[0]->dtype;
-    for (size_t i = 1; i < num_datasets; ++i) {
-      RAFT_EXPECTS(datasets[i] != nullptr && datasets[i]->addr != 0,
-                   "All input datasets must be non-null");
-      RAFT_EXPECTS(datasets[i]->dtype.code == dtype.code && datasets[i]->dtype.bits == dtype.bits,
-                   "All input datasets must have the same data type");
-    }
-    if (dtype.code == kDLFloat && dtype.bits == 32) {
-      _merged_dataset_offsets<float>(res, datasets, num_datasets, filter, offsets);
-    } else if (dtype.code == kDLFloat && dtype.bits == 16) {
-      _merged_dataset_offsets<half>(res, datasets, num_datasets, filter, offsets);
-    } else if (dtype.code == kDLInt && dtype.bits == 8) {
-      _merged_dataset_offsets<int8_t>(res, datasets, num_datasets, filter, offsets);
-    } else if (dtype.code == kDLUInt && dtype.bits == 8) {
-      _merged_dataset_offsets<uint8_t>(res, datasets, num_datasets, filter, offsets);
-    } else {
-      RAFT_FAIL("Unsupported dataset data type: code=%d, bits=%d", dtype.code, dtype.bits);
-    }
-  });
-}
 
 extern "C" cuvsError_t cuvsConcatenateDatasets(cuvsResources_t res,
                                                     cuvsDataset_t* datasets,

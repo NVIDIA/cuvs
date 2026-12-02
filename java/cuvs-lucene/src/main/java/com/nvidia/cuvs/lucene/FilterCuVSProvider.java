@@ -109,11 +109,6 @@ class FilterCuVSProvider implements CuVSProvider {
   }
 
   @Override
-  public long[] cagraMergedDatasetOffsets(CagraIndex[] indexes, BitSet filter) throws Throwable {
-    return delegate.cagraMergedDatasetOffsets(indexes, filter);
-  }
-
-  @Override
   public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable {
     return delegate.concatenateCagraDatasets(indexes);
   }

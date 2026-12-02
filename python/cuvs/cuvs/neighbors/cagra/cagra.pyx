@@ -1287,64 +1287,6 @@ cdef cuvsCagraIndex_t* _index_array(indices) except NULL:
 
 
 @auto_sync_resources
-def merged_dataset_offsets(indices, filter=None, resources=None):
-    """
-    Compute per-index starting row offsets for use with ``concatenate_datasets``.
-
-    Only needed when calling ``concatenate_datasets`` with a bitset ``filter``
-    to build the merged dataset, so the filtered row counts are accounted for
-    correctly.
-
-    Parameters
-    ----------
-    indices : list[Index]
-        Input CAGRA indices.
-    filter : Optional cuvs.neighbors.filters.Prefilter
-        Bitset filter applied during dataset concatenation. (default None)
-    {resources_docstring}
-
-    Returns
-    -------
-    offsets : numpy.ndarray of dtype int64, shape (len(indices) + 1,)
-    """
-    if filter is None:
-        filter = no_filter()
-
-    cdef size_t num_indices = len(indices)
-    cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
-
-    cdef cuvsDataset_t* c_datasets = <cuvsDataset_t*>malloc(
-        num_indices * sizeof(cuvsDataset_t))
-    if c_datasets == NULL:
-        raise MemoryError("Could not allocate dataset array")
-
-    cdef Index idx
-    cdef size_t i
-    cdef int64_t[::1] offsets_view
-    try:
-        for i in range(num_indices):
-            idx = indices[i]
-            if not idx.trained:
-                raise ValueError("All input indices must be trained/built")
-            check_cuvs(cuvsCagraIndexGetDatasetHandle(idx.index, &c_datasets[i]))
-
-        offsets = np.empty(num_indices + 1, dtype=np.int64)
-        offsets_view = offsets
-
-        with cuda_interruptible():
-            check_cuvs(cuvsMergedDatasetOffsets(
-                res,
-                c_datasets,
-                num_indices,
-                filter.prefilter,
-                &offsets_view[0]))
-    finally:
-        free(c_datasets)
-
-    return offsets
-
-
-@auto_sync_resources
 def merge(IndexParams params, indices, merged_dataset,
           merge_params=None, resources=None):
     """

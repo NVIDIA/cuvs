@@ -365,7 +365,7 @@ parameters.
 every input index's dataset, in `indices` order (N1+N2+... rows total)
 * `index` - Output CagraIndex, must be created with CreateIndex before use
 
-_Source: `go/cagra/cagra.go:436`_
+_Source: `go/cagra/cagra.go:331`_
 
 ### MergeIndexWithParams
 
@@ -377,15 +377,7 @@ MergeIndexWithParams merges multiple CAGRA indices into output, using
 explicit mergeParams to control the merge algorithm. See MergeIndex for the
 remaining arguments.
 
-_Source: `go/cagra/cagra.go:443`_
-
-### MergedDatasetOffsets
-
-```go
-func MergedDatasetOffsets(Resources cuvs.Resource, indices []*CagraIndex, allowList []uint32) ([]int64, error)
-```
-
-_Source: `go/cagra/cagra.go:372`_
+_Source: `go/cagra/cagra.go:338`_
 
 ### SearchIndex
 
@@ -404,7 +396,7 @@ Perform a Approximate Nearest Neighbors search on the Index
 * `distances` - Tensor in device memory that receives the distances of the nearest neighbors
 * `allowList` - List of indices to allow in the search, if nil, no filtering is applied
 
-_Source: `go/cagra/cagra.go:508`_
+_Source: `go/cagra/cagra.go:403`_
 
 ### UpdateDataset
 
@@ -427,7 +419,7 @@ func (index *CagraIndex) Close() error
 
 Destroys the Cagra Index
 
-_Source: `go/cagra/cagra.go:490`_
+_Source: `go/cagra/cagra.go:385`_
 
 ### ExtendParams.Close
 
