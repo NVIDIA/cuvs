@@ -63,68 +63,67 @@ void refine_device(
         static_cast<uint64_t>(n_candidates) <= std::numeric_limits<uint32_t>::max() &&
         n_queries > 0 && n_queries <= std::numeric_limits<int>::max() && dim > 0 &&
         dim <= std::numeric_limits<int>::max() - 4) {
-      // The direct kernel reads candidate IDs while writing results. Preserve the staged path
-      // when the input and output ID buffers overlap.
-      const auto input_begin  = reinterpret_cast<uintptr_t>(neighbor_candidates.data_handle());
-      const auto output_begin = reinterpret_cast<uintptr_t>(indices.data_handle());
-      const auto input_size   = static_cast<uint64_t>(n_queries) * n_candidates;
-      const auto output_size  = static_cast<uint64_t>(n_queries) * k;
-      const bool disjoint     = input_begin <= output_begin
-                                  ? (output_begin - input_begin) / sizeof(idx_t) >= input_size
-                                  : (input_begin - output_begin) / sizeof(idx_t) >= output_size;
-      if (disjoint) {
-        const auto stream             = raft::resource::get_cuda_stream(handle);
-        const auto workspace          = raft::resource::get_workspace_resource_ref(handle);
-        auto* output_distances        = distances.data_handle();
-        const auto overlaps_distances = [&](const float* input, uint64_t size) {
-          if (size == 0) { return false; }
-          const auto input_address  = reinterpret_cast<uintptr_t>(input);
-          const auto output_address = reinterpret_cast<uintptr_t>(output_distances);
-          return input_address <= output_address
-                   ? (output_address - input_address) / sizeof(float) < size
-                   : (input_address - output_address) / sizeof(float) < output_size;
-        };
-        const bool queries_overlap =
-          overlaps_distances(queries.data_handle(), static_cast<uint64_t>(n_queries) * dim);
-        const auto model  = get_refine_device_model<idx_t>();
-        const auto config = choose_refine_config(model, n_queries, dim, n_candidates, k);
-        try {
-          // Defer writes to aliased inputs until all blocks have finished reading them.
-          std::optional<rmm::device_uvector<float>> staged_distances;
-          if (queries_overlap ||
-              overlaps_distances(dataset.data_handle(),
-                                 static_cast<uint64_t>(dataset.extent(0)) * dim)) {
-            staged_distances.emplace(output_size, stream, workspace);
-            output_distances = staged_distances->data();
-          }
-          direct_refine(config,
-                        model.grid_limit,
-                        dataset.data_handle(),
-                        queries.data_handle(),
-                        neighbor_candidates.data_handle(),
-                        static_cast<uint32_t>(n_queries),
-                        static_cast<int>(dim),
-                        static_cast<uint32_t>(n_candidates),
-                        k,
-                        metric == Metric::InnerProduct,
-                        indices.data_handle(),
-                        output_distances,
-                        stream,
-                        workspace);
-          if (staged_distances) {
-            RAFT_CUDA_TRY(cudaMemcpyAsync(distances.data_handle(),
-                                          output_distances,
-                                          output_size * sizeof(float),
-                                          cudaMemcpyDeviceToDevice,
-                                          stream.get()));
-          }
-          return;
-        } catch (const rmm::bad_alloc&) {
-          // Direct refinement reserves scratch before launching kernels. IVF-Flat stages
-          // candidates, but still reads queries while writing distances.
-          if (queries_overlap || k > raft::matrix::detail::select::warpsort::kMaxCapacity) {
-            throw;
-          }
+      const auto overlaps = [](auto a, auto b) {
+        if (a.size() == 0 || b.size() == 0) { return false; }
+        const auto first  = reinterpret_cast<uintptr_t>(a.data_handle());
+        const auto second = reinterpret_cast<uintptr_t>(b.data_handle());
+        return first <= second ? (second - first) / sizeof(*a.data_handle()) < a.size()
+                               : (first - second) / sizeof(*b.data_handle()) < b.size();
+      };
+      const auto stream    = raft::resource::get_cuda_stream(handle);
+      const auto workspace = raft::resource::get_workspace_resource_ref(handle);
+      const auto model     = get_refine_device_model<idx_t>();
+      const auto config    = choose_refine_config(model, n_queries, dim, n_candidates, k);
+
+      // A single tile writes results while other blocks may still read vectors. With
+      // multiple tiles, only candidate IDs are still read by the final merge.
+      const auto needs_staging = [&](auto output) {
+        return overlaps(output, neighbor_candidates) ||
+               (n_candidates <= config.tile &&
+                (overlaps(output, dataset) || overlaps(output, queries)));
+      };
+      try {
+        std::optional<rmm::device_uvector<idx_t>> staged_indices;
+        std::optional<rmm::device_uvector<float>> staged_distances;
+        if (needs_staging(indices)) { staged_indices.emplace(indices.size(), stream, workspace); }
+        if (needs_staging(distances)) {
+          staged_distances.emplace(distances.size(), stream, workspace);
+        }
+        direct_refine(config,
+                      model.grid_limit,
+                      dataset.data_handle(),
+                      queries.data_handle(),
+                      neighbor_candidates.data_handle(),
+                      static_cast<uint32_t>(n_queries),
+                      static_cast<int>(dim),
+                      static_cast<uint32_t>(n_candidates),
+                      k,
+                      metric == Metric::InnerProduct,
+                      staged_indices ? staged_indices->data() : indices.data_handle(),
+                      staged_distances ? staged_distances->data() : distances.data_handle(),
+                      stream,
+                      workspace);
+        if (staged_indices) {
+          RAFT_CUDA_TRY(cudaMemcpyAsync(indices.data_handle(),
+                                        staged_indices->data(),
+                                        indices.size() * sizeof(idx_t),
+                                        cudaMemcpyDeviceToDevice,
+                                        stream.get()));
+        }
+        if (staged_distances) {
+          RAFT_CUDA_TRY(cudaMemcpyAsync(distances.data_handle(),
+                                        staged_distances->data(),
+                                        distances.size() * sizeof(float),
+                                        cudaMemcpyDeviceToDevice,
+                                        stream.get()));
+        }
+        return;
+      } catch (const rmm::bad_alloc&) {
+        // Direct refinement reserves scratch before launching kernels. IVF-Flat gathers
+        // candidate IDs and vectors up front, but still reads queries while writing outputs.
+        if (k > raft::matrix::detail::select::warpsort::kMaxCapacity ||
+            overlaps(indices, queries) || overlaps(distances, queries)) {
+          throw;
         }
       }
     }
