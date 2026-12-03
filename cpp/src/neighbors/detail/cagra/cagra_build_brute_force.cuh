@@ -297,11 +297,13 @@ void build_knn_graph(raft::resources const& res,
 
       // Size result buffers from the full remaining workspace after building the index.
       // Allocate them from the large workspace resource, as in the other graph builders.
-      auto free_bytes     = raft::resource::get_workspace_free_bytes(res);
-      auto const top_k    = graph_degree + 1;
-      auto bytes_per_row  = top_k * (sizeof(int64_t) + sizeof(float));
-      bool const fused_l2 = top_k <= 64 && (metric == cuvs::distance::DistanceType::L2Expanded ||
-                                            metric == cuvs::distance::DistanceType::L2SqrtExpanded);
+      auto free_bytes    = raft::resource::get_workspace_free_bytes(res);
+      auto const top_k   = graph_degree + 1;
+      auto bytes_per_row = top_k * (sizeof(int64_t) + sizeof(float));
+      // Half expanded L2 uses tiled GEMM instead of fusedL2Knn in the search dispatcher.
+      bool const fused_l2 = !std::is_same_v<T, half> && top_k <= 64 &&
+                            (metric == cuvs::distance::DistanceType::L2Expanded ||
+                             metric == cuvs::distance::DistanceType::L2SqrtExpanded);
       // Fused L2 allocates norm workspace for both inputs; tiled search reuses index norms.
       if (fused_l2) { free_bytes -= std::min(free_bytes, partition_size * sizeof(float)); }
       if (metric != cuvs::distance::DistanceType::InnerProduct) { bytes_per_row += sizeof(float); }
