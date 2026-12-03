@@ -1196,8 +1196,7 @@ public class CagraBuildAndSearchIT extends CuVSTestCase {
         CagraIndex[] indexes = new CagraIndex[] {index1, index2};
 
         try (var filteredDataset = CagraIndex.concatenateAndFilterDatasets(indexes, rowFilter)) {
-          try (CagraIndex mergedIndex =
-              CagraIndex.merge(indexes, filteredDataset, rowFilter, mergeParams)) {
+          try (CagraIndex mergedIndex = CagraIndex.merge(indexes, filteredDataset, mergeParams)) {
             assertEquals(
                 "The merged index should hold one row per set bit",
                 rowFilter.cardinality(),

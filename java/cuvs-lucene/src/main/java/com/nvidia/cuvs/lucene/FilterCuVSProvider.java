@@ -95,19 +95,6 @@ class FilterCuVSProvider implements CuVSProvider {
     return delegate.mergeCagraIndexes(indexes, mergedDatasetHandleAddress, mergeParams);
   }
 
-  /**
-   * Delegates rather than inheriting the default, which refuses what it cannot honour.
-   */
-  @Override
-  public CagraIndex mergeCagraIndexes(
-      CagraIndex[] indexes,
-      long mergedDatasetHandleAddress,
-      BitSet filter,
-      CagraIndexParams mergeParams)
-      throws Throwable {
-    return delegate.mergeCagraIndexes(indexes, mergedDatasetHandleAddress, filter, mergeParams);
-  }
-
   @Override
   public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable {
     return delegate.concatenateCagraDatasets(indexes);

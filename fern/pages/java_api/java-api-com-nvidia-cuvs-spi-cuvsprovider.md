@@ -329,41 +329,6 @@ A new merged CAGRA index
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:188`_
 
-### mergeCagraIndexes
-
-```java
-default CagraIndex mergeCagraIndexes( CagraIndex[] indexes, long mergedDatasetHandleAddress, BitSet filter, CagraIndexParams mergeParams) throws Throwable
-```
-
-Merges multiple CAGRA indexes into a single index, using a caller-owned pre-concatenated
-padded dataset that was already filtered by `filter` (or unfiltered, if `filter`
-is null).
-
-This is declared as a `default` method so that adding it does not break binary
-compatibility with providers compiled against an earlier version of this interface; the
-default implementation falls back to `#mergeCagraIndexes(CagraIndex[], long, CagraIndexParams)` when `filter` is null, and otherwise throws `UnsupportedOperationException`.
-
-**Parameters**
-
-| Name | Description |
-| --- | --- |
-| `indexes` | Array of CAGRA indexes to merge |
-| `mergedDatasetHandleAddress` | native handle address of the caller-owned padded dataset (or padded dataset view) holding the concatenation of every input index's surviving rows, in `indexes` order |
-| `filter` | Bitset selecting which rows (over the concatenation of every index's rows, in `indexes` order) survive into the merged dataset; a set bit keeps the row. Pass null for an unfiltered merge |
-| `mergeParams` | Parameters to control the merge operation, or null to use defaults |
-
-**Returns**
-
-A new merged CAGRA index
-
-**Throws**
-
-| Type | Description |
-| --- | --- |
-| `Throwable` | if an error occurs during the merge operation |
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:214`_
-
 ### concatenateCagraDatasets
 
 ```java
@@ -393,7 +358,7 @@ A newly allocated owning padded dataset, as described in `CagraIndex#concatenate
 | --- | --- |
 | `Throwable` | if an error occurs |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:241`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:206`_
 
 ### concatenateAndFilterCagraDatasets
 
@@ -426,7 +391,7 @@ A newly allocated owning padded dataset, as described in `CagraIndex#concatenate
 | --- | --- |
 | `Throwable` | if an error occurs |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:262`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:227`_
 
 ### isCagraPaddedDataset
 
@@ -459,7 +424,7 @@ true when the rows are already padded the way CAGRA requires
 | --- | --- |
 | `UnsupportedOperationException` | if this provider cannot answer |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:282`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:247`_
 
 ### newFilterBitsetHandle
 
@@ -476,7 +441,7 @@ Per-partition bit offsets are recomputed inside cuVS from the index sizes.
 | --- | --- |
 | `combinedLongs` | packed bitset words for a single partition |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:293`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:258`_
 
 ### searchCagraMultiPartition
 
@@ -502,7 +467,7 @@ Searches multiple CAGRA index partitions for the global top-k nearest neighbors 
 | --- | --- |
 | `Throwable` | if an error occurs during the search |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:306`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:271`_
 
 ### gpuInfoProvider
 
@@ -512,7 +477,7 @@ GPUInfoProvider gpuInfoProvider()
 
 Returns a `GPUInfoProvider` to query the system for GPU related information
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:315`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:280`_
 
 ### enableRMMPooledMemory
 
@@ -531,7 +496,7 @@ This operation has a global effect, and will affect all resources on the current
 | `initialPoolSizePercent` | The initial pool size, in percentage of the total GPU memory |
 | `maxPoolSizePercent` | The maximum pool size, in percentage of the total GPU memory |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:329`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:294`_
 
 ### enableRMMManagedPooledMemory
 
@@ -550,7 +515,7 @@ This operation has a global effect, and will affect all resources on the current
 | `initialPoolSizePercent` | The initial pool size, in percentage of the total GPU memory |
 | `maxPoolSizePercent` | The maximum pool size, in percentage of the total GPU memory |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:339`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:304`_
 
 ### enableRMMAsyncMemory
 
@@ -565,7 +530,7 @@ on deallocation. This is especially beneficial when multiple CAGRA searches run 
 on separate CUDA streams, because internal workspace allocations no longer serialize kernel
 launches. This operation has a global effect and will affect all resources on the current device.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:349`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:314`_
 
 ### resetRMMPooledMemory
 
@@ -575,7 +540,7 @@ void resetRMMPooledMemory()
 
 Disables pooled memory on the current device, reverting back to the default setting.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:352`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:317`_
 
 ### provider
 
@@ -585,7 +550,7 @@ static CuVSProvider provider()
 
 Retrieves the system-wide provider.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:355`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:320`_
 
 ### cagraIndexParamsFromHnswParams
 
@@ -615,7 +580,7 @@ may be shifted along the curve right or left. See the heuristics descriptions fo
 
 A new CAGRA index parameters object
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:375`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:340`_
 
 ### cagraIndexParamsFromDataset
 
@@ -639,6 +604,6 @@ Create CAGRA index parameters heuristically tuned for a dataset.
 
 A new CAGRA index parameters object
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:393`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:358`_
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:18`_

@@ -329,7 +329,7 @@ public interface CagraIndex extends AutoCloseable {
    * @throws Throwable if an error occurs during the merge operation
    */
   static CagraIndex merge(CagraIndex[] indexes, PaddedDataset mergedDataset) throws Throwable {
-    return merge(indexes, mergedDataset, null, null);
+    return merge(indexes, mergedDataset, (CagraIndexParams) null);
   }
 
   /**
@@ -345,38 +345,13 @@ public interface CagraIndex extends AutoCloseable {
   static CagraIndex merge(
       CagraIndex[] indexes, PaddedDataset mergedDataset, CagraIndexParams mergeParams)
       throws Throwable {
-    return merge(indexes, mergedDataset, null, mergeParams);
-  }
-
-  /**
-   * Merges multiple CAGRA indexes into a single index with the specified merge parameters, from a
-   * {@code mergedDataset} that was already filtered by {@code filter} (e.g. via
-   * {@link #concatenateAndFilterDatasets(CagraIndex[], BitSet)}).
-   *
-   * @param indexes Array of CAGRA indexes to merge
-   * @param mergedDataset Caller-owned padded dataset holding the concatenation of every input
-   *                      index's surviving rows, in {@code indexes} order
-   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
-   *               {@code indexes} order) survive into {@code mergedDataset}; a set bit keeps the
-   *               row. Must be the same filter used to build {@code mergedDataset}. Pass null for
-   *               an unfiltered merge
-   * @param mergeParams Parameters to control the merge operation, or null to use defaults
-   * @return A new merged CAGRA index
-   * @throws Throwable if an error occurs during the merge operation
-   */
-  static CagraIndex merge(
-      CagraIndex[] indexes,
-      PaddedDataset mergedDataset,
-      BitSet filter,
-      CagraIndexParams mergeParams)
-      throws Throwable {
     validateIndexes(indexes);
     Objects.requireNonNull(mergedDataset);
     if (!mergedDataset.isPresent()) {
       throw new IllegalArgumentException("mergedDataset is uninitialized");
     }
     return CuVSProvider.provider()
-        .mergeCagraIndexes(indexes, mergedDataset.nativeHandleAddress(), filter, mergeParams);
+        .mergeCagraIndexes(indexes, mergedDataset.nativeHandleAddress(), mergeParams);
   }
 
   /**
@@ -391,7 +366,7 @@ public interface CagraIndex extends AutoCloseable {
    * @throws Throwable if an error occurs during the merge operation
    */
   static CagraIndex merge(CagraIndex[] indexes, PaddedDatasetView mergedDataset) throws Throwable {
-    return merge(indexes, mergedDataset, null, null);
+    return merge(indexes, mergedDataset, (CagraIndexParams) null);
   }
 
   /**
@@ -409,38 +384,13 @@ public interface CagraIndex extends AutoCloseable {
   static CagraIndex merge(
       CagraIndex[] indexes, PaddedDatasetView mergedDataset, CagraIndexParams mergeParams)
       throws Throwable {
-    return merge(indexes, mergedDataset, null, mergeParams);
-  }
-
-  /**
-   * Merges multiple CAGRA indexes into a single index with the specified merge parameters, from a
-   * caller-owned padded dataset view that was already filtered by {@code filter} (e.g. via
-   * {@link #concatenateAndFilterDatasets(CagraIndex[], BitSet)}).
-   *
-   * @param indexes Array of CAGRA indexes to merge
-   * @param mergedDataset Caller-owned padded dataset view holding the concatenation of every
-   *                      input index's surviving rows, in {@code indexes} order
-   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
-   *               {@code indexes} order) survive into {@code mergedDataset}; a set bit keeps the
-   *               row. Must be the same filter used to build {@code mergedDataset}. Pass null for
-   *               an unfiltered merge
-   * @param mergeParams Parameters to control the merge operation, or null to use defaults
-   * @return A new merged CAGRA index
-   * @throws Throwable if an error occurs during the merge operation
-   */
-  static CagraIndex merge(
-      CagraIndex[] indexes,
-      PaddedDatasetView mergedDataset,
-      BitSet filter,
-      CagraIndexParams mergeParams)
-      throws Throwable {
     validateIndexes(indexes);
     Objects.requireNonNull(mergedDataset);
     if (!mergedDataset.isPresent()) {
       throw new IllegalArgumentException("mergedDataset is uninitialized");
     }
     return CuVSProvider.provider()
-        .mergeCagraIndexes(indexes, mergedDataset.nativeHandleAddress(), filter, mergeParams);
+        .mergeCagraIndexes(indexes, mergedDataset.nativeHandleAddress(), mergeParams);
   }
 
   /**
@@ -467,14 +417,14 @@ public interface CagraIndex extends AutoCloseable {
    * Concatenates every input index's dataset (in {@code indexes} order), retaining only the rows
    * selected by {@code filter}, into a freshly allocated, owning padded dataset, for use as
    * {@code mergedDataset} in
-   * {@link #merge(CagraIndex[], PaddedDataset, BitSet, CagraIndexParams)}.
+   * {@link #merge(CagraIndex[], PaddedDataset, CagraIndexParams)}.
    *
    * <p>This is an optional convenience for building the filtered {@code mergedDataset}; callers
    * that already have their own filtered, concatenated buffer are not required to use it. Keep
    * the returned dataset alive for as long as any index built from it remains in use.
    *
    * @param indexes Array of CAGRA indexes to concatenate, in the order they will be passed to
-   *                {@link #merge(CagraIndex[], PaddedDataset, BitSet, CagraIndexParams)}
+   *                {@link #merge(CagraIndex[], PaddedDataset, CagraIndexParams)}
    * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
    *               {@code indexes} order) survive into the output; a set bit keeps the row
    * @return A newly allocated owning padded dataset containing every index's surviving rows,

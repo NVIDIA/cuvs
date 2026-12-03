@@ -191,41 +191,6 @@ public interface CuVSProvider {
       throws Throwable;
 
   /**
-   * Merges multiple CAGRA indexes into a single index, using a caller-owned pre-concatenated
-   * padded dataset that was already filtered by {@code filter} (or unfiltered, if {@code filter}
-   * is null).
-   *
-   * <p>This is declared as a {@code default} method so that adding it does not break binary
-   * compatibility with providers compiled against an earlier version of this interface; the
-   * default implementation falls back to {@link #mergeCagraIndexes(CagraIndex[], long,
-   * CagraIndexParams)} when {@code filter} is null, and otherwise throws {@link
-   * UnsupportedOperationException}.
-   *
-   * @param indexes Array of CAGRA indexes to merge
-   * @param mergedDatasetHandleAddress native handle address of the caller-owned padded dataset
-   *                                   (or padded dataset view) holding the concatenation of every
-   *                                   input index's surviving rows, in {@code indexes} order
-   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
-   *               {@code indexes} order) survive into the merged dataset; a set bit keeps the row.
-   *               Pass null for an unfiltered merge
-   * @param mergeParams Parameters to control the merge operation, or null to use defaults
-   * @return A new merged CAGRA index
-   * @throws Throwable if an error occurs during the merge operation
-   */
-  default CagraIndex mergeCagraIndexes(
-      CagraIndex[] indexes,
-      long mergedDatasetHandleAddress,
-      BitSet filter,
-      CagraIndexParams mergeParams)
-      throws Throwable {
-    if (filter == null) {
-      return mergeCagraIndexes(indexes, mergedDatasetHandleAddress, mergeParams);
-    }
-    throw new UnsupportedOperationException(
-        "Bitset-filtered CAGRA merge is not supported by " + getClass().getName());
-  }
-
-  /**
    * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a newly
    * allocated, owning padded dataset.
    *

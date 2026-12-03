@@ -1188,34 +1188,6 @@ public class CagraIndexImpl implements CagraIndex {
    */
   public static CagraIndex merge(
       CagraIndex[] indexes, long mergedDatasetHandleAddress, CagraIndexParams mergeParams) {
-    return merge(indexes, mergedDatasetHandleAddress, null, mergeParams);
-  }
-
-  /**
-   * Merges multiple CAGRA indexes into a single index, using a caller-owned pre-concatenated
-   * padded dataset. Any row filtering must have already been applied when building the dataset
-   * (e.g. via {@code concatenateAndFilterDatasets}); {@code filter} is accepted for API
-   * compatibility but is not forwarded to the C merge call.
-   *
-   * <p>The dataset stays owned by the caller: this method never allocates or copies dataset rows,
-   * it only merges the graphs and binds the returned index to the native dataset handle at {@code
-   * mergedDatasetHandleAddress}. Keep the underlying dataset alive while the returned index is in
-   * use.
-   *
-   * @param indexes Array of CAGRA indexes to merge
-   * @param mergedDatasetHandleAddress native handle address of the caller-owned padded dataset (or
-   *                                   padded dataset view) holding the concatenation of every
-   *                                   input index's surviving rows, in {@code indexes} order
-   * @param filter Unused; filtering must be applied when building the dataset via
-   *               {@code concatenateAndFilterDatasets}. Accepted for API compatibility.
-   * @param mergeParams Parameters to control the merge operation, or null to use defaults
-   * @return A new merged CAGRA index
-   */
-  public static CagraIndex merge(
-      CagraIndex[] indexes,
-      long mergedDatasetHandleAddress,
-      BitSet filter,
-      CagraIndexParams mergeParams) {
     CuVSResources resources = requireSameResources(indexes);
 
     try (var localArena = Arena.ofConfined()) {
@@ -1293,6 +1265,9 @@ public class CagraIndexImpl implements CagraIndex {
   public static CagraIndex.PaddedDataset concatenateAndFilterDatasets(
       CagraIndex[] indexes, BitSet filter) {
     CuVSResources resources = requireSameResources(indexes);
+    if (filter.isEmpty()) {
+      throw new IllegalArgumentException("filter keeps no rows, there is nothing to merge");
+    }
     try (var localArena = Arena.ofConfined();
         var resourcesAccessor = resources.access()) {
       var cuvsRes = resourcesAccessor.handle();

@@ -317,18 +317,6 @@ final class JDKProvider implements CuVSProvider {
   }
 
   @Override
-  public CagraIndex mergeCagraIndexes(
-      CagraIndex[] indexes,
-      long mergedDatasetHandleAddress,
-      BitSet filter,
-      CagraIndexParams mergeParams) {
-    if (indexes == null || indexes.length == 0) {
-      throw new IllegalArgumentException("At least one index must be provided for merging");
-    }
-    return CagraIndexImpl.merge(indexes, mergedDatasetHandleAddress, filter, mergeParams);
-  }
-
-  @Override
   public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) {
     return CagraIndexImpl.concatenateDatasets(indexes);
   }

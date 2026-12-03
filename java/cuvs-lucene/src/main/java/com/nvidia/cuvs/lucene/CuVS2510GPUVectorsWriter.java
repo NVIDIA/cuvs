@@ -607,37 +607,17 @@ public class CuVS2510GPUVectorsWriter extends CompatKnnVectorsWriter {
       CagraIndexParams mergeParams =
           CagraIndexParamsFactory.create(
               gpuSearchParams, inputs.mergedVectorCount(), fieldInfo.getVectorDimension());
-      // The merge API no longer concatenates or filters: gather the surviving rows here, in
-      // inputs.readers() order.
-      List<float[]> rows = new ArrayList<>(inputs.mergedVectorCount());
-      int concatRow = 0;
-      for (CuVS2510GPUVectorsReader r : inputs.readers()) {
-        FloatVectorValues values = r.getFloatVectorValues(fieldInfo.name);
-        for (int ord = 0; ord < values.size(); ord++) {
-          if (inputs.rowFilter() == null || inputs.rowFilter().get(concatRow + ord)) {
-            rows.add(values.vectorValue(ord).clone());
-          }
-        }
-        concatRow += values.size();
-      }
-      CuVSMatrix mergedMatrix =
-          Utils.createFloatMatrix(rows, fieldInfo.getVectorDimension(), getCuVSResourcesInstance());
+      // The merge API takes a caller-owned concatenation, so build it on the device from the
+      // indexes' own data sets, in inputs.readers() order. Rows that did not survive the merge are
+      // dropped there too, so no vector passes through the Java heap. The data set stays ours and
+      // has to outlive the index that views it.
       CagraIndex[] indexesArray = indexes.toArray(new CagraIndex[indexes.size()]);
-      try (var deviceVectors = mergedMatrix.toDevice(getCuVSResourcesInstance())) {
-        // cuVS rejects makePaddedDataset for a device matrix whose rows already sit at the
-        // required stride, and asks for a view over that storage instead (see writeCagraIndex).
-        // The merged data set stays ours, so it has to outlive the index that views it.
-        if (CagraIndex.isPaddedDataset(deviceVectors)) {
-          try (var mergedDataset = indexes.get(0).makePaddedDatasetView(deviceVectors);
-              CagraIndex mergedIndex = CagraIndex.merge(indexesArray, mergedDataset, mergeParams)) {
-            writeIndexBytes(mergedIndex);
-          }
-        } else {
-          try (var mergedDataset = indexes.get(0).makePaddedDataset(deviceVectors);
-              CagraIndex mergedIndex = CagraIndex.merge(indexesArray, mergedDataset, mergeParams)) {
-            writeIndexBytes(mergedIndex);
-          }
-        }
+      try (var mergedDataset =
+              inputs.rowFilter() == null
+                  ? CagraIndex.concatenateDatasets(indexesArray)
+                  : CagraIndex.concatenateAndFilterDatasets(indexesArray, inputs.rowFilter());
+          CagraIndex mergedIndex = CagraIndex.merge(indexesArray, mergedDataset, mergeParams)) {
+        writeIndexBytes(mergedIndex);
       }
     } catch (Throwable t) {
       // Close failures are attached to the one in flight, so that it is the one that propagates.
