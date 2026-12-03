@@ -442,7 +442,7 @@ jobs:
       actions: read
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write # PR comments need issues:write AND pull_requests:write
     uses: ./.github/workflows/check-c-abi.yaml
   security-suite:
     permissions:
