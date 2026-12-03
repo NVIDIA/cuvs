@@ -1232,14 +1232,14 @@ public class CagraIndexImpl implements CagraIndex {
         MemorySegment mergedDataset = MemorySegment.ofAddress(mergedDatasetHandleAddress);
 
         checkCuVSError(
-            cuvsCagraMerge_v2(
+            cuvsCagraMerge(
                 cuvsRes,
                 nativeMergeParams.handle(),
                 indexesSegment,
                 indexes.length,
                 mergedDataset,
                 mergedIndex),
-            "cuvsCagraMerge_v2");
+            "cuvsCagraMerge");
         // mergedDataset is caller-owned; the returned index does not take ownership of it.
         success = true;
         return new CagraIndexImpl(new IndexReference(mergedIndex, null, null), resources);

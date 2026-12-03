@@ -174,7 +174,7 @@ impl<'d> Index<'d> {
 
         check_cuvs(unsafe {
             match merge_params {
-                Some(merge_params) => ffi::cuvsCagraMergeWithParams_v2(
+                Some(merge_params) => ffi::cuvsCagraMergeWithParams(
                     res.handle(),
                     params.handle(),
                     merge_params.handle(),
@@ -183,7 +183,7 @@ impl<'d> Index<'d> {
                     merged_dataset,
                     handle.raw(),
                 ),
-                None => ffi::cuvsCagraMerge_v2(
+                None => ffi::cuvsCagraMerge(
                     res.handle(),
                     params.handle(),
                     raw_indices.as_mut_ptr(),

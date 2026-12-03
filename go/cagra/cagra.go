@@ -354,7 +354,7 @@ func mergeIndex(Resources cuvs.Resource, params *IndexParams, mergeParams *Merge
 
 	var err error
 	if mergeParams == nil {
-		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMerge_v2(
+		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMerge(
 			C.cuvsResources_t(Resources.Resource),
 			params.params,
 			&cIndices[0],
@@ -363,7 +363,7 @@ func mergeIndex(Resources cuvs.Resource, params *IndexParams, mergeParams *Merge
 			index.index,
 		)))
 	} else {
-		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMergeWithParams_v2(
+		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMergeWithParams(
 			C.cuvsResources_t(Resources.Resource),
 			params.params,
 			mergeParams.params,

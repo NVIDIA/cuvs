@@ -146,7 +146,7 @@ CUVS_EXPORT cuvsError_t cuvsDatasetGetDtype(cuvsDataset_t dataset, DLDataType* d
  * @brief Concatenate every input dataset (in `datasets` order) into a freshly allocated,
  * CAGRA-padded, owning device dataset, optionally retaining only the rows selected by `filter`.
  *
- * This is an optional convenience function for building `cuvsCagraMerge_v2`'s `merged_dataset`
+ * This is an optional convenience function for building `cuvsCagraMerge`'s `merged_dataset`
  * argument. Callers that already have their own concatenated buffer are not required to use it.
  *
  * Use `cuvsCagraIndexGetDatasetHandle` to obtain a `cuvsDataset_t` handle from each CAGRA index
@@ -154,7 +154,7 @@ CUVS_EXPORT cuvsError_t cuvsDatasetGetDtype(cuvsDataset_t dataset, DLDataType* d
  *
  * @param[in] res cuvsResources_t opaque C handle
  * @param[in] datasets Array of input cuvsDataset_t handles to concatenate, in the order they will
- *                     be passed to `cuvsCagraMerge_v2`
+ *                     be passed to `cuvsCagraMerge`
  * @param[in] num_datasets Number of input datasets
  * @param[in] filter Row filter. Pass `{NO_FILTER, 0}` (or a zero-initialized `cuvsFilter`) to
  *                   concatenate all rows. Pass a `BITSET` filter to retain only the surviving rows.

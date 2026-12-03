@@ -1677,11 +1677,6 @@ extern "C" cuvsError_t cuvsCagraIndexGetDatasetAsDLTensor(cuvsCagraIndex_t index
   });
 }
 
-extern "C" cuvsError_t cuvsCagraIndexGetDataset(cuvsCagraIndex_t index, DLManagedTensor* dataset)
-{
-  return cuvsCagraIndexGetDatasetAsDLTensor(index, dataset);
-}
-
 extern "C" cuvsError_t cuvsCagraIndexGetDatasetHandle(cuvsCagraIndex_t index,
                                                       cuvsDataset_t* dataset_out)
 {
@@ -2292,18 +2287,18 @@ extern "C" cuvsError_t cuvsCagraSearchMultiPartition(cuvsResources_t res,
   });
 }
 
-extern "C" cuvsError_t cuvsCagraMerge_v2(cuvsResources_t res,
+extern "C" cuvsError_t cuvsCagraMerge(cuvsResources_t res,
                                          cuvsCagraIndexParams_t params,
                                          cuvsCagraIndex_t* indices,
                                          size_t num_indices,
                                          cuvsDataset_t merged_dataset,
                                          cuvsCagraIndex_t output_index)
 {
-  return cuvsCagraMergeWithParams_v2(
+  return cuvsCagraMergeWithParams(
     res, params, nullptr, indices, num_indices, merged_dataset, output_index);
 }
 
-extern "C" cuvsError_t cuvsCagraMergeWithParams_v2(cuvsResources_t res,
+extern "C" cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
                                                    cuvsCagraIndexParams_t params,
                                                    cuvsCagraMergeParams_t merge_params,
                                                    cuvsCagraIndex_t* indices,
@@ -2372,88 +2367,6 @@ extern "C" cuvsError_t cuvsCagraMergeWithParams_v2(cuvsResources_t res,
     }
   });
 }
-
-// Deprecated: internally concatenates/filters, then delegates to cuvsCagraMergeWithParams_v2.
-// Preserved for C ABI compatibility; will be removed in release 27.02.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-extern "C" cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
-                                                cuvsCagraIndexParams_t params,
-                                                cuvsCagraMergeParams_t merge_params,
-                                                cuvsCagraIndex_t* indices,
-                                                size_t num_indices,
-                                                cuvsFilter filter,
-                                                cuvsDataset_t merged_dataset,
-                                                cuvsCagraIndex_t output_index)
-{
-  if (merged_dataset == nullptr || merged_dataset->addr != 0) {
-    cuvsSetLastErrorText(
-      "cuvsCagraMergeWithParams (deprecated): merged_dataset must be a non-null empty handle "
-      "created with cuvsDatasetCreate");
-    return CUVS_ERROR;
-  }
-
-  // Step 0: obtain dataset handles for each index.
-  std::vector<cuvsDataset_t> ds_handles(num_indices, nullptr);
-  auto cleanup_ds = [&]() {
-    for (auto ds : ds_handles) {
-      if (ds != nullptr) { cuvsDatasetDestroy(ds); }
-    }
-  };
-  for (size_t i = 0; i < num_indices; ++i) {
-    cuvsError_t get_err = cuvsCagraIndexGetDatasetHandle(indices[i], &ds_handles[i]);
-    if (get_err != CUVS_SUCCESS) {
-      cleanup_ds();
-      return get_err;
-    }
-  }
-
-  // Step 1: build the merged dataset internally using the concat helper.
-  cuvsDataset_t concat_result = nullptr;
-  cuvsError_t err = cuvsConcatenateDatasets(res, ds_handles.data(), num_indices, filter, &concat_result);
-  if (err != CUVS_SUCCESS) {
-    cleanup_ds();
-    if (concat_result != nullptr) { cuvsDatasetDestroy(concat_result); }
-    return err;
-  }
-
-  cleanup_ds();
-
-  // Step 2: merge the graph.
-  err = cuvsCagraMergeWithParams_v2(res,
-                                    params,
-                                    merge_params,
-                                    indices,
-                                    num_indices,
-                                    concat_result,
-                                    output_index);
-  if (err != CUVS_SUCCESS) {
-    cuvsDatasetDestroy(concat_result);
-    return err;
-  }
-
-  // Step 4: transfer dataset ownership into the caller's handle.
-  // concat_result is a heap-allocated cuvsDataset wrapper; shallow-copy its fields into
-  // merged_dataset, then delete just the wrapper (not the underlying data).
-  *merged_dataset      = *concat_result;
-  concat_result->addr  = 0;  // prevent double-free of the underlying data
-  delete concat_result;
-
-  return CUVS_SUCCESS;
-}
-
-extern "C" cuvsError_t cuvsCagraMerge(cuvsResources_t res,
-                                      cuvsCagraIndexParams_t params,
-                                      cuvsCagraIndex_t* indices,
-                                      size_t num_indices,
-                                      cuvsFilter filter,
-                                      cuvsDataset_t merged_dataset,
-                                      cuvsCagraIndex_t output_index)
-{
-  return cuvsCagraMergeWithParams(
-    res, params, nullptr, indices, num_indices, filter, merged_dataset, output_index);
-}
-#pragma GCC diagnostic pop
 
 extern "C" cuvsError_t cuvsConcatenateDatasets(cuvsResources_t res,
                                                     cuvsDataset_t* datasets,

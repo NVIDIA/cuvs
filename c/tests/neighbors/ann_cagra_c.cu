@@ -513,7 +513,7 @@ TEST(CagraC, DatasetContractFailures)
   ASSERT_EQ(cuvsDatasetMakeStandardView(res, &host_merge_dummy_tensor, &merged_dataset),
             CUVS_SUCCESS);
   cuvsCagraIndex_t host_indices[2] = {host_index, host_index_2};
-  EXPECT_EQ(cuvsCagraMerge_v2(res,
+  EXPECT_EQ(cuvsCagraMerge(res,
                               build_params,
                               host_indices,
                               2,
@@ -1116,7 +1116,7 @@ TEST(CagraC, BuildMergeSearch)
   ASSERT_EQ(cuvsCagraMergeParamsCreate(&merge_params), CUVS_SUCCESS);
   EXPECT_EQ(merge_params->algo, CUVS_CAGRA_MERGE_AUTO);
   merge_params->algo = CUVS_CAGRA_MERGE_REBUILD;
-  ASSERT_EQ(cuvsCagraMergeWithParams_v2(res,
+  ASSERT_EQ(cuvsCagraMergeWithParams(res,
                                         build_params,
                                         merge_params,
                                         index_array,
@@ -1324,7 +1324,7 @@ TEST(CagraC, ConcatenateDatasetsMergeSearch)
 
   cuvsCagraIndex_t index_merged;
   cuvsCagraIndexCreate(&index_merged);
-  ASSERT_EQ(cuvsCagraMerge_v2(res,
+  ASSERT_EQ(cuvsCagraMerge(res,
                               build_params,
                               index_array,
                               2,
@@ -1385,7 +1385,7 @@ TEST(CagraC, ConcatenateDatasetsMergeSearch)
 
   cuvsCagraIndex_t index_filtered_merged;
   cuvsCagraIndexCreate(&index_filtered_merged);
-  ASSERT_EQ(cuvsCagraMerge_v2(res,
+  ASSERT_EQ(cuvsCagraMerge(res,
                               build_params,
                               index_array,
                               2,

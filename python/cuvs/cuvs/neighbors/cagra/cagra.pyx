@@ -1337,7 +1337,7 @@ def merge(IndexParams params, indices, merged_dataset,
 
     try:
         with cuda_interruptible():
-            check_cuvs(cuvsCagraMergeWithParams_v2(
+            check_cuvs(cuvsCagraMergeWithParams(
                 res,
                 params.params,
                 merge_params_ptr,

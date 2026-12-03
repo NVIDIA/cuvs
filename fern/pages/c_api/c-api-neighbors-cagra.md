@@ -780,26 +780,6 @@ Note that the DLManagedTensor dataset returned will have an associated 'deleter'
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvscagraindexgetdataset"></a>
-### cuvsCagraIndexGetDataset
-
-Returns a view of the CAGRA dataset as a DLManagedTensor.
-
-```c
-cuvsError_t cuvsCagraIndexGetDataset(cuvsCagraIndex_t index, DLManagedTensor* dataset);
-```
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | CAGRA index |
-| `dataset` | out | `DLManagedTensor*` | the dataset used in cagra |
-
-**Returns**
-
-[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
-
 <a id="cuvscagraindexgetdatasethandle"></a>
 ### cuvsCagraIndexGetDatasetHandle
 
@@ -1156,13 +1136,13 @@ cuvsCagraIndex_t index);
 
 ## CAGRA C-API merge functions
 
-<a id="cuvscagramerge-v2"></a>
-### cuvsCagraMerge_v2
+<a id="cuvscagramerge"></a>
+### cuvsCagraMerge
 
 Merge multiple CAGRA indices into a single CAGRA index.
 
 ```c
-cuvsError_t cuvsCagraMerge_v2(cuvsResources_t res,
+cuvsError_t cuvsCagraMerge(cuvsResources_t res,
 cuvsCagraIndexParams_t params,
 cuvsCagraIndex_t* indices,
 size_t num_indices,
@@ -1198,13 +1178,13 @@ Example:
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvscagramergewithparams-v2"></a>
-### cuvsCagraMergeWithParams_v2
+<a id="cuvscagramergewithparams"></a>
+### cuvsCagraMergeWithParams
 
 Merge multiple CAGRA indices with explicit merge parameters.
 
 ```c
-cuvsError_t cuvsCagraMergeWithParams_v2(cuvsResources_t res,
+cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
 cuvsCagraIndexParams_t params,
 cuvsCagraMergeParams_t merge_params,
 cuvsCagraIndex_t* indices,
@@ -1213,7 +1193,7 @@ cuvsDataset_t merged_dataset,
 cuvsCagraIndex_t output_index);
 ```
 
-See `cuvsCagraMerge_v2` for the full `merged_dataset` contract.
+See `cuvsCagraMerge` for the full `merged_dataset` contract.
 
 **Parameters**
 
@@ -1225,74 +1205,6 @@ See `cuvsCagraMerge_v2` for the full `merged_dataset` contract.
 | `indices` | in | [`cuvsCagraIndex_t*`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Array of input cuvsCagraIndex_t handles to merge |
 | `num_indices` | in | `size_t` | Number of input indices |
 | `merged_dataset` | in | `cuvsDataset_t` | Caller-owned dataset handle already containing the concatenated dataset. Keep this dataset alive while using `output_index`. A host-backed dataset must be updated with `cuvsCagraUpdateDataset` before device search. |
-| `output_index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle initialized with `cuvsCagraIndexCreate` |
-
-**Returns**
-
-[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
-
-<a id="cuvscagramerge"></a>
-### cuvsCagraMerge
-
-Merge multiple CAGRA indices into a single CAGRA index (deprecated).
-
-```c
-cuvsError_t cuvsCagraMerge(cuvsResources_t res,
-cuvsCagraIndexParams_t params,
-cuvsCagraIndex_t* indices,
-size_t num_indices,
-cuvsFilter filter,
-cuvsDataset_t merged_dataset,
-cuvsCagraIndex_t output_index)
-__attribute__((deprecated("Use cuvsCagraMerge_v2 instead; will be removed in 27.02")));
-```
-
-populates the merged dataset buffer, hiding memory allocation from the caller. `cuvsCagraMerge_v2` requires the caller to pre-allocate and populate `merged_dataset`, matching the `cuvsCagraExtend` contract, and gives the caller control over peak GPU memory. Will be removed in release 27.02.
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
-| `params` | in | [`cuvsCagraIndexParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindexparams) | cuvsCagraIndexParams_t parameters for the output index |
-| `indices` | in | [`cuvsCagraIndex_t*`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Array of input cuvsCagraIndex_t handles to merge |
-| `num_indices` | in | `size_t` | Number of input indices |
-| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | Filter applied internally to select which rows to retain |
-| `merged_dataset` | out | `cuvsDataset_t` | Empty owning dataset handle (created with `cuvsDatasetCreate`). Populated internally with the merged dataset; keep it alive while using `output_index` and destroy it with `cuvsDatasetDestroy`. |
-| `output_index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle initialized with `cuvsCagraIndexCreate` |
-
-**Returns**
-
-[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
-
-<a id="cuvscagramergewithparams"></a>
-### cuvsCagraMergeWithParams
-
-Merge multiple CAGRA indices with explicit merge parameters (deprecated).
-
-```c
-cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
-cuvsCagraIndexParams_t params,
-cuvsCagraMergeParams_t merge_params,
-cuvsCagraIndex_t* indices,
-size_t num_indices,
-cuvsFilter filter,
-cuvsDataset_t merged_dataset,
-cuvsCagraIndex_t output_index)
-__attribute__((deprecated("Use cuvsCagraMergeWithParams_v2 instead; will be removed in 27.02")));
-```
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
-| `params` | in | [`cuvsCagraIndexParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindexparams) | cuvsCagraIndexParams_t parameters for the output index |
-| `merge_params` | in | [`cuvsCagraMergeParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagramergeparams) | cuvsCagraMergeParams_t parameters controlling the merge algorithm, or NULL to use AUTO defaults |
-| `indices` | in | [`cuvsCagraIndex_t*`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Array of input cuvsCagraIndex_t handles to merge |
-| `num_indices` | in | `size_t` | Number of input indices |
-| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | Filter applied internally to select which rows to retain |
-| `merged_dataset` | out | `cuvsDataset_t` | Empty owning dataset handle (created with `cuvsDatasetCreate`). Populated internally with the merged dataset; keep it alive while using `output_index` and destroy it with `cuvsDatasetDestroy`. |
 | `output_index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle initialized with `cuvsCagraIndexCreate` |
 
 **Returns**
