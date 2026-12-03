@@ -2433,3 +2433,124 @@ TEST(CagraC, BuildAttachPqSearch)
   cuvsDatasetDestroy(padded);
   cuvsResourcesDestroy(res);
 }
+
+TEST(CagraC, BuildFromPqDataset) {
+  // Iterative CAGRA-Q: MakePq → Build(PQ) → Search. cuvsCagraBuild must accept
+  // the float16 tag cuvsDatasetMakePq gives the PQ dataset and produce a
+  // float32 index.
+  constexpr int64_t n_rows = 1024;
+  constexpr int64_t dim = 32;
+  constexpr int64_t n_queries = 8;
+  constexpr int64_t k = 4;
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  cudaStream_t stream;
+  ASSERT_EQ(cuvsStreamGet(res, &stream), CUVS_SUCCESS);
+
+  rmm::device_uvector<float> dataset_d(n_rows * dim, stream);
+  {
+    std::vector<float> host(n_rows * dim);
+    uint32_t state = 12345u;
+    for (auto &v : host) {
+      state = state * 1664525u + 1013904223u;
+      v = static_cast<float>(state >> 8) / static_cast<float>(1u << 24);
+    }
+    raft::copy(dataset_d.data(), host.data(), host.size(), stream);
+  }
+
+  DLManagedTensor dataset_tensor{};
+  dataset_tensor.dl_tensor.data = dataset_d.data();
+  dataset_tensor.dl_tensor.device.device_type = kDLCUDA;
+  dataset_tensor.dl_tensor.ndim = 2;
+  dataset_tensor.dl_tensor.dtype = {kDLFloat, 32, 1};
+  int64_t dataset_shape[2] = {n_rows, dim};
+  dataset_tensor.dl_tensor.shape = dataset_shape;
+  dataset_tensor.dl_tensor.strides = nullptr;
+
+  cuvsDataset_t padded;
+  ASSERT_EQ(cuvsDatasetMakePaddedView(res, &dataset_tensor, &padded),
+            CUVS_SUCCESS);
+
+  cuvsProductQuantizerParams_t pq_params;
+  ASSERT_EQ(cuvsProductQuantizerParamsCreate(&pq_params), CUVS_SUCCESS);
+  pq_params->pq_bits = 8;
+  pq_params->pq_dim = 8;
+  pq_params->use_subspaces = true;
+  pq_params->use_vq = true;
+
+  cuvsDataset_t pq = nullptr;
+  ASSERT_EQ(cuvsDatasetMakePq(res, padded, pq_params, &pq), CUVS_SUCCESS);
+
+  cuvsCagraIndexParams_t build_params;
+  ASSERT_EQ(cuvsCagraIndexParamsCreate(&build_params), CUVS_SUCCESS);
+  build_params->metric = L2Expanded;
+  build_params->build_algo = ITERATIVE_CAGRA_SEARCH;
+  cuvsCagraIndex_t index;
+  ASSERT_EQ(cuvsCagraIndexCreate(&index), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraBuild(res, build_params, pq, index), CUVS_SUCCESS);
+  EXPECT_EQ(index->dtype.code, kDLFloat);
+  EXPECT_EQ(index->dtype.bits, 32);
+
+  rmm::device_uvector<float> queries_d(n_queries * dim, stream);
+  raft::copy(queries_d.data(), dataset_d.data(), n_queries * dim, stream);
+  DLManagedTensor queries_tensor{};
+  queries_tensor.dl_tensor.data = queries_d.data();
+  queries_tensor.dl_tensor.device.device_type = kDLCUDA;
+  queries_tensor.dl_tensor.ndim = 2;
+  queries_tensor.dl_tensor.dtype = {kDLFloat, 32, 1};
+  int64_t queries_shape[2] = {n_queries, dim};
+  queries_tensor.dl_tensor.shape = queries_shape;
+
+  rmm::device_uvector<uint32_t> neighbors_d(n_queries * k, stream);
+  DLManagedTensor neighbors_tensor{};
+  neighbors_tensor.dl_tensor.data = neighbors_d.data();
+  neighbors_tensor.dl_tensor.device.device_type = kDLCUDA;
+  neighbors_tensor.dl_tensor.ndim = 2;
+  neighbors_tensor.dl_tensor.dtype = {kDLUInt, 32, 1};
+  int64_t neighbors_shape[2] = {n_queries, k};
+  neighbors_tensor.dl_tensor.shape = neighbors_shape;
+
+  rmm::device_uvector<float> distances_d(n_queries * k, stream);
+  DLManagedTensor distances_tensor{};
+  distances_tensor.dl_tensor.data = distances_d.data();
+  distances_tensor.dl_tensor.device.device_type = kDLCUDA;
+  distances_tensor.dl_tensor.ndim = 2;
+  distances_tensor.dl_tensor.dtype = {kDLFloat, 32, 1};
+  int64_t distances_shape[2] = {n_queries, k};
+  distances_tensor.dl_tensor.shape = distances_shape;
+
+  cuvsFilter filter;
+  filter.type = NO_FILTER;
+  filter.addr = (uintptr_t)NULL;
+  cuvsCagraSearchParams_t search_params;
+  ASSERT_EQ(cuvsCagraSearchParamsCreate(&search_params), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraSearch(res, search_params, index, &queries_tensor,
+                            &neighbors_tensor, &distances_tensor, filter),
+            CUVS_SUCCESS);
+
+  // Each query is a dataset row, so it should be among its own top-k despite PQ
+  // error.
+  std::vector<uint32_t> neighbors_h(n_queries * k);
+  raft::copy(neighbors_h.data(), neighbors_d.data(), neighbors_h.size(),
+             stream);
+  raft::resource::sync_stream(*reinterpret_cast<raft::resources *>(res));
+  int found = 0;
+  for (int64_t q = 0; q < n_queries; ++q) {
+    for (int64_t j = 0; j < k; ++j) {
+      if (neighbors_h[q * k + j] == static_cast<uint32_t>(q)) {
+        ++found;
+        break;
+      }
+    }
+  }
+  EXPECT_GE(found, n_queries - 1);
+
+  cuvsCagraSearchParamsDestroy(search_params);
+  cuvsCagraIndexDestroy(index);
+  cuvsCagraIndexParamsDestroy(build_params);
+  cuvsProductQuantizerParamsDestroy(pq_params);
+  cuvsDatasetDestroy(pq);
+  cuvsDatasetDestroy(padded);
+  cuvsResourcesDestroy(res);
+}

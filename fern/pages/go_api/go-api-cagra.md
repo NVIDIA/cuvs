@@ -221,7 +221,7 @@ Builds a new Index from the dataset for efficient search.
 * `dataset` - A row-major Tensor on either the host or device to index
 * `index` - CagraIndex to build
 
-_Source: `go/cagra/cagra.go:281`_
+_Source: `go/cagra/cagra.go:287`_
 
 ### CreateExtendParams
 
@@ -241,7 +241,7 @@ func CreateIndex() (*CagraIndex, error)
 
 Creates a new empty Cagra Index
 
-_Source: `go/cagra/cagra.go:263`_
+_Source: `go/cagra/cagra.go:269`_
 
 ### CreateIndexParams
 
@@ -289,7 +289,7 @@ Extends the index with a caller-owned pre-concatenated padded dataset.
 * `newStartRow` - Row index where the additional vectors begin (must equal current index size)
 * `index` - CagraIndex to extend
 
-_Source: `go/cagra/cagra.go:332`_
+_Source: `go/cagra/cagra.go:338`_
 
 ### MakePaddedDataset
 
@@ -352,7 +352,7 @@ Perform a Approximate Nearest Neighbors search on the Index
 * `distances` - Tensor in device memory that receives the distances of the nearest neighbors
 * `allowList` - List of indices to allow in the search, if nil, no filtering is applied
 
-_Source: `go/cagra/cagra.go:372`_
+_Source: `go/cagra/cagra.go:378`_
 
 ### UpdateDataset
 
@@ -375,7 +375,7 @@ func (index *CagraIndex) Close() error
 
 Destroys the Cagra Index
 
-_Source: `go/cagra/cagra.go:354`_
+_Source: `go/cagra/cagra.go:360`_
 
 ### ExtendParams.Close
 
@@ -478,7 +478,7 @@ func (dataset *PqDataset) Close() error
 
 Close destroys an owning PQ dataset handle.
 
-_Source: `go/cagra/cagra.go:250`_
+_Source: `go/cagra/cagra.go:256`_
 
 ### ProductQuantizerParams.Close
 

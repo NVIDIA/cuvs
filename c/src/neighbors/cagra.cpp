@@ -2008,8 +2008,11 @@ extern "C" cuvsError_t cuvsCagraBuild(cuvsResources_t res,
     if (dataset->layout == CUVS_DATASET_LAYOUT_PQ) {
       RAFT_EXPECTS(dataset->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE,
                    "cuvsCagraBuild: VPQ dataset must be device-resident");
-      RAFT_EXPECTS(dtype.code == kDLFloat && dtype.bits == 32,
-                   "cuvsCagraBuild: VPQ dataset query dtype must be float32");
+      // cuvsDatasetMakePq tags PQ datasets with the float16 codebook math type; the index built
+      // from one searches float32 queries.
+      RAFT_EXPECTS(dtype.code == kDLFloat && dtype.bits == 16,
+                   "cuvsCagraBuild: PQ dataset must be tagged float16, as cuvsDatasetMakePq does");
+      index->dtype = DLDataType{.code = kDLFloat, .bits = 32, .lanes = 1};
       with_dataset_view<device_vpq_owner_t, device_vpq_view_t>(dataset, [&](auto const& view) {
         build_index_from_dataset_view<float>(res_ptr, params, view, index);
       });

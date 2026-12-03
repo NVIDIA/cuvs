@@ -224,6 +224,9 @@ func MakePqDataset(Resources cuvs.Resource, source PaddedDatasetHandle, params *
 	}
 	var cParams C.cuvsProductQuantizerParams_t
 	if params != nil {
+		if params.params == nil {
+			return nil, errors.New("product quantizer params are closed")
+		}
 		cParams = params.params
 	}
 	var pqDataset C.cuvsDataset_t
@@ -235,6 +238,9 @@ func MakePqDataset(Resources cuvs.Resource, source PaddedDatasetHandle, params *
 	)))
 	if err != nil {
 		return nil, err
+	}
+	if pqDataset == nil {
+		return nil, errors.New("memory allocation failed")
 	}
 	return &PqDataset{dataset: pqDataset}, nil
 }
