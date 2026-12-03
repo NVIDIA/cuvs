@@ -361,11 +361,12 @@ std::mutex pinned_host_mutex;
 std::shared_ptr<rmm::mr::pool_memory_resource> pinned_host_pool;  // null: unpooled
 }  // namespace
 
-extern "C" cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t pool_size_bytes)
+extern "C" cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
+                                                   size_t max_pool_size_bytes)
 {
   return cuvs::core::translate_exceptions([=] {
     auto pool = std::make_shared<rmm::mr::pool_memory_resource>(
-      rmm::mr::pinned_host_memory_resource{}, pool_size_bytes, pool_size_bytes);
+      rmm::mr::pinned_host_memory_resource{}, initial_pool_size_bytes, max_pool_size_bytes);
     std::lock_guard<std::mutex> lock(pinned_host_mutex);
     pinned_host_pool = std::move(pool);
   });

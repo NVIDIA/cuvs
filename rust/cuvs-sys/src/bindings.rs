@@ -231,7 +231,10 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    pub fn cuvsRMMPinnedHostPoolEnable(pool_size_bytes: usize) -> cuvsError_t;
+    pub fn cuvsRMMPinnedHostPoolEnable(
+        initial_pool_size_bytes: usize,
+        max_pool_size_bytes: usize,
+    ) -> cuvsError_t;
 }
 unsafe extern "C" {
     #[must_use]

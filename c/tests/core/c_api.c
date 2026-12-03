@@ -90,17 +90,25 @@ int main()
   if (free_error_pinned == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
   // Pinned host pool: allocations come from the pool
-  error = cuvsRMMPinnedHostPoolEnable(4096);
+  error = cuvsRMMPinnedHostPoolEnable(2048, 4096);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
   void* ptr4;
   error = cuvsRMMHostAlloc(&ptr4, 1024);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
-  // A request larger than the pool fails instead of falling back to unpooled memory
+  // Does not fit in the initial 2048 bytes, so the pool grows (still within the maximum)
   void* ptr5;
-  error = cuvsRMMHostAlloc(&ptr5, 8192);
+  error = cuvsRMMHostAlloc(&ptr5, 2048);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  // A request beyond the maximum fails instead of falling back to unpooled memory
+  void* ptr6;
+  error = cuvsRMMHostAlloc(&ptr6, 8192);
   if (error != CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  error = cuvsRMMHostFree(ptr5, 2048);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
   error = cuvsRMMHostFree(ptr4, 1024);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }

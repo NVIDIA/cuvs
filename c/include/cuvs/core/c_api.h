@@ -317,17 +317,23 @@ CUVS_EXPORT cuvsError_t cuvsRMMMemoryResourceReset();
  * @brief Makes cuvsRMMHostAlloc / cuvsRMMHostFree draw from a process-wide pool of pinned host
  * memory (an RMM pool_memory_resource over pinned_host_memory_resource).
  *
- * The pool is allocated once, here, with initial size equal to maximum size, so no later call
- * pays for a cudaHostAlloc. When the pool cannot satisfy a request, cuvsRMMHostAlloc returns an
- * error (it never falls back to unpooled memory), and the caller decides what to do.
+ * initial_pool_size_bytes are pinned here. The pool grows on demand, with further cudaHostAlloc
+ * calls, up to max_pool_size_bytes, and does not shrink until it is released. Pass the same value
+ * for both to pin all memory up front and never grow. When the pool cannot satisfy a request
+ * within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled
+ * memory), and the caller decides what to do.
  *
  * Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after
  * every allocation has been freed. Allocations may be freed from any thread.
  *
- * @param[in] pool_size_bytes Size of the pool in bytes
+ * @param[in] initial_pool_size_bytes Size of the pool in bytes when it is created; a multiple
+ * of 256
+ * @param[in] max_pool_size_bytes Maximum size the pool may grow to, in bytes; a multiple of 256
+ * and at least initial_pool_size_bytes
  * @return cuvsError_t
  */
-CUVS_EXPORT cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t pool_size_bytes);
+CUVS_EXPORT cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
+                                                    size_t max_pool_size_bytes);
 
 /**
  * @brief Releases the pinned host pool created by cuvsRMMPinnedHostPoolEnable. Afterwards
