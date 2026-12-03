@@ -53,6 +53,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -85,8 +86,10 @@ struct options {
   uint32_t k               = 10;
   std::vector<std::string> algos{"jasper", "cagra", "cagra_rebuild", "tiered"};
   uint32_t jasper_degree     = 64;
-  uint32_t jasper_build_beam = 64;
+  uint32_t jasper_build_beam = 128;
   float jasper_alpha         = 1.2f;
+  float jasper_cons_alpha    = 0.0f;  // 0 = same as jasper_alpha
+  uint32_t jasper_passes     = 2;
   uint32_t jasper_max_batch  = 0;
   std::vector<uint32_t> jasper_beams{32, 64, 128, 256};
   uint32_t cagra_degree       = 64;
@@ -113,8 +116,10 @@ void usage()
        "  --k N                   neighbors per query (default 10)\n"
        "  --algos LIST            comma list of jasper,cagra,cagra_rebuild,tiered\n"
        "  --jasper-degree N       graph degree 16|32|64 (default 64)\n"
-       "  --jasper-build-beam N   build/extend beam width (default 64)\n"
+       "  --jasper-build-beam N   build/extend beam width (default 128)\n"
        "  --jasper-alpha F        robust-prune alpha (default 1.2)\n"
+       "  --jasper-consolidate-alpha F  alpha for consolidate (default: --jasper-alpha)\n"
+       "  --jasper-passes N       build passes; the first uses alpha 1.0 when N > 1 (default 2)\n"
        "  --jasper-max-batch N    max insertion batch, 0 = auto (default 0)\n"
        "  --jasper-beams LIST     search beam widths (default 32,64,128,256)\n"
        "  --cagra-degree N        CAGRA graph degree (default 64)\n"
@@ -189,6 +194,10 @@ auto parse_options(int argc, char** argv) -> options
       o.jasper_build_beam = static_cast<uint32_t>(std::stoul(v));
     } else if (a == "--jasper-alpha") {
       o.jasper_alpha = std::stof(v);
+    } else if (a == "--jasper-consolidate-alpha") {
+      o.jasper_cons_alpha = std::stof(v);
+    } else if (a == "--jasper-passes") {
+      o.jasper_passes = static_cast<uint32_t>(std::stoul(v));
     } else if (a == "--jasper-max-batch") {
       o.jasper_max_batch = static_cast<uint32_t>(std::stoul(v));
     } else if (a == "--jasper-beams") {
@@ -625,6 +634,50 @@ auto fetch_ids(cudaStream_t stream, const IdT* dev, size_t n) -> std::vector<uin
 // Jasper
 // ------------------------------------------------------------------------------------------------
 
+/** Per row of a [n_rows, degree] edge list: add its edge count to out[0], and 1 to out[1] if full.
+ */
+__global__ void graph_stats_kernel(const uint32_t* graph,
+                                   int64_t n_rows,
+                                   uint32_t degree,
+                                   unsigned long long* out)
+{
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= n_rows) { return; }
+  const uint32_t* edges = graph + row * degree;
+  uint32_t n            = 0;
+  for (uint32_t j = 0; j < degree; ++j) {
+    n += edges[j] != std::numeric_limits<uint32_t>::max() ? 1u : 0u;
+  }
+  atomicAdd(&out[0], static_cast<unsigned long long>(n));
+  if (n == degree) { atomicAdd(&out[1], 1ull); }
+}
+
+/** Log the mean out-degree, the share of full edge lists, and the entry point of a Jasper index. */
+template <typename IndexT>
+void report_graph_stats(
+  raft::resources const& res, const IndexT& idx, int cycle, const std::string& stage, reporter& rep)
+{
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  const auto g        = idx.graph();
+  const int64_t n     = g.extent(0);
+  if (n == 0) { return; }
+  rmm::device_uvector<unsigned long long> out(2, raft::resource::get_cuda_stream(res));
+  RAFT_CUDA_TRY(cudaMemsetAsync(out.data(), 0, 2 * sizeof(unsigned long long), stream));
+  constexpr int kBlock = 256;
+  graph_stats_kernel<<<static_cast<unsigned>((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+    g.data_handle(), n, static_cast<uint32_t>(g.extent(1)), out.data());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  unsigned long long h[2];
+  RAFT_CUDA_TRY(cudaMemcpyAsync(h, out.data(), sizeof(h), cudaMemcpyDeviceToHost, stream));
+  RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+  std::ostringstream s;
+  s << "graph cycle=" << cycle << " stage=" << stage << " slots=" << n << " live=" << idx.size()
+    << " mean_degree=" << static_cast<double>(h[0]) / static_cast<double>(n)
+    << " full_frac=" << static_cast<double>(h[1]) / static_cast<double>(n)
+    << " medoid=" << idx.medoid();
+  rep.comment(s.str());
+}
+
 void run_jasper(
   raft::resources const& res, const options& o, const bench_data& d, workload& w, reporter& rep)
 {
@@ -637,12 +690,14 @@ void run_jasper(
   ip.graph_degree     = o.jasper_degree;
   ip.build_beam_width = o.jasper_build_beam;
   ip.alpha            = o.jasper_alpha;
+  ip.build_passes     = o.jasper_passes;
   ip.max_batch_size   = o.jasper_max_batch;
 
   stopwatch sw;
   sw.start();
   auto idx = std::make_unique<jasper_index>(nb::jasper::build(res, ip, d.rows_h(0, w.n_init)));
   rep.update(algo, 0, "build", w.n_init, w.n_init, sw.stop());
+  report_graph_stats(res, *idx, 0, "build", rep);
 
   auto nbrs   = raft::make_device_matrix<uint32_t, int64_t>(res, d.nq, o.k);
   auto dists  = raft::make_device_matrix<float, int64_t>(res, d.nq, o.k);
@@ -662,7 +717,7 @@ void run_jasper(
   ep.beam_width     = o.jasper_build_beam;
   ep.max_batch_size = o.jasper_max_batch;
   nb::jasper::consolidate_params cp;
-  cp.alpha = o.jasper_alpha;
+  cp.alpha = o.jasper_cons_alpha > 0.0f ? o.jasper_cons_alpha : o.jasper_alpha;
 
   for (int c = 1; c <= o.cycles; ++c) {
     const auto& p      = w.cycles[c];
@@ -678,6 +733,7 @@ void run_jasper(
     sw.start();
     nb::jasper::extend(res, ep, d.rows_h(p.insert_begin, p.insert_end), new_ids.view(), idx.get());
     rep.update(algo, c, "insert", n_live, n_in, sw.stop());
+    report_graph_stats(res, *idx, c, "insert", rep);
 
     auto del =
       raft::make_device_vector<uint32_t, int64_t>(res, static_cast<int64_t>(p.deleted.size()));
@@ -699,6 +755,7 @@ void run_jasper(
     sw.start();
     nb::jasper::compact(res, idx.get());
     rep.update(algo, c, "compact", n_live, n_deleted, sw.stop());
+    report_graph_stats(res, *idx, c, "maintained", rep);
 
     sweep(rep, res, o, d, w, algo, c, "maintained", "beam", o.jasper_beams, search, fetch);
     std::printf("jasper         cycle %2d  slots %ld  capacity %ld\n",
@@ -1007,8 +1064,10 @@ void run(const options& o)
        << " metric=" << o.metric << " k=" << o.k << " n_init=" << w.n_init << " cycles=" << o.cycles
        << " insert_frac=" << o.insert_frac << " delete_frac=" << o.delete_frac
        << " delete_order=" << o.delete_order << " jasper_degree=" << o.jasper_degree
-       << " jasper_build_beam=" << o.jasper_build_beam << " cagra_degree=" << o.cagra_degree
-       << " cagra_inter_degree=" << o.cagra_inter_degree;
+       << " jasper_build_beam=" << o.jasper_build_beam << " jasper_passes=" << o.jasper_passes
+       << " jasper_consolidate_alpha="
+       << (o.jasper_cons_alpha > 0.0f ? o.jasper_cons_alpha : o.jasper_alpha)
+       << " cagra_degree=" << o.cagra_degree << " cagra_inter_degree=" << o.cagra_inter_degree;
     rep.comment(ws.str());
   }
 

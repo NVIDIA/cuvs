@@ -22,6 +22,7 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
@@ -540,10 +541,48 @@ void copy_vectors_in(raft::resources const& res,
                                   raft::resource::get_cuda_stream(res).get()));
 }
 
-inline auto default_max_batch_size(int64_t n_rows) -> uint32_t
+/** Device workspace that one vector of an insertion batch needs (see `insert_workspace`). */
+template <typename Cfg>
+constexpr auto insert_workspace_bytes_per_vector() -> size_t
 {
-  const auto two_percent = raft::ceildiv<int64_t>(n_rows, 50);
-  return static_cast<uint32_t>(std::clamp<int64_t>(two_percent, 1024, 100000));
+  constexpr size_t R = Cfg::kGraphDegree;
+  return Cfg::kMaxVisited * sizeof(candidate)           // visited
+         + Cfg::kMaxCandidates * sizeof(candidate)      // candidates
+         + 2 * sizeof(uint32_t)                         // visited and candidate counts
+         + R * (sizeof(edge_key_t) + sizeof(uint32_t))  // reverse edges and offsets
+         + R * sizeof(edge_key_t);                      // radix-sort scratch for the reverse edges
+}
+
+/**
+ * Largest batch whose workspace fits in 1/8 of the device memory. Total rather than free memory
+ * is used, so the limit does not depend on how much a pool allocator has already reserved.
+ */
+template <typename Cfg>
+auto memory_max_batch_size() -> uint32_t
+{
+  const size_t budget = rmm::available_device_memory().second / 8;
+  const size_t n      = budget / insert_workspace_bytes_per_vector<Cfg>();
+  return static_cast<uint32_t>(std::clamp<uint64_t>(n, 1024, kMaxSlots));
+}
+
+/**
+ * Batch size for inserting into a graph that will hold `n_graph` vectors: 10% of that size, at
+ * least 1024, and no more than fits in memory. Within this range larger batches build faster at no
+ * measurable cost in recall; at 20% and above, recall starts to drop.
+ */
+template <typename Cfg>
+auto default_max_batch_size(int64_t n_graph) -> uint32_t
+{
+  const auto ten_percent = std::max<int64_t>(raft::ceildiv<int64_t>(n_graph, 10), 1024);
+  return static_cast<uint32_t>(std::min<int64_t>(ten_percent, memory_max_batch_size<Cfg>()));
+}
+
+/** The requested batch size, or the default for 0; never more than fits in memory. */
+template <typename Cfg>
+auto resolve_max_batch_size(uint32_t requested, int64_t n_graph) -> uint32_t
+{
+  if (requested == 0) { return default_max_batch_size<Cfg>(n_graph); }
+  return std::min(requested, memory_max_batch_size<Cfg>());
 }
 
 template <typename IndexT>
@@ -557,6 +596,7 @@ auto build(raft::resources const& res,
   const int64_t dim = dataset.extent(1);
   RAFT_EXPECTS(dim > 0, "Jasper build: the dataset must have at least one column");
   RAFT_EXPECTS(params.alpha >= 1.0f, "Jasper build: alpha must be at least 1.0");
+  RAFT_EXPECTS(params.build_passes >= 1, "Jasper build: build_passes must be at least 1");
   check_build_beam_width(params.build_beam_width);
   RAFT_EXPECTS(static_cast<uint64_t>(n) <= std::min(kMaxSlots, kMaxIds),
                "Jasper build: an index holds at most 2^31 - 1 vectors");
@@ -579,16 +619,22 @@ auto build(raft::resources const& res,
     A::next_id(idx) = static_cast<uint32_t>(n);
     A::medoid(idx)  = 0;
 
-    const uint32_t max_batch =
-      params.max_batch_size == 0 ? default_max_batch_size(n) : params.max_batch_size;
-    insert_range<Cfg>(res,
-                      idx,
-                      0,
-                      static_cast<uint32_t>(n),
-                      max_batch,
-                      /*ramp_up=*/true,
-                      params.build_beam_width,
-                      params.alpha);
+    const uint32_t max_batch = resolve_max_batch_size<Cfg>(params.max_batch_size, n);
+    // Vamana: with several passes the first uses alpha 1.0 and the rest use `alpha`. A pass after
+    // the first re-inserts every vector into the full graph: its beam search runs on that graph
+    // and merge_candidates keeps its current edges, so no batch-size ramp-up is needed.
+    for (uint32_t pass = 0; pass < params.build_passes; pass++) {
+      const bool first  = pass == 0;
+      const float alpha = first && params.build_passes > 1 ? 1.0f : params.alpha;
+      insert_range<Cfg>(res,
+                        idx,
+                        0,
+                        static_cast<uint32_t>(n),
+                        max_batch,
+                        /*ramp_up=*/first,
+                        params.build_beam_width,
+                        alpha);
+    }
   });
   return idx;
 }
@@ -642,9 +688,8 @@ void extend(raft::resources const& res,
     A::next_id(idx) = first + static_cast<uint32_t>(n_new);
     if (no_live) { A::medoid(idx) = static_cast<uint32_t>(n_old); }
 
-    const uint32_t max_batch = params.max_batch_size == 0
-                                 ? static_cast<uint32_t>(std::min<int64_t>(n_new, 100000))
-                                 : params.max_batch_size;
+    const uint32_t max_batch =
+      resolve_max_batch_size<Cfg>(params.max_batch_size, static_cast<int64_t>(idx.size()) + n_new);
     insert_range<Cfg>(res,
                       idx,
                       static_cast<uint32_t>(n_old),

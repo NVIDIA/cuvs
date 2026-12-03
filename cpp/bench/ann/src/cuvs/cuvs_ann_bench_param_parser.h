@@ -135,6 +135,7 @@ void parse_build_param(const nlohmann::json& conf,
   if (conf.contains("graph_degree")) { param.graph_degree = conf.at("graph_degree"); }
   if (conf.contains("build_beam_width")) { param.build_beam_width = conf.at("build_beam_width"); }
   if (conf.contains("alpha")) { param.alpha = conf.at("alpha"); }
+  if (conf.contains("build_passes")) { param.build_passes = conf.at("build_passes"); }
   if (conf.contains("max_batch_size")) { param.max_batch_size = conf.at("max_batch_size"); }
 }
 

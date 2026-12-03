@@ -13,7 +13,7 @@ _Source header: `cuvs/neighbors/jasper.hpp`_
 
 Parameters used to build a Jasper index.
 
-Jasper builds a Vamana-style navigable graph on the GPU by inserting vectors in batches of geometrically increasing size. Each batch is searched against the graph built so far, its candidates are robust-pruned into forward edges, and the reverse edges are merged and pruned into the targets' edge lists.
+Jasper builds a Vamana-style navigable graph on the GPU by inserting vectors in batches of geometrically increasing size. Each batch is searched against the graph built so far, its candidates are robust-pruned into forward edges, and the reverse edges are merged and pruned into the targets' edge lists. By default a second pass then re-inserts every vector into the finished graph, as in Vamana.
 
 Supported metrics: `L2Expanded` and `InnerProduct`.
 
@@ -22,6 +22,7 @@ struct index_params : cuvs::neighbors::index_params {
   uint32_t graph_degree;
   uint32_t build_beam_width;
   float alpha;
+  uint32_t build_passes;
   uint32_t max_batch_size;
   int64_t initial_capacity;
 };
@@ -34,7 +35,8 @@ struct index_params : cuvs::neighbors::index_params {
 | `graph_degree` | `uint32_t` | Maximum out-degree of the graph (the R parameter of Vamana). Must be 16, 32 or 64. |
 | `build_beam_width` | `uint32_t` | Beam width of the searches run while inserting vectors (the L parameter of Vamana). Must be between 16 and 192. Larger values give a better graph and a slower build. |
 | `alpha` | `float` | Robust-prune factor. 1.0 keeps only the closest non-occluded neighbors; values above 1.0 keep longer edges, which helps navigation. Must be at least 1.0. |
-| `max_batch_size` | `uint32_t` | Largest number of vectors inserted in one batch. Batches start at one vector and double until they reach this size. Larger batches build faster but give a slightly worse graph. 0 selects 2% of the dataset, clamped to [1024, 100000]. |
+| `build_passes` | `uint32_t` | Number of construction passes over the dataset, as in Vamana. With 2 or more, the first pass inserts every vector with alpha 1.0 and each later pass re-inserts every vector with `alpha`, merging its new candidates with its current edges. 1 runs a single pass with `alpha`. Each pass costs about as much as the first. Must be at least 1. |
+| `max_batch_size` | `uint32_t` | Largest number of vectors inserted in one batch. Batches start at one vector and double until they reach this size. Larger batches build faster; above about 10% of the dataset they also give a slightly worse graph. 0 selects 10% of the dataset (at least 1024). Any value is reduced so that the batch workspace fits in 1/8 of the device memory. |
 | `initial_capacity` | `int64_t` | Number of slots to allocate for the index, so that later calls to `extend` do not need to grow the storage. 0 allocates exactly the dataset size. Values below the dataset size are raised to the dataset size. |
 
 ## Jasper index search parameters
@@ -77,7 +79,7 @@ struct extend_params {
 | --- | --- | --- |
 | `alpha` | `float` | Robust-prune factor used to select the new vectors' edges. Must be at least 1.0. |
 | `beam_width` | `uint32_t` | Beam width of the searches that find the new vectors' neighbors. Must be between 16 and 192; normally the `build_beam_width` the index was built with. |
-| `max_batch_size` | `uint32_t` | Largest number of new vectors wired into the graph in one batch. 0 selects `min(n_new_vectors, 100000)`. |
+| `max_batch_size` | `uint32_t` | Largest number of new vectors wired into the graph in one batch. 0 selects 10% of the index size after the extend (at least 1024). Any value is reduced so that the batch workspace fits in 1/8 of the device memory. |
 
 <a id="neighbors-jasper-consolidate-params"></a>
 ### neighbors::jasper::consolidate_params

@@ -62,6 +62,10 @@ TEST_P(AnnJasperEdgeTest, InvalidParams)
   params.alpha = 0.5f;
   EXPECT_THROW(build_prefix(ps_.n_rows, params), raft::logic_error);
 
+  params              = make_index_params();
+  params.build_passes = 0;
+  EXPECT_THROW(build_prefix(ps_.n_rows, params), raft::logic_error);
+
   auto idx = build_prefix(ps_.n_rows, make_index_params());
   // beam_width below k.
   EXPECT_THROW(run_search(idx, 32, 16), raft::logic_error);
@@ -195,6 +199,20 @@ TEST_P(AnnJasperEdgeTest, EmptyBuild)
   extend_rows(idx, 0, ps_.n_rows);
   got = run_search(idx, ps_.k, ps_.beam_width);
   EXPECT_TRUE(check_recall(got, iota_ids(0, ps_.n_rows), ps_.k, ps_.min_recall));
+}
+
+TEST_P(AnnJasperEdgeTest, BuildPasses)
+{
+  // One pass (alpha only) and three passes (alpha 1.0, then alpha twice) both build a usable graph.
+  for (uint32_t passes : {1u, 3u}) {
+    auto params         = make_index_params();
+    params.build_passes = passes;
+    auto idx            = build_prefix(ps_.n_rows, params);
+    ASSERT_EQ(idx.size(), static_cast<uint32_t>(ps_.n_rows));
+    auto got = run_search(idx, ps_.k, ps_.beam_width);
+    EXPECT_TRUE(check_recall(got, iota_ids(0, ps_.n_rows), ps_.k, ps_.min_recall))
+      << "build_passes = " << passes;
+  }
 }
 
 INSTANTIATE_TEST_CASE_P(

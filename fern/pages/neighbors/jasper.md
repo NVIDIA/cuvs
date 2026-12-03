@@ -60,7 +60,7 @@ jasper::deserialize(res, "index.jasper", &loaded);
 
 ## How Jasper works
 
-**Build.** Jasper inserts the dataset in batches whose size starts at one vector and doubles up to `max_batch_size`. For each batch it runs a beam search from the entry point to find candidate neighbors, robust-prunes them into each vector's edge list (as in Vamana), and then merges the reverse edges into their targets' edge lists, pruning those too.
+**Build.** Jasper inserts the dataset in batches whose size starts at one vector and doubles up to `max_batch_size`. For each batch it runs a beam search from the entry point to find candidate neighbors, robust-prunes them into each vector's edge list (as in Vamana), and then merges the reverse edges into their targets' edge lists, pruning those too. As in Vamana, the first pass uses alpha 1.0 and a second pass re-inserts every vector into the finished graph with the configured `alpha`, merging the new candidates with its existing edges.
 
 **Extend.** New vectors go through the same search-and-prune procedure against the current graph. The index owns its storage and grows it geometrically when it runs out of room, so `extend` does not need the caller to supply the old dataset.
 
@@ -91,9 +91,10 @@ Use Jasper when the dataset changes while it is being served. If the dataset is 
 | Name | Default | Description |
 | --- | --- | --- |
 | `graph_degree` | 64 | Maximum out-degree, 16, 32 or 64. Larger degrees give higher recall and use more memory. |
-| `build_beam_width` | 64 | Beam width of the searches run during insertion, 16 to 192. Larger values give a better graph and a slower build. |
+| `build_beam_width` | 128 | Beam width of the searches run during insertion, 16 to 192. Larger values give a better graph and a slower build; past 128 the gain is small. `extend_params::beam_width` should normally match it. |
 | `alpha` | 1.2 | Robust-prune factor. Values above 1.0 keep longer edges, which helps the graph walk. |
-| `max_batch_size` | 0 (auto) | Largest insertion batch. Larger batches build faster but give a slightly worse graph. Auto is 2% of the dataset, clamped to [1024, 100000]. |
+| `build_passes` | 2 | Construction passes, as in Vamana. With 2, the first pass uses alpha 1.0 and the second re-inserts every vector with `alpha`. 1 builds in a single pass with `alpha`, about twice as fast, with a lower-quality graph. |
+| `max_batch_size` | 0 (auto) | Largest insertion batch. Larger batches build faster; above about 10% of the dataset they also give a slightly worse graph. Auto is 10% of the dataset (at least 1024). Any value is reduced so the batch workspace fits in 1/8 of the device memory. |
 | `initial_capacity` | 0 | Slots to allocate up front so that later `extend` calls do not grow the storage. |
 
 ### Search parameters
