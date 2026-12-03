@@ -446,7 +446,7 @@ public HnswHeuristicType getHnswHeuristicType()
 ```
 
 Get the heuristic cuVS applies when deriving the CAGRA build parameters from maxConn and
-beamWidth. Only consulted under the `Strategy#HEURISTIC` strategy.
+beamWidth. Only consulted under the `Strategy.HEURISTIC` strategy.
 
 **Returns**
 
@@ -485,7 +485,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/AcceleratedHNSWP
 public static class Builder
 ```
 
-Builder class for creating an instance of `GPUSearchParams`
+Builder class for creating an instance of `AcceleratedHNSWParams`
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/AcceleratedHNSWParams.java:309`_
 
@@ -789,7 +789,7 @@ public Builder withHnswHeuristicType(HnswHeuristicType hnswHeuristicType)
 ```
 
 Set the heuristic cuVS applies when deriving the CAGRA build parameters from maxConn and
-beamWidth. Only consulted under the `Strategy#HEURISTIC` strategy.
+beamWidth. Only consulted under the `Strategy.HEURISTIC` strategy.
 
 Default value - SAME_GRAPH_FOOTPRINT, which targets a CAGRA graph of the same on-disk size as
 the equivalent HNSW graph (graph degree = 2 * maxConn).

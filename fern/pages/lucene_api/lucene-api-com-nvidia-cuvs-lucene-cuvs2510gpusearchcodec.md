@@ -14,7 +14,7 @@ cuVS based codec for GPU based vector search that enables both - indexing and se
 cuVS serialization formats are in experimental phase and hence backward compatibility cannot be guaranteed.
 
 This codec wraps `Lucene101Codec`, the default codec of Lucene 10.2. On later Lucene
-releases it can only read existing indexes; use `CuVSCodecs#gpuSearch` to write.
+releases it can only read existing indexes; use `CuVSCodecs.gpuSearch` to write.
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUSearchCodec.java:18`_
 

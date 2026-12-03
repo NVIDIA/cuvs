@@ -143,7 +143,7 @@ The returned handle wraps all reachable memory resources (host, pinned,
 managed, device, workspace, large_workspace) with allocation-tracking
 adaptors and replaces the global host and device memory resources for the
 lifetime of the handle. It is otherwise indistinguishable from a handle
-created by `#create(Path)` and can be used wherever a
+created by `create(Path)` and can be used wherever a
 `CuVSResources` is accepted. The CSV reporter is stopped and the
 global memory resources are restored when the handle is closed.
 
@@ -167,7 +167,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:124`_
 ## CuVSResources.ScopedAccess
 
 ```java
-interface ScopedAccess extends AutoCloseable
+public static interface ScopedAccess extends AutoCloseable
 ```
 
 Provide scoped access to the native resources object.

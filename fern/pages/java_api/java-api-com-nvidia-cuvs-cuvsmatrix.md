@@ -217,7 +217,7 @@ Copies the content of this dataset to an on-heap Java matrix (array of arrays).
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `CuVSMatrix#size()` or bigger, and each element must be of length `CuVSMatrix#columns()` or bigger. |
+| `array` | the destination array. Must be of length `CuVSMatrix.size()` or bigger, and each element must be of length `CuVSMatrix.columns()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:225`_
 
@@ -233,7 +233,7 @@ Copies the content of this dataset to an on-heap Java matrix (array of arrays).
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `CuVSMatrix#size()` or bigger, and each element must be of length `CuVSMatrix#columns()` or bigger. |
+| `array` | the destination array. Must be of length `CuVSMatrix.size()` or bigger, and each element must be of length `CuVSMatrix.columns()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:233`_
 
@@ -249,7 +249,7 @@ Copies the content of this dataset to an on-heap Java matrix (array of arrays).
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `CuVSMatrix#size()` or bigger, and each element must be of length `CuVSMatrix#columns()` or bigger. |
+| `array` | the destination array. Must be of length `CuVSMatrix.size()` or bigger, and each element must be of length `CuVSMatrix.columns()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:241`_
 
@@ -281,7 +281,7 @@ Returns a host matrix; if the matrix is already a host matrix, a "weak" referenc
 is returned. If the matrix is a device matrix, a newly allocated matrix will be populated with data from
 the device matrix.
 The returned host matrix will need to be managed by the caller, which will be
-responsible to call `CuVSMatrix#close()` to free its resources when done.
+responsible to call `CuVSMatrix.close()` to free its resources when done.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:259`_
 
@@ -313,7 +313,7 @@ Returns a device matrix; if this matrix is already a device matrix, a "weak" ref
 is returned. If the matrix is a host matrix, a newly allocated matrix will be populated with data from
 the host matrix.
 The returned device matrix will need to be managed by the caller, which will be
-responsible to call `CuVSMatrix#close()` to free its resources when done.
+responsible to call `CuVSMatrix.close()` to free its resources when done.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:277`_
 
@@ -330,7 +330,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:280`_
 ## CuVSMatrix.DataType
 
 ```java
-enum DataType
+public static enum DataType
 ```
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:19`_
@@ -339,11 +339,11 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:19`_
 
 | Name | Description |
 | --- | --- |
-| `FLOAT` |  |
-| `HALF` |  |
-| `INT` |  |
-| `UINT` |  |
-| `BYTE` |  |
+| `FLOAT(4)` |  |
+| `HALF(2)` |  |
+| `INT(4)` |  |
+| `UINT(4)` |  |
+| `BYTE(1)` |  |
 
 ### bytes
 
@@ -356,7 +356,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:32`_
 ## CuVSMatrix.MemoryKind
 
 ```java
-enum MemoryKind
+public static enum MemoryKind
 ```
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:37`_
@@ -371,7 +371,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:37`_
 ## CuVSMatrix.Builder
 
 ```java
-interface Builder<T extends CuVSMatrix> extends AutoCloseable
+public static interface Builder<T extends CuVSMatrix> extends AutoCloseable
 ```
 
 A builder to construct a new matrix one row at a time
@@ -452,7 +452,7 @@ Completes the matrix and transfers ownership to the caller.
 
 If this method fails, callers should close the builder. Built-in builders then release
 matrix storage allocated during builder construction; providers that inherit the default
-no-op `#close()` implementation do not.
+no-op `close()` implementation do not.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:112`_
 
@@ -463,10 +463,10 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:112`_
 ```
 
 Closes this builder. Built-in builders release matrix storage unless ownership was
-transferred by a successful `#build()`.
+transferred by a successful `build()`.
 
 The default implementation preserves compatibility with providers compiled before
-builders became closeable. Builders that allocate storage before `#build()` should
+builders became closeable. Builders that allocate storage before `build()` should
 override this method.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSMatrix.java:123`_

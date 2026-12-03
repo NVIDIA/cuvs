@@ -106,7 +106,7 @@ public long getNNDescentNumIterations()
 ```
 
 Gets the number of iterations to run if building with
-`CagraGraphBuildAlgo#NN_DESCENT`
+`CagraGraphBuildAlgo.NN_DESCENT`
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:422`_
 
@@ -184,10 +184,10 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:34`
 
 | Name | Description |
 | --- | --- |
-| `AUTO_SELECT` | Select build algorithm automatically |
-| `IVF_PQ` | Use IVF-PQ to build all-neighbors knn graph |
-| `NN_DESCENT` | Experimental, use NN-Descent to build all-neighbors knn graph |
-| `ACE` | Experimental, use ACE (Augmented Core Extraction) to build graph for large datasets. 4 to be consistent with the other interfaces. |
+| `AUTO_SELECT(0)` | Select build algorithm automatically |
+| `IVF_PQ(1)` | Use IVF-PQ to build all-neighbors knn graph |
+| `NN_DESCENT(2)` | Experimental, use NN-Descent to build all-neighbors knn graph |
+| `ACE(4)` | Experimental, use ACE (Augmented Core Extraction) to build graph for large datasets. 4 to be consistent with the other interfaces. |
 
 ### value
 
@@ -222,8 +222,8 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:75`
 
 | Name | Description |
 | --- | --- |
-| `SIMILAR_SEARCH_PERFORMANCE` | Create a graph that is very similar to an HNSW graph in terms of the number of nodes and search performance. Unlike HNSW, the maximum degree of the graph is not fixed to `2*M`, but is decided according the internal logic (smaller than `2*M`). The edge selection criteria of the two algorithms also differ, so there's always a difference in the performance of the two.<br /><br />This function attempts to produce such a graph that the QPS and recall of the two graphs being searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends to have a "longer tail" on the low recall side (that is being slightly faster and less precise). |
-| `SAME_GRAPH_FOOTPRINT` | Create a graph that has the same binary size as an HNSW graph with the given parameters (graph_degree = 2 * M) while trying to match the search performance as closely as possible.<br /><br />The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce the same recalls and QPS for the same parameter ef. The graphs are different internally. For the same ef, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS. However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the curve). |
+| `SIMILAR_SEARCH_PERFORMANCE(0)` | Create a graph that is very similar to an HNSW graph in terms of the number of nodes and search performance. Unlike HNSW, the maximum degree of the graph is not fixed to `2*M`, but is decided according the internal logic (smaller than `2*M`). The edge selection criteria of the two algorithms also differ, so there's always a difference in the performance of the two.<br /><br />This function attempts to produce such a graph that the QPS and recall of the two graphs being searched by HNSW are close for any search parameter combination. The CAGRA-produced graph tends to have a "longer tail" on the low recall side (that is being slightly faster and less precise). |
+| `SAME_GRAPH_FOOTPRINT(1)` | Create a graph that has the same binary size as an HNSW graph with the given parameters (graph_degree = 2 * M) while trying to match the search performance as closely as possible.<br /><br />The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce the same recalls and QPS for the same parameter ef. The graphs are different internally. For the same ef, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS. However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the curve). |
 
 ### value
 
@@ -257,27 +257,27 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:122
 
 | Name | Description |
 | --- | --- |
-| `L2Expanded` | evaluate as dist_ij = sum(x_ik^2) + sum(y_ij)^2 - 2*sum(x_ik * y_jk) |
-| `L2SqrtExpanded` | same as above, but inside the epilogue, perform square root operation |
-| `CosineExpanded` | cosine distance |
-| `L1` | L1 distance * |
-| `L2Unexpanded` | evaluate as dist_ij += (x_ik - y-jk)^2 * |
-| `L2SqrtUnexpanded` | same as above, but inside the epilogue, perform square root operation |
-| `InnerProduct` | basic inner product |
-| `Linf` | Chebyshev (Linf) distance |
-| `Canberra` | Canberra distance |
-| `LpUnexpanded` | Generalized Minkowski distance |
-| `CorrelationExpanded` | Correlation distance |
-| `JaccardExpanded` | Jaccard distance |
-| `HellingerExpanded` | Hellinger distance |
-| `Haversine` | Haversine distance |
-| `BrayCurtis` | Bray-Curtis distance |
-| `JensenShannon` | Jensen-Shannon distance |
-| `HammingUnexpanded` | Hamming distance |
-| `KLDivergence` | KLDivergence |
-| `RusselRaoExpanded` | RusselRao |
-| `DiceExpanded` | Dice-Sorensen distance |
-| `Precomputed` | Precomputed (special value) |
+| `L2Expanded(0)` | evaluate as dist_ij = sum(x_ik^2) + sum(y_ij)^2 - 2*sum(x_ik * y_jk) |
+| `L2SqrtExpanded(1)` | same as above, but inside the epilogue, perform square root operation |
+| `CosineExpanded(2)` | cosine distance |
+| `L1(3)` | L1 distance * |
+| `L2Unexpanded(4)` | evaluate as dist_ij += (x_ik - y-jk)^2 * |
+| `L2SqrtUnexpanded(5)` | same as above, but inside the epilogue, perform square root operation |
+| `InnerProduct(6)` | basic inner product |
+| `Linf(7)` | Chebyshev (Linf) distance |
+| `Canberra(8)` | Canberra distance |
+| `LpUnexpanded(9)` | Generalized Minkowski distance |
+| `CorrelationExpanded(10)` | Correlation distance |
+| `JaccardExpanded(11)` | Jaccard distance |
+| `HellingerExpanded(12)` | Hellinger distance |
+| `Haversine(13)` | Haversine distance |
+| `BrayCurtis(14)` | Bray-Curtis distance |
+| `JensenShannon(15)` | Jensen-Shannon distance |
+| `HammingUnexpanded(16)` | Hamming distance |
+| `KLDivergence(17)` | KLDivergence |
+| `RusselRaoExpanded(18)` | RusselRao |
+| `DiceExpanded(19)` | Dice-Sorensen distance |
+| `Precomputed(100)` | Precomputed (special value) |
 
 ### value
 
@@ -311,8 +311,8 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:230
 
 | Name | Description |
 | --- | --- |
-| `PER_SUBSPACE` |  |
-| `PER_CLUSTER` |  |
+| `PER_SUBSPACE(0)` |  |
+| `PER_CLUSTER(1)` |  |
 
 ### value
 
@@ -346,36 +346,36 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndexParams.java:256
 
 | Name | Description |
 | --- | --- |
-| `CUDA_R_16F` |  |
-| `CUDA_C_16F` |  |
-| `CUDA_R_16BF` |  |
-| `CUDA_C_16BF` |  |
-| `CUDA_R_32F` |  |
-| `CUDA_C_32F` |  |
-| `CUDA_R_64F` |  |
-| `CUDA_C_64F` |  |
-| `CUDA_R_4I` |  |
-| `CUDA_C_4I` |  |
-| `CUDA_R_4U` |  |
-| `CUDA_C_4U` |  |
-| `CUDA_R_8I` |  |
-| `CUDA_C_8I` |  |
-| `CUDA_R_8U` |  |
-| `CUDA_C_8U` |  |
-| `CUDA_R_16I` |  |
-| `CUDA_C_16I` |  |
-| `CUDA_R_16U` |  |
-| `CUDA_C_16U` |  |
-| `CUDA_R_32I` |  |
-| `CUDA_C_32I` |  |
-| `CUDA_R_32U` |  |
-| `CUDA_C_32U` |  |
-| `CUDA_R_64I` |  |
-| `CUDA_C_64I` |  |
-| `CUDA_R_64U` |  |
-| `CUDA_C_64U` |  |
-| `CUDA_R_8F_E4M3` |  |
-| `CUDA_R_8F_E5M2` |  |
+| `CUDA_R_16F(2)` |  |
+| `CUDA_C_16F(6)` |  |
+| `CUDA_R_16BF(14)` |  |
+| `CUDA_C_16BF(15)` |  |
+| `CUDA_R_32F(0)` |  |
+| `CUDA_C_32F(4)` |  |
+| `CUDA_R_64F(1)` |  |
+| `CUDA_C_64F(5)` |  |
+| `CUDA_R_4I(16)` |  |
+| `CUDA_C_4I(17)` |  |
+| `CUDA_R_4U(18)` |  |
+| `CUDA_C_4U(19)` |  |
+| `CUDA_R_8I(3)` |  |
+| `CUDA_C_8I(7)` |  |
+| `CUDA_R_8U(8)` |  |
+| `CUDA_C_8U(9)` |  |
+| `CUDA_R_16I(20)` |  |
+| `CUDA_C_16I(21)` |  |
+| `CUDA_R_16U(22)` |  |
+| `CUDA_C_16U(23)` |  |
+| `CUDA_R_32I(10)` |  |
+| `CUDA_C_32I(11)` |  |
+| `CUDA_R_32U(12)` |  |
+| `CUDA_C_32U(13)` |  |
+| `CUDA_R_64I(24)` |  |
+| `CUDA_C_64I(25)` |  |
+| `CUDA_R_64U(26)` |  |
+| `CUDA_C_64U(27)` |  |
+| `CUDA_R_8F_E4M3(28)` |  |
+| `CUDA_R_8F_E5M2(29)` |  |
 
 ### value
 
@@ -553,13 +553,13 @@ public Builder withNNDescentNumIterations(long nnDescentNiter)
 ```
 
 Sets the Number of Iterations to run if building with
-`CagraGraphBuildAlgo#NN_DESCENT`.
+`CagraGraphBuildAlgo.NN_DESCENT`.
 
 **Parameters**
 
 | Name | Description |
 | --- | --- |
-| `nnDescentNiter` | number of Iterations to run if building with `CagraGraphBuildAlgo#NN_DESCENT` |
+| `nnDescentNiter` | number of Iterations to run if building with `CagraGraphBuildAlgo.NN_DESCENT` |
 
 **Returns**
 

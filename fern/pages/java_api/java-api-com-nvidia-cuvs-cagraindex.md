@@ -75,7 +75,7 @@ PaddedDatasetView makePaddedDatasetView(CuVSMatrix dataset) throws Throwable
 
 Create a caller-owned padded dataset view handle from a matrix that is already
 padded to CAGRA's required row stride. For unpadded matrices use
-`#makePaddedDataset(CuVSMatrix)`.
+`makePaddedDataset(CuVSMatrix)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:163`_
 
@@ -437,9 +437,9 @@ Reports whether the rows of `dataset` already sit at the row stride CAGRA requir
 is the row length in bytes rounded up to a 16 byte boundary.
 
 Use it to pick between the two padded dataset factories: a matrix that is already padded has
-to go through `#makePaddedDatasetView(CuVSMatrix)`, because cuVS rejects a request to
+to go through `makePaddedDatasetView(CuVSMatrix)`, because cuVS rejects a request to
 copy it into padded storage it already occupies, and one that is not has to go through
-`#makePaddedDataset(CuVSMatrix)`.
+`makePaddedDataset(CuVSMatrix)`.
 
 **Parameters**
 
@@ -456,7 +456,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:388`_
 ## CagraIndex.DatasetView
 
 ```java
-abstract class DatasetView implements AutoCloseable
+public abstract static class DatasetView implements AutoCloseable
 ```
 
 Caller-owned non-owning dataset view handle.
@@ -506,7 +506,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:55`_
 ## CagraIndex.PaddedDatasetView
 
 ```java
-final class PaddedDatasetView extends DatasetView
+public static final class PaddedDatasetView extends DatasetView
 ```
 
 Caller-owned padded dataset view.
@@ -524,7 +524,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:66`_
 ## CagraIndex.StandardDatasetView
 
 ```java
-final class StandardDatasetView extends DatasetView
+public static final class StandardDatasetView extends DatasetView
 ```
 
 Caller-owned standard dataset view.
@@ -542,11 +542,11 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:71`_
 ## CagraIndex.DeserializeDataset
 
 ```java
-abstract class DeserializeDataset implements AutoCloseable
+public abstract static class DeserializeDataset implements AutoCloseable
 ```
 
 Caller-owned dataset handle populated by explicit deserialization or created by
-`#makePaddedDataset(CuVSMatrix)`.
+`makePaddedDataset(CuVSMatrix)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:78`_
 
@@ -603,7 +603,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:112`_
 ## CagraIndex.PaddedDataset
 
 ```java
-final class PaddedDataset extends DeserializeDataset
+public static final class PaddedDataset extends DeserializeDataset
 ```
 
 Owning padded dataset handle. Keep this alive for as long as any index using it remains in
@@ -622,7 +622,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:126`_
 ## CagraIndex.StandardDataset
 
 ```java
-final class StandardDataset extends DeserializeDataset
+public static final class StandardDataset extends DeserializeDataset
 ```
 
 Owning standard dataset handle populated by deserialization.
@@ -640,13 +640,13 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:131`_
 ## CagraIndex.Builder
 
 ```java
-interface Builder
+public static interface Builder
 ```
 
 Builder helps configure and create an instance of `CagraIndex` from a variety of sources.
 
 Call one of the `from*` methods on the builder returned by
-`CagraIndex#newBuilder(CuVSResources)`. Each one takes the inputs that kind of index
+`CagraIndex.newBuilder(CuVSResources)`. Each one takes the inputs that kind of index
 requires and returns a builder for the optional ones, whose `build()` creates the index:
 
 `CagraIndex index = CagraIndex.newBuilder(resources).fromDataset(dataset).withIndexParams(params).build(); CagraIndex loaded = CagraIndex.newBuilder(resources).fromSerialized(inputStream).build();`
@@ -656,7 +656,7 @@ with the deprecated setters, throws `IllegalStateException`. The builders the
 `from*` methods return take each input once.
 
 Each `com.nvidia.cuvs.spi.CuVSProvider` returns its own implementation of this
-interface from `com.nvidia.cuvs.spi.CuVSProvider#newCagraIndexBuilder(CuVSResources)`.
+interface from `com.nvidia.cuvs.spi.CuVSProvider.newCagraIndexBuilder(CuVSResources)`.
 The `from*` methods are `default` methods that throw
 `UnsupportedOperationException`, so that implementations written before they existed
 still compile; the built-in provider implements all of them.
@@ -671,7 +671,7 @@ default FromDatasetBuilder fromDataset(CuVSMatrix dataset)
 
 Builds the CAGRA graph from dense vectors.
 
-The index takes ownership of `dataset` when `FromDatasetBuilder#build()`
+The index takes ownership of `dataset` when `FromDatasetBuilder.build()`
 returns, and closes it when the index is closed. If `build()` throws, the caller still
 owns it.
 
@@ -694,7 +694,7 @@ default FromDatasetBuilder fromDataset(float[][] vectors)
 ```
 
 Builds the CAGRA graph from dense vectors held in a Java array.
-`FromDatasetBuilder#build()` checks them and copies them into a matrix that the index
+`FromDatasetBuilder.build()` checks them and copies them into a matrix that the index
 owns, so changes made to the array before then reach the index.
 
 **Parameters**
@@ -720,9 +720,9 @@ distance. Only nn-descent graph construction is supported.
 
 The index stores views over the quantizer's matrices rather than copying them, so they
 must stay open for as long as the index is in use. Unless a dense dataset is attached with
-`FromBbqBuilder#withDenseDataset(CuVSMatrix)`, the index can't be searched until
-`CagraIndex#updateDataset(PaddedDatasetView)` or
-`CagraIndex#updateDataset(PaddedDataset)` attaches one.
+`FromBbqBuilder.withDenseDataset(CuVSMatrix)`, the index can't be searched until
+`CagraIndex.updateDataset(PaddedDatasetView)` or
+`CagraIndex.updateDataset(PaddedDataset)` attaches one.
 
 **Parameters**
 
@@ -748,7 +748,7 @@ every distance and the other one for the query side. The supported pairs of layo
 `PACKED_1B` with `PACKED_4B`, `TRANSPOSED_2B` or `TRANSPOSED_4B`, and
 `TRANSPOSED_2B` with `TRANSPOSED_4B`.
 
-Otherwise this behaves like `#fromBbq(BbqQuantizer)`, and both quantizers must stay
+Otherwise this behaves like `fromBbq(BbqQuantizer)`, and both quantizers must stay
 open for as long as the index is in use.
 
 **Parameters**
@@ -779,12 +779,12 @@ default FromGraphBuilder fromGraph(CagraIndexParams.CuvsDistanceType metric, CuV
 Creates an index around a graph built earlier and the dataset it was built from. No graph is
 built.
 
-The index takes ownership of `dataset` when `FromGraphBuilder#build()`
+The index takes ownership of `dataset` when `FromGraphBuilder.build()`
 returns. It never owns `graph`: a graph in host memory is copied, but one in device
 memory is used in place, so it must stay open for as long as the index is in use. The graph
-returned by `CagraIndex#getGraph()` is a view into its index's own device memory, so
+returned by `CagraIndex.getGraph()` is a view into its index's own device memory, so
 passing it directly ties the new index to that one, which must then stay open too. Pass a
-copy made with `CuVSMatrix#toHost()` to keep the two independent.
+copy made with `CuVSMatrix.toHost()` to keep the two independent.
 
 **Parameters**
 
@@ -812,10 +812,10 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:497`_
 default FromSerializedBuilder fromSerialized(InputStream inputStream)
 ```
 
-Loads an index written by `CagraIndex#serialize(OutputStream)`, with its graph and
-dataset. `FromSerializedBuilder#build()` reads `inputStream` to its end, but
+Loads an index written by `CagraIndex.serialize(OutputStream)`, with its graph and
+dataset. `FromSerializedBuilder.build()` reads `inputStream` to its end, but
 closing it is left to the caller. The index owns the loaded dataset unless
-`FromSerializedBuilder#withOutputDataset(DeserializeDataset)` hands it to the caller.
+`FromSerializedBuilder.withOutputDataset(DeserializeDataset)` hands it to the caller.
 
 **Parameters**
 
@@ -836,9 +836,9 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:511`_
 ```
 
 Sets an instance of InputStream typically used when index deserialization is
-needed. Unlike `#fromSerialized(InputStream)`, `#build()` closes it.
+needed. Unlike `fromSerialized(InputStream)`, `build()` closes it.
 
-**Deprecated:** Use `#fromSerialized(InputStream)`.
+**Deprecated:** Use `fromSerialized(InputStream)`.
 
 **Parameters**
 
@@ -861,9 +861,9 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:524`_
 Sets an input stream and an empty caller-owned output handle for explicit dataset
 deserialization. The concrete output type must match the dataset layout stored in the
 serialized index. Keep `outDataset` alive while the built index is in use. Unlike
-`#fromSerialized(InputStream)`, `#build()` closes `inputStream`.
+`fromSerialized(InputStream)`, `build()` closes `inputStream`.
 
-**Deprecated:** Use `#fromSerialized(InputStream)` and `FromSerializedBuilder#withOutputDataset(DeserializeDataset)`.
+**Deprecated:** Use `fromSerialized(InputStream)` and `FromSerializedBuilder.withOutputDataset(DeserializeDataset)`.
 
 **Parameters**
 
@@ -887,7 +887,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:539`_
 Sets a CAGRA graph instance to re-create an index from a
 previously built graph.
 
-**Deprecated:** Use `#fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`, which takes the metric directly.
+**Deprecated:** Use `fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`, which takes the metric directly.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:549`_
 
@@ -899,7 +899,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:549`_
 
 Sets the dataset vectors for building the `CagraIndex`.
 
-**Deprecated:** Use `#fromDataset(float[][])`.
+**Deprecated:** Use `fromDataset(float[][])`.
 
 **Parameters**
 
@@ -926,7 +926,7 @@ The returned index then owns the dataset, and the caller must leave it open unti
 is closed. If the build fails or uses another configured input source, ownership remains
 with the caller.
 
-**Deprecated:** Use `#fromDataset(CuVSMatrix)`. To create an index from a graph or from BBQ quantizers, pass the dataset to `#fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)` or `FromBbqBuilder#withDenseDataset(CuVSMatrix)`.
+**Deprecated:** Use `fromDataset(CuVSMatrix)`. To create an index from a graph or from BBQ quantizers, pass the dataset to `fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)` or `FromBbqBuilder.withDenseDataset(CuVSMatrix)`.
 
 **Parameters**
 
@@ -947,16 +947,16 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:576`_
 ```
 
 Builds the graph from one or two encoded BBQ representations. An optional dense dataset
-supplied with `#withDataset(CuVSMatrix)` is attached before search; otherwise call
-`CagraIndex#updateDataset(PaddedDatasetView)` or
-`CagraIndex#updateDataset(PaddedDataset)` before searching.
+supplied with `withDataset(CuVSMatrix)` is attached before search; otherwise call
+`CagraIndex.updateDataset(PaddedDatasetView)` or
+`CagraIndex.updateDataset(PaddedDataset)` before searching.
 
 The index stores views over the quantizer tensors rather than copying them, so they must
 stay open for as long as the index is in use. A dense dataset passed to
-`#withDataset(CuVSMatrix)` is owned by the index, as it is for a non-BBQ build, and is
+`withDataset(CuVSMatrix)` is owned by the index, as it is for a non-BBQ build, and is
 closed with it.
 
-**Deprecated:** Use `#fromBbq(BbqQuantizer)` or `#fromBbq(BbqQuantizer, BbqQuantizer)`.
+**Deprecated:** Use `fromBbq(BbqQuantizer)` or `fromBbq(BbqQuantizer, BbqQuantizer)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:593`_
 
@@ -969,7 +969,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:593`_
 Registers an instance of configured `CagraIndexParams` with this
 Builder.
 
-**Deprecated:** Use `FromDatasetBuilder#withIndexParams(CagraIndexParams)` or `FromBbqBuilder#withIndexParams(CagraIndexParams)`. An index created from a graph takes its metric as an argument of `#fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`.
+**Deprecated:** Use `FromDatasetBuilder.withIndexParams(CagraIndexParams)` or `FromBbqBuilder.withIndexParams(CagraIndexParams)`. An index created from a graph takes its metric as an argument of `fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`.
 
 **Parameters**
 
@@ -989,7 +989,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:607`_
 @Deprecated(since = "26.12", forRemoval = true) CagraIndex build() throws Throwable
 ```
 
-Builds and returns an instance of CagraIndex. With a dataset alone, `#withIndexParams`
+Builds and returns an instance of CagraIndex. With a dataset alone, `withIndexParams`
 is optional, and without it the index is built with the defaults of
 `CagraIndexParams.Builder`. With BBQ quantizers it is optional too, and without it the
 index is built with those defaults and the quantizers' metric. With a graph it is required,
@@ -1007,11 +1007,11 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:622`_
 ## CagraIndex.FromDatasetBuilder
 
 ```java
-interface FromDatasetBuilder
+public static interface FromDatasetBuilder
 ```
 
 Builds a `CagraIndex` from dense vectors. Returned by
-`Builder#fromDataset(CuVSMatrix)` and `Builder#fromDataset(float[][])`.
+`Builder.fromDataset(CuVSMatrix)` and `Builder.fromDataset(float[][])`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:634`_
 
@@ -1050,7 +1050,7 @@ CagraIndex build() throws Throwable
 
 Builds the index. A builder creates one index, so this can be called only once,
 even if it fails. To try again, start a new builder with
-`CagraIndex#newBuilder(CuVSResources)`.
+`CagraIndex.newBuilder(CuVSResources)`.
 
 **Returns**
 
@@ -1061,7 +1061,7 @@ the new index
 | Type | Description |
 | --- | --- |
 | `IllegalStateException` | if `build()` was already called, whether or not it succeeded |
-| `IllegalArgumentException` | if the array given to `Builder#fromDataset(float[][])` is empty or its rows differ in length |
+| `IllegalArgumentException` | if the array given to `Builder.fromDataset(float[][])` is empty or its rows differ in length |
 | `Throwable` | if the build fails |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:658`_
@@ -1069,11 +1069,11 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:658`_
 ## CagraIndex.FromBbqBuilder
 
 ```java
-interface FromBbqBuilder
+public static interface FromBbqBuilder
 ```
 
 Builds a `CagraIndex` from BBQ-encoded vectors. Returned by
-`Builder#fromBbq(BbqQuantizer)` and `Builder#fromBbq(BbqQuantizer, BbqQuantizer)`.
+`Builder.fromBbq(BbqQuantizer)` and `Builder.fromBbq(BbqQuantizer, BbqQuantizer)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:665`_
 
@@ -1084,7 +1084,7 @@ FromBbqBuilder withDenseDataset(CuVSMatrix dataset)
 ```
 
 Attaches full-precision vectors once the graph is built, so that the index can be searched
-straight away. The index takes ownership of `dataset` when `#build()` returns,
+straight away. The index takes ownership of `dataset` when `build()` returns,
 and closes it when the index is closed. If `build()` throws, the caller still owns it.
 
 **Parameters**
@@ -1112,8 +1112,8 @@ FromBbqBuilder withIndexParams(CagraIndexParams indexParams)
 ```
 
 Sets the build parameters. Their graph build algorithm must be
-`CagraIndexParams.CagraGraphBuildAlgo#NN_DESCENT`, or
-`CagraIndexParams.CagraGraphBuildAlgo#AUTO_SELECT`, which picks nn-descent, and their
+`CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT`, or
+`CagraIndexParams.CagraGraphBuildAlgo.AUTO_SELECT`, which picks nn-descent, and their
 metric must be the one the quantizers were encoded for. Without this call the index is built
 with the defaults of `CagraIndexParams.Builder` and the quantizers' metric.
 
@@ -1144,7 +1144,7 @@ CagraIndex build() throws Throwable
 
 Builds the index. A builder creates one index, so this can be called only once,
 even if it fails. To try again, start a new builder with
-`CagraIndex#newBuilder(CuVSResources)`.
+`CagraIndex.newBuilder(CuVSResources)`.
 
 **Returns**
 
@@ -1162,11 +1162,11 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:703`_
 ## CagraIndex.FromGraphBuilder
 
 ```java
-interface FromGraphBuilder
+public static interface FromGraphBuilder
 ```
 
 Creates a `CagraIndex` around a graph built earlier. Returned by
-`Builder#fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`.
+`Builder.fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:710`_
 
@@ -1178,7 +1178,7 @@ CagraIndex build() throws Throwable
 
 Creates the index. A builder creates one index, so this can be called only once,
 even if it fails. To try again, start a new builder with
-`CagraIndex#newBuilder(CuVSResources)`.
+`CagraIndex.newBuilder(CuVSResources)`.
 
 **Returns**
 
@@ -1196,10 +1196,10 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:722`_
 ## CagraIndex.FromSerializedBuilder
 
 ```java
-interface FromSerializedBuilder
+public static interface FromSerializedBuilder
 ```
 
-Loads a serialized `CagraIndex`. Returned by `Builder#fromSerialized(InputStream)`.
+Loads a serialized `CagraIndex`. Returned by `Builder.fromSerialized(InputStream)`.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:728`_
 
@@ -1240,7 +1240,7 @@ CagraIndex build() throws Throwable
 
 Loads the index. A builder creates one index, so this can be called only once,
 even if it fails. To try again, start a new builder with
-`CagraIndex#newBuilder(CuVSResources)`.
+`CagraIndex.newBuilder(CuVSResources)`.
 
 **Returns**
 

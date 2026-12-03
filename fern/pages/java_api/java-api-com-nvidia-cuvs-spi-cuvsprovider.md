@@ -136,7 +136,7 @@ where `memorySegment` is a `java.lang.foreign.MemorySegment` containing `int siz
 In order to expose this factory in a way that is compatible with Java 21, the factory method is returned as a
 `MethodHandle` with `MethodType` equal to
 `(CuVSMatrix.class, MemorySegment.class, int.class, int.class, CuVSMatrix.DataType.class)`.
-The caller will need to invoke the factory via the `MethodHandle#invokeExact` method:
+The caller will need to invoke the factory via the `MethodHandle.invokeExact` method:
 `var matrix = (CuVSMatrix)newNativeMatrixBuilder().invokeExact(memorySegment, size, dimensions, dataType)`
 
 **Returns**
@@ -162,7 +162,7 @@ where 0 indicates "no stride" (a stride equal to the number of columns), and col
 In order to expose this factory in a way that is compatible with Java 21, the factory method is returned as a
 `MethodHandle` with `MethodType` equal to
 `(CuVSMatrix.class, MemorySegment.class, int.class, int.class, int.class, int.class, DataType.class)`.
-The caller will need to invoke the factory via the `MethodHandle#invokeExact` method:
+The caller will need to invoke the factory via the `MethodHandle.invokeExact` method:
 `var matrix = (CuVSMatrix)newNativeMatrixBuilder().invokeExact(memorySegment, size, dimensions, rowStride, columnStride, dataType)`
 
 **Returns**
@@ -316,8 +316,8 @@ Reports whether the rows of `dataset` already sit at the row stride CAGRA requir
 is the row length in bytes rounded up to a 16 byte boundary.
 
 This is the question that decides which of the two padded dataset factories a caller has to
-use: `CagraIndex#makePaddedDatasetView(CuVSMatrix)` for a device matrix that is already at
-that stride, and `CagraIndex#makePaddedDataset(CuVSMatrix)` for one that is not. Asking
+use: `CagraIndex.makePaddedDatasetView(CuVSMatrix)` for a device matrix that is already at
+that stride, and `CagraIndex.makePaddedDataset(CuVSMatrix)` for one that is not. Asking
 for the wrong one is an error rather than an inefficiency, and the stride of a matrix is not
 visible outside this library, so callers cannot answer it for themselves.
 
@@ -346,7 +346,7 @@ CagraIndex mergeCagraIndexes(CagraIndex[] indexes, CagraIndexParams mergeParams,
 ```
 
 Merges multiple CAGRA indexes into a single index, keeping only the rows selected by
-`rowFilter`. See `CagraIndex#merge(CagraIndex[], CagraIndexParams, BitSet)` for the
+`rowFilter`. See `CagraIndex.merge(CagraIndex[], CagraIndexParams, BitSet)` for the
 meaning of the filter.
 
 **Parameters**

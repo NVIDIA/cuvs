@@ -29,10 +29,10 @@ grow as needed.
 Lifecycle
 
 The handle is reference-counted. Construction grants one initial reference, held by the owner
-(typically a host-level cache), which is released by `#close()`. A thread that uses the
+(typically a host-level cache), which is released by `close()`. A thread that uses the
 handle concurrently — e.g. while it may be evicted and closed by another thread — must guard the
-use with `#tryIncRef()` / `#decRef()`. The shared device allocation is released only
-when the last reference is dropped, so a concurrent `#close()` cannot free memory that is
+use with `tryIncRef()` / `decRef()`. The shared device allocation is released only
+when the last reference is dropped, so a concurrent `close()` cannot free memory that is
 still in use.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/FilterBitsetHandle.java:37`_
@@ -46,7 +46,7 @@ boolean tryIncRef()
 ```
 
 Attempts to acquire a reference to this handle, preventing its device allocation from being
-released until a matching `#decRef()`. Callers that pass the handle to a search (or
+released until a matching `decRef()`. Callers that pass the handle to a search (or
 otherwise touch its device allocation) must hold a reference for the duration of that use.
 
 **Returns**
@@ -61,14 +61,14 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/FilterBitsetHandle.java:4
 void decRef()
 ```
 
-Releases a reference previously acquired via `#tryIncRef()`. When the last outstanding
+Releases a reference previously acquired via `tryIncRef()`. When the last outstanding
 reference is released, the shared device allocation is freed.
 
 **Throws**
 
 | Type | Description |
 | --- | --- |
-| `IllegalStateException` | if called without a matching `#tryIncRef()` |
+| `IllegalStateException` | if called without a matching `tryIncRef()` |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/FilterBitsetHandle.java:55`_
 
@@ -95,9 +95,9 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/FilterBitsetHandle.java:6
 @Override void close()
 ```
 
-Releases the initial reference held since construction. Equivalent to a single `#decRef()`
+Releases the initial reference held since construction. Equivalent to a single `decRef()`
 of the owner's reference; the device allocation is freed once this and every reference acquired
-via `#tryIncRef()` has been released. Idempotent — releasing the initial reference more
+via `tryIncRef()` has been released. Idempotent — releasing the initial reference more
 than once has no effect.
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/FilterBitsetHandle.java:74`_

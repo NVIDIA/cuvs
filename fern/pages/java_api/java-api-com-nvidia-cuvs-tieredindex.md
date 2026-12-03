@@ -131,7 +131,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndex.java:69`_
 ## TieredIndex.Builder
 
 ```java
-interface Builder
+public static interface Builder
 ```
 
 Builder interface for constructing `TieredIndex` instances.
@@ -267,7 +267,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndex.java:130`_
 ## TieredIndex.TieredIndexType
 
 ```java
-enum TieredIndexType
+public static enum TieredIndexType
 ```
 
 Enumeration of supported TieredIndex algorithm types.
@@ -283,7 +283,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndex.java:136`_
 ## TieredIndex.ExtendBuilder
 
 ```java
-interface ExtendBuilder
+public static interface ExtendBuilder
 ```
 
 Builder interface for extending existing `TieredIndex` instances with

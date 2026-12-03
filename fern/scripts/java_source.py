@@ -53,8 +53,12 @@ class JavaDeclaration:
     ``method``, ``constructor``, ``field`` or ``enum_constant``."""
     name: str
     signature: str
-    """The declaration up to its body or initializer, on one line, with
-    annotations and without comments."""
+    """The declaration up to its body, on one line, with annotations and
+    without comments. A constant field (``static final``, or in an interface)
+    keeps a literal initializer, as in ``int MAX = 512``; other fields end
+    before theirs. An enum constant starts at its name, as in ``ACE(4)``: its
+    annotations are in ``annotations``. Implicit modifiers of interface
+    members that are fields or types are shown."""
     comment: str
     """The ``/** ... */`` comment before the declaration, or ``""``."""
     line: int
@@ -135,6 +139,11 @@ def _parser():
 def _type(node, source: bytes, enclosing_kind: str | None):
     kind = TYPE_KINDS[node.type]
     decl = _declaration(node, kind, source, enclosing_kind)
+    if enclosing_kind in ("interface", "@interface"):
+        # A type nested in an interface is implicitly public and static.
+        decl.signature = _with_modifiers(
+            node, source, decl.modifiers | {"public", "static"}
+        )
     decl.supertypes = _supertypes(node)
     body = node.child_by_field_name("body")
     if body is None:
@@ -176,7 +185,13 @@ def _declaration(node, kind, source, enclosing_kind, name_node=None):
     return JavaDeclaration(
         kind=kind,
         name=_text(name_node),
-        signature=_signature(node, source),
+        # An enum constant's annotations are reported apart: its signature,
+        # such as ACE(4), names the constant and its arguments.
+        signature=_signature(
+            node,
+            source,
+            start=name_node.start_byte if kind == "enum_constant" else None,
+        ),
         comment=_text(comment) if comment is not None else "",
         line=name_node.start_point[0] + 1,
         modifiers=modifiers,
@@ -201,7 +216,9 @@ def _fields(node, source: bytes, enclosing_kind: str) -> list[JavaDeclaration]:
     if enclosing_kind in ("interface", "@interface"):
         # Interface fields are implicitly static and final: show it, as
         # javadoc does, so that they do not read like instance fields.
-        head[1:1] = [m for m in ("static", "final") if m not in modifiers]
+        head[0] = " ".join(
+            _modifier_prefix(node, source, modifiers | {"static", "final"})
+        )
     fields = []
     for declarator in node.children_by_field_name("declarator"):
         decl = _declaration(
@@ -219,8 +236,17 @@ def _fields(node, source: bytes, enclosing_kind: str) -> list[JavaDeclaration]:
         signature = " ".join(
             part for part in [*head, name.removesuffix("=").rstrip()] if part
         )
+        is_constant = (
+            enclosing_kind in ("interface", "@interface")
+            or {
+                "static",
+                "final",
+            }
+            <= modifiers
+        )
         if (
-            value is not None
+            is_constant
+            and value is not None
             and _is_literal(value)
             and not _text(value).startswith('"""')
         ):
@@ -247,6 +273,53 @@ def _is_visible(
     return bool(modifiers & {"public", "protected"})
 
 
+# The order the Java Language Specification recommends for modifiers.
+MODIFIER_ORDER = (
+    "public",
+    "protected",
+    "private",
+    "abstract",
+    "static",
+    "final",
+    "sealed",
+    "non-sealed",
+    "strictfp",
+)
+
+
+def _with_modifiers(node, source: bytes, modifiers: frozenset[str]) -> str:
+    """Returns a type's signature with ``modifiers`` in place of its own."""
+    rest = next(
+        (c.end_byte for c in node.children if c.type == "modifiers"),
+        node.start_byte,
+    )
+    return " ".join(
+        [
+            *_modifier_prefix(node, source, modifiers),
+            _signature(node, source, start=rest),
+        ]
+    )
+
+
+def _modifier_prefix(
+    node, source: bytes, modifiers: frozenset[str]
+) -> list[str]:
+    """Returns ``node``'s annotations, then ``modifiers`` in the usual order."""
+    annotations = []
+    for child in node.children:
+        if child.type == "modifiers":
+            annotations = [
+                _one_line(source, token, token.start_byte, token.end_byte)
+                for token in child.children
+                if token.type in ("marker_annotation", "annotation")
+            ]
+    ordered = sorted(
+        modifiers,
+        key=lambda m: MODIFIER_ORDER.index(m) if m in MODIFIER_ORDER else 99,
+    )
+    return [*annotations, *ordered]
+
+
 def _annotations(node) -> frozenset[str]:
     for child in node.children:
         if child.type == "modifiers":
@@ -264,7 +337,8 @@ def _modifiers(node) -> frozenset[str]:
             return frozenset(
                 _text(token)
                 for token in child.children
-                if token.type not in ("marker_annotation", "annotation")
+                if token.type
+                not in ("marker_annotation", "annotation", *COMMENT_TYPES)
             )
     return frozenset()
 
@@ -292,14 +366,19 @@ def _doc_comment(node):
     return None
 
 
-def _signature(node, source: bytes) -> str:
-    """Returns ``node``'s source up to its body, on one line."""
+def _signature(node, source: bytes, start: int | None = None) -> str:
+    """Returns ``node``'s source up to its body, on one line.
+
+    It starts at ``start``, or else at the start of ``node``.
+    """
     end = node.end_byte
     for child in node.children:
         if child.type in BODY_TYPES or child.type == ";":
             end = child.start_byte
             break
-    return _one_line(source, node, node.start_byte, end)
+    return _one_line(
+        source, node, node.start_byte if start is None else start, end
+    )
 
 
 def _one_line(source: bytes, node, start: int, end: int) -> str:
@@ -323,8 +402,11 @@ def _one_line(source: bytes, node, start: int, end: int) -> str:
     parts.append(source[position:end].decode("utf-8"))
     text = " ".join("".join(parts).split())
     # A line break or a comment just inside parentheses leaves a space there.
-    text = text.replace("( ", "(").replace(" )", ")")
+    text = text.replace("( ", "(").replace(" )", ")").replace(" ,", ",")
     for index, literal in enumerate(literals):
+        if literal.startswith('"""'):
+            # A text block spans lines, which a signature does not.
+            literal = '"""…"""'
         text = text.replace(f"\0{index}\0", literal)
     return text
 

@@ -109,7 +109,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndex.java:65`_
 ## BruteForceIndex.Builder
 
 ```java
-interface Builder
+public static interface Builder
 ```
 
 Builder helps configure and create an instance of `BruteForceIndex`.

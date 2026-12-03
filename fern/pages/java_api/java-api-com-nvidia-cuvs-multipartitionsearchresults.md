@@ -12,11 +12,11 @@ public class MultiPartitionSearchResults
 
 Holds the decoded results of a multi-partition GPU search.
 
-Each entry `i` in [0, `#count`) identifies:
+Each entry `i` in [0, `count`) identifies:
 
-which input partition the result came from (`#getPartitionIndex(int)`)
-the local vector ordinal within that partition (`#getOrdinal(int)`)
-the raw CAGRA distance (`#getDistance(int)`)
+which input partition the result came from (`getPartitionIndex(int)`)
+the local vector ordinal within that partition (`getOrdinal(int)`)
+the raw CAGRA distance (`getDistance(int)`)
 
 
 The caller is responsible for mapping ordinals to its own global identifiers.

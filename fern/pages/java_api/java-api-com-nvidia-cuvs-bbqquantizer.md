@@ -127,12 +127,12 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BbqQuantizer.java:16`_
 
 | Name | Description |
 | --- | --- |
-| `PACKED_1B` |  |
-| `TRANSPOSED_2B` |  |
-| `TRANSPOSED_4B` |  |
-| `PACKED_4B` |  |
-| `PACKED_7B` |  |
-| `PACKED_8B` |  |
+| `PACKED_1B(0)` |  |
+| `TRANSPOSED_2B(1)` |  |
+| `TRANSPOSED_4B(2)` |  |
+| `PACKED_4B(3)` |  |
+| `PACKED_7B(4)` |  |
+| `PACKED_8B(5)` |  |
 
 ### value
 

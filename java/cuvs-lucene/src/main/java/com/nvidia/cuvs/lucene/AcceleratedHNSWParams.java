@@ -304,7 +304,7 @@ public class AcceleratedHNSWParams {
   }
 
   /**
-   * Builder class for creating an instance of {@link GPUSearchParams}
+   * Builder class for creating an instance of {@link AcceleratedHNSWParams}
    */
   public static class Builder {
 

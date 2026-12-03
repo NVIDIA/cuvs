@@ -276,6 +276,69 @@ def test_literals_are_kept_as_written():
     ]
 
 
+def test_only_constants_show_their_value():
+    fields = parse_class(
+        b"class A {\n"
+        b"  public static final int FIXED = 1;\n"
+        b"  public static int counter = 0;\n"
+        b"  public int mutable = 0;\n"
+        b"}\n"
+    )
+    assert [m.signature for m in fields.members] == [
+        "public static final int FIXED = 1",
+        "public static int counter",
+        "public int mutable",
+    ]
+
+
+def test_signature_tidying():
+    record = parse_class(
+        b'@Doc("""\n    two\n    lines\n    """)\n'
+        b"public record R(int a /* c */, String b) {}\n"
+    )
+    assert record.signature == (
+        '@Doc("""\u2026""") public record R(int a, String b)'
+    )
+
+
+def test_types_in_interfaces_are_public_and_static():
+    api = parse_class(
+        b"public interface Api {\n"
+        b"  @Deprecated abstract class View implements AutoCloseable {}\n"
+        b"  public static enum Mode { A }\n"
+        b"}\n"
+    )
+    assert [m.signature for m in api.members] == [
+        "@Deprecated public abstract static class View implements AutoCloseable",
+        "public static enum Mode",
+    ]
+    assert api.members[0].visible
+
+
+def test_comments_are_not_modifiers():
+    api = parse_class(
+        b"public interface Api {\n"
+        b'  @SuppressWarnings("x") // reason\n'
+        b"  /* why */ final int SIZE = 1;\n"
+        b'  @SuppressWarnings("x") // reason\n'
+        b"  /* why */ abstract class View {}\n"
+        b"}\n"
+    )
+    assert [(m.modifiers, m.signature) for m in api.members] == [
+        ({"final"}, '@SuppressWarnings("x") static final int SIZE = 1'),
+        (
+            {"abstract"},
+            '@SuppressWarnings("x") public abstract static class View',
+        ),
+    ]
+
+
+def test_enum_constant_signature_leaves_out_annotations():
+    algo = parse_class(b"enum Algo { @Deprecated OLD(1) }")
+    old = algo.members[0]
+    assert (old.signature, old.annotations) == ("OLD(1)", {"Deprecated"})
+
+
 def test_compact_constructor_signature_drops_comments():
     record = parse_class(
         b"public record R(\n"

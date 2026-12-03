@@ -127,7 +127,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndex.java:73`_
 ## VamanaIndex.Builder
 
 ```java
-interface Builder
+public static interface Builder
 ```
 
 Builder helps configure and create an instance of `VamanaIndex`.
@@ -163,8 +163,8 @@ Builder withDataset(CuVSMatrix dataset)
 Sets the dataset for building the `VamanaIndex`.
 
 The native builder accepts `float`, `half`, `uint8`,
-and `int8` datasets. Of those, `CuVSMatrix.DataType#FLOAT`,
-`CuVSMatrix.DataType#HALF`, and `CuVSMatrix.DataType#BYTE`
+and `int8` datasets. Of those, `CuVSMatrix.DataType.FLOAT`,
+`CuVSMatrix.DataType.HALF`, and `CuVSMatrix.DataType.BYTE`
 are reachable from Java today, where `BYTE` is unsigned.
 `int8` has no corresponding `DataType`.
 

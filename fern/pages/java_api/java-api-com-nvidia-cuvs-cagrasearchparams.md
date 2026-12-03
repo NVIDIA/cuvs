@@ -224,10 +224,10 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:32
 
 | Name | Description |
 | --- | --- |
-| `SINGLE_CTA` | for large batch sizes |
-| `MULTI_CTA` | for small batch sizes |
-| `MULTI_KERNEL` | MULTI_KERNEL |
-| `AUTO` | AUTO |
+| `SINGLE_CTA(0)` | for large batch sizes |
+| `MULTI_CTA(1)` | for small batch sizes |
+| `MULTI_KERNEL(2)` | MULTI_KERNEL |
+| `AUTO(100)` | AUTO |
 
 ### value
 
@@ -253,9 +253,9 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:63
 
 | Name | Description |
 | --- | --- |
-| `HASH` | HASH |
-| `SMALL` | SMALL |
-| `AUTO_HASH` | AUTO_HASH |
+| `HASH(0)` | HASH |
+| `SMALL(1)` | SMALL |
+| `AUTO_HASH(100)` | AUTO_HASH |
 
 ### value
 

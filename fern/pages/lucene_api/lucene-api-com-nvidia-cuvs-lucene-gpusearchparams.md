@@ -303,7 +303,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.
 public int getBuildQuality()
 ```
 
-Get the build quality handed to cuVS' build heuristic. Only consulted under the `Strategy#HEURISTIC` strategy.
+Get the build quality handed to cuVS' build heuristic. Only consulted under the `Strategy.HEURISTIC` strategy.
 
 **Returns**
 
@@ -552,7 +552,7 @@ public Builder withBuildQuality(int buildQuality)
 Set the build quality cuVS applies when deriving the build algorithm's parameters. Higher
 values trade build cost for graph quality.
 
-Only consulted under the `Strategy#HEURISTIC` strategy.
+Only consulted under the `Strategy.HEURISTIC` strategy.
 
 Valid range - Minimum: `MIN_BUILD_QUALITY`, unbounded above. cuVS documents any value
 as valid, with values below 20 being the most practical.

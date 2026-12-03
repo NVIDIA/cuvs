@@ -94,7 +94,10 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAccelerate
 ### mergeOneField
 
 ```java
+// Since Lucene 10.5
 @Override public IORunnable mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException
+// Lucene 10.2 to 10.4
+@Override public void mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException
 ```
 
 Merges one field, building its index as it does, and returns `null`: nothing is left

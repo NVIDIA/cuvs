@@ -14,7 +14,7 @@ A codec that builds HNSW graphs on the GPU over binary-quantized vectors, and wr
 Lucene's HNSW format so that they are searched on the CPU. See `LuceneAcceleratedHNSWBinaryQuantizedVectorsFormat`.
 
 This codec wraps `Lucene104Codec`, the default codec of Lucene 10.4. Once a later Lucene
-release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSWBinaryQuantized` to write.
+release replaces that default, this codec can only read existing indexes; use `CuVSCodecs.acceleratedHNSWBinaryQuantized` to write.
 
 _Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:20`_
 

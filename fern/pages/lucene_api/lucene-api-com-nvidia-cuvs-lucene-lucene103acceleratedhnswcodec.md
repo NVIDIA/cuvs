@@ -15,7 +15,7 @@ are searched on the CPU. Falls back to building the graph on the CPU when no GPU
 available.
 
 This codec wraps `Lucene103Codec`, the default codec of Lucene 10.3. Once a later Lucene
-release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSW` to write.
+release replaces that default, this codec can only read existing indexes; use `CuVSCodecs.acceleratedHNSW` to write.
 
 _Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWCodec.java:18`_
 

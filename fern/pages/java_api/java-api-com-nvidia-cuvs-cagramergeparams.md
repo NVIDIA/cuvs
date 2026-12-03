@@ -56,8 +56,8 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraMergeParams.java:44`
 
 | Name | Description |
 | --- | --- |
-| `PHYSICAL` |  |
-| `LOGICAL` |  |
+| `PHYSICAL(0)` |  |
+| `LOGICAL(1)` |  |
 
 ### value
 

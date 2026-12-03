@@ -93,7 +93,10 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 ### mergeOneField
 
 ```java
+// Since Lucene 10.5
 @Override public IORunnable mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException
+// Lucene 10.2 to 10.4
+@Override public void mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException
 ```
 
 Merges one field, building its index as it does, and returns `null`: nothing is left
@@ -116,9 +119,9 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 | Name | Description |
 | --- | --- |
-| `CAGRA` | Builds a CAGRA index. |
-| `BRUTE_FORCE` | Builds a Brute Force index. |
-| `CAGRA_AND_BRUTE_FORCE` | Builds both - CAGRA and Brute Force indexes. |
+| `CAGRA(true, false)` | Builds a CAGRA index. |
+| `BRUTE_FORCE(false, true)` | Builds a Brute Force index. |
+| `CAGRA_AND_BRUTE_FORCE(true, true)` | Builds both - CAGRA and Brute Force indexes. |
 
 ### isCagra
 

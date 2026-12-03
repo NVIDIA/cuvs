@@ -88,7 +88,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWFormat()
 ```
 
-Returns the vectors format used by `#acceleratedHNSW()`, for use with a per-field codec.
+Returns the vectors format used by `acceleratedHNSW()`, for use with a per-field codec.
 
 **Returns**
 
@@ -102,7 +102,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWFormat(AcceleratedHNSWParams params)
 ```
 
-Returns the vectors format used by `#acceleratedHNSW(AcceleratedHNSWParams)`, for use
+Returns the vectors format used by `acceleratedHNSW(AcceleratedHNSWParams)`, for use
 with a per-field codec.
 
 **Parameters**
@@ -158,7 +158,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWScalarQuantizedFormat()
 ```
 
-Returns the vectors format used by `#acceleratedHNSWScalarQuantized()`, for use with a
+Returns the vectors format used by `acceleratedHNSWScalarQuantized()`, for use with a
 per-field codec.
 
 **Returns**
@@ -173,7 +173,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWScalarQuantizedFormat(AcceleratedHNSWParams params)
 ```
 
-Returns the vectors format used by `#acceleratedHNSWScalarQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
+Returns the vectors format used by `acceleratedHNSWScalarQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
 
 **Parameters**
 
@@ -228,7 +228,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWBinaryQuantizedFormat()
 ```
 
-Returns the vectors format used by `#acceleratedHNSWBinaryQuantized()`, for use with a
+Returns the vectors format used by `acceleratedHNSWBinaryQuantized()`, for use with a
 per-field codec.
 
 **Returns**
@@ -243,7 +243,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat acceleratedHNSWBinaryQuantizedFormat(AcceleratedHNSWParams params)
 ```
 
-Returns the vectors format used by `#acceleratedHNSWBinaryQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
+Returns the vectors format used by `acceleratedHNSWBinaryQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
 
 **Parameters**
 
@@ -320,7 +320,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat gpuSearchFormat()
 ```
 
-Returns the vectors format used by `#gpuSearch()`, for use with a per-field codec.
+Returns the vectors format used by `gpuSearch()`, for use with a per-field codec.
 
 **Returns**
 
@@ -334,7 +334,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat gpuSearchFormat(GPUSearchParams params)
 ```
 
-Returns the vectors format used by `#gpuSearch(GPUSearchParams)`, for use with a
+Returns the vectors format used by `gpuSearch(GPUSearchParams)`, for use with a
 per-field codec.
 
 **Parameters**
@@ -355,7 +355,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:
 public static KnnVectorsFormat gpuSearchFormat(GPUSearchParams params, FilterBitsetCacheConfig filterCacheConfig)
 ```
 
-Returns the vectors format used by `#gpuSearch(GPUSearchParams, FilterBitsetCacheConfig)`, for use with a per-field codec.
+Returns the vectors format used by `gpuSearch(GPUSearchParams, FilterBitsetCacheConfig)`, for use with a per-field codec.
 
 **Parameters**
 

@@ -153,8 +153,8 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:42
 
 | Name | Description |
 | --- | --- |
-| `L2Expanded` | Squared L2. |
-| `L2SqrtExpanded` | Euclidean, the square root of `#L2Expanded`. |
+| `L2Expanded(0)` | Squared L2. |
+| `L2SqrtExpanded(1)` | Euclidean, the square root of `L2Expanded`. |
 
 ### value
 
@@ -196,7 +196,7 @@ Sets the maximum degree of the output graph.
 
 | Name | Description |
 | --- | --- |
-| `graphDegree` | the graph degree, one of `VamanaIndexParams#supportedGraphDegrees()` |
+| `graphDegree` | the graph degree, one of `VamanaIndexParams.supportedGraphDegrees()` |
 
 **Returns**
 

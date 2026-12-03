@@ -268,8 +268,16 @@ class JavaMember:
     # The types of a method's or constructor's parameters, which with its name
     # identify an override.
     parameter_types: tuple[str, ...] = ()
+    # "method", "constructor", "field" or "enum_constant".
+    kind: str = "method"
     # Whether the member is annotated @Override.
     overrides: bool = False
+    # Whether the member is annotated @Deprecated.
+    deprecated: bool = False
+    # For a member inherited from a compat base (java/cuvs-lucene/compat) whose
+    # signature depends on the Lucene release: each signature, newest first,
+    # with the releases it applies to.
+    lucene_signatures: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -3053,9 +3061,12 @@ def generate_lucene_api_pages() -> None:
             "These pages are generated from the Java source files in "
             "`java/cuvs-lucene/src/main` and `java/cuvs-lucene/lucene-*/src/since`. "
             "Members that classes inherit from the package-private bases in "
-            "`java/cuvs-lucene/compat` are shown as they are on "
-            f"Lucene {newest_lucene_version()}, the newest supported release; "
-            "their signatures can differ on earlier releases.\n\n"
+            "`java/cuvs-lucene/compat` are documented as they are on "
+            f"Lucene {newest_lucene_version()}, the newest supported release. "
+            "When a member's signature depends on the Lucene release, each "
+            "signature is shown with the releases it applies to. A member "
+            "that the bases declare only for later releases is not marked, "
+            "and may be missing on earlier ones.\n\n"
             "For an introduction to the codecs, configuration, and tuning, see the "
             "[Lucene Integration](/user-guide/lucene) guide."
         ),
@@ -3139,7 +3150,7 @@ def render_java_type(
                 f"### {heading_text(member.name)}",
                 "",
                 "```java",
-                member.signature,
+                *java_member_signature(member),
                 "```",
                 "",
                 *paragraph(java_member_description(member)),
@@ -3154,7 +3165,7 @@ def render_java_constants(constants: list[JavaMember]) -> list[str]:
     lines = ["**Constants**", "", "| Name | Description |", "| --- | --- |"]
     for constant in constants:
         description = constant.doc.summary
-        if constant.doc.is_deprecated:
+        if constant.doc.is_deprecated or constant.deprecated:
             deprecated = " ".join(
                 part
                 for part in ("Deprecated.", constant.doc.deprecated)
@@ -3164,9 +3175,23 @@ def render_java_constants(constants: list[JavaMember]) -> list[str]:
                 part for part in (deprecated, description) if part
             )
         lines.append(
-            f"| `{escape_code(constant.name)}` | {render_table_description(description)} |"
+            f"| `{escape_code(constant.signature)}` | {render_table_description(description)} |"
         )
     lines.append("")
+    return lines
+
+
+def java_member_signature(member: JavaMember) -> list[str]:
+    """Returns the lines of a member's signature block.
+
+    A member whose signature depends on the Lucene release has a line for each
+    signature, after a comment naming the releases it applies to.
+    """
+    if not member.lucene_signatures:
+        return [member.signature]
+    lines = []
+    for releases, signature in member.lucene_signatures:
+        lines.extend([f"// {releases}", signature])
     return lines
 
 
@@ -3266,6 +3291,25 @@ def java_hidden_base_path(klass: JavaClass, roots: list[Path]) -> Path:
     )
 
 
+def lucene_modules() -> list[tuple[str, list[str]]]:
+    """Returns each lucene-10.x module's Lucene version and compat variants.
+
+    The modules come oldest first.
+    """
+    modules = []
+    for pom in (REPO_DIR / "java" / "cuvs-lucene").glob("lucene-*/pom.xml"):
+        variants = re.findall(
+            r"<cuvs\.lucene\.compat\.\w+>([^<]+)</",
+            pom.read_text(encoding="utf-8"),
+        )
+        modules.append((pom.parent.name.removeprefix("lucene-"), variants))
+    return sorted(modules, key=lambda module: lucene_version_key(module[0]))
+
+
+def lucene_version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
 def newest_lucene_pom() -> Path | None:
     """Returns the pom of the module for the newest supported Lucene release."""
     poms = sorted(
@@ -3311,11 +3355,15 @@ def inherited_java_members(
     constructors, which Java does not inherit.
     """
     declared = {
-        (member.name, member.parameter_types) for member in klass.members
+        java_member_key(member.kind, member.name, member.parameter_types)
+        for member in klass.members
     }
     source = base_path.relative_to(REPO_DIR).as_posix()
     inherited = []
     for base in parse_java_file(base_path).types:
+        if base.name != klass.hidden_base:
+            # Another type in the same file, which the class does not extend.
+            continue
         for decl in base.members:
             if (
                 not decl.visible
@@ -3325,12 +3373,140 @@ def inherited_java_members(
                 continue
             if "abstract" in decl.modifiers:
                 continue
-            if (decl.name, decl.parameter_types) in declared:
+            if (
+                java_member_key(decl.kind, decl.name, decl.parameter_types)
+                in declared
+            ):
                 continue
             member = java_member(decl)
             member.source = source
+            if source.startswith("java/cuvs-lucene/compat/"):
+                member.lucene_signatures = lucene_signatures(
+                    decl, base.name, base_path, since=lucene_since(klass)
+                )
             inherited.append(member)
     return inherited
+
+
+def lucene_since(klass: JavaClass) -> str | None:
+    """Returns the first Lucene release that has ``klass``, if not every one.
+
+    Code in lucene-10.X/src/since is compiled from that release's module on.
+    """
+    match = re.match(
+        r"java/cuvs-lucene/lucene-([\d.]+)/src/since/", klass.source
+    )
+    return match.group(1) if match else None
+
+
+def lucene_signatures(
+    decl: JavaDeclaration,
+    base_name: str,
+    base_path: Path,
+    since: str | None = None,
+) -> list[tuple[str, str]]:
+    """Returns each signature a compat base's member has, and its releases.
+
+    Each lucene-10.x module picks its variant of the base through the
+    cuvs.lucene.compat.* properties in its pom. The signatures come newest
+    first, from the releases ``since`` on. The result is empty unless the
+    signature differs between releases: a variant without the member only
+    means that the base does not override it there, not that Lucene lacks it.
+    """
+    compat_dir = REPO_DIR / "java" / "cuvs-lucene" / "compat"
+    relative = base_path.relative_to(compat_dir).parts[1:]
+    releases: dict[str, list[str]] = {}
+    modules = lucene_modules()
+    if since is not None:
+        modules = [
+            module
+            for module in modules
+            if lucene_version_key(module[0]) >= lucene_version_key(since)
+        ]
+    for version, variants in modules:
+        for variant in variants:
+            path = compat_dir.joinpath(variant, *relative)
+            if not path.exists():
+                continue
+            base = next(
+                (
+                    t
+                    for t in parse_java_file(path).types
+                    if t.name == base_name
+                ),
+                None,
+            )
+            counterpart = (
+                compat_counterpart(decl, base.members) if base else None
+            )
+            if counterpart is not None:
+                releases.setdefault(counterpart.signature, []).append(version)
+            break
+    if len(releases) < 2:
+        return []
+    all_versions = [version for version, _ in modules]
+    return [
+        (lucene_releases(versions, all_versions), signature)
+        for signature, versions in sorted(
+            releases.items(),
+            key=lambda item: all_versions.index(item[1][-1]),
+            reverse=True,
+        )
+    ]
+
+
+def compat_counterpart(
+    decl: JavaDeclaration, members: list[JavaDeclaration]
+) -> JavaDeclaration | None:
+    """Finds ``decl`` among the members of another variant of its base.
+
+    The counterpart has the same name and number of parameters, and at most
+    one parameter of another type: a Lucene release that changes a method's
+    signature changes few of them, as ``Bits`` became ``AcceptDocs``.
+    """
+    candidates = [
+        member
+        for member in members
+        if member.visible
+        and "abstract" not in member.modifiers
+        and member.kind == decl.kind
+        and member.name == decl.name
+        and len(member.parameter_types) == len(decl.parameter_types)
+    ]
+
+    def changed(member: JavaDeclaration) -> int:
+        return sum(
+            mine != theirs
+            for mine, theirs in zip(
+                decl.parameter_types, member.parameter_types
+            )
+        )
+
+    if not candidates:
+        return None
+    fewest = min(map(changed, candidates))
+    if fewest > 1:
+        # Not a changed signature but another overload, which the variant
+        # overrides instead.
+        return None
+    closest = [member for member in candidates if changed(member) == fewest]
+    return closest[0] if len(closest) == 1 else None
+
+
+def lucene_releases(versions: list[str], all_versions: list[str]) -> str:
+    """Names Lucene releases, as a range when they are consecutive.
+
+    A range up to the newest supported release has no end, so adding a release
+    that keeps the signature leaves the page as it is.
+    """
+    first = all_versions.index(versions[0])
+    if versions != all_versions[first : first + len(versions)]:
+        return "Lucene " + ", ".join(versions)
+    if versions[-1] == all_versions[-1]:
+        return f"Since Lucene {versions[0]}"
+    if len(versions) == 1:
+        return f"Lucene {versions[0]}"
+    return f"Lucene {versions[0]} to {versions[-1]}"
 
 
 def parse_java_class(path: Path) -> JavaClass | None:
@@ -3398,8 +3574,17 @@ def java_member(decl: JavaDeclaration) -> JavaMember:
         doc=parse_javadoc(decl.comment),
         line=decl.line,
         parameter_types=decl.parameter_types,
+        kind=decl.kind,
         overrides="Override" in decl.annotations,
+        deprecated="Deprecated" in decl.annotations,
     )
+
+
+def java_member_key(
+    kind: str, name: str, parameter_types: tuple[str, ...]
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Identifies a member for overriding: a field never hides a method."""
+    return kind == "field", name, parameter_types
 
 
 def clean_doxygen_comment(raw: str) -> str:
@@ -5018,6 +5203,10 @@ def clean_javadoc_text(text: str) -> str:
         # A tag wrapped across lines keeps its words on one line.
         return " ".join(value.split())
 
+    # The overridden method's description, which the generator does not read:
+    # an otherwise empty comment then counts as none.
+    text = re.sub(r"\{@inheritDoc\s*\}", "", text)
+
     text = re.sub(
         r"\{@code\s+([^}]+)\}", lambda m: keep(f"`{words(m.group(1))}`"), text
     )
@@ -5034,7 +5223,9 @@ def clean_javadoc_text(text: str) -> str:
         # target rather than starting the label.
         r"\{@link(?:plain)?\s+([^}\s(]+(?:\([^)]*\))?)(?:\s+([^}]+))?\}",
         lambda m: keep(
-            words(m.group(2)) if m.group(2) else f"`{words(m.group(1))}`"
+            words(m.group(2))
+            if m.group(2)
+            else f"`{words(m.group(1)).removeprefix('#').replace('#', '.')}`"
         ),
         text,
     )

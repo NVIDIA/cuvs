@@ -15,7 +15,7 @@ to accelerated indexing using GPUs and search using CPUs. Fallbacks to CPU
 based indexing when used on a machine without a GPU and/or cuVS.
 
 This codec wraps `Lucene101Codec`, the default codec of Lucene 10.2. On later Lucene
-releases it can only read existing indexes; use `CuVSCodecs#acceleratedHNSW` to write.
+releases it can only read existing indexes; use `CuVSCodecs.acceleratedHNSW` to write.
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:19`_
 

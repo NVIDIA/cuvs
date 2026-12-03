@@ -32,7 +32,7 @@ int getAsInt(long index)
 
 Returns the integer element at the given position. Asserts that the
 data type of the dataset on top of which this view is instantiates is
-`CuVSMatrix.DataType#INT`
+`CuVSMatrix.DataType.INT`
 
 **Parameters**
 
@@ -50,7 +50,7 @@ float getAsFloat(long index)
 
 Returns the integer element at the given position. Asserts that the
 data type of the dataset on top of which this view is instantiates is
-`CuVSMatrix.DataType#FLOAT`
+`CuVSMatrix.DataType.FLOAT`
 
 **Parameters**
 
@@ -68,7 +68,7 @@ byte getAsByte(long index)
 
 Returns the integer element at the given position. Asserts that the
 data type of the dataset on top of which this view is instantiates is
-`CuVSMatrix.DataType#BYTE`
+`CuVSMatrix.DataType.BYTE`
 
 **Parameters**
 
@@ -90,7 +90,7 @@ Copies the content of this row to an on-heap Java array.
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `RowView#size()` or bigger. |
+| `array` | the destination array. Must be of length `RowView.size()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/RowView.java:48`_
 
@@ -106,7 +106,7 @@ Copies the content of this row to an on-heap Java array.
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `RowView#size()` or bigger. |
+| `array` | the destination array. Must be of length `RowView.size()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/RowView.java:55`_
 
@@ -122,6 +122,6 @@ Copies the content of this row to an on-heap Java array.
 
 | Name | Description |
 | --- | --- |
-| `array` | the destination array. Must be of length `RowView#size()` or bigger. |
+| `array` | the destination array. Must be of length `RowView.size()` or bigger. |
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/RowView.java:62`_

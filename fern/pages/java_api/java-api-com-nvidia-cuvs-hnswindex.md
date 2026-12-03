@@ -130,7 +130,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndex.java:71`_
 ## HnswIndex.Builder
 
 ```java
-interface Builder
+public static interface Builder
 ```
 
 Builder helps configure and create an instance of `HnswIndex`.

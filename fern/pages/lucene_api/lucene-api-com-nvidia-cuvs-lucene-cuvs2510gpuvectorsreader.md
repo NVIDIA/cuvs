@@ -192,7 +192,10 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 ### getMergeInstance
 
 ```java
+// Since Lucene 10.3
 @Override public KnnVectorsReader getMergeInstance() throws IOException
+// Lucene 10.2
+@Override public KnnVectorsReader getMergeInstance()
 ```
 
 Returns a reader that reads the raw vectors through their reader's merge instance.
@@ -232,7 +235,10 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 ### search
 
 ```java
+// Since Lucene 10.3
 @Override public void search(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException
+// Lucene 10.2
+@Override public void search(String field, float[] target, KnnCollector knnCollector, Bits acceptDocs) throws IOException
 ```
 
 _Overrides an inherited method._
@@ -242,7 +248,10 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 ### search
 
 ```java
+// Since Lucene 10.3
 @Override public void search(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException
+// Lucene 10.2
+@Override public void search(String field, byte[] target, KnnCollector knnCollector, Bits acceptDocs) throws IOException
 ```
 
 _Overrides an inherited method._

@@ -14,7 +14,7 @@ cuVS based Scalar Quantized KnnVectorsFormat for indexing on GPU and searching o
 
 Stores the vectors with Lucene's `Lucene99ScalarQuantizedVectorsFormat`, which Lucene
 10.4 moved to its backward codecs. On Lucene 10.4 and later this format can only read existing
-indexes; use `CuVSCodecs#acceleratedHNSWScalarQuantizedFormat` to write.
+indexes; use `CuVSCodecs.acceleratedHNSWScalarQuantizedFormat` to write.
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedVectorsFormat.java:19`_
 

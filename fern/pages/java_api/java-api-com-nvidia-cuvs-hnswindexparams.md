@@ -116,8 +116,8 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:17`_
 
 | Name | Description |
 | --- | --- |
-| `L2Expanded` |  |
-| `InnerProduct` |  |
+| `L2Expanded(0)` |  |
+| `InnerProduct(2)` |  |
 
 ### value
 
@@ -144,9 +144,9 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:34`_
 
 | Name | Description |
 | --- | --- |
-| `NONE` | Flat hierarchy, search is base-layer only |
-| `CPU` | Full hierarchy is built using the CPU |
-| `GPU` | Full hierarchy is built using the GPU |
+| `NONE(0)` | Flat hierarchy, search is base-layer only |
+| `CPU(1)` | Full hierarchy is built using the CPU |
+| `GPU(2)` | Full hierarchy is built using the GPU |
 
 ### value
 
