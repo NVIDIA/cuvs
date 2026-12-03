@@ -12,42 +12,14 @@ public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter
 
 extends upon KnnVectorsWriter and has implementation for critical methods like flush, merge etc.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:60`_
+
 ## Public and Protected Members
-
-### CAGRA
-
-```java
-CAGRA(true, false)
-```
-
-Builds a CAGRA index.
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:81`_
-
-### BRUTE_FORCE
-
-```java
-BRUTE_FORCE(false, true)
-```
-
-Builds a Brute Force index.
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:84`_
-
-### CAGRA_AND_BRUTE_FORCE
-
-```java
-CAGRA_AND_BRUTE_FORCE(true, true)
-```
-
-Builds both - CAGRA and Brute Force indexes.
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:87`_
 
 ### CuVS2510GPUVectorsWriter
 
 ```java
-public CuVS2510GPUVectorsWriter( SegmentWriteState state, GPUSearchParams gpuSearchParams, FlatVectorsWriter flatVectorsWriter) throws IOException
+public CuVS2510GPUVectorsWriter(SegmentWriteState state, GPUSearchParams gpuSearchParams, FlatVectorsWriter flatVectorsWriter) throws IOException
 ```
 
 Initializes `CuVS2510GPUVectorsWriter`.
@@ -66,7 +38,7 @@ Initializes `CuVS2510GPUVectorsWriter`.
 | --- | --- |
 | `IOException` | I/O exceptions |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:113`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:114`_
 
 ### addField
 
@@ -76,7 +48,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Add new field for indexing.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:152`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:154`_
 
 ### flush
 
@@ -86,7 +58,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Creates the CAGRA and/or brute force indexes and writes them to the disk.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:295`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:297`_
 
 ### ramBytesUsed
 
@@ -96,7 +68,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Returns the memory usage of this object in bytes.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:680`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:682`_
 
 ### finish
 
@@ -106,7 +78,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Called once at the end before close.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:692`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:694`_
 
 ### close
 
@@ -116,7 +88,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Close the applicable resources.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:712`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:714`_
 
 ### mergeOneField
 
@@ -128,6 +100,38 @@ Merges one field, building its index as it does, and returns `null`: nothing is 
 for Lucene to run once every field has been merged. On Lucene 10.2 to 10.4, it returns nothing
 (`void`).
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-writer-105-iorunnable/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsWriter.java:29`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-writer-105-iorunnable/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsWriter.java:31`_
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:60`_
+## CuVS2510GPUVectorsWriter.IndexType
+
+```java
+public enum IndexType
+```
+
+The cuVS index Types.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:79`_
+
+**Constants**
+
+| Name | Description |
+| --- | --- |
+| `CAGRA` | Builds a CAGRA index. |
+| `BRUTE_FORCE` | Builds a Brute Force index. |
+| `CAGRA_AND_BRUTE_FORCE` | Builds both - CAGRA and Brute Force indexes. |
+
+### isCagra
+
+```java
+public boolean isCagra()
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:96`_
+
+### isBruteForce
+
+```java
+public boolean isBruteForce()
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:100`_

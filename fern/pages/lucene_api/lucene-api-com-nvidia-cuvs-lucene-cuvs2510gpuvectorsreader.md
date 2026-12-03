@@ -12,6 +12,8 @@ public class CuVS2510GPUVectorsReader extends KnnVectorsReader
 
 KnnVectorsReader instance associated with cuVS format for reading vectors from an index.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:62`_
+
 ## Public and Protected Members
 
 ### CuVS2510GPUVectorsReader
@@ -35,7 +37,7 @@ Initializes the `CuVS2510GPUVectorsReader`, checks and loads the index.
 | --- | --- |
 | `IOException` | I/O exception |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:101`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:102`_
 
 ### close
 
@@ -45,7 +47,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Closes the resources.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:485`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:487`_
 
 ### checkIntegrity
 
@@ -55,7 +57,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Checks consistency of this reader.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:519`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:521`_
 
 ### getFloatVectorValues
 
@@ -65,7 +67,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Returns the FloatVectorValues for the given field.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:528`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:530`_
 
 ### getByteVectorValues
 
@@ -77,7 +79,7 @@ Returns the ByteVectorValues for the given field.
 
 This is not supported.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:538`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:540`_
 
 ### doSearch
 
@@ -87,7 +89,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVecto
 
 Returns the k nearest neighbor documents using cuVS's CAGRA or brute force algorithm for this field, to the given vector.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:562`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:564`_
 
 ### doSearch
 
@@ -99,7 +101,7 @@ Return the k nearest neighbor documents as determined by comparison of their vec
 
 This is not supported.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:739`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:741`_
 
 ### getCagraIndexForField
 
@@ -130,7 +132,7 @@ the CAGRA index, or `null`
 | --- | --- |
 | `IOException` | I/O exception |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:852`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:853`_
 
 ### getFieldInfos
 
@@ -144,7 +146,7 @@ Gets the instance of FieldInfos.
 
 the instance of FieldInfos
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:870`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:871`_
 
 ### getCuvsIndexes
 
@@ -158,7 +160,7 @@ Gets the map of `GPUIndex` objects.
 
 the map of GPU index objects, or `null` if the reader was opened with a merge `IOContext`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:880`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:881`_
 
 ### getFieldEntries
 
@@ -172,7 +174,7 @@ Gets the map of FieldEntry objects that hold the meta information for the field.
 
 the map of FieldEntry objects
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:889`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:890`_
 
 ### getOffHeapByteSize
 
@@ -185,7 +187,7 @@ faults; searches read the raw vectors from their file, but search the cuVS index
 The file holding the cuVS indexes is only read to load them onto the GPU, so it is left out,
 even though it stays open.
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:48`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:50`_
 
 ### getMergeInstance
 
@@ -195,7 +197,7 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 
 Returns a reader that reads the raw vectors through their reader's merge instance.
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:54`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:56`_
 
 ### finishMerge
 
@@ -205,7 +207,7 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 
 Lets the raw vectors reader release what it held for the merge.
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:61`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:63`_
 
 ### getFloatVectorValues
 
@@ -215,7 +217,7 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 
 Reads the raw vectors, which are the float vectors of the fields, as `access` says.
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:67`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:69`_
 
 ### getVectorCount
 
@@ -225,6 +227,24 @@ _Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main
 
 Reads the number of vectors from the metadata of the raw vectors.
 
-_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:74`_
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:76`_
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsReader.java:62`_
+### search
+
+```java
+@Override public void search(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:81`_
+
+### search
+
+```java
+@Override public void search(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-lucene/compat/knn-vectors-reader-106-merge-instance/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsReader.java:87`_

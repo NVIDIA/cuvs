@@ -10,7 +10,163 @@ _Java package: `com.nvidia.cuvs.lucene`_
 public class GPUSearchParams
 ```
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:15`_
+
 ## Public and Protected Members
+
+### MIN_WRITER_THREADS
+
+```java
+public static final int MIN_WRITER_THREADS = 1
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:34`_
+
+### MAX_WRITER_THREADS
+
+```java
+public static final int MAX_WRITER_THREADS = 512
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:35`_
+
+### MIN_INT_GRAPH_DEG
+
+```java
+public static final int MIN_INT_GRAPH_DEG = 2
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:36`_
+
+### MAX_INT_GRAPH_DEG
+
+```java
+public static final int MAX_INT_GRAPH_DEG = 512
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:37`_
+
+### MIN_GRAPH_DEG
+
+```java
+public static final int MIN_GRAPH_DEG = 1
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:38`_
+
+### MAX_GRAPH_DEG
+
+```java
+public static final int MAX_GRAPH_DEG = 512
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:39`_
+
+### MIN_NN_DESCENT_NUM_ITERATIONS
+
+```java
+public static final int MIN_NN_DESCENT_NUM_ITERATIONS = 1
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:40`_
+
+### MAX_NN_DESCENT_NUM_ITERATIONS
+
+```java
+public static final int MAX_NN_DESCENT_NUM_ITERATIONS = 100
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:41`_
+
+### MIN_BUILD_QUALITY
+
+```java
+public static final int MIN_BUILD_QUALITY = 0
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:42`_
+
+### DEFAULT_INT_GRAPH_DEGREE
+
+```java
+public static final int DEFAULT_INT_GRAPH_DEGREE = 128
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:44`_
+
+### DEFAULT_GRAPH_DEGREE
+
+```java
+public static final int DEFAULT_GRAPH_DEGREE = 64
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:45`_
+
+### DEFAULT_CAGRA_GRAPH_BUILD_ALGO
+
+```java
+public static final CagraGraphBuildAlgo DEFAULT_CAGRA_GRAPH_BUILD_ALGO
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:46`_
+
+### DEFAULT_INDEX_TYPE
+
+```java
+public static final IndexType DEFAULT_INDEX_TYPE
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:48`_
+
+### DEFAULT_WRITER_THREADS
+
+```java
+public static final int DEFAULT_WRITER_THREADS = 32
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:49`_
+
+### DEFAULT_STRATEGY
+
+```java
+public static final Strategy DEFAULT_STRATEGY
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:50`_
+
+### DEFAULT_CUVS_DISTANCE_TYPE
+
+```java
+public static final CuvsDistanceType DEFAULT_CUVS_DISTANCE_TYPE
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:51`_
+
+### DEFAULT_NN_DESCENT_NUM_ITERATIONS
+
+```java
+public static final int DEFAULT_NN_DESCENT_NUM_ITERATIONS = 20
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:52`_
+
+### DEFAULT_BUILD_QUALITY
+
+```java
+public static final int DEFAULT_BUILD_QUALITY = 7
+```
+
+cuVS' own default for the build-quality heuristic input.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:55`_
+
+### DEFAULT_IVF_PQ_PARAMS
+
+```java
+public static final Supplier<CuVSIvfPqParams> DEFAULT_IVF_PQ_PARAMS
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:57`_
 
 ### getWriterThreads
 
@@ -24,7 +180,7 @@ Get the cuVS writer threads parameter
 
 cuVS writer threads parameter
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:115`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:116`_
 
 ### getIntermediateGraphDegree
 
@@ -38,7 +194,7 @@ Get the intermediate graph degree
 
 the graph degree parameter
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:124`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:125`_
 
 ### getGraphdegree
 
@@ -52,7 +208,7 @@ Get the graph degree
 
 the graph degree parameter
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:133`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:134`_
 
 ### getCagraGraphBuildAlgo
 
@@ -66,7 +222,7 @@ Get the CAGRA build algorithm parameter value
 
 the CAGRA build algorithm parameter value
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:142`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:143`_
 
 ### getIndexType
 
@@ -80,7 +236,7 @@ Get the index type parameter
 
 the index type parameter
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:151`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:152`_
 
 ### getCuVSIvfPqParams
 
@@ -94,7 +250,7 @@ Get the instance of CuVSIvfPqParams
 
 an instance of CuVSIvfPqParams
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:160`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:161`_
 
 ### getStrategy
 
@@ -111,7 +267,7 @@ When CUSTOM is chosen, the build algorithm and its parameters (either defaults o
 
 get the chosen `Strategy`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:173`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:174`_
 
 ### getCuvsDistanceType
 
@@ -125,7 +281,7 @@ Get the cuvs distance type
 
 the distance type
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:182`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:183`_
 
 ### getnNDescentNumIterations
 
@@ -139,7 +295,7 @@ get the number of Iterations to run if building with NN_DESCENT
 
 the number of iterations for NN_DESCENT
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:191`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:192`_
 
 ### getBuildQuality
 
@@ -153,7 +309,42 @@ Get the build quality handed to cuVS' build heuristic. Only consulted under the 
 
 the build quality
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:201`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:202`_
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:207`_
+
+## GPUSearchParams.Strategy
+
+```java
+public static enum Strategy
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:17`_
+
+**Constants**
+
+| Name | Description |
+| --- | --- |
+| `HEURISTIC` | This strategy lets cuVS auto-select the CAGRA build algorithm (and its parameters) for the given dataset.<br /><br />This is the default and the recommended strategy. |
+| `CUSTOM` | This is an option when the end-user would want to use custom parameter values.<br /><br />This strategy should only be used under expert guidance. |
+
+## GPUSearchParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder class for creating an instance of `GPUSearchParams`
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:234`_
 
 ### withWriterThreads
 
@@ -175,7 +366,7 @@ Default value - `DEFAULT_WRITER_THREADS`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:254`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:255`_
 
 ### withIntermediateGraphDegree
 
@@ -197,7 +388,7 @@ Default value - `DEFAULT_INT_GRAPH_DEGREE`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:267`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:268`_
 
 ### withGraphDegree
 
@@ -219,7 +410,7 @@ Default value - `DEFAULT_GRAPH_DEGREE`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:280`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:281`_
 
 ### withCagraGraphBuildAlgo
 
@@ -240,7 +431,7 @@ Cannot be null, defaults to NN_DESCENT
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:292`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:293`_
 
 ### withIndexType
 
@@ -261,7 +452,7 @@ Cannot be null, defaults to CAGRA
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:304`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:305`_
 
 ### withCuVSIvfPqParams
 
@@ -281,7 +472,7 @@ Set the instance of `CuVSIvfPqParams`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:315`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:316`_
 
 ### withStrategy
 
@@ -307,7 +498,7 @@ Default value - HEURISTIC
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:332`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:333`_
 
 ### withCuvsDistanceType
 
@@ -327,7 +518,7 @@ Set the CuvsDistanceType
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:343`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:344`_
 
 ### withNNDescentNumIterations
 
@@ -350,7 +541,7 @@ Default value - `DEFAULT_NN_DESCENT_NUM_ITERATIONS`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:357`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:358`_
 
 ### withBuildQuality
 
@@ -377,7 +568,7 @@ Default value - `DEFAULT_BUILD_QUALITY`
 
 instance of `Builder`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:375`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:376`_
 
 ### build
 
@@ -391,6 +582,4 @@ Creates and returns an instance of `GPUSearchParams`
 
 instance of `GPUSearchParams`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:419`_
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:15`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUSearchParams.java:420`_

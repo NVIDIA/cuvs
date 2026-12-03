@@ -47,12 +47,86 @@ Lucene expects from the segment, which can exceed `k`. A segment with only a CAG
 returns at most 1024 hits, or 512 with SINGLE_CTA; when Lucene expects more, the segment is
 searched exactly on the CPU instead, which a brute force index avoids.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:91`_
+
 ## Public and Protected Members
+
+### MIN_ITOPK
+
+```java
+public static final int MIN_ITOPK = 1
+```
+
+Smallest supported CAGRA intermediate-result count.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:94`_
+
+### MAX_ITOPK
+
+```java
+public static final int MAX_ITOPK
+```
+
+Largest intermediate-result count representable by the public Java API.
+
+This is a representational limit only. It is emphatically not a supported maximum: values
+anywhere near it are rejected by native CAGRA in practice. Native CAGRA sizes internal
+traversal hash tables from a combination of itopk_size, search_width, max_iterations, and
+(for MULTI_CTA, which `AUTO` typically selects for a single query unless there are
+enough partitions to use SINGLE_CTA) the graph degree and dataset size, none of which are
+all known at query-construction time, so this class does not attempt to replicate that sizing
+logic.
+
+Moderately oversized combinations are rejected by native CAGRA with a clear exception (see
+`Utils#handleThrowable`). Very large values are not: above roughly 1e9, native CAGRA's
+hash-table sizing loop fails to terminate and the search hangs instead of returning an error.
+See #2523. Callers should treat
+itopk_size as bounded by what their algorithm and dataset actually support, not by this
+constant.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:114`_
+
+### MAX_SINGLE_CTA_ITOPK
+
+```java
+public static final int MAX_SINGLE_CTA_ITOPK = 512
+```
+
+Largest intermediate-result count supported by CAGRA's SINGLE_CTA search algorithm.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:117`_
+
+### MIN_SEARCH_WIDTH
+
+```java
+public static final int MIN_SEARCH_WIDTH = 1
+```
+
+Smallest supported number of CAGRA search entry points.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:120`_
+
+### MAX_SEARCH_WIDTH
+
+```java
+public static final int MAX_SEARCH_WIDTH = 4_194_303
+```
+
+Largest search width that keeps CAGRA's result buffer within its unsigned 32-bit indexing
+limit at the maximum graph degree and aligned `#MAX_ITOPK`.
+
+This bound alone does not guarantee a given (iTopK, searchWidth) pair is supported: as
+with `#MAX_ITOPK`, native CAGRA may still reject a combination that exceeds its
+traversal hash table's capacity (e.g. the MULTI_CTA path that `AUTO` typically selects
+for a single query unless there are enough partitions to use SINGLE_CTA), since that capacity
+also depends on max_iterations, graph degree, and dataset size, which are not known here.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:132`_
 
 ### GPUKnnFloatVectorQuery
 
 ```java
-public GPUKnnFloatVectorQuery( String field, float[] target, int k, Query filter, int iTopK, int searchWidth)
+public GPUKnnFloatVectorQuery(String field, float[] target, int k, Query filter, int iTopK, int searchWidth)
 ```
 
 Initializes `GPUKnnFloatVectorQuery` with `CagraSearchParams.SearchAlgo#AUTO`,
@@ -69,12 +143,12 @@ and max_iterations auto-selected (0).
 | `iTopK` | CAGRA itopk_size parameter |
 | `searchWidth` | CAGRA search_width parameter |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:150`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:151`_
 
 ### GPUKnnFloatVectorQuery
 
 ```java
-public GPUKnnFloatVectorQuery( String field, float[] target, int k, Query filter, int iTopK, int searchWidth, int threadBlockSize, int maxIterations, CagraSearchParams.SearchAlgo searchAlgo)
+public GPUKnnFloatVectorQuery(String field, float[] target, int k, Query filter, int iTopK, int searchWidth, int threadBlockSize, int maxIterations, CagraSearchParams.SearchAlgo searchAlgo)
 ```
 
 Initializes `GPUKnnFloatVectorQuery`.
@@ -93,7 +167,17 @@ Initializes `GPUKnnFloatVectorQuery`.
 | `maxIterations` | nonnegative CAGRA max_iterations (0 = auto) |
 | `searchAlgo` | CAGRA search algorithm |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:168`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:169`_
+
+### rewrite
+
+```java
+@Override public Query rewrite(IndexSearcher indexSearcher) throws IOException
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:233`_
 
 ### getKnnCollectorManager
 
@@ -106,6 +190,14 @@ expecting more hits, every segment whose hits all beat the global top-k when the
 optimistic. `#approximateSearch` does not use the manager, so that second search would
 only repeat the first one.
 
-_Source: `java/cuvs-lucene/compat/knn-float-vector-query-103-acceptdocs/src/main/java/com/nvidia/cuvs/lucene/CompatKnnFloatVectorQuery.java:88`_
+_Source: `java/cuvs-lucene/compat/knn-float-vector-query-103-acceptdocs/src/main/java/com/nvidia/cuvs/lucene/CompatKnnFloatVectorQuery.java:90`_
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/GPUKnnFloatVectorQuery.java:91`_
+### approximateSearch
+
+```java
+@Override protected TopDocs approximateSearch(LeafReaderContext context, AcceptDocs acceptDocs, int visitedLimit, KnnCollectorManager knnCollectorManager) throws IOException
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-lucene/compat/knn-float-vector-query-103-acceptdocs/src/main/java/com/nvidia/cuvs/lucene/CompatKnnFloatVectorQuery.java:98`_

@@ -268,6 +268,8 @@ class JavaMember:
     # The types of a method's or constructor's parameters, which with its name
     # identify an override.
     parameter_types: tuple[str, ...] = ()
+    # Whether the member is annotated @Override.
+    overrides: bool = False
 
 
 @dataclass
@@ -286,6 +288,11 @@ class JavaClass:
     # The simple names of the types the class extends and implements, with a
     # hidden base replaced by the Lucene class it extends.
     supertypes: list[str] = field(default_factory=list)
+    # The constants of an enum, which the page lists in a table.
+    constants: list[JavaMember] = field(default_factory=list)
+    # The public nested types, each shown in its own section of the page of
+    # the top-level type. Their names are qualified: ``Outer.Nested``.
+    nested: list[JavaClass] = field(default_factory=list)
 
 
 @dataclass
@@ -3091,46 +3098,93 @@ def generate_jvm_api_pages(
             "",
             f"_Java package: `{klass.package}`_",
             "",
-            "```java",
-            klass.signature,
-            "```",
-            "",
+            *render_java_type(klass, "## Public and Protected Members"),
         ]
-        lines.extend(render_javadoc(klass.doc))
-        if klass.doc.summary:
-            lines.append("")
-        if klass.members:
-            lines.extend(["## Public and Protected Members", ""])
-            for member in klass.members:
-                lines.extend(
-                    [
-                        f"### {heading_text(member.name)}",
-                        "",
-                        "```java",
-                        member.signature,
-                        "```",
-                        "",
-                    ]
-                )
-                lines.extend(render_javadoc(member.doc))
-                if (
-                    member.doc.summary
-                    or member.doc.params
-                    or member.doc.returns
-                    or member.doc.is_deprecated
-                ):
-                    lines.append("")
-                lines.extend(
-                    [
-                        f"_Source: `{member.source or klass.source}:{member.line}`_",
-                        "",
-                    ]
-                )
-        lines.extend([f"_Source: `{klass.source}:{klass.line}`_", ""])
+        for nested in nested_java_classes(klass):
+            lines.extend([f"## {heading_text(nested.name)}", ""])
+            lines.extend(render_java_type(nested, None))
         write_page(
             out_dir / f"{api_page_route(directory, java_slug(klass))}.md",
             lines,
         )
+
+
+def nested_java_classes(klass: JavaClass) -> list[JavaClass]:
+    """Returns the nested types of ``klass``, and theirs, in source order."""
+    nested = []
+    for inner in klass.nested:
+        nested.append(inner)
+        nested.extend(nested_java_classes(inner))
+    return nested
+
+
+def render_java_type(
+    klass: JavaClass, members_heading: str | None
+) -> list[str]:
+    """Renders a type's signature, documentation, constants and members.
+
+    ``members_heading`` introduces the members, which are ``###`` sections; a
+    nested type's section has no such heading of its own.
+    """
+    lines = ["```java", klass.signature, "```", ""]
+    lines.extend(paragraph(render_javadoc(klass.doc)))
+    lines.extend([f"_Source: `{klass.source}:{klass.line}`_", ""])
+    if klass.constants:
+        lines.extend(render_java_constants(klass.constants))
+    if klass.members and members_heading is not None:
+        lines.extend([members_heading, ""])
+    for member in klass.members:
+        lines.extend(
+            [
+                f"### {heading_text(member.name)}",
+                "",
+                "```java",
+                member.signature,
+                "```",
+                "",
+                *paragraph(java_member_description(member)),
+                f"_Source: `{member.source or klass.source}:{member.line}`_",
+                "",
+            ]
+        )
+    return lines
+
+
+def render_java_constants(constants: list[JavaMember]) -> list[str]:
+    lines = ["**Constants**", "", "| Name | Description |", "| --- | --- |"]
+    for constant in constants:
+        description = constant.doc.summary
+        if constant.doc.is_deprecated:
+            deprecated = " ".join(
+                part
+                for part in ("Deprecated.", constant.doc.deprecated)
+                if part
+            )
+            description = "\n\n".join(
+                part for part in (deprecated, description) if part
+            )
+        lines.append(
+            f"| `{escape_code(constant.name)}` | {render_table_description(description)} |"
+        )
+    lines.append("")
+    return lines
+
+
+def java_member_description(member: JavaMember) -> list[str]:
+    """Renders a member's Javadoc, or notes an override that has none.
+
+    javadoc would copy the overridden method's description, but that method is
+    often in Lucene or the JDK, whose sources the generator does not read.
+    """
+    lines = render_javadoc(member.doc)
+    if not lines and member.overrides:
+        return ["_Overrides an inherited method._"]
+    return lines
+
+
+def paragraph(lines: list[str]) -> list[str]:
+    """Returns ``lines`` followed by a blank line, or nothing if empty."""
+    return [*lines, ""] if lines else []
 
 
 def java_api_group(klass: JavaClass) -> str:
@@ -3176,6 +3230,15 @@ def collect_java_classes(roots: list[Path]) -> list[JavaClass]:
             if klass is not None:
                 classes.append(klass)
     for klass in classes:
+        for nested in nested_java_classes(klass):
+            if nested.hidden_base is not None:
+                # Its page would name the Lucene class but list none of the
+                # members the hidden base adds.
+                raise SystemExit(
+                    f"{nested.source}:{nested.line}: {nested.name} extends "
+                    f"{nested.hidden_base}, which the API pages support only "
+                    "for top-level classes"
+                )
         if klass.hidden_base is not None:
             klass.members.extend(
                 inherited_java_members(
@@ -3244,7 +3307,8 @@ def inherited_java_members(
 
     Readers cannot see the base, so its public and protected members are listed
     on the page of each class that extends it, unless the class overrides them.
-    Abstract members are left out: the class implements those itself.
+    Abstract members are left out: the class implements those itself. So are
+    constructors, which Java does not inherit.
     """
     declared = {
         (member.name, member.parameter_types) for member in klass.members
@@ -3252,7 +3316,13 @@ def inherited_java_members(
     source = base_path.relative_to(REPO_DIR).as_posix()
     inherited = []
     for base in parse_java_file(base_path).types:
-        for decl in documented_java_members(base):
+        for decl in base.members:
+            if (
+                not decl.visible
+                or decl.is_type
+                or decl.kind in ("enum_constant", "constructor")
+            ):
+                continue
             if "abstract" in decl.modifiers:
                 continue
             if (decl.name, decl.parameter_types) in declared:
@@ -3269,49 +3339,56 @@ def parse_java_class(path: Path) -> JavaClass | None:
     decl = next((decl for decl in source_file.types if decl.visible), None)
     if decl is None:
         return None
-    hidden_base = next(
-        (name for name in decl.supertypes if name in JAVA_HIDDEN_SUPERTYPES),
-        None,
-    )
-    signature = re.sub(
-        r"\b(extends\s+)(\w+)",
-        lambda m: m.group(1)
-        + JAVA_HIDDEN_SUPERTYPES.get(m.group(2), m.group(2)),
-        decl.signature,
-    )
-    return JavaClass(
+    return java_class(
+        decl,
         package=source_file.package,
-        name=decl.name,
-        kind=decl.kind,
-        signature=signature,
-        doc=parse_javadoc(decl.comment),
         source=path.relative_to(REPO_DIR).as_posix(),
+        outer=None,
+    )
+
+
+def java_class(
+    decl: JavaDeclaration, *, package: str, source: str, outer: str | None
+) -> JavaClass:
+    """Converts a type declaration, with its public members and nested types."""
+    name = f"{outer}.{decl.name}" if outer else decl.name
+    klass = JavaClass(
+        package=package,
+        name=name,
+        kind=decl.kind,
+        signature=re.sub(
+            r"\b(extends\s+)(\w+)",
+            lambda m: m.group(1)
+            + JAVA_HIDDEN_SUPERTYPES.get(m.group(2), m.group(2)),
+            decl.signature,
+        ),
+        doc=parse_javadoc(decl.comment),
+        source=source,
         line=decl.line,
-        members=[
-            java_member(member) for member in documented_java_members(decl)
-        ],
-        hidden_base=hidden_base,
+        hidden_base=next(
+            (
+                name
+                for name in decl.supertypes
+                if name in JAVA_HIDDEN_SUPERTYPES
+            ),
+            None,
+        ),
         supertypes=[
             JAVA_HIDDEN_SUPERTYPES.get(name, name) for name in decl.supertypes
         ],
     )
-
-
-def documented_java_members(decl: JavaDeclaration) -> list[JavaDeclaration]:
-    """Returns the documented members readers can use, in source order.
-
-    These are the methods, constructors and enum constants of ``decl`` and of
-    its nested types.
-    """
-    members = []
     for member in decl.members:
         if not member.visible:
             continue
         if member.is_type:
-            members.extend(documented_java_members(member))
-        elif member.comment and member.kind != "field":
-            members.append(member)
-    return members
+            klass.nested.append(
+                java_class(member, package=package, source=source, outer=name)
+            )
+        elif member.kind == "enum_constant":
+            klass.constants.append(java_member(member))
+        else:
+            klass.members.append(java_member(member))
+    return klass
 
 
 def java_member(decl: JavaDeclaration) -> JavaMember:
@@ -3319,8 +3396,9 @@ def java_member(decl: JavaDeclaration) -> JavaMember:
         name=decl.name,
         signature=decl.signature,
         doc=parse_javadoc(decl.comment),
-        line=decl.comment_end_line,
+        line=decl.line,
         parameter_types=decl.parameter_types,
+        overrides="Override" in decl.annotations,
     )
 
 

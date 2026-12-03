@@ -12,37 +12,9 @@ public class HnswIndexParams
 
 Supplemental parameters to build HNSW index.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:12`_
+
 ## Public and Protected Members
-
-### NONE
-
-```java
-NONE(0)
-```
-
-Flat hierarchy, search is base-layer only
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:38`_
-
-### CPU
-
-```java
-CPU(1)
-```
-
-Full hierarchy is built using the CPU
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:43`_
-
-### GPU
-
-```java
-GPU(2)
-```
-
-Full hierarchy is built using the GPU
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:48`_
 
 ### getHierarchy
 
@@ -50,7 +22,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:48`_
 public CuvsHnswHierarchy getHierarchy()
 ```
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:98`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:99`_
 
 ### getEfConstruction
 
@@ -58,7 +30,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:98`_
 public int getEfConstruction()
 ```
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:106`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:107`_
 
 ### getNumThreads
 
@@ -66,7 +38,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:106`
 public int getNumThreads()
 ```
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:114`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:115`_
 
 ### getVectorDimension
 
@@ -74,7 +46,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:114`
 public int getVectorDimension()
 ```
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:122`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:123`_
 
 ### getM
 
@@ -89,7 +61,7 @@ used to derive the internal graph build parameters for GPU construction.
 
 the M parameter
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:132`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:133`_
 
 ### getMetric
 
@@ -103,7 +75,7 @@ Gets the distance metric type.
 
 the metric type
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:141`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:142`_
 
 ### getAceParams
 
@@ -118,7 +90,117 @@ graph build algorithm is selected automatically.
 
 the ACE parameters, or null if not set
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:151`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:152`_
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:157`_
+
+## HnswIndexParams.CuvsDistanceType
+
+```java
+public enum CuvsDistanceType
+```
+
+Distance metric types
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:17`_
+
+**Constants**
+
+| Name | Description |
+| --- | --- |
+| `L2Expanded` |  |
+| `InnerProduct` |  |
+
+### value
+
+```java
+public final int value
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:21`_
+
+## HnswIndexParams.CuvsHnswHierarchy
+
+```java
+public enum CuvsHnswHierarchy
+```
+
+Hierarchy for HNSW index when converting from CAGRA index
+
+NOTE: When the value is `NONE`, the HNSW index is built as a base-layer-only
+index.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:34`_
+
+**Constants**
+
+| Name | Description |
+| --- | --- |
+| `NONE` | Flat hierarchy, search is base-layer only |
+| `CPU` | Full hierarchy is built using the CPU |
+| `GPU` | Full hierarchy is built using the GPU |
+
+### value
+
+```java
+public final int value
+```
+
+The value for the enum choice.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:54`_
+
+## HnswIndexParams.HnswHierarchy
+
+```java
+public static class HnswHierarchy
+```
+
+Alias for `CuvsHnswHierarchy` for convenience.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:64`_
+
+### NONE
+
+```java
+public static final CuvsHnswHierarchy NONE
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:65`_
+
+### CPU
+
+```java
+public static final CuvsHnswHierarchy CPU
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:66`_
+
+### GPU
+
+```java
+public static final CuvsHnswHierarchy GPU
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:67`_
+
+## HnswIndexParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of `HnswIndexParams`.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:178`_
 
 ### Builder
 
@@ -128,7 +210,7 @@ public Builder()
 
 Constructs this Builder with an instance of Arena.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:190`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:191`_
 
 ### withHierarchy
 
@@ -151,7 +233,7 @@ index.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:202`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:203`_
 
 ### withEfConstruction
 
@@ -171,7 +253,7 @@ Sets the maximum candidate list size used during index construction.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:213`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:214`_
 
 ### withNumThreads
 
@@ -192,7 +274,7 @@ is `CPU`.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:225`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:226`_
 
 ### withVectorDimension
 
@@ -212,7 +294,7 @@ Sets the vector dimension
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:236`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:237`_
 
 ### withM
 
@@ -233,7 +315,7 @@ graph build parameters for GPU construction.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:248`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:249`_
 
 ### withMetric
 
@@ -253,7 +335,7 @@ Sets the distance metric type.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:259`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:260`_
 
 ### withAceParams
 
@@ -274,7 +356,7 @@ graph build algorithm is selected automatically.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:271`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:272`_
 
 ### build
 
@@ -288,6 +370,4 @@ Builds an instance of `HnswIndexParams`.
 
 an instance of `HnswIndexParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:281`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:12`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswIndexParams.java:282`_

@@ -16,6 +16,8 @@ Lucene's HNSW format so that they are searched on the CPU. See `Lucene104Acceler
 This codec wraps `Lucene104Codec`, the default codec of Lucene 10.4. Once a later Lucene
 release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSWScalarQuantized` to write.
 
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:20`_
+
 ## Public and Protected Members
 
 ### Lucene104AcceleratedHNSWScalarQuantizedCodec
@@ -26,7 +28,7 @@ public Lucene104AcceleratedHNSWScalarQuantizedCodec()
 
 Creates the codec with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:24`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:25`_
 
 ### Lucene104AcceleratedHNSWScalarQuantizedCodec
 
@@ -42,12 +44,12 @@ Creates the codec.
 | --- | --- |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:33`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:34`_
 
 ### Lucene104AcceleratedHNSWScalarQuantizedCodec
 
 ```java
-public Lucene104AcceleratedHNSWScalarQuantizedCodec( String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
+public Lucene104AcceleratedHNSWScalarQuantizedCodec(String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
 ```
 
 Creates the codec with a delegate chosen by the caller, for applications that wrap a codec of
@@ -63,6 +65,4 @@ later Lucene release may stop writing too.
 | `delegate` | the codec to filter |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:51`_
-
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:20`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedCodec.java:52`_

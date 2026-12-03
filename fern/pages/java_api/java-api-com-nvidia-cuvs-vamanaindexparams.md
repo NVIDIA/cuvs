@@ -15,6 +15,8 @@ Supplemental parameters to build a Vamana index.
 The defaults match the native `cuvs::neighbors::vamana::index_params`
 defaults.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:18`_
+
 ## Public and Protected Members
 
 ### supportedGraphDegrees
@@ -29,27 +31,7 @@ Returns the graph degrees the native Vamana builder supports.
 
 a copy of the supported graph degrees, in ascending order
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:30`_
-
-### L2Expanded
-
-```java
-L2Expanded(0)
-```
-
-Squared L2.
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:45`_
-
-### L2SqrtExpanded
-
-```java
-L2SqrtExpanded(1)
-```
-
-Euclidean, the square root of `#L2Expanded`.
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:50`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:31`_
 
 ### getGraphDegree
 
@@ -60,7 +42,7 @@ public int getGraphDegree()
 Gets the maximum degree of the output graph, the R parameter in the Vamana
 literature.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:97`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:98`_
 
 ### getVisitedSize
 
@@ -71,7 +53,7 @@ public int getVisitedSize()
 Gets the maximum number of visited nodes per search, the L parameter in the
 Vamana literature.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:105`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:106`_
 
 ### getVamanaIters
 
@@ -81,7 +63,7 @@ public float getVamanaIters()
 
 Gets the number of Vamana vector insertion iterations.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:112`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:113`_
 
 ### getAlpha
 
@@ -91,7 +73,7 @@ public float getAlpha()
 
 Gets the alpha pruning parameter.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:119`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:120`_
 
 ### getMaxFraction
 
@@ -101,7 +83,7 @@ public float getMaxFraction()
 
 Gets the maximum fraction of the dataset inserted per batch.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:126`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:127`_
 
 ### getBatchBase
 
@@ -111,7 +93,7 @@ public float getBatchBase()
 
 Gets the growth rate base for batch sizes.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:133`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:134`_
 
 ### getQueueSize
 
@@ -121,7 +103,7 @@ public int getQueueSize()
 
 Gets the candidate queue size.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:140`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:141`_
 
 ### getReverseBatchSize
 
@@ -131,7 +113,7 @@ public int getReverseBatchSize()
 
 Gets the maximum batch size of reverse edge processing.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:147`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:148`_
 
 ### getMetric
 
@@ -141,7 +123,66 @@ public CuvsDistanceType getMetric()
 
 Gets the distance metric.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:154`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:155`_
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:160`_
+
+## VamanaIndexParams.CuvsDistanceType
+
+```java
+public enum CuvsDistanceType
+```
+
+Distance metric types supported by the Vamana builder.
+
+The native build kernel accepts these two only. Other metrics fail inside
+the kernel rather than at parameter validation time, so they are not
+exposed here.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:42`_
+
+**Constants**
+
+| Name | Description |
+| --- | --- |
+| `L2Expanded` | Squared L2. |
+| `L2SqrtExpanded` | Euclidean, the square root of `#L2Expanded`. |
+
+### value
+
+```java
+public final int value
+```
+
+The value for the enum choice.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:56`_
+
+## VamanaIndexParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of `VamanaIndexParams`.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:185`_
+
+### Builder
+
+```java
+public Builder()
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:197`_
 
 ### withGraphDegree
 
@@ -161,7 +202,7 @@ Sets the maximum degree of the output graph.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:205`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:206`_
 
 ### withVisitedSize
 
@@ -183,7 +224,7 @@ The native builder requires this to be greater than the graph degree.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:218`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:219`_
 
 ### withVamanaIters
 
@@ -203,7 +244,7 @@ Sets the number of Vamana vector insertion iterations.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:229`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:230`_
 
 ### withAlpha
 
@@ -223,7 +264,7 @@ Sets the alpha pruning parameter.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:240`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:241`_
 
 ### withMaxFraction
 
@@ -244,7 +285,7 @@ batch decreases graph quality but improves build speed.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:252`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:253`_
 
 ### withBatchBase
 
@@ -264,7 +305,7 @@ Sets the growth rate base for batch sizes.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:263`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:264`_
 
 ### withQueueSize
 
@@ -285,7 +326,7 @@ form `(2^x) - 1`.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:275`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:276`_
 
 ### withReverseBatchSize
 
@@ -306,7 +347,7 @@ memory footprint of that stage.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:287`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:288`_
 
 ### withMetric
 
@@ -326,7 +367,7 @@ Sets the distance metric.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:298`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:299`_
 
 ### build
 
@@ -340,6 +381,4 @@ Builds an instance of `VamanaIndexParams`.
 
 an instance of `VamanaIndexParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:308`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:18`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/VamanaIndexParams.java:309`_

@@ -15,7 +15,17 @@ CuVS based codec for GPU based vector search
 This codec, named `Lucene101AcceleratedHNSWScalarQuantizedCodec`, wraps `Lucene101Codec`, the default codec of Lucene 10.2. On later Lucene releases it can only read
 existing indexes; use `CuVSCodecs#acceleratedHNSWScalarQuantized` to write.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:18`_
+
 ## Public and Protected Members
+
+### LuceneAcceleratedHNSWScalarQuantizedCodec
+
+```java
+public LuceneAcceleratedHNSWScalarQuantizedCodec()
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:22`_
 
 ### LuceneAcceleratedHNSWScalarQuantizedCodec
 
@@ -36,6 +46,12 @@ class also takes a delegate.
 | `name` | the codec's name, which Lucene records in every segment the codec writes |
 | `delegate` | the codec to filter |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:35`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:36`_
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:18`_
+### LuceneAcceleratedHNSWScalarQuantizedCodec
+
+```java
+public LuceneAcceleratedHNSWScalarQuantizedCodec(AcceleratedHNSWParams acceleratedHNSWParams)
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWScalarQuantizedCodec.java:45`_

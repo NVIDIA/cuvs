@@ -16,6 +16,8 @@ Lucene's HNSW format so that they are searched on the CPU. See `LuceneAccelerate
 This codec wraps `Lucene103Codec`, the default codec of Lucene 10.3. Once a later Lucene
 release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSWScalarQuantized` to write.
 
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:18`_
+
 ## Public and Protected Members
 
 ### Lucene103AcceleratedHNSWScalarQuantizedCodec
@@ -26,7 +28,7 @@ public Lucene103AcceleratedHNSWScalarQuantizedCodec()
 
 Creates the codec with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:22`_
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:23`_
 
 ### Lucene103AcceleratedHNSWScalarQuantizedCodec
 
@@ -42,6 +44,4 @@ Creates the codec.
 | --- | --- |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:31`_
-
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:18`_
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103AcceleratedHNSWScalarQuantizedCodec.java:32`_

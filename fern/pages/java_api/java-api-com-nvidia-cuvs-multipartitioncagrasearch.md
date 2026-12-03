@@ -18,12 +18,14 @@ merge, and the post-processing internally, then returns the merged results.
 As with `CagraIndex#search(CagraQuery)`, the query vectors may be either host- or
 device-resident; host-resident query matrices are uploaded to the device internally.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:21`_
+
 ## Public and Protected Members
 
 ### search
 
 ```java
-public static MultiPartitionSearchResults search( CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k) throws Throwable
+public static MultiPartitionSearchResults search(CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k) throws Throwable
 ```
 
 Searches multiple CAGRA index partitions for the global top-k nearest neighbors.
@@ -37,12 +39,12 @@ Searches multiple CAGRA index partitions for the global top-k nearest neighbors.
 | `query` | a single `CagraQuery` whose query matrix is searched against every partition; its search parameters are shared across all partitions |
 | `k` | number of global nearest neighbors to return per query |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:33`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:34`_
 
 ### search
 
 ```java
-public static MultiPartitionSearchResults search( CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k, List<FilterBitsetHandle> filters) throws Throwable
+public static MultiPartitionSearchResults search(CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k, List<FilterBitsetHandle> filters) throws Throwable
 ```
 
 Searches multiple CAGRA index partitions with optional per-partition device-side filters.
@@ -57,6 +59,4 @@ Searches multiple CAGRA index partitions with optional per-partition device-side
 | `k` | number of global nearest neighbors to return per query |
 | `filters` | one filter per partition, in the same order as `indices`, or `null`/empty for a fully unfiltered search. When non-null, its size must equal `indices.size()`; a `null` entry means no filter for that partition. Each handle must be obtained from `FilterBitsetHandle#create(long[])` for that partition's packed bitset; handles from other sources are not supported. |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:53`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:21`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/MultiPartitionCagraSearch.java:54`_

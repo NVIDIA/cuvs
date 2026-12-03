@@ -17,6 +17,8 @@ available.
 This codec wraps `Lucene104Codec`, the default codec of Lucene 10.4. Once a later Lucene
 release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSW` to write.
 
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:20`_
+
 ## Public and Protected Members
 
 ### Lucene104AcceleratedHNSWCodec
@@ -27,7 +29,7 @@ public Lucene104AcceleratedHNSWCodec()
 
 Creates the codec with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:24`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:25`_
 
 ### Lucene104AcceleratedHNSWCodec
 
@@ -43,12 +45,12 @@ Creates the codec.
 | --- | --- |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:33`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:34`_
 
 ### Lucene104AcceleratedHNSWCodec
 
 ```java
-public Lucene104AcceleratedHNSWCodec( String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
+public Lucene104AcceleratedHNSWCodec(String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
 ```
 
 Creates the codec with a delegate chosen by the caller, for applications that wrap a codec of
@@ -64,6 +66,4 @@ later Lucene release may stop writing too.
 | `delegate` | the codec to filter |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:51`_
-
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:20`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWCodec.java:52`_

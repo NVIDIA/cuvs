@@ -16,6 +16,8 @@ experimental phase and hence backward compatibility cannot be guaranteed.
 This codec wraps `Lucene103Codec`, the default codec of Lucene 10.3. Once a later Lucene
 release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#gpuSearch` to write.
 
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:17`_
+
 ## Public and Protected Members
 
 ### Lucene103CuVSGPUSearchCodec
@@ -26,12 +28,12 @@ public Lucene103CuVSGPUSearchCodec()
 
 Creates the codec with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:21`_
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:22`_
 
 ### Lucene103CuVSGPUSearchCodec
 
 ```java
-public Lucene103CuVSGPUSearchCodec( GPUSearchParams params, FilterBitsetCacheConfig filterCacheConfig)
+public Lucene103CuVSGPUSearchCodec(GPUSearchParams params, FilterBitsetCacheConfig filterCacheConfig)
 ```
 
 Creates the codec.
@@ -43,6 +45,4 @@ Creates the codec.
 | `params` | GPU index and search parameters |
 | `filterCacheConfig` | filter-bitset-cache configuration |
 
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:31`_
-
-_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:17`_
+_Source: `java/cuvs-lucene/lucene-10.3/src/since/java/com/nvidia/cuvs/lucene/Lucene103CuVSGPUSearchCodec.java:32`_

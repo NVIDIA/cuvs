@@ -22,6 +22,8 @@ Lucene release and the matching cuvs-lucene artifact.
 Every method throws `IllegalStateException` if the Lucene release in use is not the one
 this cuvs-lucene artifact is built for.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:26`_
+
 ## Public and Protected Members
 
 ### checkLuceneVersion
@@ -43,7 +45,7 @@ during startup.
 | --- | --- |
 | `IllegalStateException` | if the artifact is not built for the Lucene release in use; the message names the artifact to use instead |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:40`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:41`_
 
 ### acceleratedHNSW
 
@@ -58,7 +60,7 @@ parameters.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:50`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:51`_
 
 ### acceleratedHNSW
 
@@ -78,7 +80,7 @@ Returns the codec that builds HNSW graphs on the GPU and searches them on the CP
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:60`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:61`_
 
 ### acceleratedHNSWFormat
 
@@ -92,7 +94,7 @@ Returns the vectors format used by `#acceleratedHNSW()`, for use with a per-fiel
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:70`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:71`_
 
 ### acceleratedHNSWFormat
 
@@ -113,7 +115,7 @@ with a per-field codec.
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:81`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:82`_
 
 ### acceleratedHNSWScalarQuantized
 
@@ -128,7 +130,7 @@ default parameters.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:92`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:93`_
 
 ### acceleratedHNSWScalarQuantized
 
@@ -148,7 +150,7 @@ Returns the codec that builds HNSW graphs on the GPU over scalar-quantized vecto
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:102`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:103`_
 
 ### acceleratedHNSWScalarQuantizedFormat
 
@@ -163,12 +165,12 @@ per-field codec.
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:113`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:114`_
 
 ### acceleratedHNSWScalarQuantizedFormat
 
 ```java
-public static KnnVectorsFormat acceleratedHNSWScalarQuantizedFormat( AcceleratedHNSWParams params)
+public static KnnVectorsFormat acceleratedHNSWScalarQuantizedFormat(AcceleratedHNSWParams params)
 ```
 
 Returns the vectors format used by `#acceleratedHNSWScalarQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
@@ -183,7 +185,7 @@ Returns the vectors format used by `#acceleratedHNSWScalarQuantized(AcceleratedH
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:124`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:125`_
 
 ### acceleratedHNSWBinaryQuantized
 
@@ -198,7 +200,7 @@ default parameters.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:136`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:137`_
 
 ### acceleratedHNSWBinaryQuantized
 
@@ -218,7 +220,7 @@ Returns the codec that builds HNSW graphs on the GPU over binary-quantized vecto
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:146`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:147`_
 
 ### acceleratedHNSWBinaryQuantizedFormat
 
@@ -233,12 +235,12 @@ per-field codec.
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:157`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:158`_
 
 ### acceleratedHNSWBinaryQuantizedFormat
 
 ```java
-public static KnnVectorsFormat acceleratedHNSWBinaryQuantizedFormat( AcceleratedHNSWParams params)
+public static KnnVectorsFormat acceleratedHNSWBinaryQuantizedFormat(AcceleratedHNSWParams params)
 ```
 
 Returns the vectors format used by `#acceleratedHNSWBinaryQuantized(AcceleratedHNSWParams)`, for use with a per-field codec.
@@ -253,7 +255,7 @@ Returns the vectors format used by `#acceleratedHNSWBinaryQuantized(AcceleratedH
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:168`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:169`_
 
 ### gpuSearch
 
@@ -268,7 +270,7 @@ parameters.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:180`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:181`_
 
 ### gpuSearch
 
@@ -289,7 +291,7 @@ filter-bitset-cache configuration.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:191`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:192`_
 
 ### gpuSearch
 
@@ -310,7 +312,7 @@ Returns the codec that both builds and searches CAGRA indexes on the GPU.
 
 the codec
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:202`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:203`_
 
 ### gpuSearchFormat
 
@@ -324,7 +326,7 @@ Returns the vectors format used by `#gpuSearch()`, for use with a per-field code
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:212`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:213`_
 
 ### gpuSearchFormat
 
@@ -345,12 +347,12 @@ per-field codec.
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:223`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:224`_
 
 ### gpuSearchFormat
 
 ```java
-public static KnnVectorsFormat gpuSearchFormat( GPUSearchParams params, FilterBitsetCacheConfig filterCacheConfig)
+public static KnnVectorsFormat gpuSearchFormat(GPUSearchParams params, FilterBitsetCacheConfig filterCacheConfig)
 ```
 
 Returns the vectors format used by `#gpuSearch(GPUSearchParams, FilterBitsetCacheConfig)`, for use with a per-field codec.
@@ -366,6 +368,4 @@ Returns the vectors format used by `#gpuSearch(GPUSearchParams, FilterBitsetCach
 
 the vectors format
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:235`_
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:26`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVSCodecs.java:236`_

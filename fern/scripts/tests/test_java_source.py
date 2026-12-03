@@ -23,6 +23,10 @@ public abstract class Outer<T extends Comparable<T>> extends Base<T>
   /** A constant. */
   public static final String NAME = "a { b";
 
+  public static final long LIMIT = -1L, OTHER = Long.MAX_VALUE;
+
+  public static final List<String> NAMES = List.of(NAME);
+
   private int hidden;
 
   /** A method. */
@@ -116,13 +120,15 @@ def test_type(outer):
     )
     assert outer.supertypes == ["Base", "Api", "Closeable"]
     assert outer.line == 8
-    assert outer.comment_end_line == 6
     assert {"public", "abstract"} <= outer.modifiers
 
 
 def test_members_in_source_order(outer):
     assert [m.name for m in outer.members] == [
         "NAME",
+        "LIMIT",
+        "OTHER",
+        "NAMES",
         "hidden",
         "map",
         "packagePrivate",
@@ -135,10 +141,19 @@ def test_members_in_source_order(outer):
     ]
 
 
-def test_field_signature_stops_at_initializer(outer):
+def test_field_signature_keeps_only_literal_values(outer):
     name = member(outer, "NAME")
     assert name.kind == "field"
-    assert name.signature == "public static final String NAME"
+    assert name.signature == 'public static final String NAME = "a { b"'
+    assert (
+        member(outer, "LIMIT").signature
+        == "public static final long LIMIT = -1L"
+    )
+    assert member(outer, "OTHER").signature == "public static final long OTHER"
+    assert (
+        member(outer, "NAMES").signature
+        == "public static final List<String> NAMES"
+    )
     assert name.visible
     assert not member(outer, "hidden").visible
 
@@ -159,7 +174,7 @@ def test_method(outer):
 def test_comments_are_dropped_from_signatures(outer):
     constructor = member(outer, "Outer")
     assert constructor.kind == "constructor"
-    assert constructor.signature == "protected Outer( int size)"
+    assert constructor.signature == "protected Outer(int size)"
     assert constructor.comment == ""
     assert constructor.visible
 
@@ -215,8 +230,87 @@ def test_record(outer):
     assert pair.supertypes == ["Api"]
     constructor = member(pair, "Pair")
     assert constructor.kind == "constructor"
-    assert constructor.signature == "public Pair"
+    assert constructor.signature == "public Pair(int left, int right)"
+    assert constructor.parameter_types == ("int", "int")
     assert constructor.comment == "/** Checks it. */"
+
+
+def parse_class(source: bytes):
+    return parse_java_source(source).types[0]
+
+
+def test_each_name_of_a_field_declaration_is_a_field():
+    bounds = parse_class(
+        b"class A {\n"
+        b"  /** Bounds. */\n"
+        b"  public static final int MIN = 1,\n"
+        b"      MAX = 512, SIZES[] = {1};\n"
+        b"}\n"
+    )
+    assert [
+        (m.name, m.signature, m.comment, m.line) for m in bounds.members
+    ] == [
+        ("MIN", "public static final int MIN = 1", "/** Bounds. */", 3),
+        ("MAX", "public static final int MAX = 512", "/** Bounds. */", 4),
+        ("SIZES", "public static final int SIZES[]", "/** Bounds. */", 4),
+    ]
+
+
+def test_literals_are_kept_as_written():
+    literals = parse_class(
+        b"class A {\n"
+        b'  public static final String SPACED = "x  ( y )";\n'
+        b"  public static final char OPEN = '(';\n"
+        b'  public static final String BLOCK = """\n'
+        b"      two\n"
+        b"      lines\n"
+        b'      """;\n'
+        b'  @Named( "a  b" ) public void f( int x ) {}\n'
+        b"}\n"
+    )
+    assert [m.signature for m in literals.members] == [
+        'public static final String SPACED = "x  ( y )"',
+        "public static final char OPEN = '('",
+        "public static final String BLOCK",
+        '@Named("a  b") public void f(int x)',
+    ]
+
+
+def test_compact_constructor_signature_drops_comments():
+    record = parse_class(
+        b"public record R(\n"
+        b"    int a, // first\n"
+        b"    @Deprecated int b) {\n"
+        b"  public R {}\n"
+        b"}\n"
+    )
+    assert record.members[0].signature == "public R(int a, @Deprecated int b)"
+
+
+def test_annotations():
+    annotated = parse_class(
+        b"class A {\n"
+        b'  @java.lang.Override @SuppressWarnings("x") public String toString() {}\n'
+        b'  public static final String MARKER = "@Override";\n'
+        b"}\n"
+    )
+    assert [m.annotations for m in annotated.members] == [
+        {"Override", "SuppressWarnings"},
+        set(),
+    ]
+
+
+def test_interface_fields_are_static_and_final():
+    constants = parse_class(
+        b"public interface I {\n"
+        b"  int SIZE = 1;\n"
+        b"  public static final int LIMIT = 2;\n"
+        b"}\n"
+    )
+    assert [m.signature for m in constants.members] == [
+        "static final int SIZE = 1",
+        "public static final int LIMIT = 2",
+    ]
 
 
 BROKEN = b"class A {\n  void f( {}\n}\n"

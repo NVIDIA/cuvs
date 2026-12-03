@@ -16,3 +16,29 @@ This codec, named `Lucene101AcceleratedHNSWBinaryQuantizedCodec`, wraps `Lucene1
 existing indexes; use `CuVSCodecs#acceleratedHNSWBinaryQuantized` to write.
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWBinaryQuantizedCodec.java:18`_
+
+## Public and Protected Members
+
+### LuceneAcceleratedHNSWBinaryQuantizedCodec
+
+```java
+public LuceneAcceleratedHNSWBinaryQuantizedCodec()
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWBinaryQuantizedCodec.java:22`_
+
+### LuceneAcceleratedHNSWBinaryQuantizedCodec
+
+```java
+public LuceneAcceleratedHNSWBinaryQuantizedCodec(String name, Codec delegate)
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWBinaryQuantizedCodec.java:26`_
+
+### LuceneAcceleratedHNSWBinaryQuantizedCodec
+
+```java
+public LuceneAcceleratedHNSWBinaryQuantizedCodec(AcceleratedHNSWParams acceleratedHNSWParams)
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/LuceneAcceleratedHNSWBinaryQuantizedCodec.java:35`_
