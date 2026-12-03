@@ -46,6 +46,12 @@ extern template class cuvs::bench::cuvs_cagra<int8_t, uint32_t>;
 extern template class cuvs::bench::cuvs_ivf_sq<float>;
 extern template class cuvs::bench::cuvs_ivf_sq<half>;
 #endif
+
+#ifdef CUVS_ANN_BENCH_USE_CUVS_JASPER
+#include "cuvs_jasper_wrapper.h"
+extern template class cuvs::bench::cuvs_jasper<float>;
+extern template class cuvs::bench::cuvs_jasper<half>;
+#endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_MG
 #include "cuvs_ivf_flat_wrapper.h"
 #include "cuvs_mg_ivf_flat_wrapper.h"
@@ -118,6 +124,26 @@ void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_ivf_sq<T>::search_param& param)
 {
   param.ivf_sq_params.n_probes = conf.at("nprobe");
+}
+#endif
+
+#ifdef CUVS_ANN_BENCH_USE_CUVS_JASPER
+template <typename T>
+void parse_build_param(const nlohmann::json& conf,
+                       typename cuvs::bench::cuvs_jasper<T>::build_param& param)
+{
+  if (conf.contains("graph_degree")) { param.graph_degree = conf.at("graph_degree"); }
+  if (conf.contains("build_beam_width")) { param.build_beam_width = conf.at("build_beam_width"); }
+  if (conf.contains("alpha")) { param.alpha = conf.at("alpha"); }
+  if (conf.contains("max_batch_size")) { param.max_batch_size = conf.at("max_batch_size"); }
+}
+
+template <typename T>
+void parse_search_param(const nlohmann::json& conf,
+                        typename cuvs::bench::cuvs_jasper<T>::search_param& param)
+{
+  param.p.beam_width = conf.at("beam_width");
+  if (conf.contains("max_iterations")) { param.p.max_iterations = conf.at("max_iterations"); }
 }
 #endif
 

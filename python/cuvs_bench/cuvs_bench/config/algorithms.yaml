@@ -47,6 +47,9 @@ cuvs_ivf_rabitq:
 cuvs_ivf_sq:
   executable: CUVS_IVF_SQ_ANN_BENCH
   requires_gpu: true
+cuvs_jasper:
+  executable: CUVS_JASPER_ANN_BENCH
+  requires_gpu: true
 cuvs_cagra:
   executable: CUVS_CAGRA_ANN_BENCH
   requires_gpu: true

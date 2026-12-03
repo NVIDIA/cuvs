@@ -93,6 +93,15 @@ auto create_algo(const std::string& algo_name,
     }
   }
 #endif
+#ifdef CUVS_ANN_BENCH_USE_CUVS_JASPER
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    if (algo_name == "cuvs_jasper") {
+      typename cuvs::bench::cuvs_jasper<T>::build_param param;
+      parse_build_param<T>(conf, param);
+      a = std::make_unique<cuvs::bench::cuvs_jasper<T>>(metric, dim, param);
+    }
+  }
+#endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_PQ
   if (algo_name == "raft_ivf_pq" || algo_name == "cuvs_ivf_pq") {
     typename cuvs::bench::cuvs_ivf_pq<T, int64_t>::build_param param;
@@ -173,6 +182,15 @@ auto create_search_param(const std::string& algo_name, const nlohmann::json& con
   if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
     if (algo_name == "cuvs_ivf_sq") {
       auto param = std::make_unique<typename cuvs::bench::cuvs_ivf_sq<T>::search_param>();
+      parse_search_param<T>(conf, *param);
+      return param;
+    }
+  }
+#endif
+#ifdef CUVS_ANN_BENCH_USE_CUVS_JASPER
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    if (algo_name == "cuvs_jasper") {
+      auto param = std::make_unique<typename cuvs::bench::cuvs_jasper<T>::search_param>();
       parse_search_param<T>(conf, *param);
       return param;
     }
