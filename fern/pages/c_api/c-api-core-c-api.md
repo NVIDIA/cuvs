@@ -534,10 +534,48 @@ cuvsError_t cuvsRMMMemoryResourceReset();
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
+<a id="cuvsrmmpinnedhostpoolenable"></a>
+### cuvsRMMPinnedHostPoolEnable
+
+Makes cuvsRMMHostAlloc / cuvsRMMHostFree draw from a process-wide pool of pinned host memory (an RMM pool_memory_resource over pinned_host_memory_resource).
+
+```c
+cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
+size_t max_pool_size_bytes);
+```
+
+initial_pool_size_bytes are pinned here. The pool grows on demand, with further cudaHostAlloc calls, up to max_pool_size_bytes, and does not shrink until it is released. Pass the same value for both to pin all memory up front and never grow. When the pool cannot satisfy a request within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled memory), and the caller decides what to do.
+
+Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after every allocation has been freed. Allocations may be freed from any thread.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `initial_pool_size_bytes` | in | `size_t` | Size of the pool in bytes when it is created; a multiple of 256 |
+| `max_pool_size_bytes` | in | `size_t` | Maximum size the pool may grow to, in bytes; a multiple of 256 and at least initial_pool_size_bytes |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsrmmpinnedhostpooldisable"></a>
+### cuvsRMMPinnedHostPoolDisable
+
+Releases the pinned host pool created by cuvsRMMPinnedHostPoolEnable. Afterwards cuvsRMMHostAlloc / cuvsRMMHostFree allocate directly again (one cudaHostAlloc per call).
+
+```c
+cuvsError_t cuvsRMMPinnedHostPoolDisable();
+```
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
 <a id="cuvsrmmhostalloc"></a>
 ### cuvsRMMHostAlloc
 
-Allocates pinned memory on the host using RMM
+Allocates pinned memory on the host using RMM. Uses the pool if cuvsRMMPinnedHostPoolEnable was called, otherwise one cudaHostAlloc per call.
 
 ```c
 cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes);
@@ -557,7 +595,7 @@ cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes);
 <a id="cuvsrmmhostfree"></a>
 ### cuvsRMMHostFree
 
-Deallocates pinned memory on the host using RMM
+Deallocates pinned memory on the host using RMM. May be called from any thread.
 
 ```c
 cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes);
@@ -568,7 +606,7 @@ cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes);
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `ptr` | in | `void*` | Pointer to allocated host memory to free |
-| `bytes` | in | `size_t` | Size in bytes to deallocate |
+| `bytes` | in | `size_t` | Size in bytes to deallocate (must equal the size passed to cuvsRMMHostAlloc) |
 
 **Returns**
 
