@@ -13,6 +13,7 @@
 #include "../../distance/fused_distance_nn.cuh"
 
 #include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/ivf_flat.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -46,6 +47,7 @@
 #include "../../neighbors/detail/ann_utils.cuh"
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -1519,6 +1521,53 @@ inline IdxT num_mesoclusters(IdxT n_clusters)
   return std::min(n_clusters, static_cast<IdxT>(std::sqrt(n_clusters) + 0.5));
 }
 
+/** Pack final fine centroids under their original training parents. */
+template <typename IdxT>
+void pack_hierarchy(const raft::resources& handle,
+                    const float* cluster_centers,
+                    const std::vector<IdxT>& fine_clusters_nums,
+                    const std::vector<IdxT>& fine_clusters_csum,
+                    cuvs::neighbors::ivf_flat::index<float, int64_t>& index)
+{
+  namespace ivf_flat = cuvs::neighbors::ivf_flat;
+  std::vector<uint32_t> list_sizes(fine_clusters_nums.begin(), fine_clusters_nums.end());
+  raft::update_device(index.list_sizes().data_handle(),
+                      list_sizes.data(),
+                      list_sizes.size(),
+                      raft::resource::get_cuda_stream(handle));
+  const ivf_flat::list_spec<uint32_t, float, int64_t> spec(index.dim(), true);
+  for (uint32_t parent = 0; parent < index.n_lists(); ++parent) {
+    const auto size      = static_cast<uint32_t>(fine_clusters_nums[parent]);
+    const int64_t offset = fine_clusters_csum[parent];
+    if (size == 0) { continue; }
+    auto& list = index.lists()[parent];
+    cuvs::neighbors::ivf::resize_list(handle, list, spec, size, uint32_t{0});
+    ivf_flat::helpers::codepacker::pack(
+      handle,
+      raft::make_device_matrix_view<const float, uint32_t>(
+        cluster_centers + offset * index.dim(), size, index.dim()),
+      index.veclen(),
+      uint32_t{0},
+      list->data.view());
+    raft::linalg::map_offset(
+      handle,
+      raft::make_device_vector_view<int64_t, uint32_t>(list->indices.data_handle(), size),
+      [offset] __device__(size_t row) { return offset + static_cast<int64_t>(row); });
+  }
+
+  index.allocate_center_norms(handle);
+  if (auto norms = index.center_norms(); norms.has_value()) {
+    auto centers = raft::make_const_mdspan(index.centers());
+    if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
+      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        handle, centers, *norms, raft::sqrt_op{});
+    } else {
+      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, centers, *norms);
+    }
+  }
+  ivf_flat::helpers::recompute_internal_state(handle, &index);
+}
+
 /**
  * @brief Hierarchical balanced k-means
  *
@@ -1538,23 +1587,19 @@ inline IdxT num_mesoclusters(IdxT n_clusters)
  * @param[out] inertia         (optional) If non-null, the sum of squared distances of samples to
  *                             their closest cluster center is written here.
  *                             Only supported when T == MathT (float/double).
- * @param[out] parent_centroids Optional device output for coarse centroids before global
- * refinement.
- * @param[out] centroid_to_parent    Optional device output for original fine-to-coarse parent IDs.
+ * @param[out] hierarchy_index Optional IVF-Flat output for the training hierarchy.
  */
 template <typename T, typename MathT, typename IdxT, typename MappingOpT>
-void build_hierarchical(
-  const raft::resources& handle,
-  const cuvs::cluster::kmeans::balanced_params& params,
-  IdxT dim,
-  const T* dataset,
-  IdxT n_rows,
-  MathT* cluster_centers,
-  IdxT n_clusters,
-  MappingOpT mapping_op,
-  MathT* inertia                                                             = nullptr,
-  std::optional<raft::device_matrix_view<MathT, IdxT>> parent_centroids      = std::nullopt,
-  std::optional<raft::device_vector_view<uint32_t, IdxT>> centroid_to_parent = std::nullopt)
+void build_hierarchical(const raft::resources& handle,
+                        const cuvs::cluster::kmeans::balanced_params& params,
+                        IdxT dim,
+                        const T* dataset,
+                        IdxT n_rows,
+                        MathT* cluster_centers,
+                        IdxT n_clusters,
+                        MappingOpT mapping_op,
+                        MathT* inertia                                                    = nullptr,
+                        cuvs::neighbors::ivf_flat::index<float, int64_t>* hierarchy_index = nullptr)
 {
   auto stream          = raft::resource::get_cuda_stream(handle);
   using LabelT         = uint32_t;
@@ -1565,6 +1610,18 @@ void build_hierarchical(
 
   IdxT n_mesoclusters = num_mesoclusters(n_clusters);
   RAFT_LOG_DEBUG("build_hierarchical: n_mesoclusters: %u", n_mesoclusters);
+  if (hierarchy_index != nullptr) {
+    RAFT_EXPECTS((std::is_same_v<MathT, float>), "Hierarchy indices require float centroids");
+    RAFT_EXPECTS(n_clusters <= std::numeric_limits<uint32_t>::max() &&
+                   transformed_dim <= std::numeric_limits<uint32_t>::max(),
+                 "IVF-Flat cluster counts and dimensions must fit uint32_t");
+    cuvs::neighbors::ivf_flat::index_params index_params;
+    index_params.metric                         = params.metric;
+    index_params.n_lists                        = static_cast<uint32_t>(n_mesoclusters);
+    index_params.conservative_memory_allocation = true;
+    *hierarchy_index                            = cuvs::neighbors::ivf_flat::index<float, int64_t>(
+      handle, index_params, static_cast<uint32_t>(transformed_dim));
+  }
 
   rmm::device_async_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
   auto [max_minibatch_size, mem_per_row]       = calc_minibatch_size<MathT>(
@@ -1635,11 +1692,13 @@ void build_hierarchical(
                    mapping_op,
                    device_memory,
                    dataset_norm);
-    if (parent_centroids.has_value()) {
-      raft::copy(handle,
-                 *parent_centroids,
-                 raft::make_device_matrix_view<const MathT, IdxT>(
-                   mesocluster_centers_buf.data(), n_mesoclusters, transformed_dim));
+    if constexpr (std::is_same_v<MathT, float>) {
+      if (hierarchy_index != nullptr) {
+        raft::copy(hierarchy_index->centers().data_handle(),
+                   mesocluster_centers_buf.data(),
+                   n_mesoclusters * transformed_dim,
+                   stream);
+      }
     }
   }
 
@@ -1653,19 +1712,6 @@ void build_hierarchical(
   // build fine clusters
   auto [mesocluster_size_max, fine_clusters_nums_max, fine_clusters_nums, fine_clusters_csum] =
     arrange_fine_clusters(n_clusters, n_mesoclusters, n_rows, mesocluster_sizes);
-
-  // Preserve construction ancestry; global refinement does not update this mapping.
-  if (centroid_to_parent.has_value()) {
-    for (IdxT i = 0; i < n_mesoclusters; ++i) {
-      if (fine_clusters_nums[i] == 0) { continue; }
-      raft::matrix::fill(handle,
-                         raft::make_device_matrix_view<uint32_t, IdxT>(
-                           centroid_to_parent->data_handle() + fine_clusters_csum[i],
-                           fine_clusters_nums[i],
-                           IdxT{1}),
-                         static_cast<uint32_t>(i));
-    }
-  }
 
   const IdxT mesocluster_size_max_balanced = raft::div_rounding_up_safe<size_t>(
     2lu * size_t(n_rows), std::max<size_t>(size_t(n_mesoclusters), 1lu));
@@ -1746,6 +1792,12 @@ void build_hierarchical(
         handle, X_view, centroids_view, raft::make_host_scalar_view<MathT>(inertia));
     } else {
       RAFT_LOG_WARN("Inertia is not computed for non float/double types");
+    }
+  }
+  if constexpr (std::is_same_v<MathT, float>) {
+    if (hierarchy_index != nullptr) {
+      pack_hierarchy(
+        handle, cluster_centers, fine_clusters_nums, fine_clusters_csum, *hierarchy_index);
     }
   }
 }

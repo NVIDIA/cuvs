@@ -16,12 +16,9 @@ void fit_predict(const raft::resources& handle,
                  raft::device_matrix_view<const int8_t, int64_t> X,
                  raft::device_matrix_view<float, int64_t> centroids,
                  raft::device_vector_view<uint32_t, int64_t> labels,
-                 std::optional<raft::host_scalar_view<float>> inertia,
-                 std::optional<raft::device_matrix_view<float, int64_t>> parent_centroids,
-                 std::optional<raft::device_vector_view<uint32_t, int64_t>> centroid_to_parent)
+                 std::optional<raft::host_scalar_view<float>> inertia)
 {
-  cuvs::cluster::kmeans_balanced::fit_predict(
-    handle, params, X, centroids, labels, inertia, parent_centroids, centroid_to_parent);
+  cuvs::cluster::kmeans_balanced::fit_predict(handle, params, X, centroids, labels, inertia);
 }
 
 void fit_predict(const raft::resources& handle,
@@ -31,5 +28,16 @@ void fit_predict(const raft::resources& handle,
                  raft::device_vector_view<int, int64_t> labels)
 {
   cuvs::cluster::kmeans_balanced::fit_predict(handle, params, X, centroids, labels);
+}
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::balanced_params const& params,
+                 raft::device_matrix_view<const int8_t, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+                 std::optional<raft::host_scalar_view<float>> inertia)
+{
+  cuvs::cluster::kmeans_balanced::fit_predict(
+    handle, params, X, centroids, labels, inertia, &hierarchy_index);
 }
 }  // namespace cuvs::cluster::kmeans
