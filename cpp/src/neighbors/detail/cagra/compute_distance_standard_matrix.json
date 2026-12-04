@@ -50,6 +50,15 @@
       "distance_type": "float",
       "distance_abbrev": "f",
       "metric": "BitwiseHamming"
+    },
+    {
+      "data_type": "int8_t",
+      "data_abbrev": "i8",
+      "index_type": "uint32_t",
+      "index_abbrev": "u32",
+      "distance_type": "float",
+      "distance_abbrev": "f",
+      "metric": "BitwiseHamming"
     }
   ],
   "_mxdim_team": [

@@ -15,6 +15,12 @@
     {
       "metric_tag": "hamming",
       "jit_metric_tag": "tag_metric_hamming",
+      "query_type": "int8_t",
+      "query_abbrev": "i8"
+    },
+    {
+      "metric_tag": "hamming",
+      "jit_metric_tag": "tag_metric_hamming",
       "query_type": "uint8_t",
       "query_abbrev": "u8"
     },

@@ -42,6 +42,10 @@
           {
             "query_type": "float",
             "query_abbrev": "f"
+          },
+          {
+            "query_type": "int8_t",
+            "query_abbrev": "i8"
           }
         ]
       }

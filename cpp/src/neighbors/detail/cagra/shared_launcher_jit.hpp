@@ -55,10 +55,12 @@ constexpr auto get_source_index_type_tag()
 
 template <typename DataTag, cuvs::distance::DistanceType metric>
 struct query_type_tag_standard {
-  using type = std::conditional_t<metric == cuvs::distance::DistanceType::BitwiseHamming &&
-                                    std::is_same_v<DataTag, cuvs::neighbors::detail::tag_u8>,
-                                  cuvs::neighbors::detail::tag_u8,
-                                  cuvs::neighbors::detail::tag_f>;
+  static constexpr bool byte_data = std::is_same_v<DataTag, cuvs::neighbors::detail::tag_i8> ||
+                                    std::is_same_v<DataTag, cuvs::neighbors::detail::tag_u8>;
+  using type =
+    std::conditional_t<metric == cuvs::distance::DistanceType::BitwiseHamming && byte_data,
+                       DataTag,
+                       cuvs::neighbors::detail::tag_f>;
 };
 
 template <typename DataTag, cuvs::distance::DistanceType metric>
