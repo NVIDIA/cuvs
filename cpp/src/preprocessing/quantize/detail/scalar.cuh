@@ -59,7 +59,8 @@ inline quantizer::global_type checked_bounds(double min, double max)
 
 template <typename T, typename QuantI>
 struct quantize_op {
-  double shift;
+  // Codes are relative to the exact lower bound; a midpoint in double could round onto a bound.
+  double lower;
   double scale;
 
   // Per-dimension transforms build this for each element on device, from validated bounds.
@@ -67,20 +68,15 @@ struct quantize_op {
 
   // A shared width gives every dimension the same scale, which the difference of each
   // dimension's rounded bounds might not.
-  RAFT_INLINE_FUNCTION quantize_op(double lo, double hi, double width)
+  RAFT_INLINE_FUNCTION quantize_op(double lo, double hi, double width) : lower{lo}, scale{0}
   {
-    if (width == 0) {
-      shift = lo;
-      scale = 0;
-      return;
-    }
+    if (width == 0) { return; }
     constexpr double q_min = std::numeric_limits<QuantI>::min();
     constexpr double q_max = std::numeric_limits<QuantI>::max();
     // Divide the endpoints separately if subtracting them would overflow.
     scale =
       fmax(isfinite(width) ? width / (q_max - q_min) : hi / (q_max - q_min) - lo / (q_max - q_min),
-           std::numeric_limits<double>::min());
-    shift = lo * 0.5 + hi * 0.5 - (q_min + q_max) * 0.5 * scale;
+           std::numeric_limits<double>::denorm_min());
   }
 
   explicit quantize_op(quantizer_view<const double>::global_type bounds)
@@ -93,15 +89,19 @@ struct quantize_op {
   {
     constexpr double q_min = std::numeric_limits<QuantI>::min();
     constexpr double q_max = std::numeric_limits<QuantI>::max();
-    if (scale == 0) { return static_cast<QuantI>(static_cast<double>(x) <= shift ? q_min : q_max); }
-    double const code = (static_cast<double>(x) - shift) / scale;
+    if (scale == 0) { return static_cast<QuantI>(static_cast<double>(x) <= lower ? q_min : q_max); }
+    // Divide the terms separately if subtracting them would overflow.
+    double const value = static_cast<double>(x);
+    double const diff  = value - lower;
+    double const code  = (isfinite(diff) ? diff / scale : value / scale - lower / scale) + q_min;
     return static_cast<QuantI>(lround(fmin(fmax(code, q_min), q_max)));
   }
 
   constexpr RAFT_INLINE_FUNCTION T operator()(const QuantI& x) const
   {
-    double const value = fma(scale, static_cast<double>(x), shift);
-    double const limit = static_cast<double>(cuda::std::numeric_limits<T>::max());
+    constexpr double q_min = std::numeric_limits<QuantI>::min();
+    double const value     = fma(scale, static_cast<double>(x) - q_min, lower);
+    double const limit     = static_cast<double>(cuda::std::numeric_limits<T>::max());
     return static_cast<T>(fmin(fmax(value, -limit), limit));
   }
 };
@@ -302,7 +302,8 @@ inline quantizer::per_dim_shared_scale_type shared_width(raft::resources const& 
   raft::linalg::map(
     res,
     bounds.mins.view(),
-    [width] __device__(double lo, double hi) { return lo * 0.5 + hi * 0.5 - width * 0.5; },
+    // Widen from the lower bound, which the widest dimension keeps exactly.
+    [width] __device__(double lo, double hi) { return lo - (width - (hi - lo)) * 0.5; },
     raft::make_const_mdspan(bounds.mins.view()),
     raft::make_const_mdspan(bounds.maxs.view()));
   return checked_bounds(res, std::move(bounds.mins), width);

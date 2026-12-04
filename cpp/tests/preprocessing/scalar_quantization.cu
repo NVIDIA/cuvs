@@ -657,6 +657,69 @@ void testDoubleReconstructionError(double scale)
 
 // Squaring these residuals would underflow or overflow, although their L2 norm is finite.
 TEST(PerDimensionRangeTest, ReconstructionErrorUnderflow) { testDoubleReconstructionError(1e-300); }
+
+// A range narrower than 255 normal minimums keeps a subnormal scale and the full code range.
+TEST(PerDimensionRangeTest, SubnormalScale)
+{
+  raft::resources res;
+  double const max = 1e-307;
+  auto owner       = quantizer{0.0, max};
+  auto input       = makeDeviceInput<double>(res, {0.0, max}, 2);
+  auto codes       = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
+  expectDeviceValues(res, codes.data_handle(), {-128, 127});
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
+  auto decoded = copyToHost(res, input.data_handle(), 2);
+  EXPECT_NEAR(decoded[0], 0.0, max / 254);
+  EXPECT_NEAR(decoded[1], max, max / 254);
+}
+
+// Training keeps the widest dimension's bounds exactly, even when their midpoint is not
+// representable, and centers narrower dimensions in the shared width.
+TEST(PerDimensionRangeTest, SharedScaleKeepsWidestBounds)
+{
+  raft::resources res;
+  auto input  = makeDeviceInput<double>(res, {1e16 + 2, 0, 1e16 + 4, 1}, 2);
+  auto owner  = train(res,
+                     params{1.f, quantization_mode::PER_DIM_SHARED_SCALE},
+                     raft::make_const_mdspan(input.view()));
+  auto shared = std::get<quantizer_view<const double>::per_dim_shared_scale_type>(
+    std::as_const(owner).view().value);
+  EXPECT_EQ(shared.width, 2.0);
+  expectDeviceValues(res, shared.mins.data_handle(), std::vector<double>{1e16 + 2, -0.5});
+  auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
+  expectDeviceValues(res, codes.data_handle(), {-128, -64, 127, 63});
+}
+
+// Values in a range wider than the largest double encode without overflowing.
+TEST(PerDimensionRangeTest, ExtremeDoubleRange)
+{
+  raft::resources res;
+  auto const limit = std::numeric_limits<double>::max();
+  auto owner       = quantizer{-limit, limit};
+  auto input       = makeDeviceInput<double>(res, {-limit, limit / 2, limit}, 3);
+  auto codes       = raft::make_device_matrix<int8_t, int64_t>(res, 1, 3);
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
+  expectDeviceValues(res, codes.data_handle(), {-128, 63, 127});
+}
+
+// Bounds encode to the ends of the code range and decode back exactly, even when their midpoint
+// is not representable.
+TEST(PerDimensionRangeTest, AdjacentDoubleBounds)
+{
+  raft::resources res;
+  for (auto [lo, hi] : {std::pair{1e16, 1e16 + 2}, std::pair{0.0, 255.0}}) {
+    SCOPED_TRACE(lo);
+    auto owner = quantizer{lo, hi};
+    auto input = makeDeviceInput<double>(res, {lo, hi}, 2);
+    auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
+    transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
+    expectDeviceValues(res, codes.data_handle(), {-128, 127});
+    inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
+    expectDeviceValues(res, input.data_handle(), std::vector<double>{lo, hi});
+  }
+}
 TEST(PerDimensionRangeTest, ReconstructionErrorOverflow) { testDoubleReconstructionError(1e200); }
 
 TYPED_TEST(PerDimensionQuantizationTest, CorpusAndQueriesShareQuantizer)

@@ -13,7 +13,7 @@ _Source header: `cuvs/preprocessing/quantize/scalar.h`_
 
 Select global or per-dimension scalar quantization bounds.
 
-CUVS_SCALAR_PER_DIM_SHARED_SCALE gives each dimension its own offset but one shared scale, so the L2 distance between two decoded rows is that scale times the L2 distance between their codes.
+CUVS_SCALAR_PER_DIM_SHARED_SCALE gives each dimension its own offset but one shared scale, so the L2 distance between two decoded rows is that scale times the L2 distance between their codes, up to rounding of the decoded values.
 
 ```c
 enum cuvsScalarQuantizationMode {

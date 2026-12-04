@@ -27,7 +27,7 @@ enum class quantization_mode {
 | --- | --- | --- |
 | `GLOBAL` | `` | one lower and one upper bound shared by all dimensions. |
 | `PER_DIMENSION` | `` | a lower and an upper bound for each dimension, so each dimension has its own offset and scale. |
-| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. The L2 distance between two decoded rows is then the shared scale times the L2 distance between their codes, up to rounding, so integer distances of codes order and bound distances of the data. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
+| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. The L2 distance between two decoded rows is then the shared scale times the L2 distance between their codes, up to rounding of the decoded values. Distances between the original rows differ from that by at most the two rows' reconstruction errors (see compute_max_error and the transform that returns row errors), so integer distances of codes bound them only together with those errors. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
 
 <a id="preprocessing-quantize-scalar-params"></a>
 ### preprocessing::quantize::scalar::params
@@ -73,9 +73,9 @@ struct quantizer_view {
 <a id="preprocessing-quantize-scalar-quantizer-view-global-type"></a>
 ### preprocessing::quantize::scalar::quantizer_view::global_type
 
-Global bounds. Transforms derive an affine mapping in double precision.
+Global bounds. Transforms derive an affine mapping in double precision, with
 
-Encode (x - shift) / scale, rounding to nearest with ties away from zero and clamping to the full quantized range. Decode shift + scale * code, saturating to finite output limits. Equal bounds represent a constant range; every code decodes to that value.
+scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max]. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to finite output limits. Equal bounds represent a constant range; every code decodes to that value.
 
 ```cpp
 struct global_type {

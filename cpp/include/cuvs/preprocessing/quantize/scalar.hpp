@@ -36,10 +36,12 @@ namespace scalar {
  *   offset and scale.
  * - PER_DIM_SHARED_SCALE: a lower bound for each dimension and one width shared by all, so each
  *   dimension has its own offset but all share one scale. The L2 distance between two decoded rows
- *   is then the shared scale times the L2 distance between their codes, up to rounding, so integer
- *   distances of codes order and bound distances of the data. Dimensions with very different ranges
- *   waste code resolution under one scale; rotate such data first, for example with a random
- *   orthogonal rotation such as the RaBitQ rotator.
+ *   is then the shared scale times the L2 distance between their codes, up to rounding of the
+ *   decoded values. Distances between the original rows differ from that by at most the two rows'
+ *   reconstruction errors (see compute_max_error and the transform that returns row errors), so
+ *   integer distances of codes bound them only together with those errors. Dimensions with very
+ *   different ranges waste code resolution under one scale; rotate such data first, for example
+ *   with a random orthogonal rotation such as the RaBitQ rotator.
  */
 enum class quantization_mode { GLOBAL, PER_DIMENSION, PER_DIM_SHARED_SCALE };
 
@@ -85,10 +87,11 @@ struct quantizer_view {
   static_assert(std::is_same_v<std::remove_const_t<T>, double>,
                 "Quantizer bounds are stored in double precision.");
   using vector_view_type = raft::device_vector_view<T, int64_t>;
-  /** Global bounds. Transforms derive an affine mapping in double precision.
-   * Encode (x - shift) / scale, rounding to nearest with ties away from zero and clamping
-   * to the full quantized range. Decode shift + scale * code, saturating to finite output limits.
-   * Equal bounds represent a constant range; every code decodes to that value. */
+  /** Global bounds. Transforms derive an affine mapping in double precision, with
+   * scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max].
+   * Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero and clamping
+   * to the full quantized range. Decode min + scale * (code - q_min), saturating to finite output
+   * limits. Equal bounds represent a constant range; every code decodes to that value. */
   struct global_type {
     /** Lower bound shared by all dimensions. */
     double min = 0;
