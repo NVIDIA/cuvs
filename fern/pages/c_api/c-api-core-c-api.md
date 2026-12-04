@@ -548,6 +548,8 @@ initial_pool_size_bytes are pinned here. The pool grows on demand, with further 
 
 Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after every allocation has been freed. Allocations may be freed from any thread.
 
+The pool belongs to the CUDA device current at this call; the other functions may be called on any device and switch to the pool's device while they use it.
+
 **Parameters**
 
 | Name | Direction | Type | Description |

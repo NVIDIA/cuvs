@@ -356,54 +356,82 @@ rmm::mr::pinned_host_memory_resource& pinned_mr()
   return mr;
 }
 
-// Optional process-wide pool of pinned host memory, set by cuvsRMMPinnedHostPoolEnable.
+// Process-wide pinned host pool set by cuvsRMMPinnedHostPoolEnable. Like any stream-ordered RMM
+// resource it may only be used on the device that was current when it was created.
+struct pinned_host_pool_t {
+  std::shared_ptr<rmm::mr::pool_memory_resource> pool;  // null: unpooled
+  rmm::cuda_device_id device{0};
+};
 std::mutex pinned_host_mutex;
-std::shared_ptr<rmm::mr::pool_memory_resource> pinned_host_pool;  // null: unpooled
+pinned_host_pool_t pinned_host_pool;
+
+// Holds a pool reference with the pool's device current, and drops the reference (possibly
+// destroying the pool) before restoring the caller's device.
+class pinned_host_pool_ref {
+ public:
+  explicit pinned_host_pool_ref(pinned_host_pool_t p) : p_{std::move(p)}
+  {
+    if (p_.pool) { on_device_.emplace(p_.device); }
+  }
+  ~pinned_host_pool_ref() { p_.pool.reset(); }  // before on_device_ restores the device
+  pinned_host_pool_ref(pinned_host_pool_ref const&)            = delete;
+  pinned_host_pool_ref& operator=(pinned_host_pool_ref const&) = delete;
+
+  explicit operator bool() const { return static_cast<bool>(p_.pool); }
+  rmm::mr::pool_memory_resource* operator->() const { return p_.pool.get(); }
+
+ private:
+  pinned_host_pool_t p_;
+  std::optional<rmm::cuda_set_device_raii> on_device_;
+};
+
+void exchange_pinned_host_pool(pinned_host_pool_t& p)
+{
+  std::lock_guard<std::mutex> lock(pinned_host_mutex);
+  std::swap(pinned_host_pool, p);
+}
+
+pinned_host_pool_t current_pinned_host_pool()
+{
+  std::lock_guard<std::mutex> lock(pinned_host_mutex);
+  return pinned_host_pool;
+}
 }  // namespace
 
 extern "C" cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
                                                    size_t max_pool_size_bytes)
 {
   return cuvs::core::translate_exceptions([=] {
-    auto pool = std::make_shared<rmm::mr::pool_memory_resource>(
-      rmm::mr::pinned_host_memory_resource{}, initial_pool_size_bytes, max_pool_size_bytes);
-    std::lock_guard<std::mutex> lock(pinned_host_mutex);
-    pinned_host_pool = std::move(pool);
+    pinned_host_pool_t p{
+      std::make_shared<rmm::mr::pool_memory_resource>(
+        rmm::mr::pinned_host_memory_resource{}, initial_pool_size_bytes, max_pool_size_bytes),
+      rmm::get_current_cuda_device()};
+    exchange_pinned_host_pool(p);
+    pinned_host_pool_ref previous{std::move(p)};  // destroyed on its own device
   });
 }
 
 extern "C" cuvsError_t cuvsRMMPinnedHostPoolDisable()
 {
   return cuvs::core::translate_exceptions([=] {
-    std::lock_guard<std::mutex> lock(pinned_host_mutex);
-    pinned_host_pool.reset();
+    pinned_host_pool_t p;
+    exchange_pinned_host_pool(p);
+    pinned_host_pool_ref previous{std::move(p)};  // destroyed on its own device
   });
 }
 
 extern "C" cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes)
 {
   return cuvs::core::translate_exceptions([=] {
-    std::shared_ptr<rmm::mr::pool_memory_resource> pool;
-    {
-      std::lock_guard<std::mutex> lock(pinned_host_mutex);
-      pool = pinned_host_pool;
-    }
-    if (pool) {
-      *ptr = pool->allocate_sync(bytes);
-    } else {
-      *ptr = pinned_mr().allocate_sync(bytes);
-    }
+    pinned_host_pool_ref pool{current_pinned_host_pool()};
+    *ptr = pool ? pool->allocate_sync(bytes) : pinned_mr().allocate_sync(bytes);
   });
 }
 
 extern "C" cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes)
 {
   return cuvs::core::translate_exceptions([=] {
-    std::shared_ptr<rmm::mr::pool_memory_resource> pool;
-    {
-      std::lock_guard<std::mutex> lock(pinned_host_mutex);
-      pool = pinned_host_pool;
-    }
+    pinned_host_pool_ref pool{current_pinned_host_pool()};
     if (pool) {
       pool->deallocate_sync(ptr, bytes);
     } else {

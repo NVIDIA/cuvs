@@ -326,6 +326,9 @@ CUVS_EXPORT cuvsError_t cuvsRMMMemoryResourceReset();
  * Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after
  * every allocation has been freed. Allocations may be freed from any thread.
  *
+ * The pool belongs to the CUDA device current at this call; the other functions may be called on
+ * any device and switch to the pool's device while they use it.
+ *
  * @param[in] initial_pool_size_bytes Size of the pool in bytes when it is created; a multiple
  * of 256
  * @param[in] max_pool_size_bytes Maximum size the pool may grow to, in bytes; a multiple of 256
