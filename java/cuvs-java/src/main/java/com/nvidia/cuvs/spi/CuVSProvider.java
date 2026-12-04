@@ -194,29 +194,21 @@ public interface CuVSProvider {
    * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a newly
    * allocated, owning padded dataset.
    *
-   * <p>See {@link CagraIndex#concatenateDatasets(CagraIndex[])} for the full contract. This is
-   * declared as a {@code default} method for the same binary-compatibility reason as {@link
-   * #mergeCagraIndexes(CagraIndex[], long, BitSet, CagraIndexParams)}; the default
-   * implementation throws {@link UnsupportedOperationException}.
+   * <p>See {@link CagraIndex#concatenateDatasets(CagraIndex[])} for the full contract.
    *
    * @param indexes Array of CAGRA indexes to concatenate
    * @return A newly allocated owning padded dataset, as described in {@link
    *         CagraIndex#concatenateDatasets(CagraIndex[])}
    * @throws Throwable if an error occurs
    */
-  default CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable {
-    throw new UnsupportedOperationException(
-        "concatenateCagraDatasets is not supported by " + getClass().getName());
-  }
+  CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable;
 
   /**
    * Concatenates every input index's dataset (in {@code indexes} order), retaining only the rows
    * selected by {@code filter}, into a newly allocated, owning padded dataset.
    *
    * <p>See {@link CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)} for the full
-   * contract. This is declared as a {@code default} method for the same binary-compatibility
-   * reason as {@link #mergeCagraIndexes(CagraIndex[], long, BitSet, CagraIndexParams)};
-   * the default implementation throws {@link UnsupportedOperationException}.
+   * contract.
    *
    * @param indexes Array of CAGRA indexes to concatenate
    * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
@@ -225,11 +217,8 @@ public interface CuVSProvider {
    *         CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)}
    * @throws Throwable if an error occurs
    */
-  default CagraIndex.PaddedDataset concatenateAndFilterCagraDatasets(
-      CagraIndex[] indexes, BitSet filter) throws Throwable {
-    throw new UnsupportedOperationException(
-        "concatenateAndFilterCagraDatasets is not supported by " + getClass().getName());
-  }
+  CagraIndex.PaddedDataset concatenateAndFilterCagraDatasets(CagraIndex[] indexes, BitSet filter)
+      throws Throwable;
 
   /**
    * Reports whether the rows of {@code dataset} already sit at the row stride CAGRA requires, which
