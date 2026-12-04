@@ -28,6 +28,7 @@ These pages are generated from the documented public headers in the cuVS source 
 
 - [Distance](/api-reference/cpp-api-distance-distance)
 - [Grammian](/api-reference/cpp-api-distance-grammian)
+- [Rowwise Distance](/api-reference/cpp-api-distance-rowwise-distance)
 
 ## Nearest Neighbors
 

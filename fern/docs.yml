@@ -384,6 +384,8 @@ navigation:
             path: "./pages/cpp_api/cpp-api-distance-distance.md"
           - page: "Distance Grammian"
             path: "./pages/cpp_api/cpp-api-distance-grammian.md"
+          - page: "Distance Rowwise Distance"
+            path: "./pages/cpp_api/cpp-api-distance-rowwise-distance.md"
           - page: "Neighbors All Neighbors"
             path: "./pages/cpp_api/cpp-api-neighbors-all-neighbors.md"
           - page: "Neighbors Ball Cover"
