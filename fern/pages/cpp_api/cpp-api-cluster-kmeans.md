@@ -469,7 +469,7 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 | `handle` | in | `const raft::resources&` | The raft handle. |
 | `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
 | `X` | in | `raft::device_matrix_view<const float, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | out | `raft::device_matrix_view<float, int64_t>` | [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
+| `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated cluster centroids. [dim = n_clusters x n_features] |
 | `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
 | `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
 
@@ -494,12 +494,12 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const half, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const half, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -522,12 +522,12 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const int8_t, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const int8_t, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -546,18 +546,16 @@ cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 ```
 
-**Note:** When `params.is_packed_binary` is true, `X.extent(1)` counts packed bytes,<br />and centroids must have `8 * X.extent(1)` floating-point coordinates. Bits are<br />expanded least-significant bit first to \{-1, +1\}; the selected metric operates<br />on those expanded vectors. CosineExpanded is not supported in packed binary mode.<br />With the flag disabled, uint8_t values are numeric.
-
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const uint8_t, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const uint8_t, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1056,7 +1054,7 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 | `handle` | in | `const raft::resources&` | The raft handle. |
 | `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
 | `X` | in | `raft::device_matrix_view<const float, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | Optional [in] When init is InitMethod::Array, use centroids  as the initial cluster centers [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
+| `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated cluster centroids. [dim = n_clusters x n_features] |
 | `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the cluster each sample in X belongs to. [len = n_samples] |
 | `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
 | `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances.<br />Default: `std::nullopt`. |
@@ -1083,13 +1081,13 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const half, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | Optional [in] When init is InitMethod::Array, use centroids  as the initial cluster centers [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the cluster each sample in X belongs to. [len = n_samples] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const half, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `labels` |  | `raft::device_vector_view<uint32_t, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1113,13 +1111,13 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const int8_t, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | Optional [in] When init is InitMethod::Array, use centroids  as the initial cluster centers [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the cluster each sample in X belongs to. [len = n_samples] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const int8_t, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `labels` |  | `raft::device_vector_view<uint32_t, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1143,13 +1141,13 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `handle` | in | `const raft::resources&` | The raft handle. |
-| `params` | in | `cuvs::cluster::kmeans::balanced_params const&` | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const uint8_t, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | Optional [in] When init is InitMethod::Array, use centroids  as the initial cluster centers [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the cluster each sample in X belongs to. [len = n_samples] |
-| `hierarchy_index` | out | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | IVF-Flat index of fine centroids grouped by their original training parents. |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Optional sum of squared distances.<br />Default: `std::nullopt`. |
+| `handle` |  | `const raft::resources&` |  |
+| `params` |  | `cuvs::cluster::kmeans::balanced_params const&` |  |
+| `X` |  | `raft::device_matrix_view<const uint8_t, int64_t>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `labels` |  | `raft::device_vector_view<uint32_t, int64_t>` |  |
+| `hierarchy_index` |  | [`cuvs::neighbors::ivf_flat::index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `inertia` |  | `std::optional<raft::host_scalar_view<float>>` | Default: `std::nullopt`. |
 
 **Returns**
 

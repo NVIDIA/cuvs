@@ -842,19 +842,17 @@ void fit(const raft::resources& handle,
 /**
  * @brief Find balanced clusters with k-means algorithm.
  *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must
- *                              be in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[out]  centroids       [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out]    inertia       Optional sum of squared distances of samples to their
- *                              closest cluster center.
+ * @param[in]     handle          The raft handle.
+ * @param[in]     params          Parameters for KMeans model.
+ * @param[in]     X               Training instances to cluster. The data must
+ *                                be in row-major format.
+ *                                [dim = n_samples x n_features]
+ * @param[out]    centroids       The generated cluster centroids.
+ *                                [dim = n_clusters x n_features]
+ * @param[out]    hierarchy_index IVF-Flat index of fine centroids grouped by their
+ *                                original training parents.
+ * @param[out]    inertia         Optional sum of squared distances of samples to their
+ *                                closest cluster center.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
@@ -865,20 +863,6 @@ void fit(const raft::resources& handle,
 
 /**
  * @brief Find balanced clusters with k-means algorithm.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must
- *                              be in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out]    inertia       Optional sum of squared distances of samples to their
- *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
@@ -889,20 +873,6 @@ void fit(const raft::resources& handle,
 
 /**
  * @brief Find balanced clusters with k-means algorithm.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must
- *                              be in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out]    inertia       Optional sum of squared distances of samples to their
- *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
@@ -913,26 +883,6 @@ void fit(const raft::resources& handle,
 
 /**
  * @brief Find balanced clusters with k-means algorithm.
- *
- * @note When `params.is_packed_binary` is true, `X.extent(1)` counts packed bytes,
- * and centroids must have `8 * X.extent(1)` floating-point coordinates. Bits are
- * expanded least-significant bit first to {-1, +1}; the selected metric operates
- * on those expanded vectors. CosineExpanded is not supported in packed binary mode.
- * With the flag disabled, uint8_t values are numeric.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must
- *                              be in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out]    inertia       Optional sum of squared distances of samples to their
- *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
@@ -1768,24 +1718,19 @@ void fit_predict(const raft::resources& handle,
  * @brief Compute balanced k-means clustering and predicts cluster index for each sample
  * in the input.
  *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must be
- *                              in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     Optional
- *                              [in] When init is InitMethod::Array, use
- *                              centroids  as the initial cluster centers
- *                              [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out]    labels        Index of the cluster each sample in X belongs
- *                              to.
- *                              [len = n_samples]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out] inertia Optional sum of squared distances.
+ * @param[in]     handle          The raft handle.
+ * @param[in]     params          Parameters for KMeans model.
+ * @param[in]     X               Training instances to cluster. The data must be
+ *                                in row-major format.
+ *                                [dim = n_samples x n_features]
+ * @param[out]    centroids       The generated cluster centroids.
+ *                                [dim = n_clusters x n_features]
+ * @param[out]    labels          Index of the cluster each sample in X belongs
+ *                                to.
+ *                                [len = n_samples]
+ * @param[out]    hierarchy_index IVF-Flat index of fine centroids grouped by their
+ *                                original training parents.
+ * @param[out]    inertia         Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
@@ -1798,25 +1743,6 @@ void fit_predict(const raft::resources& handle,
 /**
  * @brief Compute balanced k-means clustering and predicts cluster index for each sample
  * in the input.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must be
- *                              in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     Optional
- *                              [in] When init is InitMethod::Array, use
- *                              centroids  as the initial cluster centers
- *                              [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out]    labels        Index of the cluster each sample in X belongs
- *                              to.
- *                              [len = n_samples]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out] inertia Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
@@ -1829,25 +1755,6 @@ void fit_predict(const raft::resources& handle,
 /**
  * @brief Compute balanced k-means clustering and predicts cluster index for each sample
  * in the input.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must be
- *                              in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     Optional
- *                              [in] When init is InitMethod::Array, use
- *                              centroids  as the initial cluster centers
- *                              [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out]    labels        Index of the cluster each sample in X belongs
- *                              to.
- *                              [len = n_samples]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out] inertia Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
@@ -1860,25 +1767,6 @@ void fit_predict(const raft::resources& handle,
 /**
  * @brief Compute balanced k-means clustering and predicts cluster index for each sample
  * in the input.
- *
- * @param[in]     handle        The raft handle.
- * @param[in]     params        Parameters for KMeans model.
- * @param[in]     X             Training instances to cluster. The data must be
- *                              in row-major format.
- *                              [dim = n_samples x n_features]
- * @param[inout]  centroids     Optional
- *                              [in] When init is InitMethod::Array, use
- *                              centroids  as the initial cluster centers
- *                              [out] The generated centroids from the
- *                              kmeans algorithm are stored at the address
- *                              pointed by 'centroids'.
- *                              [dim = n_clusters x n_features]
- * @param[out]    labels        Index of the cluster each sample in X belongs
- *                              to.
- *                              [len = n_samples]
- * @param[out] hierarchy_index IVF-Flat index of fine centroids grouped by their
- *                              original training parents.
- * @param[out] inertia Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
