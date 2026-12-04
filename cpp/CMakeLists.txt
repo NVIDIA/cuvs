@@ -1561,6 +1561,10 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}
     src/neighbors/gpipnn_build.cu
+    src/neighbors/jasper/jasper_build.cu
+    src/neighbors/jasper/jasper_search.cu
+    src/neighbors/jasper/jasper_serialize.cu
+    src/neighbors/jasper/jasper_update.cu
     src/preprocessing/quantize/scalar.cu
     src/preprocessing/quantize/binary.cu
     src/preprocessing/quantize/pq.cu

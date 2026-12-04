@@ -30,6 +30,7 @@ option(CUVS_ANN_BENCH_USE_FAISS_CPU_IVF_SQ "Include faiss' cpu ivf sq algorithm 
 option(CUVS_ANN_BENCH_USE_FAISS_CPU_HNSW_FLAT "Include faiss' hnsw algorithm in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT "Include cuVS ivf flat algorithm in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_IVF_SQ "Include cuVS ivf sq algorithm in benchmark" ON)
+option(CUVS_ANN_BENCH_USE_CUVS_JASPER "Include cuVS Jasper in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ "Include cuVS ivf pq algorithm in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_CAGRA "Include cuVS CAGRA in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE "Include cuVS brute force knn in benchmark" ON)
@@ -88,6 +89,7 @@ if(BUILD_CPU_ONLY)
   set(CUVS_FAISS_ENABLE_GPU OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_SQ OFF)
+  set(CUVS_ANN_BENCH_USE_CUVS_JASPER OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_CAGRA OFF)
@@ -107,6 +109,7 @@ if(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ
    OR CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_SQ
+   OR CUVS_ANN_BENCH_USE_CUVS_JASPER
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
    OR CUVS_ANN_BENCH_USE_CUVS_CAGRA
    OR CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB
@@ -266,6 +269,40 @@ if(CUVS_ANN_BENCH_USE_CUVS_IVF_SQ)
   ConfigureAnnBench(
     NAME CUVS_IVF_SQ PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_sq.cu LINKS cuvs
   )
+endif()
+
+if(CUVS_ANN_BENCH_USE_CUVS_JASPER)
+  ConfigureAnnBench(
+    NAME CUVS_JASPER PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_jasper.cu LINKS cuvs
+  )
+
+  # Standalone insert/delete benchmark; updates do not fit the cuvs-bench build/search flow.
+  add_executable(CUVS_JASPER_UPDATE_BENCH src/cuvs/jasper_update_bench.cu)
+  target_link_libraries(
+    CUVS_JASPER_UPDATE_BENCH PRIVATE cuvs CUDA::cudart_static rmm::rmm
+                                     $<TARGET_NAME_IF_EXISTS:conda_env>
+  )
+  set_target_properties(
+    CUVS_JASPER_UPDATE_BENCH
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               CUDA_STANDARD 20
+               CUDA_STANDARD_REQUIRED ON
+               BUILD_RPATH "\$ORIGIN"
+               INSTALL_RPATH "\$ORIGIN"
+  )
+  target_compile_options(
+    CUVS_JASPER_UPDATE_BENCH PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+  )
+  target_include_directories(
+    CUVS_JASPER_UPDATE_BENCH PRIVATE "$<BUILD_INTERFACE:${CUVS_SOURCE_DIR}/include>"
+  )
+  install(
+    TARGETS CUVS_JASPER_UPDATE_BENCH
+    COMPONENT ann_bench
+    DESTINATION bin/ann
+  )
+  add_dependencies(CUVS_ANN_BENCH_ALL CUVS_JASPER_UPDATE_BENCH)
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE)

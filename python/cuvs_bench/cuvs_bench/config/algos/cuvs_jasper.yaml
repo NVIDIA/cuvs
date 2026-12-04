@@ -1,0 +1,18 @@
+name: cuvs_jasper
+constraints:
+  search: cuvs_bench.config.algos.constraints.cuvs_jasper_search
+groups:
+  base:
+    build:
+      graph_degree: [32, 64]
+      build_beam_width: [64, 128]
+      alpha: [1.2]
+    search:
+      beam_width: [16, 32, 64, 96, 128, 192, 256, 384, 512]
+  test:
+    build:
+      graph_degree: [32]
+      build_beam_width: [64]
+      alpha: [1.2]
+    search:
+      beam_width: [16, 64]
