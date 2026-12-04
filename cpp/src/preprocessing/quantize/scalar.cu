@@ -27,6 +27,16 @@ quantizer::quantizer(raft::resources const& res,
   value = detail::checked_bounds(res, std::move(minima), std::move(maxima));
 }
 
+quantizer::quantizer(raft::resources const& res,
+                     raft::device_vector_view<const double, int64_t> mins,
+                     double width)
+{
+  RAFT_EXPECTS(mins.extent(0) > 0, "Bounds must be nonempty");
+  auto minima = raft::make_device_vector<double, int64_t>(res, mins.extent(0));
+  raft::copy(res, minima.view(), mins);
+  value = detail::checked_bounds(res, std::move(minima), width);
+}
+
 #define CUVS_INST_QUANTIZATION(T, QuantI)                                                       \
   auto train(raft::resources const& res,                                                        \
              const params params,                                                               \
@@ -59,6 +69,14 @@ quantizer::quantizer(raft::resources const& res,
                  raft::device_matrix_view<QuantI, int64_t> out)                                 \
   {                                                                                             \
     detail::apply_quantizer<T, QuantI>(res, quantizer.view(), dataset, out);                    \
+  }                                                                                             \
+  void transform(raft::resources const& res,                                                    \
+                 const quantizer& quantizer,                                                    \
+                 raft::device_matrix_view<const T, int64_t> dataset,                            \
+                 raft::device_matrix_view<QuantI, int64_t> out,                                 \
+                 raft::device_vector_view<double, int64_t> row_errors)                          \
+  {                                                                                             \
+    detail::transform_with_errors<T, QuantI>(res, quantizer.view(), dataset, out, row_errors);  \
   }                                                                                             \
   void transform(raft::resources const& res,                                                    \
                  const quantizer& quantizer,                                                    \

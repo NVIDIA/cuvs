@@ -16,16 +16,18 @@ Select global or per-dimension quantization bounds.
 ```cpp
 enum class quantization_mode {
   GLOBAL,
-  PER_DIMENSION
+  PER_DIMENSION,
+  PER_DIM_SHARED_SCALE
 };
 ```
 
 **Values**
 
-| Name | Value |
-| --- | --- |
-| `GLOBAL` | `` |
-| `PER_DIMENSION` | `` |
+| Name | Value | Description |
+| --- | --- | --- |
+| `GLOBAL` | `` | one lower and one upper bound shared by all dimensions. |
+| `PER_DIMENSION` | `` | a lower and an upper bound for each dimension, so each dimension has its own offset and scale. |
+| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. The L2 distance between two decoded rows is then the shared scale times the L2 distance between their codes, up to rounding, so integer distances of codes order and bound distances of the data. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
 
 <a id="preprocessing-quantize-scalar-params"></a>
 ### preprocessing::quantize::scalar::params
@@ -45,7 +47,7 @@ struct params {
 | Name | Type | Description |
 | --- | --- | --- |
 | `quantile` | `float` | Specifies how many outliers at top & bottom will be ignored. Needs to be within range of (0, 1]. |
-| `range` | [`quantization_mode`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantization-mode) | Per-dimension training uses every row of a nonempty, finite dataset. It applies the quantile independently to each dimension to select lower and upper bounds. Transforms map each dimension's bounds to the quantized range exactly as global bounds are mapped. |
+| `range` | [`quantization_mode`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantization-mode) | Per-dimension training uses every row of a nonempty, finite dataset. It applies the quantile independently to each dimension to select lower and upper bounds. Transforms map each dimension's bounds to the quantized range exactly as global bounds are mapped. PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension. |
 | `device_buffer_samples` | `int64_t` | Maximum rows staged on device per batch for per-dimension host training and host dataset build. Global training stages its own sample of rows instead.<br />Default: 65536. Zero processes the entire host input in one batch. Ignored for device input. Multiple batches use two input buffers when res has an auxiliary stream pool, and one otherwise. Each input buffer uses at most device_buffer_samples * dim * sizeof(T) bytes, in addition to reduction and encoding workspace. Substitute n_rows when it is zero.<br /><br />Per-dimension host training with quantile &lt; 1 selects exact quantiles using one column of host scratch (n_rows * sizeof(T) bytes). |
 
 <a id="preprocessing-quantize-scalar-quantizer-view"></a>
@@ -58,7 +60,7 @@ quantizer_view&lt;double&gt; can modify per-dimension bounds; quantizer_view&lt;
 ```cpp
 template <typename T>
 struct quantizer_view {
-  std::variant<global_type, per_dim_type> value;
+  std::variant<global_type, per_dim_type, per_dim_shared_scale_type> value;
 };
 ```
 
@@ -66,7 +68,7 @@ struct quantizer_view {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `value` | [`std::variant<global_type, per_dim_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or borrowed per-dimension bounds. |
+| `value` | [`std::variant<global_type, per_dim_type, per_dim_shared_scale_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or borrowed per-dimension bounds. |
 
 <a id="preprocessing-quantize-scalar-quantizer-view-global-type"></a>
 ### preprocessing::quantize::scalar::quantizer_view::global_type
@@ -110,6 +112,27 @@ struct per_dim_type {
 | `mins` | `vector_view_type` | One finite lower bound per dimension, with mins[j] &lt;= maxs[j]. |
 | `maxs` | `vector_view_type` | One finite upper bound per dimension; must have the same extent as mins. |
 
+<a id="preprocessing-quantize-scalar-quantizer-view-per-dim-shared-scale-type"></a>
+### preprocessing::quantize::scalar::quantizer_view::per_dim_shared_scale_type
+
+Per-dimension lower bounds with one shared width: dimension j's bounds are
+
+[mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that dimension's bounds, and derive every dimension's scale from the one width, so all dimensions share one scale: width / 255 for int8 codes. The width is copied, like global bounds.
+
+```cpp
+struct per_dim_shared_scale_type {
+  vector_view_type mins;
+  double width;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `mins` | `vector_view_type` | One finite lower bound per dimension, with mins[j] + width finite. |
+| `width` | `double` | Finite, nonnegative width shared by all dimensions. |
+
 <a id="preprocessing-quantize-scalar-quantizer-view-quantizer-view-u"></a>
 ### preprocessing::quantize::scalar::quantizer_view::quantizer_view&lt;U&gt;
 
@@ -136,7 +159,7 @@ One quantizer applies to half, float and double data. Move-only; copy view() to 
 
 ```cpp
 struct quantizer {
-  std::variant<global_type, per_dim_type> value;
+  std::variant<global_type, per_dim_type, per_dim_shared_scale_type> value;
 };
 ```
 
@@ -144,7 +167,7 @@ struct quantizer {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `value` | [`std::variant<global_type, per_dim_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or owning per-dimension bounds. |
+| `value` | [`std::variant<global_type, per_dim_type, per_dim_shared_scale_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or owning per-dimension bounds. |
 
 <a id="preprocessing-quantize-scalar-quantizer-per-dim-type"></a>
 ### preprocessing::quantize::scalar::quantizer::per_dim_type
@@ -164,6 +187,27 @@ struct per_dim_type {
 | --- | --- | --- |
 | `mins` | `raft::device_vector<double, int64_t>` |  |
 | `maxs` | `raft::device_vector<double, int64_t>` |  |
+
+<a id="preprocessing-quantize-scalar-quantizer-per-dim-shared-scale-type"></a>
+### preprocessing::quantize::scalar::quantizer::per_dim_shared_scale_type
+
+Owning per-dimension lower bounds with one shared width; see
+
+view_type::per_dim_shared_scale_type.
+
+```cpp
+struct per_dim_shared_scale_type {
+  raft::device_vector<double, int64_t> mins;
+  double width;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `mins` | `raft::device_vector<double, int64_t>` |  |
+| `width` | `double` |  |
 
 <a id="preprocessing-quantize-scalar-quantizer-quantizer"></a>
 ### preprocessing::quantize::scalar::quantizer::quantizer
@@ -214,6 +258,30 @@ raft::device_vector_view<const double, int64_t> maxs);
 | `res` |  | `raft::resources const&` |  |
 | `mins` |  | `raft::device_vector_view<const double, int64_t>` |  |
 | `maxs` |  | `raft::device_vector_view<const double, int64_t>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `preprocessing::quantize::scalar::quantizer::quantizer`
+
+Copy nonempty device lower bounds sharing a finite, nonnegative width, with every
+
+```cpp
+quantizer(raft::resources const& res,
+raft::device_vector_view<const double, int64_t> mins,
+double width);
+```
+
+mins[j] + width finite.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `mins` |  | `raft::device_vector_view<const double, int64_t>` |  |
+| `width` |  | `double` |  |
 
 **Returns**
 
@@ -374,6 +442,36 @@ Usage example:
 | `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const double, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `preprocessing::quantize::scalar::transform`
+
+Applies quantization transform to given dataset and bounds each row's reconstruction error.
+
+```cpp
+void transform(raft::resources const& res,
+const quantizer& quantizer,
+raft::device_matrix_view<const double, int64_t> dataset,
+raft::device_matrix_view<int8_t, int64_t> out,
+raft::device_vector_view<double, int64_t> row_errors);
+```
+
+row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+
+Usage example:
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resource |
+| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `dataset` | in | `raft::device_matrix_view<const double, int64_t>` | a row-major matrix view on device |
+| `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
+| `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
 
 **Returns**
 
@@ -600,6 +698,36 @@ Usage example:
 
 **Additional overload:** `preprocessing::quantize::scalar::transform`
 
+Applies quantization transform to given dataset and bounds each row's reconstruction error.
+
+```cpp
+void transform(raft::resources const& res,
+const quantizer& quantizer,
+raft::device_matrix_view<const float, int64_t> dataset,
+raft::device_matrix_view<int8_t, int64_t> out,
+raft::device_vector_view<double, int64_t> row_errors);
+```
+
+row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+
+Usage example:
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resource |
+| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `dataset` | in | `raft::device_matrix_view<const float, int64_t>` | a row-major matrix view on device |
+| `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
+| `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `preprocessing::quantize::scalar::transform`
+
 Applies global quantization to a host dataset
 
 ```cpp
@@ -811,6 +939,36 @@ Usage example:
 | `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `preprocessing::quantize::scalar::transform`
+
+Applies quantization transform to given dataset and bounds each row's reconstruction error.
+
+```cpp
+void transform(raft::resources const& res,
+const quantizer& quantizer,
+raft::device_matrix_view<const half, int64_t> dataset,
+raft::device_matrix_view<int8_t, int64_t> out,
+raft::device_vector_view<double, int64_t> row_errors);
+```
+
+row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+
+Usage example:
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resource |
+| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
+| `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
+| `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
 
 **Returns**
 

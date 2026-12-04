@@ -28,8 +28,20 @@ namespace scalar {
  * @{
  */
 
-/** Select global or per-dimension quantization bounds. */
-enum class quantization_mode { GLOBAL, PER_DIMENSION };
+/**
+ * Select global or per-dimension quantization bounds.
+ *
+ * - GLOBAL: one lower and one upper bound shared by all dimensions.
+ * - PER_DIMENSION: a lower and an upper bound for each dimension, so each dimension has its own
+ *   offset and scale.
+ * - PER_DIM_SHARED_SCALE: a lower bound for each dimension and one width shared by all, so each
+ *   dimension has its own offset but all share one scale. The L2 distance between two decoded rows
+ *   is then the shared scale times the L2 distance between their codes, up to rounding, so integer
+ *   distances of codes order and bound distances of the data. Dimensions with very different ranges
+ *   waste code resolution under one scale; rotate such data first, for example with a random
+ *   orthogonal rotation such as the RaBitQ rotator.
+ */
+enum class quantization_mode { GLOBAL, PER_DIMENSION, PER_DIM_SHARED_SCALE };
 
 /**
  * @brief quantizer parameters.
@@ -44,7 +56,8 @@ struct params {
    * Per-dimension training uses every row of a nonempty, finite dataset.
    * It applies the quantile independently to each dimension to select lower and upper bounds.
    * Transforms map each dimension's bounds to the quantized range exactly as global bounds are
-   * mapped.
+   * mapped. PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to
+   * the width of the widest dimension.
    */
   quantization_mode range = quantization_mode::GLOBAL;
   /**
@@ -90,8 +103,18 @@ struct quantizer_view {
     /** One finite upper bound per dimension; must have the same extent as mins. */
     vector_view_type maxs;
   };
+  /** Per-dimension lower bounds with one shared width: dimension j's bounds are
+   * [mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that
+   * dimension's bounds, and derive every dimension's scale from the one width, so all dimensions
+   * share one scale: width / 255 for int8 codes. The width is copied, like global bounds. */
+  struct per_dim_shared_scale_type {
+    /** One finite lower bound per dimension, with mins[j] + width finite. */
+    vector_view_type mins;
+    /** Finite, nonnegative width shared by all dimensions. */
+    double width = 0;
+  };
   /** Global bounds or borrowed per-dimension bounds. */
-  std::variant<global_type, per_dim_type> value;
+  std::variant<global_type, per_dim_type, per_dim_shared_scale_type> value;
 
   /** A mutable view converts to the read-only quantizer_view<const T>, as an mdspan does.
    * The result borrows the same vectors. */
@@ -102,6 +125,10 @@ struct quantizer_view {
     using const_view_type = quantizer_view<U>;
     if (auto const* range = std::get_if<global_type>(&value)) {
       return {typename const_view_type::global_type{range->min, range->max}};
+    }
+    if (auto const* shared = std::get_if<per_dim_shared_scale_type>(&value)) {
+      return {typename const_view_type::per_dim_shared_scale_type{
+        raft::make_const_mdspan(shared->mins), shared->width}};
     }
     auto const& bounds = std::get<per_dim_type>(value);
     return {typename const_view_type::per_dim_type{raft::make_const_mdspan(bounds.mins),
@@ -123,8 +150,15 @@ struct quantizer {
     raft::device_vector<double, int64_t> mins;
     raft::device_vector<double, int64_t> maxs;
   };
+  /** Owning per-dimension lower bounds with one shared width; see
+   * view_type::per_dim_shared_scale_type.
+   */
+  struct per_dim_shared_scale_type {
+    raft::device_vector<double, int64_t> mins;
+    double width = 0;
+  };
   /** Global bounds or owning per-dimension bounds. */
-  std::variant<global_type, per_dim_type> value;
+  std::variant<global_type, per_dim_type, per_dim_shared_scale_type> value;
   /** Construct default global bounds. */
   quantizer() : value{global_type{}} {}
   /** Construct from finite global bounds with min <= max. */
@@ -133,11 +167,19 @@ struct quantizer {
   quantizer(raft::resources const& res,
             raft::device_vector_view<const double, int64_t> mins,
             raft::device_vector_view<const double, int64_t> maxs);
+  /** Copy nonempty device lower bounds sharing a finite, nonnegative width, with every
+   * mins[j] + width finite. */
+  quantizer(raft::resources const& res,
+            raft::device_vector_view<const double, int64_t> mins,
+            double width);
 
   /** Borrow mutable per-dimension bounds; the owner must outlive stream work using them. */
   [[nodiscard]] auto view() noexcept -> view_type
   {
     if (auto const* range = std::get_if<global_type>(&value)) { return {*range}; }
+    if (auto* shared = std::get_if<per_dim_shared_scale_type>(&value)) {
+      return {view_type::per_dim_shared_scale_type{shared->mins.view(), shared->width}};
+    }
     auto& bounds = std::get<per_dim_type>(value);
     return {view_type::per_dim_type{bounds.mins.view(), bounds.maxs.view()}};
   }
@@ -146,6 +188,9 @@ struct quantizer {
   {
     if (auto const* range = std::get_if<global_type>(&value)) {
       return {const_view_type::global_type{range->min, range->max}};
+    }
+    if (auto const* shared = std::get_if<per_dim_shared_scale_type>(&value)) {
+      return {const_view_type::per_dim_shared_scale_type{shared->mins.view(), shared->width}};
     }
     auto const& bounds = std::get<per_dim_type>(value);
     return {const_view_type::per_dim_type{bounds.mins.view(), bounds.maxs.view()}};
@@ -270,6 +315,35 @@ void transform(raft::resources const& res,
                const quantizer& quantizer,
                raft::device_matrix_view<const double, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out);
+
+/**
+ * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
+ * error.
+ *
+ * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
+ * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
+ * distances between codes of rows encoded separately, such as queries and a corpus.
+ *
+ * Usage example:
+ * @code{.cpp}
+ * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
+ * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer, queries, codes.view(), row_errors.view());
+ * @endcode
+ *
+ * @param[in] res raft resource
+ * @param[in] quantizer a scalar quantizer
+ * @param[in] dataset a row-major matrix view on device
+ * @param[out] out a row-major matrix view on device
+ * @param[out] row_errors one error bound per row, on device
+ *
+ */
+void transform(raft::resources const& res,
+               const quantizer& quantizer,
+               raft::device_matrix_view<const double, int64_t> dataset,
+               raft::device_matrix_view<int8_t, int64_t> out,
+               raft::device_vector_view<double, int64_t> row_errors);
 
 /**
  * @brief Applies global quantization to a host dataset
@@ -474,6 +548,35 @@ void transform(raft::resources const& res,
                raft::device_matrix_view<int8_t, int64_t> out);
 
 /**
+ * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
+ * error.
+ *
+ * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
+ * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
+ * distances between codes of rows encoded separately, such as queries and a corpus.
+ *
+ * Usage example:
+ * @code{.cpp}
+ * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
+ * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer, queries, codes.view(), row_errors.view());
+ * @endcode
+ *
+ * @param[in] res raft resource
+ * @param[in] quantizer a scalar quantizer
+ * @param[in] dataset a row-major matrix view on device
+ * @param[out] out a row-major matrix view on device
+ * @param[out] row_errors one error bound per row, on device
+ *
+ */
+void transform(raft::resources const& res,
+               const quantizer& quantizer,
+               raft::device_matrix_view<const float, int64_t> dataset,
+               raft::device_matrix_view<int8_t, int64_t> out,
+               raft::device_vector_view<double, int64_t> row_errors);
+
+/**
  * @brief Applies global quantization to a host dataset
  *
  * Throws raft::logic_error for per-dimension parameters. Use device transforms or host build
@@ -673,6 +776,35 @@ void transform(raft::resources const& res,
                const quantizer& quantizer,
                raft::device_matrix_view<const half, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out);
+
+/**
+ * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
+ * error.
+ *
+ * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
+ * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
+ * distances between codes of rows encoded separately, such as queries and a corpus.
+ *
+ * Usage example:
+ * @code{.cpp}
+ * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
+ * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer, queries, codes.view(), row_errors.view());
+ * @endcode
+ *
+ * @param[in] res raft resource
+ * @param[in] quantizer a scalar quantizer
+ * @param[in] dataset a row-major matrix view on device
+ * @param[out] out a row-major matrix view on device
+ * @param[out] row_errors one error bound per row, on device
+ *
+ */
+void transform(raft::resources const& res,
+               const quantizer& quantizer,
+               raft::device_matrix_view<const half, int64_t> dataset,
+               raft::device_matrix_view<int8_t, int64_t> out,
+               raft::device_vector_view<double, int64_t> row_errors);
 
 /**
  * @brief Applies global quantization to a host dataset

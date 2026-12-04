@@ -99,6 +99,22 @@ TYPED_TEST(ScalarQuantizerC, PerDimensionRoundTrip)
   this->check_per_dimension_round_trip();
 }
 
+TYPED_TEST(ScalarQuantizerC, PerDimensionOffsetRoundTrip)
+{
+  ASSERT_EQ(this->train(CUVS_SCALAR_PER_DIM_SHARED_SCALE, this->device), CUVS_SUCCESS);
+  double min = 0, max = 0;
+  EXPECT_EQ(cuvsScalarQuantizerGetBounds(this->quantizer, &min, &max), CUVS_ERROR);
+  ASSERT_EQ(cuvsScalarQuantizerTransform(this->res, this->quantizer, &this->device, &this->encoded), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->encoded, &this->device), CUVS_SUCCESS);
+  std::vector<TypeParam> decoded(this->values.size());
+  raft::update_host(this->host_codes.data(), this->codes.data(), this->host_codes.size(), this->stream);
+  raft::update_host(decoded.data(), this->input.data(), decoded.size(), this->stream);
+  ASSERT_EQ(cuvsStreamSync(this->res), CUVS_SUCCESS);
+  // Every dimension is centered in the widest range, 255, so one code step is one unit in each.
+  EXPECT_EQ(this->host_codes, (std::vector<int8_t>{-128, -64, -1, 127, 63, -1}));
+  EXPECT_EQ(decoded, (std::vector<TypeParam>{0.f, 10.25f, 8.5f, 255.f, 137.25f, 8.5f}));
+}
+
 TYPED_TEST(ScalarQuantizerC, GlobalBoundsAndRoundTrip)
 {
   std::fill_n(this->values.begin(), 3, TypeParam{-3});
@@ -141,7 +157,7 @@ TEST_F(ScalarQuantizerCFloat, InvalidTrainingPreservesQuantizer)
   params->quantile = 0;
   EXPECT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_ERROR);
   params->quantile = 1;
-  EXPECT_EQ(train(static_cast<cuvsScalarQuantizationMode>(2), host), CUVS_ERROR);
+  EXPECT_EQ(train(static_cast<cuvsScalarQuantizationMode>(3), host), CUVS_ERROR);
   check_per_dimension_round_trip();
 }
 

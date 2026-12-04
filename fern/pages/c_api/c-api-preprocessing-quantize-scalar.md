@@ -13,10 +13,13 @@ _Source header: `cuvs/preprocessing/quantize/scalar.h`_
 
 Select global or per-dimension scalar quantization bounds.
 
+CUVS_SCALAR_PER_DIM_SHARED_SCALE gives each dimension its own offset but one shared scale, so the L2 distance between two decoded rows is that scale times the L2 distance between their codes.
+
 ```c
 enum cuvsScalarQuantizationMode {
   CUVS_SCALAR_GLOBAL = 0,
-  CUVS_SCALAR_PER_DIMENSION = 1
+  CUVS_SCALAR_PER_DIMENSION = 1,
+  CUVS_SCALAR_PER_DIM_SHARED_SCALE = 2
 };
 ```
 
@@ -26,6 +29,7 @@ enum cuvsScalarQuantizationMode {
 | --- | --- |
 | `CUVS_SCALAR_GLOBAL` | `0` |
 | `CUVS_SCALAR_PER_DIMENSION` | `1` |
+| `CUVS_SCALAR_PER_DIM_SHARED_SCALE` | `2` |
 
 <a id="cuvsscalarquantizerparams"></a>
 ### cuvsScalarQuantizerParams
@@ -203,7 +207,7 @@ DLManagedTensor* dataset,
 cuvsScalarQuantizer_t quantizer);
 ```
 
-Supports float16, float32, and float64 in global or per-dimension mode. Per-dimension mode applies the quantile independently to each dimension using every row. Successful retraining replaces the previous bounds; failed training preserves them. Complete outstanding stream work using the quantizer before retraining.
+Supports float16, float32, and float64 in global or per-dimension modes. Per-dimension modes apply the quantile independently to each dimension using every row. CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension. Successful retraining replaces the previous bounds; failed training preserves them. Complete outstanding stream work using the quantizer before retraining.
 
 **Parameters**
 
@@ -230,7 +234,7 @@ DLManagedTensor* dataset,
 DLManagedTensor* out);
 ```
 
-Per-dimension mode requires device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
+Per-dimension modes require device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
 
 **Parameters**
 
@@ -257,7 +261,7 @@ DLManagedTensor* dataset,
 DLManagedTensor* out);
 ```
 
-Note that depending on the chosen data types train dataset the conversion is not lossless. Per-dimension mode requires device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
+Note that depending on the chosen data types train dataset the conversion is not lossless. Per-dimension modes require device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
 
 **Parameters**
 

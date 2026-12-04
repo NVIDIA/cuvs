@@ -44,6 +44,9 @@ void _train(cuvsResources_t res,
     case CUVS_SCALAR_PER_DIMENSION:
       quantizer_params.range = scalar::quantization_mode::PER_DIMENSION;
       break;
+    case CUVS_SCALAR_PER_DIM_SHARED_SCALE:
+      quantizer_params.range = scalar::quantization_mode::PER_DIM_SHARED_SCALE;
+      break;
     default: RAFT_FAIL("Unsupported scalar quantization mode");
   }
 

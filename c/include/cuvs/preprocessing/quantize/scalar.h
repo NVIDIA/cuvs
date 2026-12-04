@@ -19,10 +19,16 @@ extern "C" {
  * @defgroup preprocessing_c_scalar C API for Scalar Quantizer
  * @{
  */
-/** Select global or per-dimension scalar quantization bounds. */
+/**
+ * Select global or per-dimension scalar quantization bounds.
+ *
+ * CUVS_SCALAR_PER_DIM_SHARED_SCALE gives each dimension its own offset but one shared scale, so
+ * the L2 distance between two decoded rows is that scale times the L2 distance between their codes.
+ */
 enum cuvsScalarQuantizationMode {
   CUVS_SCALAR_GLOBAL = 0,
-  CUVS_SCALAR_PER_DIMENSION = 1
+  CUVS_SCALAR_PER_DIMENSION = 1,
+  CUVS_SCALAR_PER_DIM_SHARED_SCALE = 2
 };
 
 /**
@@ -121,8 +127,10 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerSetBounds(cuvsScalarQuantizer_t quant
 /**
  * @brief Trains a scalar quantizer to be used later for quantizing the dataset.
  *
- * Supports float16, float32, and float64 in global or per-dimension mode.
- * Per-dimension mode applies the quantile independently to each dimension using every row.
+ * Supports float16, float32, and float64 in global or per-dimension modes.
+ * Per-dimension modes apply the quantile independently to each dimension using every row.
+ * CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to
+ * the width of the widest dimension.
  * Successful retraining replaces the previous bounds; failed training preserves them.
  * Complete outstanding stream work using the quantizer before retraining.
  *
@@ -139,7 +147,7 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerTrain(cuvsResources_t res,
 /**
  * @brief Applies quantization transform to given dataset
  *
- * Per-dimension mode requires device matrices with the same width as training.
+ * Per-dimension modes require device matrices with the same width as training.
  * The quantizer must outlive stream work using its bounds.
  *
  * @param[in] res raft resource
@@ -156,7 +164,7 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerTransform(cuvsResources_t res,
  * @brief Perform inverse quantization step on previously quantized dataset
  *
  * Note that depending on the chosen data types train dataset the conversion is
- * not lossless. Per-dimension mode requires device matrices with the same width as training.
+ * not lossless. Per-dimension modes require device matrices with the same width as training.
  * The quantizer must outlive stream work using its bounds.
  *
  * @param[in] res raft resource

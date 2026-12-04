@@ -63,9 +63,13 @@ struct quantize_op {
   double scale;
 
   // Per-dimension transforms build this for each element on device, from validated bounds.
-  RAFT_INLINE_FUNCTION quantize_op(double lo, double hi)
+  RAFT_INLINE_FUNCTION quantize_op(double lo, double hi) : quantize_op(lo, hi, hi - lo) {}
+
+  // A shared width gives every dimension the same scale, which the difference of each
+  // dimension's rounded bounds might not.
+  RAFT_INLINE_FUNCTION quantize_op(double lo, double hi, double width)
   {
-    if (lo == hi) {
+    if (width == 0) {
       shift = lo;
       scale = 0;
       return;
@@ -73,7 +77,6 @@ struct quantize_op {
     constexpr double q_min = std::numeric_limits<QuantI>::min();
     constexpr double q_max = std::numeric_limits<QuantI>::max();
     // Divide the endpoints separately if subtracting them would overflow.
-    double const width = hi - lo;
     scale =
       fmax(isfinite(width) ? width / (q_max - q_min) : hi / (q_max - q_min) - lo / (q_max - q_min),
            std::numeric_limits<double>::min());
@@ -103,36 +106,69 @@ struct quantize_op {
   }
 };
 
+// The mapping of dimension j: global bounds map every dimension alike.
+template <typename T, typename QuantI>
+RAFT_INLINE_FUNCTION auto dim_op(quantize_op<T, QuantI> const& op, int64_t)
+  -> quantize_op<T, QuantI>
+{
+  return op;
+}
+
+template <typename T, typename QuantI>
+RAFT_INLINE_FUNCTION auto dim_op(quantizer_view<const double>::per_dim_type const& bounds,
+                                 int64_t j) -> quantize_op<T, QuantI>
+{
+  return {bounds.mins.data_handle()[j], bounds.maxs.data_handle()[j]};
+}
+
+template <typename T, typename QuantI>
+RAFT_INLINE_FUNCTION auto dim_op(
+  quantizer_view<const double>::per_dim_shared_scale_type const& bounds, int64_t j)
+  -> quantize_op<T, QuantI>
+{
+  double const lo = bounds.mins.data_handle()[j];
+  return {lo, lo + bounds.width, bounds.width};
+}
+
+// The number of dimensions per-dimension bounds describe, or -1 if their vectors disagree.
+inline int64_t bounds_dim(quantizer_view<const double>::per_dim_type const& bounds)
+{
+  return bounds.mins.extent(0) == bounds.maxs.extent(0) ? bounds.mins.extent(0) : -1;
+}
+
+inline int64_t bounds_dim(quantizer_view<const double>::per_dim_shared_scale_type const& bounds)
+{
+  return bounds.mins.extent(0);
+}
+
 template <typename T, typename QuantI, typename Op>
 RAFT_INLINE_FUNCTION double reconstruction_error(T x, int64_t j, Op op)
 {
-  double const value = static_cast<double>(x);
-  double decoded;
-  if constexpr (std::is_same_v<Op, quantizer_view<const double>::per_dim_type>) {
-    auto const quantize =
-      quantize_op<T, QuantI>{op.mins.data_handle()[j], op.maxs.data_handle()[j]};
-    decoded = static_cast<double>(quantize(quantize(x)));
-  } else {
-    decoded = static_cast<double>(op(op(x)));
-  }
+  double const value   = static_cast<double>(x);
+  auto const quantize  = dim_op<T, QuantI>(op, j);
+  double const decoded = static_cast<double>(quantize(quantize(x)));
   return isfinite(value) && isfinite(decoded) ? fabs(value - decoded)
-                                              : std::numeric_limits<double>::infinity();
+                                              : cuda::std::numeric_limits<double>::infinity();
 }
 
-inline double round_error_up(double error)
+RAFT_INLINE_FUNCTION double round_error_up(double error)
 {
   // Apply a conservative margin, then round upwards.
   auto const bound = error * (1.0 + 1e-6);
-  return error > 0 ? std::nextafter(bound, std::numeric_limits<double>::infinity()) : bound;
+  return error > 0 ? nextafter(bound, cuda::std::numeric_limits<double>::infinity()) : bound;
 }
 
-template <typename T, typename QuantI, typename Op>
-void max_reconstruction_error(raft::resources const& res,
-                              raft::device_matrix_view<const T, int64_t> dataset,
-                              Op op,
-                              raft::device_vector_view<double, int64_t> errors,
-                              raft::device_vector_view<double, int64_t> maximum,
-                              bool inplace)
+struct round_error_up_op {
+  RAFT_INLINE_FUNCTION double operator()(double error) const { return round_error_up(error); }
+};
+
+// errors[i] = final_op(L2 reconstruction error of row i), accumulated without overflow.
+template <typename T, typename QuantI, typename Op, typename FinalOp = raft::identity_op>
+void reconstruction_errors(raft::resources const& res,
+                           raft::device_matrix_view<const T, int64_t> dataset,
+                           Op op,
+                           raft::device_vector_view<double, int64_t> errors,
+                           FinalOp final_op = {})
 {
   raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
     res,
@@ -141,15 +177,8 @@ void max_reconstruction_error(raft::resources const& res,
     0.0,
     false,
     [op] __device__(T x, int64_t j) { return reconstruction_error<T, QuantI>(x, j, op); },
-    [] __device__(double a, double b) { return hypot(a, b); });
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const double, int64_t>(errors.data_handle(), 1, errors.size()),
-    maximum,
-    0.0,
-    inplace,
-    raft::identity_op{},
-    raft::max_op{});
+    [] __device__(double a, double b) { return hypot(a, b); },
+    final_op);
 }
 
 template <typename T, typename IdxT = int64_t, typename accessor>
@@ -236,30 +265,111 @@ inline quantizer::per_dim_type checked_bounds(raft::resources const& res,
   return {std::move(minima), std::move(maxima)};
 }
 
+inline quantizer::per_dim_shared_scale_type checked_bounds(
+  raft::resources const& res, raft::device_vector<double, int64_t>&& minima, double width)
+{
+  RAFT_EXPECTS(std::isfinite(width) && width >= 0, "The shared width must be finite and >= 0");
+  // Validate each dimension's bounds as per-dimension bounds.
+  auto maxima = raft::make_device_vector<double, int64_t>(res, minima.extent(0));
+  raft::linalg::map(
+    res,
+    maxima.view(),
+    [width] __device__(double lo) { return lo + width; },
+    raft::make_const_mdspan(minima.view()));
+  return {checked_bounds(res, std::move(minima), std::move(maxima)).mins, width};
+}
+
+// Widen every dimension's bounds around their midpoint to the widest dimension's width.
+inline quantizer::per_dim_shared_scale_type shared_width(raft::resources const& res,
+                                                         quantizer::per_dim_type&& bounds)
+{
+  auto const dim      = bounds.mins.extent(0);
+  auto widest         = raft::make_device_vector<double, int64_t>(res, 1);
+  auto const* max_ptr = bounds.maxs.data_handle();
+  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+    res,
+    raft::make_device_matrix_view<const double, int64_t>(bounds.mins.data_handle(), 1, dim),
+    widest.view(),
+    0.0,
+    false,
+    [max_ptr] __device__(double lo, int64_t j) { return max_ptr[j] - lo; },
+    raft::max_op{});
+  double width = 0;
+  raft::copy(
+    res, raft::make_host_scalar_view(&width), raft::make_device_scalar_view(widest.data_handle()));
+  raft::resource::sync_stream(res);
+  RAFT_EXPECTS(std::isfinite(width), "The widest dimension's range must be finite");
+  raft::linalg::map(
+    res,
+    bounds.mins.view(),
+    [width] __device__(double lo, double hi) { return lo * 0.5 + hi * 0.5 - width * 0.5; },
+    raft::make_const_mdspan(bounds.mins.view()),
+    raft::make_const_mdspan(bounds.maxs.view()));
+  return checked_bounds(res, std::move(bounds.mins), width);
+}
+
+// Call f with what the device transforms apply: a quantize_op for global bounds, or per-dimension
+// bounds after checking that they describe dim dimensions.
+template <typename T, typename QuantI, typename F>
+void with_bounds(quantizer_view<const double> quantizer, int64_t dim, F&& f)
+{
+  std::visit(
+    [&](auto const& bounds) {
+      using bounds_type = std::decay_t<decltype(bounds)>;
+      if constexpr (std::is_same_v<bounds_type, quantizer_view<const double>::global_type>) {
+        f(quantize_op<T, QuantI>{bounds});
+      } else {
+        RAFT_EXPECTS(dim > 0 && dim == bounds_dim(bounds),
+                     "Input width must match the nonempty bound vectors");
+        f(bounds);
+      }
+    },
+    quantizer.value);
+}
+
 // Encoding and decoding share the traversal; the input type selects the operator overload.
+template <typename T, typename QuantI, typename Op, typename InT, typename OutT>
+void apply_op(raft::resources const& res,
+              Op op,
+              raft::device_matrix_view<const InT, int64_t> dataset,
+              raft::device_matrix_view<OutT, int64_t> out)
+{
+  auto const dim = dataset.extent(1);
+  RAFT_EXPECTS(dataset.extent(0) == out.extent(0) && dim == out.extent(1),
+               "Input and output shapes must match");
+  if constexpr (std::is_same_v<Op, quantize_op<T, QuantI>>) {
+    raft::linalg::map(res, out, op, dataset);
+  } else {
+    auto const* input = dataset.data_handle();
+    raft::linalg::map_offset(res, out, [input, op, dim] __device__(int64_t i) {
+      return dim_op<T, QuantI>(op, i % dim)(input[i]);
+    });
+  }
+}
+
 template <typename T, typename QuantI, typename InT, typename OutT>
 void apply_quantizer(raft::resources const& res,
                      quantizer_view<const double> quantizer,
                      raft::device_matrix_view<const InT, int64_t> dataset,
                      raft::device_matrix_view<OutT, int64_t> out)
 {
-  if (auto const* bounds =
-        std::get_if<quantizer_view<const double>::per_dim_type>(&quantizer.value)) {
-    auto const dim = dataset.extent(1);
-    RAFT_EXPECTS(dim > 0 && dim == bounds->mins.extent(0) && dim == bounds->maxs.extent(0),
-                 "Input width must match the nonempty min and max vectors");
-    RAFT_EXPECTS(dataset.extent(0) == out.extent(0) && dim == out.extent(1),
-                 "Input and output shapes must match");
-    auto const* input = dataset.data_handle();
-    auto const* mins  = bounds->mins.data_handle();
-    auto const* maxs  = bounds->maxs.data_handle();
-    raft::linalg::map_offset(res, out, [input, mins, maxs, dim] __device__(int64_t i) {
-      return quantize_op<T, QuantI>{mins[i % dim], maxs[i % dim]}(input[i]);
-    });
-  } else {
-    auto const& range = std::get<quantizer_view<const double>::global_type>(quantizer.value);
-    raft::linalg::map(res, out, quantize_op<T, QuantI>{range}, dataset);
-  }
+  with_bounds<T, QuantI>(
+    quantizer, dataset.extent(1), [&](auto op) { apply_op<T, QuantI>(res, op, dataset, out); });
+}
+
+// Encode a device dataset and bound each row's reconstruction error, rounded up as max_error is.
+template <typename T, typename QuantI>
+void transform_with_errors(raft::resources const& res,
+                           quantizer_view<const double> quantizer,
+                           raft::device_matrix_view<const T, int64_t> dataset,
+                           raft::device_matrix_view<QuantI, int64_t> out,
+                           raft::device_vector_view<double, int64_t> row_errors)
+{
+  RAFT_EXPECTS(row_errors.extent(0) == dataset.extent(0), "row_errors must have one entry per row");
+  with_bounds<T, QuantI>(quantizer, dataset.extent(1), [&](auto op) {
+    apply_op<T, QuantI>(res, op, dataset, out);
+    reconstruction_errors<T, QuantI>(res, dataset, op, row_errors, round_error_up_op{});
+  });
 }
 
 template <typename T, typename QuantI, typename InT, typename OutT>
@@ -345,31 +455,31 @@ auto max_error(
   auto const dim = dataset.extent(1);
   RAFT_EXPECTS(dataset.extent(0) > 0 && dim > 0 && dataset.data_handle() != nullptr,
                "Dataset must have nonempty rows and dimensions");
-  auto const* bounds = std::get_if<quantizer_view<const double>::per_dim_type>(&view.value);
-  RAFT_EXPECTS(
-    bounds == nullptr || (dim == bounds->mins.extent(0) && dim == bounds->maxs.extent(0)),
-    "Input width must match the min and max vectors");
   auto const batch_rows = staged_rows(dataset, device_buffer_samples);
   auto errors           = raft::make_device_vector<double, int64_t>(res, measure ? batch_rows : 0);
   auto maximum          = raft::make_device_vector<double, int64_t>(res, 1);
-  for_each_batch(res, dataset, batch_rows, [&](auto input, int64_t offset) {
-    if (measure) {
-      auto batch_errors =
-        raft::make_device_vector_view<double, int64_t>(errors.data_handle(), input.extent(0));
-      if (bounds != nullptr) {
-        max_reconstruction_error<T, QuantI>(
-          res, input, *bounds, batch_errors, maximum.view(), offset != 0);
-      } else {
-        auto const& range = std::get<quantizer_view<const double>::global_type>(view.value);
-        max_reconstruction_error<T, QuantI>(
-          res, input, quantize_op<T, QuantI>{range}, batch_errors, maximum.view(), offset != 0);
+  with_bounds<T, QuantI>(view, dim, [&](auto op) {
+    for_each_batch(res, dataset, batch_rows, [&](auto input, int64_t offset) {
+      if (measure) {
+        auto batch_errors =
+          raft::make_device_vector_view<double, int64_t>(errors.data_handle(), input.extent(0));
+        reconstruction_errors<T, QuantI>(res, input, op, batch_errors);
+        raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+          res,
+          raft::make_device_matrix_view<const double, int64_t>(
+            batch_errors.data_handle(), 1, batch_errors.size()),
+          maximum.view(),
+          0.0,
+          offset != 0,
+          raft::identity_op{},
+          raft::max_op{});
       }
-    }
-    if (out) {
-      auto batch_codes = raft::make_device_matrix_view<QuantI, int64_t>(
-        out->data_handle() + offset * dim, input.extent(0), dim);
-      apply_quantizer<T, QuantI>(res, view, input, batch_codes);
-    }
+      if (out) {
+        auto batch_codes = raft::make_device_matrix_view<QuantI, int64_t>(
+          out->data_handle() + offset * dim, input.extent(0), dim);
+        apply_op<T, QuantI>(res, op, input, batch_codes);
+      }
+    });
   });
   double error = std::numeric_limits<double>::infinity();
   if (measure) {
@@ -482,7 +592,12 @@ quantizer train(
         res, converted.view(), raft::cast_op<double>{}, raft::make_const_mdspan(bounds.view()));
       return converted;
     };
-    result.value = checked_bounds(res, to_double(minima), to_double(maxima));
+    auto bounds = checked_bounds(res, to_double(minima), to_double(maxima));
+    if (params.range == quantization_mode::PER_DIM_SHARED_SCALE) {
+      result.value = shared_width(res, std::move(bounds));
+    } else {
+      result.value = std::move(bounds);
+    }
   }
   return result;
 }
