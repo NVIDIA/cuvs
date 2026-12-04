@@ -20,6 +20,8 @@ flat format normalizes the vectors of COSINE fields when it flushes them, so the
 flushed segment is built from normalized vectors, and that of a merged segment from the vectors
 as indexed. Without a GPU, Lucene builds the graph on the CPU, scoring with the stored encoding.
 
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:23`_
+
 ## Public and Protected Members
 
 ### Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat
@@ -30,12 +32,12 @@ public Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat()
 
 Creates the format with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:29`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:30`_
 
 ### Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat
 
 ```java
-public Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat( AcceleratedHNSWParams acceleratedHNSWParams)
+public Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat(AcceleratedHNSWParams acceleratedHNSWParams)
 ```
 
 Creates the format.
@@ -46,7 +48,7 @@ Creates the format.
 | --- | --- |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:38`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:39`_
 
 ### fieldsWriter
 
@@ -56,7 +58,7 @@ _Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Luc
 
 Returns a KnnVectorsWriter to write the scalar quantized vectors to the index.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:64`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:66`_
 
 ### fieldsReader
 
@@ -66,7 +68,7 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedH
 
 Returns a KnnVectorsReader to read the scalar quantized vectors from the index.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:127`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:129`_
 
 ### getMaxDimensions
 
@@ -77,6 +79,4 @@ _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedH
 Returns the maximum number of vector dimensions supported by this format for the given field
 name.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:157`_
-
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat.java:23`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/BaseAcceleratedHNSWScalarQuantizedVectorsFormat.java:159`_

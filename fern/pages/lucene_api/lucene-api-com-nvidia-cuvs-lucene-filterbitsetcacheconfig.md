@@ -28,3 +28,33 @@ in-flight handles.
 | `maxBytes` | maximum bytes cached by this format; must be positive when caching is enabled |
 
 _Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterBitsetCacheConfig.java:22`_
+
+## Public and Protected Members
+
+### DEFAULT_MAX_BYTES
+
+```java
+public static final long DEFAULT_MAX_BYTES
+```
+
+Fixed 128 MiB cache budget used by SPI-created codecs and vector formats.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterBitsetCacheConfig.java:25`_
+
+### DEFAULT
+
+```java
+public static final FilterBitsetCacheConfig DEFAULT
+```
+
+Default configuration used by SPI-created codecs and vector formats.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterBitsetCacheConfig.java:28`_
+
+### FilterBitsetCacheConfig
+
+```java
+public FilterBitsetCacheConfig(boolean enabled, long maxBytes)
+```
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterBitsetCacheConfig.java:31`_
