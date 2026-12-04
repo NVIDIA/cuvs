@@ -6,7 +6,7 @@
 use std::marker::PhantomData;
 use std::path::Path;
 
-use super::{CagraError, IndexParams, SearchParams};
+use super::{CagraError, IndexParams, MergeParams, SearchParams};
 use crate::dataset::private::Sealed as _;
 use crate::dataset::{CuvsDataset, Dataset, DatasetKind, DatasetView};
 use crate::dlpack::{AsDlTensor, AsDlTensorMut, DLTensorView, DLTensorViewMut};
@@ -121,6 +121,79 @@ impl<'d> Index<'d> {
             )
         })?;
         let Self { handle, _dataset: _ } = self;
+        Ok(Index { handle, _dataset: PhantomData })
+    }
+
+    /// Merges multiple CAGRA indices into a new index backed by `merged_dataset`.
+    ///
+    /// The caller must have already concatenated every input index's dataset (in
+    /// `indices` order) into `merged_dataset`.
+    ///
+    /// The returned [`Index`] borrows `merged_dataset` for `'a` and cannot
+    /// outlive it, mirroring [`Index::update_dataset`].
+    pub fn merge<'a, D>(
+        res: &Resources,
+        params: &IndexParams,
+        indices: &[&Index<'_>],
+        merged_dataset: &'a D,
+    ) -> Result<Index<'a>>
+    where
+        D: CuvsDataset + ?Sized,
+    {
+        Self::merge_impl(res, params, None, indices, merged_dataset)
+    }
+
+    /// Merges multiple CAGRA indices using explicit [`MergeParams`].
+    pub fn merge_with_params<'a, D>(
+        res: &Resources,
+        params: &IndexParams,
+        merge_params: &MergeParams,
+        indices: &[&Index<'_>],
+        merged_dataset: &'a D,
+    ) -> Result<Index<'a>>
+    where
+        D: CuvsDataset + ?Sized,
+    {
+        Self::merge_impl(res, params, Some(merge_params), indices, merged_dataset)
+    }
+
+    fn merge_impl<'a, D>(
+        res: &Resources,
+        params: &IndexParams,
+        merge_params: Option<&MergeParams>,
+        indices: &[&Index<'_>],
+        merged_dataset: &'a D,
+    ) -> Result<Index<'a>>
+    where
+        D: CuvsDataset + ?Sized,
+    {
+        let mut raw_indices: Vec<ffi::cuvsCagraIndex_t> =
+            indices.iter().map(|index| index.handle.raw()).collect();
+        let merged_dataset = merged_dataset.raw_dataset_handle();
+        let handle = IndexHandle::new()?;
+
+        check_cuvs(unsafe {
+            match merge_params {
+                Some(merge_params) => ffi::cuvsCagraMergeWithParams(
+                    res.handle(),
+                    params.handle(),
+                    merge_params.handle(),
+                    raw_indices.as_mut_ptr(),
+                    raw_indices.len(),
+                    merged_dataset,
+                    handle.raw(),
+                ),
+                None => ffi::cuvsCagraMerge(
+                    res.handle(),
+                    params.handle(),
+                    raw_indices.as_mut_ptr(),
+                    raw_indices.len(),
+                    merged_dataset,
+                    handle.raw(),
+                ),
+            }
+        })?;
+
         Ok(Index { handle, _dataset: PhantomData })
     }
 
@@ -419,7 +492,7 @@ fn serialize_to_hnswlib_impl(handle: &IndexHandle, res: &Resources, filename: &P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::PaddedDataset;
+    use crate::dataset::{DatasetView, PaddedDataset};
     use crate::neighbors::filters::{Bitset, Filter};
     use crate::test_utils::DeviceTensor;
     use ndarray::s;
@@ -793,5 +866,78 @@ mod tests {
             .serialize(&res, &bad_path, true)
             .expect_err("serialize should reject paths with interior NUL");
         assert!(matches!(err, CagraError::InvalidPath(_)), "expected InvalidPath, got {err:?}");
+    }
+
+    /// Build two indices, merge them over a caller-concatenated buffer, and
+    /// verify every row still finds itself as its own nearest neighbor.
+    #[test]
+    fn test_cagra_merge() {
+        let res = Resources::new().unwrap();
+        let build_params = IndexParams::builder().build().unwrap();
+
+        let n1 = N_DATAPOINTS;
+        let n2 = N_DATAPOINTS;
+        let dataset_a =
+            ndarray::Array::<f32, _>::random((n1, N_FEATURES), Uniform::new(0., 1.0).unwrap());
+        let dataset_b =
+            ndarray::Array::<f32, _>::random((n2, N_FEATURES), Uniform::new(0., 1.0).unwrap());
+
+        let device_a = DeviceTensor::from_host(&res, &dataset_a).unwrap();
+        let device_b = DeviceTensor::from_host(&res, &dataset_b).unwrap();
+
+        let index_a =
+            Index::build(&res, &build_params, &device_a).expect("failed to build index_a");
+        let index_b =
+            Index::build(&res, &build_params, &device_b).expect("failed to build index_b");
+
+        let merged_host =
+            ndarray::concatenate(ndarray::Axis(0), &[dataset_a.view(), dataset_b.view()]).unwrap();
+        let merged_device = DeviceTensor::from_host(&res, &merged_host).unwrap();
+        let merged_view = DatasetView::new(&res, &merged_device).unwrap();
+
+        let merged_index = Index::merge(&res, &build_params, &[&index_a, &index_b], &merged_view)
+            .expect("merge failed");
+
+        search_and_verify_self_neighbors(&res, &merged_index, &merged_host, 4, 10);
+    }
+
+    /// Same as `test_cagra_merge`, but exercising `merge_with_params` with an
+    /// explicit `MergeParams` instance.
+    #[test]
+    fn test_cagra_merge_with_params() {
+        let res = Resources::new().unwrap();
+        let build_params = IndexParams::builder().build().unwrap();
+        let merge_params = MergeParams::builder().build().unwrap();
+
+        let n1 = N_DATAPOINTS;
+        let n2 = N_DATAPOINTS;
+        let dataset_a =
+            ndarray::Array::<f32, _>::random((n1, N_FEATURES), Uniform::new(0., 1.0).unwrap());
+        let dataset_b =
+            ndarray::Array::<f32, _>::random((n2, N_FEATURES), Uniform::new(0., 1.0).unwrap());
+
+        let device_a = DeviceTensor::from_host(&res, &dataset_a).unwrap();
+        let device_b = DeviceTensor::from_host(&res, &dataset_b).unwrap();
+
+        let index_a =
+            Index::build(&res, &build_params, &device_a).expect("failed to build index_a");
+        let index_b =
+            Index::build(&res, &build_params, &device_b).expect("failed to build index_b");
+
+        let merged_host =
+            ndarray::concatenate(ndarray::Axis(0), &[dataset_a.view(), dataset_b.view()]).unwrap();
+        let merged_device = DeviceTensor::from_host(&res, &merged_host).unwrap();
+        let merged_view = DatasetView::new(&res, &merged_device).unwrap();
+
+        let merged_index = Index::merge_with_params(
+            &res,
+            &build_params,
+            &merge_params,
+            &[&index_a, &index_b],
+            &merged_view,
+        )
+        .expect("merge_with_params failed");
+
+        search_and_verify_self_neighbors(&res, &merged_index, &merged_host, 4, 10);
     }
 }

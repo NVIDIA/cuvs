@@ -128,6 +128,28 @@ func (view *PaddedDatasetView) datasetHandle() C.cuvsDataset_t {
 	return view.view
 }
 
+// PaddedDatasetCloser is a PaddedDatasetHandle that owns resources needing Close.
+type PaddedDatasetCloser interface {
+	PaddedDatasetHandle
+	Close() error
+}
+
+// MakePaddedDatasetAuto builds a PaddedDatasetCloser from a tensor, choosing the
+// non-owning MakePaddedDatasetView when the tensor's row stride is already
+// CAGRA-padded (MakePaddedDataset rejects already-aligned sources), and the
+// owning MakePaddedDataset otherwise. Mirrors the branch BuildIndex uses.
+func MakePaddedDatasetAuto[T any](Resources cuvs.Resource, dataset *cuvs.Tensor[T]) (PaddedDatasetCloser, error) {
+	if dataset == nil || dataset.C_tensor == nil {
+		return nil, errors.New("dataset is nil")
+	}
+	datasetTensor := (*C.DLManagedTensor)(unsafe.Pointer(dataset.C_tensor))
+	var zero T
+	if isCagraPaddedTensor(datasetTensor, int(unsafe.Sizeof(zero))) {
+		return MakePaddedDatasetView(Resources, dataset)
+	}
+	return MakePaddedDataset(Resources, dataset)
+}
+
 // Destroys an owning padded dataset handle.
 func (dataset *PaddedDataset) Close() error {
 	if dataset == nil || dataset.dataset == nil {
@@ -295,6 +317,70 @@ func ExtendIndex(Resources cuvs.Resource, params *ExtendParams, extended_dataset
 	return nil
 }
 
+// MergeIndex merges multiple CAGRA indices into output using AUTO merge
+// parameters.
+//
+// # Arguments
+//
+// * `Resources` - Resources to use
+// * `params` - Parameters for the output index
+// * `indices` - Input indices to merge, in the order they were concatenated into mergedDataset
+// * `mergedDataset` - Caller-owned padded dataset already containing the full concatenation of
+//   every input index's dataset, in `indices` order (N1+N2+... rows total)
+// * `index` - Output CagraIndex, must be created with CreateIndex before use
+func MergeIndex(Resources cuvs.Resource, params *IndexParams, indices []*CagraIndex, mergedDataset PaddedDatasetHandle, index *CagraIndex) error {
+	return mergeIndex(Resources, params, nil, indices, mergedDataset, index)
+}
+
+// MergeIndexWithParams merges multiple CAGRA indices into output, using
+// explicit mergeParams to control the merge algorithm. See MergeIndex for the
+// remaining arguments.
+func MergeIndexWithParams(Resources cuvs.Resource, params *IndexParams, mergeParams *MergeParams, indices []*CagraIndex, mergedDataset PaddedDatasetHandle, index *CagraIndex) error {
+	return mergeIndex(Resources, params, mergeParams, indices, mergedDataset, index)
+}
+
+func mergeIndex(Resources cuvs.Resource, params *IndexParams, mergeParams *MergeParams, indices []*CagraIndex, mergedDataset PaddedDatasetHandle, index *CagraIndex) error {
+	if len(indices) == 0 {
+		return errors.New("indices must not be empty")
+	}
+	if mergedDataset == nil || mergedDataset.datasetHandle() == nil {
+		return errors.New("mergedDataset is nil")
+	}
+
+	cIndices := make([]C.cuvsCagraIndex_t, len(indices))
+	for i, idx := range indices {
+		cIndices[i] = idx.index
+	}
+
+	var err error
+	if mergeParams == nil {
+		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMerge(
+			C.cuvsResources_t(Resources.Resource),
+			params.params,
+			&cIndices[0],
+			C.size_t(len(indices)),
+			mergedDataset.datasetHandle(),
+			index.index,
+		)))
+	} else {
+		err = cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraMergeWithParams(
+			C.cuvsResources_t(Resources.Resource),
+			params.params,
+			mergeParams.params,
+			&cIndices[0],
+			C.size_t(len(indices)),
+			mergedDataset.datasetHandle(),
+			index.index,
+		)))
+	}
+	if err != nil {
+		return err
+	}
+
+	index.trained = true
+	return nil
+}
+
 // Destroys the Cagra Index
 func (index *CagraIndex) Close() error {
 	err := cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraIndexDestroy(index.index)))
@@ -320,7 +406,11 @@ func SearchIndex[T any](Resources cuvs.Resource, params *SearchParams, index *Ca
 	}
 
 	var filter C.cuvsFilter
-	bitset := createBitset(allowList)
+	var indexSize C.int64_t
+	if err := cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraIndexGetSize(index.index, &indexSize))); err != nil {
+		return err
+	}
+	bitset := createBitset(allowList, uint32(indexSize))
 	allowListTensor, err := cuvs.NewVector[uint32](bitset)
 	if err != nil {
 		return err
@@ -344,23 +434,16 @@ func SearchIndex[T any](Resources cuvs.Resource, params *SearchParams, index *Ca
 	return cuvs.CheckCuvs(cuvs.CuvsError(C.cuvsCagraSearch(C.cuvsResources_t(Resources.Resource), params.params, index.index, (*C.DLManagedTensor)(unsafe.Pointer(queries.C_tensor)), (*C.DLManagedTensor)(unsafe.Pointer(neighbors.C_tensor)), (*C.DLManagedTensor)(unsafe.Pointer(distances.C_tensor)), filter)))
 }
 
-func createBitset(allowList []uint32) []uint32 {
-	// Calculate size needed for the bitset array
-	// Each uint32 handles 32 bits, so we divide the max ID by 32 (shift right by 5)
-	maxID := uint32(0)
-	for _, id := range allowList {
-		if id > maxID {
-			maxID = id
-		}
-	}
-	size := (maxID >> 5) + 1 // Division by 32, add 1 to handle remainder
+// createBitset builds a zero-filled bitset of ceil(totalRows/32) words and
+// sets the bit for each row ID in allowList. totalRows must be the total number
+// of rows the bitset covers; sizing from maxID alone leaves trailing words
+// unallocated, causing out-of-bounds reads on the C side for rows near the end.
+func createBitset(allowList []uint32, totalRows uint32) []uint32 {
+	size := (totalRows + 31) >> 5 // ceil(totalRows / 32)
 	bitset := make([]uint32, size)
 	for _, id := range allowList {
-		// Calculate which uint32 in our array (divide by 32)
 		arrayIndex := id >> 5
-		// Calculate bit position within that uint32 (mod 32)
-		bitPosition := id & 31 // equivalent to id % 32
-		// Set the bit
+		bitPosition := id & 31
 		bitset[arrayIndex] |= 1 << bitPosition
 	}
 	return bitset

@@ -552,16 +552,15 @@ void extend(raft::resources const& handle,
 }
 
 template <class T, class IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
-auto merge(raft::resources const& handle,
-           const cagra::index_params& params,
-           std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,
-           DatasetViewT merged_dataset,
-           const cagra::merge_params& merge_params,
-           const cuvs::neighbors::filtering::base_filter& row_filter)
-  -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>
+cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT> merge(
+  raft::resources const& handle,
+  const cagra::index_params& params,
+  std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,
+  DatasetViewT merged_dataset,
+  const cagra::merge_params& merge_params)
 {
   return cagra::detail::merge<T, IdxT, DatasetViewT>(
-    handle, params, indices, merged_dataset, merge_params, row_filter);
+    handle, params, indices, merged_dataset, merge_params);
 }
 
 template <typename T, typename IdxT = uint32_t, typename OutputIdxT = uint32_t>
@@ -664,3 +663,22 @@ auto update_dataset(raft::resources const& res,
 /** @} */  // end group cagra
 
 }  // namespace cuvs::neighbors::cagra
+
+namespace cuvs::neighbors {
+
+/** @brief Concatenate `datasets` (in order) into a freshly allocated owning device dataset,
+ * optionally retaining only the rows selected by `row_filter`. `OutputDatasetT` controls the
+ * layout of the result; it defaults to `device_padded_dataset` (CAGRA-padded). Pass
+ * `device_standard_dataset` to produce a standard (contiguous) output. The input view type and
+ * the output dataset type must share the same row stride. Convenience helper for the CAGRA
+ * `merge()` workflow. */
+template <typename T, typename OutputDatasetT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+auto concatenate_datasets(raft::resources const& handle,
+                          std::vector<DatasetViewT> const& datasets,
+                          cuvs::neighbors::filtering::base_filter const& row_filter)
+  -> std::unique_ptr<OutputDatasetT>
+{
+  return cagra::detail::concatenate_datasets<T, OutputDatasetT>(handle, datasets, row_filter);
+}
+
+}  // namespace cuvs::neighbors
