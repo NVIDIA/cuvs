@@ -546,7 +546,7 @@ size_t max_pool_size_bytes);
 
 initial_pool_size_bytes are pinned here. The pool grows on demand, with further cudaHostAlloc calls, up to max_pool_size_bytes, and does not shrink until it is released. Pass the same value for both to pin all memory up front and never grow. When the pool cannot satisfy a request within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled memory), and the caller decides what to do.
 
-Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after every allocation has been freed. Allocations may be freed from any thread.
+Returns an error, without pinning anything, while any allocation from cuvsRMMHostAlloc (pooled or not) has not been freed. Calling it again while a pool is enabled replaces that pool. Allocations may be freed from any thread. Calling cuvsRMMPinnedHostPoolDisable is optional: without it the pool stays in use until the process exits, which releases its memory.
 
 The pool belongs to the CUDA device current at this call; the other functions may be called on any device and switch to the pool's device while they use it.
 
@@ -564,7 +564,7 @@ The pool belongs to the CUDA device current at this call; the other functions ma
 <a id="cuvsrmmpinnedhostpooldisable"></a>
 ### cuvsRMMPinnedHostPoolDisable
 
-Releases the pinned host pool created by cuvsRMMPinnedHostPoolEnable. Afterwards cuvsRMMHostAlloc / cuvsRMMHostFree allocate directly again (one cudaHostAlloc per call).
+Releases the pinned host pool created by cuvsRMMPinnedHostPoolEnable. Afterwards cuvsRMMHostAlloc / cuvsRMMHostFree allocate directly again (one cudaHostAlloc per call). Does nothing if no pool is enabled; otherwise returns an error while any allocation from cuvsRMMHostAlloc has not been freed.
 
 ```c
 cuvsError_t cuvsRMMPinnedHostPoolDisable();
@@ -607,7 +607,7 @@ cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes);
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `ptr` | in | `void*` | Pointer to allocated host memory to free |
+| `ptr` | in | `void*` | Pointer to allocated host memory to free; ptr must have been returned by cuvsRMMHostAlloc and not freed yet. |
 | `bytes` | in | `size_t` | Size in bytes to deallocate (must equal the size passed to cuvsRMMHostAlloc) |
 
 **Returns**

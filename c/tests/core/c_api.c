@@ -89,6 +89,21 @@ int main()
   cuvsError_t free_error_pinned = cuvsRMMHostFree(ptr3, 1024);
   if (free_error_pinned == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
+  // Enabling the pool fails while an unpooled allocation is outstanding
+  error = cuvsRMMHostAlloc(&ptr3, 1024);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+  error = cuvsRMMPinnedHostPoolEnable(2048, 4096);
+  if (error != CUVS_ERROR) { exit(EXIT_FAILURE); }
+  // Disabling with no pool enabled does nothing, even with an allocation outstanding
+  error = cuvsRMMPinnedHostPoolDisable();
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+  error = cuvsRMMHostFree(ptr3, 1024);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  // Freeing with nothing outstanding fails instead of underflowing the count
+  error = cuvsRMMHostFree(ptr3, 1024);
+  if (error != CUVS_ERROR) { exit(EXIT_FAILURE); }
+
   // Pinned host pool: allocations come from the pool
   error = cuvsRMMPinnedHostPoolEnable(2048, 4096);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
@@ -110,7 +125,15 @@ int main()
   error = cuvsRMMHostFree(ptr5, 2048);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
+  // Disabling fails while ptr4 is outstanding (the failed 8192-byte request is not counted)
+  error = cuvsRMMPinnedHostPoolDisable();
+  if (error != CUVS_ERROR) { exit(EXIT_FAILURE); }
+
   error = cuvsRMMHostFree(ptr4, 1024);
+  if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
+
+  // With nothing outstanding, enabling again replaces the pool
+  error = cuvsRMMPinnedHostPoolEnable(2048, 4096);
   if (error == CUVS_ERROR) { exit(EXIT_FAILURE); }
 
   error = cuvsRMMPinnedHostPoolDisable();

@@ -323,8 +323,10 @@ CUVS_EXPORT cuvsError_t cuvsRMMMemoryResourceReset();
  * within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled
  * memory), and the caller decides what to do.
  *
- * Call this before the first cuvsRMMHostAlloc and call cuvsRMMPinnedHostPoolDisable only after
- * every allocation has been freed. Allocations may be freed from any thread.
+ * Returns an error, without pinning anything, while any allocation from cuvsRMMHostAlloc (pooled
+ * or not) has not been freed. Calling it again while a pool is enabled replaces that pool.
+ * Allocations may be freed from any thread. Calling cuvsRMMPinnedHostPoolDisable is optional:
+ * without it the pool stays in use until the process exits, which releases its memory.
  *
  * The pool belongs to the CUDA device current at this call; the other functions may be called on
  * any device and switch to the pool's device while they use it.
@@ -341,6 +343,8 @@ CUVS_EXPORT cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_byt
 /**
  * @brief Releases the pinned host pool created by cuvsRMMPinnedHostPoolEnable. Afterwards
  * cuvsRMMHostAlloc / cuvsRMMHostFree allocate directly again (one cudaHostAlloc per call).
+ * Does nothing if no pool is enabled; otherwise returns an error while any allocation from
+ * cuvsRMMHostAlloc has not been freed.
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t cuvsRMMPinnedHostPoolDisable();
@@ -356,7 +360,8 @@ CUVS_EXPORT cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes);
 
 /**
  * @brief Deallocates pinned memory on the host using RMM. May be called from any thread.
- * @param[in] ptr Pointer to allocated host memory to free
+ * @param[in] ptr Pointer to allocated host memory to free; ptr must have been returned by
+ * cuvsRMMHostAlloc and not freed yet.
  * @param[in] bytes Size in bytes to deallocate (must equal the size passed to cuvsRMMHostAlloc)
  * @return cuvsError_t
  */
