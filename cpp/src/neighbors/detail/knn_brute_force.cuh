@@ -214,27 +214,23 @@ void tiled_brute_force_knn(const raft::resources& handle,
 
       if constexpr (l2_scores_supported) {
         if (l2_scored) {
-          // Column-major, the row-major [queries x index rows] tile is index * search^T, and the
-          // bias adds one norm per index row.
-          auto col_norms = precomputed_index_norms ? precomputed_index_norms : index_norms.data();
-          DistanceT const alpha = -2;
-          DistanceT const beta  = 0;
-          raft::linalg::gemm(handle,
-                             /*trans_a=*/true,
-                             /*trans_b=*/false,
-                             static_cast<int>(current_centroid_size),
-                             static_cast<int>(current_query_size),
-                             static_cast<int>(d),
-                             &alpha,
-                             index + j * d,
-                             static_cast<int>(d),
-                             search + i * d,
-                             static_cast<int>(d),
-                             &beta,
-                             temp_distances.data(),
-                             static_cast<int>(current_centroid_size),
-                             col_norms + j,
-                             stream.get());
+          // The row-major [queries x index rows] tile is search * index^T, and the bias adds one
+          // norm per index row (per column of the tile).
+          auto col_norms  = precomputed_index_norms ? precomputed_index_norms : index_norms.data();
+          DistanceT alpha = -2;
+          DistanceT beta  = 0;
+          raft::linalg::gemm(
+            handle,
+            raft::make_device_matrix_view<const ElementType, int64_t, raft::row_major>(
+              search + i * d, current_query_size, d),
+            raft::make_device_matrix_view<const ElementType, int64_t, raft::col_major>(
+              index + j * d, d, current_centroid_size),
+            raft::make_device_matrix_view<DistanceT, int64_t, raft::row_major>(
+              temp_distances.data(), current_query_size, current_centroid_size),
+            std::make_optional(raft::make_host_scalar_view(&alpha)),
+            std::make_optional(raft::make_host_scalar_view(&beta)),
+            std::make_optional(raft::make_device_vector_view<const DistanceT, int64_t>(
+              col_norms + j, current_centroid_size)));
         }
       }
       if (!l2_scored) {
