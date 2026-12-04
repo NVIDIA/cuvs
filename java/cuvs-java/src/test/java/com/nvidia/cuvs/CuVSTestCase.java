@@ -10,6 +10,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.carrotsearch.randomizedtesting.RandomizedContext;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakLingering;
+import com.nvidia.cuvs.CagraIndexParams.CuvsDistanceType;
 import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -33,12 +34,36 @@ import org.slf4j.LoggerFactory;
  */
 @ThreadLeakLingering(linger = 5000)
 public abstract class CuVSTestCase {
+  /** The metrics {@link BruteForceIndexParams.Builder#withMetric} accepts. */
+  protected static final List<CuvsDistanceType> BRUTE_FORCE_METRICS =
+      List.of(
+          CuvsDistanceType.L2Expanded,
+          CuvsDistanceType.InnerProduct,
+          CuvsDistanceType.CosineExpanded);
+
   protected Random random;
   private static final Logger log = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
   protected void initializeRandom() {
     random = RandomizedContext.current().getRandom();
     log.debug("Test seed: " + RandomizedContext.current().getRunnerSeedAsString());
+  }
+
+  /** The distance between {@code a} and {@code b} in {@code metric}, computed in double. */
+  protected static double exactDistance(CuvsDistanceType metric, float[] a, float[] b) {
+    double dot = 0, squaredL2 = 0, normA = 0, normB = 0;
+    for (int i = 0; i < a.length; i++) {
+      dot += (double) a[i] * b[i];
+      squaredL2 += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+      normA += (double) a[i] * a[i];
+      normB += (double) b[i] * b[i];
+    }
+    return switch (metric) {
+      case L2Expanded -> squaredL2;
+      case InnerProduct -> dot;
+      case CosineExpanded -> 1 - dot / Math.sqrt(normA * normB);
+      default -> throw new IllegalArgumentException("not computed here: " + metric);
+    };
   }
 
   protected float[][] generateData(Random random, int rows, int cols) {
