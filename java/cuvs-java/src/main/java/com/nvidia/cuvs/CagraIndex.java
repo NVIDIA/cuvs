@@ -179,7 +179,11 @@ public interface CagraIndex extends AutoCloseable {
    * Train an owning device PQ dataset (CAGRA-Q) from a device-padded source.
    *
    * @param paddedDataset device-padded source dataset, owned or viewed
-   * @param quantizerParams PQ training parameters; may be {@code null} for defaults
+   * @param quantizerParams PQ training parameters. If {@code null}, the native library trains with
+   *     its own default: subspace PQ with vector quantization (VQ) enabled, and the PQ dimension
+   *     and number of VQ centers chosen by heuristic. This is not the same as passing {@code new
+   *     ProductQuantizerParams.Builder().build()}, which leaves VQ disabled ({@code useVq} is
+   *     false); pass parameters with {@code withUseVq(true)} to get VQ explicitly.
    */
   PqDataset makePqDataset(PaddedDatasetHandle paddedDataset, ProductQuantizerParams quantizerParams)
       throws Throwable;
