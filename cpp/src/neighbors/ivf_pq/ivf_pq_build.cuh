@@ -132,6 +132,77 @@ void select_residuals(raft::resources const& handle,
 }
 
 /**
+ * Set `*not_identity = 1` if any element of the [dim, dim] row-major matrix differs from the
+ * identity. Each thread stops at its first mismatch. When `vectorized`, the matrix is read as
+ * float4 (requires dim % 4 == 0 and a 16-byte aligned pointer, so a float4 never straddles a row).
+ */
+template <typename T>
+RAFT_KERNEL not_identity_kernel(const T* data, uint32_t dim, bool vectorized, int* not_identity)
+{
+  const size_t n_elems = size_t{dim} * dim;
+  const size_t stride  = size_t{gridDim.x} * blockDim.x;
+  const size_t tid     = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (vectorized) {
+    const auto* data4 = reinterpret_cast<const float4*>(data);
+    for (size_t i = tid; i < n_elems / 4; i += stride) {
+      const float4 v   = data4[i];
+      const size_t e   = i * 4;
+      const size_t row = e / dim;
+      const size_t col = e % dim;
+      if (v.x != (row == col ? 1.0f : 0.0f) || v.y != (row == col + 1 ? 1.0f : 0.0f) ||
+          v.z != (row == col + 2 ? 1.0f : 0.0f) || v.w != (row == col + 3 ? 1.0f : 0.0f)) {
+        *not_identity = 1;
+        return;
+      }
+    }
+  } else {
+    for (size_t i = tid; i < n_elems; i += stride) {
+      if (data[i] != ((i / dim == i % dim) ? 1.0f : 0.0f)) {
+        *not_identity = 1;
+        return;
+      }
+    }
+  }
+}
+
+/**
+ * @brief Check whether the rotation matrix is exactly the identity.
+ *
+ * In that case applying it is a no-op and the rotation GEMM can be skipped. The check scans the
+ * whole [rot_dim, dim] matrix once on the device and synchronizes the stream. It costs about
+ * 10-20 us for dim up to a few thousand and is memory-bound beyond that, which is small compared
+ * to the work done per call; call it once per transform/extend call, not per batch.
+ */
+inline auto rotation_is_identity(
+  raft::resources const& handle,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> rotation_matrix) -> bool
+{
+  const uint32_t dim = rotation_matrix.extent(1);
+  if (rotation_matrix.extent(0) != dim) { return false; }
+  const float* data = rotation_matrix.data_handle();
+
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto flag   = raft::make_device_mdarray<int>(
+    handle, raft::resource::get_workspace_resource_ref(handle), raft::make_extents<uint32_t>(1));
+  RAFT_CUDA_TRY(cudaMemsetAsync(flag.data_handle(), 0, sizeof(int), stream.get()));
+
+  constexpr uint32_t kBlockSize = 256;
+  constexpr size_t kMaxBlocks   = 2048;
+  const bool vectorized = dim % 4 == 0 && reinterpret_cast<uintptr_t>(data) % sizeof(float4) == 0;
+  const size_t n_work   = size_t{dim} * dim / (vectorized ? 4 : 1);
+  const auto n_blocks   = static_cast<uint32_t>(
+    std::min<size_t>(raft::div_rounding_up_safe<size_t>(n_work, kBlockSize), kMaxBlocks));
+  not_identity_kernel<float>
+    <<<n_blocks, kBlockSize, 0, stream.get()>>>(data, dim, vectorized, flag.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+  int not_identity = 0;
+  raft::update_host(&not_identity, flag.data_handle(), 1, stream);
+  raft::resource::sync_stream(handle);
+  return not_identity == 0;
+}
+
+/**
  * @brief Compute residual vectors from the source dataset given by selected indices.
  *
  * The residual has the form
@@ -150,13 +221,17 @@ void flat_compute_residuals(
   const T* dataset,                                                          // [n_rows, dim]
   std::variant<uint32_t, const uint32_t*> labels,                            // [n_rows]
   rmm::device_async_resource_ref device_memory,
+  bool rotation_is_identity,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded)
 {
   auto stream  = raft::resource::get_cuda_stream(handle);
   auto dim     = rotation_matrix.extent(1);
   auto rot_dim = rotation_matrix.extent(0);
-  rmm::device_uvector<float> tmp(n_rows * dim, stream, device_memory);
-  auto tmp_view = raft::make_device_vector_view<float, size_t>(tmp.data(), tmp.size());
+  // When the rotation is the identity (dim == rot_dim), the GEMM below is a no-op: compute the
+  // centered vectors directly in the output buffer and skip it.
+  rmm::device_uvector<float> tmp(rotation_is_identity ? 0 : n_rows * dim, stream, device_memory);
+  float* tmp_ptr = rotation_is_identity ? residuals : tmp.data();
+  auto tmp_view  = raft::make_device_vector_view<float, size_t>(tmp_ptr, size_t(n_rows) * dim);
 
   if (metric == cuvs::distance::DistanceType::CosineExpanded) {
     raft::linalg::map(
@@ -164,7 +239,7 @@ void flat_compute_residuals(
       tmp_view,
       raft::cast_op<float>{},
       raft::make_const_mdspan(raft::make_device_vector_view<const T, IdxT>(dataset, n_rows * dim)));
-    auto tmp_matrix_view = raft::make_device_matrix_view<float, size_t>(tmp.data(), n_rows, dim);
+    auto tmp_matrix_view = raft::make_device_matrix_view<float, size_t>(tmp_ptr, n_rows, dim);
     raft::linalg::row_normalize<raft::linalg::L2Norm>(
       handle, raft::make_const_mdspan(tmp_matrix_view), tmp_matrix_view);
   } else {
@@ -187,6 +262,8 @@ void flat_compute_residuals(
       return val - centers(label, el_ix);
     },
     raft::make_const_mdspan(tmp_view));
+
+  if (rotation_is_identity) { return; }
 
   float alpha = 1.0f;
   float beta  = 0.0f;
@@ -731,6 +808,7 @@ void encode_list_data(raft::resources const& res,
                                       new_vectors.data_handle(),
                                       label,
                                       mr,
+                                      rotation_is_identity(res, index->rotation_matrix()),
                                       index->metric());
 
   constexpr uint32_t kBlockSize  = 256;
@@ -817,7 +895,8 @@ void process_and_fill_codes(raft::resources const& handle,
                             std::variant<IdxT, const IdxT*> src_offset_or_indices,
                             const uint32_t* new_labels,
                             IdxT n_rows,
-                            rmm::device_async_resource_ref mr)
+                            rmm::device_async_resource_ref mr,
+                            bool rotation_is_identity)
 {
   auto new_vectors_residual =
     raft::make_device_mdarray<float>(handle, mr, raft::make_extents<IdxT>(n_rows, index.rot_dim()));
@@ -830,6 +909,7 @@ void process_and_fill_codes(raft::resources const& handle,
                                   new_vectors,
                                   new_labels,
                                   mr,
+                                  rotation_is_identity,
                                   index.metric());
 
   launch_process_and_fill_codes_kernel(
@@ -1203,6 +1283,7 @@ void extend(raft::resources const& handle,
     handle, new_indices, n_rows, IdxT{1}, max_batch_size, stream, batches_mr);
   vec_batches.reset();
   vec_batches.prefetch_next_batch();
+  const bool rot_is_identity = rotation_is_identity(handle, index->rotation_matrix());
   for (const auto& vec_batch : vec_batches) {
     const auto& idx_batch = *idx_batches++;
     process_and_fill_codes(handle,
@@ -1213,7 +1294,8 @@ void extend(raft::resources const& handle,
                              : std::variant<IdxT, const IdxT*>(IdxT(idx_batch.offset())),
                            new_data_labels.data() + vec_batch.offset(),
                            IdxT(vec_batch.size()),
-                           batches_mr);
+                           batches_mr,
+                           rot_is_identity);
     vec_batches.prefetch_next_batch();
     // User needs to make sure kernel finishes its work before we overwrite batch in the next
     // iteration if different streams are used for kernel and copy.
