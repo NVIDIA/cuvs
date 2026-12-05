@@ -592,7 +592,8 @@ def update_dataset(Index index, dataset, resources=None):
     """
     Update a CAGRA index with a device-padded or device-PQ dataset.
 
-    Arrays are converted to device-padded datasets. A PQ ``Dataset`` is attached directly.
+    Accepts a ``Dataset`` (padded or ``pq``) or array (promoted to padded).
+    The index becomes search-ready in the matching layout.
     """
     if not index.trained:
         raise ValueError("Index needs to be built before attaching dataset.")
@@ -605,10 +606,10 @@ def update_dataset(Index index, dataset, resources=None):
         source_array = dataset
         dataset_obj = make_device_padded_dataset(dataset, resources=resources)
 
-    cdef cuvsDataset_t dataset_handle = _cagra_dataset_handle(dataset_obj)
     if dataset_obj.layout not in ("padded", "pq"):
         raise TypeError("dataset must have padded or PQ layout")
 
+    cdef cuvsDataset_t dataset_handle = _cagra_dataset_handle(dataset_obj)
     cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
     with cuda_interruptible():
         check_cuvs(cuvsCagraUpdateDataset(
