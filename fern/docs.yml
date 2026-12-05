@@ -434,6 +434,8 @@ navigation:
             path: "./pages/cpp_api/cpp-api-preprocessing-quantize-pq.md"
           - page: "Preprocessing Quantize RaBitQ"
             path: "./pages/cpp_api/cpp-api-preprocessing-quantize-rabitq.md"
+          - page: "Preprocessing Rotate"
+            path: "./pages/cpp_api/cpp-api-preprocessing-rotate.md"
           - page: "Preprocessing Quantize Scalar"
             path: "./pages/cpp_api/cpp-api-preprocessing-quantize-scalar.md"
           - page: "Preprocessing Spectral Embedding"
