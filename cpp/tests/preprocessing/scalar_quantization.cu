@@ -562,6 +562,53 @@ TYPED_TEST(PerDimensionQuantizationTest, SharedScaleTransformRowErrors)
   testTransformRowErrors<TypeParam>(params{.5f, quantization_mode::PER_DIM_SHARED_SCALE});
 }
 
+// Rows are read 16 bytes at a time when the width and alignment allow. The same rows one element
+// past an aligned start are read one element at a time, and must code alike.
+template <typename T>
+void testVectorizedRows(params p)
+{
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+  // A width every type's vector length divides.
+  constexpr int64_t rows = 9, dim = 48;
+  auto values    = makeShiftedDataset<T>(rows, dim);
+  values.front() = T{-300.f};
+  values.back()  = T{500.f};
+  auto aligned   = makeDeviceInput(res, values, dim);
+  auto storage   = raft::make_device_vector<T, int64_t>(res, rows * dim + 1);
+  raft::copy(storage.data_handle() + 1, aligned.data_handle(), rows * dim, stream);
+  auto vectorized = raft::make_const_mdspan(aligned.view());
+  auto scalar =
+    raft::make_device_matrix_view<const T, int64_t>(storage.data_handle() + 1, rows, dim);
+  auto owner      = train(res, p, vectorized);
+  auto codes      = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
+  auto ref        = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
+  auto errors     = raft::make_device_vector<double, int64_t>(res, rows);
+  auto ref_errors = raft::make_device_vector<double, int64_t>(res, rows);
+  transform(res, owner, vectorized, codes.view());
+  transform(res, owner, scalar, ref.view());
+  expectDeviceValues(res, codes.data_handle(), copyToHost(res, ref.data_handle(), rows * dim));
+  transform(res, owner, vectorized, codes.view(), errors.view());
+  transform(res, owner, scalar, ref.view(), ref_errors.view());
+  expectDeviceValues(res, codes.data_handle(), copyToHost(res, ref.data_handle(), rows * dim));
+  // The lanes add the squares in another order, so the bounds agree up to rounding.
+  auto const bounds     = copyToHost(res, errors.data_handle(), rows);
+  auto const ref_bounds = copyToHost(res, ref_errors.data_handle(), rows);
+  for (int64_t r = 0; r < rows; ++r) {
+    EXPECT_NEAR(bounds[r], ref_bounds[r], ref_bounds[r] * 1e-6) << r;
+  }
+}
+
+TYPED_TEST(PerDimensionQuantizationTest, VectorizedRowsMatchScalarRows)
+{
+  for (auto mode : {quantization_mode::GLOBAL,
+                    quantization_mode::PER_DIMENSION,
+                    quantization_mode::PER_DIM_SHARED_SCALE}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    testVectorizedRows<TypeParam>(params{.5f, mode});
+  }
+}
+
 using shared_scale_view = quantizer_view<const double>::per_dim_shared_scale_type;
 
 TYPED_TEST(PerDimensionQuantizationTest, SharedScaleCentersEachDimension)
@@ -603,12 +650,14 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectSharedScaleBounds)
   EXPECT_EQ(shared.width, 3.0);
   expectDeviceValues(res, shared.mins.data_handle(), lower);
   EXPECT_NE(shared.mins.data_handle(), mins.data_handle());
-  auto host_offsets = shared_scale_view{
-    raft::make_device_vector_view<const double, int64_t>(lower.data(), 2), shared.width};
-  EXPECT_EQ((detail::dim_op<T, int8_t>(host_offsets, 0).scale),
-            (detail::dim_op<T, int8_t>(host_offsets, 1).scale));
-  EXPECT_NE((detail::quantize_op<T, int8_t>{lower[0], lower[0] + 3.0}.scale),
-            (detail::dim_op<T, int8_t>(host_offsets, 0).scale));
+  // Every dimension takes the width's scale, which the first one's rounded bounds would not give.
+  using compute_type = typename detail::quantize_op<T, int8_t>::compute_type;
+  auto const op      = detail::quantize_op<T, int8_t>{0.0, shared.width, shared.width};
+  std::vector<compute_type> const lowers(lower.begin(), lower.end());
+  auto const ops =
+    detail::shared_scale_ops<T, int8_t, compute_type>{lowers.data(), op.scale, op.inverse};
+  EXPECT_EQ(ops(0).scale, ops(1).scale);
+  EXPECT_NE((detail::quantize_op<T, int8_t>{lower[0], lower[0] + 3.0}.scale), op.scale);
   auto input = makeDeviceInput<T>(res, {T{0}, T{2}}, 1);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
   EXPECT_THROW(transform(res, owner, raft::make_const_mdspan(input.view()), codes.view()),
@@ -690,6 +739,42 @@ TEST(PerDimensionRangeTest, SharedScaleKeepsWidestBounds)
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
   transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-128, -64, 127, 63});
+}
+
+// Float data maps through bounds float cannot hold as double data does, in every mode.
+TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
+{
+  raft::resources res;
+  auto const limit = std::numeric_limits<float>::max();
+  std::vector<float> const values{0.f, 1e38f, -1e38f, limit};
+  auto floats  = makeDeviceInput<float>(res, values, 2);
+  auto doubles = makeDeviceInput<double>(res, std::vector<double>(values.begin(), values.end()), 2);
+  auto mins    = makeDeviceInput<double>(res, {-1e40, -1e40}, 2);
+  auto maxs    = makeDeviceInput<double>(res, {1e40, 1e40}, 2);
+  std::vector<quantizer> owners;
+  owners.emplace_back(-1e40, 1e40);
+  owners.emplace_back(res,
+                      raft::make_device_vector_view<const double, int64_t>(mins.data_handle(), 2),
+                      raft::make_device_vector_view<const double, int64_t>(maxs.data_handle(), 2));
+  owners.emplace_back(
+    res, raft::make_device_vector_view<const double, int64_t>(mins.data_handle(), 2), 2e40);
+  for (auto const& owner : owners) {
+    SCOPED_TRACE(owner.value.index());
+    auto codes    = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
+    auto expected = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
+    auto errors   = raft::make_device_vector<double, int64_t>(res, 2);
+    transform(res, owner, raft::make_const_mdspan(doubles.view()), expected.view());
+    auto const reference = copyToHost(res, expected.data_handle(), 4);
+    // Zero lies in the middle of the range, on a rounding tie up to the rounding of the scale.
+    EXPECT_TRUE(reference[0] == -1 || reference[0] == 0) << int(reference[0]);
+    transform(res, owner, raft::make_const_mdspan(floats.view()), codes.view());
+    expectDeviceValues(res, codes.data_handle(), reference);
+    transform(res, owner, raft::make_const_mdspan(floats.view()), codes.view(), errors.view());
+    expectDeviceValues(res, codes.data_handle(), reference);
+    for (double error : copyToHost(res, errors.data_handle(), 2)) {
+      EXPECT_TRUE(std::isfinite(error));
+    }
+  }
 }
 
 // Values in a range wider than the largest double encode without overflowing.
@@ -783,6 +868,18 @@ TEST(PerDimensionRangeTest, PerDimensionQuantiles)
         res, params{q, quantization_mode::PER_DIMENSION}, raft::make_const_mdspan(input.view())),
       raft::logic_error);
   }
+  // The smallest positive quantile selects the median, on device and on host.
+  std::vector<float> pair{0.f, 1.f};
+  auto two_rows = makeDeviceInput(res, pair, 1);
+  auto const tiniest =
+    params{std::numeric_limits<float>::denorm_min(), quantization_mode::PER_DIMENSION};
+  expectPerDimensionBounds(
+    res, train(res, tiniest, raft::make_const_mdspan(two_rows.view())), {0.0}, {1.0});
+  expectPerDimensionBounds(
+    res,
+    train(res, tiniest, raft::make_host_matrix_view<const float, int64_t>(pair.data(), 2, 1)),
+    {0.0},
+    {1.0});
 }
 
 TYPED_TEST(PerDimensionQuantizationTest, CustomParametersAndValidation)
@@ -948,7 +1045,16 @@ void testGlobalBounds(T min, T max)
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 4);
   transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
-  expectDeviceValues(res, input.data_handle(), {min, min, max, max});
+  // Float data decodes with the scale rounded to float, so the far bound may move by an ulp.
+  double const tolerance =
+    std::is_same_v<T, float>
+      ? std::numeric_limits<float>::epsilon() * (std::abs(double(min)) + std::abs(double(max)))
+      : 0.0;
+  auto const decoded = copyToHost(res, input.data_handle(), 4);
+  std::vector<T> const expected{min, min, max, max};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(double(decoded[i]), double(expected[i]), tolerance) << i;
+  }
 }
 
 TYPED_TEST(PerDimensionQuantizationTest, GlobalBounds) { testGlobalBounds<TypeParam>(-3, 7); }
@@ -963,7 +1069,8 @@ TEST(QuantizationDatasetTest, GlobalRangeDataset)
   auto input   = makeDeviceInput<float>(res, {-1.f, 1.f}, 2);
   auto encoded = make_sq_dataset(res, params{1.f}, raft::make_const_mdspan(input.view()), true);
   typename decltype(encoded)::const_view_type read_only = encoded.view();
-  EXPECT_EQ(read_only.const_manifest_view().max_error, 0.f);
+  // Float decoding rounds the scale, so the upper bound decodes within an ulp of 1.
+  EXPECT_LE(read_only.const_manifest_view().max_error, 2 * std::numeric_limits<float>::epsilon());
   EXPECT_EQ(encoded.n_rows(), 1);
   EXPECT_EQ(encoded.dim(), 2u);
   expectDeviceValues(res, encoded.data_const_view().data_handle(), {-128, 127});

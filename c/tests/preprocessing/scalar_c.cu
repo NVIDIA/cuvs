@@ -12,6 +12,8 @@
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -124,13 +126,21 @@ TYPED_TEST(ScalarQuantizerC, GlobalBoundsAndRoundTrip)
   this->expect_global_bounds(-3, 7);
   ASSERT_EQ(cuvsScalarQuantizerTransform(this->res, this->quantizer, &this->host, &this->host_encoded), CUVS_SUCCESS);
   EXPECT_EQ(this->host_codes, (std::vector<int8_t>{-128, -128, -128, 127, 127, 127}));
+  // Float data decodes with the scale rounded to float, so the upper bound may move by an ulp.
+  auto expect_decoded = [&](std::vector<TypeParam> const& expected, double range) {
+    double const tolerance =
+      std::is_same_v<TypeParam, float> ? std::numeric_limits<float>::epsilon() * range : 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(double(this->values[i]), double(expected[i]), tolerance) << i;
+    }
+  };
   ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->host_encoded, &this->host), CUVS_SUCCESS);
-  EXPECT_EQ(this->values, original);
+  expect_decoded(original, 10);
   EXPECT_EQ(cuvsScalarQuantizerSetBounds(this->quantizer, 5, 1), CUVS_ERROR);
   ASSERT_EQ(cuvsScalarQuantizerSetBounds(this->quantizer, 1, 5), CUVS_SUCCESS);
   this->expect_global_bounds(1, 5);
   ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->host_encoded, &this->host), CUVS_SUCCESS);
-  EXPECT_EQ(this->values, (std::vector<TypeParam>{1.f, 1.f, 1.f, 5.f, 5.f, 5.f}));
+  expect_decoded({1.f, 1.f, 1.f, 5.f, 5.f, 5.f}, 6);
 }
 
 using ScalarQuantizerCFloat = ScalarQuantizerC<float>;

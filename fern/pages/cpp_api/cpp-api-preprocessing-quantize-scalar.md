@@ -73,9 +73,9 @@ struct quantizer_view {
 <a id="preprocessing-quantize-scalar-quantizer-view-global-type"></a>
 ### preprocessing::quantize::scalar::quantizer_view::global_type
 
-Global bounds. Transforms derive an affine mapping in double precision, with
+Global bounds. Transforms derive an affine mapping with
 
-scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max]. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to finite output limits. Equal bounds represent a constant range; every code decodes to that value.
+scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max], computed in double precision, and apply it in the data's precision: double for double data, float for half and float data. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to finite output limits. Equal bounds represent a constant range; every code decodes to that value.
 
 ```cpp
 struct global_type {
