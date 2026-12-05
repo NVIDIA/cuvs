@@ -5,6 +5,7 @@
 #pragma once
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
+#include <cuvs/neighbors/ivf_flat.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
@@ -712,7 +713,7 @@ void fit(raft::resources const& handle,
  *                              kmeans algorithm are stored at the address
  *                              pointed by 'centroids'.
  *                              [dim = n_clusters x n_features]
- * @param[out]    inertia       Sum of squared distances of samples to their
+ * @param[out]    inertia       Optional sum of squared distances of samples to their
  *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
@@ -749,7 +750,7 @@ void fit(const raft::resources& handle,
  *                              kmeans algorithm are stored at the address
  *                              pointed by 'centroids'.
  *                              [dim = n_clusters x n_features]
- * @param[out]    inertia       Sum of squared distances of samples to their
+ * @param[out]    inertia       Optional sum of squared distances of samples to their
  *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
@@ -786,7 +787,7 @@ void fit(const raft::resources& handle,
  *                              kmeans algorithm are stored at the address
  *                              pointed by 'centroids'.
  *                              [dim = n_clusters x n_features]
- * @param[out]    inertia       Sum of squared distances of samples to their
+ * @param[out]    inertia       Optional sum of squared distances of samples to their
  *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
@@ -829,13 +830,65 @@ void fit(const raft::resources& handle,
  *                              kmeans algorithm are stored at the address
  *                              pointed by 'centroids'.
  *                              [dim = n_clusters x n_features]
- * @param[out]    inertia       Sum of squared distances of samples to their
+ * @param[out]    inertia       Optional sum of squared distances of samples to their
  *                              closest cluster center.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
          raft::device_matrix_view<const uint8_t, int64_t> X,
          raft::device_matrix_view<float, int64_t> centroids,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Find balanced clusters with k-means algorithm.
+ *
+ * @param[in]     handle          The raft handle.
+ * @param[in]     params          Parameters for KMeans model.
+ * @param[in]     X               Training instances to cluster. The data must
+ *                                be in row-major format.
+ *                                [dim = n_samples x n_features]
+ * @param[out]    centroids       The generated cluster centroids.
+ *                                [dim = n_clusters x n_features]
+ * @param[out]    hierarchy_index IVF-Flat index of fine centroids grouped by their
+ *                                original training parents.
+ * @param[out]    inertia         Optional sum of squared distances of samples to their
+ *                                closest cluster center.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::balanced_params const& params,
+         raft::device_matrix_view<const float, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Find balanced clusters with k-means algorithm.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::balanced_params const& params,
+         raft::device_matrix_view<const half, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Find balanced clusters with k-means algorithm.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::balanced_params const& params,
+         raft::device_matrix_view<const int8_t, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Find balanced clusters with k-means algorithm.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::balanced_params const& params,
+         raft::device_matrix_view<const uint8_t, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
          std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 /**
@@ -1606,12 +1659,14 @@ void fit_predict(raft::resources const& handle,
  * @param[out]    labels        Index of the cluster each sample in X belongs
  *                              to.
  *                              [len = n_samples]
+ * @param[out] inertia Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
                  raft::device_matrix_view<const float, int64_t> X,
                  raft::device_matrix_view<float, int64_t> centroids,
-                 raft::device_vector_view<uint32_t, int64_t> labels);
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 /**
  * @brief Compute balanced k-means clustering and predicts cluster index for each sample
@@ -1650,12 +1705,76 @@ void fit_predict(const raft::resources& handle,
  * @param[out]    labels        Index of the cluster each sample in X belongs
  *                              to.
  *                              [len = n_samples]
+ * @param[out] inertia Optional sum of squared distances.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::balanced_params const& params,
                  raft::device_matrix_view<const int8_t, int64_t> X,
                  raft::device_matrix_view<float, int64_t> centroids,
-                 raft::device_vector_view<uint32_t, int64_t> labels);
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Compute balanced k-means clustering and predicts cluster index for each sample
+ * in the input.
+ *
+ * @param[in]     handle          The raft handle.
+ * @param[in]     params          Parameters for KMeans model.
+ * @param[in]     X               Training instances to cluster. The data must be
+ *                                in row-major format.
+ *                                [dim = n_samples x n_features]
+ * @param[out]    centroids       The generated cluster centroids.
+ *                                [dim = n_clusters x n_features]
+ * @param[out]    labels          Index of the cluster each sample in X belongs
+ *                                to.
+ *                                [len = n_samples]
+ * @param[out]    hierarchy_index IVF-Flat index of fine centroids grouped by their
+ *                                original training parents.
+ * @param[out]    inertia         Optional sum of squared distances.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::balanced_params const& params,
+                 raft::device_matrix_view<const float, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Compute balanced k-means clustering and predicts cluster index for each sample
+ * in the input.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::balanced_params const& params,
+                 raft::device_matrix_view<const half, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Compute balanced k-means clustering and predicts cluster index for each sample
+ * in the input.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::balanced_params const& params,
+                 raft::device_matrix_view<const int8_t, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Compute balanced k-means clustering and predicts cluster index for each sample
+ * in the input.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::balanced_params const& params,
+                 raft::device_matrix_view<const uint8_t, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 cuvs::neighbors::ivf_flat::index<float, int64_t>& hierarchy_index,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 
 /**
  * @brief Transform X to a cluster-distance space.

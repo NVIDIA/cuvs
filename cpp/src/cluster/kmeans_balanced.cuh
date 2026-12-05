@@ -7,11 +7,14 @@
 
 #include "../neighbors/detail/ann_utils.cuh"
 #include "detail/kmeans_balanced.cuh"
+#include <cuvs/neighbors/ivf_flat.hpp>
 #include <raft/core/mdarray.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/util/cuda_utils.cuh>
 
-#include <utility>
+#include <cstdint>
+#include <limits>
+#include <optional>
 
 namespace cuvs::cluster::kmeans_balanced {
 
@@ -64,14 +67,16 @@ namespace cuvs::cluster::kmeans_balanced {
  *                        datatype. If DataT == MathT, this must be the identity.
  * @param[out] inertia    (optional) Sum of squared distances of samples to their
  *                        closest cluster center.
+ * @param[out] hierarchy_index Optional IVF-Flat output for the training hierarchy.
  */
 template <typename DataT, typename MathT, typename IndexT, typename MappingOpT = raft::identity_op>
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::balanced_params const& params,
          raft::device_matrix_view<const DataT, IndexT> X,
          raft::device_matrix_view<MathT, IndexT> centroids,
-         MappingOpT mapping_op                                = raft::identity_op(),
-         std::optional<raft::host_scalar_view<MathT>> inertia = std::nullopt)
+         MappingOpT mapping_op                                             = raft::identity_op(),
+         std::optional<raft::host_scalar_view<MathT>> inertia              = std::nullopt,
+         cuvs::neighbors::ivf_flat::index<float, int64_t>* hierarchy_index = nullptr)
 {
   cuvs::cluster::kmeans::detail::validate_packed_binary_metric(params);
   auto centers_dim =
@@ -94,7 +99,8 @@ void fit(const raft::resources& handle,
                                                     centroids.data_handle(),
                                                     centroids.extent(0),
                                                     mapping_op,
-                                                    inertia_ptr);
+                                                    inertia_ptr,
+                                                    hierarchy_index);
 }
 
 /**
