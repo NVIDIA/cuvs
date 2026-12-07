@@ -12,6 +12,7 @@
 #include <raft/core/error.hpp>
 
 #include <atomic>
+#include <memory>
 #include <utility>
 
 namespace cuvs::cluster {
@@ -29,6 +30,18 @@ struct ivf_assignment_index::impl {
    * `transform` that verified the centroids; later calls with the same ivf-pq index skip the check.
    */
   mutable std::atomic<const void*> validated_source{nullptr};
+};
+
+/** Library-internal access to the opaque index (the public class keeps its hooks private). */
+struct ivf_assignment_index_access {
+  static auto make(std::unique_ptr<ivf_assignment_index::impl> i) -> ivf_assignment_index
+  {
+    return ivf_assignment_index(std::move(i));
+  }
+  static auto get(const ivf_assignment_index& index) -> const ivf_assignment_index::impl&
+  {
+    return *index.impl_;
+  }
 };
 
 namespace detail {
@@ -56,7 +69,7 @@ inline auto prebuilt_ivf_index(raft::resources const& res,
   -> const kmeans::detail::ivf_assign::index*
 {
   if (params.index == nullptr) { return nullptr; }
-  const auto& impl = params.index->get();
+  const auto& impl = ivf_assignment_index_access::get(*params.index);
   RAFT_EXPECTS(impl.idx.n_centroids == n_centroids,
                "The IVF assignment index was built from %u centroids, expected %u",
                impl.idx.n_centroids,

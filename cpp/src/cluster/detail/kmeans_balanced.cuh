@@ -830,13 +830,13 @@ void predict(const raft::resources& handle,
       raft::make_device_vector_view<uint32_t, int64_t>(labels, n_rows));
   } else {
     auto mem_res = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
-    // The mapped chunk takes at most a quarter of the free workspace; 4K..1M rows.
+    // The mapped chunk takes at most a quarter of the free workspace (but at least one row, so the
+    // loop always progresses) and at most 1M rows.
     const int64_t row_bytes = static_cast<int64_t>(dim) * sizeof(float);
     const int64_t by_mem =
       static_cast<int64_t>(raft::resource::get_workspace_free_bytes(handle) / 4) / row_bytes;
-    const int64_t chunk =
-      std::min<int64_t>(static_cast<int64_t>(n_rows),
-                        std::max<int64_t>(int64_t{1} << 12, std::min<int64_t>(by_mem, 1 << 20)));
+    const int64_t chunk = std::min<int64_t>(
+      static_cast<int64_t>(n_rows), std::max<int64_t>(1, std::min<int64_t>(by_mem, 1 << 20)));
     rmm::device_uvector<float> mapped(static_cast<size_t>(chunk) * dim, stream, mem_res);
     for (int64_t offset = 0; offset < static_cast<int64_t>(n_rows); offset += chunk) {
       const int64_t rows = std::min<int64_t>(chunk, static_cast<int64_t>(n_rows) - offset);

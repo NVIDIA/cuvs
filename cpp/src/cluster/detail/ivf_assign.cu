@@ -18,6 +18,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/util_type.cuh>
 #include <cublas_v2.h>
+#include <cuda/functional>
 
 #include <algorithm>
 #include <cmath>
@@ -166,18 +167,29 @@ __global__ void fingerprint_kernel(const float* x, size_t n, unsigned long long*
   if (threadIdx.x == 0) atomicAdd(out, tot);
 }
 
-// Row r of x scaled to unit norm (a zero row is left alone).
+// Row r of x scaled to unit norm (a zero row is left alone). The row is first divided by its
+// largest magnitude, so squaring cannot overflow (or underflow to zero) for very large (or small)
+// values.
 __global__ void normalize_rows_kernel(float* x, int dim)
 {
   float* row = x + (size_t)blockIdx.x * dim;
-  float s    = 0;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x)
-    s += row[c] * row[c];
-  using BR = cub::BlockReduce<float, kBlock>;
+  using BR   = cub::BlockReduce<float, kBlock>;
+  __shared__ typename BR::TempStorage tm;
   __shared__ typename BR::TempStorage t;
-  __shared__ float inv;
+  __shared__ float scale, inv;
+  float m = 0;
+  for (int c = threadIdx.x; c < dim; c += blockDim.x)
+    m = fmaxf(m, fabsf(row[c]));
+  float mx = BR(tm).Reduce(m, cuda::maximum<>());
+  if (threadIdx.x == 0) scale = (mx > 0 && isfinite(mx)) ? mx : 1.0f;
+  __syncthreads();
+  float s = 0;
+  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+    const float v = row[c] / scale;
+    s += v * v;
+  }
   float tot = BR(t).Sum(s);
-  if (threadIdx.x == 0) inv = tot > 0 ? rsqrtf(tot) : 1.0f;
+  if (threadIdx.x == 0) inv = (tot > 0 && isfinite(tot)) ? rsqrtf(tot) / scale : 1.0f;
   __syncthreads();
   for (int c = threadIdx.x; c < dim; c += blockDim.x)
     row[c] *= inv;
@@ -749,6 +761,7 @@ auto build(raft::resources const& res,
   auto cents = raft::make_device_matrix<float, int64_t>(res, K, dim);
   raft::copy(cents.data_handle(), centroids.data_handle(), (size_t)K * dim, stream);
   if (cosine) normalize_rows_kernel<<<K, kBlock, 0, stream>>>(cents.data_handle(), dim);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // ---- Group the centroids into M lists with cuVS balanced k-means. ----
   auto centers = raft::make_device_matrix<float, int64_t>(res, M, dim);
@@ -769,9 +782,11 @@ auto build(raft::resources const& res,
   // assign() uses to score lists, so the lists and the search agree exactly.
   if (l2)
     half_sq_norm_kernel<<<M, kBlock, 0, stream>>>(centers.data_handle(), dim, cbias.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
   gemm_tf32(res, M, K, dim, centers.data_handle(), cents.data_handle(), scores.data_handle(), M);
   argmax_rows_kernel<<<K, kBlock, 0, stream>>>(
     scores.data_handle(), M, M, l2 ? cbias.data_handle() : nullptr, assign.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   std::vector<int> h_assign(K);
   raft::update_host(h_assign.data(), assign.data_handle(), K, stream);
@@ -822,6 +837,7 @@ auto build(raft::resources const& res,
   if (l2) {
     half_sq_norm_kernel<<<M, kBlock, 0, stream>>>(
       centers.data_handle(), dim, idx.list_bias.data_handle());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
   idx.perm_id = raft::make_device_vector<int32_t, int64_t>(res, K);
   raft::update_device(idx.perm_id.data_handle(), h_perm.data(), K, stream);
@@ -838,6 +854,7 @@ auto build(raft::resources const& res,
   if (l2) {
     half_sq_norm_kernel<<<rows, kBlock, 0, stream>>>(
       idx.perm_centroids.data_handle(), dim, idx.perm_bias.data_handle());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
   // Round the centroids to TF32 once (after the biases, which use the exact values), so the fused
   // kernel can use them as tensor-core operands directly.
@@ -902,6 +919,7 @@ void assign_gemm_loop(raft::resources const& res,
       const int row0 = idx.list_offset[m];
       gather_queries_kernel<<<g, kBlock, 0, stream>>>(
         queries, dim, vals_sorted, off, P, qg.data_handle());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
       gemm_tf32(res,
                 npad,
                 g,
@@ -919,6 +937,7 @@ void assign_gemm_loop(raft::resources const& res,
         idx.perm_id.data_handle() + row0,
         res_score,
         res_id);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
     }
     off += g;
   }
@@ -958,6 +977,7 @@ void assign(raft::resources const& res,
                                                      idx.l2 ? idx.list_bias.data_handle() : nullptr,
                                                      P,
                                                      probes.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // (2) bucket the (list, query) pairs by list
   auto keys        = raft::make_device_vector<int, int64_t>(res, NP);
@@ -967,9 +987,11 @@ void assign(raft::resources const& res,
   auto d_counts    = raft::make_device_vector<int, int64_t>(res, M);
   init_pairs_kernel<<<(NP + 255) / 256, 256, 0, stream>>>(
     probes.data_handle(), (int)NP, keys.data_handle(), vals.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
   RAFT_CUDA_TRY(cudaMemsetAsync(d_counts.data_handle(), 0, (size_t)M * 4, stream));
   count_keys_kernel<<<(NP + 255) / 256, 256, 0, stream>>>(
     keys.data_handle(), (int)NP, d_counts.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
   const int end_bit = std::max(1, (int)std::ceil(std::log2((double)M)));
   size_t sort_bytes = 0;
   RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
@@ -998,6 +1020,7 @@ void assign(raft::resources const& res,
   // A list without centroids produces no candidate; make sure a stale value cannot win.
   init_results_kernel<<<(NP + 255) / 256, 256, 0, stream>>>(
     res_score.data_handle(), res_id.data_handle(), NP);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // (3) per list: the queries probing it against its centroids, row argmax
   fused_plan plan = params.algo == assign_algo::GEMM_LOOP ? fused_plan{} : plan_fused(dim);
@@ -1018,6 +1041,7 @@ void assign(raft::resources const& res,
                                                    pair_offset.data_handle(),
                                                    tile_prefix.data_handle(),
                                                    counter.data_handle());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     fused_args args;
     args.queries      = queries.data_handle();
     args.dim          = dim;

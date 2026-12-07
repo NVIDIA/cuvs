@@ -33,7 +33,7 @@ struct ivf_assignment_params {
 | `n_lists` | `uint32_t` | Number of lists. 0 means round(sqrt(n_centroids)). Only used when building an index. |
 | `kmeans_n_iters` | `uint32_t` | Balanced k-means iterations used to group the centroids. Only used when building. |
 | `n_probes` | `uint32_t` | Lists probed per vector (clamped to the index's n_lists). 0 selects 16, a rule of thumb rather than an accuracy guarantee. Used on every call. |
-| `index` | [`const ivf_assignment_index*`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index) | Optional prebuilt index, not owned (must outlive the call). If null, an index is built from the centroids on every call and discarded; build once with `build_ivf_assignment_index` and pass it here to reuse it across calls. When set, `n_lists` and `kmeans_n_iters` are ignored and the number of centroids, the dimension and the metric must match the call (else it throws). The index is only read, so it may be shared by concurrent calls. |
+| `index` | [`const ivf_assignment_index*`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index) | Optional prebuilt index, not owned (must outlive the call). If null, an index is built from the centroids on every call and discarded; build once with `build_ivf_assignment_index` and pass it here to reuse it across calls. When set, `n_lists` and `kmeans_n_iters` are ignored and the number of centroids, the dimension and the metric must match the call, and the index must have been built from the very same centroid values in the same order (else it throws): its labels are row numbers of the matrix it was built from. The values are verified once: an index built from an ivf-pq index (`ivf_pq::build_ivf_assignment_index`) is bound to it and passes without further checks; an index built from a centroid matrix is verified by the first call with each ivf-pq index and is then bound to that one. The binding is the address of the ivf-pq index's cluster centers, so rebuild the assignment index if those centers change in place (for example by an extend with adaptive centers). The index is only read, so it may be shared by concurrent calls. |
 
 <a id="assignment-params"></a>
 ### assignment_params
@@ -54,6 +54,57 @@ Opaque, move-only, not serializable. It holds a regrouped TF32 copy of the centr
 ```cpp
 class ivf_assignment_index;
 ```
+
+<a id="cluster-ivf-assignment-index-ivf-assignment-index"></a>
+### cluster::ivf_assignment_index::ivf_assignment_index
+
+Move constructor: takes over the index; `other` must not be used afterwards.
+
+```cpp
+ivf_assignment_index(ivf_assignment_index&& other) noexcept;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `other` |  | [`ivf_assignment_index&&`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index) |  |
+
+**Returns**
+
+`void`
+
+<a id="cluster-ivf-assignment-index-operator"></a>
+### cluster::ivf_assignment_index::operator=
+
+Move assignment: replaces this index with `other`'s; `other` must not be used afterwards.
+
+```cpp
+ivf_assignment_index& operator=(ivf_assignment_index&& other) noexcept;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `other` |  | [`ivf_assignment_index&&`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index) |  |
+
+**Returns**
+
+[`ivf_assignment_index&`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index)
+
+<a id="cluster-ivf-assignment-index-ivf-assignment-index"></a>
+### cluster::ivf_assignment_index::~ivf_assignment_index
+
+Releases the device memory of the index.
+
+```cpp
+~ivf_assignment_index();
+```
+
+**Returns**
+
+`void`
 
 <a id="cluster-ivf-assignment-index-n-centroids"></a>
 ### cluster::ivf_assignment_index::n_centroids

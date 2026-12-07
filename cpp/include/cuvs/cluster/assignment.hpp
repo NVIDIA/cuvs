@@ -89,9 +89,11 @@ using assignment_params = std::variant<ivf_assignment_params>;
 class ivf_assignment_index {
  public:
   struct impl;
-  explicit ivf_assignment_index(std::unique_ptr<impl> impl);
-  ivf_assignment_index(ivf_assignment_index&&) noexcept;
-  ivf_assignment_index& operator=(ivf_assignment_index&&) noexcept;
+  /** Move constructor: takes over the index; `other` must not be used afterwards. */
+  ivf_assignment_index(ivf_assignment_index&& other) noexcept;
+  /** Move assignment: replaces this index with `other`'s; `other` must not be used afterwards. */
+  ivf_assignment_index& operator=(ivf_assignment_index&& other) noexcept;
+  /** Releases the device memory of the index. */
   ~ivf_assignment_index();
 
   /** Number of centroids the index was built from. */
@@ -103,9 +105,9 @@ class ivf_assignment_index {
   /** Metric the index was built for. */
   cuvs::distance::DistanceType metric() const noexcept;
 
-  const impl& get() const noexcept { return *impl_; }
-
  private:
+  friend struct ivf_assignment_index_access;  // library-internal construction and access
+  explicit ivf_assignment_index(std::unique_ptr<impl> impl);
   std::unique_ptr<impl> impl_;
 };
 

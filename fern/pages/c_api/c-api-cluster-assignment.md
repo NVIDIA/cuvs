@@ -54,6 +54,7 @@ Index of an assignment backend, built once from a fixed set of centroids and reu
 ```c
 typedef struct {
   uintptr_t addr;
+  enum cuvsAssignmentKind kind;
 } cuvsAssignmentIndex;
 ```
 
@@ -61,7 +62,8 @@ typedef struct {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `addr` | `uintptr_t` |  |
+| `addr` | `uintptr_t` | Address of the index; 0 until it is built. |
+| `kind` | [`enum cuvsAssignmentKind`](/api-reference/c-api-cluster-assignment#cuvsassignmentkind) | Backend that built the index. |
 
 <a id="cuvsassignmentindexcreate"></a>
 ### cuvsAssignmentIndexCreate
@@ -110,6 +112,7 @@ Allocate with `cuvsAssignmentParamsCreate`, which selects the IVF backend with d
 
 ```c
 struct cuvsAssignmentParams {
+  enum cuvsAssignmentKind kind;
   cuvsAssignmentIndex_t index;
 };
 ```
@@ -118,7 +121,8 @@ struct cuvsAssignmentParams {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `index` | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | Optional prebuilt index, not owned (must outlive the call); NULL builds one per call and discards it. When set, it must have been built for `kind`, the index-building parameters (e.g. `ivf.n_lists`) are ignored, and its centroid count, dimension and metric must match the call. |
+| `kind` | [`enum cuvsAssignmentKind`](/api-reference/c-api-cluster-assignment#cuvsassignmentkind) | Assignment backend; selects which of the members below is read. |
+| `index` | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | Optional prebuilt index, not owned (must outlive the call); NULL builds one per call and discards it. When set, it must have been built for `kind`, the index-building parameters (e.g. `ivf.n_lists`) are ignored, and its centroid count, dimension and metric must match the call, and it must have been built from the very same centroid values in the same order. That is verified once per IVF-PQ index (not on every call), and it is not remembered across changes made to the index's centers in place. |
 
 <a id="cuvsassignmentparams-cuvsivfassignmentparams"></a>
 ### cuvsAssignmentParams::cuvsIvfAssignmentParams

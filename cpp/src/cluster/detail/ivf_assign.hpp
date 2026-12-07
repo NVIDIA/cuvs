@@ -150,10 +150,16 @@ auto build(raft::resources const& res,
  * centroid into `labels`. Enqueued on the stream of `res`.
  *
  * The queries must be 16-byte aligned (any allocation of rows whose
- * dimension is a multiple of 4 is). On GPUs of compute capability 8.0 or newer the assignment runs
- * in a single fused kernel that needs no host synchronization and no scratch proportional to the
- * largest list. Otherwise it uses one dense GEMM per probed list, which synchronizes the stream
- * once. Both compute the same TF32 scores and give the same labels up to rounding order. For large
+ * dimension is a multiple of 4 is).
+ *
+ * The fused kernel runs when the device has compute capability 8.0 or newer, the dimension is a
+ * multiple of 4, and one of the kernel's tile configurations fits the device's opt-in shared memory
+ * (and its kernel image is present in the binary). `search_params::algo` chooses: `AUTO` uses the
+ * fused kernel when it can run, `FUSED` requires it (and throws otherwise) and `GEMM_LOOP` always
+ * uses the per-list path, even where the fused kernel could run. The fused kernel is a single
+ * launch that needs no host synchronization and no scratch proportional to the largest list. The
+ * per-list path uses one dense GEMM per probed list, and synchronizes the stream once to read the
+ * list sizes. Both compute the same TF32 scores and give the same labels up to rounding order. For large
  * lists (about 1000 or more centroids) and large batches the per-list GEMMs can be faster than the
  * fused kernel on Hopper, because the fused kernel does not use wgmma. The fused kernel steps
  * through `dim` 32 at a time and zero-fills the last step, so a dimension that is not a multiple of

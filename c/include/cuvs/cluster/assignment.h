@@ -52,7 +52,9 @@ struct cuvsIvfAssignmentParams {
  * it.
  */
 typedef struct {
+  /** Address of the index; 0 until it is built. */
   uintptr_t addr;
+  /** Backend that built the index. */
   enum cuvsAssignmentKind kind;
 } cuvsAssignmentIndex;
 
@@ -73,6 +75,7 @@ CUVS_EXPORT cuvsError_t cuvsAssignmentIndexDestroy(cuvsAssignmentIndex_t index);
  * NULL. Only the member of `kind` is read.
  */
 struct cuvsAssignmentParams {
+  /** Assignment backend; selects which of the members below is read. */
   enum cuvsAssignmentKind kind;
   /** Parameters of `CUVS_ASSIGNMENT_IVF`. */
   struct cuvsIvfAssignmentParams ivf;

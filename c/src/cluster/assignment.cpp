@@ -57,6 +57,8 @@ extern "C" cuvsError_t cuvsAssignmentIndexBuild(cuvsResources_t res,
     auto &dl = centroids->dl_tensor;
     RAFT_EXPECTS(dl.dtype.code == kDLFloat && dl.dtype.bits == 32,
                  "centroids must have a float32 dtype");
+    RAFT_EXPECTS(dl.byte_offset == 0,
+                 "centroids must have a zero byte_offset");
     using centroids_mdspan_type =
         raft::device_matrix_view<const float, int64_t, raft::row_major>;
     auto centroids_mds =

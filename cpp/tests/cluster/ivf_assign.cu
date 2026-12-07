@@ -179,6 +179,9 @@ TEST_P(IvfAssignTest, FusedMatchesLoop)
     auto a = run(probes, assign_algo::FUSED);
     auto b = run(probes, assign_algo::GEMM_LOOP);
     for (int64_t q = 0; q < p.n_queries; q++) {
+      // Both labels must be valid before they index the host centroids in score().
+      ASSERT_LT(a[q], static_cast<uint32_t>(p.n_centroids)) << "fused, query " << q;
+      ASSERT_LT(b[q], static_cast<uint32_t>(p.n_centroids)) << "loop, query " << q;
       if (a[q] != b[q]) {
         // only a near-tie may differ
         EXPECT_NEAR(score(q, a[q]), score(q, b[q]), tol(q))
@@ -365,6 +368,43 @@ TEST(IvfAssignEmptyLists, DuplicateCentroidsDropEmptyLists)
       EXPECT_EQ(h_cents[out[q] * dim + (q % 2 == 0 ? 0 : 1)], 1.f)
         << "query " << q << " metric " << int(metric);
     }
+  }
+}
+
+// Cosine normalizes the centroids; squaring a huge (or tiny) value must not overflow (or underflow)
+// to a zero norm, which would store the centroid as a zero vector.
+TEST(IvfAssignCosine, ExtremeCentroidNorms)
+{
+  raft::device_resources res;
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  // Rows: a unit centroid along e1, a huge one along e0 and a tiny one along e2.
+  const std::vector<float> h_cents = {
+    0.f, 1.f, 0.f, 0.f, 1e20f, 0.f, 0.f, 0.f, 0.f, 0.f, 1e-30f, 0.f};
+  struct probe {
+    std::vector<float> q;
+    uint32_t expect;
+  };
+  // The query points mostly along e0, so the huge centroid is the nearest by cosine; likewise for
+  // the other two.
+  const std::vector<probe> probes = {
+    {{1.f, 0.5f, 0.f, 0.f}, 1u}, {{0.1f, 1.f, 0.f, 0.f}, 0u}, {{0.f, 0.f, 1.f, 0.f}, 2u}};
+  auto cents = raft::make_device_matrix<float, int64_t>(res, 3, 4);
+  raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
+  index_params ip;
+  ip.metric  = DistanceType::CosineExpanded;
+  ip.n_lists = 1;
+  auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
+  for (const auto& pr : probes) {
+    auto queries = raft::make_device_matrix<float, int64_t>(res, 1, 4);
+    raft::update_device(queries.data_handle(), pr.q.data(), 4, stream);
+    auto labels = raft::make_device_vector<uint32_t, int64_t>(res, 1);
+    search_params sp;
+    sp.n_probes = 1;
+    assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+    uint32_t out = 99;
+    raft::update_host(&out, labels.data_handle(), 1, stream);
+    raft::resource::sync_stream(res);
+    EXPECT_EQ(out, pr.expect);
   }
 }
 

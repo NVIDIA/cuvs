@@ -29,7 +29,7 @@ auto build_ivf_assignment_index(
   ip.n_lists        = params.n_lists;
   ip.kmeans_n_iters = params.kmeans_n_iters;
   ip.metric         = metric;
-  return ivf_assignment_index(std::make_unique<ivf_assignment_index::impl>(
+  return ivf_assignment_index_access::make(std::make_unique<ivf_assignment_index::impl>(
     kmeans::detail::ivf_assign::build(res, ip, centroids), metric));
 }
 

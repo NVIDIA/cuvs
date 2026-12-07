@@ -28,7 +28,8 @@ auto build_ivf_assignment_index(raft::resources const& handle,
     raft::make_const_mdspan(centers.view()),
     detail::coarse_clustering_metric(index.metric()));
   // Built from this index's centers: `transform` need not verify them again for this index.
-  result.get().validated_source.store(index.centers().data_handle(), std::memory_order_release);
+  cuvs::cluster::ivf_assignment_index_access::get(result).validated_source.store(
+    index.centers().data_handle(), std::memory_order_release);
   return result;
 }
 
