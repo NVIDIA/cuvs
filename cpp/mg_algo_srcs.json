@@ -1,0 +1,6 @@
+{
+  "srcs": [
+    "src/cluster/kmeans_fit_mg_double.cu",
+    "src/cluster/kmeans_fit_mg_float.cu"
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "srcs": [
+    "src/neighbors/hnsw.cpp"
+  ]
+}
