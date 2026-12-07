@@ -9,9 +9,9 @@
 // IVF-PQ uses too.
 //
 
-#include "../../../detail/rotation_matrix.cuh"
-#include "fht.cuh"
-#include "rotator.cuh"
+#include "detail/rotation/fht.cuh"
+#include "detail/rotation/rotator.cuh"
+#include "detail/rotation_matrix.cuh"
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -25,7 +25,7 @@
 #include <random>
 #include <vector>
 
-namespace cuvs::preprocessing::quantize::rabitq::detail {
+namespace cuvs::preprocessing::rotation::detail {
 
 namespace {
 
@@ -174,4 +174,82 @@ void rotate(raft::resources const& res,
   }
 }
 
-}  // namespace cuvs::preprocessing::quantize::rabitq::detail
+void check_rotator(rotator_view<const float> rot)
+{
+  RAFT_EXPECTS(rot.kind == rotator_kind::matmul || rot.kind == rotator_kind::fht_kac,
+               "rotation: unsupported rotator kind");
+  RAFT_EXPECTS(rot.padded_dim > 0,
+               "rotation: rotator is not initialized (padded_dim == 0); use make_rotator()");
+  RAFT_EXPECTS(rot.padded_dim < 65536, "rotation: padded rotation width must be below 65536");
+  RAFT_EXPECTS(rot.padded_dim % 32 == 0, "rotation: rotator.padded_dim must be a multiple of 32");
+  if (rot.kind == rotator_kind::matmul) {
+    RAFT_EXPECTS(rot.rotation_matrix.extent(0) == rot.padded_dim &&
+                   rot.rotation_matrix.extent(1) == rot.padded_dim,
+                 "rotation: rotator.rotation_matrix must be padded_dim x padded_dim");
+  } else {
+    RAFT_EXPECTS(rot.flip_bits.extent(0) == detail::flip_bytes(rot.padded_dim),
+                 "rotation: rotator.flip_bits must hold flip_bytes(padded_dim) bytes");
+  }
+}
+
+}  // namespace cuvs::preprocessing::rotation::detail
+
+namespace cuvs::preprocessing::rotation {
+
+auto make_rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed)
+  -> rotator<float>
+{
+  RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
+               "rotation::make_rotator: dim must be positive");
+  RAFT_EXPECTS(kind == rotator_kind::matmul || kind == rotator_kind::fht_kac,
+               "rotation: unsupported rotator kind");
+
+  rotator<float> rot{res};
+  rot.kind       = kind;
+  rot.padded_dim = detail::padded_dim(dim);
+  RAFT_EXPECTS(rot.padded_dim < 65536, "rotation: padded rotation width must be below 65536");
+
+  auto stream = raft::resource::get_cuda_stream(res);
+  if (rot.kind == rotator_kind::matmul) {
+    rot.rotation_matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(
+      res, rot.padded_dim, rot.padded_dim);
+    detail::init_state_matmul(res, seed, rot.rotation_matrix.view());
+  } else {
+    rot.flip_bits =
+      raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(rot.padded_dim));
+    detail::init_state_fht_kac(stream.get(), seed, rot.flip_bits.view());
+  }
+  return rot;
+}
+
+void rotate(raft::resources const& res,
+            rotator_view<const float> rotator,
+            raft::device_matrix_view<const float, int64_t, raft::row_major> in,
+            raft::device_matrix_view<float, int64_t, raft::row_major> out)
+{
+  detail::check_rotator(rotator);
+  const int64_t n_rows = in.extent(0);
+  RAFT_EXPECTS(n_rows >= 0 && n_rows <= std::numeric_limits<int>::max(),
+               "rotation::rotate: row count must fit in int");
+  RAFT_EXPECTS(out.extent(0) == n_rows,
+               "rotation::rotate: in and out must have the same row count");
+  RAFT_EXPECTS(in.extent(1) > 0 && in.extent(1) <= rotator.padded_dim,
+               "rotation::rotate: input width must be in [1, rotator.padded_dim]");
+  RAFT_EXPECTS(out.extent(1) == rotator.padded_dim,
+               "rotation::rotate: output width must equal rotator.padded_dim");
+  if (n_rows == 0) { return; }
+  const auto input_begin  = reinterpret_cast<uintptr_t>(in.data_handle());
+  const auto output_begin = reinterpret_cast<uintptr_t>(out.data_handle());
+  const auto input_bytes  = static_cast<uint64_t>(in.size()) * sizeof(float);
+  const auto output_bytes = static_cast<uint64_t>(out.size()) * sizeof(float);
+  const bool disjoint     = input_begin <= output_begin ? output_begin - input_begin >= input_bytes
+                                                        : input_begin - output_begin >= output_bytes;
+  RAFT_EXPECTS(
+    disjoint || (input_begin == output_begin && in.extent(1) == rotator.padded_dim &&
+                 detail::supports_inplace_rotate(rotator)),
+    "rotation::rotate: overlapping views require exact in-place, already-padded input and "
+    "rotator_kind::fht_kac");
+  detail::rotate(res, rotator, in, out);
+}
+
+}  // namespace cuvs::preprocessing::rotation

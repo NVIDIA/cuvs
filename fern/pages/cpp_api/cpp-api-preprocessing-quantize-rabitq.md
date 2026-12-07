@@ -8,27 +8,6 @@ _Source header: `cuvs/preprocessing/quantize/rabitq.hpp`_
 
 ## RaBitQ quantizer utilities
 
-<a id="preprocessing-quantize-rabitq-rotator-kind"></a>
-### preprocessing::quantize::rabitq::rotator_kind
-
-Random-rotation implementation used before quantization.
-
-Both kinds produce an orthogonal transform of the padded working dimension; they differ only in cost and in the amount of state they carry.
-
-```cpp
-enum class rotator_kind : uint8_t {
-  matmul,
-  fht_kac
-};
-```
-
-**Values**
-
-| Name | Value |
-| --- | --- |
-| `matmul` | `` |
-| `fht_kac` | `` |
-
 <a id="preprocessing-quantize-rabitq-delta-kind"></a>
 ### preprocessing::quantize::rabitq::delta_kind
 
@@ -78,129 +57,12 @@ struct params {
 | Name | Type | Description |
 | --- | --- | --- |
 | `ex_bits` | `uint32_t` | Number of *extended* bits per dimension. The total code width is `ex_bits + 1` bits (one sign bit plus `ex_bits` magnitude bits), so `ex_bits = 0` is plain 1-bit RaBitQ and `ex_bits = 3` is the common 4-bit configuration. `ex_bits = 8` needs `uint16_t` codes; `uint8_t` codes are rejected.<br /><br />Possible value range: [0, 8]. |
-| `rotator` | [`rotator_kind`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator-kind) | Random-rotation implementation. |
+| `rotator` | `rotator_kind` | Random-rotation implementation. |
 | `seed` | `uint64_t` | Seed for the RNGs that draw the rotation state and the random probe vectors used to estimate the constant scaling factor. |
 | `delta_mode` | [`delta_kind`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-delta-kind) | Rule used to derive the per-vector `delta` / `vl` pair. |
 | `use_fast` | `bool` | When true, every vector is quantized with a single pre-estimated scaling factor (`encoder::const_scaling_factor`) instead of running the per-vector rescale search. This is substantially faster and is the recommended setting; disable it to trade build throughput for slightly tighter codes. |
 | `coarse_samples` | `uint32_t` | Number of samples in the coarse stage of the per-vector rescale search. |
 | `fine_samples` | `uint32_t` | Number of samples in the refinement stage of the per-vector rescale search. |
-
-<a id="preprocessing-quantize-rabitq-rotator-view"></a>
-### preprocessing::quantize::rabitq::rotator_view
-
-Non-owning view of a rotator, with the constness semantics of an mdspan: `rotator_view<T>` can modify the rotation state, `rotator_view<const T>` cannot.
-
-```cpp
-template <typename T = float>
-struct rotator_view {
-  rotator_kind kind;
-  int64_t padded_dim;
-  raft::device_matrix_view<T, int64_t, raft::row_major> rotation_matrix;
-  raft::device_vector_view<flip_type, int64_t> flip_bits;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `kind` | [`rotator_kind`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator-kind) | Which implementation the state below belongs to. |
-| `padded_dim` | `int64_t` | Working dimension: `dim` rounded up to a multiple of 32. |
-| `rotation_matrix` | `raft::device_matrix_view<T, int64_t, raft::row_major>` | See rotator::rotation_matrix. |
-| `flip_bits` | `raft::device_vector_view<flip_type, int64_t>` | See rotator::flip_bits. |
-
-<a id="preprocessing-quantize-rabitq-rotator-view-requires"></a>
-### preprocessing::quantize::rabitq::rotator_view::requires
-
-A mutable view decays to the read-only one, the way an mdspan does.
-
-```cpp
-template <typename U>
-requires(!std::is_const_v<T> && std::is_same_v<U, const T>)
-operator rotator_view<U>() const noexcept  // NOLINT(google-explicit-constructor);
-```
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `arg1` |  | `!std::is_const_v<T> && std::is_same_v<U, const T>` |  |
-
-**Returns**
-
-`void`
-
-<a id="preprocessing-quantize-rabitq-rotator"></a>
-### preprocessing::quantize::rabitq::rotator
-
-Random rotation applied to the data before quantization.
-
-The rotator carries no learned information - its state is drawn from `params::seed` - but it *is* part of the code representation: codes produced with one rotator are only comparable to queries transformed by the very same rotator. There is deliberately no serialization API here, so the caller owns this object and is responsible for keeping it alongside the codes, by embedding the buffers below in its own index format. Re-running make_rotator with the same `params` reproduces them only on the same GPU model and library version.
-
-A rotator is an independent peer of the encoder: neither contains the other, and a single rotator may be shared by several encoders.
-
-```cpp
-template <typename T = float>
-struct rotator {
-  rotator_kind kind;
-  int64_t padded_dim;
-  raft::device_matrix<T, int64_t, raft::row_major> rotation_matrix;
-  raft::device_vector<uint8_t, int64_t> flip_bits;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `kind` | [`rotator_kind`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator-kind) | Which implementation the state below belongs to. |
-| `padded_dim` | `int64_t` | Working dimension: `dim` rounded up to a multiple of 32.<br /><br />This is the rotator's full identity alongside `kind` and the state below — both transforms operate purely on the padded width (`fht_kac` derives its segment size as `2^floor_log2(padded_dim)`), so the original unpadded `dim` is not part of the rotator. |
-| `rotation_matrix` | `raft::device_matrix<T, int64_t, raft::row_major>` | `padded_dim x padded_dim` row-major random orthogonal matrix `R`; rotate() maps each row `x` to `R pad(x)`. Empty unless `kind == rotator_kind::matmul`. |
-| `flip_bits` | `raft::device_vector<uint8_t, int64_t>` | Packed sign bits of the four Kac's-walk passes (`4 * padded_dim / 8` bytes). Empty unless `kind == rotator_kind::fht_kac`. |
-
-<a id="preprocessing-quantize-rabitq-rotator-rotator"></a>
-### preprocessing::quantize::rabitq::rotator::rotator
-
-Construct an empty (uninitialized) rotator.
-
-```cpp
-explicit rotator(raft::resources const& res);
-```
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` |  | `raft::resources const&` |  |
-
-**Returns**
-
-`explicit`
-
-<a id="preprocessing-quantize-rabitq-rotator-view"></a>
-### preprocessing::quantize::rabitq::rotator::view
-
-A non-owning view of the rotator.
-
-```cpp
-[[nodiscard]] auto view() noexcept -> view_type;
-```
-
-**Returns**
-
-`view_type`
-
-**Additional overload:** `preprocessing::quantize::rabitq::rotator::view`
-
-A read-only non-owning view of the rotator.
-
-```cpp
-[[nodiscard]] auto view() const noexcept -> const_view_type;
-```
-
-**Returns**
-
-`const_view_type`
 
 <a id="preprocessing-quantize-rabitq-encoder"></a>
 ### preprocessing::quantize::rabitq::encoder
@@ -246,7 +108,7 @@ struct quantizer_view {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `rotator` | [`rotator_view<T>`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator-view) | Rotation applied before encoding. |
+| `rotator` | `rotator_view<T>` | Rotation applied before encoding. |
 | `encoder` | [`rabitq::encoder`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | Encoder applied to the rotated residuals. |
 
 <a id="preprocessing-quantize-rabitq-quantizer-view-requires"></a>
@@ -289,7 +151,7 @@ struct quantizer {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `rotator` | [`rabitq::rotator<T>`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) | Rotation applied before encoding. |
+| `rotator` | `rabitq::rotator<T>` | Rotation applied before encoding. |
 | `encoder` | [`rabitq::encoder`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | Encoder applied to the rotated residuals. |
 
 <a id="preprocessing-quantize-rabitq-quantizer-quantizer"></a>
@@ -366,7 +228,9 @@ Usage example:
 
 **Returns**
 
-[`rotator<T>`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator)
+`rotator<T>`
+
+rotator
 
 <a id="preprocessing-quantize-rabitq-make-encoder"></a>
 ### preprocessing::quantize::rabitq::make_encoder
@@ -450,7 +314,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `rotator` | in | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) | a RaBitQ rotator |
+| `rotator` | in | `rotator<float> const&` | a RaBitQ rotator |
 | `in` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | a row-major `n_rows x dim` matrix view on device, `1 <= dim <= padded_dim` |
 | `out` | out | `raft::device_matrix_view<float, int64_t, raft::row_major>` | a row-major `n_rows x padded_dim` matrix view on device |
 
@@ -488,7 +352,7 @@ Usage example:
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
 | `encoder` | in | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | a RaBitQ encoder |
-| `rotator` | in | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) | the rotator whose `padded_dim` matches the encoder |
+| `rotator` | in | `rotator<float> const&` | the rotator whose `padded_dim` matches the encoder |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | a row-major `n_rows x dim` matrix view on device or host |
 | `centroid` | in | `std::optional<raft::device_vector_view<const float, int64_t>>` | optional un-rotated `dim` centroid on device; when set, codes are computed on the residuals w.r.t. this centroid |
 | `codes` | out | `raft::device_matrix_view<uint8_t, int64_t, raft::row_major>` | a row-major `n_rows x padded_dim` matrix view on device |
@@ -518,7 +382,7 @@ raft::device_vector_view<float, int64_t> vl);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::device_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint16_t, int64_t, raft::row_major>` |  |
@@ -548,7 +412,7 @@ raft::device_vector_view<float, int64_t> vl);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::host_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint8_t, int64_t, raft::row_major>` |  |
@@ -578,7 +442,7 @@ raft::device_vector_view<float, int64_t> vl);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::host_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint16_t, int64_t, raft::row_major>` |  |
@@ -617,7 +481,7 @@ Usage example:
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
 | `encoder` | in | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | a RaBitQ encoder |
-| `rotator` | in | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) | the rotator whose `padded_dim` matches the encoder |
+| `rotator` | in | `rotator<float> const&` | the rotator whose `padded_dim` matches the encoder |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | a row-major `n_rows x dim` matrix view on device or host |
 | `centroid` | in | `std::optional<raft::device_vector_view<const float, int64_t>>` | optional un-rotated `dim` centroid on device; treated as zero when unset |
 | `codes` | out | `raft::device_matrix_view<uint8_t, int64_t, raft::row_major>` | a row-major `n_rows x padded_dim` matrix view on device |
@@ -645,7 +509,7 @@ raft::device_matrix_view<float, int64_t, raft::row_major> factors);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::device_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint16_t, int64_t, raft::row_major>` |  |
@@ -673,7 +537,7 @@ raft::device_matrix_view<float, int64_t, raft::row_major> factors);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::host_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint8_t, int64_t, raft::row_major>` |  |
@@ -701,7 +565,7 @@ raft::device_matrix_view<float, int64_t, raft::row_major> factors);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `encoder` |  | [`encoder const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) |  |
-| `rotator` |  | [`rotator<float> const&`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-rotator) |  |
+| `rotator` |  | `rotator<float> const&` |  |
 | `dataset` |  | `raft::host_matrix_view<const float, int64_t, raft::row_major>` |  |
 | `centroid` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
 | `codes` |  | `raft::device_matrix_view<uint16_t, int64_t, raft::row_major>` |  |
