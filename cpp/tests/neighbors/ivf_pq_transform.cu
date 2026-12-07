@@ -323,11 +323,41 @@ TEST_P(IvfPqTransformIvfTest, HalfData)
             codes.view(),
             std::optional<assignment_params>{gp});
   std::vector<uint32_t> out(p.n_rows);
+  std::vector<uint8_t> out_codes(p.n_rows * code_cols_);
   raft::update_host(out.data(), labels.data_handle(), out.size(), stream_);
+  raft::update_host(out_codes.data(), codes.data_handle(), out_codes.size(), stream_);
   raft::resource::sync_stream(res_);
   for (auto l : out) {
     ASSERT_LT(l, index_->n_lists());
   }
+
+  // Compare with the exhaustive assignment of the same half input. Probing every list is
+  // exhaustive, so the labels agree except where TF32 rounding makes two centroids tie; the codes
+  // depend on the label, so they must agree wherever the labels do. A path that wrote the same
+  // label for every row would fail this.
+  auto dense_labels = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_rows);
+  auto dense_codes  = raft::make_device_matrix<uint8_t, int64_t>(res_, p.n_rows, code_cols_);
+  transform(res_,
+            *index_,
+            raft::make_const_mdspan(half_data.view()),
+            dense_labels.view(),
+            dense_codes.view());
+  std::vector<uint32_t> dense_out(p.n_rows);
+  std::vector<uint8_t> dense_out_codes(p.n_rows * code_cols_);
+  raft::update_host(dense_out.data(), dense_labels.data_handle(), dense_out.size(), stream_);
+  raft::update_host(
+    dense_out_codes.data(), dense_codes.data_handle(), dense_out_codes.size(), stream_);
+  raft::resource::sync_stream(res_);
+  int64_t same = 0;
+  for (int64_t i = 0; i < p.n_rows; i++) {
+    if (out[i] != dense_out[i]) continue;
+    same++;
+    for (int64_t c = 0; c < code_cols_; c++) {
+      ASSERT_EQ(out_codes[i * code_cols_ + c], dense_out_codes[i * code_cols_ + c])
+        << "row " << i << " col " << c;
+    }
+  }
+  EXPECT_GE(same, p.n_rows * 99 / 100);
 }
 
 const std::vector<transform_inputs> kTransformInputs = {

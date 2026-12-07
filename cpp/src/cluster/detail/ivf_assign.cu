@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -176,7 +177,7 @@ __global__ void normalize_rows_kernel(float* x, int dim)
   using BR   = cub::BlockReduce<float, kBlock>;
   __shared__ typename BR::TempStorage tm;
   __shared__ typename BR::TempStorage t;
-  __shared__ float scale, inv;
+  __shared__ float scale, rsq;
   float m = 0;
   for (int c = threadIdx.x; c < dim; c += blockDim.x)
     m = fmaxf(m, fabsf(row[c]));
@@ -189,10 +190,18 @@ __global__ void normalize_rows_kernel(float* x, int dim)
     s += v * v;
   }
   float tot = BR(t).Sum(s);
-  if (threadIdx.x == 0) inv = (tot > 0 && isfinite(tot)) ? rsqrtf(tot) / scale : 1.0f;
+  if (threadIdx.x == 0) {
+    if (tot > 0 && isfinite(tot)) {
+      rsq = rsqrtf(tot);
+    } else {
+      rsq   = 1.0f;  // zero or non-finite row: leave it unscaled
+      scale = 1.0f;
+    }
+  }
   __syncthreads();
+  // (x / scale) * rsq, not x * (rsq / scale): 1 / scale overflows for subnormal scales.
   for (int c = threadIdx.x; c < dim; c += blockDim.x)
-    row[c] *= inv;
+    row[c] = (row[c] / scale) * rsq;
 }
 
 __global__ void half_sq_norm_kernel(const float* x, int dim, float* out)
@@ -384,7 +393,7 @@ __global__ void build_work_table_kernel(const int* __restrict__ pair_counts,
     int t = 0;
     if (i < n_lists) {
       const int m = order[i];
-      t           = list_size[m] > 0 ? (pair_counts[m] + kFusedBM - 1) / kFusedBM : 0;
+      t = list_size[m] > 0 ? pair_counts[m] / kFusedBM + (pair_counts[m] % kFusedBM != 0) : 0;
     }
     BS(tmp).ExclusiveSum(t, ex, tot);
     if (i < n_lists) tile_prefix[i] = carry_tiles + ex;
@@ -768,7 +777,6 @@ auto build(raft::resources const& res,
   // ---- Group the centroids into M lists with cuVS balanced k-means. ----
   auto centers = raft::make_device_matrix<float, int64_t>(res, M, dim);
   auto cbias   = raft::make_device_vector<float, int64_t>(res, M);
-  auto scores  = raft::make_device_matrix<float, int64_t>(res, K, M);
   auto assign  = raft::make_device_vector<int, int64_t>(res, K);
   {
     cuvs::cluster::kmeans::balanced_params kmeans_params;
@@ -780,15 +788,38 @@ auto build(raft::resources const& res,
       raft::make_device_matrix_view<const float, int64_t>(cents.data_handle(), K, dim),
       centers.view());
   }
+  // The final list centers are cluster means, which need not have unit norm. Cosine ranks lists by
+  // direction, so use the normalized centers both to label the centroids and to route queries.
+  if (cosine) {
+    normalize_rows_kernel<<<M, kBlock, 0, stream>>>(centers.data_handle(), dim);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  }
   // Label the centroids against the final list centers with the same GEMM + argmax that
-  // assign() uses to score lists, so the lists and the search agree exactly.
+  // assign() uses to score lists, so the lists and the search agree exactly. The scores are
+  // computed for a tile of centroids at a time, so the scratch does not grow with K * M.
   if (l2)
     half_sq_norm_kernel<<<M, kBlock, 0, stream>>>(centers.data_handle(), dim, cbias.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  gemm_tf32(res, M, K, dim, centers.data_handle(), cents.data_handle(), scores.data_handle(), M);
-  argmax_rows_kernel<<<K, kBlock, 0, stream>>>(
-    scores.data_handle(), M, M, l2 ? cbias.data_handle() : nullptr, assign.data_handle());
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  {
+    constexpr int64_t kScoreScratchBytes = int64_t{256} << 20;
+    const int64_t tile =
+      std::clamp<int64_t>(kScoreScratchBytes / (static_cast<int64_t>(M) * 4), 1, K);
+    auto scores = raft::make_device_matrix<float, int64_t>(res, tile, M);
+    for (int64_t k0 = 0; k0 < K; k0 += tile) {
+      const int t = static_cast<int>(std::min<int64_t>(tile, K - k0));
+      gemm_tf32(res,
+                M,
+                t,
+                dim,
+                centers.data_handle(),
+                cents.data_handle() + static_cast<size_t>(k0) * dim,
+                scores.data_handle(),
+                M);
+      argmax_rows_kernel<<<t, kBlock, 0, stream>>>(
+        scores.data_handle(), M, M, l2 ? cbias.data_handle() : nullptr, assign.data_handle() + k0);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+  }
 
   std::vector<int> h_assign(K);
   raft::update_host(h_assign.data(), assign.data_handle(), K, stream);
@@ -852,17 +883,19 @@ auto build(raft::resources const& res,
   gather_rows_kernel<<<K, 64, 0, stream>>>(
     cents.data_handle(), idx.perm_id.data_handle(), idx.perm_centroids.data_handle(), K, dim);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+  // Round the centroids to TF32 once, so the fused kernel can use them as tensor-core operands
+  // directly. The L2 biases below are computed from the rounded values too, so each score is
+  // x.c' - |c'|^2/2 for the same c' (the distance to the rounded centroid) and a query equal to a
+  // representable centroid always scores highest at it.
+  round_tf32_kernel<<<1024, kBlock, 0, stream>>>(idx.perm_centroids.data_handle(),
+                                                 static_cast<size_t>(rows) * dim);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
   idx.perm_bias = raft::make_device_vector<float, int64_t>(res, l2 ? rows : 0);
   if (l2) {
     half_sq_norm_kernel<<<rows, kBlock, 0, stream>>>(
       idx.perm_centroids.data_handle(), dim, idx.perm_bias.data_handle());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
-  // Round the centroids to TF32 once (after the biases, which use the exact values), so the fused
-  // kernel can use them as tensor-core operands directly.
-  round_tf32_kernel<<<1024, kBlock, 0, stream>>>(idx.perm_centroids.data_handle(),
-                                                 static_cast<size_t>(rows) * dim);
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // Device copies of the list layout for the fused kernel; lists ordered by decreasing size.
   std::vector<int32_t> h_order(M);
@@ -947,12 +980,15 @@ void assign_gemm_loop(raft::resources const& res,
 
 }  // namespace
 
-void assign(raft::resources const& res,
-            const search_params& params,
-            const index& idx,
-            raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
-            raft::device_vector_view<uint32_t, int64_t> labels)
+static void assign_impl(raft::resources const& res,
+                        const search_params& params,
+                        const index& idx,
+                        raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                        raft::device_vector_view<uint32_t, int64_t> labels)
 {
+  RAFT_EXPECTS(queries.extent(0) <= std::numeric_limits<int>::max(),
+               "too many queries in one call (%ld); split the batch",
+               static_cast<long>(queries.extent(0)));
   const int B   = static_cast<int>(queries.extent(0));
   const int dim = static_cast<int>(idx.dim);
   RAFT_EXPECTS(queries.extent(1) == dim, "query dimension does not match the index");
@@ -1078,6 +1114,25 @@ void assign(raft::resources const& res,
   merge_pairs_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
     res_score.data_handle(), res_id.data_handle(), P, B, labels.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void assign(raft::resources const& res,
+            const search_params& params,
+            const index& idx,
+            raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+            raft::device_vector_view<uint32_t, int64_t> labels)
+{
+  try {
+    assign_impl(res, params, idx, queries, labels);
+  } catch (...) {
+    // Work already queued on the stream still reads `idx` and the queries. Let it finish before
+    // the error reaches the caller, who may then destroy or replace them.
+    try {
+      raft::resource::sync_stream(res);
+    } catch (...) {
+    }
+    throw;
+  }
 }
 
 }  // namespace cuvs::cluster::kmeans::detail::ivf_assign

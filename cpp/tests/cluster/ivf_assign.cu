@@ -377,18 +377,21 @@ TEST(IvfAssignCosine, ExtremeCentroidNorms)
 {
   raft::device_resources res;
   auto stream = raft::resource::get_cuda_stream(res).get();
-  // Rows: a unit centroid along e1, a huge one along e0 and a tiny one along e2.
+  // Rows: a unit centroid along e1, a huge one along e0, a tiny one along e2 and a subnormal one
+  // along e3 (1e-39 is finite but its reciprocal overflows).
   const std::vector<float> h_cents = {
-    0.f, 1.f, 0.f, 0.f, 1e20f, 0.f, 0.f, 0.f, 0.f, 0.f, 1e-30f, 0.f};
+    0.f, 1.f, 0.f, 0.f, 1e20f, 0.f, 0.f, 0.f, 0.f, 0.f, 1e-30f, 0.f, 0.f, 0.f, 0.f, 1e-39f};
   struct probe {
     std::vector<float> q;
     uint32_t expect;
   };
   // The query points mostly along e0, so the huge centroid is the nearest by cosine; likewise for
   // the other two.
-  const std::vector<probe> probes = {
-    {{1.f, 0.5f, 0.f, 0.f}, 1u}, {{0.1f, 1.f, 0.f, 0.f}, 0u}, {{0.f, 0.f, 1.f, 0.f}, 2u}};
-  auto cents = raft::make_device_matrix<float, int64_t>(res, 3, 4);
+  const std::vector<probe> probes = {{{1.f, 0.5f, 0.f, 0.f}, 1u},
+                                     {{0.1f, 1.f, 0.f, 0.f}, 0u},
+                                     {{0.f, 0.f, 1.f, 0.f}, 2u},
+                                     {{0.f, 0.f, 0.f, 1.f}, 3u}};
+  auto cents                      = raft::make_device_matrix<float, int64_t>(res, 4, 4);
   raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
   index_params ip;
   ip.metric  = DistanceType::CosineExpanded;
@@ -405,6 +408,36 @@ TEST(IvfAssignCosine, ExtremeCentroidNorms)
     raft::update_host(&out, labels.data_handle(), 1, stream);
     raft::resource::sync_stream(res);
     EXPECT_EQ(out, pr.expect);
+  }
+}
+
+// The L2 score is x.c - |c|^2/2. The dot product uses the TF32-rounded centroid, so the norm must
+// come from the same rounded centroid: a query that equals a centroid must pick it, not a nearby
+// centroid whose rounding error happens to raise its score.
+TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
+{
+  raft::device_resources res;
+  auto stream                      = raft::resource::get_cuda_stream(res).get();
+  const std::vector<float> h_cents = {1.f, 0.f, 0.f, 0.f, 1.0005f, 0.02f, 0.f, 0.f};
+  const std::vector<float> h_query = {1.f, 0.f, 0.f, 0.f};
+  auto cents                       = raft::make_device_matrix<float, int64_t>(res, 2, 4);
+  auto queries                     = raft::make_device_matrix<float, int64_t>(res, 1, 4);
+  raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
+  raft::update_device(queries.data_handle(), h_query.data(), h_query.size(), stream);
+  index_params ip;
+  ip.metric  = DistanceType::L2Expanded;
+  ip.n_lists = 1;
+  auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
+  for (auto algo : {assign_algo::GEMM_LOOP, assign_algo::AUTO}) {
+    auto labels = raft::make_device_vector<uint32_t, int64_t>(res, 1);
+    search_params sp;
+    sp.n_probes = 1;
+    sp.algo     = algo;
+    assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+    uint32_t out = 99;
+    raft::update_host(&out, labels.data_handle(), 1, stream);
+    raft::resource::sync_stream(res);
+    EXPECT_EQ(out, 0u) << "algo " << static_cast<int>(algo);
   }
 }
 
