@@ -23,7 +23,7 @@ function(find_and_configure_rtcx VERSION)
     INSTALL_EXPORT_SET  cuvs-static-exports
     CPM_ARGS
     GIT_REPOSITORY https://github.com/rapidsai/librtcx
-    GIT_TAG a9f63f8cdd4b0b41a2d88a9f705576a61b4222ec
+    GIT_TAG d3e85e2801f72893de8f789674aa3eacf1f55878
     GIT_SHALLOW FALSE
   )
 
