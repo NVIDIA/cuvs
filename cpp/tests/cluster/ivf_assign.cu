@@ -323,4 +323,49 @@ const std::vector<inputs> kInputs = {
 
 INSTANTIATE_TEST_CASE_P(IvfAssign, IvfAssignTest, ::testing::ValuesIn(kInputs));
 
+// Duplicate centroids make the relabeling collapse lists. Empty lists must be dropped, or a query
+// whose only probe is an empty list would get no candidate (and label 0).
+TEST(IvfAssignEmptyLists, DuplicateCentroidsDropEmptyLists)
+{
+  raft::device_resources res;
+  auto stream           = raft::resource::get_cuda_stream(res).get();
+  constexpr int64_t K   = 64;
+  constexpr int64_t dim = 8;
+  constexpr int64_t n_q = 16;
+  std::vector<float> h_cents(K * dim, 0.f), h_queries(n_q * dim, 0.f);
+  for (int64_t c = 0; c < K; c++)  // rows 0..31 are copies of A = e0, rows 32..63 of B = e1
+    h_cents[c * dim + (c < K / 2 ? 0 : 1)] = 1.f;
+  for (int64_t q = 0; q < n_q; q++)  // even queries are nearest to A, odd ones to B
+    h_queries[q * dim + (q % 2 == 0 ? 0 : 1)] = 1.f;
+  auto cents   = raft::make_device_matrix<float, int64_t>(res, K, dim);
+  auto queries = raft::make_device_matrix<float, int64_t>(res, n_q, dim);
+  raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
+  raft::update_device(queries.data_handle(), h_queries.data(), h_queries.size(), stream);
+
+  for (auto metric :
+       {DistanceType::L2Expanded, DistanceType::InnerProduct, DistanceType::CosineExpanded}) {
+    index_params ip;
+    ip.metric  = metric;
+    ip.n_lists = 8;
+    auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
+    ASSERT_LT(idx.n_lists, 8u) << "duplicates should collapse lists, metric " << int(metric);
+    for (auto sz : idx.list_size)
+      ASSERT_GT(sz, 0) << "empty list kept, metric " << int(metric);
+
+    auto labels = raft::make_device_vector<uint32_t, int64_t>(res, n_q);
+    search_params sp;
+    sp.n_probes = 1;
+    assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+    std::vector<uint32_t> out(n_q);
+    raft::update_host(out.data(), labels.data_handle(), n_q, stream);
+    raft::resource::sync_stream(res);
+    for (int64_t q = 0; q < n_q; q++) {
+      ASSERT_LT(out[q], static_cast<uint32_t>(K));
+      // the label must be a copy of the query's own direction
+      EXPECT_EQ(h_cents[out[q] * dim + (q % 2 == 0 ? 0 : 1)], 1.f)
+        << "query " << q << " metric " << int(metric);
+    }
+  }
+}
+
 }  // namespace cuvs::cluster::kmeans::detail::ivf_assign

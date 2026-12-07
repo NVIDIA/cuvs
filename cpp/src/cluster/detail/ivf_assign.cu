@@ -680,7 +680,7 @@ auto build(raft::resources const& res,
   const bool cosine = params.metric == DistanceType::CosineExpanded;
   RAFT_EXPECTS(l2 || cosine || params.metric == DistanceType::InnerProduct,
                "ivf_assign supports L2, cosine and inner-product metrics");
-  const int M =
+  int M =
     std::clamp<int>(params.n_lists ? static_cast<int>(params.n_lists)
                                    : static_cast<int>(std::lround(std::sqrt((double)K))),
                     1,
@@ -726,6 +726,32 @@ auto build(raft::resources const& res,
   std::vector<int> h_assign(K);
   raft::update_host(h_assign.data(), assign.data_handle(), K, stream);
   raft::resource::sync_stream(res);
+
+  // The relabeling can leave a list empty (duplicate centroids, or inner-product lists whose
+  // k-means scoring differs from the raw dot product used here). A query that probed only empty
+  // lists would have no candidate, so keep the populated lists only.
+  {
+    std::vector<int> count(M, 0), remap(M, -1);
+    for (int a : h_assign)
+      count[a]++;
+    int populated = 0;
+    for (int m = 0; m < M; m++)
+      if (count[m] > 0) remap[m] = populated++;
+    if (populated < M) {
+      auto kept = raft::make_device_matrix<float, int64_t>(res, populated, dim);
+      for (int m = 0; m < M; m++)
+        if (remap[m] >= 0)
+          raft::copy(kept.data_handle() + (size_t)remap[m] * dim,
+                     centers.data_handle() + (size_t)m * dim,
+                     dim,
+                     stream);
+      for (int& a : h_assign)
+        a = remap[a];
+      centers     = std::move(kept);
+      M           = populated;
+      idx.n_lists = M;
+    }
+  }
 
   // ---- Lists in CSR form, centroids permuted so each list is contiguous. ----
   idx.list_size.assign(M, 0);
