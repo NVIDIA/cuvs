@@ -44,6 +44,9 @@ def make_kernel(*, gpu_code: str, occupancy: int | None = None):
         tn: ConstInt,
         tk: ConstInt,
     ):
+        ct.static_assert(
+            tn % 32 == 0, "tn must be a multiple of 32 for the survivor bitmap"
+        )
         row_tile = ct.bid(0)
         zero_pad = ct.PaddingMode.ZERO
         n_col_tiles = ct.num_tiles(centroids, axis=0, shape=(tn, tk))
@@ -55,6 +58,9 @@ def make_kernel(*, gpu_code: str, occupancy: int | None = None):
         )
         bits = ct.bitwise_rshift(winners, 32).astype(ct.uint32)
         threshold = ct.bitcast(bits, ct.float32)[:, None] * ratio
+        adjusted_threshold = threshold - row_norm
+        # A clamped distance cannot pass a non-positive threshold.
+        positive_threshold = threshold > 0.0
         shifts = ct.arange(32, dtype=ct.uint32)[None, None, :]
         for centroid_tile in range(n_col_tiles):
             acc = ct.full((tm, tn), 0, dtype=ct.float32)
@@ -79,13 +85,15 @@ def make_kernel(*, gpu_code: str, occupancy: int | None = None):
                 shape=(tn,),
                 padding_mode=zero_pad,
             )[None, :]
-            dist = -2.0 * acc + row_norm + centroid_norm
-            # Expanded L2 can round below zero when its terms nearly cancel.
-            dist = ct.where(dist <= 0.0, 0.0, dist)
+            score = -2.0 * acc + centroid_norm
             centroid_ids = (
                 centroid_tile * tn + ct.arange(tn, dtype=ct.int32)[None, :]
             )
-            keep = (dist < threshold) & (centroid_ids < n_centroids)
+            keep = (
+                positive_threshold
+                & (score < adjusted_threshold)
+                & (centroid_ids < n_centroids)
+            )
             # Each group of 32 predicates contributes distinct bits to one bitmap word.
             mask = ct.reshape(keep, (tm, tn // 32, 32)).astype(ct.uint32)
             words = ct.sum(ct.bitwise_lshift(mask, shifts), axis=2).astype(
