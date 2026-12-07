@@ -4,7 +4,7 @@
 repos:
   # Runs first so a leaked credential blocks the commit before any formatter runs.
   - repo: https://github.com/NVIDIA/security-workflows
-    rev: v0.3.0
+    rev: v0.7.0
     hooks:
       - id: secret-scan-trufflehog
   - repo: https://github.com/pre-commit/pre-commit-hooks
