@@ -667,6 +667,29 @@ CUVS_EXPORT cuvsError_t cuvsIvfPqBuildAssignmentIndex(cuvsResources_t res,
                                                       cuvsIvfPqIndex_t index,
                                                       cuvsAssignmentParams_t params,
                                                       cuvsAssignmentIndex_t assignment_index);
+
+/**
+ * @brief Check that an assignment index was built from the cluster centers of an IVF-PQ index
+ *
+ * `cuvsIvfPqTransformWithAssignment` does not check, on each call, that a prebuilt assignment index
+ * matches the centers it assigns to (only the shape and metric); that is the caller's contract.
+ * This function checks it, once, so the cost is shared by all calls that use the pair. It compares
+ * a hash of the IVF-PQ index's cluster centers with the one recorded when the assignment index was
+ * built: other values or a different row order give `*matches == false`. It guards against
+ * mix-ups, not adversarial inputs. Call it again after anything changes the cluster centers in
+ * place (for example an extend with adaptive centers). Blocks until the check is done.
+ *
+ * @param[in] res cuvsResources_t opaque C handle
+ * @param[in] index IVF-PQ index
+ * @param[in] assignment_index a built assignment index
+ * @param[out] matches true if the assignment index matches the cluster centers of `index` (same
+ * count, dimension, metric and values)
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsIvfPqValidateAssignmentIndex(cuvsResources_t res,
+                                                         cuvsIvfPqIndex_t index,
+                                                         cuvsAssignmentIndex_t assignment_index,
+                                                         bool* matches);
 /**
  * @}
  */

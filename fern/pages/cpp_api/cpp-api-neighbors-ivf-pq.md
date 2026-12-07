@@ -1795,7 +1795,7 @@ raft::device_matrix_view<uint8_t, int64_t> output_dataset,
 const std::optional<cuvs::cluster::assignment_params>& assignment);
 ```
 
-Same as the overload without `assignment`, except that the cluster of each vector (its label) is found with the given assignment backend. An empty `assignment` is the exhaustive assignment, i.e. the same as the overload without it. With `ivf_assignment_params` the labels are approximate (see there) and, unless `ivf_assignment_params::index` is set, an assignment index is built from the cluster centers once per call. To transform many batches, build the index once with `cuvs::cluster::build_ivf_assignment_index` (from the index's cluster centers, with the index's coarse metric: L2Expanded for InnerProduct, else the index metric) and pass it in the params.
+Same as the overload without `assignment`, except that the cluster of each vector (its label) is found with the given assignment backend. An empty `assignment` is the exhaustive assignment, i.e. the same as the overload without it. With `ivf_assignment_params` the labels are approximate (see there) and, unless `ivf_assignment_params::index` is set, an assignment index is built from the cluster centers once per call. To transform many batches, build the index once with `cuvs::cluster::build_ivf_assignment_index` (from the index's cluster centers, with the index's coarse metric: L2Expanded for InnerProduct, else the index metric) and pass it in the params. The prebuilt index must come from this index's cluster centers; that is the caller's responsibility (see `validate_ivf_assignment_index` for a check to run once).
 
 **Parameters**
 
@@ -1921,6 +1921,34 @@ The result is what `transform` builds internally when no index is given, so pass
 **Returns**
 
 [`cuvs::cluster::ivf_assignment_index`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index)
+
+<a id="neighbors-ivf-pq-validate-ivf-assignment-index"></a>
+### neighbors::ivf_pq::validate_ivf_assignment_index
+
+Check that an IVF assignment index was built from the cluster centers of an IVF-PQ index.
+
+```cpp
+auto validate_ivf_assignment_index(raft::resources const& handle,
+const cuvs::neighbors::ivf_pq::index<int64_t>& index,
+const cuvs::cluster::ivf_assignment_index& assignment_index)
+-> bool;
+```
+
+`transform` with `ivf_assignment_params::index` does not check, on each call, that the assignment index matches the centers it assigns to (only the shape and metric); that is the caller's contract. This function checks it, once, so the cost is shared by all calls that use the pair. It compares a hash of the index's cluster centers (one read of them) with the one recorded when the assignment index was built, and returns false for other values or a different row order. It is a guard against mix-ups, not against adversarial inputs. Call it again after anything that changes the cluster centers in place (for example an extend with adaptive centers). Blocks until the check is done.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` |  |
+| `index` | in | [`const cuvs::neighbors::ivf_pq::index<int64_t>&`](/api-reference/cpp-api-neighbors-ivf-pq#neighbors-ivf-pq-index) | ivf-pq index |
+| `assignment_index` | in | [`const cuvs::cluster::ivf_assignment_index&`](/api-reference/cpp-api-cluster-assignment#cluster-ivf-assignment-index) | the assignment index to check |
+
+**Returns**
+
+`bool`
+
+true if `assignment_index` matches the cluster centers of `index` (same count, dimension, metric and values)
 
 ## IVF-PQ index serialize
 

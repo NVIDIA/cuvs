@@ -683,3 +683,16 @@ extern "C" cuvsError_t cuvsIvfPqBuildAssignmentIndex(cuvsResources_t res,
     }
   });
 }
+
+extern "C" cuvsError_t cuvsIvfPqValidateAssignmentIndex(cuvsResources_t res,
+                                                        cuvsIvfPqIndex_t index,
+                                                        cuvsAssignmentIndex_t assignment_index,
+                                                        bool* matches)
+{
+  return cuvs::core::translate_exceptions([=] {
+    auto res_ptr   = reinterpret_cast<raft::resources*>(res);
+    auto index_ptr = reinterpret_cast<cuvs::neighbors::ivf_pq::index<int64_t>*>(index->addr);
+    *matches       = cuvs::neighbors::ivf_pq::validate_ivf_assignment_index(
+      *res_ptr, *index_ptr, cuvs::core::ivf_assignment_index_of(*assignment_index));
+  });
+}

@@ -133,12 +133,16 @@ struct index {
 };
 
 /**
- * Order-sensitive 64-bit hash of the centroid values; two matrices with equal contents have equal
- * fingerprints. Costs one pass over the centroids and a stream synchronization.
+ * Order-sensitive 64-bit hash of the first `dim` values of each of `rows` rows of a device matrix
+ * whose rows are `row_stride` floats apart. Equal contents give equal fingerprints regardless of
+ * the stride. A cheap check for accidental mismatches, not collision resistant. Costs one pass over
+ * the data and a stream synchronization.
  */
 auto fingerprint(raft::resources const& res,
-                 raft::device_matrix_view<const float, int64_t, raft::row_major> centroids)
-  -> uint64_t;
+                 const float* data,
+                 int64_t rows,
+                 int64_t dim,
+                 int64_t row_stride) -> uint64_t;
 
 /** Groups `centroids` ([n_centroids, dim], f32) into lists. */
 auto build(raft::resources const& res,

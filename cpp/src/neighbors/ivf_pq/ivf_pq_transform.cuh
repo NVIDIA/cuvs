@@ -147,50 +147,41 @@ void transform(raft::resources const& res,
   // the kmeans_balanced::predict. Thus, we need the restructuring raft::copy.
   const auto n_clusters = index.n_lists();
 
-  // The IVF assignment, if asked for. A prebuilt index of the caller must come from these cluster
-  // centers; that is verified the first time it meets this ivf-pq index (which needs the centers
-  // extracted), not on every call. Without a prebuilt index one is built from the centers once
-  // here, not once per batch. The centers are only extracted when something needs them.
+  // The IVF assignment, if asked for. A prebuilt index of the caller is used as is (its shape and
+  // metric are checked; that it was built from these cluster centers is the caller's contract, see
+  // `validate_ivf_assignment_index`), so the centers are not extracted for it. Without a prebuilt
+  // index one is built from the centers once here, not once per batch.
   const auto coarse_metric = coarse_clustering_metric(index.metric());
   const auto* ivf_params   = assignment.has_value()
                                ? std::get_if<cuvs::cluster::ivf_assignment_params>(&*assignment)
                                : nullptr;
   ivf_assignment_plan ivf_plan;
-  if (ivf_params != nullptr) { ivf_plan.search_params.n_probes = ivf_params->n_probes; }
+  if (ivf_params != nullptr) {
+    ivf_plan.search_params.n_probes = ivf_params->n_probes;
+    ivf_plan.index                  = cuvs::cluster::detail::prebuilt_ivf_index(
+      *ivf_params, n_clusters, index.dim(), coarse_metric);
+  }
 
   auto cluster_centers =
     raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(0, index.dim()));
-  bool have_centers = false;
-  auto get_centers  = [&]() {
-    if (!have_centers) {
-      cluster_centers = raft::make_device_mdarray<float>(
-        res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
-      extract_centers(res, index, cluster_centers.view());
-      have_centers = true;
-    }
-    return raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
-      cluster_centers.data_handle(), n_clusters, index.dim());
-  };
-  std::optional<cuvs::cluster::kmeans::detail::ivf_assign::index> built_index;
-  if (ivf_params != nullptr) {
-    ivf_plan.index = cuvs::cluster::detail::prebuilt_ivf_index(res,
-                                                               *ivf_params,
-                                                               index.centers().data_handle(),
-                                                               n_clusters,
-                                                               index.dim(),
-                                                               coarse_metric,
-                                                               get_centers);
-    if (ivf_plan.index == nullptr) {
-      cuvs::cluster::kmeans::detail::ivf_assign::index_params index_params;
-      index_params.n_lists        = ivf_params->n_lists;
-      index_params.kmeans_n_iters = ivf_params->kmeans_n_iters;
-      index_params.metric         = coarse_metric;
-      built_index.emplace(
-        cuvs::cluster::kmeans::detail::ivf_assign::build(res, index_params, get_centers()));
-      ivf_plan.index = &*built_index;
-    }
+  if (ivf_plan.index == nullptr) {
+    cluster_centers =
+      raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
+    extract_centers(res, index, cluster_centers.view());
   }
-  if (ivf_plan.index == nullptr) { get_centers(); }  // the dense assignment needs the centers
+  std::optional<cuvs::cluster::kmeans::detail::ivf_assign::index> built_index;
+  if (ivf_params != nullptr && ivf_plan.index == nullptr) {
+    cuvs::cluster::kmeans::detail::ivf_assign::index_params index_params;
+    index_params.n_lists        = ivf_params->n_lists;
+    index_params.kmeans_n_iters = ivf_params->kmeans_n_iters;
+    index_params.metric         = coarse_metric;
+    built_index.emplace(cuvs::cluster::kmeans::detail::ivf_assign::build(
+      res,
+      index_params,
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+        cluster_centers.data_handle(), n_clusters, index.dim())));
+    ivf_plan.index = &*built_index;
+  }
 
   // Determine if a stream pool exist and make sure there is at least one stream in it so we
   // could use the stream for kernel/copy overlapping by enabling prefetch.

@@ -141,6 +141,10 @@ TEST_F(IvfPqTransformAssignmentC, PrebuiltIndexIsReused) {
   ASSERT_EQ(cuvsIvfPqBuildAssignmentIndex(res_, index_, build_params, aidx),
             CUVS_SUCCESS);
   EXPECT_EQ(aidx->kind, CUVS_ASSIGNMENT_IVF);
+  bool matches = false;
+  ASSERT_EQ(cuvsIvfPqValidateAssignmentIndex(res_, index_, aidx, &matches),
+            CUVS_SUCCESS);
+  EXPECT_TRUE(matches);
 
   cuvsAssignmentParams_t per_call, prebuilt;
   ASSERT_EQ(cuvsAssignmentParamsCreate(&per_call), CUVS_SUCCESS);

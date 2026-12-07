@@ -879,6 +879,15 @@ unsafe extern "C" {
         assignment_index: cuvsAssignmentIndex_t,
     ) -> cuvsError_t;
 }
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsIvfPqValidateAssignmentIndex(
+        res: cuvsResources_t,
+        index: cuvsIvfPqIndex_t,
+        assignment_index: cuvsAssignmentIndex_t,
+        matches: *mut bool,
+    ) -> cuvsError_t;
+}
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum cuvsNNDescentDistCompDtype {

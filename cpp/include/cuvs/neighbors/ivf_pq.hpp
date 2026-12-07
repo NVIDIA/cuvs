@@ -2016,7 +2016,8 @@ void transform(raft::resources const& handle,
  * index is built from the cluster centers once per call. To transform many batches, build the
  * index once with `cuvs::cluster::build_ivf_assignment_index` (from the index's cluster
  * centers, with the index's coarse metric: L2Expanded for InnerProduct, else the index metric) and
- * pass it in the params.
+ * pass it in the params. The prebuilt index must come from this index's cluster centers; that is
+ * the caller's responsibility (see `validate_ivf_assignment_index` for a check to run once).
  *
  * @param[in] handle
  * @param[in] index ivf-pq constructed index
@@ -2070,6 +2071,28 @@ auto build_ivf_assignment_index(raft::resources const& handle,
                                 const cuvs::neighbors::ivf_pq::index<int64_t>& index,
                                 const cuvs::cluster::ivf_assignment_params& params)
   -> cuvs::cluster::ivf_assignment_index;
+/**
+ * @brief Check that an IVF assignment index was built from the cluster centers of an IVF-PQ index.
+ *
+ * `transform` with `ivf_assignment_params::index` does not check, on each call, that the assignment
+ * index matches the centers it assigns to (only the shape and metric); that is the caller's
+ * contract. This function checks it, once, so the cost is shared by all calls that use the pair.
+ * It compares a hash of the index's cluster centers (one read of them) with the one recorded when
+ * the assignment index was built, and returns false for other values or a different row order. It
+ * is a guard against mix-ups, not against adversarial inputs. Call it again after anything that
+ * changes the cluster centers in place (for example an extend with adaptive centers). Blocks until
+ * the check is done.
+ *
+ * @param[in] handle
+ * @param[in] index ivf-pq index
+ * @param[in] assignment_index the assignment index to check
+ * @return true if `assignment_index` matches the cluster centers of `index` (same count, dimension,
+ * metric and values)
+ */
+auto validate_ivf_assignment_index(raft::resources const& handle,
+                                   const cuvs::neighbors::ivf_pq::index<int64_t>& index,
+                                   const cuvs::cluster::ivf_assignment_index& assignment_index)
+  -> bool;
 /**
  * @}
  */

@@ -122,7 +122,7 @@ struct cuvsAssignmentParams {
 | Name | Type | Description |
 | --- | --- | --- |
 | `kind` | [`enum cuvsAssignmentKind`](/api-reference/c-api-cluster-assignment#cuvsassignmentkind) | Assignment backend; selects which of the members below is read. |
-| `index` | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | Optional prebuilt index, not owned (must outlive the call); NULL builds one per call and discards it. When set, it must have been built for `kind`, the index-building parameters (e.g. `ivf.n_lists`) are ignored, and its centroid count, dimension and metric must match the call, and it must have been built from the very same centroid values in the same order. That is verified once per IVF-PQ index (not on every call), and it is not remembered across changes made to the index's centers in place. |
+| `index` | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | Optional prebuilt index, not owned (must outlive the call); NULL builds one per call and discards it. When set, it must have been built for `kind`, the index-building parameters (e.g. `ivf.n_lists`) are ignored, and its centroid count, dimension and metric must match the call (else the call fails). It must also have been built from the very same centroid values in the same order; that is the caller's responsibility and is not checked per call. For an IVF-PQ index, check it once with `cuvsIvfPqValidateAssignmentIndex` (and again if the index's cluster centers change in place). With a mismatched index the labels are wrong without any error. |
 
 <a id="cuvsassignmentparams-cuvsivfassignmentparams"></a>
 ### cuvsAssignmentParams::cuvsIvfAssignmentParams

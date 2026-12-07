@@ -70,6 +70,16 @@ inline void release_assignment_index(cuvsAssignmentIndex &index) {
   index.addr = 0;
 }
 
+/** The built IVF assignment index held by `index` (checked to be one). */
+inline const cuvs::cluster::ivf_assignment_index &
+ivf_assignment_index_of(const cuvsAssignmentIndex &index) {
+  RAFT_EXPECTS(index.addr != 0, "The assignment index has not been built");
+  RAFT_EXPECTS(index.kind == CUVS_ASSIGNMENT_IVF,
+               "The assignment index is not an IVF assignment index");
+  return *reinterpret_cast<const cuvs::cluster::ivf_assignment_index *>(
+      index.addr);
+}
+
 /** Takes ownership of a built index. */
 inline void
 store_assignment_index(cuvsAssignmentIndex &index,

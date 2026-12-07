@@ -149,18 +149,20 @@ __global__ void merge_pairs_kernel(
   labels[q] = static_cast<uint32_t>(arg);
 }
 
-// Order-sensitive hash of the n floats at x: the sum over elements of a 64-bit mix of the element's
-// bits and position (addition commutes, so the result does not depend on the thread schedule).
-__global__ void fingerprint_kernel(const float* x, size_t n, unsigned long long* out)
+// Order-sensitive hash of a row-major matrix (`rows` x `dim`, rows `stride` floats apart): the sum
+// over elements of the element's bit pattern times an odd weight from its logical position
+// (row * dim + col). Addition commutes, so the result does not depend on the thread schedule. This
+// detects accidental mismatches (other values, reordered rows); it is not collision resistant.
+__global__ void fingerprint_kernel(
+  const float* x, int64_t rows, int64_t dim, int64_t stride, unsigned long long* out)
 {
   unsigned long long h = 0;
-  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
-       i += (size_t)gridDim.x * blockDim.x) {
-    unsigned long long z =
-      (static_cast<unsigned long long>(__float_as_uint(x[i])) << 32) ^ (i * 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;  // splitmix64 finalizer
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    h += z ^ (z >> 31);
+  for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    const float* row                 = x + r * stride;
+    const unsigned long long row_pos = static_cast<unsigned long long>(r) * dim;
+    for (int64_t c = threadIdx.x; c < dim; c += blockDim.x) {
+      h += static_cast<unsigned long long>(__float_as_uint(row[c])) * (2 * (row_pos + c) + 1);
+    }
   }
   using BR = cub::BlockReduce<unsigned long long, kBlock>;
   __shared__ typename BR::TempStorage t;
@@ -722,16 +724,17 @@ index::index(raft::resources const& res)
 }
 
 auto fingerprint(raft::resources const& res,
-                 raft::device_matrix_view<const float, int64_t, raft::row_major> centroids)
-  -> uint64_t
+                 const float* data,
+                 int64_t rows,
+                 int64_t dim,
+                 int64_t row_stride) -> uint64_t
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
-  const size_t n      = static_cast<size_t>(centroids.extent(0)) * centroids.extent(1);
   auto d_out          = raft::make_device_scalar<unsigned long long>(res, 0ULL);
   RAFT_CUDA_TRY(cudaMemsetAsync(d_out.data_handle(), 0, sizeof(unsigned long long), stream));
-  const int blocks = static_cast<int>(std::min<size_t>(1024, (n + kBlock - 1) / kBlock + 1));
+  const int blocks = static_cast<int>(std::min<int64_t>(1024, std::max<int64_t>(rows, 1)));
   fingerprint_kernel<<<blocks, kBlock, 0, stream>>>(
-    centroids.data_handle(), n, d_out.data_handle());
+    data, rows, dim, row_stride, d_out.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   unsigned long long h = 0;
   raft::update_host(&h, d_out.data_handle(), 1, stream);
@@ -766,7 +769,7 @@ auto build(raft::resources const& res,
   idx.n_lists     = M;
   idx.tile_align  = align;
   idx.l2          = l2;
-  idx.fingerprint = fingerprint(res, centroids);
+  idx.fingerprint = fingerprint(res, centroids.data_handle(), K, dim, centroids.extent(1));
 
   // Working copy of the centroids (normalized for cosine).
   auto cents = raft::make_device_matrix<float, int64_t>(res, K, dim);

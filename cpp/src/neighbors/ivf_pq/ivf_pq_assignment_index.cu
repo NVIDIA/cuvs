@@ -27,10 +27,27 @@ auto build_ivf_assignment_index(raft::resources const& handle,
                                               params,
                                               raft::make_const_mdspan(centers.view()),
                                               detail::coarse_clustering_metric(index.metric()));
-  // Built from this index's centers: `transform` need not verify them again for this index.
-  cuvs::cluster::ivf_assignment_index_access::get(result).validated_source.store(
-    index.centers().data_handle(), std::memory_order_release);
   return result;
+}
+
+auto validate_ivf_assignment_index(raft::resources const& handle,
+                                   const cuvs::neighbors::ivf_pq::index<int64_t>& index,
+                                   const cuvs::cluster::ivf_assignment_index& assignment_index)
+  -> bool
+{
+  const auto& impl = cuvs::cluster::ivf_assignment_index_access::get(assignment_index);
+  if (impl.idx.n_centroids != index.n_lists() || impl.idx.dim != index.dim() ||
+      impl.metric != detail::coarse_clustering_metric(index.metric())) {
+    return false;
+  }
+  // The centers are stored padded (dim_ext columns per row, the first dim are the center); hash
+  // them in place.
+  return impl.idx.fingerprint == cuvs::cluster::kmeans::detail::ivf_assign::fingerprint(
+                                   handle,
+                                   index.centers().data_handle(),
+                                   static_cast<int64_t>(index.n_lists()),
+                                   static_cast<int64_t>(index.dim()),
+                                   static_cast<int64_t>(index.centers().extent(1)));
 }
 
 }  // namespace cuvs::neighbors::ivf_pq

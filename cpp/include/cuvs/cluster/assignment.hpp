@@ -43,7 +43,9 @@ class ivf_assignment_index;
  * of the exhaustive scan at 4K centroids, 0.6x to 2.9x at 16K, 1.1x to 4.7x at 32K, 3.4x to 7.8x at
  * 65K and 8x to 48x at 262K to 1M, with at least 99% of the labels equal to the exhaustive scan's
  * up to 131K centroids (98.3% at 1M). Fewer centroids favor the exhaustive scan. The gain depends
- * on the data and the GPU, so benchmark on yours.
+ * on the data and the GPU, so benchmark on yours. These timings exclude building the index, which
+ * is done once and reused (about 0.14 to 0.21 s at 1M centroids on the same GPU); they assume a
+ * prebuilt index shared by many calls.
  */
 struct ivf_assignment_params {
   /** Number of lists. 0 means round(sqrt(n_centroids)). Only used when building an index. */
@@ -59,15 +61,13 @@ struct ivf_assignment_params {
    * Optional prebuilt index, not owned (must outlive the call). If null, an index is built from the
    * centroids on every call and discarded; build once with `build_ivf_assignment_index` and
    * pass it here to reuse it across calls. When set, `n_lists` and `kmeans_n_iters` are ignored and
-   * the number of centroids, the dimension and the metric must match the call, and the index must
-   * have been built from the very same centroid values in the same order (else it throws): its
-   * labels are row numbers of the matrix it was built from. The values are verified once: an index
-   * built from an ivf-pq index (`ivf_pq::build_ivf_assignment_index`) is bound to it and passes
-   * without further checks; an index built from a centroid matrix is verified by the first call
-   * with each ivf-pq index and is then bound to that one. The binding is the address of the ivf-pq
-   * index's cluster centers, so rebuild the assignment index if those centers change in place (for
-   * example by an extend with adaptive centers). The index is only read, so it may be shared by
-   * concurrent calls.
+   * the number of centroids, the dimension and the metric must match the call (else it throws).
+   * The index must also have been built from the very same centroid values in the same order: its
+   * labels are row numbers of the matrix it was built from. That is the caller's responsibility and
+   * is not checked per call, so that the check costs nothing; for an ivf-pq index, check it once
+   * with `ivf_pq::validate_ivf_assignment_index` (and again if the index's cluster centers change,
+   * for example by an extend with adaptive centers). With a mismatched index the labels are wrong
+   * without any error. The index is only read, so it may be shared by concurrent calls.
    */
   const ivf_assignment_index* index = nullptr;
 };
