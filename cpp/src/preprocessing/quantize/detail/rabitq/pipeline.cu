@@ -8,6 +8,7 @@
 // fused quantizer entry points, including centroid subtraction.
 //
 
+#include "../../../detail/rotation/rotator.cuh"
 #include "pipeline.cuh"
 #include "quantize.cuh"
 
@@ -24,7 +25,7 @@ namespace cuvs::preprocessing::quantize::rabitq::detail {
 namespace {
 
 /// residuals = rotate(pad(data)) [- rotate(pad(centroid))].
-/// require_rotated_c: full-factor mode always needs the rotated-centroid
+/// need_distance_factors: distance factors always needs the rotated-centroid
 /// buffer (zero-filled when there is no centroid).
 void prepare_residuals(raft::resources const& res,
                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
@@ -32,7 +33,7 @@ void prepare_residuals(raft::resources const& res,
                        std::optional<raft::device_vector_view<const float, int64_t>> centroid,
                        raft::device_vector_view<float, int64_t> rotated_centroid,
                        raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
-                       bool require_rotated_c)
+                       bool need_distance_factors)
 {
   const int64_t D = rotator.padded_dim;
   auto stream     = raft::resource::get_cuda_stream(res);
@@ -50,7 +51,7 @@ void prepare_residuals(raft::resources const& res,
       residuals,
       raft::sub_op{},
       raft::make_device_vector_view<const float, int64_t>(rotated_centroid.data_handle(), D));
-  } else if (require_rotated_c) {
+  } else if (need_distance_factors) {
     RAFT_CUDA_TRY(cudaMemsetAsync(
       rotated_centroid.data_handle(), 0, static_cast<size_t>(D) * sizeof(float), stream.get()));
   }
@@ -60,137 +61,45 @@ void prepare_residuals(raft::resources const& res,
 
 template <typename CodeT>
 void quantize_data(raft::resources const& res,
-                   raft::device_matrix_view<const float, int64_t, raft::row_major> data,
-                   rotator_view<const float> rotator,
-                   std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                   raft::device_matrix_view<const float, int64_t> data,
+                   quantizer_view<const float> state,
+                   raft::device_matrix_view<CodeT, int64_t> codes,
+                   std::optional<raft::device_matrix_view<float, int64_t>> factors,
+                   raft::device_matrix_view<float, int64_t> residuals,
                    raft::device_vector_view<float, int64_t> rotated_centroid,
-                   size_t ex_bits,
-                   float const_scaling_factor,
-                   bool use_fast,
-                   raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-                   raft::device_vector_view<float, int64_t> delta,
-                   raft::device_vector_view<float, int64_t> vl,
-                   raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
-                   int delta_mode,
-                   int coarse_samples,
-                   int fine_samples)
+                   float* delta,
+                   float* vl)
 {
-  prepare_residuals(res,
-                    data,
-                    rotator,
-                    centroid,
-                    rotated_centroid,
-                    residuals,
-                    /*require_rotated_c=*/false);
-  quantize_fused_on_residuals(raft::resource::get_cuda_stream(res).get(),
-                              raft::make_const_mdspan(residuals),
-                              ex_bits,
-                              const_scaling_factor,
-                              use_fast,
-                              codes,
-                              delta,
-                              vl,
-                              delta_mode,
-                              coarse_samples,
-                              fine_samples);
+  prepare_residuals(
+    res, data, state.rotator, state.centroid, rotated_centroid, residuals, factors.has_value());
+  quantize_on_residuals(raft::resource::get_cuda_stream(res).get(),
+                        raft::make_const_mdspan(residuals),
+                        raft::make_const_mdspan(rotated_centroid),
+                        state.encoder,
+                        codes,
+                        factors,
+                        delta,
+                        vl);
 }
 
-template <typename CodeT>
-void quantize_data_full(raft::resources const& res,
-                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
-                        rotator_view<const float> rotator,
-                        std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-                        raft::device_vector_view<float, int64_t> rotated_centroid,
-                        size_t ex_bits,
-                        float const_scaling_factor,
-                        bool use_fast,
-                        raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-                        raft::device_matrix_view<float, int64_t, raft::row_major> factors,
-                        raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
-                        int coarse_samples,
-                        int fine_samples)
-{
-  prepare_residuals(res,
-                    data,
-                    rotator,
-                    centroid,
-                    rotated_centroid,
-                    residuals,
-                    /*require_rotated_c=*/true);
-  quantize_full_on_residuals(raft::resource::get_cuda_stream(res).get(),
-                             raft::make_const_mdspan(residuals),
-                             raft::make_const_mdspan(rotated_centroid),
-                             ex_bits,
-                             const_scaling_factor,
-                             use_fast,
-                             codes,
-                             factors,
-                             coarse_samples,
-                             fine_samples);
-}
+template void quantize_data<uint8_t>(raft::resources const&,
+                                     raft::device_matrix_view<const float, int64_t>,
+                                     quantizer_view<const float>,
+                                     raft::device_matrix_view<uint8_t, int64_t>,
+                                     std::optional<raft::device_matrix_view<float, int64_t>>,
+                                     raft::device_matrix_view<float, int64_t>,
+                                     raft::device_vector_view<float, int64_t>,
+                                     float*,
+                                     float*);
 
-template void quantize_data<uint8_t>(
-  raft::resources const&,
-  raft::device_matrix_view<const float, int64_t, raft::row_major>,
-  rotator_view<const float>,
-  std::optional<raft::device_vector_view<const float, int64_t>>,
-  raft::device_vector_view<float, int64_t>,
-  size_t,
-  float,
-  bool,
-  raft::device_matrix_view<uint8_t, int64_t, raft::row_major>,
-  raft::device_vector_view<float, int64_t>,
-  raft::device_vector_view<float, int64_t>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  int,
-  int,
-  int);
-
-template void quantize_data<uint16_t>(
-  raft::resources const&,
-  raft::device_matrix_view<const float, int64_t, raft::row_major>,
-  rotator_view<const float>,
-  std::optional<raft::device_vector_view<const float, int64_t>>,
-  raft::device_vector_view<float, int64_t>,
-  size_t,
-  float,
-  bool,
-  raft::device_matrix_view<uint16_t, int64_t, raft::row_major>,
-  raft::device_vector_view<float, int64_t>,
-  raft::device_vector_view<float, int64_t>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  int,
-  int,
-  int);
-
-template void quantize_data_full<uint8_t>(
-  raft::resources const&,
-  raft::device_matrix_view<const float, int64_t, raft::row_major>,
-  rotator_view<const float>,
-  std::optional<raft::device_vector_view<const float, int64_t>>,
-  raft::device_vector_view<float, int64_t>,
-  size_t,
-  float,
-  bool,
-  raft::device_matrix_view<uint8_t, int64_t, raft::row_major>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  int,
-  int);
-
-template void quantize_data_full<uint16_t>(
-  raft::resources const&,
-  raft::device_matrix_view<const float, int64_t, raft::row_major>,
-  rotator_view<const float>,
-  std::optional<raft::device_vector_view<const float, int64_t>>,
-  raft::device_vector_view<float, int64_t>,
-  size_t,
-  float,
-  bool,
-  raft::device_matrix_view<uint16_t, int64_t, raft::row_major>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  raft::device_matrix_view<float, int64_t, raft::row_major>,
-  int,
-  int);
+template void quantize_data<uint16_t>(raft::resources const&,
+                                      raft::device_matrix_view<const float, int64_t>,
+                                      quantizer_view<const float>,
+                                      raft::device_matrix_view<uint16_t, int64_t>,
+                                      std::optional<raft::device_matrix_view<float, int64_t>>,
+                                      raft::device_matrix_view<float, int64_t>,
+                                      raft::device_vector_view<float, int64_t>,
+                                      float*,
+                                      float*);
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail

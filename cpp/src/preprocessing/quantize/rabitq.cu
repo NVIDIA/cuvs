@@ -22,10 +22,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace cuvs::preprocessing::quantize::rabitq {
 
@@ -34,76 +36,11 @@ namespace {
 /** Largest `ex_bits` the detail layer's tight-start table covers. */
 constexpr uint32_t kMaxExBits = 8;
 
-/** Number of per-vector factors in the full-factor output mode. */
+/** Number of per-vector distance factors. */
 constexpr int64_t kNumFactors = 3;
 
-void check_params(params const& p)
-{
-  RAFT_EXPECTS(p.ex_bits <= kMaxExBits, "rabitq: params.ex_bits must be in [0, 8]");
-  RAFT_EXPECTS(p.coarse_samples >= 1 && p.fine_samples >= 1,
-               "rabitq: params.coarse_samples and params.fine_samples must be >= 1");
-}
-
-void check_rotator(rabitq::rotator<float> const& rot)
-{
-  rotation::detail::check_rotator(rot.view());
-}
-
-void check_encoder(rabitq::encoder const& q)
-{
-  RAFT_EXPECTS(q.dim > 0, "rabitq: encoder is not initialized (dim == 0); use make_encoder()");
-  RAFT_EXPECTS(q.padded_dim == rotation::detail::padded_dim(q.dim),
-               "rabitq: encoder.padded_dim is inconsistent with encoder.dim");
-  check_params(q.params_quantizer);
-}
-
-/** The encoder and the rotator must agree on the padded working dimension. */
-void check_peers(rabitq::encoder const& q, rabitq::rotator<float> const& rot)
-{
-  check_encoder(q);
-  check_rotator(rot);
-  RAFT_EXPECTS(rot.padded_dim == q.padded_dim,
-               "rabitq: rotator.padded_dim must match encoder.padded_dim");
-}
-
-/** One code element per padded dimension, each holding an `ex_bits + 1` bit value. */
-template <typename CodeT>
-void check_codes(rabitq::encoder const& q,
-                 int64_t n_rows,
-                 raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes)
-{
-  constexpr uint32_t kCodeBits = sizeof(CodeT) * 8;
-  RAFT_EXPECTS(q.params_quantizer.ex_bits + 1 <= kCodeBits,
-               "rabitq: the code element type is too narrow for ex_bits + 1 bits");
-  RAFT_EXPECTS(codes.extent(0) == n_rows, "rabitq: codes.extent(0) must match the row count");
-  RAFT_EXPECTS(codes.extent(1) == q.padded_dim,
-               "rabitq: codes.extent(1) must equal encoder.padded_dim");
-}
-
-void check_rows(int64_t n_rows)
-{
-  RAFT_EXPECTS(n_rows >= 0 && n_rows <= static_cast<int64_t>(std::numeric_limits<int>::max()),
-               "rabitq: the number of rows passed in a single call must fit in a 32-bit int; "
-               "process larger datasets in batches");
-}
-
-void check_delta_vl(int64_t n_rows,
-                    raft::device_vector_view<float, int64_t> delta,
-                    raft::device_vector_view<float, int64_t> vl)
-{
-  RAFT_EXPECTS(delta.extent(0) == n_rows && vl.extent(0) == n_rows,
-               "rabitq: delta and vl must hold one element per row");
-}
-
-void check_factors(int64_t n_rows,
-                   raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  RAFT_EXPECTS(factors.extent(0) == n_rows && factors.extent(1) == kNumFactors,
-               "rabitq: factors must be a n_rows x 3 matrix");
-}
-
 /**
- * Calculate the number of rows per internal transform() batch.
+ * Calculate the number of rows per internal quantize() batch.
  *
  * Rotation, centroid subtraction and quantization sweep the batch's
  * `batch x padded_dim` residual scratch. Keeping it within a fraction of L2
@@ -113,11 +50,11 @@ void check_factors(int64_t n_rows,
  * the free workspace, leaving room for the rotated centroid and fragmentation.
  * Host input adds `staging_row_bytes` per row for the input staging buffers.
  */
-[[nodiscard]] auto get_transform_batch_size(raft::resources const& res,
-                                            rabitq::encoder const& q,
-                                            rabitq::rotator<float> const& rot,
-                                            int64_t n_rows,
-                                            size_t staging_row_bytes) -> int64_t
+[[nodiscard]] auto get_quantize_batch_size(raft::resources const& res,
+                                           rabitq::encoder const& q,
+                                           rabitq::rotator_view<const float> rot,
+                                           int64_t n_rows,
+                                           size_t staging_row_bytes) -> int64_t
 {
   constexpr int64_t kMinL2Rows        = 2048;
   constexpr int64_t kMaxL2Rows        = 65536;
@@ -198,8 +135,15 @@ void for_each_batch(raft::resources const& res,
       prefetch);
     batches.prefetch_next_batch();
     for (auto const& b : batches) {
-      quantize_batch(b.data(), static_cast<int64_t>(b.offset()), static_cast<int64_t>(b.size()));
-      batches.prefetch_next_batch();
+      try {
+        quantize_batch(b.data(), static_cast<int64_t>(b.offset()), static_cast<int64_t>(b.size()));
+        batches.prefetch_next_batch();
+      } catch (...) {
+        // Staging buffers are freed on copy_stream. Finish outstanding readers
+        // before unwinding, without replacing the original exception.
+        if (prefetch) { (void)cudaStreamSynchronize(raft::resource::get_cuda_stream(res).get()); }
+        throw;
+      }
       // The last prefetch_next_batch() returns without waiting for res's stream,
       // and the buffers are freed on the pool stream: wait for the kernels still
       // reading them, as IVF-SQ's extend does.
@@ -208,217 +152,58 @@ void for_each_batch(raft::resources const& res,
   }
 }
 
-template <typename CodeT, typename Accessor>
-void transform_impl(raft::resources const& res,
-                    rabitq::encoder const& q,
-                    rabitq::rotator<float> const& rot,
-                    dataset_view<Accessor> dataset,
-                    std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-                    raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-                    raft::device_vector_view<float, int64_t> delta,
-                    raft::device_vector_view<float, int64_t> vl)
+void check_params(params const& p)
 {
-  const int64_t n_rows = dataset.extent(0);
-  check_peers(q, rot);
-  RAFT_EXPECTS(dataset.extent(1) == q.dim,
-               "rabitq::transform: dataset.extent(1) must equal encoder.dim");
-  check_codes(q, n_rows, codes);
-  check_delta_vl(n_rows, delta, vl);
-  if (centroid.has_value()) {
-    RAFT_EXPECTS(centroid->extent(0) == q.dim,
-                 "rabitq::transform: centroid must hold encoder.dim elements");
-  }
-  if (n_rows == 0) { return; }
-
-  auto workspace = raft::resource::get_workspace_resource_ref(res);
-  const int64_t batch =
-    get_transform_batch_size(res, q, rot, n_rows, staging_row_bytes<Accessor>(res, q.dim));
-  auto residuals = raft::make_device_mdarray<float, int64_t>(
-    res, workspace, raft::make_extents<int64_t>(batch, q.padded_dim));
-  auto rotated_centroid = raft::make_device_mdarray<float, int64_t>(
-    res, workspace, raft::make_extents<int64_t>(centroid.has_value() ? q.padded_dim : 0));
-
-  // Rows are quantized independently, so batching only bounds the scratch.
-  for_each_batch(res, dataset, batch, [&](const float* rows, int64_t r0, int64_t n) {
-    detail::quantize_data(
-      res,
-      raft::make_device_matrix_view<const float, int64_t>(rows, n, q.dim),
-      rot.view(),
-      centroid,
-      rotated_centroid.view(),
-      static_cast<size_t>(q.params_quantizer.ex_bits),
-      q.const_scaling_factor,
-      q.params_quantizer.use_fast,
-      raft::make_device_matrix_view<CodeT, int64_t>(
-        codes.data_handle() + r0 * q.padded_dim, n, q.padded_dim),
-      raft::make_device_vector_view<float, int64_t>(delta.data_handle() + r0, n),
-      raft::make_device_vector_view<float, int64_t>(vl.data_handle() + r0, n),
-      raft::make_device_matrix_view<float, int64_t>(residuals.data_handle(), n, q.padded_dim),
-      static_cast<int>(q.params_quantizer.delta_mode),
-      static_cast<int>(q.params_quantizer.coarse_samples),
-      static_cast<int>(q.params_quantizer.fine_samples));
-  });
+  RAFT_EXPECTS(p.ex_bits <= kMaxExBits, "rabitq: ex_bits must be in [0, 8]");
+  RAFT_EXPECTS(p.rotator == rotator_kind::matmul || p.rotator == rotator_kind::fht_kac,
+               "rabitq: unsupported rotator kind");
+  RAFT_EXPECTS(p.delta_mode == delta_kind::reconstruction || p.delta_mode == delta_kind::unbiased ||
+                 p.delta_mode == delta_kind::plain,
+               "rabitq: unsupported delta rule");
+  RAFT_EXPECTS(p.coarse_samples >= 1 && p.fine_samples >= 1 &&
+                 p.coarse_samples <= std::numeric_limits<int>::max() &&
+                 p.fine_samples <= std::numeric_limits<int>::max(),
+               "rabitq: rescale sample counts must be positive and fit in int");
 }
 
-template <typename CodeT, typename Accessor>
-void transform_full_impl(raft::resources const& res,
-                         rabitq::encoder const& q,
-                         rabitq::rotator<float> const& rot,
-                         dataset_view<Accessor> dataset,
-                         std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-                         raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-                         raft::device_matrix_view<float, int64_t, raft::row_major> factors)
+void check_state(quantizer_view<const float> state)
 {
-  const int64_t n_rows = dataset.extent(0);
-  check_peers(q, rot);
-  RAFT_EXPECTS(dataset.extent(1) == q.dim,
-               "rabitq::transform: dataset.extent(1) must equal encoder.dim");
-  check_codes(q, n_rows, codes);
-  check_factors(n_rows, factors);
-  if (centroid.has_value()) {
-    RAFT_EXPECTS(centroid->extent(0) == q.dim,
-                 "rabitq::transform: centroid must hold encoder.dim elements");
-  }
-  if (n_rows == 0) { return; }
-
-  auto workspace = raft::resource::get_workspace_resource_ref(res);
-  const int64_t batch =
-    get_transform_batch_size(res, q, rot, n_rows, staging_row_bytes<Accessor>(res, q.dim));
-  auto residuals = raft::make_device_mdarray<float, int64_t>(
-    res, workspace, raft::make_extents<int64_t>(batch, q.padded_dim));
-  // The full-factor formula always reads the rotated centroid; the detail layer
-  // zero-fills this buffer when no centroid is given.
-  auto rotated_centroid = raft::make_device_mdarray<float, int64_t>(
-    res, workspace, raft::make_extents<int64_t>(q.padded_dim));
-
-  // Rows are quantized independently, so batching only bounds the scratch.
-  for_each_batch(res, dataset, batch, [&](const float* rows, int64_t r0, int64_t n) {
-    detail::quantize_data_full(
-      res,
-      raft::make_device_matrix_view<const float, int64_t>(rows, n, q.dim),
-      rot.view(),
-      centroid,
-      rotated_centroid.view(),
-      static_cast<size_t>(q.params_quantizer.ex_bits),
-      q.const_scaling_factor,
-      q.params_quantizer.use_fast,
-      raft::make_device_matrix_view<CodeT, int64_t>(
-        codes.data_handle() + r0 * q.padded_dim, n, q.padded_dim),
-      raft::make_device_matrix_view<float, int64_t>(
-        factors.data_handle() + r0 * kNumFactors, n, kNumFactors),
-      raft::make_device_matrix_view<float, int64_t>(residuals.data_handle(), n, q.padded_dim),
-      static_cast<int>(q.params_quantizer.coarse_samples),
-      static_cast<int>(q.params_quantizer.fine_samples));
-  });
-}
-
-template <typename CodeT>
-void transform_residuals_impl(
-  raft::resources const& res,
-  rabitq::encoder const& q,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-  raft::device_vector_view<float, int64_t> delta,
-  raft::device_vector_view<float, int64_t> vl)
-{
-  const int64_t n_rows = residuals.extent(0);
-  check_encoder(q);
-  check_rows(n_rows);
-  RAFT_EXPECTS(residuals.extent(1) == q.padded_dim,
-               "rabitq::transform_residuals: residuals.extent(1) must equal encoder.padded_dim");
-  check_codes(q, n_rows, codes);
-  check_delta_vl(n_rows, delta, vl);
-  if (n_rows == 0) { return; }
-
-  detail::quantize_fused_on_residuals(raft::resource::get_cuda_stream(res).get(),
-                                      residuals,
-                                      static_cast<size_t>(q.params_quantizer.ex_bits),
-                                      q.const_scaling_factor,
-                                      q.params_quantizer.use_fast,
-                                      codes,
-                                      delta,
-                                      vl,
-                                      static_cast<int>(q.params_quantizer.delta_mode),
-                                      static_cast<int>(q.params_quantizer.coarse_samples),
-                                      static_cast<int>(q.params_quantizer.fine_samples));
-}
-
-template <typename CodeT>
-void transform_residuals_full_impl(
-  raft::resources const& res,
-  rabitq::encoder const& q,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  std::optional<raft::device_vector_view<const float, int64_t>> rotated_centroid,
-  raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
-  raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  const int64_t n_rows = residuals.extent(0);
-  check_encoder(q);
-  check_rows(n_rows);
-  RAFT_EXPECTS(residuals.extent(1) == q.padded_dim,
-               "rabitq::transform_residuals: residuals.extent(1) must equal encoder.padded_dim");
-  check_codes(q, n_rows, codes);
-  check_factors(n_rows, factors);
-  if (rotated_centroid.has_value()) {
+  check_params(state.encoder.params_quantizer);
+  rotation::detail::check_rotator(state.rotator);
+  RAFT_EXPECTS(state.encoder.dim > 0 && state.encoder.dim <= std::numeric_limits<int>::max() - 31,
+               "rabitq: logical dimension must be positive and permit padding in int");
+  RAFT_EXPECTS(state.encoder.padded_dim == rotation::detail::padded_dim(state.encoder.dim) &&
+                 state.rotator.padded_dim == state.encoder.padded_dim,
+               "rabitq: encoder and rotator dimensions must match");
+  if (state.encoder.params_quantizer.use_fast) {
     RAFT_EXPECTS(
-      rotated_centroid->extent(0) == q.padded_dim,
-      "rabitq::transform_residuals: rotated_centroid must hold encoder.padded_dim elements");
+      std::isfinite(state.encoder.const_scaling_factor) && state.encoder.const_scaling_factor > 0,
+      "rabitq: fast scaling factor must be positive and finite");
   }
-  if (n_rows == 0) { return; }
-
-  auto stream    = raft::resource::get_cuda_stream(res);
-  auto workspace = raft::resource::get_workspace_resource_ref(res);
-  // The kernel always reads a centroid; stand in with zeros when there is none.
-  auto zero_centroid = raft::make_device_mdarray<float, int64_t>(
-    res, workspace, raft::make_extents<int64_t>(rotated_centroid.has_value() ? 0 : q.padded_dim));
-  const float* d_centroid = nullptr;
-  if (rotated_centroid.has_value()) {
-    d_centroid = rotated_centroid->data_handle();
-  } else {
-    RAFT_CUDA_TRY(cudaMemsetAsync(zero_centroid.data_handle(),
-                                  0,
-                                  static_cast<size_t>(q.padded_dim) * sizeof(float),
-                                  stream.get()));
-    d_centroid = zero_centroid.data_handle();
+  if (state.centroid) {
+    RAFT_EXPECTS(state.centroid->extent(0) == state.encoder.dim,
+                 "rabitq: centroid must have the original logical dimension");
   }
-
-  detail::quantize_full_on_residuals(
-    stream.get(),
-    residuals,
-    raft::make_device_vector_view<const float, int64_t>(d_centroid, q.padded_dim),
-    static_cast<size_t>(q.params_quantizer.ex_bits),
-    q.const_scaling_factor,
-    q.params_quantizer.use_fast,
-    codes,
-    factors,
-    static_cast<int>(q.params_quantizer.coarse_samples),
-    static_cast<int>(q.params_quantizer.fine_samples));
 }
 
 }  // namespace
 
-template <typename T>
-auto make_rotator(raft::resources const& res, params const& params, int64_t dim) -> rotator<T>
-{
-  check_params(params);
-  return rotation::make_rotator(res, dim, params.rotator, params.seed);
-}
-
-template CUVS_EXPORT auto make_rotator<float>(raft::resources const&, params const&, int64_t)
-  -> rotator<float>;
+namespace detail {
 
 // RaBitQ needs no training data: `res` only supplies the stream, the workspace
 // memory resource and the device properties used by the scaling-factor
 // estimator below (and is unused when `params.use_fast` is false).
 encoder make_encoder(raft::resources const& res, params const& params, int64_t dim)
 {
-  RAFT_EXPECTS(dim > 0, "rabitq::make_encoder: dim must be positive");
+  RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
+               "rabitq::make_encoder: dim must be positive");
   check_params(params);
 
   encoder q;
   q.params_quantizer = params;
   q.dim              = dim;
   q.padded_dim       = rotation::detail::padded_dim(dim);
+  RAFT_EXPECTS(q.padded_dim < 65536, "rabitq: padded rotation width must be below 65536");
   // RaBitQ is data-oblivious: the only thing to "learn" is the shared scaling
   // factor of the fast path, and it is estimated from random probe vectors.
   if (params.use_fast) {
@@ -433,158 +218,375 @@ encoder make_encoder(raft::resources const& res, params const& params, int64_t d
   return q;
 }
 
-template <typename T>
-auto make_quantizer(raft::resources const& res, params const& params, int64_t dim) -> quantizer<T>
+}  // namespace detail
+
+namespace {
+
+auto make_quantizer(raft::resources const& res, params const& params, int64_t dim)
+  -> quantizer<float>
 {
-  quantizer<T> q{res};
-  q.rotator = make_rotator<T>(res, params, dim);
-  q.encoder = make_encoder(res, params, dim);
+  quantizer<float> q{res};
+  q.rotator = rotation::make_rotator(res, dim, params.rotator, params.seed);
+  q.encoder = detail::make_encoder(res, params, dim);
   return q;
 }
 
-template CUVS_EXPORT auto make_quantizer<float>(raft::resources const&, params const&, int64_t)
-  -> quantizer<float>;
-
-void rotate(raft::resources const& res,
-            rotator<float> const& rotator,
-            raft::device_matrix_view<const float, int64_t, raft::row_major> in,
-            raft::device_matrix_view<float, int64_t, raft::row_major> out)
+// Copy supplied state rather than regenerating it: restored or modified state
+// need not be reproducible from the recorded seed. Outputs own their manifest.
+auto copy_quantizer(raft::resources const& res, quantizer_view<const float> source)
+  -> quantizer<float>
 {
-  rotation::rotate(res, rotator.view(), in, out);
+  check_state(source);
+  quantizer<float> result{res};
+  result.encoder            = source.encoder;
+  result.rotator.kind       = source.rotator.kind;
+  result.rotator.padded_dim = source.rotator.padded_dim;
+  auto stream               = raft::resource::get_cuda_stream(res);
+  if (source.rotator.kind == rotator_kind::matmul) {
+    auto const dim                 = source.rotator.padded_dim;
+    result.rotator.rotation_matrix = raft::make_device_matrix<float, int64_t>(res, dim, dim);
+    raft::copy(result.rotator.rotation_matrix.data_handle(),
+               source.rotator.rotation_matrix.data_handle(),
+               dim * dim,
+               stream);
+  } else {
+    auto const size          = source.rotator.flip_bits.size();
+    result.rotator.flip_bits = raft::make_device_vector<uint8_t, int64_t>(res, size);
+    raft::copy(
+      result.rotator.flip_bits.data_handle(), source.rotator.flip_bits.data_handle(), size, stream);
+  }
+  return result;
 }
 
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-               raft::device_vector_view<float, int64_t> delta,
-               raft::device_vector_view<float, int64_t> vl)
+template <typename CodeT, typename Accessor>
+void check_request(params const& p,
+                   int64_t dim,
+                   dataset_view<Accessor> input,
+                   factor_mode mode,
+                   std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                   bool residual_input = false)
 {
-  transform_impl(res, encoder, rotator, dataset, centroid, codes, delta, vl);
+  check_params(p);
+  RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
+               "rabitq: logical dimension must be positive and permit padding in int");
+  const auto padded = rotation::detail::padded_dim(dim);
+  RAFT_EXPECTS(padded < 65536, "rabitq: padded rotation width must be below 65536");
+  RAFT_EXPECTS(mode == factor_mode::distance || mode == factor_mode::reconstruction ||
+                 mode == factor_mode::distance_and_reconstruction,
+               "rabitq::quantize: unsupported factor mode");
+  RAFT_EXPECTS(p.ex_bits + 1 <= sizeof(CodeT) * 8,
+               "rabitq::quantize: code element type is too narrow");
+  const auto rows = input.extent(0);
+  RAFT_EXPECTS(rows >= 0 && input.extent(1) == (residual_input ? padded : dim),
+               "rabitq::quantize: input dimensions do not match the encoder");
+  RAFT_EXPECTS(!centroid || centroid->extent(0) == dim,
+               "rabitq: centroid must have the original logical dimension");
 }
 
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-               raft::device_vector_view<float, int64_t> delta,
-               raft::device_vector_view<float, int64_t> vl)
+template <typename CodeT, typename Accessor>
+auto quantize_impl(raft::resources const& res,
+                   quantizer<float> state,
+                   dataset_view<Accessor> input,
+                   factor_mode mode,
+                   std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                   bool residual_input = false)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
 {
-  transform_impl(res, encoder, rotator, dataset, centroid, codes, delta, vl);
+  static_assert(std::is_same_v<CodeT, uint8_t> || std::is_same_v<CodeT, uint16_t>);
+  quantizer_view<const float> supplied = state.view();
+  supplied.centroid                    = centroid;
+  check_state(supplied);
+  const auto rows = input.extent(0), dim = state.encoder.dim, padded = state.encoder.padded_dim;
+  bool distance       = mode != factor_mode::reconstruction;
+  bool reconstruction = mode != factor_mode::distance;
+  auto codes          = raft::make_device_matrix<CodeT, int64_t>(res, rows, padded);
+  std::optional<raft::device_matrix<float, int64_t>> factors;
+  std::optional<raft::device_vector<float, int64_t>> delta, vl;
+  if (distance) {
+    factors.emplace(raft::make_device_matrix<float, int64_t>(res, rows, kNumFactors));
+  }
+  if (reconstruction) {
+    delta.emplace(raft::make_device_vector<float, int64_t>(res, rows));
+    vl.emplace(raft::make_device_vector<float, int64_t>(res, rows));
+  }
+  auto stream = raft::resource::get_cuda_stream(res);
+  if (centroid) {
+    state.centroid.emplace(raft::make_device_vector<float, int64_t>(res, dim));
+    raft::copy(state.centroid->data_handle(), centroid->data_handle(), dim, stream);
+  }
+  detail::quantize_into<CodeT>(res,
+                               state.view(),
+                               input,
+                               {codes.view(),
+                                factors ? std::make_optional(factors->view()) : std::nullopt,
+                                delta ? std::make_optional(delta->view()) : std::nullopt,
+                                vl ? std::make_optional(vl->view()) : std::nullopt},
+                               residual_input);
+  return {{std::move(codes), std::move(factors), std::move(delta), std::move(vl)},
+          std::move(state)};
 }
 
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-               raft::device_vector_view<float, int64_t> delta,
-               raft::device_vector_view<float, int64_t> vl)
-{
-  transform_impl(res, encoder, rotator, dataset, centroid, codes, delta, vl);
-}
+}  // namespace
 
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-               raft::device_vector_view<float, int64_t> delta,
-               raft::device_vector_view<float, int64_t> vl)
-{
-  transform_impl(res, encoder, rotator, dataset, centroid, codes, delta, vl);
-}
+namespace detail {
 
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-               raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  transform_full_impl(res, encoder, rotator, dataset, centroid, codes, factors);
-}
-
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-               raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  transform_full_impl(res, encoder, rotator, dataset, centroid, codes, factors);
-}
-
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-               raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  transform_full_impl(res, encoder, rotator, dataset, centroid, codes, factors);
-}
-
-void transform(raft::resources const& res,
-               encoder const& encoder,
-               rotator<float> const& rotator,
-               raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
-               std::optional<raft::device_vector_view<const float, int64_t>> centroid,
-               raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-               raft::device_matrix_view<float, int64_t, raft::row_major> factors)
-{
-  transform_full_impl(res, encoder, rotator, dataset, centroid, codes, factors);
-}
-
-void transform_residuals(raft::resources const& res,
-                         encoder const& encoder,
-                         raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-                         raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-                         raft::device_vector_view<float, int64_t> delta,
-                         raft::device_vector_view<float, int64_t> vl)
-{
-  transform_residuals_impl(res, encoder, residuals, codes, delta, vl);
-}
-
-void transform_residuals(raft::resources const& res,
-                         encoder const& encoder,
-                         raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-                         raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-                         raft::device_vector_view<float, int64_t> delta,
-                         raft::device_vector_view<float, int64_t> vl)
-{
-  transform_residuals_impl(res, encoder, residuals, codes, delta, vl);
-}
-
-void transform_residuals(
+template <typename CodeT, typename Accessor>
+void quantize_into(
   raft::resources const& res,
-  encoder const& encoder,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  std::optional<raft::device_vector_view<const float, int64_t>> rotated_centroid,
-  raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-  raft::device_matrix_view<float, int64_t, raft::row_major> factors)
+  quantizer_view<const float> state,
+  dataset_view<Accessor> input,
+  typename cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>::data_view_type output,
+  bool residual_input,
+  std::optional<raft::device_vector_view<const float, int64_t>> rotated_centroid)
 {
-  transform_residuals_full_impl(res, encoder, residuals, rotated_centroid, codes, factors);
+  auto [codes, factors, delta, vl] = output;
+  auto mode = factors ? (delta ? factor_mode::distance_and_reconstruction : factor_mode::distance)
+                      : factor_mode::reconstruction;
+  check_request<CodeT>(
+    state.encoder.params_quantizer, state.encoder.dim, input, mode, state.centroid, residual_input);
+  const auto rows = input.extent(0), dim = state.encoder.dim, padded = state.encoder.padded_dim;
+  RAFT_EXPECTS(padded == rotation::detail::padded_dim(dim),
+               "rabitq: encoder padded dimension is invalid");
+  if (!residual_input || state.centroid) { check_state(state); }
+  RAFT_EXPECTS(
+    !state.encoder.params_quantizer.use_fast ||
+      (std::isfinite(state.encoder.const_scaling_factor) && state.encoder.const_scaling_factor > 0),
+    "rabitq: fast scaling factor must be positive and finite");
+  RAFT_EXPECTS(codes.extent(0) == rows && codes.extent(1) == padded,
+               "rabitq: codes must have shape n_rows x padded_dim");
+  RAFT_EXPECTS(!factors || (factors->extent(0) == rows && factors->extent(1) == kNumFactors),
+               "rabitq: factors must have shape n_rows x 3");
+  RAFT_EXPECTS(delta.has_value() == vl.has_value() && (factors || delta),
+               "rabitq: distance factors or both reconstruction factors are required");
+  RAFT_EXPECTS(!delta || (delta->extent(0) == rows && vl->extent(0) == rows),
+               "rabitq: reconstruction factors must have n_rows elements");
+  RAFT_EXPECTS(!rotated_centroid || (residual_input && rotated_centroid->extent(0) == padded),
+               "rabitq: rotated centroid must have padded_dim elements");
+  auto stream = raft::resource::get_cuda_stream(res);
+  if (rows != 0) {
+    auto workspace = raft::resource::get_workspace_resource_ref(res);
+    auto batch     = get_quantize_batch_size(
+      res, state.encoder, state.rotator, rows, staging_row_bytes<Accessor>(res, input.extent(1)));
+    auto scratch = raft::make_device_mdarray<float, int64_t>(
+      res, workspace, raft::make_extents<int64_t>(residual_input ? 0 : batch, padded));
+    auto rotated_c = raft::make_device_mdarray<float, int64_t>(
+      res,
+      workspace,
+      raft::make_extents<int64_t>(
+        factors.has_value() || (!residual_input && state.centroid) ? padded : 0));
+    if (residual_input && factors) {
+      if (rotated_centroid) {
+        raft::copy(rotated_c.data_handle(), rotated_centroid->data_handle(), padded, stream);
+      } else if (state.centroid) {
+        rabitq::rotate(
+          res,
+          state.rotator,
+          raft::make_device_matrix_view<const float, int64_t>(
+            state.centroid->data_handle(), 1, dim),
+          raft::make_device_matrix_view<float, int64_t>(rotated_c.data_handle(), 1, padded));
+      } else {
+        RAFT_CUDA_TRY(
+          cudaMemsetAsync(rotated_c.data_handle(), 0, padded * sizeof(float), stream.get()));
+      }
+    }
+    for_each_batch(res, input, batch, [&](const float* data, int64_t start, int64_t count) {
+      auto out = raft::make_device_matrix_view<CodeT, int64_t>(
+        codes.data_handle() + start * padded, count, padded);
+      std::optional<raft::device_matrix_view<float, int64_t>> f;
+      if (factors) {
+        f = raft::make_device_matrix_view<float, int64_t>(
+          factors->data_handle() + start * kNumFactors, count, kNumFactors);
+      }
+      float* d = delta ? delta->data_handle() + start : nullptr;
+      float* v = vl ? vl->data_handle() + start : nullptr;
+      if (residual_input) {
+        detail::quantize_on_residuals(
+          stream.get(),
+          raft::make_device_matrix_view<const float, int64_t>(data, count, padded),
+          raft::make_const_mdspan(rotated_c.view()),
+          state.encoder,
+          out,
+          f,
+          d,
+          v);
+      } else {
+        detail::quantize_data(
+          res,
+          raft::make_device_matrix_view<const float, int64_t>(data, count, dim),
+          state,
+          out,
+          f,
+          raft::make_device_matrix_view<float, int64_t>(scratch.data_handle(), count, padded),
+          rotated_c.view(),
+          d,
+          v);
+      }
+    });
+  }
 }
 
-void transform_residuals(
-  raft::resources const& res,
-  encoder const& encoder,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  std::optional<raft::device_vector_view<const float, int64_t>> rotated_centroid,
-  raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-  raft::device_matrix_view<float, int64_t, raft::row_major> factors)
+template CUVS_EXPORT void quantize_into<uint8_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::device_matrix_view<const float, int64_t>,
+  cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>::data_view_type,
+  bool,
+  std::optional<raft::device_vector_view<const float, int64_t>>);
+
+template CUVS_EXPORT void quantize_into<uint8_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::host_matrix_view<const float, int64_t>,
+  cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>::data_view_type,
+  bool,
+  std::optional<raft::device_vector_view<const float, int64_t>>);
+
+template CUVS_EXPORT void quantize_into<uint16_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::device_matrix_view<const float, int64_t>,
+  cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>::data_view_type,
+  bool,
+  std::optional<raft::device_vector_view<const float, int64_t>>);
+
+template CUVS_EXPORT void quantize_into<uint16_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::host_matrix_view<const float, int64_t>,
+  cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>::data_view_type,
+  bool,
+  std::optional<raft::device_vector_view<const float, int64_t>>);
+
+}  // namespace detail
+
+template <typename CodeT>
+auto quantize(raft::resources const& res,
+              params const& p,
+              raft::device_matrix_view<const float, int64_t> input,
+              factor_mode mode,
+              std::optional<raft::device_vector_view<const float, int64_t>> centroid)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
 {
-  transform_residuals_full_impl(res, encoder, residuals, rotated_centroid, codes, factors);
+  check_request<CodeT>(p, input.extent(1), input, mode, centroid);
+  return quantize_impl<CodeT>(res, make_quantizer(res, p, input.extent(1)), input, mode, centroid);
 }
+
+template CUVS_EXPORT auto quantize<uint8_t>(
+  raft::resources const&,
+  params const&,
+  raft::device_matrix_view<const float, int64_t>,
+  factor_mode,
+  std::optional<raft::device_vector_view<const float, int64_t>>)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>;
+
+template CUVS_EXPORT auto quantize<uint16_t>(
+  raft::resources const&,
+  params const&,
+  raft::device_matrix_view<const float, int64_t>,
+  factor_mode,
+  std::optional<raft::device_vector_view<const float, int64_t>>)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
+
+template <typename CodeT>
+auto quantize(raft::resources const& res,
+              quantizer_view<const float> state,
+              raft::device_matrix_view<const float, int64_t> input,
+              factor_mode mode) -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
+{
+  check_state(state);
+  check_request<CodeT>(
+    state.encoder.params_quantizer, state.encoder.dim, input, mode, state.centroid);
+  return quantize_impl<CodeT>(res, copy_quantizer(res, state), input, mode, state.centroid);
+}
+
+template CUVS_EXPORT auto quantize<uint8_t>(raft::resources const&,
+                                            quantizer_view<const float>,
+                                            raft::device_matrix_view<const float, int64_t>,
+                                            factor_mode)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>;
+
+template CUVS_EXPORT auto quantize<uint16_t>(raft::resources const&,
+                                             quantizer_view<const float>,
+                                             raft::device_matrix_view<const float, int64_t>,
+                                             factor_mode)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
+
+template <typename CodeT>
+auto quantize(raft::resources const& res,
+              params const& p,
+              raft::host_matrix_view<const float, int64_t> input,
+              factor_mode mode,
+              std::optional<raft::device_vector_view<const float, int64_t>> centroid)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
+{
+  check_request<CodeT>(p, input.extent(1), input, mode, centroid);
+  return quantize_impl<CodeT>(res, make_quantizer(res, p, input.extent(1)), input, mode, centroid);
+}
+
+template CUVS_EXPORT auto quantize<uint8_t>(
+  raft::resources const&,
+  params const&,
+  raft::host_matrix_view<const float, int64_t>,
+  factor_mode,
+  std::optional<raft::device_vector_view<const float, int64_t>>)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>;
+
+template CUVS_EXPORT auto quantize<uint16_t>(
+  raft::resources const&,
+  params const&,
+  raft::host_matrix_view<const float, int64_t>,
+  factor_mode,
+  std::optional<raft::device_vector_view<const float, int64_t>>)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
+
+template <typename CodeT>
+auto quantize(raft::resources const& res,
+              quantizer_view<const float> state,
+              raft::host_matrix_view<const float, int64_t> input,
+              factor_mode mode) -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
+{
+  check_state(state);
+  check_request<CodeT>(
+    state.encoder.params_quantizer, state.encoder.dim, input, mode, state.centroid);
+  return quantize_impl<CodeT>(res, copy_quantizer(res, state), input, mode, state.centroid);
+}
+
+template CUVS_EXPORT auto quantize<uint8_t>(raft::resources const&,
+                                            quantizer_view<const float>,
+                                            raft::host_matrix_view<const float, int64_t>,
+                                            factor_mode)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>;
+
+template CUVS_EXPORT auto quantize<uint16_t>(raft::resources const&,
+                                             quantizer_view<const float>,
+                                             raft::host_matrix_view<const float, int64_t>,
+                                             factor_mode)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
+
+template <typename CodeT>
+auto quantize_residuals(raft::resources const& res,
+                        quantizer_view<const float> state,
+                        raft::device_matrix_view<const float, int64_t> residuals,
+                        factor_mode mode)
+  -> cuvs::device_rabitq_dataset<float, int64_t, float, CodeT>
+{
+  check_state(state);
+  check_request<CodeT>(
+    state.encoder.params_quantizer, state.encoder.dim, residuals, mode, state.centroid, true);
+  return quantize_impl<CodeT>(
+    res, copy_quantizer(res, state), residuals, mode, state.centroid, true);
+}
+
+template CUVS_EXPORT auto quantize_residuals<uint8_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::device_matrix_view<const float, int64_t>,
+  factor_mode) -> cuvs::device_rabitq_dataset<float, int64_t, float, uint8_t>;
+
+template CUVS_EXPORT auto quantize_residuals<uint16_t>(
+  raft::resources const&,
+  quantizer_view<const float>,
+  raft::device_matrix_view<const float, int64_t>,
+  factor_mode) -> cuvs::device_rabitq_dataset<float, int64_t, float, uint16_t>;
 
 }  // namespace cuvs::preprocessing::quantize::rabitq

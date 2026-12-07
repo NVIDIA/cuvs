@@ -5,18 +5,15 @@
 
 #include "../test_utils.cuh"
 
-#include <cuvs/core/dataset/rabitq.hpp>
 #include <cuvs/preprocessing/quantize/rabitq.hpp>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/mdspan.hpp>
-#include <raft/core/operators.hpp>
 #include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/matrix/linewise_op.cuh>
 #include <raft/util/itertools.hpp>
 
 #include <rmm/cuda_stream_pool.hpp>
@@ -32,19 +29,6 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-
-/*
- * RaBitQ is lossy and exposes no inverse_transform, so nothing below checks a
- * round trip. What is checked instead:
- *   - the shape / consistency contract of the three factories, and that the
- *     rotator state is non-degenerate and reproducible from `params::seed`;
- *   - that transform() emits in-range, not-all-zero codes and finite factors;
- *   - that transform() is deterministic, from device and from host input;
- *   - that transform() agrees with rotate() + transform_residuals() whenever no
- *     zero padding is involved (dim % 32 == 0), and for fht_kac also across its
- *     internal row batches, from device and from host input (a matmul GEMM's
- *     last bits depend on its batch size).
- */
 
 namespace cuvs::preprocessing::quantize::rabitq {
 
@@ -118,7 +102,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   }
 
   /** The two peers must agree on the documented padding rule. */
-  void verify_shape(rotator<float> const& rot, encoder const& quant)
+  void verify_shape(rotator_view<const float> rot, encoder const& quant)
   {
     const int64_t padded = expected_padded_dim(ps_.dim);
     ASSERT_EQ(quant.dim, ps_.dim);
@@ -139,7 +123,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   }
 
   /** The dense rotation matrix must be padded_dim x padded_dim and orthonormal. */
-  void verify_matmul_state(rotator<float> const& rot)
+  void verify_matmul_state(rotator_view<const float> rot)
   {
     const int64_t padded = rot.padded_dim;
     ASSERT_EQ(rot.rotation_matrix.extent(0), padded);
@@ -164,7 +148,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   }
 
   /** The packed Kac's-walk sign bits must have the documented size and be mixed. */
-  void verify_fht_kac_state(rotator<float> const& rot)
+  void verify_fht_kac_state(rotator_view<const float> rot)
   {
     const int64_t n_bytes = expected_flip_bytes(rot.padded_dim);
     ASSERT_EQ(rot.flip_bits.extent(0), n_bytes);
@@ -184,7 +168,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     ASSERT_LT(n_set_bits, static_cast<size_t>(n_bytes) * 8);
   }
 
-  void verify_state(rotator<float> const& rot)
+  void verify_state(rotator_view<const float> rot)
   {
     if (ps_.rotator_type == rotator_kind::matmul) {
       verify_matmul_state(rot);
@@ -248,219 +232,200 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   // -------------------------------------------------------------------------
   void testInit()
   {
-    const auto p = make_params();
-
-    auto pipe = make_quantizer(handle_, p, ps_.dim);
-    verify_shape(pipe.rotator, pipe.encoder);
-    verify_state(pipe.rotator);
-
-    // The peers built on their own must be interchangeable with the quantizer's.
-    auto rot   = make_rotator(handle_, p, ps_.dim);
-    auto quant = make_encoder(handle_, p, ps_.dim);
-    verify_shape(rot, quant);
-    verify_state(rot);
-    ASSERT_EQ(rot.padded_dim, pipe.encoder.padded_dim);
-    ASSERT_NEAR(quant.const_scaling_factor,
-                pipe.encoder.const_scaling_factor,
-                1e-6f * std::fabs(pipe.encoder.const_scaling_factor) + 1e-20f);
-    if (ps_.rotator_type == rotator_kind::matmul) {
-      const size_t n = static_cast<size_t>(rot.padded_dim) * static_cast<size_t>(rot.padded_dim);
-      ASSERT_TRUE(devArrMatch(pipe.rotator.rotation_matrix.data_handle(),
-                              rot.rotation_matrix.data_handle(),
-                              n,
+    auto p = make_params();
+    auto empty =
+      raft::make_device_matrix_view<const float, int64_t>(dataset_.data_handle(), 0, ps_.dim);
+    auto first  = quantize<CodeT>(handle_, p, empty);
+    auto second = quantize<CodeT>(handle_, p, empty);
+    auto a      = first.const_manifest_view();
+    auto b      = second.const_manifest_view();
+    verify_shape(a.rotator, a.encoder);
+    verify_state(a.rotator);
+    ASSERT_EQ(a.encoder.const_scaling_factor, b.encoder.const_scaling_factor);
+    ASSERT_FALSE(a.centroid.has_value());
+    if (p.rotator == rotator_kind::matmul) {
+      ASSERT_TRUE(devArrMatch(a.rotator.rotation_matrix.data_handle(),
+                              b.rotator.rotation_matrix.data_handle(),
+                              a.rotator.rotation_matrix.size(),
                               cuvs::Compare<float>(),
                               stream_));
     } else {
-      ASSERT_TRUE(devArrMatch(pipe.rotator.flip_bits.data_handle(),
-                              rot.flip_bits.data_handle(),
-                              static_cast<size_t>(expected_flip_bytes(rot.padded_dim)),
+      ASSERT_TRUE(devArrMatch(a.rotator.flip_bits.data_handle(),
+                              b.rotator.flip_bits.data_handle(),
+                              a.rotator.flip_bits.size(),
                               cuvs::Compare<uint8_t>(),
                               stream_));
     }
-
-    // dim must be positive, and ex_bits must stay inside the tight-start table.
-    EXPECT_THROW(make_rotator(handle_, p, 0), raft::logic_error);
-    EXPECT_THROW(make_encoder(handle_, p, -1), raft::logic_error);
-    auto bad_params    = p;
-    bad_params.ex_bits = 9;
-    EXPECT_THROW(make_encoder(handle_, bad_params, ps_.dim), raft::logic_error);
+    p.ex_bits = 9;
+    EXPECT_THROW(quantize<CodeT>(handle_, p, empty), raft::logic_error);
   }
 
-  // -------------------------------------------------------------------------
-  // 3 + 4. the codes / factors are sane, and transform() is deterministic
-  // -------------------------------------------------------------------------
   void testTransform()
   {
-    const auto p     = make_params();
-    auto pipe        = make_quantizer(handle_, p, ps_.dim);
-    const int64_t pd = pipe.encoder.padded_dim;
-    const int64_t n  = ps_.rows;
-    const size_t len = static_cast<size_t>(n) * static_cast<size_t>(pd);
-    auto data        = raft::make_const_mdspan(dataset_.view());
-    // The same rows in host memory: the second call of each pair below reads them.
-    auto h_dataset = raft::make_host_matrix<float, int64_t>(n, ps_.dim);
-    raft::update_host(h_dataset.data_handle(), dataset_.data_handle(), dataset_.size(), stream_);
-    raft::resource::sync_stream(handle_, stream_);
-    auto h_data = raft::make_const_mdspan(h_dataset.view());
-
-    auto codes_a = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto codes_b = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto delta_a = raft::make_device_vector<float, int64_t>(handle_, n);
-    auto delta_b = raft::make_device_vector<float, int64_t>(handle_, n);
-    auto vl_a    = raft::make_device_vector<float, int64_t>(handle_, n);
-    auto vl_b    = raft::make_device_vector<float, int64_t>(handle_, n);
-
-    // --- (codes, delta, vl) output mode, no centroid ---
-    transform(handle_,
-              pipe.encoder,
-              pipe.rotator,
-              data,
-              std::nullopt,
-              codes_a.view(),
-              delta_a.view(),
-              vl_a.view());
-    transform(handle_,
-              pipe.encoder,
-              pipe.rotator,
-              h_data,
-              std::nullopt,
-              codes_b.view(),
-              delta_b.view(),
-              vl_b.view());
-    raft::resource::sync_stream(handle_, stream_);
-
-    auto h_codes_a = verify_codes(codes_a.data_handle(), len);
-    auto h_codes_b = verify_codes(codes_b.data_handle(), len);
-    verify_finite(delta_a.data_handle(), static_cast<size_t>(n), "delta", /* positive */ true);
-    verify_finite(vl_a.data_handle(), static_cast<size_t>(n), "vl");
-    verify_vl(delta_a.data_handle(), vl_a.data_handle(), n);
-
-    // determinism: the same quantizer on the same rows, read from device and from
-    // host memory -> identical output (one batch here, so for matmul too)
-    expect_same_codes(
-      h_codes_a, h_codes_b, "transform() (delta, vl) differs between device and host input");
-    ASSERT_TRUE(devArrMatch(delta_a.data_handle(),
-                            delta_b.data_handle(),
-                            static_cast<size_t>(n),
-                            cuvs::Compare<float>(),
-                            stream_));
-    ASSERT_TRUE(devArrMatch(vl_a.data_handle(),
-                            vl_b.data_handle(),
-                            static_cast<size_t>(n),
-                            cuvs::Compare<float>(),
-                            stream_));
-
-    // --- (codes, factors) output mode, with a centroid ---
-    auto ff_codes_a = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto ff_codes_b = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto factors_a  = raft::make_device_matrix<float, int64_t>(handle_, n, 3);
-    auto factors_b  = raft::make_device_matrix<float, int64_t>(handle_, n, 3);
-
-    auto centroid_view = raft::make_const_mdspan(centroid_.view());
-    std::optional<raft::device_vector_view<const float, int64_t>> centroid_opt(centroid_view);
-    transform(
-      handle_, pipe.encoder, pipe.rotator, data, centroid_opt, ff_codes_a.view(), factors_a.view());
-    transform(handle_,
-              pipe.encoder,
-              pipe.rotator,
-              h_data,
-              centroid_opt,
-              ff_codes_b.view(),
-              factors_b.view());
-    raft::resource::sync_stream(handle_, stream_);
-
-    auto h_ff_a = verify_codes(ff_codes_a.data_handle(), len);
-    auto h_ff_b = verify_codes(ff_codes_b.data_handle(), len);
-    verify_finite(factors_a.data_handle(), static_cast<size_t>(n) * 3, "factor");
-    {
-      // f_error is an error bound, so it can never be negative.
-      auto h_factors = to_host(factors_a.data_handle(), static_cast<size_t>(n) * 3);
-      size_t n_bad   = 0;
-      for (int64_t i = 0; i < n; ++i) {
-        if (!(h_factors[static_cast<size_t>(i) * 3 + 2] >= 0.0f)) { ++n_bad; }
+    auto p          = make_params();
+    const int64_t n = ps_.rows;
+    auto h_input    = raft::make_host_matrix<float, int64_t>(n, ps_.dim);
+    raft::copy(h_input.data_handle(), dataset_.data_handle(), dataset_.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    std::vector<CodeT> uncentered;
+    for (auto rule : {delta_kind::reconstruction, delta_kind::unbiased, delta_kind::plain}) {
+      p.delta_mode = rule;
+      for (bool center : {false, true}) {
+        std::optional<raft::device_vector_view<const float, int64_t>> c;
+        if (center) { c = raft::make_const_mdspan(centroid_.view()); }
+        auto device = quantize<CodeT>(handle_,
+                                      p,
+                                      raft::make_const_mdspan(dataset_.view()),
+                                      factor_mode::distance_and_reconstruction,
+                                      c);
+        auto host   = quantize<CodeT>(
+          handle_, p, raft::make_const_mdspan(h_input.view()), factor_mode::distance, c);
+        auto a = device.data_const_view();
+        auto b = host.data_const_view();
+        ASSERT_TRUE(a.delta.has_value());
+        ASSERT_TRUE(a.vl.has_value());
+        EXPECT_FALSE(b.delta.has_value());
+        EXPECT_FALSE(b.vl.has_value());
+        EXPECT_EQ(device.n_rows(), n);
+        EXPECT_EQ(device.dim(), ps_.dim);
+        ASSERT_TRUE(a.factors && a.delta && a.vl);
+        ASSERT_TRUE(b.factors.has_value());
+        auto codes = verify_codes(a.codes.data_handle(), a.codes.size());
+        expect_same_codes(
+          codes, to_host(b.codes.data_handle(), b.codes.size()), "host/device codes");
+        ASSERT_TRUE(devArrMatch(a.factors->data_handle(),
+                                b.factors->data_handle(),
+                                a.factors->size(),
+                                cuvs::Compare<float>(),
+                                stream_));
+        verify_finite(a.factors->data_handle(), a.factors->size(), "distance factors");
+        verify_finite(a.delta->data_handle(), n, "delta", true);
+        verify_vl(a.delta->data_handle(), a.vl->data_handle(), n);
+        auto reconstruction = quantize<CodeT>(
+          handle_, p, raft::make_const_mdspan(dataset_.view()), factor_mode::reconstruction, c);
+        auto reconstruction_data = reconstruction.data_const_view();
+        EXPECT_FALSE(reconstruction_data.factors.has_value());
+        ASSERT_TRUE(reconstruction_data.delta && reconstruction_data.vl);
+        EXPECT_TRUE(devArrMatch(a.codes.data_handle(),
+                                reconstruction_data.codes.data_handle(),
+                                a.codes.size(),
+                                cuvs::Compare<CodeT>(),
+                                stream_));
+        EXPECT_TRUE(devArrMatch(a.delta->data_handle(),
+                                reconstruction_data.delta->data_handle(),
+                                n,
+                                cuvs::Compare<float>(),
+                                stream_));
+        EXPECT_TRUE(devArrMatch(a.vl->data_handle(),
+                                reconstruction_data.vl->data_handle(),
+                                n,
+                                cuvs::Compare<float>(),
+                                stream_));
+        auto state = device.const_manifest_view();
+        EXPECT_EQ(state.centroid.has_value(), center);
+        if (center) {
+          ASSERT_TRUE(state.centroid.has_value());
+          EXPECT_NE(state.centroid->data_handle(), centroid_.data_handle());
+          ASSERT_TRUE(devArrMatch(state.centroid->data_handle(),
+                                  centroid_.data_handle(),
+                                  ps_.dim,
+                                  cuvs::Compare<float>(),
+                                  stream_));
+          EXPECT_NE(codes, uncentered);
+        } else {
+          uncentered = codes;
+        }
+        check_math(device, raft::make_const_mdspan(dataset_.view()));
       }
-      EXPECT_EQ(n_bad, 0u) << n_bad << " of " << n << " f_error factors are negative";
     }
-    expect_same_codes(
-      h_ff_a, h_ff_b, "transform() (factors) differs between device and host input");
-    ASSERT_TRUE(devArrMatch(factors_a.data_handle(),
-                            factors_b.data_handle(),
-                            static_cast<size_t>(n) * 3,
-                            cuvs::Compare<float>(),
-                            stream_));
-
-    // Codes are computed on residuals w.r.t. the centroid, so passing one must
-    // change the result.
-    {
-      size_t n_diff = 0;
-      for (size_t i = 0; i < len; ++i) {
-        if (h_codes_a[i] != h_ff_a[i]) { ++n_diff; }
-      }
-      EXPECT_GT(n_diff, 0u) << "subtracting a centroid did not change the codes";
-    }
-
-    if (ps_.dim % 32 == 0) { testResidualsMatchTransform(pipe, h_codes_a, delta_a, vl_a); }
   }
 
-  /**
-   * With no padding needed, transform() is exactly rotate() followed by
-   * transform_residuals() - same rotator, same launch shapes, same encoder
-   * kernel - so the two paths must agree.
-   */
-  void testResidualsMatchTransform(quantizer<float> const& pipe,
-                                   std::vector<CodeT> const& h_codes_ref,
-                                   raft::device_vector<float, int64_t> const& delta_ref,
-                                   raft::device_vector<float, int64_t> const& vl_ref)
+  template <typename DatasetT>
+  void check_math(DatasetT const& result, raft::device_matrix_view<const float, int64_t> input)
   {
-    const int64_t pd = pipe.encoder.padded_dim;
-    const int64_t n  = ps_.rows;
-    const size_t len = static_cast<size_t>(n) * static_cast<size_t>(pd);
-
-    auto residuals = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
-    rotate(handle_, pipe.rotator, raft::make_const_mdspan(dataset_.view()), residuals.view());
-    raft::resource::sync_stream(handle_, stream_);
-    auto residuals_view = raft::make_const_mdspan(residuals.view());
-
-    auto codes = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto delta = raft::make_device_vector<float, int64_t>(handle_, n);
-    auto vl    = raft::make_device_vector<float, int64_t>(handle_, n);
-    transform_residuals(
-      handle_, pipe.encoder, residuals_view, codes.view(), delta.view(), vl.view());
-    raft::resource::sync_stream(handle_, stream_);
-
-    auto h_codes = verify_codes(codes.data_handle(), len);
-    expect_same_codes(
-      h_codes_ref, h_codes, "transform() and rotate() + transform_residuals() disagree");
-    ASSERT_TRUE(devArrMatch(delta_ref.data_handle(),
-                            delta.data_handle(),
-                            static_cast<size_t>(n),
-                            cuvs::CompareApprox<float>(1e-6f),
-                            stream_));
-    ASSERT_TRUE(devArrMatch(vl_ref.data_handle(),
-                            vl.data_handle(),
-                            static_cast<size_t>(n),
-                            cuvs::CompareApprox<float>(1e-6f),
-                            stream_));
-
-    // The full-factor residual overload treats std::nullopt as a zero centroid,
-    // which is what the (delta, vl) call above used too.
-    auto ff_codes = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
-    auto factors  = raft::make_device_matrix<float, int64_t>(handle_, n, 3);
-    transform_residuals(
-      handle_, pipe.encoder, residuals_view, std::nullopt, ff_codes.view(), factors.view());
-    raft::resource::sync_stream(handle_, stream_);
-    auto h_ff_codes = verify_codes(ff_codes.data_handle(), len);
-    expect_same_codes(
-      h_codes_ref, h_ff_codes, "the (delta, vl) and (factors) output modes emit different codes");
-    verify_finite(factors.data_handle(), static_cast<size_t>(n) * 3, "residual factor");
-
-    // Wrong extents must be rejected rather than silently reinterpreted.
-    if (n > 1) {
-      auto short_delta = raft::make_device_vector<float, int64_t>(handle_, n - 1);
-      EXPECT_THROW(
-        transform_residuals(
-          handle_, pipe.encoder, residuals_view, codes.view(), short_delta.view(), vl.view()),
-        raft::logic_error);
+    auto state      = result.const_manifest_view();
+    auto data       = result.data_const_view();
+    const int64_t n = result.n_rows(), dim = state.encoder.padded_dim;
+    auto rotated   = raft::make_device_matrix<float, int64_t>(handle_, n, dim);
+    auto rotated_c = raft::make_device_matrix<float, int64_t>(handle_, 1, dim);
+    rotate(handle_, state.rotator, input, rotated.view());
+    std::vector<float> c(dim, 0.0f);
+    if (state.centroid) {
+      rotate(handle_,
+             state.rotator,
+             raft::make_device_matrix_view<const float, int64_t>(
+               state.centroid->data_handle(), 1, result.dim()),
+             rotated_c.view());
+      c = to_host(rotated_c.data_handle(), dim);
+    }
+    auto x     = to_host(rotated.data_handle(), rotated.size());
+    auto codes = to_host(data.codes.data_handle(), data.codes.size());
+    ASSERT_TRUE(data.factors && data.delta && data.vl);
+    auto factors    = to_host(data.factors->data_handle(), data.factors->size());
+    auto delta      = to_host(data.delta->data_handle(), n);
+    auto vl         = to_host(data.vl->data_handle(), n);
+    const double cb = -(double(1u << state.encoder.params_quantizer.ex_bits) - 0.5);
+    for (int64_t row = 0; row < n; ++row) {
+      double norm2 = 0, dot = 0, cent_dot = 0, code_norm2 = 0;
+      for (int64_t col = 0; col < dim; ++col) {
+        double residual = float(x[row * dim + col] - c[col]);
+        double level    = double(codes[row * dim + col]) + cb;
+        norm2 += residual * residual;
+        dot += residual * level;
+        cent_dot += c[col] * level;
+        code_norm2 += level * level;
+      }
+      double denom          = dot + 1e-30;
+      double expected_add   = norm2 + 2 * norm2 * cent_dot / denom;
+      double expected_scale = -2 * norm2 / denom;
+      double error =
+        2 * std::sqrt(norm2) * 1.9 *
+        std::sqrt(std::max(0.0, (norm2 * code_norm2 / (denom * denom) - 1) / (dim - 1)));
+      EXPECT_NEAR(factors[3 * row], expected_add, 3e-4 * std::abs(expected_add) + 2e-5);
+      EXPECT_NEAR(factors[3 * row + 1], expected_scale, 3e-4 * std::abs(expected_scale) + 2e-5);
+      EXPECT_NEAR(factors[3 * row + 2], error, 3e-4 * std::abs(error) + 1e-3);
+      double norm = std::sqrt(norm2), code_norm = std::sqrt(code_norm2);
+      double cos = dot / (norm * code_norm + 1e-30), ratio = norm / (code_norm + 1e-30);
+      double expected_delta = ratio * cos;
+      if (state.encoder.params_quantizer.delta_mode == delta_kind::unbiased)
+        expected_delta = ratio / (cos + 1e-30);
+      if (state.encoder.params_quantizer.delta_mode == delta_kind::plain) expected_delta = ratio;
+      EXPECT_NEAR(delta[row], expected_delta, 1e-5 * std::abs(expected_delta) + 1e-7);
+      EXPECT_NEAR(vl[row], expected_delta * cb, 1e-5 * std::abs(expected_delta * cb) + 1e-7);
+    }
+    for (int64_t row = 0; row < n; ++row) {
+      for (int64_t col = 0; col < dim; ++col) {
+        x[row * dim + col] -= c[col];
+      }
+    }
+    raft::copy(rotated.data_handle(), x.data(), x.size(), stream_);
+    for (auto mode : {factor_mode::distance,
+                      factor_mode::reconstruction,
+                      factor_mode::distance_and_reconstruction}) {
+      auto residual_output =
+        quantize_residuals<CodeT>(handle_, state, raft::make_const_mdspan(rotated.view()), mode);
+      auto out = residual_output.data_const_view();
+      EXPECT_EQ(out.factors.has_value(), mode != factor_mode::reconstruction);
+      EXPECT_EQ(out.delta.has_value(), mode != factor_mode::distance);
+      EXPECT_EQ(out.vl.has_value(), mode != factor_mode::distance);
+      EXPECT_TRUE(devArrMatch(out.codes.data_handle(),
+                              data.codes.data_handle(),
+                              out.codes.size(),
+                              cuvs::Compare<CodeT>(),
+                              stream_));
+      if (out.factors) {
+        EXPECT_TRUE(devArrMatch(out.factors->data_handle(),
+                                data.factors->data_handle(),
+                                out.factors->size(),
+                                cuvs::Compare<float>(),
+                                stream_));
+      }
+      if (out.delta) {
+        EXPECT_TRUE(devArrMatch(
+          out.delta->data_handle(), data.delta->data_handle(), n, cuvs::Compare<float>(), stream_));
+        EXPECT_TRUE(devArrMatch(
+          out.vl->data_handle(), data.vl->data_handle(), n, cuvs::Compare<float>(), stream_));
+      }
     }
   }
 
@@ -534,294 +499,341 @@ INSTANTIATE_TEST_CASE_P(RabitqQuantizationTest,
 // Checks that do not depend on the sweep
 // ---------------------------------------------------------------------------
 
-/** A code element type too narrow for `ex_bits + 1` bits must be rejected. */
 TEST(RabitqQuantizationBasicTest, CodeWidthValidation)
 {
   raft::resources handle;
-  constexpr int64_t kDim  = 128;
-  constexpr int64_t kRows = 8;
-
+  auto input = raft::make_device_matrix<float, int64_t>(handle, 0, 128);
   params p;
-  p.ex_bits = 8;  // 9 bits per code element
-  auto pipe = make_quantizer(handle, p, kDim);
-
-  const int64_t kPadded = pipe.encoder.padded_dim;
-
-  auto dataset = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
-  raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-
-  auto data  = raft::make_const_mdspan(dataset.view());
-  auto delta = raft::make_device_vector<float, int64_t>(handle, kRows);
-  auto vl    = raft::make_device_vector<float, int64_t>(handle, kRows);
-
-  auto narrow = raft::make_device_matrix<uint8_t, int64_t>(handle, kRows, kPadded);
-  EXPECT_THROW(transform(handle,
-                         pipe.encoder,
-                         pipe.rotator,
-                         data,
-                         std::nullopt,
-                         narrow.view(),
-                         delta.view(),
-                         vl.view()),
-               raft::logic_error);
-
-  auto wide = raft::make_device_matrix<uint16_t, int64_t>(handle, kRows, kPadded);
-  EXPECT_NO_THROW(transform(
-    handle, pipe.encoder, pipe.rotator, data, std::nullopt, wide.view(), delta.view(), vl.view()));
-  raft::resource::sync_stream(handle);
+  p.ex_bits = 8;
+  auto data = raft::make_const_mdspan(input.view());
+  EXPECT_THROW(quantize(handle, p, data), raft::logic_error);
+  EXPECT_NO_THROW(quantize<uint16_t>(handle, p, data));
 }
 
-/** A rotator and an encoder built for different dims are not peers. */
-TEST(RabitqQuantizationBasicTest, MismatchedPeers)
+TEST(RabitqQuantizationBasicTest, Validation)
 {
   raft::resources handle;
+  auto input = raft::make_device_matrix<float, int64_t>(handle, 0, 33);
+  auto data  = raft::make_const_mdspan(input.view());
   params p;
-  auto rot   = make_rotator(handle, p, 128);
-  auto quant = make_encoder(handle, p, 256);
-  ASSERT_NE(rot.padded_dim, quant.padded_dim);
-
-  auto dataset = raft::make_device_matrix<float, int64_t>(handle, 4, 256);
-  raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-  auto codes = raft::make_device_matrix<uint8_t, int64_t>(handle, 4, quant.padded_dim);
-  auto delta = raft::make_device_vector<float, int64_t>(handle, 4);
-  auto vl    = raft::make_device_vector<float, int64_t>(handle, 4);
-  EXPECT_THROW(transform(handle,
-                         quant,
-                         rot,
-                         raft::make_const_mdspan(dataset.view()),
-                         std::nullopt,
-                         codes.view(),
-                         delta.view(),
-                         vl.view()),
+  p.use_fast = false;
+  EXPECT_THROW(quantize(handle, p, data, static_cast<factor_mode>(99)), raft::logic_error);
+  auto c = raft::make_device_vector<float, int64_t>(handle, 32);
+  EXPECT_THROW(quantize(handle,
+                        p,
+                        data,
+                        factor_mode::distance,
+                        std::make_optional(raft::make_const_mdspan(c.view()))),
                raft::logic_error);
-}
-
-/** An empty batch is a no-op, not a zero-sized kernel launch. */
-TEST(RabitqQuantizationBasicTest, EmptyInput)
-{
-  raft::resources handle;
-  constexpr int64_t kDim = 64;
-  params p;
-  auto pipe = make_quantizer(handle, p, kDim);
-
-  auto dataset = raft::make_device_matrix<float, int64_t>(handle, 0, kDim);
-  auto codes   = raft::make_device_matrix<uint8_t, int64_t>(handle, 0, pipe.encoder.padded_dim);
-  auto delta   = raft::make_device_vector<float, int64_t>(handle, 0);
-  auto vl      = raft::make_device_vector<float, int64_t>(handle, 0);
-  EXPECT_NO_THROW(transform(handle,
-                            pipe.encoder,
-                            pipe.rotator,
-                            raft::make_const_mdspan(dataset.view()),
-                            std::nullopt,
-                            codes.view(),
-                            delta.view(),
-                            vl.view()));
-  auto h_dataset = raft::make_host_matrix<float, int64_t>(0, kDim);
-  EXPECT_NO_THROW(transform(handle,
-                            pipe.encoder,
-                            pipe.rotator,
-                            raft::make_const_mdspan(h_dataset.view()),
-                            std::nullopt,
-                            codes.view(),
-                            delta.view(),
-                            vl.view()));
-  raft::resource::sync_stream(handle);
-  auto unpadded = raft::make_device_matrix<float, int64_t>(handle, 0, kDim - 1);
-  auto rotated  = raft::make_device_matrix<float, int64_t>(handle, 0, kDim);
-  for (auto kind : {rotator_kind::matmul, rotator_kind::fht_kac}) {
-    p.rotator = kind;
-    auto rot  = make_rotator(handle, p, kDim);
-    EXPECT_NO_THROW(rotate(handle, rot, raft::make_const_mdspan(unpadded.view()), rotated.view()));
+  auto bad = raft::make_device_matrix_view<const float, int64_t>(input.data_handle(), 0, 0);
+  EXPECT_THROW(quantize(handle, p, bad), raft::logic_error);
+  auto too_wide = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 65505);
+  EXPECT_THROW(quantize(handle, p, too_wide), raft::logic_error);
+  p.coarse_samples = 0;
+  EXPECT_THROW(quantize(handle, p, data), raft::logic_error);
+  p.coarse_samples = 64;
+  auto initialized = quantize(handle, p, data);
+  auto state       = initialized.const_manifest_view();
+  EXPECT_THROW(quantize_residuals(handle, state, data), raft::logic_error);
+  auto residuals = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 64);
+  auto bad_state = state;
+  bad_state.encoder.padded_dim = 96;
+  EXPECT_THROW(quantize(handle, bad_state, data), raft::logic_error);
+  EXPECT_THROW(quantize_residuals(handle, bad_state, residuals), raft::logic_error);
+  bad_state          = state;
+  bad_state.centroid = raft::make_const_mdspan(c.view());
+  EXPECT_THROW(quantize(handle, bad_state, data), raft::logic_error);
+  bad_state                                   = state;
+  bad_state.encoder.const_scaling_factor      = std::numeric_limits<float>::quiet_NaN();
+  bad_state.encoder.params_quantizer.use_fast = true;
+  EXPECT_THROW(quantize(handle, bad_state, data), raft::logic_error);
+  for (auto mode : {factor_mode::distance,
+                    factor_mode::reconstruction,
+                    factor_mode::distance_and_reconstruction}) {
+    auto empty = quantize_residuals(handle, state, residuals, mode);
+    EXPECT_EQ(empty.n_rows(), 0);
+    EXPECT_EQ(empty.dim(), 33);
+    EXPECT_EQ(empty.data_const_view().factors.has_value(), mode != factor_mode::reconstruction);
+    EXPECT_EQ(empty.data_const_view().delta.has_value(), mode != factor_mode::distance);
   }
 }
 
-/**
- * transform() quantizes in internal row batches. Rows are processed independently
- * and the two FHT kernels agree, so for fht_kac the result must be bit-identical
- * to one unbatched pass: rotate() over all rows, subtract the rotated centroid,
- * then transform_residuals(). kRows spans several batches plus a short tail, which
- * runs the other FHT kernel than the reference does. The same must hold for host
- * input, whose rows are copied to the device batch by batch: on the main stream,
- * or with a stream pool on a pool stream, overlapped with the kernels.
- */
-TEST(RabitqQuantizationBasicTest, BatchedTransformMatchesUnbatched)
+TEST(RabitqQuantizationBasicTest, EmptyInput)
 {
   raft::resources handle;
-  auto stream             = raft::resource::get_cuda_stream(handle);
-  constexpr int64_t kRows = 2 * 32768 + 123;
-  // `handle` plus a stream pool, which makes host input prefetch the next batch.
-  raft::resources pooled(handle);
-  raft::resource::set_cuda_stream_pool(pooled, std::make_shared<rmm::cuda_stream_pool>(1));
-
-  auto to_host = [&](auto const* d_ptr, size_t len) {
-    std::vector<std::remove_const_t<std::remove_pointer_t<decltype(d_ptr)>>> h(len);
-    raft::update_host(h.data(), d_ptr, len, stream);
-    raft::resource::sync_stream(handle);
-    return h;
-  };
-  auto expect_same = [&](auto const& a, auto const& b, char const* what, std::string const& run) {
-    ASSERT_EQ(a.size(), b.size());
-    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])), 0)
-      << what << " of batched transform() differ from the unbatched reference (" << run << ")";
-  };
-
-  for (int64_t dim : {96, 128, 960}) {
-    params p;
-    p.rotator     = rotator_kind::fht_kac;
-    auto pipe     = make_quantizer(handle, p, dim);
-    const auto pd = pipe.encoder.padded_dim;
-    ASSERT_EQ(pd, dim) << "the reference path needs dim % 32 == 0";
-
-    auto dataset  = raft::make_device_matrix<float, int64_t>(handle, kRows, dim);
-    auto centroid = raft::make_device_vector<float, int64_t>(handle, dim);
-    raft::random::RngState r(99ULL);
-    raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-    raft::random::uniform(handle, r, centroid.data_handle(), centroid.size(), -0.5f, 0.5f);
-    auto data = raft::make_const_mdspan(dataset.view());
-
-    // Unbatched reference residuals: rotate(x) and rotate(x) - rotate(c).
-    auto rotated = raft::make_device_matrix<float, int64_t>(handle, kRows, pd);
-    rotate(handle, pipe.rotator, data, rotated.view());
-    auto rotated_c = raft::make_device_matrix<float, int64_t>(handle, 1, pd);
-    rotate(handle,
-           pipe.rotator,
-           raft::make_device_matrix_view<const float, int64_t>(centroid.data_handle(), 1, pd),
-           rotated_c.view());
-    auto rotated_c_view =
-      raft::make_device_vector_view<const float, int64_t>(rotated_c.data_handle(), pd);
-    auto centered = raft::make_device_matrix<float, int64_t>(handle, kRows, pd);
-    raft::matrix::linewise_op<raft::Apply::ALONG_ROWS>(handle,
-                                                       raft::make_const_mdspan(rotated.view()),
-                                                       centered.view(),
-                                                       raft::sub_op{},
-                                                       rotated_c_view);
-
-    // The same rows in pageable and in pinned host memory.
-    auto h_rows = to_host(dataset.data_handle(), dataset.size());
-    auto pinned = raft::make_pinned_matrix<float, int64_t>(handle, kRows, dim);
-    auto pageable_data =
-      raft::make_host_matrix_view<const float, int64_t>(h_rows.data(), kRows, dim);
-    auto pinned_data =
-      raft::make_host_matrix_view<const float, int64_t>(pinned.data_handle(), kRows, dim);
-
-    for (bool with_c : {false, true}) {
-      auto ref_in = raft::make_const_mdspan(with_c ? centered.view() : rotated.view());
-      std::optional<raft::device_vector_view<const float, int64_t>> c, ref_c;
-      if (with_c) {
-        c     = raft::make_const_mdspan(centroid.view());
-        ref_c = rotated_c_view;
-      }
-      const size_t n_codes   = static_cast<size_t>(kRows) * static_cast<size_t>(pd);
-      const size_t n_factors = static_cast<size_t>(kRows) * 3;
-
-      auto codes   = raft::make_device_matrix<uint8_t, int64_t>(handle, kRows, pd);
-      auto delta   = raft::make_device_vector<float, int64_t>(handle, kRows);
-      auto vl      = raft::make_device_vector<float, int64_t>(handle, kRows);
-      auto factors = raft::make_device_matrix<float, int64_t>(handle, kRows, 3);
-      transform_residuals(handle, pipe.encoder, ref_in, codes.view(), delta.view(), vl.view());
-      const auto ref_codes = to_host(codes.data_handle(), n_codes);
-      const auto ref_delta = to_host(delta.data_handle(), kRows);
-      const auto ref_vl    = to_host(vl.data_handle(), kRows);
-      transform_residuals(handle, pipe.encoder, ref_in, ref_c, codes.view(), factors.view());
-      const auto ref_ff_codes = to_host(codes.data_handle(), n_codes);
-      const auto ref_factors  = to_host(factors.data_handle(), n_factors);
-
-      // Runs both output modes on `rows`. The outputs are poisoned before each
-      // call, so that an element left unwritten cannot match. With `host_rows`,
-      // the host rows are filled just before each call and overwritten with NaN
-      // right after it, so a copy still reading them once transform() has
-      // returned shows up in the output.
-      auto run = [&](raft::resources const& res, auto rows, char const* input, float* host_rows) {
-        const std::string what = std::string(input) + ", dim " + std::to_string(dim) +
-                                 (with_c ? ", with centroid" : ", no centroid");
-        auto call = [&](auto&& quantize) {
-          RAFT_CUDA_TRY(cudaMemsetAsync(codes.data_handle(), 0xff, n_codes, stream.get()));
-          RAFT_CUDA_TRY(
-            cudaMemsetAsync(delta.data_handle(), 0xff, kRows * sizeof(float), stream.get()));
-          RAFT_CUDA_TRY(
-            cudaMemsetAsync(vl.data_handle(), 0xff, kRows * sizeof(float), stream.get()));
-          RAFT_CUDA_TRY(
-            cudaMemsetAsync(factors.data_handle(), 0xff, n_factors * sizeof(float), stream.get()));
-          if (host_rows != nullptr) { std::copy(h_rows.begin(), h_rows.end(), host_rows); }
-          quantize();
-          if (host_rows != nullptr) {
-            std::fill(
-              host_rows, host_rows + h_rows.size(), std::numeric_limits<float>::quiet_NaN());
-          }
-        };
-        call([&] {
-          transform(
-            res, pipe.encoder, pipe.rotator, rows, c, codes.view(), delta.view(), vl.view());
-        });
-        expect_same(to_host(codes.data_handle(), n_codes), ref_codes, "codes", what);
-        expect_same(to_host(delta.data_handle(), kRows), ref_delta, "delta", what);
-        expect_same(to_host(vl.data_handle(), kRows), ref_vl, "vl", what);
-        call([&] {
-          transform(res, pipe.encoder, pipe.rotator, rows, c, codes.view(), factors.view());
-        });
-        expect_same(to_host(codes.data_handle(), n_codes), ref_ff_codes, "full-factor codes", what);
-        expect_same(to_host(factors.data_handle(), n_factors), ref_factors, "factors", what);
-      };
-      run(handle, data, "device input", nullptr);
-      run(handle, pageable_data, "pageable host input", nullptr);
-      run(pooled, pageable_data, "pageable host input, stream pool", nullptr);
-      run(pooled, pinned_data, "pinned host input, stream pool", pinned.data_handle());
+  auto input  = raft::make_device_matrix<float, int64_t>(handle, 0, 33);
+  auto output = raft::make_device_matrix<float, int64_t>(handle, 0, 64);
+  for (auto kind : {rotator_kind::matmul, rotator_kind::fht_kac}) {
+    for (auto mode : {factor_mode::distance,
+                      factor_mode::reconstruction,
+                      factor_mode::distance_and_reconstruction}) {
+      params p;
+      p.rotator   = kind;
+      p.use_fast  = false;
+      auto result = quantize(handle, p, raft::make_const_mdspan(input.view()), mode);
+      EXPECT_EQ(result.n_rows(), 0);
+      EXPECT_EQ(result.dim(), 33);
+      EXPECT_EQ(result.data_const_view().factors.has_value(), mode != factor_mode::reconstruction);
+      EXPECT_EQ(result.data_const_view().vl.has_value(), mode != factor_mode::distance);
+      EXPECT_EQ(result.data_const_view().delta.has_value(), mode != factor_mode::distance);
+      EXPECT_NO_THROW(rotate(handle,
+                             result.const_manifest_view().rotator,
+                             raft::make_const_mdspan(input.view()),
+                             output.view()));
     }
   }
 }
 
-/** The quantizer and its outputs form a spec-based dataset: codes and factors are its data. */
-TEST(RabitqQuantizationBasicTest, Dataset)
+TEST(RabitqQuantizationBasicTest, ZeroVectors)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto input  = raft::make_device_matrix<float, int64_t>(handle, 3, 96);
+  RAFT_CUDA_TRY(
+    cudaMemsetAsync(input.data_handle(), 0, input.size() * sizeof(float), stream.get()));
+  for (uint32_t bits = 0; bits <= 8; ++bits) {
+    for (auto mode : {delta_kind::reconstruction, delta_kind::unbiased, delta_kind::plain}) {
+      params p;
+      p.ex_bits    = bits;
+      p.delta_mode = mode;
+      p.use_fast   = false;
+      auto result  = quantize<uint16_t>(
+        handle, p, raft::make_const_mdspan(input.view()), factor_mode::distance_and_reconstruction);
+      auto data = result.data_const_view();
+      ASSERT_TRUE(data.factors && data.delta && data.vl);
+      std::vector<float> values(15);
+      raft::copy(values.data(), data.factors->data_handle(), 9, stream);
+      raft::copy(values.data() + 9, data.delta->data_handle(), 3, stream);
+      raft::copy(values.data() + 12, data.vl->data_handle(), 3, stream);
+      raft::resource::sync_stream(handle);
+      for (float value : values) {
+        EXPECT_TRUE(std::isfinite(value));
+        EXPECT_EQ(value, 0.0f);
+      }
+    }
+  }
+}
+
+TEST(RabitqQuantizationBasicTest, DatasetOwnership)
 {
   using dataset_t = cuvs::device_rabitq_dataset<float, int64_t>;
-  static_assert(std::is_trivially_copyable_v<dataset_t::view_type>);
   static_assert(std::is_trivially_copyable_v<dataset_t::const_view_type>);
   static_assert(std::is_default_constructible_v<dataset_t::const_view_type>);
-
   raft::resources handle;
-  constexpr int64_t kDim  = 100;  // not a multiple of 32, so dim() != padded_dim
-  constexpr int64_t kRows = 16;
-
-  params p;
-  auto q                = make_quantizer(handle, p, kDim);
-  const int64_t kPadded = q.encoder.padded_dim;
-  ASSERT_NE(kPadded, kDim);
-
-  auto x = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
-  raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, x.data_handle(), x.size(), -1.0f, 1.0f);
-  auto codes   = raft::make_device_matrix<uint8_t, int64_t>(handle, kRows, kPadded);
-  auto factors = raft::make_device_matrix<float, int64_t>(handle, kRows, 3);
-  transform(handle,
-            q.encoder,
-            q.rotator,
-            raft::make_const_mdspan(x.view()),
-            std::nullopt,
-            codes.view(),
-            factors.view());
-
-  const auto* codes_ptr   = codes.data_handle();
-  const auto* factors_ptr = factors.data_handle();
-  const auto* flip_ptr    = q.rotator.flip_bits.data_handle();
-  dataset_t ds{{std::move(codes), std::move(factors)}, std::move(q)};
-
-  EXPECT_EQ(ds.n_rows(), kRows);
-  EXPECT_EQ(ds.dim(), kDim);
-  EXPECT_EQ(ds.data_const_view().codes.data_handle(), codes_ptr);
-  EXPECT_EQ(ds.data_const_view().codes.extent(1), kPadded);
-  EXPECT_EQ(ds.data_const_view().factors.data_handle(), factors_ptr);
-  EXPECT_EQ(ds.const_manifest_view().rotator.flip_bits.data_handle(), flip_ptr);
-  EXPECT_EQ(ds.const_manifest_view().encoder.padded_dim, kPadded);
-
-  // A mutable view decays to the read-only one, the way an mdspan does.
-  dataset_t::const_view_type view = ds.view();
-  EXPECT_EQ(view.n_rows(), kRows);
-  EXPECT_EQ(view.dim(), kDim);
-  EXPECT_EQ(view.data_view().factors.data_handle(), factors_ptr);
-  EXPECT_EQ(view.manifest_view().rotator.flip_bits.data_handle(), flip_ptr);
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto input  = raft::make_device_matrix<float, int64_t>(handle, 2, 33);
+  auto c      = raft::make_device_vector<float, int64_t>(handle, 33);
+  std::vector<float> zeros(input.size(), 0), center(33, 0.25f);
+  raft::copy(input.data_handle(), zeros.data(), zeros.size(), stream);
+  raft::copy(c.data_handle(), center.data(), center.size(), stream);
+  auto result                     = quantize(handle,
+                         params{},
+                         raft::make_const_mdspan(input.view()),
+                         factor_mode::distance_and_reconstruction,
+                         std::make_optional(raft::make_const_mdspan(c.view())));
+  dataset_t::const_view_type view = result.view();
+  ASSERT_TRUE(view.manifest_view().centroid.has_value());
+  EXPECT_NE(view.manifest_view().centroid->data_handle(), c.data_handle());
+  auto ptr   = view.data_view().codes.data_handle();
+  auto moved = std::move(result);
+  EXPECT_EQ(moved.n_rows(), 2);
+  EXPECT_EQ(moved.dim(), 33);
+  EXPECT_EQ(moved.data_const_view().codes.data_handle(), ptr);
+  RAFT_CUDA_TRY(cudaMemsetAsync(c.data_handle(), 0, c.size() * sizeof(float), stream.get()));
+  std::vector<float> copied(33);
+  raft::copy(copied.data(), view.manifest_view().centroid->data_handle(), copied.size(), stream);
   raft::resource::sync_stream(handle);
+  EXPECT_EQ(copied, center);
 }
+
+TEST(RabitqQuantizationBasicTest, QuantizeMatchesIndependentChunks)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+  raft::resources pooled(handle);
+  raft::resource::set_cuda_stream_pool(pooled, std::make_shared<rmm::cuda_stream_pool>(1));
+  constexpr int64_t rows = 2 * 32768 + 123;
+  for (int64_t dim : {96, 128, 960}) {
+    auto input = raft::make_device_matrix<float, int64_t>(handle, rows, dim);
+    auto c     = raft::make_device_vector<float, int64_t>(handle, dim);
+    raft::random::RngState rng(99ULL);
+    raft::random::uniform(handle, rng, input.data_handle(), input.size(), -1.0f, 1.0f);
+    raft::random::uniform(handle, rng, c.data_handle(), c.size(), -0.5f, 0.5f);
+    std::vector<float> host(input.size());
+    raft::copy(host.data(), input.data_handle(), input.size(), stream);
+    raft::resource::sync_stream(handle);
+    auto pinned = raft::make_pinned_matrix<float, int64_t>(handle, rows, dim);
+    for (bool centered : {false, true}) {
+      params p;
+      std::optional<raft::device_vector_view<const float, int64_t>> centroid;
+      if (centered) centroid = raft::make_const_mdspan(c.view());
+      auto reference = quantize(handle,
+                                p,
+                                raft::make_const_mdspan(input.view()),
+                                factor_mode::distance_and_reconstruction,
+                                centroid);
+      auto state     = reference.const_manifest_view();
+      auto expected  = reference.data_const_view();
+      auto compare   = [&](auto const& actual, int64_t offset = 0) {
+        auto a     = actual.data_const_view();
+        auto count = a.codes.extent(0);
+        EXPECT_TRUE(devArrMatch(expected.codes.data_handle() + offset * expected.codes.extent(1),
+                                a.codes.data_handle(),
+                                a.codes.size(),
+                                cuvs::Compare<uint8_t>(),
+                                stream.get()));
+        EXPECT_TRUE(devArrMatch(expected.factors->data_handle() + offset * 3,
+                                a.factors->data_handle(),
+                                a.factors->size(),
+                                cuvs::Compare<float>(),
+                                stream.get()));
+        EXPECT_TRUE(devArrMatch(expected.delta->data_handle() + offset,
+                                a.delta->data_handle(),
+                                count,
+                                cuvs::Compare<float>(),
+                                stream.get()));
+        EXPECT_TRUE(devArrMatch(expected.vl->data_handle() + offset,
+                                a.vl->data_handle(),
+                                count,
+                                cuvs::Compare<float>(),
+                                stream.get()));
+      };
+      // Uneven chunks exercise different row boundaries while reusing identical state.
+      constexpr int64_t chunk_rows = 2039;
+      for (int64_t offset = 0; offset < rows; offset += chunk_rows) {
+        auto count = std::min(chunk_rows, rows - offset);
+        auto chunk = raft::make_device_matrix_view<const float, int64_t>(
+          input.data_handle() + offset * dim, count, dim);
+        auto result = quantize(handle, state, chunk, factor_mode::distance_and_reconstruction);
+        compare(result, offset);
+      }
+      auto pageable = raft::make_host_matrix_view<const float, int64_t>(host.data(), rows, dim);
+      auto from_host =
+        quantize(handle, p, pageable, factor_mode::distance_and_reconstruction, centroid);
+      compare(from_host);
+      auto prefetched =
+        quantize(pooled, p, pageable, factor_mode::distance_and_reconstruction, centroid);
+      compare(prefetched);
+      std::copy(host.begin(), host.end(), pinned.data_handle());
+      auto from_pinned =
+        quantize(pooled,
+                 p,
+                 raft::make_host_matrix_view<const float, int64_t>(pinned.data_handle(), rows, dim),
+                 factor_mode::distance_and_reconstruction,
+                 centroid);
+      std::fill_n(pinned.data_handle(), host.size(), std::numeric_limits<float>::quiet_NaN());
+      compare(from_pinned);
+    }
+  }
+}
+
+template <typename CodeT>
+void check_reused_state(uint32_t ex_bits)
+{
+  raft::resources handle;
+  auto stream            = raft::resource::get_cuda_stream(handle);
+  constexpr int64_t rows = 7, dim = 33, padded = 64;
+  auto input = raft::make_device_matrix<float, int64_t>(handle, rows, dim);
+  auto host  = raft::make_host_matrix<float, int64_t>(rows, dim);
+  raft::random::RngState rng(52);
+  raft::random::uniform(handle, rng, input.data_handle(), input.size(), -1.0f, 1.0f);
+  raft::copy(host.data_handle(), input.data_handle(), input.size(), stream);
+  raft::resource::sync_stream(handle);
+  for (auto kind : {rotator_kind::fht_kac, rotator_kind::matmul}) {
+    for (bool fast : {false, true}) {
+      for (bool centered : {false, true}) {
+        for (auto mode : {factor_mode::distance,
+                          factor_mode::reconstruction,
+                          factor_mode::distance_and_reconstruction}) {
+          std::vector<CodeT> expected(rows * padded);
+          std::vector<float> expected_factors(rows * 3), expected_rotated(rows * padded);
+          auto result = [&] {
+            params p;
+            p.rotator    = kind;
+            p.use_fast   = fast;
+            p.ex_bits    = ex_bits;
+            auto initial = quantize<CodeT>(handle, p, raft::make_const_mdspan(input.view()), mode);
+            auto state   = initial.const_manifest_view();
+            // A view may carry restored metadata that cannot regenerate its buffers.
+            state.encoder.params_quantizer.seed += 1;
+            if (fast) { state.encoder.const_scaling_factor *= 1.25f; }
+            auto c = raft::make_device_vector<float, int64_t>(handle, dim);
+            if (centered) {
+              raft::random::uniform(handle, rng, c.data_handle(), dim, -0.5f, 0.5f);
+              state.centroid = raft::make_const_mdspan(c.view());
+            }
+            auto output =
+              quantize<CodeT>(handle, state, raft::make_const_mdspan(input.view()), mode);
+            auto host_output =
+              quantize<CodeT>(handle, state, raft::make_const_mdspan(host.view()), mode);
+            auto a = output.data_const_view(), b = host_output.data_const_view();
+            EXPECT_TRUE(devArrMatch(a.codes.data_handle(),
+                                    b.codes.data_handle(),
+                                    a.codes.size(),
+                                    cuvs::Compare<CodeT>(),
+                                    stream.get()));
+            if (a.factors) {
+              EXPECT_TRUE(devArrMatch(a.factors->data_handle(),
+                                      b.factors->data_handle(),
+                                      a.factors->size(),
+                                      cuvs::Compare<float>(),
+                                      stream.get()));
+              raft::copy(
+                expected_factors.data(), a.factors->data_handle(), expected_factors.size(), stream);
+            }
+            if (a.delta) {
+              EXPECT_TRUE(devArrMatch(a.delta->data_handle(),
+                                      b.delta->data_handle(),
+                                      rows,
+                                      cuvs::Compare<float>(),
+                                      stream.get()));
+              EXPECT_TRUE(devArrMatch(a.vl->data_handle(),
+                                      b.vl->data_handle(),
+                                      rows,
+                                      cuvs::Compare<float>(),
+                                      stream.get()));
+            }
+            EXPECT_EQ(output.const_manifest_view().encoder.params_quantizer.seed, p.seed + 1);
+            EXPECT_EQ(output.const_manifest_view().encoder.const_scaling_factor,
+                      state.encoder.const_scaling_factor);
+            if (centered) {
+              EXPECT_NE(output.const_manifest_view().centroid->data_handle(), c.data_handle());
+            }
+            auto rotated = raft::make_device_matrix<float, int64_t>(handle, rows, padded);
+            rotate(handle, state.rotator, raft::make_const_mdspan(input.view()), rotated.view());
+            raft::copy(expected.data(), a.codes.data_handle(), expected.size(), stream);
+            raft::copy(
+              expected_rotated.data(), rotated.data_handle(), expected_rotated.size(), stream);
+            // Destroying the source must not invalidate the output's rotation or centroid.
+            raft::resource::sync_stream(handle);
+            return output;
+          }();
+          std::vector<CodeT> actual(expected.size());
+          std::vector<float> actual_factors(expected_factors.size()),
+            actual_rotated(expected_rotated.size());
+          auto data    = result.data_const_view();
+          auto rotated = raft::make_device_matrix<float, int64_t>(handle, rows, padded);
+          rotate(handle,
+                 result.const_manifest_view().rotator,
+                 raft::make_const_mdspan(input.view()),
+                 rotated.view());
+          raft::copy(actual.data(), data.codes.data_handle(), actual.size(), stream);
+          if (data.factors) {
+            raft::copy(
+              actual_factors.data(), data.factors->data_handle(), actual_factors.size(), stream);
+          }
+          raft::copy(actual_rotated.data(), rotated.data_handle(), actual_rotated.size(), stream);
+          raft::resource::sync_stream(handle);
+          EXPECT_EQ(actual, expected);
+          if (data.factors) { EXPECT_EQ(actual_factors, expected_factors); }
+          EXPECT_EQ(actual_rotated, expected_rotated);
+        }
+      }
+    }
+  }
+}
+
+TEST(RabitqQuantizationBasicTest, ReuseUint8State) { check_reused_state<uint8_t>(3); }
+TEST(RabitqQuantizationBasicTest, ReuseUint16State) { check_reused_state<uint16_t>(8); }
 
 }  // namespace cuvs::preprocessing::quantize::rabitq

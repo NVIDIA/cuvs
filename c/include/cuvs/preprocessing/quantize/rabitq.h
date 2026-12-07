@@ -284,6 +284,9 @@ CUVS_EXPORT cuvsError_t cuvsRabitqQuantizerMake(cuvsResources_t res,
  * Zero-padding is implicit in the matrix multiplication or fused into the FHT
  * input loads; no separate padding kernel or temporary buffer is needed.
  *
+ * For the power-of-two FHT warp path, output and full-width input must be
+ * aligned to 16 bytes; misaligned views are rejected.
+ *
  * Use this to rotate queries or externally computed centroids so that they live
  * in the same rotated space as the codes.
  *
