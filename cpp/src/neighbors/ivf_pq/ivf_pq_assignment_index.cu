@@ -22,11 +22,11 @@ auto build_ivf_assignment_index(raft::resources const& handle,
   auto centers = raft::make_device_matrix<float, int64_t>(
     handle, static_cast<int64_t>(index.n_lists()), static_cast<int64_t>(index.dim()));
   detail::extract_centers(handle, index, centers.view());
-  auto result = cuvs::cluster::build_ivf_assignment_index(
-    handle,
-    params,
-    raft::make_const_mdspan(centers.view()),
-    detail::coarse_clustering_metric(index.metric()));
+  auto result =
+    cuvs::cluster::build_ivf_assignment_index(handle,
+                                              params,
+                                              raft::make_const_mdspan(centers.view()),
+                                              detail::coarse_clustering_metric(index.metric()));
   // Built from this index's centers: `transform` need not verify them again for this index.
   cuvs::cluster::ivf_assignment_index_access::get(result).validated_source.store(
     index.centers().data_handle(), std::memory_order_release);

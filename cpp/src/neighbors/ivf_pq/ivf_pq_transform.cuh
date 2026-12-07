@@ -163,8 +163,8 @@ void transform(raft::resources const& res,
   bool have_centers = false;
   auto get_centers  = [&]() {
     if (!have_centers) {
-      cluster_centers =
-        raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
+      cluster_centers = raft::make_device_mdarray<float>(
+        res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
       extract_centers(res, index, cluster_centers.view());
       have_centers = true;
     }

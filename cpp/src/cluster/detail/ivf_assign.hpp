@@ -159,11 +159,11 @@ auto build(raft::resources const& res,
  * uses the per-list path, even where the fused kernel could run. The fused kernel is a single
  * launch that needs no host synchronization and no scratch proportional to the largest list. The
  * per-list path uses one dense GEMM per probed list, and synchronizes the stream once to read the
- * list sizes. Both compute the same TF32 scores and give the same labels up to rounding order. For large
- * lists (about 1000 or more centroids) and large batches the per-list GEMMs can be faster than the
- * fused kernel on Hopper, because the fused kernel does not use wgmma. The fused kernel steps
- * through `dim` 32 at a time and zero-fills the last step, so a dimension that is not a multiple of
- * 32 wastes some tensor-core work (about a quarter for `dim` = 100).
+ * list sizes. Both compute the same TF32 scores and give the same labels up to rounding order. For
+ * large lists (about 1000 or more centroids) and large batches the per-list GEMMs can be faster
+ * than the fused kernel on Hopper, because the fused kernel does not use wgmma. The fused kernel
+ * steps through `dim` 32 at a time and zero-fills the last step, so a dimension that is not a
+ * multiple of 32 wastes some tensor-core work (about a quarter for `dim` = 100).
  *
  * The index is only read, so the same index can be used with different `params` without being
  * rebuilt.

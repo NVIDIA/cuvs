@@ -198,7 +198,7 @@ TEST_P(IvfPqTransformIvfTest, PrebuiltIndexIsBoundToItsSource)
   ivf_assignment_params prebuilt;
   prebuilt.n_probes = 4;
 
-  auto by_hand = centers_index(coarse_metric());
+  auto by_hand   = centers_index(coarse_metric());
   prebuilt.index = &by_hand;
   auto first     = run(assignment_params{prebuilt});  // verifies the centroids
   auto second    = run(assignment_params{prebuilt});  // skips the verification

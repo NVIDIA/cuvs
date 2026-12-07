@@ -155,8 +155,8 @@ __global__ void fingerprint_kernel(const float* x, size_t n, unsigned long long*
   unsigned long long h = 0;
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
        i += (size_t)gridDim.x * blockDim.x) {
-    unsigned long long z = (static_cast<unsigned long long>(__float_as_uint(x[i])) << 32) ^
-                           (i * 0x9E3779B97F4A7C15ULL);
+    unsigned long long z =
+      (static_cast<unsigned long long>(__float_as_uint(x[i])) << 32) ^ (i * 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;  // splitmix64 finalizer
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     h += z ^ (z >> 31);
@@ -273,7 +273,7 @@ constexpr int kFusedStages  = 3;
 constexpr int kFusedLds     = kFusedBK + 4;  // padded shared-memory row, avoids bank conflicts
 constexpr int kFusedThreads = 256;           // 8 warps: kFusedWM x kFusedWN
 [[maybe_unused]] constexpr int kFusedWM = 2;
-constexpr int kFusedWN      = 4;
+constexpr int kFusedWN                  = 4;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define CUVS_IVF_ASSIGN_FUSED_ARCH 1
@@ -313,7 +313,9 @@ __device__ __forceinline__ void cp_wait()
   return r;
 }
 
-[[maybe_unused]] __device__ __forceinline__ void mma_tf32(float* c, const unsigned* a, const unsigned* b)
+[[maybe_unused]] __device__ __forceinline__ void mma_tf32(float* c,
+                                                          const unsigned* a,
+                                                          const unsigned* b)
 {
 #ifdef CUVS_IVF_ASSIGN_FUSED_ARCH
   asm volatile(
@@ -719,7 +721,8 @@ auto fingerprint(raft::resources const& res,
   auto d_out          = raft::make_device_scalar<unsigned long long>(res, 0ULL);
   RAFT_CUDA_TRY(cudaMemsetAsync(d_out.data_handle(), 0, sizeof(unsigned long long), stream));
   const int blocks = static_cast<int>(std::min<size_t>(1024, (n + kBlock - 1) / kBlock + 1));
-  fingerprint_kernel<<<blocks, kBlock, 0, stream>>>(centroids.data_handle(), n, d_out.data_handle());
+  fingerprint_kernel<<<blocks, kBlock, 0, stream>>>(
+    centroids.data_handle(), n, d_out.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   unsigned long long h = 0;
   raft::update_host(&h, d_out.data_handle(), 1, stream);
@@ -741,11 +744,10 @@ auto build(raft::resources const& res,
   const bool cosine = params.metric == DistanceType::CosineExpanded;
   RAFT_EXPECTS(l2 || cosine || params.metric == DistanceType::InnerProduct,
                "ivf_assign supports L2, cosine and inner-product metrics");
-  int M =
-    std::clamp<int>(params.n_lists ? static_cast<int>(params.n_lists)
-                                   : static_cast<int>(std::lround(std::sqrt((double)K))),
-                    1,
-                    K);
+  int M = std::clamp<int>(params.n_lists ? static_cast<int>(params.n_lists)
+                                         : static_cast<int>(std::lround(std::sqrt((double)K))),
+                          1,
+                          K);
   const int align     = static_cast<int>(params.tile_align);
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
 

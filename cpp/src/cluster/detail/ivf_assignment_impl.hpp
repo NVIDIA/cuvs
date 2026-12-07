@@ -82,9 +82,10 @@ inline auto prebuilt_ivf_index(raft::resources const& res,
   if (source != nullptr && impl.validated_source.load(std::memory_order_acquire) == source) {
     return &impl.idx;
   }
-  RAFT_EXPECTS(impl.idx.fingerprint == kmeans::detail::ivf_assign::fingerprint(res, get_centroids()),
-               "The IVF assignment index was built from different centroids than the ones being "
-               "assigned to (same shape, different values or order)");
+  RAFT_EXPECTS(
+    impl.idx.fingerprint == kmeans::detail::ivf_assign::fingerprint(res, get_centroids()),
+    "The IVF assignment index was built from different centroids than the ones being "
+    "assigned to (same shape, different values or order)");
   if (source != nullptr) { impl.validated_source.store(source, std::memory_order_release); }
   return &impl.idx;
 }
