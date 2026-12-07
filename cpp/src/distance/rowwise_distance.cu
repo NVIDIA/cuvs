@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cuvs/distance/rowwise_distance.hpp>
+#include <cuvs/distance/distance.hpp>
 
 #include <raft/core/error.hpp>
-#include <raft/core/resource/cuda_stream.hpp>
-#include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
+#include <raft/util/kernel_launch.hpp>
+#include <raft/util/reduction.cuh>
 
 #include <cub/warp/warp_reduce.cuh>
 #include <math_constants.h>
@@ -49,24 +49,46 @@ struct device_input {
   device_mask element_mask;
 };
 
+template <typename T>
 struct cosine_sums {
-  float dot = 0;
-  float xx  = 0;
-  float yy  = 0;
+  T dot = 0;
+  T xx  = 0;
+  T yy  = 0;
+
+  __device__ void accumulate(T a, T b)
+  {
+    dot += a * b;
+    xx += a * a;
+    yy += b * b;
+  }
 };
 
 struct sum_cosine {
-  __device__ cosine_sums operator()(cosine_sums a, cosine_sums b) const
+  __device__ cosine_sums<float> operator()(cosine_sums<float> a, cosine_sums<float> b) const
   {
     return {a.dot + b.dot, a.xx + b.xx, a.yy + b.yy};
   }
 };
 
-template <RowwiseMetric Metric>
+template <DistanceType Metric>
 using accumulator =
-  std::conditional_t<Metric == RowwiseMetric::CosineSimilarity, cosine_sums, float>;
+  std::conditional_t<Metric == DistanceType::CosineExpanded, cosine_sums<float>, float>;
 
-template <RowwiseMetric Metric, bool Nullable>
+// Recompute exceptional rows in double so squaring any finite FP32 value
+// has enough exponent range, including the smallest subnormal.
+__device__ float wide_cosine_distance(const float* x, const float* y, index_type width, int lane)
+{
+  cosine_sums<double> partial{};
+  for (index_type feature = lane; feature < width; feature += warp_size) {
+    partial.accumulate(x[feature], y[feature]);
+  }
+  auto const dot = raft::warpReduce(partial.dot);
+  auto const xx  = raft::warpReduce(partial.xx);
+  auto const yy  = raft::warpReduce(partial.yy);
+  return xx == 0 || yy == 0 ? CUDART_NAN_F : static_cast<float>(1.0 - dot / (sqrt(xx) * sqrt(yy)));
+}
+
+template <DistanceType Metric, bool Nullable>
 __device__ bool score_row(device_input x,
                           device_input y,
                           index_type row,
@@ -99,11 +121,9 @@ __device__ bool score_row(device_input x,
     }
     auto const a = x.values[x_start + feature];
     auto const b = y.values[y_start + feature];
-    if constexpr (Metric == RowwiseMetric::CosineSimilarity) {
-      partial.dot += a * b;
-      partial.xx += a * a;
-      partial.yy += b * b;
-    } else if constexpr (Metric == RowwiseMetric::SquaredL2) {
+    if constexpr (Metric == DistanceType::CosineExpanded) {
+      partial.accumulate(a, b);
+    } else if constexpr (Metric == DistanceType::L2Unexpanded) {
       auto const difference = a - b;
       partial += difference * difference;
     } else {
@@ -116,11 +136,20 @@ __device__ bool score_row(device_input x,
   }
 
   cub::WarpReduce<accumulator<Metric>> reduce(scratch);
-  if constexpr (Metric == RowwiseMetric::CosineSimilarity) {
+  if constexpr (Metric == DistanceType::CosineExpanded) {
     auto const sums = reduce.Reduce(partial, sum_cosine{});
-    if (lane == 0) {
-      scores[row] =
-        sums.xx == 0 || sums.yy == 0 ? CUDART_NAN_F : sums.dot / (sqrtf(sums.xx) * sqrtf(sums.yy));
+    // Keep the common path in FP32. Leave room at both ends of the exponent
+    // range for the products and the normalization.
+    constexpr float min_sum = 0x1p-96f;
+    constexpr float max_sum = 0x1p96f;
+    bool const use_wide     = lane == 0 && !(sums.xx >= min_sum && sums.xx <= max_sum &&
+                                         sums.yy >= min_sum && sums.yy <= max_sum);
+    if (__shfl_sync(full_warp, static_cast<int>(use_wide), 0)) {
+      auto const distance =
+        wide_cosine_distance(x.values + x_start, y.values + y_start, width, lane);
+      if (lane == 0) { scores[row] = distance; }
+    } else if (lane == 0) {
+      scores[row] = 1.0f - sums.dot / (sqrtf(sums.xx) * sqrtf(sums.yy));
     }
   } else {
     auto const result = reduce.Sum(partial);
@@ -132,7 +161,7 @@ __device__ bool score_row(device_input x,
 template <bool Nullable>
 constexpr int rows_per_block = Nullable ? warp_size : warps_per_block;
 
-template <RowwiseMetric Metric, bool Nullable>
+template <DistanceType Metric, bool Nullable>
 __global__ void rowwise_kernel(device_input x,
                                device_input y,
                                index_type rows,
@@ -213,32 +242,39 @@ void launch(raft::resources const& handle,
             index_type rows,
             index_type width,
             score_view out,
-            RowwiseMetric metric,
+            DistanceType metric,
             mask_word* out_validity = nullptr)
 {
-  if (rows == 0) { return; }
-  auto const tiles  = raft::div_rounding_up_safe(rows, index_type{rows_per_block<Nullable>});
-  auto const blocks = std::min(tiles, index_type{65536});
-  auto const stream = raft::resource::get_cuda_stream(handle);
-  auto run          = [&]<RowwiseMetric Metric>() {
-    rowwise_kernel<Metric, Nullable><<<blocks, block_size, 0, stream.get()>>>(
-      x, y, rows, width, tiles, out.data_handle(), out_validity);
+  auto run = [&]<DistanceType Metric>() {
+    if (rows == 0) { return; }
+    auto const tiles  = raft::div_rounding_up_safe(rows, index_type{rows_per_block<Nullable>});
+    auto const blocks = static_cast<unsigned>(std::min(tiles, index_type{65536}));
+    raft::launch_kernel(handle,
+                        blocks,
+                        block_size,
+                        rowwise_kernel<Metric, Nullable>,
+                        x,
+                        y,
+                        rows,
+                        width,
+                        tiles,
+                        out.data_handle(),
+                        out_validity);
   };
   switch (metric) {
-    case RowwiseMetric::InnerProduct: run.template operator()<RowwiseMetric::InnerProduct>(); break;
-    case RowwiseMetric::SquaredL2: run.template operator()<RowwiseMetric::SquaredL2>(); break;
-    case RowwiseMetric::CosineSimilarity:
-      run.template operator()<RowwiseMetric::CosineSimilarity>();
+    case DistanceType::InnerProduct: run.template operator()<DistanceType::InnerProduct>(); break;
+    case DistanceType::L2Unexpanded: run.template operator()<DistanceType::L2Unexpanded>(); break;
+    case DistanceType::CosineExpanded:
+      run.template operator()<DistanceType::CosineExpanded>();
       break;
     default: RAFT_FAIL("Unsupported row-wise distance metric");
   }
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 }  // namespace
 
 void rowwise_distance(
-  raft::resources const& handle, matrix_view x, matrix_view y, score_view out, RowwiseMetric metric)
+  raft::resources const& handle, matrix_view x, matrix_view y, score_view out, DistanceType metric)
 {
   auto const rows = output_rows(x, y, out);
   launch<false>(handle, make_input(x, {}), make_input(y, {}), rows, x.extent(1), out, metric);
@@ -248,7 +284,7 @@ void rowwise_distance(raft::resources const& handle,
                       matrix_view x,
                       matrix_view y,
                       score_view out,
-                      RowwiseMetric metric,
+                      DistanceType metric,
                       InputValidity x_validity,
                       InputValidity y_validity,
                       mask_view out_validity)

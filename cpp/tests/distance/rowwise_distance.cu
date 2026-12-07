@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cuvs/distance/rowwise_distance.hpp>
+#include <cuvs/distance/distance.hpp>
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -19,6 +19,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,8 @@ class RowwiseDistance : public testing::Test {
   {
     rmm::device_uvector<T> device(host.size(), stream);
     raft::update_device(device.data(), host.data(), host.size(), stream);
+    // Some test inputs are temporary host vectors.
+    raft::resource::sync_stream(handle);
     return device;
   }
 
@@ -72,7 +75,7 @@ class RowwiseDistance : public testing::Test {
   }
 };
 
-double reference(RowwiseMetric metric, float const* x, float const* y, index_type width)
+double reference(DistanceType metric, float const* x, float const* y, index_type width)
 {
   double dot = 0, xx = 0, yy = 0, l2 = 0;
   for (index_type i = 0; i < width; ++i) {
@@ -84,11 +87,11 @@ double reference(RowwiseMetric metric, float const* x, float const* y, index_typ
     l2 += (a - b) * (a - b);
   }
   switch (metric) {
-    case RowwiseMetric::InnerProduct: return dot;
-    case RowwiseMetric::SquaredL2: return l2;
-    case RowwiseMetric::CosineSimilarity: return dot / (std::sqrt(xx) * std::sqrt(yy));
+    case DistanceType::InnerProduct: return dot;
+    case DistanceType::L2Unexpanded: return l2;
+    case DistanceType::CosineExpanded: return 1.0 - dot / (std::sqrt(xx) * std::sqrt(yy));
+    default: throw std::invalid_argument("Unsupported reference metric");
   }
-  return std::numeric_limits<double>::quiet_NaN();
 }
 
 std::vector<float> make_values(index_type size, unsigned seed)
@@ -114,7 +117,7 @@ std::vector<mask_word> make_mask(index_type bits,
 }
 
 class RowwiseDistanceMetric : public RowwiseDistance,
-                              public testing::WithParamInterface<RowwiseMetric> {};
+                              public testing::WithParamInterface<DistanceType> {};
 
 TEST_P(RowwiseDistanceMetric, MatchingAndBroadcastRows)
 {
@@ -269,7 +272,7 @@ TEST_F(RowwiseDistance, ValidityAcrossGridStride)
                    matrix(dx, rows, 1),
                    matrix(dy, 1, 1),
                    view(scores),
-                   RowwiseMetric::InnerProduct,
+                   DistanceType::InnerProduct,
                    {mask(packed), {}},
                    {},
                    view(validity));
@@ -285,7 +288,7 @@ TEST_F(RowwiseDistance, ValidityAcrossGridStride)
   EXPECT_EQ(actual.back(), 2.0f);
 }
 
-TEST_F(RowwiseDistance, DirectCosineAndZeroNorm)
+TEST_F(RowwiseDistance, CosineDistanceNearOrthogonalAndZeroNorm)
 {
   auto const x = std::vector<float>{0x1p-26f, 1, 0, 0};
   auto const y = std::vector<float>{1, 0};
@@ -293,10 +296,46 @@ TEST_F(RowwiseDistance, DirectCosineAndZeroNorm)
   auto dy      = upload(y);
   rmm::device_uvector<float> scores(2, stream);
   rowwise_distance(
-    handle, matrix(dx, 2, 2), matrix(dy, 1, 2), view(scores), RowwiseMetric::CosineSimilarity);
+    handle, matrix(dx, 2, 2), matrix(dy, 1, 2), view(scores), DistanceType::CosineExpanded);
   auto const actual = download(scores);
-  EXPECT_FLOAT_EQ(actual[0], 0x1p-26f);
+  EXPECT_FLOAT_EQ(actual[0], 1.0f);
   EXPECT_TRUE(std::isnan(actual[1]));
+}
+
+TEST_F(RowwiseDistance, CosineExtremeMagnitudes)
+{
+  constexpr float large = std::numeric_limits<float>::max();
+  constexpr float tiny  = std::numeric_limits<float>::denorm_min();
+  auto dx      = upload(std::vector<float>{large, large, tiny, 0, large, large, 0x1p-100f, 0});
+  auto dy      = upload(std::vector<float>{large, large, -tiny, 0, tiny, tiny, 0, 0x1p-100f});
+  auto const x = matrix(dx, 4, 2);
+  auto const y = matrix(dy, 4, 2);
+  rmm::device_uvector<float> scores(4, stream);
+
+  rowwise_distance(handle, x, y, view(scores), DistanceType::CosineExpanded);
+  auto const distances = download(scores);
+  EXPECT_NEAR(distances[0], 0.0f, 1e-7f);
+  EXPECT_FLOAT_EQ(distances[1], 2.0f);
+  EXPECT_NEAR(distances[2], 0.0f, 1e-7f);
+  EXPECT_FLOAT_EQ(distances[3], 1.0f);
+
+  auto input_mask    = upload(std::vector<mask_word>{0b0111});
+  auto masked_scores = upload(std::vector<float>(4, -1.0f));
+  rmm::device_uvector<mask_word> valid(1, stream);
+  rowwise_distance(handle,
+                   x,
+                   y,
+                   view(masked_scores),
+                   DistanceType::CosineExpanded,
+                   {mask(input_mask), {}},
+                   {},
+                   view(valid));
+  EXPECT_EQ(download(valid), std::vector<mask_word>{0b0111});
+  auto const masked_distances = download(masked_scores);
+  EXPECT_FLOAT_EQ(masked_distances[0], distances[0]);
+  EXPECT_FLOAT_EQ(masked_distances[1], distances[1]);
+  EXPECT_FLOAT_EQ(masked_distances[2], distances[2]);
+  EXPECT_FLOAT_EQ(masked_distances[3], -1.0f);
 }
 
 TEST_F(RowwiseDistance, RejectsIncompatibleShapesAndShortMasks)
@@ -306,7 +345,8 @@ TEST_F(RowwiseDistance, RejectsIncompatibleShapesAndShortMasks)
   rmm::device_uvector<mask_word> has_word(1, stream);
   rmm::device_uvector<mask_word> no_words(0, stream);
   auto const x      = matrix(data, 4, 4);
-  auto const metric = RowwiseMetric::InnerProduct;
+  auto const metric = DistanceType::InnerProduct;
+  EXPECT_THROW(rowwise_distance(handle, x, x, view(scores), DistanceType::L1), raft::logic_error);
   EXPECT_THROW(rowwise_distance(handle, x, matrix(data, 4, 3), view(scores), metric),
                raft::logic_error);
   EXPECT_THROW(rowwise_distance(handle, x, matrix(data, 3, 4), view(scores), metric),
@@ -321,9 +361,9 @@ TEST_F(RowwiseDistance, RejectsIncompatibleShapesAndShortMasks)
 
 INSTANTIATE_TEST_SUITE_P(Metrics,
                          RowwiseDistanceMetric,
-                         testing::Values(RowwiseMetric::InnerProduct,
-                                         RowwiseMetric::SquaredL2,
-                                         RowwiseMetric::CosineSimilarity));
+                         testing::Values(DistanceType::InnerProduct,
+                                         DistanceType::L2Unexpanded,
+                                         DistanceType::CosineExpanded));
 
 }  // namespace
 }  // namespace cuvs::distance
