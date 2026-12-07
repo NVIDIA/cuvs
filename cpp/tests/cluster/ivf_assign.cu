@@ -441,4 +441,77 @@ TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
   }
 }
 
+// The fingerprint must tell reordered rows apart, including the structured case where a linear
+// position-weighted sum of the bit patterns cancels ([e0, e1] against [e1, e0]), and must not
+// depend on the row stride.
+TEST(IvfAssignFingerprint, DetectsRowSwapAndIgnoresPadding)
+{
+  raft::device_resources res;
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  auto hash   = [&](const std::vector<float>& h, int64_t rows, int64_t dim, int64_t stride) {
+    auto d = raft::make_device_vector<float, int64_t>(res, h.size());
+    raft::update_device(d.data_handle(), h.data(), h.size(), stream);
+    return fingerprint(res, d.data_handle(), rows, dim, stride);
+  };
+  const std::vector<float> ab = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f};  // [e0, e1]
+  const std::vector<float> ba = {0.f, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};  // [e1, e0]
+  EXPECT_NE(hash(ab, 2, 4, 4), hash(ba, 2, 4, 4));
+  EXPECT_EQ(hash(ab, 2, 4, 4), hash(ab, 2, 4, 4));
+  // The same two rows stored with 4 floats of padding per row hash like the packed matrix.
+  const std::vector<float> padded = {
+    1.f, 0.f, 0.f, 0.f, 9.f, 9.f, 9.f, 9.f, 0.f, 1.f, 0.f, 0.f, 9.f, 9.f, 9.f, 9.f};
+  EXPECT_EQ(hash(ab, 2, 4, 4), hash(padded, 2, 4, 8));
+  // Swapping two rows of a larger matrix, and changing one value, change the hash.
+  std::vector<float> m(64 * 8);
+  for (size_t i = 0; i < m.size(); i++) {
+    m[i] = static_cast<float>((i * 2654435761u) % 1000) / 7.f;
+  }
+  auto swapped = m;
+  std::swap_ranges(swapped.begin() + 3 * 8, swapped.begin() + 4 * 8, swapped.begin() + 40 * 8);
+  auto changed = m;
+  changed[100] += 1.f;
+  EXPECT_NE(hash(m, 64, 8, 8), hash(swapped, 64, 8, 8));
+  EXPECT_NE(hash(m, 64, 8, 8), hash(changed, 64, 8, 8));
+}
+
+// More lists than fit in the default 48 KiB of dynamic shared memory for the list scores (12288
+// lists): the assignment must still run (it opts in to more shared memory).
+TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
+{
+  raft::device_resources res;
+  auto stream       = raft::resource::get_cuda_stream(res).get();
+  const int64_t K   = 20000;
+  const int64_t dim = 16;
+  const int64_t B   = 64;
+  auto cents        = raft::make_device_matrix<float, int64_t>(res, K, dim);
+  auto queries      = raft::make_device_matrix<float, int64_t>(res, B, dim);
+  raft::random::RngState rng(11ULL);
+  raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
+  raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
+  index_params ip;
+  ip.metric   = DistanceType::L2Expanded;
+  ip.n_lists  = 16384;  // 64 KiB of scores per query
+  auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+  auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
+  search_params sp;
+  sp.n_probes = 4;
+  assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+  std::vector<uint32_t> out(B);
+  raft::update_host(out.data(), labels.data_handle(), B, stream);
+  raft::resource::sync_stream(res);
+  for (auto l : out) {
+    ASSERT_LT(l, static_cast<uint32_t>(K));
+  }
+
+  // More lists than any current GPU can score per query: rejected when the index is built, with
+  // an error (not a launch failure at the first assign).
+  const int64_t K2 = 70000;
+  auto cents2      = raft::make_device_matrix<float, int64_t>(res, K2, dim);
+  raft::random::normal(res, rng, cents2.data_handle(), K2 * dim, 0.f, 1.f);
+  index_params ip2;
+  ip2.metric  = DistanceType::L2Expanded;
+  ip2.n_lists = static_cast<uint32_t>(K2);
+  EXPECT_THROW(build(res, ip2, raft::make_const_mdspan(cents2.view())), raft::exception);
+}
+
 }  // namespace cuvs::cluster::kmeans::detail::ivf_assign

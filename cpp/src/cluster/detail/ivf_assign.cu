@@ -106,6 +106,28 @@ __global__ void top_p_kernel(
   }
 }
 
+// Dynamic shared memory that `top_p_kernel` needs for `n_lists` lists (one row of float scores).
+// Beyond the default 48 KiB (12288 lists) the launch needs an opt-in (see `assign_impl`).
+static size_t top_p_smem_bytes(int n_lists) { return static_cast<size_t>(n_lists) * sizeof(float); }
+
+// Rejects a list count that the device cannot score per query, at build time rather than at the
+// first assign. The index lives on the device it is built on, which is the one that runs assign.
+static void check_top_p_fits(int n_lists)
+{
+  const size_t bytes = top_p_smem_bytes(n_lists);
+  if (bytes > 48 * 1024) {
+    int dev = 0, smem_optin = 0;
+    RAFT_CUDA_TRY(cudaGetDevice(&dev));
+    RAFT_CUDA_TRY(
+      cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    RAFT_EXPECTS(bytes <= static_cast<size_t>(smem_optin),
+                 "%d lists is more than the device can score per query (at most %zu); use fewer "
+                 "lists (n_lists)",
+                 n_lists,
+                 static_cast<size_t>(smem_optin) / sizeof(float));
+  }
+}
+
 __global__ void init_pairs_kernel(const int* lists, int n, int* keys, int* vals)
 {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -150,9 +172,11 @@ __global__ void merge_pairs_kernel(
 }
 
 // Order-sensitive hash of a row-major matrix (`rows` x `dim`, rows `stride` floats apart): the sum
-// over elements of the element's bit pattern times an odd weight from its logical position
-// (row * dim + col). Addition commutes, so the result does not depend on the thread schedule. This
-// detects accidental mismatches (other values, reordered rows); it is not collision resistant.
+// over elements of a 64-bit mix of the element's bit pattern and its logical position
+// (row * dim + col). The mix is nonlinear, so swapping rows (or any elements) changes the hash
+// (a plain position-weighted sum of the bits would not); addition commutes, so the result does not
+// depend on the thread schedule. This detects accidental mismatches (other values, reordered rows);
+// it is not collision resistant against an adversary.
 __global__ void fingerprint_kernel(
   const float* x, int64_t rows, int64_t dim, int64_t stride, unsigned long long* out)
 {
@@ -161,7 +185,11 @@ __global__ void fingerprint_kernel(
     const float* row                 = x + r * stride;
     const unsigned long long row_pos = static_cast<unsigned long long>(r) * dim;
     for (int64_t c = threadIdx.x; c < dim; c += blockDim.x) {
-      h += static_cast<unsigned long long>(__float_as_uint(row[c])) * (2 * (row_pos + c) + 1);
+      unsigned long long z = (static_cast<unsigned long long>(__float_as_uint(row[c])) << 32) ^
+                             ((row_pos + c) * 0x9E3779B97F4A7C15ULL);
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;  // splitmix64 finalizer
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+      h += z ^ (z >> 31);
     }
   }
   using BR = cub::BlockReduce<unsigned long long, kBlock>;
@@ -760,6 +788,7 @@ auto build(raft::resources const& res,
                                          : static_cast<int>(std::lround(std::sqrt((double)K))),
                           1,
                           K);
+  check_top_p_fits(M);  // fail now, not at the first assign, if this many lists cannot run
   const int align     = static_cast<int>(params.tile_align);
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
 
@@ -1004,7 +1033,8 @@ static void assign_impl(raft::resources const& res,
   const int P      = resolve_n_probes(params.n_probes, M);
   const int64_t NP = (int64_t)B * P;
   RAFT_EXPECTS(NP < (int64_t{1} << 31), "batch * n_probes is too large");
-  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  const size_t top_p_smem = top_p_smem_bytes(M);  // `build` checked that the device allows this
+  cudaStream_t stream     = raft::resource::get_cuda_stream(res).get();
 
   // (1) list scores and each query's top-P lists
   const int Mpad = round_up(M, 8);
@@ -1012,12 +1042,16 @@ static void assign_impl(raft::resources const& res,
   auto probes    = raft::make_device_vector<int, int64_t>(res, NP);
   gemm_tf32(
     res, M, B, dim, idx.list_centers.data_handle(), queries.data_handle(), s1.data_handle(), Mpad);
-  top_p_kernel<<<B, kBlock, (size_t)M * 4, stream>>>(s1.data_handle(),
-                                                     M,
-                                                     Mpad,
-                                                     idx.l2 ? idx.list_bias.data_handle() : nullptr,
-                                                     P,
-                                                     probes.data_handle());
+  if (top_p_smem > 48 * 1024) {
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      top_p_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(top_p_smem)));
+  }
+  top_p_kernel<<<B, kBlock, top_p_smem, stream>>>(s1.data_handle(),
+                                                  M,
+                                                  Mpad,
+                                                  idx.l2 ? idx.list_bias.data_handle() : nullptr,
+                                                  P,
+                                                  probes.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // (2) bucket the (list, query) pairs by list
