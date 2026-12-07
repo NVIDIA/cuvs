@@ -151,14 +151,14 @@ RAFT_KERNEL not_identity_kernel(const T* data, uint32_t dim, bool vectorized, in
       const size_t col = e % dim;
       if (v.x != (row == col ? 1.0f : 0.0f) || v.y != (row == col + 1 ? 1.0f : 0.0f) ||
           v.z != (row == col + 2 ? 1.0f : 0.0f) || v.w != (row == col + 3 ? 1.0f : 0.0f)) {
-        *not_identity = 1;
+        atomicExch(not_identity, 1);
         return;
       }
     }
   } else {
     for (size_t i = tid; i < n_elems; i += stride) {
       if (data[i] != ((i / dim == i % dim) ? 1.0f : 0.0f)) {
-        *not_identity = 1;
+        atomicExch(not_identity, 1);
         return;
       }
     }
