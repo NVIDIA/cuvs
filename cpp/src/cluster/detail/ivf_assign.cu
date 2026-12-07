@@ -241,14 +241,14 @@ constexpr int kFusedBK      = 32;   // k extent of a pipeline stage
 constexpr int kFusedStages  = 3;
 constexpr int kFusedLds     = kFusedBK + 4;  // padded shared-memory row, avoids bank conflicts
 constexpr int kFusedThreads = 256;           // 8 warps: kFusedWM x kFusedWN
-constexpr int kFusedWM      = 2;
+[[maybe_unused]] constexpr int kFusedWM = 2;
 constexpr int kFusedWN      = 4;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define CUVS_IVF_ASSIGN_FUSED_ARCH 1
 #endif
 
-__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred)
+[[maybe_unused]] __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred)
 {
 #ifdef CUVS_IVF_ASSIGN_FUSED_ARCH
   unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
@@ -257,7 +257,7 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pr
 #endif
 }
 
-__device__ __forceinline__ void cp_commit()
+[[maybe_unused]] __device__ __forceinline__ void cp_commit()
 {
 #ifdef CUVS_IVF_ASSIGN_FUSED_ARCH
   asm volatile("cp.async.commit_group;\n" ::);
@@ -273,7 +273,7 @@ __device__ __forceinline__ void cp_wait()
 }
 
 // Round to nearest (ties away from zero), the rounding cuBLAS applies for TF32 inputs.
-__device__ __forceinline__ unsigned to_tf32_rna(float x)
+[[maybe_unused]] __device__ __forceinline__ unsigned to_tf32_rna(float x)
 {
   unsigned r = 0;
 #ifdef CUVS_IVF_ASSIGN_FUSED_ARCH
@@ -282,7 +282,7 @@ __device__ __forceinline__ unsigned to_tf32_rna(float x)
   return r;
 }
 
-__device__ __forceinline__ void mma_tf32(float* c, const unsigned* a, const unsigned* b)
+[[maybe_unused]] __device__ __forceinline__ void mma_tf32(float* c, const unsigned* a, const unsigned* b)
 {
 #ifdef CUVS_IVF_ASSIGN_FUSED_ARCH
   asm volatile(
