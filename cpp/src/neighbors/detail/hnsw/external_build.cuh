@@ -1020,6 +1020,7 @@ std::unique_ptr<index<T>> build_external(
                                                 ace_ef_construction,
                                                 cagra::hnsw_heuristic_type::SAME_GRAPH_FOOTPRINT,
                                                 params.metric);
+        partition_params.metric                    = params.metric;
         partition_params.graph_degree              = graph_degree;
         partition_params.intermediate_graph_degree = intermediate_graph_degree;
         RAFT_EXPECTS(
@@ -1088,7 +1089,9 @@ std::unique_ptr<index<T>> build_external(
           for (uint64_t local = 0; local < count; ++local) {
             for (uint64_t edge = 0; edge < actual_graph_degree; ++edge) {
               uint32_t neighbor = host_view(local, edge);
-              RAFT_EXPECTS(neighbor < rows, "External HNSW partition neighbor is out of range");
+              RAFT_EXPECTS(
+                neighbor < rows || neighbor == cuvs::neighbors::cagra::kInvalidNeighbor<uint32_t>,
+                "External HNSW partition neighbor is out of range");
             }
             uint64_t core_row = base + local;
             write_hnsw_base_row(output,
