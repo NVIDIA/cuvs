@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include <unistd.h>
 
@@ -580,7 +581,7 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
         hnsw_index = hnsw::from_cagra(handle_, hnsw_params, cagra_index, host_vectors);
       } else {
         auto padded      = make_host_padded_dataset(handle_, database_host.view());
-        auto cagra_index = cagra::build(handle_, cagra_params, padded->as_dataset_view());
+        auto cagra_index = cagra::build(handle_, cagra_params, std::as_const(*padded).view());
         EXPECT_THROW(hnsw::from_cagra(handle_, hnsw_params, cagra_index), std::exception);
         hnsw_index = hnsw::from_cagra(handle_, hnsw_params, cagra_index, host_vectors);
       }
