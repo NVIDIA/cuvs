@@ -314,6 +314,19 @@ __device__ __forceinline__ void cp_wait()
 
 // Rounds x to TF32 in place (the centroids are rounded once at build so the fused kernel can feed
 // them to the tensor cores without converting).
+// dst row p = src row perm[p], for p < n_rows. One block per row; dim is a multiple of 4, so rows
+// are 16-byte aligned and are moved as float4.
+__global__ void gather_rows_kernel(
+  const float* src, const int32_t* perm, float* dst, int64_t n_rows, int dim)
+{
+  const int64_t p = blockIdx.x;
+  if (p >= n_rows) return;
+  const auto* s = reinterpret_cast<const float4*>(src + static_cast<size_t>(perm[p]) * dim);
+  auto* d       = reinterpret_cast<float4*>(dst + static_cast<size_t>(p) * dim);
+  for (int c = threadIdx.x; c < dim / 4; c += blockDim.x)
+    d[c] = s[c];
+}
+
 __global__ void round_tf32_kernel(float* x, size_t n)
 {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
@@ -817,12 +830,10 @@ auto build(raft::resources const& res,
   idx.perm_centroids = raft::make_device_matrix<float, int64_t>(res, rows, dim);
   RAFT_CUDA_TRY(
     cudaMemsetAsync(idx.perm_centroids.data_handle(), 0, (size_t)rows * dim * 4, stream));
-  // Rows of `cents` in list order (cosine: normalized). Row gather via per-row copies.
-  for (int p = 0; p < K; p++)
-    raft::copy(idx.perm_centroids.data_handle() + (size_t)p * dim,
-               cents.data_handle() + (size_t)h_perm[p] * dim,
-               dim,
-               stream);
+  // Rows of `cents` in list order (cosine: normalized), gathered in one launch through `perm_id`.
+  gather_rows_kernel<<<K, 64, 0, stream>>>(
+    cents.data_handle(), idx.perm_id.data_handle(), idx.perm_centroids.data_handle(), K, dim);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
   idx.perm_bias = raft::make_device_vector<float, int64_t>(res, l2 ? rows : 0);
   if (l2) {
     half_sq_norm_kernel<<<rows, kBlock, 0, stream>>>(
