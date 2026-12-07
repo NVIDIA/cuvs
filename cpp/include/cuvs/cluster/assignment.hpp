@@ -59,8 +59,15 @@ struct ivf_assignment_params {
    * Optional prebuilt index, not owned (must outlive the call). If null, an index is built from the
    * centroids on every call and discarded; build once with `build_ivf_assignment_index` and
    * pass it here to reuse it across calls. When set, `n_lists` and `kmeans_n_iters` are ignored and
-   * the number of centroids, the dimension and the metric must match the call (else it throws).
-   * The index is only read, so it may be shared by concurrent calls.
+   * the number of centroids, the dimension and the metric must match the call, and the index must
+   * have been built from the very same centroid values in the same order (else it throws): its
+   * labels are row numbers of the matrix it was built from. The values are verified once: an index
+   * built from an ivf-pq index (`ivf_pq::build_ivf_assignment_index`) is bound to it and passes
+   * without further checks; an index built from a centroid matrix is verified by the first call
+   * with each ivf-pq index and is then bound to that one. The binding is the address of the ivf-pq
+   * index's cluster centers, so rebuild the assignment index if those centers change in place (for
+   * example by an extend with adaptive centers). The index is only read, so it may be shared by
+   * concurrent calls.
    */
   const ivf_assignment_index* index = nullptr;
 };

@@ -101,6 +101,8 @@ struct index {
   uint32_t dim         = 0;
   uint32_t n_lists     = 0;
   uint32_t tile_align  = 0;
+  /** Hash of the centroids the index was built from (see `fingerprint`). */
+  uint64_t fingerprint = 0;
   /** True when scores are x.c - |c|^2/2 (L2); false when they are plain x.c. */
   bool l2 = false;
 
@@ -129,6 +131,14 @@ struct index {
   raft::device_vector<int32_t, int64_t> list_size_d;
   raft::device_vector<int32_t, int64_t> list_order_d;
 };
+
+/**
+ * Order-sensitive 64-bit hash of the centroid values; two matrices with equal contents have equal
+ * fingerprints. Costs one pass over the centroids and a stream synchronization.
+ */
+auto fingerprint(raft::resources const& res,
+                 raft::device_matrix_view<const float, int64_t, raft::row_major> centroids)
+  -> uint64_t;
 
 /** Groups `centroids` ([n_centroids, dim], f32) into lists. */
 auto build(raft::resources const& res,

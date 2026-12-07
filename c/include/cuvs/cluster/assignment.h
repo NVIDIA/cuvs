@@ -80,7 +80,10 @@ struct cuvsAssignmentParams {
    * Optional prebuilt index, not owned (must outlive the call); NULL builds one
    * per call and discards it. When set, it must have been built for `kind`, the
    * index-building parameters (e.g. `ivf.n_lists`) are ignored, and its
-   * centroid count, dimension and metric must match the call.
+   * centroid count, dimension and metric must match the call, and it must
+   * have been built from the very same centroid values in the same order.
+   * That is verified once per IVF-PQ index (not on every call), and it is not
+   * remembered across changes made to the index's centers in place.
    */
   cuvsAssignmentIndex_t index;
 };

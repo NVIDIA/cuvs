@@ -147,6 +147,25 @@ __global__ void merge_pairs_kernel(
   labels[q] = static_cast<uint32_t>(arg);
 }
 
+// Order-sensitive hash of the n floats at x: the sum over elements of a 64-bit mix of the element's
+// bits and position (addition commutes, so the result does not depend on the thread schedule).
+__global__ void fingerprint_kernel(const float* x, size_t n, unsigned long long* out)
+{
+  unsigned long long h = 0;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
+       i += (size_t)gridDim.x * blockDim.x) {
+    unsigned long long z = (static_cast<unsigned long long>(__float_as_uint(x[i])) << 32) ^
+                           (i * 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;  // splitmix64 finalizer
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    h += z ^ (z >> 31);
+  }
+  using BR = cub::BlockReduce<unsigned long long, kBlock>;
+  __shared__ typename BR::TempStorage t;
+  unsigned long long tot = BR(t).Sum(h);
+  if (threadIdx.x == 0) atomicAdd(out, tot);
+}
+
 // Row r of x scaled to unit norm (a zero row is left alone).
 __global__ void normalize_rows_kernel(float* x, int dim)
 {
@@ -666,6 +685,23 @@ index::index(raft::resources const& res)
 {
 }
 
+auto fingerprint(raft::resources const& res,
+                 raft::device_matrix_view<const float, int64_t, raft::row_major> centroids)
+  -> uint64_t
+{
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  const size_t n      = static_cast<size_t>(centroids.extent(0)) * centroids.extent(1);
+  auto d_out          = raft::make_device_scalar<unsigned long long>(res, 0ULL);
+  RAFT_CUDA_TRY(cudaMemsetAsync(d_out.data_handle(), 0, sizeof(unsigned long long), stream));
+  const int blocks = static_cast<int>(std::min<size_t>(1024, (n + kBlock - 1) / kBlock + 1));
+  fingerprint_kernel<<<blocks, kBlock, 0, stream>>>(centroids.data_handle(), n, d_out.data_handle());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  unsigned long long h = 0;
+  raft::update_host(&h, d_out.data_handle(), 1, stream);
+  raft::resource::sync_stream(res);
+  return static_cast<uint64_t>(h);
+}
+
 auto build(raft::resources const& res,
            const index_params& params,
            raft::device_matrix_view<const float, int64_t, raft::row_major> centroids) -> index
@@ -694,6 +730,7 @@ auto build(raft::resources const& res,
   idx.n_lists     = M;
   idx.tile_align  = align;
   idx.l2          = l2;
+  idx.fingerprint = fingerprint(res, centroids);
 
   // Working copy of the centroids (normalized for cosine).
   auto cents = raft::make_device_matrix<float, int64_t>(res, K, dim);

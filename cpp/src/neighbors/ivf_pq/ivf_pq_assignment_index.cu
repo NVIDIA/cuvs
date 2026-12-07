@@ -6,6 +6,7 @@
 #include <cuvs/cluster/assignment.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 
+#include "../../cluster/detail/ivf_assignment_impl.hpp"
 #include "ivf_pq_build.cuh"
 
 #include <raft/core/device_mdarray.hpp>
@@ -21,11 +22,14 @@ auto build_ivf_assignment_index(raft::resources const& handle,
   auto centers = raft::make_device_matrix<float, int64_t>(
     handle, static_cast<int64_t>(index.n_lists()), static_cast<int64_t>(index.dim()));
   detail::extract_centers(handle, index, centers.view());
-  return cuvs::cluster::build_ivf_assignment_index(
+  auto result = cuvs::cluster::build_ivf_assignment_index(
     handle,
     params,
     raft::make_const_mdspan(centers.view()),
     detail::coarse_clustering_metric(index.metric()));
+  // Built from this index's centers: `transform` need not verify them again for this index.
+  result.get().validated_source.store(index.centers().data_handle(), std::memory_order_release);
+  return result;
 }
 
 }  // namespace cuvs::neighbors::ivf_pq

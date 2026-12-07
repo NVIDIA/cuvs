@@ -189,6 +189,57 @@ TEST_P(IvfPqTransformIvfTest, PrebuiltIndexIsReused)
   EXPECT_EQ(b.codes, c.codes);
 }
 
+// The centroids of a prebuilt index are verified once per ivf-pq index: an index built from
+// centers by hand passes its own ivf-pq index on every call, and is rejected by another ivf-pq
+// index of the same shape and metric (also when it was built from the first ivf-pq index).
+TEST_P(IvfPqTransformIvfTest, PrebuiltIndexIsBoundToItsSource)
+{
+  const auto p = GetParam();
+  ivf_assignment_params prebuilt;
+  prebuilt.n_probes = 4;
+
+  auto by_hand = centers_index(coarse_metric());
+  prebuilt.index = &by_hand;
+  auto first     = run(assignment_params{prebuilt});  // verifies the centroids
+  auto second    = run(assignment_params{prebuilt});  // skips the verification
+  EXPECT_EQ(first.labels, second.labels);
+
+  // A second ivf-pq index with the same shape and metric but other centers.
+  auto train2 = raft::make_device_matrix<float, int64_t>(res_, p.n_train, p.dim);
+  raft::random::RngState rng(777ULL);
+  raft::random::normal(res_, rng, train2.data_handle(), p.n_train * p.dim, 0.f, 1.f);
+  index_params ip;
+  ip.metric            = p.metric;
+  ip.n_lists           = p.n_lists;
+  ip.pq_dim            = p.pq_dim;
+  ip.kmeans_n_iters    = 5;
+  ip.add_data_on_build = false;
+  auto other           = build(res_, ip, raft::make_const_mdspan(train2.view()));
+  auto labels          = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_rows);
+  auto codes           = raft::make_device_matrix<uint8_t, int64_t>(res_, p.n_rows, code_cols_);
+
+  auto from_first = build_ivf_assignment_index(res_, *index_, ivf_assignment_params{});
+  prebuilt.index  = &from_first;
+  // Fine with the ivf-pq index it was built from (no verification needed) ...
+  EXPECT_NO_THROW(run(assignment_params{prebuilt}));
+  // ... and rejected by the other one.
+  EXPECT_THROW(transform(res_,
+                         other,
+                         raft::make_const_mdspan(data_->view()),
+                         labels.view(),
+                         codes.view(),
+                         std::optional<assignment_params>{prebuilt}),
+               raft::exception);
+  // The rejection is not remembered as a match.
+  EXPECT_THROW(transform(res_,
+                         other,
+                         raft::make_const_mdspan(data_->view()),
+                         labels.view(),
+                         codes.view(),
+                         std::optional<assignment_params>{prebuilt}),
+               raft::exception);
+}
+
 // An index that does not match the call is rejected.
 TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
 {
@@ -211,6 +262,29 @@ TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
                                                                  : DistanceType::CosineExpanded;
     auto gidx  = centers_index(other);
     gp.index   = &gidx;
+    EXPECT_THROW(run(assignment_params{gp}), raft::exception);
+  }
+  // Same shape and metric, different values: random centroids, and the index's own centers in
+  // another order. The labels of such an index would be wrong row numbers, so it must be rejected.
+  {
+    auto centers = raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim());
+    raft::random::RngState rng(2ULL);
+    raft::random::normal(res_, rng, centers.data_handle(), centers.size(), 0.f, 1.f);
+    auto other = build_ivf_assignment_index(
+      res_, ivf_assignment_params{}, raft::make_const_mdspan(centers.view()), coarse_metric());
+    gp.index = &other;
+    EXPECT_THROW(run(assignment_params{gp}), raft::exception);
+
+    auto own = raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim());
+    helpers::extract_centers(res_, *index_, own.view());
+    auto swapped = raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim());
+    const int64_t d = index_->dim(), n = index_->n_lists();
+    // rotate the rows by one
+    raft::copy(swapped.data_handle(), own.data_handle() + d, (n - 1) * d, stream_);
+    raft::copy(swapped.data_handle() + (n - 1) * d, own.data_handle(), d, stream_);
+    auto rotated = build_ivf_assignment_index(
+      res_, ivf_assignment_params{}, raft::make_const_mdspan(swapped.view()), coarse_metric());
+    gp.index = &rotated;
     EXPECT_THROW(run(assignment_params{gp}), raft::exception);
   }
   // Wrong dimension.
