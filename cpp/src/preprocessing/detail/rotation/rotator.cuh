@@ -10,7 +10,7 @@
 //   - fht_kac : Fast Hadamard Transform + Kac's walk, O(n_rows*D*logD)
 //
 // This layer owns NO state. The rotation matrix / flip bits live in device
-// buffers owned by the caller (the public `rabitq::rotator` struct holds them
+// buffers owned by the caller (the public `rotation::rotator` struct holds them
 // in raft containers); the functions below only
 //   (a) report the buffer sizes the caller must allocate,
 //   (b) generate the state into caller-provided buffers, and
@@ -20,19 +20,22 @@
 // the padded dimension on every launch, so nothing has to be cached.
 //
 
-#ifndef RABITQ_GPU_ROTATOR_GPU_CUH
-#define RABITQ_GPU_ROTATOR_GPU_CUH
+#ifndef CUVS_PREPROCESSING_ROTATION_ROTATOR_CUH
+#define CUVS_PREPROCESSING_ROTATION_ROTATOR_CUH
 
 #include <cstdint>
 
 #include <cuda_runtime.h>
-#include <cuvs/preprocessing/quantize/rabitq.hpp>
+#include <cuvs/preprocessing/rotate.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
-namespace cuvs::preprocessing::quantize::rabitq::detail {
+namespace cuvs::preprocessing::rotation::detail {
 
 // ---------------------------------------------------------------------------
+/// Validate state before using it in rotation or quantization.
+void check_rotator(rotator_view<const float> rot);
+
 // Sizes. The public layer allocates its raft containers from these.
 // ---------------------------------------------------------------------------
 
@@ -106,6 +109,6 @@ void rotate(raft::resources const& res,
             raft::device_matrix_view<const float, int64_t, raft::row_major> in,
             raft::device_matrix_view<float, int64_t, raft::row_major> out);
 
-}  // namespace cuvs::preprocessing::quantize::rabitq::detail
+}  // namespace cuvs::preprocessing::rotation::detail
 
-#endif  // RABITQ_GPU_ROTATOR_GPU_CUH
+#endif  // CUVS_PREPROCESSING_ROTATION_ROTATOR_CUH

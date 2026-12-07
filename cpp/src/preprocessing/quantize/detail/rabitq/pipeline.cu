@@ -36,13 +36,14 @@ void prepare_residuals(raft::resources const& res,
 {
   const int64_t D = rotator.padded_dim;
   auto stream     = raft::resource::get_cuda_stream(res);
-  rotate(res, rotator, data, residuals);
+  rotation::detail::rotate(res, rotator, data, residuals);
   if (centroid.has_value()) {
-    rotate(res,
-           rotator,
-           raft::make_device_matrix_view<const float, int64_t>(
-             centroid->data_handle(), 1, data.extent(1)),
-           raft::make_device_matrix_view<float, int64_t>(rotated_centroid.data_handle(), 1, D));
+    rotation::detail::rotate(
+      res,
+      rotator,
+      raft::make_device_matrix_view<const float, int64_t>(
+        centroid->data_handle(), 1, data.extent(1)),
+      raft::make_device_matrix_view<float, int64_t>(rotated_centroid.data_handle(), 1, D));
     raft::matrix::linewise_op<raft::Apply::ALONG_ROWS>(
       res,
       raft::make_const_mdspan(residuals),

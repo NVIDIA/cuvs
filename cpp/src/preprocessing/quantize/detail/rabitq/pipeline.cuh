@@ -34,7 +34,9 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
-#include "rotator.cuh"
+#include "../../../detail/rotation/rotator.cuh"
+
+#include <cuvs/preprocessing/quantize/rabitq.hpp>
 
 namespace cuvs::preprocessing::quantize::rabitq::detail {
 

@@ -4,10 +4,10 @@
  */
 
 #include "../../neighbors/detail/ann_utils.cuh"
+#include "../detail/rotation/rotator.cuh"
 #include "./detail/rabitq/pipeline.cuh"
 #include "./detail/rabitq/quantize.cuh"
 #include "./detail/rabitq/rescale_search.cuh"
-#include "./detail/rabitq/rotator.cuh"
 
 #include <cuvs/preprocessing/quantize/rabitq.hpp>
 
@@ -46,23 +46,13 @@ void check_params(params const& p)
 
 void check_rotator(rabitq::rotator<float> const& rot)
 {
-  RAFT_EXPECTS(rot.padded_dim > 0,
-               "rabitq: rotator is not initialized (padded_dim == 0); use make_rotator()");
-  RAFT_EXPECTS(rot.padded_dim % 32 == 0, "rabitq: rotator.padded_dim must be a multiple of 32");
-  if (rot.kind == rotator_kind::matmul) {
-    RAFT_EXPECTS(rot.rotation_matrix.extent(0) == rot.padded_dim &&
-                   rot.rotation_matrix.extent(1) == rot.padded_dim,
-                 "rabitq: rotator.rotation_matrix must be padded_dim x padded_dim");
-  } else {
-    RAFT_EXPECTS(rot.flip_bits.extent(0) == detail::flip_bytes(rot.padded_dim),
-                 "rabitq: rotator.flip_bits must hold flip_bytes(padded_dim) bytes");
-  }
+  rotation::detail::check_rotator(rot.view());
 }
 
 void check_encoder(rabitq::encoder const& q)
 {
   RAFT_EXPECTS(q.dim > 0, "rabitq: encoder is not initialized (dim == 0); use make_encoder()");
-  RAFT_EXPECTS(q.padded_dim == detail::padded_dim(q.dim),
+  RAFT_EXPECTS(q.padded_dim == rotation::detail::padded_dim(q.dim),
                "rabitq: encoder.padded_dim is inconsistent with encoder.dim");
   check_params(q.params_quantizer);
 }
@@ -410,24 +400,8 @@ void transform_residuals_full_impl(
 template <typename T>
 auto make_rotator(raft::resources const& res, params const& params, int64_t dim) -> rotator<T>
 {
-  RAFT_EXPECTS(dim > 0, "rabitq::make_rotator: dim must be positive");
   check_params(params);
-
-  rotator<T> rot{res};
-  rot.kind       = params.rotator;
-  rot.padded_dim = detail::padded_dim(dim);
-
-  auto stream = raft::resource::get_cuda_stream(res);
-  if (rot.kind == rotator_kind::matmul) {
-    rot.rotation_matrix =
-      raft::make_device_matrix<T, int64_t, raft::row_major>(res, rot.padded_dim, rot.padded_dim);
-    detail::init_state_matmul(res, params.seed, rot.rotation_matrix.view());
-  } else {
-    rot.flip_bits =
-      raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(rot.padded_dim));
-    detail::init_state_fht_kac(stream.get(), params.seed, rot.flip_bits.view());
-  }
-  return rot;
+  return rotation::make_rotator(res, dim, params.rotator, params.seed);
 }
 
 template CUVS_EXPORT auto make_rotator<float>(raft::resources const&, params const&, int64_t)
@@ -444,7 +418,7 @@ encoder make_encoder(raft::resources const& res, params const& params, int64_t d
   encoder q;
   q.params_quantizer = params;
   q.dim              = dim;
-  q.padded_dim       = detail::padded_dim(dim);
+  q.padded_dim       = rotation::detail::padded_dim(dim);
   // RaBitQ is data-oblivious: the only thing to "learn" is the shared scaling
   // factor of the fast path, and it is estimated from random probe vectors.
   if (params.use_fast) {
@@ -476,21 +450,7 @@ void rotate(raft::resources const& res,
             raft::device_matrix_view<const float, int64_t, raft::row_major> in,
             raft::device_matrix_view<float, int64_t, raft::row_major> out)
 {
-  check_rotator(rotator);
-  const int64_t n_rows = in.extent(0);
-  check_rows(n_rows);
-  RAFT_EXPECTS(out.extent(0) == n_rows, "rabitq::rotate: in and out must have the same row count");
-  RAFT_EXPECTS(in.extent(1) > 0 && in.extent(1) <= rotator.padded_dim,
-               "rabitq::rotate: input width must be in [1, rotator.padded_dim]");
-  RAFT_EXPECTS(out.extent(1) == rotator.padded_dim,
-               "rabitq::rotate: output width must equal rotator.padded_dim");
-  if (n_rows == 0) { return; }
-  auto view = rotator.view();
-  RAFT_EXPECTS(in.data_handle() != out.data_handle() ||
-                 (in.extent(1) == rotator.padded_dim && detail::supports_inplace_rotate(view)),
-               "rabitq::rotate: in-place rotation requires already-padded input and "
-               "rotator_kind::fht_kac");
-  detail::rotate(res, view, in, out);
+  rotation::rotate(res, rotator.view(), in, out);
 }
 
 void transform(raft::resources const& res,
