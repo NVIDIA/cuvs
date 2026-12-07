@@ -392,8 +392,7 @@ pub struct cuvsIvfAssignmentParams {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of cuvsIvfAssignmentParams"]
-        [::std::mem::size_of::<cuvsIvfAssignmentParams>() - 12usize];
+    ["Size of cuvsIvfAssignmentParams"][::std::mem::size_of::<cuvsIvfAssignmentParams>() - 12usize];
     ["Alignment of cuvsIvfAssignmentParams"]
         [::std::mem::align_of::<cuvsIvfAssignmentParams>() - 4usize];
     ["Offset of field: cuvsIvfAssignmentParams::n_lists"]
