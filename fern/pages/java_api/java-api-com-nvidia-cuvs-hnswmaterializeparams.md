@@ -13,7 +13,7 @@ public class HnswMaterializeParams
 Parameters for materializing a layered HNSW artifact into a standard hnswlib
 index file on disk.
 
-## Public Members
+## Public and Protected Members
 
 ### getDatasetPath
 
