@@ -160,7 +160,7 @@ class pruned_assignment {
           cuvs::distance::pruned_top_1_nn_workspace_size<T, FilterT>(n_rows_, row_batch_size_))))
   {
     // The input rows do not change between iterations, so cache their filter norms once.
-    pruned_nn::squared_norms(
+    pruned_nn::squared_norms<FilterT>(
       handle, X.data_handle(), n_rows_, dim_, pruned_nn::kPartialDim, row_norms_.data_handle());
   }
 
@@ -177,12 +177,12 @@ class pruned_assignment {
       const auto offset        = kCopyRows ? (i / prefix) * dim + i % prefix : i;
       return static_cast<FilterT>(source[offset]);
     });
-    pruned_nn::squared_norms(handle_,
-                             filter_centroids_.data_handle(),
-                             n_clusters_,
-                             filter_dim_,
-                             pruned_nn::kPartialDim,
-                             centroid_norms_.data_handle());
+    pruned_nn::squared_norms<FilterT>(handle_,
+                                      filter_centroids_.data_handle(),
+                                      n_clusters_,
+                                      filter_dim_,
+                                      pruned_nn::kPartialDim,
+                                      centroid_norms_.data_handle());
     const T* kernel_centroids = nullptr;
     if constexpr (kCopyRows) {
       kernel_centroids = centroids.data_handle();

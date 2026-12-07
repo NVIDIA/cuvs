@@ -65,9 +65,10 @@ __host__ __device__ inline float adsampling_ratio(uint32_t i, uint32_t dim, floa
 
 /**
  * Squared norm over the first `cols` elements of each row, with one warp per row. The separate
- * row stride lets the kernel read only the prefix of each vector.
+ * row stride lets the kernel read only the prefix of each vector. Rounding to FilterT matches
+ * the fused filter's dot product inputs.
  */
-template <typename T>
+template <typename FilterT, typename T>
 RAFT_KERNEL squared_norms_kernel(
   const T* __restrict__ rows, int64_t n, int64_t stride, int64_t cols, float* __restrict__ out)
 {
@@ -75,21 +76,21 @@ RAFT_KERNEL squared_norms_kernel(
   if (row >= n) { return; }
   float s = 0.f;
   for (int64_t j = threadIdx.x % raft::warp_size(); j < cols; j += raft::warp_size()) {
-    const float v = static_cast<float>(rows[row * stride + j]);
+    const float v = static_cast<float>(static_cast<FilterT>(rows[row * stride + j]));
     s += v * v;
   }
   s = raft::warpReduce(s);
   if (threadIdx.x % raft::warp_size() == 0) { out[row] = s; }
 }
 
-template <typename T>
+template <typename FilterT, typename T>
 void squared_norms(
   const raft::resources& handle, const T* rows, int64_t n, int64_t stride, int64_t cols, float* out)
 {
   constexpr uint32_t kThreads = 256;
   const auto blocks           = raft::ceildiv<int64_t>(n * raft::warp_size(), kThreads);
   raft::launch_kernel(
-    handle, blocks, kThreads, squared_norms_kernel<T>, rows, n, stride, cols, out);
+    handle, blocks, kThreads, squared_norms_kernel<FilterT, T>, rows, n, stride, cols, out);
 }
 
 using packed_winner = long long;
