@@ -11,9 +11,18 @@ These pages are generated from the documented public headers in the cuVS source 
 
 ## Common
 
+- [Binary](/api-reference/cpp-api-core-dataset-binary)
 - [Bloom Filter](/api-reference/cpp-api-core-bloom-filter)
 - [Common Types](/api-reference/cpp-api-common-types)
+- [Dense](/api-reference/cpp-api-core-dataset-dense)
+- [Empty](/api-reference/cpp-api-core-dataset-empty)
+- [Rabitq](/api-reference/cpp-api-core-dataset-rabitq)
 - [Roaring Allowlist](/api-reference/cpp-api-core-roaring-allowlist)
+- [Sparse](/api-reference/cpp-api-core-dataset-sparse)
+- [SQ](/api-reference/cpp-api-core-dataset-sq)
+- [Type](/api-reference/cpp-api-core-dataset-type)
+- [View](/api-reference/cpp-api-core-dataset-view)
+- [Vpq](/api-reference/cpp-api-core-dataset-vpq)
 
 ## Distance
 
@@ -29,8 +38,10 @@ These pages are generated from the documented public headers in the cuVS source 
 - [Common](/api-reference/cpp-api-neighbors-common)
 - [Dynamic Batching](/api-reference/cpp-api-neighbors-dynamic-batching)
 - [Epsilon Neighborhood](/api-reference/cpp-api-neighbors-epsilon-neighborhood)
+- [Gpipnn](/api-reference/cpp-api-neighbors-gpipnn)
 - [HNSW](/api-reference/cpp-api-neighbors-hnsw)
 - [Index](/api-reference/cpp-api-neighbors-composite-index)
+- [IVF Binary](/api-reference/cpp-api-neighbors-ivf-binary)
 - [IVF Flat](/api-reference/cpp-api-neighbors-ivf-flat)
 - [IVF PQ](/api-reference/cpp-api-neighbors-ivf-pq)
 - [IVF Rabitq](/api-reference/cpp-api-neighbors-ivf-rabitq)
@@ -47,6 +58,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [Binary](/api-reference/cpp-api-preprocessing-quantize-binary)
 - [PCA](/api-reference/cpp-api-preprocessing-pca)
 - [PQ](/api-reference/cpp-api-preprocessing-quantize-pq)
+- [Rabitq](/api-reference/cpp-api-preprocessing-quantize-rabitq)
 - [Scalar](/api-reference/cpp-api-preprocessing-quantize-scalar)
 - [Spectral Embedding](/api-reference/cpp-api-preprocessing-spectral-embedding)
 
