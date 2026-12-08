@@ -1,11 +1,10 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
-#include <cuvs/cluster/assignment.h>
 #include <cuvs/core/c_api.h>
 #include <cuvs/distance/distance.h>
 #include <dlpack/dlpack.h>
@@ -624,72 +623,6 @@ CUVS_EXPORT cuvsError_t cuvsIvfPqTransform(cuvsResources_t res,
                                DLManagedTensor* input_dataset,
                                DLManagedTensor* output_labels,
                                DLManagedTensor* output_dataset);
-/**
- * @brief Transform the input data by applying pq-encoding, with a chosen assignment of the
- * vectors to their cluster
- *
- * Same as `cuvsIvfPqTransform`, except that the cluster of each vector (its label) is found with
- * the given assignment backend. With `assignment` NULL this is `cuvsIvfPqTransform`. With the
- * IVF backend the labels are approximate and, unless `assignment->index` is set, an
- * assignment index is built from the cluster centers once per call; build it once with
- * `cuvsIvfPqBuildAssignmentIndex` to reuse it across calls.
- *
- * @param[in] res cuvsResources_t opaque C handle
- * @param[in] index IVF-PQ index
- * @param[in] input_dataset DLManagedTensor* vectors to transform
- * @param[out] output_labels DLManagedTensor* Vector of cluster labels for each vector in the input
- * @param[out] output_dataset DLManagedTensor* input vectors after pq-encoding
- * @param[in] assignment how to find the cluster of each vector, or NULL for the default
- * @return cuvsError_t
- */
-CUVS_EXPORT cuvsError_t cuvsIvfPqTransformWithAssignment(cuvsResources_t res,
-                                                         cuvsIvfPqIndex_t index,
-                                                         DLManagedTensor* input_dataset,
-                                                         DLManagedTensor* output_labels,
-                                                         DLManagedTensor* output_dataset,
-                                                         cuvsAssignmentParams_t assignment);
-
-/**
- * @brief Build an assignment index from the cluster centers of an IVF-PQ index
- *
- * The result is what `cuvsIvfPqTransformWithAssignment` builds internally when no index is given;
- * it uses the coarse metric of the IVF-PQ index. Pass it back through `params->index`. Only the
- * index-building parameters of `params` are used (`params->index` is ignored).
- *
- * @param[in] res cuvsResources_t opaque C handle
- * @param[in] index IVF-PQ index
- * @param[in] params assignment backend and its index-building parameters
- * @param[out] assignment_index index to build, allocated with `cuvsAssignmentIndexCreate`; a
- * previously built index is replaced
- * @return cuvsError_t
- */
-CUVS_EXPORT cuvsError_t cuvsIvfPqBuildAssignmentIndex(cuvsResources_t res,
-                                                      cuvsIvfPqIndex_t index,
-                                                      cuvsAssignmentParams_t params,
-                                                      cuvsAssignmentIndex_t assignment_index);
-
-/**
- * @brief Check that an assignment index was built from the cluster centers of an IVF-PQ index
- *
- * `cuvsIvfPqTransformWithAssignment` does not check, on each call, that a prebuilt assignment index
- * matches the centers it assigns to (only the shape and metric); that is the caller's contract.
- * This function checks it, once, so the cost is shared by all calls that use the pair. It compares
- * a hash of the IVF-PQ index's cluster centers with the one recorded when the assignment index was
- * built: other values or a different row order give `*matches == false`. It guards against
- * mix-ups, not adversarial inputs. Call it again after anything changes the cluster centers in
- * place (for example an extend with adaptive centers). Blocks until the check is done.
- *
- * @param[in] res cuvsResources_t opaque C handle
- * @param[in] index IVF-PQ index
- * @param[in] assignment_index a built assignment index
- * @param[out] matches true if the assignment index matches the cluster centers of `index` (same
- * count, dimension, metric and values)
- * @return cuvsError_t
- */
-CUVS_EXPORT cuvsError_t cuvsIvfPqValidateAssignmentIndex(cuvsResources_t res,
-                                                         cuvsIvfPqIndex_t index,
-                                                         cuvsAssignmentIndex_t assignment_index,
-                                                         bool* matches);
 /**
  * @}
  */
