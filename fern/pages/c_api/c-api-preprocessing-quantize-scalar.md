@@ -18,7 +18,7 @@ CUVS_SCALAR_PER_DIM_SHARED_SCALE gives each dimension its own offset but one sha
 ```c
 enum cuvsScalarQuantizationMode {
   CUVS_SCALAR_GLOBAL = 0,
-  CUVS_SCALAR_PER_DIMENSION = 1,
+  CUVS_SCALAR_PER_DIM = 1,
   CUVS_SCALAR_PER_DIM_SHARED_SCALE = 2
 };
 ```
@@ -28,7 +28,7 @@ enum cuvsScalarQuantizationMode {
 | Name | Value |
 | --- | --- |
 | `CUVS_SCALAR_GLOBAL` | `0` |
-| `CUVS_SCALAR_PER_DIMENSION` | `1` |
+| `CUVS_SCALAR_PER_DIM` | `1` |
 | `CUVS_SCALAR_PER_DIM_SHARED_SCALE` | `2` |
 
 <a id="cuvsscalarquantizerparams"></a>

@@ -32,7 +32,7 @@ namespace scalar {
  * Select global or per-dimension quantization bounds.
  *
  * - GLOBAL: one lower and one upper bound shared by all dimensions.
- * - PER_DIMENSION: a lower and an upper bound for each dimension, so each dimension has its own
+ * - PER_DIM: a lower and an upper bound for each dimension, so each dimension has its own
  *   offset and scale.
  * - PER_DIM_SHARED_SCALE: a lower bound for each dimension and one width shared by all, so each
  *   dimension has its own offset but all share one scale. The L2 distance between two decoded rows
@@ -43,7 +43,7 @@ namespace scalar {
  *   different ranges waste code resolution under one scale; rotate such data first, for example
  *   with a random orthogonal rotation such as the RaBitQ rotator.
  */
-enum class quantization_mode { GLOBAL, PER_DIMENSION, PER_DIM_SHARED_SCALE };
+enum class quantization_mode { GLOBAL, PER_DIM, PER_DIM_SHARED_SCALE };
 
 /**
  * @brief quantizer parameters.
@@ -93,7 +93,7 @@ struct quantizer_view {
    * float data. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero
    * and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to
    * finite output limits. Equal bounds represent a constant range; every code decodes to that
-   * value. */
+   * value, saturated to the output type's finite limits. */
   struct global_type {
     /** Lower bound shared by all dimensions. */
     double min = 0;

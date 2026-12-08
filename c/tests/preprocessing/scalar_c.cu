@@ -94,7 +94,7 @@ TYPED_TEST_SUITE(ScalarQuantizerC, ScalarTypes);
 
 TYPED_TEST(ScalarQuantizerC, PerDimensionRoundTrip)
 {
-  ASSERT_EQ(this->train(CUVS_SCALAR_PER_DIMENSION, this->device), CUVS_SUCCESS);
+  ASSERT_EQ(this->train(CUVS_SCALAR_PER_DIM, this->device), CUVS_SUCCESS);
   // Per-dimension bounds are not global bounds.
   double min = 0, max = 0;
   EXPECT_EQ(cuvsScalarQuantizerGetBounds(this->quantizer, &min, &max), CUVS_ERROR);
@@ -146,15 +146,15 @@ TYPED_TEST(ScalarQuantizerC, GlobalBoundsAndRoundTrip)
 using ScalarQuantizerCFloat = ScalarQuantizerC<float>;
 TEST_F(ScalarQuantizerCFloat, HostRetraining)
 {
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, device), CUVS_SUCCESS);
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, device), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   check_per_dimension_round_trip();
 }
 
 TEST_F(ScalarQuantizerCFloat, RetrainingChangesMode)
 {
   ASSERT_EQ(train(CUVS_SCALAR_GLOBAL, host), CUVS_SUCCESS);
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   check_per_dimension_round_trip();
   ASSERT_EQ(train(CUVS_SCALAR_GLOBAL, host), CUVS_SUCCESS);
   expect_global_bounds(0, 255);
@@ -163,9 +163,9 @@ TEST_F(ScalarQuantizerCFloat, RetrainingChangesMode)
 
 TEST_F(ScalarQuantizerCFloat, InvalidTrainingPreservesQuantizer)
 {
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   params->quantile = 0;
-  EXPECT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_ERROR);
+  EXPECT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_ERROR);
   params->quantile = 1;
   EXPECT_EQ(train(static_cast<cuvsScalarQuantizationMode>(3), host), CUVS_ERROR);
   check_per_dimension_round_trip();
@@ -173,14 +173,14 @@ TEST_F(ScalarQuantizerCFloat, InvalidTrainingPreservesQuantizer)
 
 TEST_F(ScalarQuantizerCFloat, RejectsUnsupportedOutputType)
 {
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   encoded.dl_tensor.dtype.code = kDLUInt;
   EXPECT_EQ(cuvsScalarQuantizerTransform(res, quantizer, &device, &encoded), CUVS_ERROR);
 }
 
 TEST_F(ScalarQuantizerCFloat, RejectsMismatchedWidth)
 {
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   device.dl_tensor.shape[1]  = 2;
   encoded.dl_tensor.shape[1] = 2;
   EXPECT_EQ(cuvsScalarQuantizerTransform(res, quantizer, &device, &encoded), CUVS_ERROR);
@@ -188,7 +188,7 @@ TEST_F(ScalarQuantizerCFloat, RejectsMismatchedWidth)
 
 TEST_F(ScalarQuantizerCFloat, RejectsHostPerDimensionTransforms)
 {
-  ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
+  ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   EXPECT_EQ(cuvsScalarQuantizerTransform(res, quantizer, &host, &host_encoded), CUVS_ERROR);
   EXPECT_EQ(cuvsScalarQuantizerInverseTransform(res, quantizer, &host_encoded, &host), CUVS_ERROR);
 }

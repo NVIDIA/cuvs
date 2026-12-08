@@ -3008,7 +3008,7 @@ unsafe extern "C" {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum cuvsScalarQuantizationMode {
     CUVS_SCALAR_GLOBAL = 0,
-    CUVS_SCALAR_PER_DIMENSION = 1,
+    CUVS_SCALAR_PER_DIM = 1,
     CUVS_SCALAR_PER_DIM_SHARED_SCALE = 2,
 }
 #[repr(C)]

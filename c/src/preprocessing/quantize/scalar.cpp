@@ -41,8 +41,8 @@ void _train(cuvsResources_t res,
   quantizer_params.quantile = params.quantile;
   switch (params.mode) {
     case CUVS_SCALAR_GLOBAL: quantizer_params.range = scalar::quantization_mode::GLOBAL; break;
-    case CUVS_SCALAR_PER_DIMENSION:
-      quantizer_params.range = scalar::quantization_mode::PER_DIMENSION;
+    case CUVS_SCALAR_PER_DIM:
+      quantizer_params.range = scalar::quantization_mode::PER_DIM;
       break;
     case CUVS_SCALAR_PER_DIM_SHARED_SCALE:
       quantizer_params.range = scalar::quantization_mode::PER_DIM_SHARED_SCALE;
