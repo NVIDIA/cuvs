@@ -8,6 +8,7 @@
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "kmeans_ann_assignment_core.cuh"
 #include "kmeans_batch_loader.cuh"
+#include "kmeans_byte_input.cuh"
 #include "kmeans_common.cuh"
 #include "kmeans_fp16_input.cuh"
 
@@ -350,7 +351,8 @@ template <typename DataT,
           typename IndexT,
           typename Accessor,
           typename InputT         = DataT,
-          typename WeightAccessor = Accessor>
+          typename WeightAccessor = Accessor,
+          typename CentroidT      = DataT>
 void kmeans_fit(
   raft::resources const& handle,
   const cuvs::cluster::kmeans::params& pams,
@@ -358,7 +360,7 @@ void kmeans_fit(
   std::optional<
     raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, WeightAccessor>>
     sample_weight,
-  raft::device_matrix_view<DataT, IndexT> centroids,
+  raft::device_matrix_view<CentroidT, IndexT> centroids,
   raft::host_scalar_view<DataT> inertia,
   raft::host_scalar_view<IndexT> n_iter,
   std::optional<std::reference_wrapper<rmm::device_uvector<char>>> workspace = std::nullopt);
@@ -666,9 +668,12 @@ void initScalableKMeansPlusPlus(raft::resources const& handle,
 /**
  * @brief Unified k-means fit (works with host or device data).
  *
- * @tparam DataT    Data / weight type
- * @tparam IndexT   Index type
- * @tparam Accessor Accessor policy (host or device); deduced from X
+ * @tparam DataT     Data / weight type
+ * @tparam IndexT    Index type
+ * @tparam Accessor  Accessor policy (host or device); deduced from X
+ * @tparam InputT    Element type of X: DataT, or half, int8_t or uint8_t with float DataT
+ * @tparam CentroidT Element type of the returned centroids: DataT, or half for int8_t and
+ *                   uint8_t X, which also runs the nearest-centroid search in FP16
  *
  * @param[in]     handle        The raft handle.
  * @param[in]     pams          Parameters for the KMeans model.
@@ -690,7 +695,8 @@ template <typename DataT,
           typename IndexT,
           typename Accessor,
           typename InputT,
-          typename WeightAccessor>
+          typename WeightAccessor,
+          typename CentroidT>
 void kmeans_fit(
   raft::resources const& handle,
   const cuvs::cluster::kmeans::params& pams,
@@ -698,7 +704,7 @@ void kmeans_fit(
   std::optional<
     raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, WeightAccessor>>
     sample_weight,
-  raft::device_matrix_view<DataT, IndexT> centroids,
+  raft::device_matrix_view<CentroidT, IndexT> centroids,
   raft::host_scalar_view<DataT> inertia,
   raft::host_scalar_view<IndexT> n_iter,
   std::optional<std::reference_wrapper<rmm::device_uvector<char>>> workspace)
@@ -733,12 +739,20 @@ void kmeans_fit(
 
   constexpr bool data_on_device = raft::is_device_mdspan_v<decltype(X)>;
 
-  constexpr bool native_fp16  = std::is_same_v<InputT, half>;
-  constexpr bool may_use_tf32 = !native_fp16 && kmeans_may_require_tf32_norms_v<DataT>;
+  // FP16, int8 and uint8 rows train FP32 centroids. The search runs in FP16 for FP16 rows or FP16
+  // centroids, and in FP32 otherwise.
+  constexpr bool byte_input    = std::is_same_v<InputT, int8_t> || std::is_same_v<InputT, uint8_t>;
+  constexpr bool low_precision = std::is_same_v<InputT, half> || byte_input;
+  constexpr bool may_use_tf32  = !low_precision && kmeans_may_require_tf32_norms_v<DataT>;
   static_assert(std::is_same_v<InputT, DataT> ||
-                (native_fp16 && std::is_same_v<DataT, float> && data_on_device));
-  std::optional<fp16_kmeans_input<IndexT>> fp16_input;
-  if constexpr (native_fp16) { fp16_input.emplace(handle); }
+                (low_precision && std::is_same_v<DataT, float> && data_on_device));
+  static_assert(std::is_same_v<CentroidT, DataT> ||
+                (byte_input && std::is_same_v<CentroidT, half>));
+  using low_precision_input_t = std::conditional_t<byte_input,
+                                                   byte_kmeans_input<InputT, CentroidT, IndexT>,
+                                                   fp16_kmeans_input<IndexT>>;
+  std::optional<low_precision_input_t> low_precision_input;
+  if constexpr (low_precision) { low_precision_input.emplace(handle); }
 
   const DataT* weight_ptr =
     sample_weight.has_value() ? sample_weight.value().data_handle() : nullptr;
@@ -793,8 +807,8 @@ void kmeans_fit(
     raft::random::RngState random_state(iter_params.rng_state.seed);
 
     if (iter_params.init == cuvs::cluster::kmeans::params::InitMethod::Random) {
-      if constexpr (native_fp16) {
-        auto samples = raft::make_device_matrix<half, IndexT>(handle, n_clusters, n_features);
+      if constexpr (low_precision) {
+        auto samples = raft::make_device_matrix<InputT, IndexT>(handle, n_clusters, n_features);
         raft::matrix::sample_rows(handle, random_state, X, samples.view());
         raft::linalg::unaryOp(centroidsRawData.data_handle(),
                               samples.data_handle(),
@@ -814,7 +828,7 @@ void kmeans_fit(
       };
 
       if constexpr (data_on_device) {
-        if constexpr (native_fp16) {
+        if constexpr (low_precision) {
           // Existing FP32 seeding remains unchanged. This initialization-only buffer
           // is released before Lloyd iterations; assignment never promotes the dataset.
           auto seed_data = raft::make_device_matrix<float, IndexT>(handle, n_samples, n_features);
@@ -978,14 +992,14 @@ void kmeans_fit(
       raft::make_device_matrix_view<const InputT, IndexT>(batch_ptr, batch_size, n_features);
     auto norm_view =
       raft::make_device_vector_view<DataT, IndexT>(L2NormBatch.data_handle(), batch_size);
-    if constexpr (native_fp16) {
+    if constexpr (low_precision) {
       raft::linalg::coalesced_reduction(
         handle,
         batch_view,
         norm_view,
         0.f,
         false,
-        [] __device__(half value, IndexT) {
+        [] __device__(InputT value, IndexT) {
           const float v = float(value);
           return v * v;
         },
@@ -1065,7 +1079,7 @@ void kmeans_fit(
       auto new_centroids_view =
         raft::make_device_matrix_view<DataT, IndexT>(new_centroids_ptr, n_clusters, n_features);
 
-      if constexpr (native_fp16) { fp16_input->refresh(handle, centroids_const); }
+      if constexpr (low_precision) { low_precision_input->refresh(handle, centroids_const); }
 
       // ANN index is rebuilt on EVERY iteration: the centroids change each iteration, so an index
       // built earlier would describe stale centroid positions.
@@ -1120,23 +1134,23 @@ void kmeans_fit(
           }
         }
 
-        if constexpr (native_fp16) {
-          fp16_input->process(handle,
-                              batch_data_view,
-                              batch_weights_view,
-                              centroids_const,
-                              metric,
-                              iter_params.batch_samples,
-                              iter_params.batch_centroids,
-                              assignment_output,
-                              l2_const_view,
-                              L2NormBuf_OR_DistBuf,
-                              ws,
-                              centroid_sums.view(),
-                              weight_per_cluster.view(),
-                              clustering_cost.view(),
-                              batch_workspace,
-                              batch_cost.view());
+        if constexpr (low_precision) {
+          low_precision_input->process(handle,
+                                       batch_data_view,
+                                       batch_weights_view,
+                                       centroids_const,
+                                       metric,
+                                       iter_params.batch_samples,
+                                       iter_params.batch_centroids,
+                                       assignment_output,
+                                       l2_const_view,
+                                       L2NormBuf_OR_DistBuf,
+                                       ws,
+                                       centroid_sums.view(),
+                                       weight_per_cluster.view(),
+                                       clustering_cost.view(),
+                                       batch_workspace,
+                                       batch_cost.view());
         } else {
           process_batch<DataT, IndexT>(handle,
                                        batch_data_view,
@@ -1203,8 +1217,17 @@ void kmeans_fit(
     }
 
     {
-      auto centroids_const = raft::make_device_matrix_view<const DataT, IndexT>(
-        cur_centroids_ptr, n_clusters, n_features);
+      auto centroids_view =
+        raft::make_device_matrix_view<DataT, IndexT>(cur_centroids_ptr, n_clusters, n_features);
+      auto centroids_const = raft::make_const_mdspan(centroids_view);
+      if constexpr (!std::is_same_v<CentroidT, DataT>) {
+        // Report the inertia of the centroids that are returned.
+        raft::linalg::map(
+          handle,
+          centroids_view,
+          [] __device__(DataT value) { return static_cast<DataT>(static_cast<CentroidT>(value)); },
+          centroids_const);
+      }
 
       iter_inertia = DataT{0};
       raft::matrix::fill(handle, clustering_cost.view(), DataT{0});
@@ -1252,16 +1275,16 @@ void kmeans_fit(
           prefetch_batch((batch_pos + 1) % data_batches.num_batches());
         }
 
-        if constexpr (native_fp16) {
+        if constexpr (low_precision) {
           // Final inertia uses the authoritative FP32 centroids, not their FP16 shadow.
           // Promote only reusable bounded chunks; assignment never promotes the whole dataset.
           const IndexT tile = getDataBatchSize(
             iter_params.batch_samples > 0 ? iter_params.batch_samples : 32768, cur_batch_size);
           for (IndexT offset = 0; offset < cur_batch_size;) {
             const IndexT rows = std::min(tile, cur_batch_size - offset);
-            const auto batch  = fp16_input->promote(
+            const auto batch  = low_precision_input->promote(
               handle,
-              raft::make_device_matrix_view<const half, IndexT>(
+              raft::make_device_matrix_view<const InputT, IndexT>(
                 batch_data_view.data_handle() + static_cast<size_t>(offset) * n_features,
                 rows,
                 n_features));
@@ -1327,7 +1350,10 @@ void kmeans_fit(
     if (iter_inertia < inertia[0]) {
       inertia[0] = iter_inertia;
       n_iter[0]  = std::min(n_current_iter, static_cast<IndexT>(iter_params.max_iter));
-      raft::copy(centroids.data_handle(), cur_centroids_ptr, centroid_buf_size, stream);
+      raft::copy(handle,
+                 centroids,
+                 raft::make_device_matrix_view<const DataT, IndexT>(
+                   cur_centroids_ptr, n_clusters, n_features));
     }
     RAFT_LOG_DEBUG("KMeans.fit after iteration-%d/%d: inertia - %f, n_iter - %d",
                    seed_iter + 1,
