@@ -113,6 +113,10 @@ class DatasetConfig:
         Vector dimensions
     subset_size : Optional[int]
         Subset size for testing
+    filters_file : Optional[str]
+        Path to the per-query filter bitsets (one bitset per filter)
+    query_filter_file : Optional[str]
+        Path to the map from each query to its filter
     """
 
     name: str
@@ -123,6 +127,8 @@ class DatasetConfig:
     distance: str = "euclidean"
     dims: Optional[int] = None
     subset_size: Optional[int] = None
+    filters_file: Optional[str] = None
+    query_filter_file: Optional[str] = None
 
 
 class ConfigLoader(ABC):
@@ -295,6 +301,8 @@ class ConfigLoader(ABC):
             distance=dataset_conf.get("distance", "euclidean"),
             dims=dataset_conf.get("dims"),
             subset_size=subset_size,
+            filters_file=_resolve(dataset_conf.get("filters_file")),
+            query_filter_file=_resolve(dataset_conf.get("query_filter_file")),
         )
 
     def load_yaml_file(self, file_path: str) -> dict:

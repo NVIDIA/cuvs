@@ -29,6 +29,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <fstream>
@@ -193,6 +194,9 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
 
   void set_search_param(const search_param_base& param, const void* filter_bitset) override;
 
+  void set_query_filters(const query_filters& filters) override;
+  void select_batch(size_t first_query) override;
+
   void set_search_dataset(const T* dataset, size_t nrow) override;
 
   void search(const T* queries,
@@ -265,6 +269,17 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   bool dynamic_batching_conservative_dispatch_;
 
   std::shared_ptr<cuvs::neighbors::filtering::base_filter> filter_;
+
+  /** The filter of every search call, prepared by `set_query_filters`; shared by copies. */
+  struct call_filters {
+    size_t batch_size;
+    // Indexed by call: call `c` searches the queries [c * batch_size, (c + 1) * batch_size).
+    std::vector<std::shared_ptr<cuvs::neighbors::filtering::base_filter>> filters;
+    // Indexed by call: `search_params::filtering_rate`; negative leaves it to the library.
+    std::vector<float> filtering_rates;
+  };
+  std::shared_ptr<const call_filters> call_filters_;
+
   std::vector<std::shared_ptr<index_type>> sub_indices_;
   std::vector<std::shared_ptr<host_index_type>> sub_host_indices_;
   std::shared_ptr<std::vector<raft::device_matrix<T, int64_t, raft::row_major>>>
@@ -444,6 +459,7 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
                                            const void* filter_bitset)
 {
   if (index_) { filter_ = make_cuvs_filter(filter_bitset, index_->size()); }
+  call_filters_.reset();
   auto sp = dynamic_cast<const search_param&>(param);
   bool needs_dynamic_batcher_update =
     (dynamic_batching_max_batch_size_ != sp.dynamic_batching_max_batch_size) ||
@@ -539,6 +555,68 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
   }
 
   detail::maybe_log_cagra_persistent_concurrency_hint(search_params_.persistent);
+}
+
+template <typename T, typename IdxT>
+void cuvs_cagra<T, IdxT>::set_query_filters(const query_filters& filters)
+{
+  RAFT_EXPECTS(!dynamic_batcher_, "cagra: query filters can't be combined with dynamic_batching.");
+  RAFT_EXPECTS(
+    index_params_.num_dataset_splits <= 1 || index_params_.merge_type == CagraMergeType::kPhysical,
+    "cagra: query filters can't be combined with a multi-split index searched as a logical merge.");
+  RAFT_EXPECTS(refine_ratio_ <= 1.0f,
+               "cagra: query filters can't be combined with refine_ratio > 1.");
+  RAFT_EXPECTS(index_ && static_cast<size_t>(index_->size()) == filters.n_rows,
+               "cagra: the query filters cover %zu rows, but the index has %zu.",
+               filters.n_rows,
+               index_ ? static_cast<size_t>(index_->size()) : size_t{0});
+  if (search_params_.persistent) {
+    // The persistent kernel restarts whenever the filter changes, which would happen inside the
+    // timed calls; it is only meaningful when all calls share one filter.
+    for (size_t i = 1; i < filters.n_queries; i++) {
+      RAFT_EXPECTS(filters.map[i] == filters.map[0],
+                   "cagra: persistent search with query filters needs one filter for all queries.");
+    }
+  }
+
+  // A bitset filter applies to a whole search call, so all queries of a call must share one.
+  for (size_t first = 0; first < filters.n_queries; first += filters.batch_size) {
+    for (size_t i = first + 1; i < first + filters.batch_size; i++) {
+      if (filters.map[i] != filters.map[first]) {
+        throw std::runtime_error(
+          "cagra: query filters need one filter per search call, but the call of queries [" +
+          std::to_string(first) + ", " + std::to_string(first + filters.batch_size) +
+          ") mixes filters " + std::to_string(filters.map[first]) + " and " +
+          std::to_string(filters.map[i]) +
+          ". Use a batch size of 1 or a query filter map that is uniform within each batch.");
+      }
+    }
+  }
+
+  auto result                = std::make_shared<call_filters>();
+  result->batch_size         = filters.batch_size;
+  const auto* device_bitsets = filters.device_bitsets();
+  for (size_t first = 0; first < filters.n_queries; first += filters.batch_size) {
+    auto f = filters.map[first];
+    result->filters.push_back(
+      std::make_shared<cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>>(
+        raft::core::bitset_view<uint32_t, int64_t>(const_cast<uint32_t*>(device_bitsets[f]),
+                                                   static_cast<int64_t>(filters.n_rows))));
+    // The library's default rate for a bitset filter, with its clamp (`bitset_filtering_rate` in
+    // cpp/src/neighbors/cagra.cuh). Passing it saves counting the bitset on the GPU in every call.
+    result->filtering_rates.push_back(
+      std::clamp(static_cast<float>(filters.filtering_rates[f]), 0.0f, 0.999f));
+  }
+  call_filters_ = std::move(result);
+}
+
+template <typename T, typename IdxT>
+void cuvs_cagra<T, IdxT>::select_batch(size_t first_query)
+{
+  if (!call_filters_) { return; }
+  auto call                     = first_query / call_filters_->batch_size;
+  filter_                       = call_filters_->filters[call];
+  search_params_.filtering_rate = call_filters_->filtering_rates[call];
 }
 
 template <typename T, typename IdxT>
