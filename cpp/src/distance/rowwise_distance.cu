@@ -9,8 +9,8 @@
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 #include <raft/util/reduction.cuh>
+#include <raft/util/warp_primitives.cuh>
 
-#include <cub/warp/warp_reduce.cuh>
 #include <math_constants.h>
 
 #include <algorithm>
@@ -89,13 +89,8 @@ __device__ float wide_cosine_distance(const float* x, const float* y, index_type
 }
 
 template <DistanceType Metric, bool Nullable>
-__device__ bool score_row(device_input x,
-                          device_input y,
-                          index_type row,
-                          index_type width,
-                          float* scores,
-                          int lane,
-                          typename cub::WarpReduce<accumulator<Metric>>::TempStorage& scratch)
+__device__ bool score_row(
+  device_input x, device_input y, index_type row, index_type width, float* scores, int lane)
 {
   auto const x_row = x.rows == 1 ? 0 : row;
   auto const y_row = y.rows == 1 ? 0 : row;
@@ -132,19 +127,18 @@ __device__ bool score_row(device_input x,
   }
 
   if constexpr (Nullable) {
-    if (!__all_sync(full_warp, valid)) { return false; }
+    if (!raft::all(valid, full_warp)) { return false; }
   }
 
-  cub::WarpReduce<accumulator<Metric>> reduce(scratch);
   if constexpr (Metric == DistanceType::CosineExpanded) {
-    auto const sums = reduce.Reduce(partial, sum_cosine{});
+    auto const sums = raft::warpReduce(partial, sum_cosine{});
     // Keep the common path in FP32. Leave room at both ends of the exponent
     // range for the products and the normalization.
     constexpr float min_sum = 0x1p-96f;
     constexpr float max_sum = 0x1p96f;
     bool const use_wide     = lane == 0 && !(sums.xx >= min_sum && sums.xx <= max_sum &&
                                          sums.yy >= min_sum && sums.yy <= max_sum);
-    if (__shfl_sync(full_warp, static_cast<int>(use_wide), 0)) {
+    if (raft::shfl(static_cast<int>(use_wide), 0, warp_size, full_warp)) {
       auto const distance =
         wide_cosine_distance(x.values + x_start, y.values + y_start, width, lane);
       if (lane == 0) { scores[row] = distance; }
@@ -152,7 +146,7 @@ __device__ bool score_row(device_input x,
       scores[row] = 1.0f - sums.dot / (sqrtf(sums.xx) * sqrtf(sums.yy));
     }
   } else {
-    auto const result = reduce.Sum(partial);
+    auto const result = raft::warpReduce(partial);
     if (lane == 0) { scores[row] = result; }
   }
   return true;
@@ -170,7 +164,6 @@ __global__ void rowwise_kernel(device_input x,
                                float* scores,
                                mask_word* out_validity)
 {
-  __shared__ typename cub::WarpReduce<accumulator<Metric>>::TempStorage scratch[warps_per_block];
   __shared__ bool valid_rows[rows_per_block<Nullable>];
   int const lane = threadIdx.x % warp_size;
   int const warp = threadIdx.x / warp_size;
@@ -180,20 +173,17 @@ __global__ void rowwise_kernel(device_input x,
   for (index_type tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     auto const base = tile * rows_per_block<Nullable>;
     for (int i = warp; i < rows_per_block<Nullable>; i += warps_per_block) {
-      auto const row = base + i;
-      bool const valid =
-        row < rows && score_row<Metric, Nullable>(x, y, row, width, scores, lane, scratch[warp]);
+      auto const row   = base + i;
+      bool const valid = row < rows && score_row<Metric, Nullable>(x, y, row, width, scores, lane);
       if constexpr (Nullable) {
         if (lane == 0) { valid_rows[i] = valid; }
       }
-      // The next row may reuse this warp's CUB scratch space.
-      __syncwarp(full_warp);
     }
 
     if constexpr (Nullable) {
       __syncthreads();
       if (warp == 0) {
-        auto const bits = __ballot_sync(full_warp, valid_rows[lane]);
+        auto const bits = raft::ballot(valid_rows[lane], full_warp);
         if (lane == 0) { out_validity[tile] = bits; }
       }
       __syncthreads();
