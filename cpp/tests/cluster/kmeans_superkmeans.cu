@@ -33,9 +33,8 @@ namespace cuvs {
 namespace {
 
 constexpr int64_t kRows              = 4000;
-constexpr int64_t kDim               = 200;  // below one dimension tile: no pruning
+constexpr int64_t kDim               = 1536;
 constexpr int64_t kClusters          = 300;
-constexpr int64_t kPrunedDim         = 1536;
 constexpr int64_t kRowAlignmentBytes = 16;
 
 double sq_dist(const float* a, const float* b, int64_t dim)
@@ -183,12 +182,7 @@ void fit_predict(raft::handle_t& handle,
 
 }  // namespace
 
-/* Without pruning SuperKMeans is Lloyd's algorithm from random start rows. The GPU assignment
- * rounds its GEMM operands to TF32, so a run on float data drifts from an exact reference once
- * near-ties go the other way: the test compares against the reference where that cannot happen,
- * and checks the invariants of Lloyd's output otherwise.
- */
-TEST(KmeansSuperKMeans, Fallback)
+TEST(KmeansSuperKMeans, FitAndPredict)
 {
   raft::handle_t handle;
 
@@ -200,7 +194,15 @@ TEST(KmeansSuperKMeans, Fallback)
     float inertia;
     double ref_inertia;
     auto X = make_data<half>(handle, h_X);
-    fit_predict<half>(handle, raft::make_const_mdspan(X.view()), 1, centroids, labels, inertia);
+    try {
+      fit_predict<half>(handle, raft::make_const_mdspan(X.view()), 1, centroids, labels, inertia);
+    } catch (const raft::logic_error& e) {
+      if (std::string{e.what()}.find("SuperKMeans pruning kernel is unavailable") !=
+          std::string::npos) {
+        GTEST_SKIP() << e.what();
+      }
+      throw;
+    }
     reference_superkmeans(
       h_X,
       kRows,
@@ -378,107 +380,72 @@ TEST_P(KmeansSuperKMeansPruned, Pruned)
 
 INSTANTIATE_TEST_SUITE_P(DimensionTails,
                          KmeansSuperKMeansPruned,
-                         ::testing::Values(kPrunedDim,
-                                           kPrunedDim + kRowAlignmentBytes / sizeof(half)));
+                         ::testing::Values(kDim, kDim + kRowAlignmentBytes / sizeof(half)));
 
 TEST(KmeansSuperKMeans, AlignmentRequirements)
 {
-  constexpr int64_t n_rows = 1024, n_clusters = 300;
-  for (int64_t dim : {1024, 1280}) {
-    raft::handle_t handle;
-    auto stream = raft::resource::get_cuda_stream(handle);
-    auto check  = [&](auto value) {
-      using T      = decltype(value);
-      auto storage = raft::make_device_vector<T, int64_t>(handle, n_rows * dim + 1);
-      auto centers = raft::make_device_vector<float, int64_t>(handle, n_clusters * dim + 1);
-      auto labels  = raft::make_device_vector<uint32_t, int64_t>(handle, n_rows);
-      std::vector<T> host(n_rows * dim);
-      for (int64_t i = 0; i < n_rows * dim; ++i) {
-        host[i] = static_cast<T>(std::sin(static_cast<float>(i) * 0.13f));
-      }
-      cuvs::cluster::kmeans::experimental::superkmeans_params params;
-      params.n_iters = 3;
-      for (auto offsets : {std::pair{1, 0}, std::pair{0, 1}, std::pair{1, 1}}) {
-        SCOPED_TRACE(sizeof(T));
-        SCOPED_TRACE(offsets.first);
-        SCOPED_TRACE(offsets.second);
-        auto X = raft::make_device_matrix_view<const T, int64_t>(
-          storage.data_handle() + offsets.first, n_rows, dim);
-        auto C = raft::make_device_matrix_view<float, int64_t>(
-          centers.data_handle() + offsets.second, n_clusters, dim);
-        raft::copy(storage.data_handle() + offsets.first, host.data(), host.size(), stream);
-        float inertia = 0;
-        if (dim > 1024) {
-          EXPECT_THROW(
-            cuvs::cluster::kmeans::experimental::fit_predict(
-              handle, params, X, C, labels.view(), raft::make_host_scalar_view(&inertia)),
-            raft::logic_error);
-          continue;
-        }
-        cuvs::cluster::kmeans::experimental::fit_predict(
-          handle, params, X, C, labels.view(), raft::make_host_scalar_view(&inertia));
-        std::vector<float> host_centers(n_clusters * dim);
-        std::vector<uint32_t> host_labels(n_rows);
-        raft::copy(host_centers.data(), C.data_handle(), host_centers.size(), stream);
-        raft::copy(host_labels.data(), labels.data_handle(), n_rows, stream);
-        raft::resource::sync_stream(handle);
-        double expected = 0;
-        for (int64_t r = 0; r < n_rows; ++r) {
-          ASSERT_LT(host_labels[r], n_clusters);
-          for (int64_t j = 0; j < dim; ++j) {
-            const double diff = static_cast<float>(host[r * dim + j]) -
-                                host_centers[int64_t{host_labels[r]} * dim + j];
-            expected += diff * diff;
-          }
-        }
-        EXPECT_TRUE(std::isfinite(inertia));
-        EXPECT_NEAR(inertia, expected, 1e-4 * expected);
-      }
-    };
-    check(float{});
-    check(half{});
-  }
+  constexpr int64_t n_rows = 1024;
+  raft::handle_t handle;
+  auto check = [&](auto value) {
+    using T      = decltype(value);
+    auto storage = raft::make_device_vector<T, int64_t>(handle, n_rows * kDim + 1);
+    auto centers = raft::make_device_vector<float, int64_t>(handle, kClusters * kDim + 1);
+    auto labels  = raft::make_device_vector<uint32_t, int64_t>(handle, n_rows);
+    cuvs::cluster::kmeans::experimental::superkmeans_params params;
+    for (auto [row_offset, centroid_offset] : {std::pair{1, 0}, std::pair{0, 1}}) {
+      SCOPED_TRACE(sizeof(T));
+      SCOPED_TRACE(row_offset);
+      SCOPED_TRACE(centroid_offset);
+      auto X = raft::make_device_matrix_view<const T, int64_t>(
+        storage.data_handle() + row_offset, n_rows, kDim);
+      auto C = raft::make_device_matrix_view<float, int64_t>(
+        centers.data_handle() + centroid_offset, kClusters, kDim);
+      EXPECT_THROW(
+        cuvs::cluster::kmeans::experimental::fit_predict(handle, params, X, C, labels.view()),
+        raft::logic_error);
+    }
+  };
+  check(float{});
+  check(half{});
 }
 
-TEST(KmeansSuperKMeans, UntiledDimensionFallback)
+TEST(KmeansSuperKMeans, RejectsUnprunableShape)
 {
   raft::handle_t handle;
   cuvs::cluster::kmeans::experimental::superkmeans_params params;
-  params.n_iters = 3;
-  auto X_odd     = raft::make_device_matrix<float, int64_t>(handle, 1000, 384);
-  auto centroids = raft::make_device_matrix<float, int64_t>(handle, 300, 384);
-  RAFT_CUDA_TRY(cudaMemsetAsync(X_odd.data_handle(),
-                                0,
-                                X_odd.size() * sizeof(float),
-                                raft::resource::get_cuda_stream(handle).get()));
-  float inertia = -1;
-  cuvs::cluster::kmeans::experimental::fit(handle,
-                                           params,
-                                           raft::make_const_mdspan(X_odd.view()),
-                                           centroids.view(),
-                                           raft::make_host_scalar_view(&inertia));
-  EXPECT_EQ(inertia, 0);
+  for (auto [dim, n_clusters] :
+       {std::pair<int64_t, int64_t>{1024, kClusters}, std::pair<int64_t, int64_t>{kDim, 256}}) {
+    SCOPED_TRACE(dim);
+    SCOPED_TRACE(n_clusters);
+    auto X         = raft::make_device_matrix<float, int64_t>(handle, 1000, dim);
+    auto centroids = raft::make_device_matrix<float, int64_t>(handle, n_clusters, dim);
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      X.data_handle(), 0, X.size() * sizeof(float), raft::resource::get_cuda_stream(handle).get()));
+    EXPECT_THROW(cuvs::cluster::kmeans::experimental::fit(
+                   handle, params, raft::make_const_mdspan(X.view()), centroids.view()),
+                 raft::logic_error);
+  }
 }
 
 TEST(KmeansSuperKMeans, RejectsUnsupported)
 {
   raft::handle_t handle;
   cuvs::cluster::kmeans::experimental::superkmeans_params params;
-  auto X               = raft::make_device_matrix<float, int64_t>(handle, 1000, 256);
-  auto small_centroids = raft::make_device_matrix<float, int64_t>(handle, 8, 256);
-  params.metric        = cuvs::distance::DistanceType::InnerProduct;
+  auto X         = raft::make_device_matrix<float, int64_t>(handle, 1000, kDim);
+  auto centroids = raft::make_device_matrix<float, int64_t>(handle, kClusters, kDim);
+  params.metric  = cuvs::distance::DistanceType::InnerProduct;
   EXPECT_THROW(cuvs::cluster::kmeans::experimental::fit(
-                 handle, params, raft::make_const_mdspan(X.view()), small_centroids.view()),
+                 handle, params, raft::make_const_mdspan(X.view()), centroids.view()),
                raft::logic_error);
 
   params.metric                        = cuvs::distance::DistanceType::L2Expanded;
-  constexpr int64_t invalid_stride_dim = kPrunedDim + 1;
+  constexpr int64_t invalid_stride_dim = kDim + 1;
   auto X_odd = raft::make_device_matrix<float, int64_t>(handle, 1000, invalid_stride_dim);
   auto C_odd = raft::make_device_matrix<float, int64_t>(handle, 300, invalid_stride_dim);
   EXPECT_THROW(cuvs::cluster::kmeans::experimental::fit(
                  handle, params, raft::make_const_mdspan(X_odd.view()), C_odd.view()),
                raft::logic_error);
-  auto too_many = raft::make_device_matrix<float, int64_t>(handle, 1001, 256);
+  auto too_many = raft::make_device_matrix<float, int64_t>(handle, 1001, kDim);
   EXPECT_THROW(cuvs::cluster::kmeans::experimental::fit(
                  handle, params, raft::make_const_mdspan(X.view()), too_many.view()),
                raft::logic_error);

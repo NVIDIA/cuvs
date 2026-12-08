@@ -41,16 +41,6 @@ namespace cuvs::cluster::kmeans::detail::superkmeans {
 
 namespace pruned_nn = cuvs::distance::detail::pruned_nn;
 
-// Pruning only pays off with enough dimensions and centroids to discard; below these thresholds
-// every iteration assigns with the full 1-NN.
-constexpr int64_t kMinPrunedK   = 256;
-constexpr int64_t kMinPrunedDim = 1024;
-
-inline bool prunes(int64_t n_clusters, int64_t dim)
-{
-  return dim > kMinPrunedDim && n_clusters > kMinPrunedK;
-}
-
 /** Sum of squared distances of the rows to their assigned centroids. */
 template <typename T>
 auto inertia(const raft::resources& handle,
@@ -81,13 +71,31 @@ auto inertia(const raft::resources& handle,
 template <typename T>
 void validate(const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
               raft::device_matrix_view<const T, int64_t> X,
-              raft::device_matrix_view<const float, int64_t> centroids)
+              raft::device_matrix_view<const float, int64_t> centroids,
+              std::optional<raft::device_vector_view<uint32_t, int64_t>> labels)
 {
   RAFT_EXPECTS(params.metric == cuvs::distance::DistanceType::L2Expanded,
                "SuperKMeans supports only the L2Expanded metric");
-  RAFT_EXPECTS(centroids.extent(0) > 0, "The number of centroids must be strictly positive");
-  RAFT_EXPECTS(centroids.extent(1) == X.extent(1),
+  // Require pruning eligibility at the training boundary. Callers can select Lloyd's explicitly.
+  const auto dim = X.extent(1);
+  RAFT_EXPECTS(centroids.extent(0) > 256, "SuperKMeans needs more than 256 clusters");
+  RAFT_EXPECTS(dim > 1024, "SuperKMeans needs more than 1024 dimensions");
+  RAFT_EXPECTS(centroids.extent(1) == dim,
                "Number of features in dataset and centroids are different");
+  RAFT_EXPECTS(!labels.has_value() || labels->extent(0) == X.extent(0),
+               "Number of rows in dataset and labels are different");
+  RAFT_EXPECTS(X.extent(0) >= centroids.extent(0),
+               "SuperKMeans needs at least as many rows as clusters");
+  RAFT_EXPECTS(params.n_iters > 0, "SuperKMeans needs at least one iteration");
+  RAFT_EXPECTS(dim % (pruned_nn::kAlignment / sizeof(T)) == 0,
+               "SuperKMeans pruning needs row strides divisible by 16 bytes");
+  const auto aligned = [](const void* ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % pruned_nn::kAlignment == 0;
+  };
+  RAFT_EXPECTS(aligned(X.data_handle()) && aligned(centroids.data_handle()),
+               "SuperKMeans pruning needs 16-byte-aligned dataset and centroid pointers");
+  RAFT_EXPECTS(cuvs::distance::is_pruned_top_1_nn_available(dim),
+               "SuperKMeans pruning kernel is unavailable on this build or device");
 }
 
 /** Each row's closest centroid over all dims. */
@@ -98,11 +106,11 @@ void predict(const raft::resources& handle,
              raft::device_matrix_view<const float, int64_t> centroids,
              raft::device_vector_view<uint32_t, int64_t> labels)
 {
-  validate(params, X, centroids);
-  RAFT_EXPECTS(labels.extent(0) == X.extent(0),
-               "Number of rows in dataset and labels are different");
+  RAFT_EXPECTS(params.metric == cuvs::distance::DistanceType::L2Expanded,
+               "SuperKMeans supports only the L2Expanded metric");
   cuvs::cluster::kmeans::balanced_params assign_params;
   assign_params.metric = params.metric;
+  // Balanced k-means predict already validates the input and output shapes.
   cuvs::cluster::kmeans_balanced::predict(handle,
                                           assign_params,
                                           X,
@@ -223,7 +231,7 @@ class pruned_assignment {
     }
 #endif
     const auto aligned_batch_size = initial_batch_size / rows_per_group * rows_per_group;
-    auto batch_size =
+    const auto batch_size =
       std::min(n_rows, aligned_batch_size > 0 ? aligned_batch_size : initial_batch_size);
     const auto budget = std::min<std::size_t>(
       (raft::resource::get_workspace_free_bytes(handle) / 10) * 8, std::size_t{1} << 29);
@@ -241,31 +249,23 @@ class pruned_assignment {
 
     if (fits(batch_size)) { return batch_size; }
 
-    if (rows_per_group > 1) {
-      // Search smaller full waves after the initial batch failed the dry run.
-      int64_t lo = 0;
-      int64_t hi = (batch_size - 1) / rows_per_group;
-      while (lo < hi) {
-        const auto groups = lo + (hi - lo + 1) / 2;
-        if (fits(groups * rows_per_group)) {
-          lo = groups;
-        } else {
-          hi = groups - 1;
-        }
-      }
-      if (lo > 0) { return lo * rows_per_group; }
-    }
-
     constexpr int64_t alignment = pruned_nn::kAlignment / sizeof(float);
-    const auto min_batch_size   = std::min(n_rows, alignment);
-    do {
-      RAFT_EXPECTS(batch_size > min_batch_size,
-                   "Insufficient workspace for SuperKMeans pruned assignment");
-      const auto half_batch      = raft::ceildiv(batch_size, int64_t{2});
-      const int64_t row_multiple = half_batch >= 1024 ? 1024 : alignment;
-      batch_size                 = raft::round_up_safe(half_batch, row_multiple);
-    } while (!fits(batch_size));
-    return batch_size;
+    int64_t lo                  = 0;
+    int64_t hi                  = (batch_size - 1) / alignment;
+    while (lo < hi) {
+      const auto blocks = lo + (hi - lo + 1) / 2;
+      if (fits(blocks * alignment)) {
+        lo = blocks;
+      } else {
+        hi = blocks - 1;
+      }
+    }
+    RAFT_EXPECTS(lo > 0, "Insufficient workspace for SuperKMeans pruned assignment");
+
+    // Prefer full waves when one fits. The filter's tile height preserves buffer alignment.
+    const auto fitting_rows = lo * alignment;
+    const auto wave_rows    = fitting_rows / rows_per_group * rows_per_group;
+    return wave_rows > 0 ? wave_rows : fitting_rows;
   }
 
   const raft::resources& handle_;
@@ -279,9 +279,9 @@ class pruned_assignment {
 
 /**
  * Lloyd's iterations from rows sampled at random, a fixed number of them. Each iteration assigns
- * every row (the full 1-NN when pruning does not apply) and sets each centroid to the mean of its
- * rows; an empty cluster keeps its centroid. `labels` and `inertia`, when given, are for the
- * returned centroids.
+ * every row and sets each centroid to the mean of its rows. An empty cluster keeps its centroid.
+ * The first assignment uses full 1-NN to seed the pruned iterations. `labels` and `inertia`,
+ * when given, are for the returned centroids.
  */
 template <typename T>
 void fit(const raft::resources& handle,
@@ -294,24 +294,7 @@ void fit(const raft::resources& handle,
   const int64_t n_rows     = X.extent(0);
   const int64_t dim        = X.extent(1);
   const int64_t n_clusters = centroids.extent(0);
-  validate(params, X, raft::make_const_mdspan(centroids));
-  RAFT_EXPECTS(n_rows >= n_clusters, "SuperKMeans needs at least as many rows as clusters");
-  RAFT_EXPECTS(!labels.has_value() || labels->extent(0) == n_rows,
-               "Number of rows in dataset and labels are different");
-  RAFT_EXPECTS(params.n_iters > 0, "SuperKMeans needs at least one iteration");
-  const bool pruned = prunes(n_clusters, dim);
-  if (pruned) {
-    // Validate before sampling centroids or allocating scratch: eligible inputs must use pruning.
-    RAFT_EXPECTS(dim % (pruned_nn::kAlignment / sizeof(T)) == 0,
-                 "SuperKMeans pruning needs row strides divisible by 16 bytes");
-    const auto aligned = [](const void* ptr) {
-      return reinterpret_cast<uintptr_t>(ptr) % pruned_nn::kAlignment == 0;
-    };
-    RAFT_EXPECTS(aligned(X.data_handle()) && aligned(centroids.data_handle()),
-                 "SuperKMeans pruning needs 16-byte-aligned dataset and centroid pointers");
-    RAFT_EXPECTS(cuvs::distance::is_pruned_top_1_nn_available(dim),
-                 "SuperKMeans pruning kernel is unavailable on this build or device");
-  }
+  validate(params, X, raft::make_const_mdspan(centroids), labels);
 
   auto mr         = raft::resource::get_workspace_resource_ref(handle);
   auto stream     = raft::resource::get_cuda_stream(handle);
@@ -334,18 +317,15 @@ void fit(const raft::resources& handle,
     handle, mr, raft::make_extents<int64_t>(n_clusters));
   auto means = raft::make_device_mdarray<float, int64_t>(
     handle, mr, raft::make_extents<int64_t>(n_clusters, dim));
-  auto assign = [&]() {
-    predict(handle, params, X, raft::make_const_mdspan(centroids), assigned.view());
-  };
 
   std::optional<pruned_assignment<T>> pruned_assign;
-  if (pruned && params.n_iters > 1) { pruned_assign.emplace(handle, X, n_clusters); }
+  if (params.n_iters > 1) { pruned_assign.emplace(handle, X, n_clusters); }
 
   for (uint32_t iter = 0; iter < params.n_iters; iter++) {
-    if (pruned_assign.has_value() && iter > 0) {
+    if (iter > 0) {
       pruned_assign->assign(raft::make_const_mdspan(centroids), assigned.view());
     } else {
-      assign();
+      predict(handle, params, X, raft::make_const_mdspan(centroids), assigned.view());
     }
     cuvs::cluster::kmeans_balanced::helpers::calc_centers_and_sizes(
       handle,
@@ -363,7 +343,7 @@ void fit(const raft::resources& handle,
   }
 
   if (labels.has_value() || inertia_out.has_value()) {
-    assign();
+    predict(handle, params, X, raft::make_const_mdspan(centroids), assigned.view());
     if (inertia_out.has_value()) {
       *inertia_out->data_handle() = inertia(
         handle, X, raft::make_const_mdspan(centroids), raft::make_const_mdspan(assigned.view()));

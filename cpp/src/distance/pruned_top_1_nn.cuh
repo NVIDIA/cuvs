@@ -56,20 +56,20 @@ struct workspace_layout {
                  "Pruned 1-NN row batches must preserve 16-byte alignment of per-row buffers");
     if (m == 0) { return; }
 
-    const auto take = [&](std::size_t bytes) {
+    const auto aligned_byte_size = [&](std::size_t bytes) {
       const std::size_t offset = raft::round_up_safe(total_bytes, kAlignment);
       total_bytes              = offset + bytes;
       return offset;
     };
     const int64_t batch_rows = std::min(m, row_batch_size);
-    bitmap                   = take(batch_rows * kBitmapWordsPerRow * sizeof(uint32_t));
-    offsets                  = take((batch_rows + 1) * sizeof(uint32_t));
-    winners                  = take(batch_rows * sizeof(packed_winner));
-    bounds                   = take(batch_rows * sizeof(float));
-    scan_bytes               = row_scan_workspace_size(batch_rows);
-    scan                     = take(scan_bytes);
+    bitmap     = aligned_byte_size(batch_rows * kBitmapWordsPerRow * sizeof(uint32_t));
+    offsets    = aligned_byte_size((batch_rows + 1) * sizeof(uint32_t));
+    winners    = aligned_byte_size(batch_rows * sizeof(packed_winner));
+    bounds     = aligned_byte_size(batch_rows * sizeof(float));
+    scan_bytes = row_scan_workspace_size(batch_rows);
+    scan       = aligned_byte_size(scan_bytes);
     if constexpr (!std::is_same_v<DataT, FilterT>) {
-      filter_rows = take(batch_rows * kFilterCopyDim * sizeof(FilterT));
+      filter_rows = aligned_byte_size(batch_rows * kFilterCopyDim * sizeof(FilterT));
     }
   }
 };

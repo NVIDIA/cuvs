@@ -1322,7 +1322,9 @@ float tol   = 1e-3);
 
 Simple object to specify hyper-parameters to the SuperKMeans algorithm.
 
-SuperKMeans is Lloyd's k-means with a pruned assignment step: the first iteration assigns every row with the fused 1-NN over all dimensions; later iterations compute partial distances over the first 256 dimensions, discard centroids that are unlikely to beat a row's current one (the ADSampling bound, without its random rotation), and finish the remaining dimensions only for the survivors. With more than 256 clusters and more than 1024 dimensions, pruning is required: row strides must be divisible by 16 bytes, dataset and centroid pointers must be 16-byte aligned, and the build and device must provide the pruning kernel. Inputs that violate these requirements raise an error. With at most 256 clusters or at most 1024 dimensions, every iteration uses full nearest-centroid assignment (Lloyd's algorithm).
+SuperKMeans is Lloyd's k-means with a pruned assignment step: the first iteration assigns every row with the fused 1-NN over all dimensions; later iterations compute partial distances over the first 256 dimensions, discard centroids that are unlikely to beat a row's current one (the ADSampling bound, without its random rotation), and finish the remaining dimensions only for the survivors.
+
+`fit` and `fit_predict` raise an error for inputs with 256 or fewer clusters or 1024 or fewer dimensions. They also require row strides divisible by 16 bytes, 16-byte-aligned dataset and centroid pointers, and a build and device that provide the pruning kernel. For inputs that cannot use pruning, call Lloyd's k-means explicitly through `cuvs::cluster::kmeans::fit` with `cuvs::cluster::kmeans::params`.
 
 The number of clusters is taken from the `centroids` argument. The start centroids are rows sampled at random, as with kmeans::params::InitMethod::Random; all `n_iters` iterations run (there is no convergence test), and an empty cluster keeps its previous centroid.
 
