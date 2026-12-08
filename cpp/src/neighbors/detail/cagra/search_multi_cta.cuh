@@ -180,7 +180,7 @@ struct search
     //
     uint32_t num_intermediate_results = num_cta_per_query * itopk_size;
     intermediate_indices.resize(
-      num_intermediate_results * max_queries + (kNeedIndexCopy ? itopk_size * max_queries : 0),
+      num_intermediate_results * max_queries + (kNeedIndexCopy ? topk * max_queries : 0),
       raft::resource::get_cuda_stream(res));
     intermediate_distances.resize(num_intermediate_results * max_queries,
                                   raft::resource::get_cuda_stream(res));
