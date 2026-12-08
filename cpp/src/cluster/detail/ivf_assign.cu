@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../../neighbors/detail/smem_utils.cuh"
 #include "ivf_assign.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 
@@ -22,8 +21,10 @@
 #include <cuda/functional>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <vector>
@@ -114,8 +115,42 @@ __global__ void top_p_kernel(
   }
 }
 
-// Keys the shared-memory high-water state of `top_p_kernel` (see `smem_utils.cuh`).
-struct top_p_kernel_tag {};
+// `cudaFuncAttributeMaxDynamicSharedMemorySize` of `top_p_kernel` is set per device, and it is only
+// ever raised: a concurrent launch that needs less can then never see a value below its own
+// requirement. The high-water mark is therefore tracked per device.
+//
+// This follows `safely_launch_kernel_with_smem_size` (neighbors/detail/smem_utils.cuh), keyed by
+// device instead of by kernel type: a lock-free fast path reads the device's high-water mark with
+// acquire semantics, and only growth takes the lock. The attribute is set before the mark is
+// published with release semantics, so a launch that sees `mark >= smem_bytes` also sees the
+// attribute. Setting it under the lock keeps one thread's smaller value from overwriting another's
+// larger one.
+static void ensure_top_p_smem(size_t smem_bytes)
+{
+  // One entry per visible device, sized once (the initialization of a function-local static is
+  // thread-safe, and the visible device set is fixed). Atomics cannot be moved, so the vector is
+  // never resized.
+  static const auto n_devices = [] {
+    int n = 0;
+    RAFT_CUDA_TRY(cudaGetDeviceCount(&n));
+    return static_cast<size_t>(n);
+  }();
+  static std::vector<std::atomic<uint32_t>> high_water(n_devices);  // zero-initialized
+  static std::mutex mutex;
+  int device = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&device));
+  RAFT_EXPECTS(
+    device >= 0 && static_cast<size_t>(device) < n_devices, "unexpected device ordinal %d", device);
+  const auto need = static_cast<uint32_t>(smem_bytes);
+  if (need <= high_water[device].load(std::memory_order_acquire)) { return; }
+  std::lock_guard<std::mutex> guard(mutex);
+  // Re-check under the lock: the decision above can be stale.
+  if (need > high_water[device].load(std::memory_order_relaxed)) {
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      top_p_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(need)));
+    high_water[device].store(need, std::memory_order_release);
+  }
+}
 
 // Dynamic shared memory that `top_p_kernel` needs for `n_lists` lists (one row of float scores).
 static size_t top_p_smem_bytes(int n_lists) { return static_cast<size_t>(n_lists) * sizeof(float); }
@@ -969,25 +1004,14 @@ static void assign_core(raft::resources const& res,
   auto probes    = raft::make_device_vector<int, int64_t>(res, NP);
   gemm_tf32(
     res, M, B, dim, fs.centers.data_handle(), queries.data_handle(), s1.data_handle(), Mpad);
-  auto const& launch_top_p = [&]() {
-    top_p_kernel<<<B, kBlock, top_p_smem, stream>>>(
-      s1.data_handle(),
-      M,
-      Mpad,
-      fs.mode == 1 ? fs.center_bias.data_handle() : nullptr,
-      P,
-      probes.data_handle());
-  };
-  if (top_p_optin) {
-    // The attribute is per kernel, not per launch: the helper only ever raises it, so concurrent
-    // assigns with different list counts cannot leave a launch below its own requirement.
-    cudaKernel_t top_p_handle;
-    RAFT_CUDA_TRY(cudaGetKernel(&top_p_handle, reinterpret_cast<const void*>(top_p_kernel)));
-    cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<top_p_kernel_tag>(
-      static_cast<std::uint32_t>(top_p_smem), launch_top_p, top_p_handle);
-  } else {
-    launch_top_p();
-  }
+  if (top_p_optin) { ensure_top_p_smem(top_p_smem); }
+  top_p_kernel<<<B, kBlock, top_p_smem, stream>>>(
+    s1.data_handle(),
+    M,
+    Mpad,
+    fs.mode == 1 ? fs.center_bias.data_handle() : nullptr,
+    P,
+    probes.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // (2) bucket the (list, query) pairs by list

@@ -455,10 +455,22 @@ TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
   }
 }
 
+// The largest list count whose scores (4 bytes per list) plus the kernel's static shared memory fit
+// the device's per-block opt-in limit. The margin covers the static part.
+static int64_t max_lists_for_smem_optin()
+{
+  int dev = 0, optin = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  return (static_cast<int64_t>(optin) - 4096) / static_cast<int64_t>(sizeof(float));
+}
+
 // More lists than fit in the default 48 KiB of dynamic shared memory for the list scores (12288
 // lists): the assignment must still run (it opts in to more shared memory).
 TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
 {
+  const int64_t n_lists_used = std::min<int64_t>(16384, max_lists_for_smem_optin());
+  if (n_lists_used <= 12288) GTEST_SKIP() << "the device's shared-memory opt-in is too small";
   raft::device_resources res;
   auto stream       = raft::resource::get_cuda_stream(res).get();
   const int64_t K   = 20000;
@@ -472,7 +484,7 @@ TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
   auto idx    = build_flat(res,
                         raft::make_const_mdspan(cents.view()),
                         DistanceType::L2Expanded,
-                        16384);  // 64 KiB of scores per query
+                        static_cast<uint32_t>(n_lists_used));  // up to 64 KiB of scores per query
   auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
   search_params sp;
   sp.n_probes = 4;
@@ -531,6 +543,14 @@ TEST(IvfAssign, ListsAtDefaultSharedMemoryBoundary)
 // not lower each other's limit between setting it and launching.
 TEST(IvfAssign, ConcurrentAssignsWithDifferentListCounts)
 {
+  // Two distinct list counts, both above 12288 so that both threads need the opt-in, and both
+  // within what the device allows.
+  const int64_t max_lists = max_lists_for_smem_optin();
+  const auto lists_b      = static_cast<uint32_t>(std::min<int64_t>(16384, max_lists));
+  const auto lists_a      = static_cast<uint32_t>(std::min<int64_t>(28000, max_lists));
+  if (lists_b <= 12288 || lists_a <= lists_b) {
+    GTEST_SKIP() << "the device's shared-memory opt-in is too small for two distinct list counts";
+  }
   const int64_t K   = 30000;
   const int64_t dim = 16;
   const int64_t B   = 32;
@@ -556,8 +576,8 @@ TEST(IvfAssign, ConcurrentAssignsWithDifferentListCounts)
     }
   };
   std::atomic<bool> ok_a{true}, ok_b{true};
-  std::thread a(run, 28000u, 21ULL, std::ref(ok_a));
-  std::thread b(run, 16384u, 22ULL, std::ref(ok_b));
+  std::thread a(run, lists_a, 21ULL, std::ref(ok_a));
+  std::thread b(run, lists_b, 22ULL, std::ref(ok_b));
   a.join();
   b.join();
   EXPECT_TRUE(ok_a.load());
