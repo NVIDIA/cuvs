@@ -62,6 +62,8 @@ enum class DistanceType : int {
   DiceExpanded = 19,
   /** Bitstring Hamming distance **/
   BitwiseHamming = 20,
+  /** Bitstring Jaccard distance **/
+  BitwiseJaccard = 21,
   /** Precomputed (special value) **/
   Precomputed = 100,
   /** Custom metric UDF **/
