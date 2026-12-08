@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 namespace cuvs::bench {
 
@@ -82,6 +83,11 @@ struct ground_truth_map {
         if (query_idx % stride) continue;
         for (std::uint32_t neighbor_rank = 0; neighbor_rank < max_k_; ++neighbor_rank) {
           auto id = ground_truth_set.data()[query_idx * max_k_ + neighbor_rank];
+          // A negative id pads the row of a query that has fewer than `max_k_` true neighbors
+          // (e.g. its filter passes fewer rows).
+          if constexpr (std::is_signed_v<T>) {
+            if (id < 0) { continue; }
+          }
           if (!filter(id)) { continue; }
           if (gt_maps_[query_idx].count(id)) {
             throw std::invalid_argument(
