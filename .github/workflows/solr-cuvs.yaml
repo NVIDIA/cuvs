@@ -18,9 +18,9 @@ on:
         type: string
         default: ''
       build_run_id: &build_run_id
-        description: Successful nightly build.yaml run ID for the selected cuVS commit
+        description: Successful nightly build.yaml run ID for the selected cuVS commit; empty selects the newest
         type: string
-        required: true
+        default: ''
       solr_repository: &solr_repository
         description: Solr repository
         type: string
@@ -49,7 +49,7 @@ jobs:
   solr-build:
     runs-on: linux-amd64-cpu16
     continue-on-error: ${{ inputs.continue_on_error }}
-    timeout-minutes: 120
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
@@ -89,6 +89,8 @@ jobs:
           branch: ${{ inputs.branch }}
           date: ${{ inputs.date }}
           sha: ${{ inputs.cuvs_commit }}
+      - name: Test the CI helpers
+        run: python -m unittest discover -s ci/solr/tests -v
       - name: Install nightly cuVS artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,7 +125,7 @@ jobs:
     if: ${{ needs.solr-build.outputs.bundle_ready == 'true' }}
     runs-on: linux-amd64-gpu-rtxpro6000-latest-1
     continue-on-error: ${{ inputs.continue_on_error }}
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read

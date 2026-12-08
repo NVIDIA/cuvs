@@ -73,29 +73,67 @@ class ArtifactsTest(unittest.TestCase):
             self.stage()
 
     def report(
-        self, body="", classname="org.apache.solr.cuvs.TestCuVSCodecSupportIT"
+        self,
+        body="",
+        classname="org.apache.solr.cuvs.TestCuVSCodecSupportIT",
+        cases=1,
     ):
-        (self.results / "TEST-cuvs.xml").write_text(
-            f'<testsuite><testcase classname="{classname}" '
-            f'name="testIndexAndSearch">{body}</testcase></testsuite>'
+        testcases = "".join(
+            f'<testcase classname="{classname}" name="test{index}">'
+            f"{body}</testcase>"
+            for index in range(cases)
         )
+        path = self.results / f"TEST-{classname}.xml"
+        path.write_text(
+            f'<testsuite name="{classname}">{testcases}</testsuite>'
+        )
+        return path
 
     def test_passed_indexing_test(self):
         self.report()
         self.assertEqual(
-            artifacts.verify_tests(self.results)["indexing_tests_passed"], 1
+            artifacts.verify_tests(self.results)["tests_passed"], 1
         )
 
-    def test_missing_skipped_failed_and_unrelated_tests_fail(self):
-        with self.assertRaises(ValueError):
+    def test_counts_every_reported_suite(self):
+        self.report()
+        self.report(
+            classname="org.apache.solr.cuvs.TestLaterUpstreamIT", cases=2
+        )
+        summary = artifacts.verify_tests(self.results)
+        self.assertEqual(summary["tests_passed"], 3)
+        self.assertEqual(
+            summary["suites"],
+            {
+                "org.apache.solr.cuvs.TestCuVSCodecSupportIT": 1,
+                "org.apache.solr.cuvs.TestLaterUpstreamIT": 2,
+            },
+        )
+
+    def test_missing_skipped_and_failed_tests_fail(self):
+        with self.assertRaisesRegex(ValueError, "No Solr test reports"):
             artifacts.verify_tests(self.results)
         for body in ('<skipped message="No GPU"/>', "<failure/>", "<error/>"):
             with self.subTest(body=body):
                 self.report(body)
                 with self.assertRaises(ValueError):
                     artifacts.verify_tests(self.results)
-        self.report(classname="UnrelatedTest")
-        with self.assertRaises(ValueError):
+
+    def test_skip_in_any_suite_fails(self):
+        self.report()
+        self.report(
+            '<skipped message="Skipping cuvs tests"/>',
+            classname="org.apache.solr.cuvs.TestLaterUpstreamIT",
+        )
+        with self.assertRaisesRegex(ValueError, "skipped"):
+            artifacts.verify_tests(self.results)
+
+    def test_suite_without_test_cases_fails(self):
+        self.report()
+        self.report(
+            classname="org.apache.solr.cuvs.TestLaterUpstreamIT", cases=0
+        )
+        with self.assertRaisesRegex(ValueError, "ran no tests"):
             artifacts.verify_tests(self.results)
 
     def test_cpu_fallback_fails(self):
@@ -108,8 +146,7 @@ class ArtifactsTest(unittest.TestCase):
             artifacts.verify_tests(self.results)
 
     def test_cpu_fallback_in_junit_output_fails(self):
-        self.report()
-        report = self.results / "TEST-cuvs.xml"
+        report = self.report()
         report.write_text(
             report.read_text().replace(
                 "</testsuite>",

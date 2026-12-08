@@ -21,7 +21,8 @@ tasks.register('test', Test) {
     systemProperty 'solr.tests.cuvs.required', 'true'
     workingDir = file(relocate(config.working_dir))
     maxParallelForks = 1
-    filter { includeTestsMatching 'org.apache.solr.cuvs.TestCuVSCodecSupportIT' }
+    // Run every integration test the module ships, including ones added upstream later.
+    filter { includeTestsMatching 'org.apache.solr.cuvs.*IT' }
     outputs.upToDateWhen { false }
     reports.junitXml.outputLocation = file("${results}/test-results")
     reports.html.required = false

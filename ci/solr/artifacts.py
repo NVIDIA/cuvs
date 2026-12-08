@@ -71,9 +71,13 @@ def stage(solr, java, lucene, repository, reports):
 
 
 def verify_tests(results):
-    """Require a successful indexing test; assumptions/skips are failures."""
-    cases = []
-    for path in results.glob("TEST-*.xml"):
+    """Require every reported suite to pass on the GPU; skips are failures.
+
+    Upstream tests do not carry the patched ``solr.tests.cuvs.required``
+    assertion, so a suite that skips itself must fail here instead.
+    """
+    suites = {}
+    for path in sorted(results.glob("TEST-*.xml")):
         root = ET.parse(path).getroot()
         if (
             root.find(".//failure") is not None
@@ -82,21 +86,31 @@ def verify_tests(results):
             raise ValueError(f"Failing Solr test report: {path}")
         if "GPU based indexing not supported" in "".join(root.itertext()):
             raise ValueError(f"Solr used CPU fallback: {path}")
-        cases.extend(
-            case
-            for case in root.iter("testcase")
-            if case.get("classname")
-            == "org.apache.solr.cuvs.TestCuVSCodecSupportIT"
-            and case.get("name", "").split("[")[0] == "testIndexAndSearch"
-        )
-    if not cases or any(case.find("skipped") is not None for case in cases):
-        raise ValueError("Solr GPU indexing test was missing or skipped")
+        cases = list(root.iter("testcase"))
+        if not cases:
+            raise ValueError(f"Solr test suite ran no tests: {path}")
+        skipped = [
+            case.get("name", "")
+            for case in cases
+            if case.find("skipped") is not None
+        ]
+        if skipped:
+            raise ValueError(f"Solr GPU tests skipped in {path}: {skipped}")
+        for case in cases:
+            name = case.get("classname") or root.get("name") or path.stem
+            suites[name] = suites.get(name, 0) + 1
+    if not suites:
+        raise ValueError(f"No Solr test reports in {results}")
     for path in (results / "outputs").glob("OUTPUT-*.txt"):
         if "GPU based indexing not supported" in path.read_text(
             errors="replace"
         ):
             raise ValueError(f"Solr used CPU fallback: {path}")
-    return {"indexing_tests_passed": len(cases), "skipped": 0}
+    return {
+        "tests_passed": sum(suites.values()),
+        "skipped": 0,
+        "suites": suites,
+    }
 
 
 def verify_distribution(config, distribution):

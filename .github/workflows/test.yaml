@@ -22,7 +22,7 @@ on:
         type: string
         default: nightly
       build_run_id:
-        description: Successful cuVS build run supplying artifacts for Solr validation
+        description: cuVS build run supplying artifacts for Solr validation; empty selects the newest for 'sha'
         type: string
         required: false
 
@@ -160,7 +160,7 @@ jobs:
       script: ci/test_wheel_cuvs.sh
       matrix_type: nightly
   solr-cuvs:
-    if: ${{ inputs.build_type == 'nightly' && inputs.build_run_id != '' }}
+    if: ${{ inputs.build_type == 'nightly' }}
     permissions:
       actions: read
       contents: read

@@ -21,6 +21,19 @@ case "${PHASE}" in
 esac
 exec > >(tee -a "${SOLR_RESULTS_DIR}/${PHASE}.log") 2>&1
 
+# Record the failing phase so the job summary can say what kind of failure this is.
+FAILED_PHASE_FILE="${SOLR_RESULTS_DIR}/failed-phase.txt"
+record_failure() {
+  local status=$?
+  if [ "${status}" -ne 0 ]; then
+    echo "${PHASE}" > "${FAILED_PHASE_FILE}"
+  fi
+}
+if [ "${PHASE}" != report ]; then
+  rm -f "${FAILED_PHASE_FILE}"
+  trap record_failure EXIT
+fi
+
 activate_environment() {
   set +u
   conda activate "${SOLR_WORK_DIR}/env"
@@ -41,7 +54,20 @@ run_setup() {
   rm -f "${SOLR_RESULTS_DIR}/success.json" "${SOLR_RESULTS_DIR}/build-success.json"
   export RAPIDS_SHA
   RAPIDS_SHA=$(git -C "${CUVS_DIR}" rev-parse HEAD)
-  BUILD_RUN_ID=${SOLR_BUILD_RUN_ID:?The cuVS build_run_id is required}
+  BUILD_RUN_ID=${SOLR_BUILD_RUN_ID:-}
+  if [ -z "${BUILD_RUN_ID}" ]; then
+    # The nightly launcher sends only branch, date, and SHA. Use the newest successful
+    # build of that SHA; the checks below confirm it is the expected producer.
+    BUILD_RUN_ID=$(gh api --method GET "repos/${RAPIDS_REPOSITORY}/actions/workflows/build.yaml/runs" \
+      -f head_sha="${RAPIDS_SHA}" -f branch="${RAPIDS_REF_NAME}" \
+      -f event=workflow_dispatch -f status=success -F per_page=1 \
+      --jq '.workflow_runs[0].id // empty')
+    if [ -z "${BUILD_RUN_ID}" ]; then
+      echo "No successful build.yaml run for ${RAPIDS_SHA} on ${RAPIDS_REF_NAME}" >&2
+      return 1
+    fi
+    echo "Resolved cuVS build run ${BUILD_RUN_ID} for ${RAPIDS_SHA}"
+  fi
   if [[ ! "${BUILD_RUN_ID}" =~ ^[0-9]+$ ]]; then
     echo "Invalid cuVS build_run_id: ${BUILD_RUN_ID}" >&2
     return 1
@@ -197,15 +223,27 @@ run_test() {
 }
 
 run_report() {
+  local failed reason
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
       echo '### Solr / nightly cuVS compatibility'
       if [ "${SOLR_REPORT_STAGE:-test}" = build ] && [ -f "${SOLR_RESULTS_DIR}/build-success.json" ]; then
         echo 'Solr distribution and integration-test bundle built on CPU. See the GPU job for test results.'
       elif [ -f "${SOLR_RESULTS_DIR}/success.json" ]; then
-        echo 'Solr distribution built and GPU indexing test passed.'
+        echo 'Solr distribution built and GPU integration tests passed.'
+        jq -r '.suites | to_entries[] | "- `\(.key)`: \(.value) passed"' "${SOLR_RESULTS_DIR}/success.json"
       else
-        echo '**Compatibility check did not pass.** See the solr-cuvs artifact for phase logs and test reports.'
+        failed=$(cat "${FAILED_PHASE_FILE}" 2>/dev/null || true)
+        case "${failed}" in
+          setup) reason='The nightly cuVS artifacts could not be found or installed. This is usually a CI problem, not an incompatibility.' ;;
+          patch) reason='A temporary Solr patch no longer applies. Refresh or remove it in ci/solr/patches.' ;;
+          build) reason='Solr did not build or its tests did not compile against nightly cuVS. This is usually an API change.' ;;
+          restore) reason='The GPU runner could not restore the prebuilt bundle or its environment. This is usually a CI problem.' ;;
+          test) reason='The GPU integration tests failed, were skipped, or fell back to CPU.' ;;
+          *) failed=''; reason='The job stopped outside a recorded phase, for example on a timeout. See the job log.' ;;
+        esac
+        echo "**Compatibility check did not pass${failed:+ in the \`${failed}\` phase}.** ${reason}"
+        echo 'The uploaded artifact has the phase logs and test reports.'
       fi
       if [ -f "${SOLR_RESULTS_DIR}/revisions.json" ]; then
         echo '```json'
