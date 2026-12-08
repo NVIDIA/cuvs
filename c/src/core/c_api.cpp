@@ -31,6 +31,7 @@
 
 #include "../core/exceptions.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <list>
@@ -366,7 +367,8 @@ std::mutex pinned_host_mutex;
 pinned_host_pool_t pinned_host_pool;
 // Outstanding cuvsRMMHostAlloc allocations, pooled or not. The pool is only switched while this is
 // 0, so every outstanding allocation belongs to the current mode and HostFree routes it correctly.
-std::size_t pinned_host_allocations = 0;
+// Increments and the Enable/Disable check happen under pinned_host_mutex; decrements are lock-free.
+std::atomic<std::size_t> pinned_host_allocations{0};
 
 // Holds a pool reference with the pool's device current, and drops the reference (possibly
 // destroying the pool) before restoring the caller's device.
@@ -391,36 +393,37 @@ class pinned_host_pool_ref {
 // Called with pinned_host_mutex held.
 void expect_no_pinned_host_allocations()
 {
-  RAFT_EXPECTS(pinned_host_allocations == 0,
+  // acquire: pairs with the release decrement, so a Free counted out here has finished.
+  auto const outstanding = pinned_host_allocations.load(std::memory_order_acquire);
+  RAFT_EXPECTS(outstanding == 0,
                "the pinned host pool can only be enabled or disabled when every allocation from "
                "cuvsRMMHostAlloc has been freed (%zu outstanding)",
-               pinned_host_allocations);
+               outstanding);
 }
 
 // The pool for a new allocation, which is counted as outstanding.
 pinned_host_pool_t pinned_host_pool_for_alloc()
 {
   std::lock_guard<std::mutex> lock(pinned_host_mutex);
-  ++pinned_host_allocations;
+  pinned_host_allocations.fetch_add(1, std::memory_order_relaxed);
   return pinned_host_pool;
 }
 
-// The pool for a free. The allocation stays counted until uncount_pinned_host_allocation, so a
+// The pool for a free. The allocation stays counted until decrement_pinned_host_allocation, so a
 // free that throws leaves it outstanding.
 pinned_host_pool_t pinned_host_pool_for_free()
 {
   std::lock_guard<std::mutex> lock(pinned_host_mutex);
-  RAFT_EXPECTS(pinned_host_allocations > 0,
+  RAFT_EXPECTS(pinned_host_allocations.load(std::memory_order_relaxed) > 0,
                "cuvsRMMHostFree called with no outstanding cuvsRMMHostAlloc allocation");
   return pinned_host_pool;
 }
 
-void uncount_pinned_host_allocation()
+// Lock-free: outside the lock the count only moves toward 0, so a concurrent Enable/Disable can at
+// worst see a stale non-zero count and refuse.
+void decrement_pinned_host_allocation()
 {
-  std::lock_guard<std::mutex> lock(pinned_host_mutex);
-  RAFT_EXPECTS(pinned_host_allocations > 0,
-               "cuvsRMMHostFree called with no outstanding cuvsRMMHostAlloc allocation");
-  --pinned_host_allocations;
+  pinned_host_allocations.fetch_sub(1, std::memory_order_release);
 }
 }  // namespace
 
@@ -463,7 +466,7 @@ extern "C" cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes)
     try {
       *ptr = pool ? pool->allocate_sync(bytes) : pinned_mr().allocate_sync(bytes);
     } catch (...) {
-      uncount_pinned_host_allocation();
+      decrement_pinned_host_allocation();
       throw;
     }
   });
@@ -480,7 +483,7 @@ extern "C" cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes)
         pinned_mr().deallocate_sync(ptr, bytes);
       }
     }
-    uncount_pinned_host_allocation();
+    decrement_pinned_host_allocation();
   });
 }
 
