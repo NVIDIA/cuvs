@@ -255,17 +255,17 @@ quantizer train(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::device_matrix_view<const double, int64_t> dataset);
 
 /**
@@ -281,11 +281,11 @@ double compute_max_error(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on host
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
@@ -293,7 +293,7 @@ double compute_max_error(raft::resources const& res,
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::host_matrix_view<const double, int64_t> dataset,
                          int64_t device_buffer_samples = 1 << 16);
 
@@ -304,20 +304,20 @@ double compute_max_error(raft::resources const& res,
  * @code{.cpp}
  * raft::handle_t handle;
  * cuvs::preprocessing::quantize::scalar::params params;
- * auto quantizer = cuvs::preprocessing::quantize::scalar::train<double, int8_t>(handle, params,
- * dataset); auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples,
- * features); cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view());
+ * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
+ * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const double, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out);
 
@@ -334,18 +334,18 @@ void transform(raft::resources const& res,
  * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
  * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
  * cuvs::preprocessing::quantize::scalar::transform(
- *   handle, quantizer, queries, codes.view(), row_errors.view());
+ *   handle, quantizer.view(), queries, codes.view(), row_errors.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  * @param[out] row_errors one error bound per row, on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const double, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out,
                raft::device_vector_view<double, int64_t> row_errors);
@@ -362,18 +362,18 @@ void transform(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params,
  * dataset); auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::host_matrix_view<const double, int64_t> dataset,
                raft::host_matrix_view<int8_t, int64_t> out);
 
@@ -386,21 +386,22 @@ void transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view()); auto dataset_revert = raft::make_device_matrix<double,
- * int64_t>(handle, samples, features);
- * cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
- * dataset_revert.view());
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
+ * auto dataset_revert = raft::make_device_matrix<double, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::inverse_transform(
+ *   handle, quantizer.view(), raft::make_const_mdspan(quantized_dataset.view()),
+ *   dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::device_matrix_view<const int8_t, int64_t> dataset,
                        raft::device_matrix_view<double, int64_t> out);
 
@@ -416,20 +417,20 @@ void inverse_transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view()); auto dataset_revert = raft::make_host_matrix<double, int64_t>(samples,
- * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
+ * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer.view(),
  * raft::make_const_mdspan(quantized_dataset.view()), dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::host_matrix_view<const int8_t, int64_t> dataset,
                        raft::host_matrix_view<double, int64_t> out);
 
@@ -486,17 +487,17 @@ quantizer train(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::device_matrix_view<const float, int64_t> dataset);
 
 /**
@@ -512,11 +513,11 @@ double compute_max_error(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on host
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
@@ -524,7 +525,7 @@ double compute_max_error(raft::resources const& res,
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::host_matrix_view<const float, int64_t> dataset,
                          int64_t device_buffer_samples = 1 << 16);
 
@@ -535,20 +536,20 @@ double compute_max_error(raft::resources const& res,
  * @code{.cpp}
  * raft::handle_t handle;
  * cuvs::preprocessing::quantize::scalar::params params;
- * auto quantizer = cuvs::preprocessing::quantize::scalar::train<float, int8_t>(handle, params,
- * dataset); auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples,
- * features); cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view());
+ * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
+ * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const float, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out);
 
@@ -565,18 +566,18 @@ void transform(raft::resources const& res,
  * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
  * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
  * cuvs::preprocessing::quantize::scalar::transform(
- *   handle, quantizer, queries, codes.view(), row_errors.view());
+ *   handle, quantizer.view(), queries, codes.view(), row_errors.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  * @param[out] row_errors one error bound per row, on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const float, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out,
                raft::device_vector_view<double, int64_t> row_errors);
@@ -593,18 +594,18 @@ void transform(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params,
  * dataset); auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::host_matrix_view<const float, int64_t> dataset,
                raft::host_matrix_view<int8_t, int64_t> out);
 
@@ -617,20 +618,22 @@ void transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view()); auto dataset_revert = raft::make_device_matrix<float, int64_t>(handle,
- * samples, features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
- * dataset_revert.view());
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
+ * auto dataset_revert = raft::make_device_matrix<float, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::inverse_transform(
+ *   handle, quantizer.view(), raft::make_const_mdspan(quantized_dataset.view()),
+ *   dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::device_matrix_view<const int8_t, int64_t> dataset,
                        raft::device_matrix_view<float, int64_t> out);
 
@@ -646,20 +649,20 @@ void inverse_transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view()); auto dataset_revert = raft::make_host_matrix<float, int64_t>(samples,
- * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
+ * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer.view(),
  * raft::make_const_mdspan(quantized_dataset.view()), dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::host_matrix_view<const int8_t, int64_t> dataset,
                        raft::host_matrix_view<float, int64_t> out);
 
@@ -716,17 +719,17 @@ quantizer train(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::device_matrix_view<const half, int64_t> dataset);
 
 /**
@@ -742,11 +745,11 @@ double compute_max_error(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
  * auto max_error =
- *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer, dataset);
+ *   cuvs::preprocessing::quantize::scalar::compute_max_error(handle, quantizer.view(), dataset);
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on host
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
@@ -754,7 +757,7 @@ double compute_max_error(raft::resources const& res,
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
 double compute_max_error(raft::resources const& res,
-                         const quantizer& quantizer,
+                         quantizer_view<const double> quantizer,
                          raft::host_matrix_view<const half, int64_t> dataset,
                          int64_t device_buffer_samples = 1 << 16);
 
@@ -765,20 +768,20 @@ double compute_max_error(raft::resources const& res,
  * @code{.cpp}
  * raft::handle_t handle;
  * cuvs::preprocessing::quantize::scalar::params params;
- * auto quantizer = cuvs::preprocessing::quantize::scalar::train<half, int8_t>(handle, params,
- * dataset); auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples,
- * features); cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view());
+ * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params, dataset);
+ * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const half, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out);
 
@@ -795,18 +798,18 @@ void transform(raft::resources const& res,
  * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
  * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
  * cuvs::preprocessing::quantize::scalar::transform(
- *   handle, quantizer, queries, codes.view(), row_errors.view());
+ *   handle, quantizer.view(), queries, codes.view(), row_errors.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  * @param[out] row_errors one error bound per row, on device
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::device_matrix_view<const half, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out,
                raft::device_vector_view<double, int64_t> row_errors);
@@ -823,18 +826,18 @@ void transform(raft::resources const& res,
  * cuvs::preprocessing::quantize::scalar::params params;
  * auto quantizer = cuvs::preprocessing::quantize::scalar::train(handle, params,
  * dataset); auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void transform(raft::resources const& res,
-               const quantizer& quantizer,
+               quantizer_view<const double> quantizer,
                raft::host_matrix_view<const half, int64_t> dataset,
                raft::host_matrix_view<int8_t, int64_t> out);
 
@@ -847,20 +850,22 @@ void transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_device_matrix<int8_t, int64_t>(handle, samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
- * quantized_dataset.view()); auto dataset_revert = raft::make_device_matrix<half, int64_t>(handle,
- * samples, features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
- * dataset_revert.view());
+ * cuvs::preprocessing::quantize::scalar::transform(
+ *   handle, quantizer.view(), dataset, quantized_dataset.view());
+ * auto dataset_revert = raft::make_device_matrix<half, int64_t>(handle, samples, features);
+ * cuvs::preprocessing::quantize::scalar::inverse_transform(
+ *   handle, quantizer.view(), raft::make_const_mdspan(quantized_dataset.view()),
+ *   dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer
+ * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  * @param[out] out a row-major matrix view on device
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::device_matrix_view<const int8_t, int64_t> dataset,
                        raft::device_matrix_view<half, int64_t> out);
 
@@ -876,20 +881,20 @@ void inverse_transform(raft::resources const& res,
  * Usage example:
  * @code{.cpp}
  * auto quantized_dataset = raft::make_host_matrix<int8_t, int64_t>(samples, features);
- * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer, dataset,
+ * cuvs::preprocessing::quantize::scalar::transform(handle, quantizer.view(), dataset,
  * quantized_dataset.view()); auto dataset_revert = raft::make_host_matrix<half, int64_t>(samples,
- * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer,
+ * features); cuvs::preprocessing::quantize::scalar::inverse_transform(handle, quantizer.view(),
  * raft::make_const_mdspan(quantized_dataset.view()), dataset_revert.view());
  * @endcode
  *
  * @param[in] res raft resource
- * @param[in] quantizer a scalar quantizer with global parameters
+ * @param[in] quantizer read-only view of a scalar quantizer with global parameters
  * @param[in] dataset a row-major matrix view on host
  * @param[out] out a row-major matrix view on host
  *
  */
 void inverse_transform(raft::resources const& res,
-                       const quantizer& quantizer,
+                       quantizer_view<const double> quantizer,
                        raft::host_matrix_view<const int8_t, int64_t> dataset,
                        raft::host_matrix_view<half, int64_t> out);
 

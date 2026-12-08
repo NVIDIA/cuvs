@@ -368,7 +368,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const double, int64_t> dataset);
 ```
 
@@ -381,7 +381,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const double, int64_t>` | a row-major matrix view on device |
 
 **Returns**
@@ -396,7 +396,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const double, int64_t> dataset,
 int64_t device_buffer_samples = 1 << 16);
 ```
@@ -410,7 +410,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::host_matrix_view<const double, int64_t>` | a row-major matrix view on host |
 | `device_buffer_samples` | in | `int64_t` | maximum rows staged on device per batch; zero stages the entire input in one batch. See params::device_buffer_samples.<br /><br />Default: `1 << 16`. |
 
@@ -427,7 +427,7 @@ Applies quantization transform to given dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const double, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out);
 ```
@@ -439,7 +439,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const double, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 
@@ -453,7 +453,7 @@ Applies quantization transform to given dataset and bounds each row's reconstruc
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const double, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<double, int64_t> row_errors);
@@ -468,7 +468,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const double, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 | `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
@@ -483,7 +483,7 @@ Applies global quantization to a host dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const double, int64_t> dataset,
 raft::host_matrix_view<int8_t, int64_t> out);
 ```
@@ -497,7 +497,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const double, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<int8_t, int64_t>` | a row-major matrix view on host |
 
@@ -512,7 +512,7 @@ Perform inverse quantization step on previously quantized dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const int8_t, int64_t> dataset,
 raft::device_matrix_view<double, int64_t> out);
 ```
@@ -526,7 +526,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const int8_t, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<double, int64_t>` | a row-major matrix view on device |
 
@@ -540,7 +540,7 @@ Applies inverse global quantization to a host dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const int8_t, int64_t> dataset,
 raft::host_matrix_view<double, int64_t> out);
 ```
@@ -556,7 +556,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const int8_t, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<double, int64_t>` | a row-major matrix view on host |
 
@@ -618,7 +618,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const float, int64_t> dataset);
 ```
 
@@ -631,7 +631,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t>` | a row-major matrix view on device |
 
 **Returns**
@@ -646,7 +646,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const float, int64_t> dataset,
 int64_t device_buffer_samples = 1 << 16);
 ```
@@ -660,7 +660,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::host_matrix_view<const float, int64_t>` | a row-major matrix view on host |
 | `device_buffer_samples` | in | `int64_t` | maximum rows staged on device per batch; zero stages the entire input in one batch. See params::device_buffer_samples.<br /><br />Default: `1 << 16`. |
 
@@ -676,7 +676,7 @@ Applies quantization transform to given dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const float, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out);
 ```
@@ -688,7 +688,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 
@@ -702,7 +702,7 @@ Applies quantization transform to given dataset and bounds each row's reconstruc
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const float, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<double, int64_t> row_errors);
@@ -717,7 +717,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 | `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
@@ -732,7 +732,7 @@ Applies global quantization to a host dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const float, int64_t> dataset,
 raft::host_matrix_view<int8_t, int64_t> out);
 ```
@@ -746,7 +746,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const float, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<int8_t, int64_t>` | a row-major matrix view on host |
 
@@ -760,7 +760,7 @@ Perform inverse quantization step on previously quantized dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const int8_t, int64_t> dataset,
 raft::device_matrix_view<float, int64_t> out);
 ```
@@ -774,7 +774,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const int8_t, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<float, int64_t>` | a row-major matrix view on device |
 
@@ -788,7 +788,7 @@ Applies inverse global quantization to a host dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const int8_t, int64_t> dataset,
 raft::host_matrix_view<float, int64_t> out);
 ```
@@ -804,7 +804,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const int8_t, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<float, int64_t>` | a row-major matrix view on host |
 
@@ -866,7 +866,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const half, int64_t> dataset);
 ```
 
@@ -879,7 +879,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
 
 **Returns**
@@ -894,7 +894,7 @@ Measures the maximum L2 reconstruction error of a trained quantizer over a datas
 
 ```cpp
 double compute_max_error(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const half, int64_t> dataset,
 int64_t device_buffer_samples = 1 << 16);
 ```
@@ -908,7 +908,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::host_matrix_view<const half, int64_t>` | a row-major matrix view on host |
 | `device_buffer_samples` | in | `int64_t` | maximum rows staged on device per batch; zero stages the entire input in one batch. See params::device_buffer_samples.<br /><br />Default: `1 << 16`. |
 
@@ -924,7 +924,7 @@ Applies quantization transform to given dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const half, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out);
 ```
@@ -936,7 +936,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 
@@ -950,7 +950,7 @@ Applies quantization transform to given dataset and bounds each row's reconstruc
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const half, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<double, int64_t> row_errors);
@@ -965,7 +965,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
 | `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
@@ -980,7 +980,7 @@ Applies global quantization to a host dataset
 
 ```cpp
 void transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const half, int64_t> dataset,
 raft::host_matrix_view<int8_t, int64_t> out);
 ```
@@ -994,7 +994,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const half, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<int8_t, int64_t>` | a row-major matrix view on host |
 
@@ -1008,7 +1008,7 @@ Perform inverse quantization step on previously quantized dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::device_matrix_view<const int8_t, int64_t> dataset,
 raft::device_matrix_view<half, int64_t> out);
 ```
@@ -1022,7 +1022,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const int8_t, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<half, int64_t>` | a row-major matrix view on device |
 
@@ -1036,7 +1036,7 @@ Applies inverse global quantization to a host dataset
 
 ```cpp
 void inverse_transform(raft::resources const& res,
-const quantizer& quantizer,
+quantizer_view<const double> quantizer,
 raft::host_matrix_view<const int8_t, int64_t> dataset,
 raft::host_matrix_view<half, int64_t> out);
 ```
@@ -1052,7 +1052,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resource |
-| `quantizer` | in | [`const quantizer&`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer) | a scalar quantizer with global parameters |
+| `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer with global parameters |
 | `dataset` | in | `raft::host_matrix_view<const int8_t, int64_t>` | a row-major matrix view on host |
 | `out` | out | `raft::host_matrix_view<half, int64_t>` | a row-major matrix view on host |
 

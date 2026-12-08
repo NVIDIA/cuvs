@@ -76,7 +76,7 @@ Device dataset owning the quantized codes, the quantizer and the error bound.
 
 **Additional overload:** `preprocessing::quantize::scalar::make_sq_dataset`
 
-Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool on res to enable double buffering. All int8 codes must fit in device memory.
+Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound encoding and per-dimension training input staging, and an auxiliary stream pool on res to enable double buffering. Global training stages its own row sample instead. All int8 codes must fit in device memory.
 
 ```cpp
 device_sq_dataset<float, int64_t, float> make_sq_dataset(
@@ -103,7 +103,7 @@ Device dataset owning the quantized codes, the quantizer and the error bound.
 
 **Additional overload:** `preprocessing::quantize::scalar::make_sq_dataset`
 
-Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool on res to enable double buffering. All int8 codes must fit in device memory.
+Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound encoding and per-dimension training input staging, and an auxiliary stream pool on res to enable double buffering. Global training stages its own row sample instead. All int8 codes must fit in device memory.
 
 ```cpp
 device_sq_dataset<double, int64_t, double> make_sq_dataset(
@@ -130,7 +130,7 @@ Device dataset owning the quantized codes, the quantizer and the error bound.
 
 **Additional overload:** `preprocessing::quantize::scalar::make_sq_dataset`
 
-Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool on res to enable double buffering. All int8 codes must fit in device memory.
+Train and encode a host corpus in GPU batches, returning device-resident int8 codes. Uses one quantizer across all batches. Configure params.device_buffer_samples to bound encoding and per-dimension training input staging, and an auxiliary stream pool on res to enable double buffering. Global training stages its own row sample instead. All int8 codes must fit in device memory.
 
 ```cpp
 device_sq_dataset<half, int64_t, half> make_sq_dataset(

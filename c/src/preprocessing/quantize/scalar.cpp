@@ -75,7 +75,7 @@ void _transform(cuvsResources_t res,
 {
   auto res_ptr = reinterpret_cast<raft::resources*>(res);
 
-  auto const& quantizer = held(quantizer_);
+  scalar::quantizer_view<const double> quantizer = held(quantizer_).view();
 
   auto dataset = dataset_tensor->dl_tensor;
   if (cuvs::core::is_dlpack_device_compatible(dataset)) {
@@ -110,7 +110,7 @@ void _inverse_transform(cuvsResources_t res,
 {
   auto res_ptr = reinterpret_cast<raft::resources*>(res);
 
-  auto const& quantizer = held(quantizer_);
+  scalar::quantizer_view<const double> quantizer = held(quantizer_).view();
 
   auto dataset = dataset_tensor->dl_tensor;
   if (cuvs::core::is_dlpack_device_compatible(dataset)) {

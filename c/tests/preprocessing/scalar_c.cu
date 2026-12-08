@@ -181,7 +181,8 @@ TEST_F(ScalarQuantizerCFloat, RejectsUnsupportedOutputType)
 TEST_F(ScalarQuantizerCFloat, RejectsMismatchedWidth)
 {
   ASSERT_EQ(train(CUVS_SCALAR_PER_DIMENSION, host), CUVS_SUCCESS);
-  device.dl_tensor.shape[1] = 2;
+  device.dl_tensor.shape[1]  = 2;
+  encoded.dl_tensor.shape[1] = 2;
   EXPECT_EQ(cuvsScalarQuantizerTransform(res, quantizer, &device, &encoded), CUVS_ERROR);
 }
 

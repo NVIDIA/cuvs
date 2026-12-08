@@ -166,18 +166,20 @@ inline device_sq_dataset<T, int64_t, T> make_sq_dataset(
   using result_type = device_sq_dataset<T, int64_t, T>;
   auto quantizer    = train(res, params, dataset);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));
-  transform(res, quantizer, dataset, codes.view());
-  typename result_type::manifest_type manifest{std::move(quantizer)};
+  transform(res, quantizer.view(), dataset, codes.view());
+  auto error = std::numeric_limits<double>::infinity();
   // Qualified: the parameter hides the function of the same name.
-  if (compute_max_error) { manifest.max_error = scalar::compute_max_error(res, manifest, dataset); }
+  if (compute_max_error) { error = scalar::compute_max_error(res, quantizer.view(), dataset); }
+  typename result_type::manifest_type manifest{std::move(quantizer), error};
   return result_type{std::move(codes), std::move(manifest)};
 }
 
 /**
  * @brief Train and encode a host corpus in GPU batches, returning device-resident int8 codes.
  * Uses one quantizer across all batches.
- * Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool
- * on res to enable double buffering. All int8 codes must fit in device memory.
+ * Configure params.device_buffer_samples to bound encoding and per-dimension training input
+ * staging, and an auxiliary stream pool on res to enable double buffering. Global training
+ * stages its own row sample instead. All int8 codes must fit in device memory.
  *
  * @param[in] res Resources used for training, allocation, and transfer streams.
  * @param[in] params Scalar quantizer and host batching parameters.
@@ -195,8 +197,9 @@ device_sq_dataset<float, int64_t, float> make_sq_dataset(
 /**
  * @brief Train and encode a host corpus in GPU batches, returning device-resident int8 codes.
  * Uses one quantizer across all batches.
- * Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool
- * on res to enable double buffering. All int8 codes must fit in device memory.
+ * Configure params.device_buffer_samples to bound encoding and per-dimension training input
+ * staging, and an auxiliary stream pool on res to enable double buffering. Global training
+ * stages its own row sample instead. All int8 codes must fit in device memory.
  *
  * @param[in] res Resources used for training, allocation, and transfer streams.
  * @param[in] params Scalar quantizer and host batching parameters.
@@ -214,8 +217,9 @@ device_sq_dataset<double, int64_t, double> make_sq_dataset(
 /**
  * @brief Train and encode a host corpus in GPU batches, returning device-resident int8 codes.
  * Uses one quantizer across all batches.
- * Configure params.device_buffer_samples to bound input staging and an auxiliary stream pool
- * on res to enable double buffering. All int8 codes must fit in device memory.
+ * Configure params.device_buffer_samples to bound encoding and per-dimension training input
+ * staging, and an auxiliary stream pool on res to enable double buffering. Global training
+ * stages its own row sample instead. All int8 codes must fit in device memory.
  *
  * @param[in] res Resources used for training, allocation, and transfer streams.
  * @param[in] params Scalar quantizer and host batching parameters.
