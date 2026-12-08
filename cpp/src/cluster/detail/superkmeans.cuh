@@ -43,10 +43,11 @@ namespace pruned_nn = cuvs::distance::detail::pruned_nn;
 
 /** Sum of squared distances of the rows to their assigned centroids. */
 template <typename T>
-auto inertia(const raft::resources& handle,
+void inertia(const raft::resources& handle,
              raft::device_matrix_view<const T, int64_t> X,
              raft::device_matrix_view<const float, int64_t> centroids,
-             raft::device_vector_view<const uint32_t, int64_t> labels) -> float
+             raft::device_vector_view<const uint32_t, int64_t> labels,
+             raft::host_scalar_view<float> inertia_out)
 {
   auto mr = raft::resource::get_workspace_resource_ref(handle);
   auto dist =
@@ -62,10 +63,8 @@ auto inertia(const raft::resources& handle,
   auto sum = raft::make_device_mdarray<float, int64_t>(handle, mr, raft::make_extents<int64_t>());
   raft::linalg::mapThenSumReduce(
     sum.data_handle(), dist.size(), raft::identity_op{}, stream, dist.data_handle());
-  float out = 0;
-  raft::copy(&out, sum.data_handle(), 1, stream);
+  raft::copy(inertia_out.data_handle(), sum.data_handle(), 1, stream);
   raft::resource::sync_stream(handle);
-  return out;
 }
 
 template <typename T>
@@ -345,8 +344,11 @@ void fit(const raft::resources& handle,
   if (labels.has_value() || inertia_out.has_value()) {
     predict(handle, params, X, raft::make_const_mdspan(centroids), assigned.view());
     if (inertia_out.has_value()) {
-      *inertia_out->data_handle() = inertia(
-        handle, X, raft::make_const_mdspan(centroids), raft::make_const_mdspan(assigned.view()));
+      inertia(handle,
+              X,
+              raft::make_const_mdspan(centroids),
+              raft::make_const_mdspan(assigned.view()),
+              *inertia_out);
     }
     if (labels.has_value()) {
       raft::copy(labels->data_handle(), assigned.data_handle(), n_rows, stream);
