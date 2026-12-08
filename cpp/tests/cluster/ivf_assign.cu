@@ -21,10 +21,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace cuvs::cluster::kmeans::detail::ivf_assign {
@@ -512,6 +515,77 @@ TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
   ip2.metric  = DistanceType::L2Expanded;
   ip2.n_lists = static_cast<uint32_t>(K2);
   EXPECT_THROW(build(res, ip2, raft::make_const_mdspan(cents2.view())), raft::exception);
+}
+
+// Static shared memory counts against the same limit as the dynamic part: 12288 lists need exactly
+// 48 KiB of dynamic memory, so the launch is over the default limit and must opt in.
+TEST(IvfAssign, ListsAtDefaultSharedMemoryBoundary)
+{
+  raft::device_resources res;
+  auto stream       = raft::resource::get_cuda_stream(res).get();
+  const int64_t K   = 14000;
+  const int64_t dim = 16;
+  const int64_t B   = 64;
+  auto cents        = raft::make_device_matrix<float, int64_t>(res, K, dim);
+  auto queries      = raft::make_device_matrix<float, int64_t>(res, B, dim);
+  raft::random::RngState rng(12ULL);
+  raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
+  raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
+  for (uint32_t n_lists : {12287u, 12288u, 12289u}) {
+    index_params ip;
+    ip.metric   = DistanceType::L2Expanded;
+    ip.n_lists  = n_lists;
+    auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+    auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
+    search_params sp;
+    sp.n_probes = 4;
+    assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+    std::vector<uint32_t> out(B);
+    raft::update_host(out.data(), labels.data_handle(), B, stream);
+    raft::resource::sync_stream(res);
+    for (auto l : out) {
+      ASSERT_LT(l, static_cast<uint32_t>(K)) << "n_lists=" << n_lists;
+    }
+  }
+}
+
+// The shared-memory attribute is per kernel, so concurrent assigns with different list counts must
+// not lower each other's limit between setting it and launching.
+TEST(IvfAssign, ConcurrentAssignsWithDifferentListCounts)
+{
+  const int64_t K   = 30000;
+  const int64_t dim = 16;
+  const int64_t B   = 32;
+  auto run          = [&](uint32_t n_lists, uint64_t seed, std::atomic<bool>& ok) {
+    try {
+      raft::device_resources res;
+      auto cents   = raft::make_device_matrix<float, int64_t>(res, K, dim);
+      auto queries = raft::make_device_matrix<float, int64_t>(res, B, dim);
+      raft::random::RngState rng(seed);
+      raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
+      raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
+      index_params ip;
+      ip.metric   = DistanceType::L2Expanded;
+      ip.n_lists  = n_lists;
+      auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+      auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
+      search_params sp;
+      sp.n_probes = 4;
+      for (int it = 0; it < 200; it++) {
+        assign(res, sp, idx, raft::make_const_mdspan(queries.view()), labels.view());
+      }
+      raft::resource::sync_stream(res);
+    } catch (const std::exception&) {
+      ok = false;
+    }
+  };
+  std::atomic<bool> ok_a{true}, ok_b{true};
+  std::thread a(run, 28000u, 21ULL, std::ref(ok_a));
+  std::thread b(run, 16384u, 22ULL, std::ref(ok_b));
+  a.join();
+  b.join();
+  EXPECT_TRUE(ok_a.load());
+  EXPECT_TRUE(ok_b.load());
 }
 
 }  // namespace cuvs::cluster::kmeans::detail::ivf_assign

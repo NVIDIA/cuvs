@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../neighbors/detail/smem_utils.cuh"
 #include "ivf_assign.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 
@@ -106,15 +107,33 @@ __global__ void top_p_kernel(
   }
 }
 
+// Keys the shared-memory high-water state of `top_p_kernel` (see `smem_utils.cuh`).
+struct top_p_kernel_tag {};
+
 // Dynamic shared memory that `top_p_kernel` needs for `n_lists` lists (one row of float scores).
-// Beyond the default 48 KiB (12288 lists) the launch needs an opt-in (see `assign_impl`).
 static size_t top_p_smem_bytes(int n_lists) { return static_cast<size_t>(n_lists) * sizeof(float); }
+
+// Static shared memory of `top_p_kernel` (the CUB reduction storage). It counts against the same
+// per-block limit as the dynamic part.
+static size_t top_p_static_smem_bytes()
+{
+  cudaFuncAttributes attr{};
+  RAFT_CUDA_TRY(cudaFuncGetAttributes(&attr, top_p_kernel));
+  return attr.sharedSizeBytes;
+}
+
+// Static plus dynamic shared memory of one `top_p_kernel` block. Beyond the default 48 KiB the
+// launch needs an opt-in (see `assign_impl`).
+static size_t top_p_total_smem_bytes(int n_lists)
+{
+  return top_p_static_smem_bytes() + top_p_smem_bytes(n_lists);
+}
 
 // Rejects a list count that the device cannot score per query, at build time rather than at the
 // first assign. The index lives on the device it is built on, which is the one that runs assign.
 static void check_top_p_fits(int n_lists)
 {
-  const size_t bytes = top_p_smem_bytes(n_lists);
+  const size_t bytes = top_p_total_smem_bytes(n_lists);
   if (bytes > 48 * 1024) {
     int dev = 0, smem_optin = 0;
     RAFT_CUDA_TRY(cudaGetDevice(&dev));
@@ -124,7 +143,7 @@ static void check_top_p_fits(int n_lists)
                  "%d lists is more than the device can score per query (at most %zu); use fewer "
                  "lists (n_lists)",
                  n_lists,
-                 static_cast<size_t>(smem_optin) / sizeof(float));
+                 (static_cast<size_t>(smem_optin) - top_p_static_smem_bytes()) / sizeof(float));
   }
 }
 
@@ -1034,6 +1053,7 @@ static void assign_impl(raft::resources const& res,
   const int64_t NP = (int64_t)B * P;
   RAFT_EXPECTS(NP < (int64_t{1} << 31), "batch * n_probes is too large");
   const size_t top_p_smem = top_p_smem_bytes(M);  // `build` checked that the device allows this
+  const bool top_p_optin  = top_p_total_smem_bytes(M) > 48 * 1024;
   cudaStream_t stream     = raft::resource::get_cuda_stream(res).get();
 
   // (1) list scores and each query's top-P lists
@@ -1042,16 +1062,24 @@ static void assign_impl(raft::resources const& res,
   auto probes    = raft::make_device_vector<int, int64_t>(res, NP);
   gemm_tf32(
     res, M, B, dim, idx.list_centers.data_handle(), queries.data_handle(), s1.data_handle(), Mpad);
-  if (top_p_smem > 48 * 1024) {
-    RAFT_CUDA_TRY(cudaFuncSetAttribute(
-      top_p_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(top_p_smem)));
+  auto const& launch_top_p = [&]() {
+    top_p_kernel<<<B, kBlock, top_p_smem, stream>>>(s1.data_handle(),
+                                                    M,
+                                                    Mpad,
+                                                    idx.l2 ? idx.list_bias.data_handle() : nullptr,
+                                                    P,
+                                                    probes.data_handle());
+  };
+  if (top_p_optin) {
+    // The attribute is per kernel, not per launch: the helper only ever raises it, so concurrent
+    // assigns with different list counts cannot leave a launch below its own requirement.
+    cudaKernel_t top_p_handle;
+    RAFT_CUDA_TRY(cudaGetKernel(&top_p_handle, reinterpret_cast<const void*>(top_p_kernel)));
+    cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<top_p_kernel_tag>(
+      static_cast<std::uint32_t>(top_p_smem), launch_top_p, top_p_handle);
+  } else {
+    launch_top_p();
   }
-  top_p_kernel<<<B, kBlock, top_p_smem, stream>>>(s1.data_handle(),
-                                                  M,
-                                                  Mpad,
-                                                  idx.l2 ? idx.list_bias.data_handle() : nullptr,
-                                                  P,
-                                                  probes.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // (2) bucket the (list, query) pairs by list
