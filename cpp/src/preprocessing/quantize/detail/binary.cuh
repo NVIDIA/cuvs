@@ -35,7 +35,7 @@ _RAFT_HOST_DEVICE bool is_positive<half>(const half& a)
   return is_positive(static_cast<float>(a));
 }
 
-template <class T, uint32_t block_size, class pack_t = uint8_t>
+template <class T, class pack_t>
 RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
                                        const uint32_t ldi,
                                        const T* const threshold_ptr,
@@ -44,63 +44,45 @@ RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
                                        pack_t* const out_ptr,
                                        const uint32_t ldo)
 {
-  constexpr uint32_t warp_size = 32;
-  const uint32_t bits_per_pack = sizeof(pack_t) * 8;
-  const auto output_dim        = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
+  constexpr uint32_t warp_size        = 32;
+  constexpr uint32_t bits_per_pack    = sizeof(pack_t) * 8;
+  constexpr uint32_t packs_per_ballot = warp_size / bits_per_pack;
+  static_assert(warp_size % bits_per_pack == 0);
+  const auto output_dim               = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
 
-  const auto vector_id = (blockDim.x * blockIdx.x + threadIdx.x) / warp_size;
+  const auto vector_id = size_t{blockIdx.x} * (blockDim.x / warp_size) + threadIdx.x / warp_size;
   if (vector_id >= dataset_size) { return; }
 
-  __shared__ pack_t smem[block_size];
-  auto local_smem = smem + (threadIdx.x / warp_size) * warp_size;
-
   const auto lane_id = threadIdx.x % warp_size;
-  for (uint32_t j_offset = 0; j_offset < dataset_dim; j_offset += warp_size * bits_per_pack) {
-    // Load dataset vector elements with coalesce access. The mapping of the vector element position
-    // and the `pack` register is as follows:
-    //
-    // lane_id | LSB  (pack(u8))  MSB
-    //       0 |  0, 32, 64, ..., 224
-    //       1 |  1, 33, 65, ..., 225
-    //       ...
-    //      31 | 31, 63, 95, ..., 255
-    pack_t pack = 0;
-    for (uint32_t bit_offset = 0; bit_offset < bits_per_pack; bit_offset++) {
-      const auto j = j_offset + lane_id + bit_offset * warp_size;
+  for (uint32_t out_base = 0; out_base < output_dim; out_base += warp_size) {
+    // Outer Loop: each iteration produces maximum 32 output elements, until the warp covers whole vector
+    // Lane 0 - 3 share uint32 of bytes 0 - 3
+    // Lane 4 - 7 share uint32 of bytes 4 - 7
+    // ...
+    // Lane 28-31 share uint32 of bytes 28-31
+    uint32_t lane_ballot = 0;
+
+    for (uint32_t round = 0; round < bits_per_pack; ++round) {
+      // Inner loop: each iteration processes 32 consecutive columns, one lane for each column
+      const auto j  = out_base * bits_per_pack + round * warp_size + lane_id;
+      bool positive = false;
       if (j < dataset_dim) {
-        auto v = in_ptr[static_cast<size_t>(vector_id) * ldi + j];
+        auto v = in_ptr[vector_id * ldi + j];
         if (threshold_ptr != nullptr) { v -= threshold_ptr[j]; }
-        if (is_positive(v)) { pack |= (1u << bit_offset); }
+        positive = is_positive(v);
       }
+      // 32 bits are synced across all lanes. Out-of-range lanes still participate, but vote zero.
+      // Ballot result are stored into register value of relevant lanes (ie. 0-3, then 4-7, ...)
+      const auto ballot = __ballot_sync(0xffffffffu, positive);
+      if (round == lane_id / packs_per_ballot) { lane_ballot = ballot; }
     }
 
-    // Store the local result in smem so that the other threads in the same warp can read
-    local_smem[lane_id] = pack;
-
-    // Store the result with (a kind of) transposition so that the the coalesce access can be used.
-    // The mapping of the result `pack` register bit position and (smem_index, bit_position) is as
-    // follows:
-    //
-    // lane_id | LSB          (pack(u8))         MSB
-    //       0 | ( 0,0), ( 1,0), ( 2,0), ..., ( 7,0)
-    //       1 | ( 8,0), ( 9,0), (10,0), ..., (15,0)
-    //       ...
-    //       4 | ( 0,1), ( 1,1), ( 2,1), ..., ( 7,1)
-    //       ...
-    //      31 | (24,7), (25,7), (26,7), ..., (31,7)
-    //
-    // The `bit_position`-th bit of `local_smem[smem_index]` is copied to the corresponding `pack`
-    // bit. By this mapping, the quantization result of 8*i-th ~ (8*(i+1)-1)-th vector elements is
-    // stored by the lane_id=i thread.
-    pack                    = 0;
-    const auto smem_start_i = (lane_id % (warp_size / bits_per_pack)) * bits_per_pack;
-    const auto mask         = 1u << (lane_id / (warp_size / bits_per_pack));
-    for (uint32_t j = 0; j < bits_per_pack; j++) {
-      if (local_smem[smem_start_i + j] & mask) { pack |= (1u << j); }
+    // Shift bits to extract lane bitstring then perform coalesce write
+    const auto out_j = out_base + lane_id;
+    if (out_j < output_dim) {
+      out_ptr[vector_id * ldo + out_j] =
+        static_cast<pack_t>(lane_ballot >> ((lane_id % packs_per_ballot) * bits_per_pack));
     }
-
-    const auto out_j = j_offset / bits_per_pack + lane_id;
-    if (out_j < output_dim) { out_ptr[vector_id * ldo + out_j] = pack; }
   }
 }
 
@@ -374,14 +356,13 @@ void transform(raft::resources const& res,
   const auto grid_size =
     raft::div_rounding_up_safe(dataset_size, static_cast<size_t>(vecs_per_cta));
 
-  binary_quantization_kernel<T, block_size>
-    <<<grid_size, block_size, 0, stream>>>(dataset.data_handle(),
-                                           dataset.stride(0),
-                                           threshold_ptr,
-                                           dataset_size,
-                                           dataset_dim,
-                                           out.data_handle(),
-                                           out.stride(0));
+  binary_quantization_kernel<<<grid_size, block_size, 0, stream>>>(dataset.data_handle(),
+                                                                   dataset.stride(0),
+                                                                   threshold_ptr,
+                                                                   dataset_size,
+                                                                   dataset_dim,
+                                                                   out.data_handle(),
+                                                                   out.stride(0));
 }
 
 template <typename T, typename QuantI>
