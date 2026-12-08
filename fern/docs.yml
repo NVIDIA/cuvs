@@ -270,8 +270,6 @@ navigation:
       - section: "C API Documentation"
         path: "./pages/c_api/index.md"
         contents:
-          - page: "Cluster Assignment"
-            path: "./pages/c_api/c-api-cluster-assignment.md"
           - page: "Cluster Kmeans"
             path: "./pages/c_api/c-api-cluster-kmeans.md"
           - page: "Cluster Multi GPU Kmeans"

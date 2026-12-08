@@ -172,7 +172,7 @@ void predict(const raft::resources& handle,
  * `ivf_assign::assign`.
  *
  * @param[in]  handle     The raft resources
- * @param[in]  idx        IVF index built from the centroids
+ * @param[in]  idx        ivf_flat index over the centroids
  * @param[in]  search_params IVF search parameters
  * @param[in]  X          Dataset for which to infer the closest clusters.
  *                        [dim = n_samples x n_features]
@@ -182,7 +182,7 @@ void predict(const raft::resources& handle,
  */
 template <typename DataT, typename IndexT, typename MappingOpT = raft::identity_op>
 void predict(const raft::resources& handle,
-             const cuvs::cluster::kmeans::detail::ivf_assign::index& idx,
+             const cuvs::neighbors::ivf_flat::index<float, int64_t>& idx,
              const cuvs::cluster::kmeans::detail::ivf_assign::search_params& search_params,
              raft::device_matrix_view<const DataT, IndexT> X,
              raft::device_vector_view<uint32_t, IndexT> labels,
@@ -190,7 +190,7 @@ void predict(const raft::resources& handle,
 {
   RAFT_EXPECTS(X.extent(0) == labels.extent(0),
                "Number of rows in dataset and labels are different");
-  RAFT_EXPECTS(static_cast<uint64_t>(X.extent(1)) == static_cast<uint64_t>(idx.dim),
+  RAFT_EXPECTS(static_cast<uint64_t>(X.extent(1)) == static_cast<uint64_t>(idx.dim()),
                "Number of features in dataset and IVF index are different");
   cuvs::cluster::kmeans::detail::predict(handle,
                                          idx,

@@ -6,6 +6,7 @@
 #include "../test_utils.cuh"
 
 #include <cuvs/cluster/assignment.hpp>
+#include <cuvs/neighbors/ivf_flat.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 
 #include <raft/core/device_mdarray.hpp>
@@ -20,6 +21,8 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -28,7 +31,6 @@
 namespace cuvs::neighbors::ivf_pq {
 
 using cuvs::cluster::assignment_params;
-using cuvs::cluster::build_ivf_assignment_index;
 using cuvs::cluster::ivf_assignment_params;
 using cuvs::distance::DistanceType;
 
@@ -104,14 +106,25 @@ class IvfPqTransformIvfTest : public ::testing::TestWithParam<transform_inputs> 
                                                            : GetParam().metric;
   }
 
-  auto centers_index(DistanceType metric, uint32_t n_lists = 0)
-    -> cuvs::cluster::ivf_assignment_index
+  // A regular ivf_flat index over the given centroids (source id = row number), the way a caller
+  // builds one by hand.
+  auto flat_over(raft::device_matrix_view<const float, int64_t, raft::row_major> centers,
+                 DistanceType metric) -> cuvs::neighbors::ivf_flat::index<float, int64_t>
+  {
+    cuvs::neighbors::ivf_flat::index_params fp;
+    fp.metric         = metric;
+    fp.n_lists        = std::max<uint32_t>(1, std::lround(std::sqrt(double(centers.extent(0)))));
+    fp.kmeans_n_iters = 10;
+    fp.kmeans_trainset_fraction = 1.0;
+    fp.add_data_on_build        = true;
+    return cuvs::neighbors::ivf_flat::build(res_, fp, centers);
+  }
+
+  auto centers_index(DistanceType metric) -> cuvs::neighbors::ivf_flat::index<float, int64_t>
   {
     auto centers = raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim());
     helpers::extract_centers(res_, *index_, centers.view());
-    ivf_assignment_params gp;
-    gp.n_lists = n_lists;
-    return build_ivf_assignment_index(res_, gp, raft::make_const_mdspan(centers.view()), metric);
+    return flat_over(raft::make_const_mdspan(centers.view()), metric);
   }
 
   raft::device_resources res_;
@@ -189,65 +202,6 @@ TEST_P(IvfPqTransformIvfTest, PrebuiltIndexIsReused)
   EXPECT_EQ(b.codes, c.codes);
 }
 
-// `validate_ivf_assignment_index` accepts an assignment index built from the ivf-pq index's own
-// centers (by `build_ivf_assignment_index` or from the extracted centers by hand) and rejects ones
-// built from other values, from the same values in another order, or with another shape or metric.
-TEST_P(IvfPqTransformIvfTest, ValidatorChecksCenters)
-{
-  const auto p    = GetParam();
-  const int64_t d = index_->dim(), n = index_->n_lists();
-
-  auto from_index = build_ivf_assignment_index(res_, *index_, ivf_assignment_params{});
-  EXPECT_TRUE(validate_ivf_assignment_index(res_, *index_, from_index));
-  auto by_hand = centers_index(coarse_metric());
-  EXPECT_TRUE(validate_ivf_assignment_index(res_, *index_, by_hand));
-
-  // Another ivf-pq index with the same shape and metric but other centers.
-  auto train2 = raft::make_device_matrix<float, int64_t>(res_, p.n_train, p.dim);
-  raft::random::RngState rng(777ULL);
-  raft::random::normal(res_, rng, train2.data_handle(), p.n_train * p.dim, 0.f, 1.f);
-  index_params ip;
-  ip.metric            = p.metric;
-  ip.n_lists           = p.n_lists;
-  ip.pq_dim            = p.pq_dim;
-  ip.kmeans_n_iters    = 5;
-  ip.add_data_on_build = false;
-  auto other           = build(res_, ip, raft::make_const_mdspan(train2.view()));
-  EXPECT_FALSE(validate_ivf_assignment_index(res_, other, from_index));
-  EXPECT_FALSE(validate_ivf_assignment_index(res_, other, by_hand));
-
-  // The index's own centers with the rows rotated by one.
-  auto own = raft::make_device_matrix<float, int64_t>(res_, n, d);
-  helpers::extract_centers(res_, *index_, own.view());
-  auto rotated_centers = raft::make_device_matrix<float, int64_t>(res_, n, d);
-  raft::copy(rotated_centers.data_handle(), own.data_handle() + d, (n - 1) * d, stream_);
-  raft::copy(rotated_centers.data_handle() + (n - 1) * d, own.data_handle(), d, stream_);
-  auto rotated = build_ivf_assignment_index(res_,
-                                            ivf_assignment_params{},
-                                            raft::make_const_mdspan(rotated_centers.view()),
-                                            coarse_metric());
-  EXPECT_FALSE(validate_ivf_assignment_index(res_, *index_, rotated));
-
-  // Another metric.
-  auto other_metric = coarse_metric() == DistanceType::CosineExpanded
-                        ? DistanceType::L2Expanded
-                        : DistanceType::CosineExpanded;
-  auto wrong_metric = centers_index(other_metric);
-  EXPECT_FALSE(validate_ivf_assignment_index(res_, *index_, wrong_metric));
-
-  // A different number of centers.
-  auto sub_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
-    own.data_handle(), n / 2, d);
-  auto sub = build_ivf_assignment_index(res_, ivf_assignment_params{}, sub_view, coarse_metric());
-  EXPECT_FALSE(validate_ivf_assignment_index(res_, *index_, sub));
-
-  // Validation does not change what the index does: transform with it still works and repeats.
-  ivf_assignment_params prebuilt;
-  prebuilt.n_probes = 4;
-  prebuilt.index    = &by_hand;
-  EXPECT_EQ(run(assignment_params{prebuilt}).labels, run(assignment_params{prebuilt}).labels);
-}
-
 // An assignment index whose count, dimension or metric does not match the call is rejected.
 TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
 {
@@ -260,7 +214,7 @@ TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
     helpers::extract_centers(res_, *index_, centers.view());
     auto sub_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
       centers.data_handle(), index_->n_lists() / 2, index_->dim());
-    auto sub = build_ivf_assignment_index(res_, ivf_assignment_params{}, sub_view);
+    auto sub = flat_over(sub_view, coarse_metric());
     gp.index = &sub;
     EXPECT_THROW(run(assignment_params{gp}), raft::exception);
   }
@@ -272,15 +226,14 @@ TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
     gp.index   = &gidx;
     EXPECT_THROW(run(assignment_params{gp}), raft::exception);
   }
-  // Same shape and metric, other values: not checked by `transform` (the caller's contract; see
-  // ValidatorChecksCenters), so the call succeeds.
+  // Same shape and metric, other values: not checked by `transform` (the caller's contract), so
+  // the call succeeds.
   {
     auto centers = raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim());
     raft::random::RngState rng(2ULL);
     raft::random::normal(res_, rng, centers.data_handle(), centers.size(), 0.f, 1.f);
-    auto other = build_ivf_assignment_index(
-      res_, ivf_assignment_params{}, raft::make_const_mdspan(centers.view()), coarse_metric());
-    gp.index = &other;
+    auto other = flat_over(raft::make_const_mdspan(centers.view()), coarse_metric());
+    gp.index   = &other;
     EXPECT_NO_THROW(run(assignment_params{gp}));
   }
   // Wrong dimension.
@@ -289,9 +242,8 @@ TEST_P(IvfPqTransformIvfTest, MismatchedIndexThrows)
       raft::make_device_matrix<float, int64_t>(res_, index_->n_lists(), index_->dim() + 4);
     raft::random::RngState rng(1ULL);
     raft::random::normal(res_, rng, centers.data_handle(), centers.size(), 0.f, 1.f);
-    auto gidx = build_ivf_assignment_index(
-      res_, ivf_assignment_params{}, raft::make_const_mdspan(centers.view()), coarse_metric());
-    gp.index = &gidx;
+    auto gidx = flat_over(raft::make_const_mdspan(centers.view()), coarse_metric());
+    gp.index  = &gidx;
     EXPECT_THROW(run(assignment_params{gp}), raft::exception);
   }
   (void)p;

@@ -793,11 +793,11 @@ void predict(const raft::resources& handle,
 /**
  * @brief Predict labels with the IVF-based (approximate) nearest-centroid assignment.
  *
- * Same contract as `predict`, but the centroids are the ones `idx` was built from and the search
+ * Same contract as `predict`, but the centroids are the rows `idx` indexes and the search
  * is `ivf_assign::assign`. The assigner scores in float, so float data is assigned in place
  * and other types are first mapped to float, in chunks bounded by the free workspace.
  *
- * @param[in] idx IVF index built from the centroids
+ * @param[in] idx ivf_flat index over the centroids
  * @param[in] search_params IVF search parameters (n_probes, ...)
  * @param[in] dataset Pointer to the data [n_rows, dim]; dim must equal idx.dim
  * @param[out] labels Output predictions [n_rows]
@@ -805,7 +805,7 @@ void predict(const raft::resources& handle,
  */
 template <typename T, typename IdxT, typename MappingOpT>
 void predict(const raft::resources& handle,
-             const ivf_assign::index& idx,
+             const cuvs::neighbors::ivf_flat::index<float, int64_t>& idx,
              const ivf_assign::search_params& search_params,
              const T* dataset,
              IdxT n_rows,
@@ -816,8 +816,8 @@ void predict(const raft::resources& handle,
 {
   auto stream = raft::resource::get_cuda_stream(handle);
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
-    "predict_ivf(%zu, %u)", static_cast<size_t>(n_rows), idx.n_centroids);
-  RAFT_EXPECTS(static_cast<int64_t>(dim) == static_cast<int64_t>(idx.dim),
+    "predict_ivf(%zu, %zu)", static_cast<size_t>(n_rows), static_cast<size_t>(idx.size()));
+  RAFT_EXPECTS(static_cast<int64_t>(dim) == static_cast<int64_t>(idx.dim()),
                "Number of features in dataset and IVF index are different");
   if (n_rows == 0) { return; }
 

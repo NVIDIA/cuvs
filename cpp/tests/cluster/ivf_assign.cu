@@ -8,6 +8,7 @@
 #include "../../src/cluster/detail/ivf_assign.hpp"
 #include "../../src/cluster/kmeans_balanced.cuh"
 #include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/ivf_flat.hpp>
 
 #include <cuda_fp16.h>
 #include <raft/core/device_mdarray.hpp>
@@ -33,6 +34,25 @@
 namespace cuvs::cluster::kmeans::detail::ivf_assign {
 
 using cuvs::distance::DistanceType;
+using flat_index = cuvs::neighbors::ivf_flat::index<float, int64_t>;
+
+// The index the assignment searches: a regular ivf_flat index over the centroids (source ids are
+// the row numbers), with all the centroids used to form the lists.
+inline auto build_flat(raft::resources const& res,
+                       raft::device_matrix_view<const float, int64_t, raft::row_major> cents,
+                       DistanceType metric,
+                       uint32_t n_lists) -> flat_index
+{
+  cuvs::neighbors::ivf_flat::index_params ip;
+  ip.metric                   = metric;
+  ip.n_lists                  = n_lists != 0 ? n_lists
+                                             : static_cast<uint32_t>(std::max<int64_t>(
+                                1, std::llround(std::sqrt(double(cents.extent(0))))));
+  ip.kmeans_n_iters           = 10;
+  ip.kmeans_trainset_fraction = 1.0;
+  ip.add_data_on_build        = true;
+  return cuvs::neighbors::ivf_flat::build(res, ip, cents);
+}
 
 struct inputs {
   int64_t n_centroids;
@@ -81,10 +101,8 @@ class IvfAssignTest : public ::testing::TestWithParam<inputs> {
     }
     d_cents_   = std::move(cents);
     d_queries_ = std::move(queries);
-    index_params ip;
-    ip.metric  = p.metric;
-    ip.n_lists = p.n_lists;
-    idx_ = std::make_unique<index>(build(res_, ip, raft::make_const_mdspan(d_cents_->view())));
+    idx_       = std::make_unique<flat_index>(
+      build_flat(res_, raft::make_const_mdspan(d_cents_->view()), p.metric, p.n_lists));
   }
 
   auto run(uint32_t n_probes, assign_algo algo) -> std::vector<uint32_t>
@@ -154,7 +172,7 @@ class IvfAssignTest : public ::testing::TestWithParam<inputs> {
   std::vector<float> h_cents_, h_queries_;
   double cmax_ = 0;  // largest centroid norm
   std::optional<raft::device_matrix<float, int64_t>> d_cents_, d_queries_;
-  std::unique_ptr<index> idx_;
+  std::unique_ptr<flat_index> idx_;
 };
 
 // Probing every list is exhaustive: every label must be a (TF32-tolerance) best centroid.
@@ -164,7 +182,7 @@ TEST_P(IvfAssignTest, ExhaustiveIsNearest)
   std::vector<assign_algo> algos = {assign_algo::AUTO, assign_algo::GEMM_LOOP};
   if (fused_supported()) algos.push_back(assign_algo::FUSED);
   for (auto algo : algos) {
-    auto labels = run(idx_->n_lists, algo);
+    auto labels = run(idx_->n_lists(), algo);
     for (int64_t q = 0; q < p.n_queries; q++) {
       ASSERT_LT(labels[q], p.n_centroids) << "query " << q;
       EXPECT_GE(score(q, labels[q]), best_score(q) - tol(q))
@@ -178,7 +196,7 @@ TEST_P(IvfAssignTest, FusedMatchesLoop)
 {
   if (!fused_supported()) GTEST_SKIP() << "fused kernel not supported on this device";
   const inputs p = GetParam();
-  for (uint32_t probes : {1u, 3u, 0u, idx_->n_lists}) {
+  for (uint32_t probes : {1u, 3u, 0u, idx_->n_lists()}) {
     auto a = run(probes, assign_algo::FUSED);
     auto b = run(probes, assign_algo::GEMM_LOOP);
     for (int64_t q = 0; q < p.n_queries; q++) {
@@ -199,8 +217,8 @@ TEST_P(IvfAssignTest, MoreProbesNeverWorse)
 {
   const inputs p = GetParam();
   auto one       = run(1, assign_algo::AUTO);
-  auto few       = run(std::min<uint32_t>(3, idx_->n_lists), assign_algo::AUTO);
-  auto all       = run(idx_->n_lists, assign_algo::AUTO);
+  auto few       = run(std::min<uint32_t>(3, idx_->n_lists()), assign_algo::AUTO);
+  auto all       = run(idx_->n_lists(), assign_algo::AUTO);
   for (int64_t q = 0; q < p.n_queries; q++) {
     // Valid labels before they index the host centroids in score().
     ASSERT_LT(one[q], static_cast<uint32_t>(p.n_centroids)) << "one, query " << q;
@@ -215,7 +233,7 @@ TEST_P(IvfAssignTest, MoreProbesNeverWorse)
 // n_probes = 0 selects 16, at most n_lists.
 TEST_P(IvfAssignTest, DefaultProbes)
 {
-  const uint32_t m        = idx_->n_lists;
+  const uint32_t m        = idx_->n_lists();
   const uint32_t expected = std::min<uint32_t>(m, 16);
   EXPECT_EQ(run(0, assign_algo::GEMM_LOOP), run(expected, assign_algo::GEMM_LOOP));
 }
@@ -223,8 +241,8 @@ TEST_P(IvfAssignTest, DefaultProbes)
 // More probes than lists is clamped, i.e. exhaustive.
 TEST_P(IvfAssignTest, ProbesAboveListsAreClamped)
 {
-  EXPECT_EQ(run(idx_->n_lists + 100, assign_algo::GEMM_LOOP),
-            run(idx_->n_lists, assign_algo::GEMM_LOOP));
+  EXPECT_EQ(run(idx_->n_lists() + 100, assign_algo::GEMM_LOOP),
+            run(idx_->n_lists(), assign_algo::GEMM_LOOP));
 }
 
 // Requiring the fused kernel on an input it cannot handle is an error, not a silent fallback.
@@ -333,8 +351,8 @@ const std::vector<inputs> kInputs = {
 
 INSTANTIATE_TEST_CASE_P(IvfAssign, IvfAssignTest, ::testing::ValuesIn(kInputs));
 
-// Duplicate centroids make the relabeling collapse lists. Empty lists must be dropped, or a query
-// whose only probe is an empty list would get no candidate (and label 0).
+// Duplicate centroids can leave lists of the ivf_flat index empty. Empty lists must be ignored, or
+// a query whose only probe is an empty list would get no candidate (and label 0).
 TEST(IvfAssignEmptyLists, DuplicateCentroidsDropEmptyLists)
 {
   raft::device_resources res;
@@ -354,13 +372,7 @@ TEST(IvfAssignEmptyLists, DuplicateCentroidsDropEmptyLists)
 
   for (auto metric :
        {DistanceType::L2Expanded, DistanceType::InnerProduct, DistanceType::CosineExpanded}) {
-    index_params ip;
-    ip.metric  = metric;
-    ip.n_lists = 8;
-    auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
-    ASSERT_LT(idx.n_lists, 8u) << "duplicates should collapse lists, metric " << int(metric);
-    for (auto sz : idx.list_size)
-      ASSERT_GT(sz, 0) << "empty list kept, metric " << int(metric);
+    auto idx = build_flat(res, raft::make_const_mdspan(cents.view()), metric, 8);
 
     auto labels = raft::make_device_vector<uint32_t, int64_t>(res, n_q);
     search_params sp;
@@ -400,10 +412,8 @@ TEST(IvfAssignCosine, ExtremeCentroidNorms)
                                      {{0.f, 0.f, 0.f, 1.f}, 3u}};
   auto cents                      = raft::make_device_matrix<float, int64_t>(res, 4, 4);
   raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
-  index_params ip;
-  ip.metric  = DistanceType::CosineExpanded;
-  ip.n_lists = 1;
-  auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
+  auto idx =
+    build_flat(res, raft::make_const_mdspan(cents.view()), DistanceType::CosineExpanded, 1);
   for (const auto& pr : probes) {
     auto queries = raft::make_device_matrix<float, int64_t>(res, 1, 4);
     raft::update_device(queries.data_handle(), pr.q.data(), 4, stream);
@@ -431,10 +441,7 @@ TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
   auto queries                     = raft::make_device_matrix<float, int64_t>(res, 1, 4);
   raft::update_device(cents.data_handle(), h_cents.data(), h_cents.size(), stream);
   raft::update_device(queries.data_handle(), h_query.data(), h_query.size(), stream);
-  index_params ip;
-  ip.metric  = DistanceType::L2Expanded;
-  ip.n_lists = 1;
-  auto idx   = build(res, ip, raft::make_const_mdspan(cents.view()));
+  auto idx = build_flat(res, raft::make_const_mdspan(cents.view()), DistanceType::L2Expanded, 1);
   for (auto algo : {assign_algo::GEMM_LOOP, assign_algo::AUTO}) {
     auto labels = raft::make_device_vector<uint32_t, int64_t>(res, 1);
     search_params sp;
@@ -446,39 +453,6 @@ TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
     raft::resource::sync_stream(res);
     EXPECT_EQ(out, 0u) << "algo " << static_cast<int>(algo);
   }
-}
-
-// The fingerprint must tell reordered rows apart, including the structured case where a linear
-// position-weighted sum of the bit patterns cancels ([e0, e1] against [e1, e0]), and must not
-// depend on the row stride.
-TEST(IvfAssignFingerprint, DetectsRowSwapAndIgnoresPadding)
-{
-  raft::device_resources res;
-  auto stream = raft::resource::get_cuda_stream(res).get();
-  auto hash   = [&](const std::vector<float>& h, int64_t rows, int64_t dim, int64_t stride) {
-    auto d = raft::make_device_vector<float, int64_t>(res, h.size());
-    raft::update_device(d.data_handle(), h.data(), h.size(), stream);
-    return fingerprint(res, d.data_handle(), rows, dim, stride);
-  };
-  const std::vector<float> ab = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f};  // [e0, e1]
-  const std::vector<float> ba = {0.f, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};  // [e1, e0]
-  EXPECT_NE(hash(ab, 2, 4, 4), hash(ba, 2, 4, 4));
-  EXPECT_EQ(hash(ab, 2, 4, 4), hash(ab, 2, 4, 4));
-  // The same two rows stored with 4 floats of padding per row hash like the packed matrix.
-  const std::vector<float> padded = {
-    1.f, 0.f, 0.f, 0.f, 9.f, 9.f, 9.f, 9.f, 0.f, 1.f, 0.f, 0.f, 9.f, 9.f, 9.f, 9.f};
-  EXPECT_EQ(hash(ab, 2, 4, 4), hash(padded, 2, 4, 8));
-  // Swapping two rows of a larger matrix, and changing one value, change the hash.
-  std::vector<float> m(64 * 8);
-  for (size_t i = 0; i < m.size(); i++) {
-    m[i] = static_cast<float>((i * 2654435761u) % 1000) / 7.f;
-  }
-  auto swapped = m;
-  std::swap_ranges(swapped.begin() + 3 * 8, swapped.begin() + 4 * 8, swapped.begin() + 40 * 8);
-  auto changed = m;
-  changed[100] += 1.f;
-  EXPECT_NE(hash(m, 64, 8, 8), hash(swapped, 64, 8, 8));
-  EXPECT_NE(hash(m, 64, 8, 8), hash(changed, 64, 8, 8));
 }
 
 // More lists than fit in the default 48 KiB of dynamic shared memory for the list scores (12288
@@ -495,10 +469,10 @@ TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
   raft::random::RngState rng(11ULL);
   raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
   raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
-  index_params ip;
-  ip.metric   = DistanceType::L2Expanded;
-  ip.n_lists  = 16384;  // 64 KiB of scores per query
-  auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+  auto idx    = build_flat(res,
+                        raft::make_const_mdspan(cents.view()),
+                        DistanceType::L2Expanded,
+                        16384);  // 64 KiB of scores per query
   auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
   search_params sp;
   sp.n_probes = 4;
@@ -510,15 +484,17 @@ TEST(IvfAssign, ManyListsBeyondDefaultSharedMemory)
     ASSERT_LT(l, static_cast<uint32_t>(K));
   }
 
-  // More lists than any current GPU can score per query: rejected when the index is built, with
-  // an error (not a launch failure at the first assign).
+  // More lists than any current GPU can score per query: rejected by the assignment with an error
+  // (not a launch failure).
   const int64_t K2 = 70000;
   auto cents2      = raft::make_device_matrix<float, int64_t>(res, K2, dim);
   raft::random::normal(res, rng, cents2.data_handle(), K2 * dim, 0.f, 1.f);
-  index_params ip2;
-  ip2.metric  = DistanceType::L2Expanded;
-  ip2.n_lists = static_cast<uint32_t>(K2);
-  EXPECT_THROW(build(res, ip2, raft::make_const_mdspan(cents2.view())), raft::exception);
+  auto idx2 = build_flat(res,
+                         raft::make_const_mdspan(cents2.view()),
+                         DistanceType::L2Expanded,
+                         static_cast<uint32_t>(K2));
+  EXPECT_THROW(assign(res, sp, idx2, raft::make_const_mdspan(queries.view()), labels.view()),
+               raft::exception);
 }
 
 // Static shared memory counts against the same limit as the dynamic part: 12288 lists need exactly
@@ -536,10 +512,8 @@ TEST(IvfAssign, ListsAtDefaultSharedMemoryBoundary)
   raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
   raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
   for (uint32_t n_lists : {12287u, 12288u, 12289u}) {
-    index_params ip;
-    ip.metric   = DistanceType::L2Expanded;
-    ip.n_lists  = n_lists;
-    auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+    auto idx =
+      build_flat(res, raft::make_const_mdspan(cents.view()), DistanceType::L2Expanded, n_lists);
     auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
     search_params sp;
     sp.n_probes = 4;
@@ -568,10 +542,8 @@ TEST(IvfAssign, ConcurrentAssignsWithDifferentListCounts)
       raft::random::RngState rng(seed);
       raft::random::normal(res, rng, cents.data_handle(), K * dim, 0.f, 1.f);
       raft::random::normal(res, rng, queries.data_handle(), B * dim, 0.f, 1.f);
-      index_params ip;
-      ip.metric   = DistanceType::L2Expanded;
-      ip.n_lists  = n_lists;
-      auto idx    = build(res, ip, raft::make_const_mdspan(cents.view()));
+      auto idx =
+        build_flat(res, raft::make_const_mdspan(cents.view()), DistanceType::L2Expanded, n_lists);
       auto labels = raft::make_device_vector<uint32_t, int64_t>(res, B);
       search_params sp;
       sp.n_probes = 4;

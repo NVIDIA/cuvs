@@ -5,18 +5,13 @@
 #pragma once
 
 #include <cuvs/core/export.hpp>
-#include <cuvs/distance/distance.hpp>
-#include <raft/core/device_mdspan.hpp>
-#include <raft/core/resources.hpp>
+#include <cuvs/neighbors/ivf_flat.hpp>
 
 #include <cstdint>
-#include <memory>
 #include <variant>
 
 namespace CUVS_EXPORT cuvs {
 namespace cluster {
-
-class ivf_assignment_index;
 
 /**
  * @defgroup assignment_cpp Nearest-centroid assignment backends
@@ -27,24 +22,24 @@ class ivf_assignment_index;
  * @brief Parameters of the IVF-based (approximate) nearest-centroid assignment.
  *
  * An approximate (ANN) assignment that runs an IVF-Flat style search over the centroids with
- * k = 1. The centroids are grouped into `n_lists` lists (about sqrt(n_centroids)) by balanced
- * k-means. Each vector scores the list centers, probes its `n_probes` best lists and takes the best
- * centroid among them. Unlike a per-query IVF-Flat search, the work is organized by list: the
- * vectors are bucketed by the lists they probe, and each list is scored against its centroids with
- * dense GEMMs on tensor cores (TF32), or with one fused kernel. The per-vector cost is about
- * (n_lists + n_probes * n_centroids / n_lists) * dim multiply-adds, versus n_centroids * dim for an
- * exhaustive scan, so it pays off when there are many centroids. The result is approximate: a
- * vector whose nearest centroid lies in a list it does not probe gets the best centroid among the
- * lists it does probe. Probing every list (`n_probes >= n_lists`) is exhaustive. The data must
- * have a dimension divisible by 4.
+ * k = 1. The centroids are held in a regular `ivf_flat::index` (about sqrt(n_centroids) lists,
+ * built by balanced k-means). Each vector scores the list centers, probes its `n_probes` best lists
+ * and takes the best centroid among them. Unlike a per-query IVF-Flat search, the work is organized
+ * by list: the vectors are bucketed by the lists they probe, and each list is scored against its
+ * centroids with one fused tensor-core kernel (TF32) that reads the index's lists in place. The
+ * per-vector cost is about (n_lists + n_probes * n_centroids / n_lists) * dim multiply-adds,
+ * versus n_centroids * dim for an exhaustive scan, so it pays off when there are many centroids.
+ * The result is approximate: a vector whose nearest centroid lies in a list it does not probe gets
+ * the best centroid among the lists it does probe. Probing every list (`n_probes >= n_lists`) is
+ * exhaustive. The data must have a dimension divisible by 4.
  *
  * The gain grows with the number of centroids: it is roughly break-even around a few tens of
  * thousands of centroids and grows steadily beyond that, while fewer centroids favor the
  * exhaustive scan. With the default 16 probes the labels agree with the exhaustive scan's for
  * well over 99% of the vectors up to several hundred thousand centroids, and a little less beyond
  * that; raise `n_probes` for a tighter match. The gain and the agreement depend on the data, the
- * batch size and the GPU, so benchmark on yours. The speed comparison assumes a prebuilt index
- * shared by many calls (see `index`), not one built per call.
+ * batch size and the GPU, so benchmark on yours. The speed comparison assumes an index shared by
+ * many calls (see `index`), not one built per call.
  */
 struct ivf_assignment_params {
   /** Number of lists. 0 means round(sqrt(n_centroids)). Only used when building an index. */
@@ -52,23 +47,23 @@ struct ivf_assignment_params {
   /** Balanced k-means iterations used to group the centroids. Only used when building. */
   uint32_t kmeans_n_iters = 10;
   /**
-   * Lists probed per vector (clamped to the index's n_lists). 0 selects 16, a rule of thumb rather
-   * than an accuracy guarantee. Used on every call.
+   * Lists probed per vector (clamped to the index's number of lists). 0 selects 16, a rule of
+   * thumb rather than an accuracy guarantee. Used on every call.
    */
   uint32_t n_probes = 0;
   /**
-   * Optional prebuilt index, not owned (must outlive the call). If null, an index is built from the
-   * centroids on every call and discarded; build once with `build_ivf_assignment_index` and
-   * pass it here to reuse it across calls. When set, `n_lists` and `kmeans_n_iters` are ignored and
-   * the number of centroids, the dimension and the metric must match the call (else it throws).
-   * The index must also have been built from the very same centroid values in the same order: its
-   * labels are row numbers of the matrix it was built from. That is the caller's responsibility and
-   * is not checked per call, so that the check costs nothing; for an ivf-pq index, check it once
-   * with `ivf_pq::validate_ivf_assignment_index` (and again if the index's cluster centers change,
-   * for example by an extend with adaptive centers). With a mismatched index the labels are wrong
-   * without any error. The index is only read, so it may be shared by concurrent calls.
+   * Optional prebuilt index over the centroids, not owned (must outlive the call). If null, an
+   * index is built from the centroids on every call and discarded. To reuse one across calls,
+   * build it once with `ivf_flat::build` over the centroid matrix (so that the source id of each
+   * row is its row number, which is what the labels are) and the metric of the assignment, or with
+   * `ivf_pq::build_ivf_assignment_index` for the cluster centers of an IVF-PQ index. When set,
+   * `n_lists` and `kmeans_n_iters` are ignored, and the number of centroids, the dimension and the
+   * metric must match the call (else it throws). That the index was built from the very same
+   * centroid values is the caller's responsibility and is not checked: with a mismatched index the
+   * labels are wrong without any error. The index is only read, so it may be shared by concurrent
+   * calls, but it must not be extended or destroyed while a call is running.
    */
-  const ivf_assignment_index* index = nullptr;
+  const cuvs::neighbors::ivf_flat::index<float, int64_t>* index = nullptr;
 };
 
 /**
@@ -78,52 +73,6 @@ struct ivf_assignment_params {
  * a `std::optional<assignment_params>` use their default exhaustive assignment when it is empty.
  */
 using assignment_params = std::variant<ivf_assignment_params>;
-
-/**
- * @brief Index of the IVF assignment, built from a fixed set of centroids.
- *
- * Opaque, move-only, not serializable. It holds a regrouped TF32 copy of the centroids on the
- * device.
- */
-class ivf_assignment_index {
- public:
-  struct impl;
-  /** Move constructor: takes over the index; `other` must not be used afterwards. */
-  ivf_assignment_index(ivf_assignment_index&& other) noexcept;
-  /** Move assignment: replaces this index with `other`'s; `other` must not be used afterwards. */
-  ivf_assignment_index& operator=(ivf_assignment_index&& other) noexcept;
-  /** Releases the device memory of the index. */
-  ~ivf_assignment_index();
-
-  /** Number of centroids the index was built from. */
-  uint32_t n_centroids() const noexcept;
-  /** Dimension of the centroids. */
-  uint32_t dim() const noexcept;
-  /** Number of lists. */
-  uint32_t n_lists() const noexcept;
-  /** Metric the index was built for. */
-  cuvs::distance::DistanceType metric() const noexcept;
-
- private:
-  friend struct ivf_assignment_index_access;  // library-internal construction and access
-  explicit ivf_assignment_index(std::unique_ptr<impl> impl);
-  std::unique_ptr<impl> impl_;
-};
-
-/**
- * @brief Build an IVF assignment index from centroids.
- *
- * @param[in] res raft resources
- * @param[in] params `n_lists` and `kmeans_n_iters` are used; the rest is ignored
- * @param[in] centroids [n_centroids, dim] row-major, dim divisible by 4
- * @param[in] metric L2Expanded, L2SqrtExpanded, CosineExpanded or InnerProduct
- */
-auto build_ivf_assignment_index(
-  raft::resources const& res,
-  const ivf_assignment_params& params,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> centroids,
-  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded)
-  -> ivf_assignment_index;
 
 /**
  * @}
