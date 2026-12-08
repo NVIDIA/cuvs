@@ -46,6 +46,8 @@ struct cuvsIvfAssignmentParams {
   uint32_t n_probes;
 };
 
+typedef struct cuvsIvfAssignmentParams cuvsIvfAssignmentParams;
+
 /**
  * @brief Index of an assignment backend, built once from a fixed set of
  * centroids and reused across calls. Opaque; `kind` records which backend built
@@ -78,7 +80,7 @@ struct cuvsAssignmentParams {
   /** Assignment backend; selects which of the members below is read. */
   enum cuvsAssignmentKind kind;
   /** Parameters of `CUVS_ASSIGNMENT_IVF`. */
-  struct cuvsIvfAssignmentParams ivf;
+  cuvsIvfAssignmentParams ivf;
   /**
    * Optional prebuilt index, not owned (must outlive the call); NULL builds one
    * per call and discards it. When set, it must have been built for `kind`, the
@@ -112,7 +114,7 @@ cuvsAssignmentParamsDestroy(cuvsAssignmentParams_t params);
  * @param[in] params backend and its index-building parameters; `params->index`
  * is ignored
  * @param[in] centroids DLManagedTensor* float32 device matrix [n_centroids,
- * dim]
+ * dim]; `byte_offset` must be 0 (otherwise the call fails)
  * @param[in] metric L2Expanded, L2SqrtExpanded, CosineExpanded or InnerProduct
  * @param[out] index index to build, allocated with `cuvsAssignmentIndexCreate`;
  * a previously built index is replaced

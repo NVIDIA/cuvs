@@ -113,6 +113,7 @@ Allocate with `cuvsAssignmentParamsCreate`, which selects the IVF backend with d
 ```c
 struct cuvsAssignmentParams {
   enum cuvsAssignmentKind kind;
+  cuvsIvfAssignmentParams ivf;
   cuvsAssignmentIndex_t index;
 };
 ```
@@ -122,16 +123,8 @@ struct cuvsAssignmentParams {
 | Name | Type | Description |
 | --- | --- | --- |
 | `kind` | [`enum cuvsAssignmentKind`](/api-reference/c-api-cluster-assignment#cuvsassignmentkind) | Assignment backend; selects which of the members below is read. |
+| `ivf` | [`cuvsIvfAssignmentParams`](/api-reference/c-api-cluster-assignment#cuvsivfassignmentparams) | Parameters of `CUVS_ASSIGNMENT_IVF`. |
 | `index` | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | Optional prebuilt index, not owned (must outlive the call); NULL builds one per call and discards it. When set, it must have been built for `kind`, the index-building parameters (e.g. `ivf.n_lists`) are ignored, and its centroid count, dimension and metric must match the call (else the call fails). It must also have been built from the very same centroid values in the same order; that is the caller's responsibility and is not checked per call. For an IVF-PQ index, check it once with `cuvsIvfPqValidateAssignmentIndex` (and again if the index's cluster centers change in place). With a mismatched index the labels are wrong without any error. |
-
-<a id="cuvsassignmentparams-cuvsivfassignmentparams"></a>
-### cuvsAssignmentParams::cuvsIvfAssignmentParams
-
-Parameters of `CUVS_ASSIGNMENT_IVF`.
-
-```c
-struct cuvsIvfAssignmentParams ivf;
-```
 
 <a id="cuvsassignmentparamscreate"></a>
 ### cuvsAssignmentParamsCreate
@@ -192,7 +185,7 @@ cuvsAssignmentIndex_t index);
 | --- | --- | --- | --- |
 | `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
 | `params` | in | [`cuvsAssignmentParams_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentparams) | backend and its index-building parameters; `params->index` is ignored |
-| `centroids` | in | `DLManagedTensor*` | DLManagedTensor* float32 device matrix [n_centroids, dim] |
+| `centroids` | in | `DLManagedTensor*` | DLManagedTensor* float32 device matrix [n_centroids, dim]; `byte_offset` must be 0 (otherwise the call fails) |
 | `metric` | in | [`cuvsDistanceType`](/api-reference/c-api-distance-distance#cuvsdistancetype) | L2Expanded, L2SqrtExpanded, CosineExpanded or InnerProduct |
 | `index` | out | [`cuvsAssignmentIndex_t`](/api-reference/c-api-cluster-assignment#cuvsassignmentindex) | index to build, allocated with `cuvsAssignmentIndexCreate`; a previously built index is replaced |
 

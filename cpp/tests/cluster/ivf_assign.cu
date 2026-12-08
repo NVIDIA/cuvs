@@ -202,6 +202,10 @@ TEST_P(IvfAssignTest, MoreProbesNeverWorse)
   auto few       = run(std::min<uint32_t>(3, idx_->n_lists), assign_algo::AUTO);
   auto all       = run(idx_->n_lists, assign_algo::AUTO);
   for (int64_t q = 0; q < p.n_queries; q++) {
+    // Valid labels before they index the host centroids in score().
+    ASSERT_LT(one[q], static_cast<uint32_t>(p.n_centroids)) << "one, query " << q;
+    ASSERT_LT(few[q], static_cast<uint32_t>(p.n_centroids)) << "few, query " << q;
+    ASSERT_LT(all[q], static_cast<uint32_t>(p.n_centroids)) << "all, query " << q;
     const double t = tol(q);
     EXPECT_GE(score(q, few[q]), score(q, one[q]) - t) << "query " << q;
     EXPECT_GE(score(q, all[q]), score(q, few[q]) - t) << "query " << q;

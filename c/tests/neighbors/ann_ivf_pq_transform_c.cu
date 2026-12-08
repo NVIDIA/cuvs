@@ -188,4 +188,24 @@ TEST_F(IvfPqTransformAssignmentC, UnbuiltOrMismatchedIndexFails) {
   cuvsAssignmentIndexDestroy(aidx);
 }
 
+TEST_F(IvfPqTransformAssignmentC, NonZeroByteOffsetCentroidsAreRejected) {
+  cuvsAssignmentParams_t ap;
+  ASSERT_EQ(cuvsAssignmentParamsCreate(&ap), CUVS_SUCCESS);
+  cuvsAssignmentIndex_t aidx;
+  ASSERT_EQ(cuvsAssignmentIndexCreate(&aidx), CUVS_SUCCESS);
+
+  int64_t shape[2] = {kLists, kDim};
+  auto centroids = make_tensor(train_->data_handle(), kDLFloat, 32, shape, 2);
+  // The same tensor with a zero offset builds.
+  ASSERT_EQ(cuvsAssignmentIndexBuild(res_, ap, &centroids, L2Expanded, aidx),
+            CUVS_SUCCESS);
+  // A non-zero byte_offset would be read from the wrong rows, so it is refused.
+  centroids.dl_tensor.byte_offset = kDim * sizeof(float);
+  EXPECT_NE(cuvsAssignmentIndexBuild(res_, ap, &centroids, L2Expanded, aidx),
+            CUVS_SUCCESS);
+
+  cuvsAssignmentParamsDestroy(ap);
+  cuvsAssignmentIndexDestroy(aidx);
+}
+
 } // namespace
