@@ -363,6 +363,7 @@ void transform(raft::resources const& res,
                                                                    dataset_dim,
                                                                    out.data_handle(),
                                                                    out.stride(0));
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 template <typename T, typename QuantI>
