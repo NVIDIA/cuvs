@@ -35,7 +35,7 @@ void run_fp16_fit(int dimensions,
   const IndexT d        = dimensions;
   rmm::cuda_stream stream;
   raft::resources handle;
-  raft::resource::set_cuda_stream(handle, stream.view());
+  raft::resource::set_cuda_stream(handle, stream);
   std::vector<half> input(rows * d);
   std::vector<float> initial(clusters * d), weights(rows, 1.f), result(clusters * d);
   for (IndexT i = 0; i < rows; ++i) {
@@ -46,8 +46,8 @@ void run_fp16_fit(int dimensions,
   for (IndexT c = 0; c < clusters; ++c)
     for (IndexT j = 0; j < d; ++j)
       initial[c * d + j] = c == 3 ? 10000.f : float(input[c * 10 * d + j]);
-  rmm::device_uvector<half> dx(input.size(), stream.view());
-  rmm::device_uvector<float> dc(initial.size(), stream.view()), dw(rows, stream.view());
+  rmm::device_uvector<half> dx(input.size(), stream);
+  rmm::device_uvector<float> dc(initial.size(), stream), dw(rows, stream);
   RAFT_CUDA_TRY(cudaMemcpyAsync(
     dx.data(), input.data(), input.size() * sizeof(half), cudaMemcpyHostToDevice, stream.value()));
   RAFT_CUDA_TRY(cudaMemcpyAsync(dc.data(),
@@ -150,9 +150,9 @@ TEST(KMeansFp16, RejectsInt32StorageOverflowBeforeReadingInput)
 {
   rmm::cuda_stream stream;
   raft::resources handle;
-  raft::resource::set_cuda_stream(handle, stream.view());
-  rmm::device_uvector<half> input(1, stream.view());
-  rmm::device_uvector<float> centroids(4, stream.view());
+  raft::resource::set_cuda_stream(handle, stream);
+  rmm::device_uvector<half> input(1, stream);
+  rmm::device_uvector<float> centroids(4, stream);
   params p;
   p.n_clusters   = 2;
   p.init         = params::Array;
