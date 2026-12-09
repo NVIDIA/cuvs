@@ -480,6 +480,7 @@ pub enum cuvsDistanceType {
     DiceExpanded = 19,
     #[doc = " Bitstring Hamming distance"]
     BitwiseHamming = 20,
+    BitwiseJaccard = 21,
     #[doc = " Precomputed (special value)"]
     Precomputed = 100,
 }
