@@ -67,7 +67,7 @@ type CagraIndex struct {
 
 Cagra ANN Index
 
-_Source: `go/cagra/cagra.go:15`_
+_Source: `go/cagra/cagra.go:14`_
 
 ### ExtendParams
 
@@ -109,7 +109,7 @@ type PaddedDataset struct {
 
 Owning padded dataset handle for explicit CAGRA dataset management.
 
-_Source: `go/cagra/cagra.go:21`_
+_Source: `go/cagra/cagra.go:20`_
 
 ### PaddedDatasetHandle
 
@@ -121,7 +121,7 @@ type PaddedDatasetHandle interface {
 
 PaddedDatasetHandle is an owning padded dataset or non-owning padded dataset view.
 
-_Source: `go/cagra/cagra.go:26`_
+_Source: `go/cagra/cagra.go:25`_
 
 ### PaddedDatasetView
 
@@ -133,7 +133,7 @@ type PaddedDatasetView struct {
 
 Non-owning padded dataset view handle.
 
-_Source: `go/cagra/cagra.go:31`_
+_Source: `go/cagra/cagra.go:30`_
 
 ### SearchAlgo
 
@@ -165,7 +165,7 @@ type StandardDatasetView struct {
 
 Non-owning standard dataset view handle.
 
-_Source: `go/cagra/cagra.go:36`_
+_Source: `go/cagra/cagra.go:35`_
 
 ## Functions
 
@@ -184,7 +184,7 @@ Builds a new Index from the dataset for efficient search.
 * `dataset` - A row-major Tensor on either the host or device to index
 * `index` - CagraIndex to build
 
-_Source: `go/cagra/cagra.go:227`_
+_Source: `go/cagra/cagra.go:226`_
 
 ### CreateExtendParams
 
@@ -204,7 +204,7 @@ func CreateIndex() (*CagraIndex, error)
 
 Creates a new empty Cagra Index
 
-_Source: `go/cagra/cagra.go:209`_
+_Source: `go/cagra/cagra.go:208`_
 
 ### CreateIndexParams
 
@@ -242,7 +242,7 @@ Extends the index with a caller-owned pre-concatenated padded dataset.
 * `newStartRow` - Row index where the additional vectors begin (must equal current index size)
 * `index` - CagraIndex to extend
 
-_Source: `go/cagra/cagra.go:278`_
+_Source: `go/cagra/cagra.go:277`_
 
 ### MakePaddedDataset
 
@@ -253,7 +253,7 @@ func MakePaddedDataset[T any](Resources cuvs.Resource, dataset *cuvs.Tensor[T]) 
 MakePaddedDataset creates an owning padded dataset from a tensor.
 Memory residency is inferred from the tensor device type.
 
-_Source: `go/cagra/cagra.go:85`_
+_Source: `go/cagra/cagra.go:84`_
 
 ### MakePaddedDatasetView
 
@@ -264,7 +264,7 @@ func MakePaddedDatasetView[T any](Resources cuvs.Resource, dataset *cuvs.Tensor[
 MakePaddedDatasetView creates a non-owning padded dataset view from a tensor.
 Memory residency is inferred from the tensor.
 
-_Source: `go/cagra/cagra.go:110`_
+_Source: `go/cagra/cagra.go:109`_
 
 ### MakeStandardDatasetView
 
@@ -275,7 +275,7 @@ func MakeStandardDatasetView[T any](Resources cuvs.Resource, dataset *cuvs.Tenso
 MakeStandardDatasetView creates a non-owning standard dataset view from a tensor.
 Memory residency is inferred from the tensor.
 
-_Source: `go/cagra/cagra.go:160`_
+_Source: `go/cagra/cagra.go:159`_
 
 ### SearchIndex
 
@@ -294,7 +294,7 @@ Perform a Approximate Nearest Neighbors search on the Index
 * `distances` - Tensor in device memory that receives the distances of the nearest neighbors
 * `allowList` - List of indices to allow in the search, if nil, no filtering is applied
 
-_Source: `go/cagra/cagra.go:318`_
+_Source: `go/cagra/cagra.go:317`_
 
 ### UpdateDataset
 
@@ -305,7 +305,7 @@ func UpdateDataset(Resources cuvs.Resource, paddedDataset PaddedDatasetHandle, i
 UpdateDataset updates any CAGRA index layout with a caller-provided padded
 dataset or view and leaves the same handle search-ready.
 
-_Source: `go/cagra/cagra.go:190`_
+_Source: `go/cagra/cagra.go:189`_
 
 ## Methods
 
@@ -317,7 +317,7 @@ func (index *CagraIndex) Close() error
 
 Destroys the Cagra Index
 
-_Source: `go/cagra/cagra.go:300`_
+_Source: `go/cagra/cagra.go:299`_
 
 ### ExtendParams.Close
 
@@ -400,7 +400,7 @@ func (dataset *PaddedDataset) Close() error
 
 Destroys an owning padded dataset handle.
 
-_Source: `go/cagra/cagra.go:133`_
+_Source: `go/cagra/cagra.go:132`_
 
 ### PaddedDatasetView.Close
 
@@ -410,7 +410,7 @@ func (view *PaddedDatasetView) Close() error
 
 Destroys a padded dataset view handle.
 
-_Source: `go/cagra/cagra.go:146`_
+_Source: `go/cagra/cagra.go:145`_
 
 ### SearchParams.Close
 
@@ -562,4 +562,4 @@ func (view *StandardDatasetView) Close() error
 
 Destroys a standard dataset view handle.
 
-_Source: `go/cagra/cagra.go:176`_
+_Source: `go/cagra/cagra.go:175`_
