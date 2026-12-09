@@ -6,7 +6,7 @@
       "git_tag": "v${version}",
       "patches" : [
         {
-          "file" : "${current_json_dir}/faiss-1.16-cuvs-26.12.diff",
+          "file" : "${current_json_dir}/faiss-1.16-cuvs-27.02.diff",
           "issue" : "Adapt CAGRA and Dataset storage to the layout-aware cuVS Dataset API.",
           "fixed_in" : ""
         }
