@@ -343,3 +343,30 @@ cuvsError_t cuvsProductQuantizerGetUseVq(cuvsProductQuantizer_t quantizer, bool*
 **Returns**
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsdatasetmakepq"></a>
+### cuvsDatasetMakePq
+
+Train an owning device PQ dataset (CAGRA-Q) from a dense source dataset.
+
+```c
+cuvsError_t cuvsDatasetMakePq(cuvsResources_t res,
+cuvsDataset_t source_dataset,
+cuvsProductQuantizerParams_t params,
+cuvsDataset_t* pq_dataset);
+```
+
+The source may have STANDARD or PADDED layout and may reside in host or device memory. The PQ dataset is always allocated on the device. Host sources are subsampled for training and encoded in bounded batches, so they are never staged on the device in full; a host source must be tightly packed (row stride equal to the dimension). Supported element types are float32, float16, int8 and uint8.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuVS resources |
+| `source_dataset` | in | `cuvsDataset_t` | standard or padded dataset (owning or view), on host or device |
+| `params` | in | [`cuvsProductQuantizerParams_t`](/api-reference/c-api-preprocessing-quantize-pq#cuvsproductquantizerparams) | product quantizer parameters; NULL selects defaults (VQ with a heuristic number of centers). CAGRA-Q requires subspace product quantization (`use_subspaces = true`). |
+| `pq_dataset` | out | `cuvsDataset_t*` | newly allocated owning PQ dataset handle |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)

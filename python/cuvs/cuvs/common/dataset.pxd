@@ -69,12 +69,6 @@ cdef extern from "cuvs/core/dataset.h" nogil:
                                             DLManagedTensor* dataset,
                                             cuvsDataset_t* standard_dataset)
 
-    cuvsError_t cuvsDatasetMakePq(
-        cuvsResources_t res,
-        cuvsDataset_t source_dataset,
-        cuvsProductQuantizerParams_t params,
-        cuvsDataset_t* pq_dataset)
-
     cuvsError_t cuvsDatasetDestroy(cuvsDataset_t dataset)
 
     cuvsError_t cuvsDatasetGetMemType(cuvsDataset_t dataset,
@@ -86,6 +80,14 @@ cdef extern from "cuvs/core/dataset.h" nogil:
     cuvsError_t cuvsDatasetGetIsOwning(cuvsDataset_t dataset, bool* is_owning)
 
     cuvsError_t cuvsDatasetGetDtype(cuvsDataset_t dataset, DLDataType* dtype)
+
+
+cdef extern from "cuvs/preprocessing/quantize/pq.h" nogil:
+    cuvsError_t cuvsDatasetMakePq(
+        cuvsResources_t res,
+        cuvsDataset_t source_dataset,
+        cuvsProductQuantizerParams_t params,
+        cuvsDataset_t* pq_dataset)
 
 
 cdef class Dataset:
