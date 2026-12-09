@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -72,6 +73,7 @@ auto run_dense_search(cuvs::neighbors::cagra::search_algo algo,
                       std::uint32_t packed_bits               = 2,
                       std::uint32_t row_padding               = 0,
                       std::uint32_t query_dim                 = 4,
+                      std::uint32_t complete_degree           = 2,
                       bool use_tail_feature                   = false) -> search_result
 {
   raft::resources res;
@@ -94,7 +96,7 @@ auto run_dense_search(cuvs::neighbors::cagra::search_algo algo,
              raft::resource::get_cuda_stream(res));
   std::unique_ptr<cuvs::neighbors::device_padded_dataset<float, int64_t>> dataset_owner;
   auto dataset = [&]() -> cuvs::neighbors::device_padded_dataset_view<float, int64_t> {
-    if (dim % 4 == 0) {
+    if (cuvs::neighbors::matrix_row_width_matches_cagra_required(device_dataset.view())) {
       return cuvs::neighbors::make_device_padded_dataset_view(res, device_dataset.view());
     }
     dataset_owner = cuvs::neighbors::make_device_padded_dataset(res, device_dataset.view());
@@ -110,13 +112,18 @@ auto run_dense_search(cuvs::neighbors::cagra::search_algo algo,
   pack_two_nodes(inner, 2, 1, 2, packed_bits);
   pack_two_nodes(inner, 3, 3, 0, packed_bits);
 
-  auto cross = raft::make_host_matrix<std::uint32_t, int64_t>(rows, 2);
+  auto cross = raft::make_host_matrix<std::uint32_t, int64_t>(rows, complete_degree);
   for (std::uint32_t row = 0; row < rows; ++row) {
-    cross(row, 0) = 1;
-    cross(row, 1) = row < 4 ? row + 4 : row - 4;
+    cross(row, 0) = complete_degree - 1;
+    for (std::uint32_t column = 1; column < complete_degree; ++column) {
+      cross(row, column) = row < 4 ? row + 4 : row - 4;
+    }
   }
-  index.update_graph(
-    res, raft::make_const_mdspan(inner.view()), raft::make_const_mdspan(cross.view()), 2, 1);
+  index.update_graph(res,
+                     raft::make_const_mdspan(inner.view()),
+                     raft::make_const_mdspan(cross.view()),
+                     complete_degree,
+                     1);
 
   auto offsets      = raft::make_host_vector<std::uint32_t, int64_t>(2);
   offsets(0)        = 0;
@@ -477,6 +484,46 @@ TEST(FlowannSearch, EmptyQueriesAreANoOp)
   EXPECT_NO_THROW(run_dense_search(cuvs::neighbors::cagra::search_algo::SINGLE_CTA, {}));
 }
 
+TEST(FlowannSearch, PaddedQueriesMatchAcrossBatchBoundaries)
+{
+  for (auto algo : {cuvs::neighbors::cagra::search_algo::SINGLE_CTA,
+                    cuvs::neighbors::cagra::search_algo::MULTI_CTA}) {
+    for (std::uint32_t dim : {5u, 33u}) {
+      auto one = run_dense_search(
+        algo, {0.1f, 12.2f, 1.1f, 10.3f, 2.2f}, {}, 16, false, 1, 32, 1, 2, false, 2, 0, dim);
+      auto batched = run_dense_search(
+        algo, {0.1f, 12.2f, 1.1f, 10.3f, 2.2f}, {}, 16, false, 3, 32, 1, 2, false, 2, 0, dim);
+      for (int64_t row = 0; row < 5; ++row) {
+        for (int64_t rank = 0; rank < 2; ++rank) {
+          EXPECT_EQ(batched.neighbors(row, rank), one.neighbors(row, rank));
+          EXPECT_NEAR(batched.distances(row, rank), one.distances(row, rank), 1e-4f);
+        }
+      }
+    }
+    EXPECT_NO_THROW(run_dense_search(algo, {}));
+  }
+}
+
+TEST(FlowannSearch, AutoFallsBackForGraphsTooWideForMultiCta)
+{
+  auto result = run_dense_search(cuvs::neighbors::cagra::search_algo::AUTO,
+                                 {0.1f},
+                                 {},
+                                 16,
+                                 false,
+                                 1,
+                                 32,
+                                 1,
+                                 2,
+                                 false,
+                                 2,
+                                 0,
+                                 4,
+                                 75);
+  EXPECT_EQ(result.neighbors(0, 0), 7);
+  EXPECT_NEAR(result.distances(0, 0), 0.01f, 1e-4f);
+}
+
 TEST(FlowannSearch, PaddedSingleCtaQueriesMatchAcrossBatches)
 {
   for (std::uint32_t dim : {5u, 33u}) {
@@ -493,6 +540,7 @@ TEST(FlowannSearch, PaddedSingleCtaQueriesMatchAcrossBatches)
                                 2,
                                 0,
                                 dim,
+                                2,
                                 true);
     auto batched = run_dense_search(cuvs::neighbors::cagra::search_algo::SINGLE_CTA,
                                     {0.1f, 12.2f, 1.1f, 10.3f, 2.2f},
@@ -507,6 +555,7 @@ TEST(FlowannSearch, PaddedSingleCtaQueriesMatchAcrossBatches)
                                     2,
                                     0,
                                     dim,
+                                    2,
                                     true);
     std::uint32_t const expected_ids[] = {7, 2, 6, 3, 6};
     float const expected_distances[]   = {0.26f, 1.69f, 0.26f, 0.34f, 1.69f};
@@ -537,6 +586,7 @@ TEST(FlowannSearch, PaddedMultiCtaQueriesMatchAcrossBatches)
                                 2,
                                 0,
                                 dim,
+                                2,
                                 true);
     auto batched = run_dense_search(cuvs::neighbors::cagra::search_algo::MULTI_CTA,
                                     {0.1f, 12.2f, 1.1f, 10.3f, 2.2f},
@@ -551,6 +601,7 @@ TEST(FlowannSearch, PaddedMultiCtaQueriesMatchAcrossBatches)
                                     2,
                                     0,
                                     dim,
+                                    2,
                                     true);
     std::uint32_t const expected_ids[] = {7, 2, 6, 3, 6};
     float const expected_distances[]   = {0.26f, 1.69f, 0.26f, 0.34f, 1.69f};
