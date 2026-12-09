@@ -218,6 +218,7 @@ repos:
             cpp/src/neighbors/detail/faiss_distance_utils[.]h$
           )
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-codeowners
         args: [--fix, --org=NVIDIA, --project-prefix=cuvs]
       - id: verify-pyproject-license
