@@ -40,8 +40,7 @@ TEST(CagraJaccard, EmptyAndFullBitsets)
   for (bool full : {false, true}) {
     SCOPED_TRACE(full);
     std::fill_n(data.data_handle(), data.size(), full ? T(uint8_t(255)) : T(0));
-    auto padded =
-      cuvs::neighbors::make_device_padded_dataset(res, raft::make_const_mdspan(data.view()));
+    auto padded    = cuvs::make_device_padded_dataset(res, raft::make_const_mdspan(data.view()));
     auto index     = build(res, params, padded->view());
     auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, 2, 1);
     auto distances = raft::make_device_matrix<float, int64_t>(res, 2, 1);
@@ -68,8 +67,7 @@ TEST(CagraJaccard, ApiChecks)
   // IVF-PQ cannot build a packed Jaccard index.
   auto bytes = raft::make_host_matrix<uint8_t, int64_t>(512, 65);
   std::fill_n(bytes.data_handle(), bytes.size(), uint8_t(0));
-  auto padded_bytes =
-    cuvs::neighbors::make_device_padded_dataset(res, raft::make_const_mdspan(bytes.view()));
+  auto padded_bytes = cuvs::make_device_padded_dataset(res, raft::make_const_mdspan(bytes.view()));
   params.graph_build_params = graph_build_params::ivf_pq_params{};
   EXPECT_THROW(build(res, params, padded_bytes->view()), raft::exception);
 
@@ -77,7 +75,7 @@ TEST(CagraJaccard, ApiChecks)
   auto floats = raft::make_host_matrix<float, int64_t>(512, 65);
   std::fill_n(floats.data_handle(), floats.size(), 0.0f);
   auto padded_floats =
-    cuvs::neighbors::make_device_padded_dataset(res, raft::make_const_mdspan(floats.view()));
+    cuvs::make_device_padded_dataset(res, raft::make_const_mdspan(floats.view()));
   params.graph_build_params = graph_build_params::nn_descent_params(128, params.metric);
   EXPECT_THROW(build(res, params, padded_floats->view()), raft::exception);
   nn_descent::index_params nn_params;
@@ -88,7 +86,7 @@ TEST(CagraJaccard, ApiChecks)
   auto signed_bytes = raft::make_host_matrix<int8_t, int64_t>(512, 65);
   std::fill_n(signed_bytes.data_handle(), signed_bytes.size(), int8_t(0));
   auto padded_signed =
-    cuvs::neighbors::make_device_padded_dataset(res, raft::make_const_mdspan(signed_bytes.view()));
+    cuvs::make_device_padded_dataset(res, raft::make_const_mdspan(signed_bytes.view()));
   EXPECT_THROW(build(res, params, padded_signed->view()), raft::exception);
   EXPECT_THROW(nn_descent::build(res, nn_params, raft::make_const_mdspan(signed_bytes.view())),
                raft::exception);

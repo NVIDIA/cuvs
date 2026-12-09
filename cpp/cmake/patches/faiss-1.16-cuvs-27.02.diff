@@ -32,7 +32,7 @@ index 826837c..4bb08ac 100644
 +        auto physical =
 +                raft::make_device_strided_matrix_view<const uint8_t, int64_t>(
 +                        data, n, dataset.getDim(), dataset.getRowStride());
-+        auto view = cuvs::neighbors::make_device_padded_dataset_view(
++        auto view = cuvs::make_device_padded_dataset_view(
 +                raft_handle, physical);
          cuvs_index = std::make_shared<CuvsIndex>(cuvs::neighbors::cagra::build(
                  raft_handle, index_params_, view));
@@ -53,7 +53,7 @@ index 826837c..4bb08ac 100644
          cuvs_index = buildGraph(
 -                cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t>(
 -                        physical, dataset.getDim()));
-+                cuvs::neighbors::make_device_standard_dataset_view(physical));
++                cuvs::make_device_contiguous_dataset_view(physical));
      } else {
          auto physical = raft::make_host_matrix_view<const uint8_t, int64_t>(
                  data, n, dataset.getDim());
@@ -74,7 +74,7 @@ index 826837c..4bb08ac 100644
 +                    dataset.getDim(),
 +                    dataset.getRowStride());
      const auto& raft_handle = resources_->getRaftHandleCurrentDevice();
-+    auto view = cuvs::neighbors::make_device_padded_dataset_view(
++    auto view = cuvs::make_device_padded_dataset_view(
 +            raft_handle, physical);
      raft_handle.sync_stream();
      *cuvs_index = cuvs::neighbors::cagra::update_dataset(
@@ -94,7 +94,7 @@ index 171bc94..3206a72 100644
 -                                n,
 -                                dataset->getRowStride()),
 -                        dataset->getDim());
-+        auto view = cuvs::neighbors::make_device_padded_dataset_view(
++        auto view = cuvs::make_device_padded_dataset_view(
 +                raft_handle,
 +                raft::make_device_strided_matrix_view<const data_t, int64_t>(
 +                        static_cast<const data_t*>(dataset->getData()),
@@ -110,7 +110,7 @@ index 171bc94..3206a72 100644
          namespace bbq = cuvs::preprocessing::quantize::bbq;
 -        auto quantizerView = [&](const BBQQuantizer& quantizer) {
 +        using BbqView =
-+                cuvs::neighbors::device_bbq_dataset_view<data_t, int64_t>;
++                cuvs::device_bbq_dataset_view<data_t, int64_t>;
 +        auto centroidNorms =
 +                raft::make_device_vector<float, int64_t>(raft_handle, 2);
 +        auto datasetView = [&](const BBQQuantizer& quantizer, int slot) {
@@ -207,7 +207,7 @@ index 171bc94..3206a72 100644
 -            auto view = cuvs::neighbors::
 -                    device_padded_dataset_view<data_t, int64_t>(
 -                            physical, dataset.getDim());
-+            auto view = cuvs::neighbors::make_device_padded_dataset_view(
++            auto view = cuvs::make_device_padded_dataset_view(
 +                    raft_handle, physical);
              cuvs_index =
                      std::make_shared<CuvsIndex>(cuvs::neighbors::cagra::build(
@@ -216,7 +216,7 @@ index 171bc94..3206a72 100644
 -            auto view = cuvs::neighbors::
 -                    device_standard_dataset_view<data_t, int64_t>(
 -                            physical, dataset.getDim());
-+            auto view = cuvs::neighbors::make_device_standard_dataset_view(
++            auto view = cuvs::make_device_contiguous_dataset_view(
 +                    physical);
              cuvs_index = std::make_shared<CuvsIndex>(
                      raft_handle,
@@ -232,7 +232,7 @@ index 171bc94..3206a72 100644
 -        auto view =
 -                cuvs::neighbors::host_standard_dataset_view<data_t, int64_t>(
 -                        physical, dataset.getDim());
-+        auto view = cuvs::neighbors::make_host_standard_dataset_view(physical);
++        auto view = cuvs::make_host_contiguous_dataset_view(physical);
          cuvs_index = std::make_shared<CuvsIndex>(
                  raft_handle,
                  cuvs::neighbors::cagra::build(raft_handle, index_params_, view),
@@ -247,7 +247,7 @@ index 171bc94..3206a72 100644
      const auto& raft_handle = resources_->getRaftHandleCurrentDevice();
 -    auto view = cuvs::neighbors::device_padded_dataset_view<data_t, int64_t>(
 -            raft::make_device_matrix_view<const data_t, int64_t>(
-+    auto view = cuvs::neighbors::make_device_padded_dataset_view(
++    auto view = cuvs::make_device_padded_dataset_view(
 +            raft_handle,
 +            raft::make_device_strided_matrix_view<const data_t, int64_t>(
                      static_cast<const data_t*>(dataset.getData()),

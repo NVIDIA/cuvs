@@ -66,7 +66,7 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
   }
 
  protected:
-  using bbq_dataset_t = cuvs::neighbors::device_bbq_dataset<float, int64_t>;
+  using bbq_dataset_t = cuvs::device_bbq_dataset<float, int64_t>;
 
   /** The document side: the coarser second layout when set, `layout` otherwise. */
   [[nodiscard]] auto document_layout() const { return ps.second_layout.value_or(ps.layout); }

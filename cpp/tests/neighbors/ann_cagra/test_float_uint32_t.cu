@@ -378,7 +378,7 @@ TEST(AnnCagraGpipnn, OddDimRejected)
 {
   if (!cuvs::neighbors::experimental::gpipnn::is_supported()) { GTEST_SKIP(); }
   gpipnn_fixture f(/*dim=*/7);
-  auto dataset = make_device_standard_dataset_view(f.narrow_matrix());
+  auto dataset = make_device_contiguous_dataset_view(f.narrow_matrix());
   EXPECT_THROW(cagra::build(f.res, make_gpipnn_params(), dataset), std::exception);
 }
 
@@ -410,9 +410,9 @@ TEST(AnnCagraGpipnn, AlignedPaddedViewAccepted)
   ASSERT_EQ(static_cast<int64_t>(padded_view.data_const_view().stride(0)), f.dim)
     << "dim 8 floats should already be 16-byte row aligned";
 
-  const auto from_padded = gpipnn_graph(f.res, make_gpipnn_params(), padded_view);
-  const auto from_standard =
-    gpipnn_graph(f.res, make_gpipnn_params(), make_device_standard_dataset_view(f.narrow_matrix()));
+  const auto from_padded   = gpipnn_graph(f.res, make_gpipnn_params(), padded_view);
+  const auto from_standard = gpipnn_graph(
+    f.res, make_gpipnn_params(), make_device_contiguous_dataset_view(f.narrow_matrix()));
   ASSERT_EQ(from_padded, from_standard);
 }
 
@@ -426,7 +426,7 @@ TEST(AnnCagraGpipnn, HostDatasetRejected)
     host.data_handle(), f.narrow.data(), host.size(), raft::resource::get_cuda_stream(f.res));
   raft::resource::sync_stream(f.res);
 
-  auto host_view = make_host_standard_dataset_view(raft::make_const_mdspan(host.view()));
+  auto host_view = make_host_contiguous_dataset_view(raft::make_const_mdspan(host.view()));
   EXPECT_THROW(cagra::build(f.res, make_gpipnn_params(), host_view), std::exception);
 }
 
@@ -438,7 +438,7 @@ TEST(AnnCagraGpipnn, ParametersReconciledWithCagra)
 {
   if (!cuvs::neighbors::experimental::gpipnn::is_supported()) { GTEST_SKIP(); }
   gpipnn_fixture f(/*dim=*/8);
-  auto dataset = make_device_standard_dataset_view(f.narrow_matrix());
+  auto dataset = make_device_contiguous_dataset_view(f.narrow_matrix());
 
   auto params       = make_gpipnn_params();
   auto& gp          = std::get<graph_build_params::gpipnn_params>(params.graph_build_params);
@@ -471,7 +471,7 @@ TEST(AnnCagraGpipnn, ReducedGraphDegreeForSmallDataset)
     params.graph_degree;
 
   const auto graph =
-    gpipnn_graph(f.res, params, make_device_standard_dataset_view(f.narrow_matrix()));
+    gpipnn_graph(f.res, params, make_device_contiguous_dataset_view(f.narrow_matrix()));
   ASSERT_EQ(graph.size(), static_cast<size_t>(kSmallRows * (kSmallRows - 1)));
 }
 
@@ -482,7 +482,7 @@ TEST(AnnCagraGpipnn, UnsupportedMetricRejected)
 {
   if (!cuvs::neighbors::experimental::gpipnn::is_supported()) { GTEST_SKIP(); }
   gpipnn_fixture f(/*dim=*/8);
-  auto dataset = make_device_standard_dataset_view(f.narrow_matrix());
+  auto dataset = make_device_contiguous_dataset_view(f.narrow_matrix());
   EXPECT_THROW(
     cagra::build(f.res, make_gpipnn_params(cuvs::distance::DistanceType::InnerProduct), dataset),
     std::exception);

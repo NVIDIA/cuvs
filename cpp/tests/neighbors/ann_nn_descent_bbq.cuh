@@ -110,12 +110,12 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
       validate_layout_pair(ps.layout, document_layout);
       const auto document = quantize_to_device(
         handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, document_layout);
-      std::optional<cuvs::neighbors::device_bbq_dataset<float, int64_t>> query;
+      std::optional<cuvs::device_bbq_dataset<float, int64_t>> query;
       if (ps.second_dataset_layout.has_value()) {
         query =
           quantize_to_device(handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, ps.layout);
       }
-      std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> query_view;
+      std::optional<cuvs::device_bbq_dataset_view<float, int64_t>> query_view;
       if (query.has_value()) { query_view = query->view(); }
       nn_descent::index_params index_params;
       index_params.metric                    = ps.metric;
