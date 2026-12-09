@@ -24,6 +24,7 @@
 
 #include <cuvs/core/bitmap.hpp>
 #include <cuvs/core/bitset.hpp>
+#include <cuvs/core/dataset/bbq.hpp>
 #include <cuvs/core/dataset/dense.hpp>
 #include <cuvs/core/dataset/empty.hpp>
 #include <cuvs/core/dataset/factories.hpp>
@@ -226,6 +227,11 @@ struct dataset_view_kind_of<DatasetT<DataT, IdxT, vpq_spec<MathT, BookPolicy, Co
     std::is_same_v<MathT, half> ? dataset_view_kind::vpq_f16 : dataset_view_kind::vpq_f32;
 };
 
+template <template <typename, typename, typename> class DatasetT, typename DataT, typename IdxT>
+struct dataset_view_kind_of<DatasetT<DataT, IdxT, bbq_spec>> {
+  static constexpr dataset_view_kind value = dataset_view_kind::bbq;
+};
+
 template <typename V>
 using dataset_view_type_t = std::remove_cvref_t<V>;
 
@@ -237,11 +243,26 @@ template <typename ContainerType, typename DataT, typename IdxT, typename Access
 struct dataset_view_is_device_accessible<dataset_view<ContainerType, DataT, IdxT, Accessor>>
   : std::bool_constant<Accessor::is_device_accessible> {};
 
+// A spec either states where its dataset lives itself (by the policy of its containers), or the
+// data view of the spec is an mdspan, which knows it.
+template <typename ViewT>
+struct spec_view_is_device_accessible
+  : std::bool_constant<ViewT::data_view_type::accessor_type::is_device_accessible> {};
+
+template <typename ViewT>
+  requires requires { ViewT::spec_type::is_device_accessible; }
+struct spec_view_is_device_accessible<ViewT>
+  : std::bool_constant<ViewT::spec_type::is_device_accessible> {};
+
 template <typename DataT, typename IdxT, typename SpecT>
 struct dataset_view_is_device_accessible<cuvs::dataset_view<DataT, IdxT, SpecT>>
-  : std::bool_constant<
-      cuvs::dataset_view<DataT, IdxT, SpecT>::data_view_type::accessor_type::is_device_accessible> {
-};
+  : spec_view_is_device_accessible<cuvs::dataset_view<DataT, IdxT, SpecT>> {};
+
+// The empty dataset holds no data and so has no accessor; it stands in for "no dataset yet" and is
+// treated as device-resident, as it always was.
+template <typename DataT, typename IdxT>
+struct dataset_view_is_device_accessible<cuvs::dataset_view<DataT, IdxT, empty_spec>>
+  : std::true_type {};
 
 // The empty dataset holds no data and so has no accessor; it stands in for "no dataset yet" and is
 // treated as device-resident, as it always was.
@@ -330,6 +351,18 @@ inline constexpr bool is_host_vpq_dataset_view_v =
 template <typename V>
 inline constexpr bool is_vpq_dataset_view_v =
   is_device_vpq_dataset_view_v<V> || is_host_vpq_dataset_view_v<V>;
+
+template <typename V>
+inline constexpr bool is_device_bbq_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::bbq && dataset_view_is_device_accessible_v<V>;
+
+template <typename V>
+inline constexpr bool is_host_bbq_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::bbq && !dataset_view_is_device_accessible_v<V>;
+
+template <typename V>
+inline constexpr bool is_bbq_dataset_view_v =
+  is_device_bbq_dataset_view_v<V> || is_host_bbq_dataset_view_v<V>;
 
 /** True for any device-resident dataset view. */
 template <typename V>
