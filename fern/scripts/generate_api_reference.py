@@ -21,6 +21,8 @@ import textwrap
 from pathlib import Path
 from typing import Callable, Iterable
 
+from java_source import JavaDeclaration, check_tree_sitter, parse_java_file
+
 
 REPO_DIR = Path(__file__).resolve().parents[2]
 FERN_PAGES = REPO_DIR / "fern" / "pages"
@@ -159,11 +161,6 @@ JAVA_HIDDEN_SUPERTYPES = {
     "CompatKnnVectorsReader": "KnnVectorsReader",
     "CompatKnnVectorsWriter": "KnnVectorsWriter",
 }
-JAVA_SUPERTYPE_RE = re.compile(r"\b(?:extends|implements)\s+(?P<name>\w+)")
-PUBLIC_JAVA_TYPE_RE = re.compile(
-    r"\bpublic\s+(?:abstract\s+|final\s+|sealed\s+|non-sealed\s+)?"
-    r"(?P<kind>class|interface|enum|record)\s+(?P<name>[A-Za-z_]\w*)"
-)
 SPHINX_ROLE_RE = re.compile(
     r"(?<!\w):?(?:(?:[A-Za-z][\w-]*):)?[A-Za-z][\w-]*:`(?P<target>[^`]+)`"
 )
@@ -265,6 +262,12 @@ class JavaMember:
     signature: str
     doc: JavaDoc
     line: int
+    # The file that declares the member, when it is not the class's own: a
+    # member inherited from a hidden base (JAVA_HIDDEN_SUPERTYPES).
+    source: str | None = None
+    # The types of a method's or constructor's parameters, which with its name
+    # identify an override.
+    parameter_types: tuple[str, ...] = ()
 
 
 @dataclass
@@ -277,6 +280,12 @@ class JavaClass:
     source: str
     line: int
     members: list[JavaMember] = field(default_factory=list)
+    # The package-private base the class extends, if it is one of
+    # JAVA_HIDDEN_SUPERTYPES; its signature names the Lucene class instead.
+    hidden_base: str | None = None
+    # The simple names of the types the class extends and implements, with a
+    # hidden base replaced by the Lucene class it extends.
+    supertypes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -478,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     VERBOSE = not parser.parse_args(argv).quiet
 
+    # A missing tree-sitter is the likely failure: report it before removing
+    # the old pages.
+    check_tree_sitter()
     remove_old_api_pages()
     native_index = DoxygenHeaderIndex.build(NATIVE_HEADER_DIRS)
     native_pages_by_api = {
@@ -3032,7 +3044,11 @@ def generate_lucene_api_pages() -> None:
         title="Lucene API Documentation",
         intro=(
             "These pages are generated from the Java source files in "
-            "`java/cuvs-lucene/src/main` and `java/cuvs-lucene/lucene-*/src/since`.\n\n"
+            "`java/cuvs-lucene/src/main` and `java/cuvs-lucene/lucene-*/src/since`. "
+            "Members that classes inherit from the package-private bases in "
+            "`java/cuvs-lucene/compat` are shown as they are on "
+            f"Lucene {newest_lucene_version()}, the newest supported release; "
+            "their signatures can differ on earlier releases.\n\n"
             "For an introduction to the codecs, configuration, and tuning, see the "
             "[Lucene Integration](/user-guide/lucene) guide."
         ),
@@ -3084,7 +3100,7 @@ def generate_jvm_api_pages(
         if klass.doc.summary:
             lines.append("")
         if klass.members:
-            lines.extend(["## Public Members", ""])
+            lines.extend(["## Public and Protected Members", ""])
             for member in klass.members:
                 lines.extend(
                     [
@@ -3104,7 +3120,12 @@ def generate_jvm_api_pages(
                     or member.doc.is_deprecated
                 ):
                     lines.append("")
-                lines.extend([f"_Source: `{klass.source}:{member.line}`_", ""])
+                lines.extend(
+                    [
+                        f"_Source: `{member.source or klass.source}:{member.line}`_",
+                        "",
+                    ]
+                )
         lines.extend([f"_Source: `{klass.source}:{klass.line}`_", ""])
         write_page(
             out_dir / f"{api_page_route(directory, java_slug(klass))}.md",
@@ -3134,11 +3155,10 @@ def java_api_group(klass: JavaClass) -> str:
 def lucene_api_group(klass: JavaClass) -> str:
     """Group a Lucene class by whether it implements a Lucene vector API.
 
-    The supertype is already part of ``klass.signature``, so a new codec
-    generation classifies itself without touching this function.
+    The group follows from the class's supertypes, so a new codec generation
+    classifies itself without touching this function.
     """
-    match = JAVA_SUPERTYPE_RE.search(klass.signature)
-    if match is not None and match.group("name") in LUCENE_EXTENSION_POINTS:
+    if any(name in LUCENE_EXTENSION_POINTS for name in klass.supertypes):
         return "Codecs and Formats"
     return "Common"
 
@@ -3155,72 +3175,153 @@ def collect_java_classes(roots: list[Path]) -> list[JavaClass]:
             klass = parse_java_class(path)
             if klass is not None:
                 classes.append(klass)
+    for klass in classes:
+        if klass.hidden_base is not None:
+            klass.members.extend(
+                inherited_java_members(
+                    klass, java_hidden_base_path(klass, roots)
+                )
+            )
     classes.sort(key=lambda item: (item.package, item.name))
     return classes
 
 
+def java_hidden_base_path(klass: JavaClass, roots: list[Path]) -> Path:
+    """Finds the source of the hidden base ``klass`` extends.
+
+    Bases shared by every Lucene release live in the source roots. The compat
+    bases have one variant per Lucene API change (java/cuvs-lucene/compat), and
+    each lucene-10.x module picks its variants through cuvs.lucene.compat.*
+    properties in its pom; the pages document the newest module's.
+    """
+    file_name = f"{klass.hidden_base}.java"
+    for root in [*roots, *newest_lucene_compat_dirs()]:
+        for path in sorted(root.rglob(file_name)):
+            return path
+    raise SystemExit(
+        f"{klass.source}: cannot find the source of {klass.hidden_base}"
+    )
+
+
+def newest_lucene_pom() -> Path | None:
+    """Returns the pom of the module for the newest supported Lucene release."""
+    poms = sorted(
+        (REPO_DIR / "java" / "cuvs-lucene").glob("lucene-*/pom.xml"),
+        key=lambda pom: tuple(
+            int(part)
+            for part in pom.parent.name.removeprefix("lucene-").split(".")
+        ),
+    )
+    return poms[-1] if poms else None
+
+
+def newest_lucene_version() -> str:
+    pom = newest_lucene_pom()
+    if pom is None:
+        raise SystemExit("cannot find any java/cuvs-lucene/lucene-* module")
+    return pom.parent.name.removeprefix("lucene-")
+
+
+def newest_lucene_compat_dirs() -> list[Path]:
+    pom = newest_lucene_pom()
+    if pom is None:
+        return []
+    lucene_dir = pom.parent.parent
+    variants = re.findall(
+        r"<cuvs\.lucene\.compat\.\w+>([^<]+)</",
+        pom.read_text(encoding="utf-8"),
+    )
+    return [
+        lucene_dir / "compat" / variant / "src" / "main" / "java"
+        for variant in variants
+    ]
+
+
+def inherited_java_members(
+    klass: JavaClass, base_path: Path
+) -> list[JavaMember]:
+    """Returns the members ``klass`` inherits from its hidden base.
+
+    Readers cannot see the base, so its public and protected members are listed
+    on the page of each class that extends it, unless the class overrides them.
+    Abstract members are left out: the class implements those itself.
+    """
+    declared = {
+        (member.name, member.parameter_types) for member in klass.members
+    }
+    source = base_path.relative_to(REPO_DIR).as_posix()
+    inherited = []
+    for base in parse_java_file(base_path).types:
+        for decl in documented_java_members(base):
+            if "abstract" in decl.modifiers:
+                continue
+            if (decl.name, decl.parameter_types) in declared:
+                continue
+            member = java_member(decl)
+            member.source = source
+            inherited.append(member)
+    return inherited
+
+
 def parse_java_class(path: Path) -> JavaClass | None:
-    text = path.read_text(encoding="utf-8")
-    package_match = re.search(r"^\s*package\s+([\w.]+);", text, re.MULTILINE)
-    package = package_match.group(1) if package_match else ""
-    type_match = PUBLIC_JAVA_TYPE_RE.search(text)
-    if not type_match:
+    """Returns the public top-level type ``path`` declares, if any."""
+    source_file = parse_java_file(path)
+    decl = next((decl for decl in source_file.types if decl.visible), None)
+    if decl is None:
         return None
-    signature, class_line = java_signature_at(text, type_match.start())
+    hidden_base = next(
+        (name for name in decl.supertypes if name in JAVA_HIDDEN_SUPERTYPES),
+        None,
+    )
     signature = re.sub(
         r"\b(extends\s+)(\w+)",
         lambda m: m.group(1)
         + JAVA_HIDDEN_SUPERTYPES.get(m.group(2), m.group(2)),
-        signature,
+        decl.signature,
     )
-    doc = parse_javadoc(comment_before(text, type_match.start()))
-    klass = JavaClass(
-        package=package,
-        name=type_match.group("name"),
-        kind=type_match.group("kind"),
+    return JavaClass(
+        package=source_file.package,
+        name=decl.name,
+        kind=decl.kind,
         signature=signature,
-        doc=doc,
+        doc=parse_javadoc(decl.comment),
         source=path.relative_to(REPO_DIR).as_posix(),
-        line=class_line,
+        line=decl.line,
+        members=[
+            java_member(member) for member in documented_java_members(decl)
+        ],
+        hidden_base=hidden_base,
+        supertypes=[
+            JAVA_HIDDEN_SUPERTYPES.get(name, name) for name in decl.supertypes
+        ],
     )
-    klass.members = parse_java_members(text, klass.name)
-    return klass
 
 
-def parse_java_members(text: str, class_name: str) -> list[JavaMember]:
-    members: list[JavaMember] = []
-    for match in COMMENT_RE.finditer(text):
-        signature, line = java_signature_at(text, match.end())
-        # Annotations stay in the signature on the page, but an argument list
-        # such as @Deprecated(since = "...") must not be taken for the member.
-        declaration = strip_java_annotations(signature)
-        if "(" not in declaration:
+def documented_java_members(decl: JavaDeclaration) -> list[JavaDeclaration]:
+    """Returns the documented members readers can use, in source order.
+
+    These are the methods, constructors and enum constants of ``decl`` and of
+    its nested types.
+    """
+    members = []
+    for member in decl.members:
+        if not member.visible:
             continue
-        if re.search(r"\b(class|interface|enum|record)\b", declaration):
-            continue
-        if re.search(r"\b(if|for|while|switch|catch)\s*\(", declaration):
-            continue
-        # The pages advertise "Public Members"; drop explicitly private ones.
-        # Package-private and interface members are left alone because an
-        # interface method with no modifier is implicitly public.
-        if re.match(r"\s*private\b", declaration):
-            continue
-        name_match = re.search(r"([A-Za-z_]\w*)\s*\(", declaration)
-        if not name_match:
-            continue
-        name = name_match.group(1)
-        doc = parse_javadoc(match.group(0))
-        members.append(
-            JavaMember(name=name, signature=signature, doc=doc, line=line)
-        )
+        if member.is_type:
+            members.extend(documented_java_members(member))
+        elif member.comment and member.kind != "field":
+            members.append(member)
     return members
 
 
-def strip_java_annotations(signature: str) -> str:
-    """Returns the declaration that follows the annotations on a member."""
-    while match := re.match(r"@\w+(?:\s*\([^)]*\))?\s*", signature):
-        signature = signature[match.end() :]
-    return signature
+def java_member(decl: JavaDeclaration) -> JavaMember:
+    return JavaMember(
+        name=decl.name,
+        signature=decl.signature,
+        doc=parse_javadoc(decl.comment),
+        line=decl.comment_end_line,
+        parameter_types=decl.parameter_types,
+    )
 
 
 def clean_doxygen_comment(raw: str) -> str:
@@ -4745,31 +4846,6 @@ def python_title(module: str) -> str:
 
 def python_slug(module: str) -> str:
     return slugify(module.removeprefix("cuvs."))
-
-
-def java_signature_at(text: str, start: int) -> tuple[str, int]:
-    line = text.count("\n", 0, start) + 1
-    idx = start
-    depth = {"(": 0, "[": 0, "{": 0, "<": 0}
-    while idx < len(text):
-        char = text[idx]
-        update_depth(depth, char)
-        if char in "{;" and not depth["("] and not depth["["]:
-            # A line comment after an annotation is not part of the declaration.
-            signature = re.sub(r"//[^\n]*", "", text[start:idx]).strip()
-            signature = re.sub(r"\s+", " ", signature)
-            return signature, line
-        idx += 1
-    signature = text[start:].splitlines()[0].strip()
-    return re.sub(r"\s+", " ", signature), line
-
-
-def comment_before(text: str, start: int) -> str:
-    prefix = text[:start].rstrip()
-    match = re.search(
-        r"/\*\*.*?\*/\s*(?:@\w+(?:\([^)]*\))?\s*)*$", prefix, re.DOTALL
-    )
-    return match.group(0) if match else ""
 
 
 def parse_javadoc(raw: str) -> JavaDoc:
