@@ -47,7 +47,6 @@ namespace cuvs::neighbors::cagra::detail::graph {
 namespace {
 
 constexpr uint32_t kNoLink       = std::numeric_limits<uint32_t>::max();
-constexpr uint32_t kThreads      = 256;
 constexpr uint32_t kPruneWarps   = 4;
 constexpr uint32_t kMaxLinks     = 256;
 constexpr uint32_t kProjectWarps = 4;
@@ -75,11 +74,6 @@ inline auto bridge_mode_from_env() -> bridge_mode
   if (v == "0" || v == "off") { return bridge_mode::off; }
   if (v == "cross") { return bridge_mode::cross; }
   return bridge_mode::all;
-}
-
-inline auto blocks_for(uint64_t count, uint32_t threads) -> uint32_t
-{
-  return static_cast<uint32_t>(std::max<uint64_t>(1, raft::ceildiv<uint64_t>(count, threads)));
 }
 
 struct is_nonzero {
@@ -128,23 +122,6 @@ __device__ __forceinline__ auto warp_distance(const float* a,
   }
   acc = warp_sum(acc);
   return InnerProduct ? -acc : acc;
-}
-
-/** Unites the endpoints of every edge in a batch of rows and counts the in-degrees. */
-__global__ void kern_union_rows(raft::device_matrix_view<uint32_t, int64_t> rows,
-                                uint64_t row_offset,
-                                uint64_t n,
-                                uint32_t* parent,
-                                uint32_t* in_degree)
-{
-  const uint64_t degree = rows.extent(1);
-  const uint64_t tid    = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
-  if (tid >= rows.extent(0) * degree) { return; }
-  const uint64_t src = row_offset + tid / degree;
-  const uint64_t dst = rows.data_handle()[tid];
-  if (dst >= n || dst == src) { return; }
-  atomicAdd(in_degree + dst, 1u);
-  uf_unite(parent, static_cast<uint32_t>(src), static_cast<uint32_t>(dst));
 }
 
 __global__ void kern_flatten(uint32_t* parent, uint64_t n)
@@ -483,13 +460,16 @@ void label_components(raft::resources const& res,
   thrust::sequence(
     raft::resource::get_thrust_policy(res), labels.data_handle(), labels.data_handle() + n);
   raft::matrix::fill(res, in_degree, 0u);
+  const uint32_t num_threads = 256;
   auto batches = cuvs::spatial::knn::detail::utils::make_batch_load_iterator<uint32_t>(
     res, graph, n, degree, helpers::kOptimizeBatchSize, stream);
   for (const auto& batch : batches) {
-    kern_union_rows<<<blocks_for(batch.size() * degree, kThreads), kThreads, 0, stream.get()>>>(
-      batch.view(), batch.offset(), n, labels.data_handle(), in_degree.data_handle());
+    const uint32_t num_blocks = raft::ceildiv<uint64_t>(batch.size() * degree, num_threads);
+    kern_union_edges<uint32_t><<<num_blocks, num_threads, 0, stream.get()>>>(
+      batch.view(), batch.offset(), labels, in_degree.data_handle());
   }
-  kern_flatten<<<blocks_for(n, kThreads), kThreads, 0, stream.get()>>>(labels.data_handle(), n);
+  const uint32_t num_blocks = raft::ceildiv<uint64_t>(n, num_threads);
+  kern_flatten<<<num_blocks, num_threads, 0, stream.get()>>>(labels.data_handle(), n);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -504,8 +484,10 @@ auto component_sizes(raft::resources const& res,
   raft::matrix::fill(res, sizes, 0u);
   auto d_stats = raft::make_device_vector<uint32_t, int64_t>(res, 2);
   raft::matrix::fill(res, d_stats.view(), 0u);
+  const uint32_t num_threads = 256;
+  const uint32_t num_blocks  = raft::ceildiv<uint64_t>(n, num_threads);
   kern_component_stats<uint32_t>
-    <<<blocks_for(n, kThreads), kThreads, 0, stream.get()>>>(labels, sizes, d_stats.data_handle());
+    <<<num_blocks, num_threads, 0, stream.get()>>>(labels, sizes, d_stats.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   const uint32_t* first = sizes.data_handle();
   const uint64_t count  = thrust::count_if(policy, first, first + n, is_nonzero{});
@@ -577,10 +559,12 @@ auto draw_sample(raft::resources const& res,
                  uint32_t cap,
                  uint64_t seed) -> node_sample
 {
-  const uint64_t n = labels.extent(0);
-  auto stream      = raft::resource::get_cuda_stream(res);
-  auto policy      = raft::resource::get_thrust_policy(res);
-  kern_sample<<<blocks_for(n, kThreads), kThreads, 0, stream.get()>>>(
+  const uint64_t n           = labels.extent(0);
+  auto stream                = raft::resource::get_cuda_stream(res);
+  auto policy                = raft::resource::get_thrust_policy(res);
+  const uint32_t num_threads = 256;
+  const uint32_t num_blocks  = raft::ceildiv<uint64_t>(n, num_threads);
+  kern_sample<<<num_blocks, num_threads, 0, stream.get()>>>(
     labels.data_handle(),
     sizes.data_handle(),
     n,
@@ -616,13 +600,14 @@ auto gather_vectors(raft::resources const& res,
                     bridge_input<T> const& in,
                     node_sample const& sample) -> raft::device_matrix<float, int64_t>
 {
-  const uint64_t s      = sample.h_ids.size();
-  const uint32_t dim    = in.dim;
-  const uint32_t blocks = blocks_for(s * raft::WarpSize, kThreads);
-  auto stream           = raft::resource::get_cuda_stream(res);
-  auto out              = raft::make_device_matrix<float, int64_t>(res, s, dim);
+  const uint64_t s           = sample.h_ids.size();
+  const uint32_t dim         = in.dim;
+  const uint32_t num_threads = 256;
+  const uint32_t num_blocks  = raft::ceildiv<uint64_t>(s * raft::WarpSize, num_threads);
+  auto stream                = raft::resource::get_cuda_stream(res);
+  auto out                   = raft::make_device_matrix<float, int64_t>(res, s, dim);
   if (in.on_device) {
-    kern_gather_rows<T><<<blocks, kThreads, 0, stream.get()>>>(
+    kern_gather_rows<T><<<num_blocks, num_threads, 0, stream.get()>>>(
       in.dataset, dim, dim, sample.ids.data_handle(), s, in.cosine, out.data_handle());
   } else {
     auto h_rows = raft::make_host_matrix<T, int64_t>(s, dim);
@@ -633,7 +618,7 @@ auto gather_vectors(raft::resources const& res,
     }
     auto d_rows = raft::make_device_matrix<T, int64_t>(res, s, dim);
     raft::copy(d_rows.data_handle(), h_rows.data_handle(), s * dim, stream);
-    kern_gather_rows<T><<<blocks, kThreads, 0, stream.get()>>>(
+    kern_gather_rows<T><<<num_blocks, num_threads, 0, stream.get()>>>(
       d_rows.data_handle(), dim, dim, nullptr, s, in.cosine, out.data_handle());
     raft::resource::sync_stream(res);
   }
@@ -937,18 +922,21 @@ void bridge_host_graph(raft::resources const& res,
       }
 
       // Symmetrize and dedupe the links; order each row's links nearest first.
-      const uint64_t e_max = 2 * s * m;
-      auto d_keys          = raft::make_device_vector<uint64_t, int64_t>(res, e_max);
-      auto d_dists         = raft::make_device_vector<float, int64_t>(res, e_max);
-      kern_emit_links<<<blocks_for(s * m, kThreads), kThreads, 0, stream.get()>>>(
-        d_links.data_handle(),
-        d_link_dists.data_handle(),
-        sample.labels.data_handle(),
-        s,
-        m,
-        mode == bridge_mode::cross,
-        d_keys.data_handle(),
-        d_dists.data_handle());
+      const uint64_t e_max       = 2 * s * m;
+      auto d_keys                = raft::make_device_vector<uint64_t, int64_t>(res, e_max);
+      auto d_dists               = raft::make_device_vector<float, int64_t>(res, e_max);
+      const uint32_t num_threads = 256;
+      kern_emit_links<<<raft::ceildiv<uint64_t>(s * m, num_threads),
+                        num_threads,
+                        0,
+                        stream.get()>>>(d_links.data_handle(),
+                                        d_link_dists.data_handle(),
+                                        sample.labels.data_handle(),
+                                        s,
+                                        m,
+                                        mode == bridge_mode::cross,
+                                        d_keys.data_handle(),
+                                        d_dists.data_handle());
       RAFT_CUDA_TRY(cudaPeekAtLastError());
       uint64_t* keys = d_keys.data_handle();
       thrust::sort_by_key(policy, keys, keys + e_max, d_dists.data_handle());
@@ -959,8 +947,14 @@ void bridge_host_graph(raft::resources const& res,
         keys;
       auto d_rank_keys = raft::make_device_vector<uint64_t, int64_t>(res, e_valid);
       auto d_targets   = raft::make_device_vector<uint32_t, int64_t>(res, e_valid);
-      kern_rank_links<<<blocks_for(e_valid, kThreads), kThreads, 0, stream.get()>>>(
-        keys, d_dists.data_handle(), e_valid, d_rank_keys.data_handle(), d_targets.data_handle());
+      if (e_valid > 0) {
+        kern_rank_links<<<raft::ceildiv<uint64_t>(e_valid, num_threads),
+                          num_threads,
+                          0,
+                          stream.get()>>>(
+          keys, d_dists.data_handle(), e_valid, d_rank_keys.data_handle(), d_targets.data_handle());
+        RAFT_CUDA_TRY(cudaPeekAtLastError());
+      }
       thrust::stable_sort_by_key(policy,
                                  d_rank_keys.data_handle(),
                                  d_rank_keys.data_handle() + e_valid,
@@ -984,7 +978,7 @@ void bridge_host_graph(raft::resources const& res,
       auto d_counters = raft::make_device_vector<unsigned long long, int64_t>(res, 3);
       raft::copy(d_rows.data_handle(), h_rows.data_handle(), s * degree, stream);
       raft::matrix::fill(res, d_counters.view(), 0ull);
-      kern_project_rows<<<blocks_for(s, kProjectWarps),
+      kern_project_rows<<<raft::ceildiv<uint64_t>(s, kProjectWarps),
                           kProjectWarps * raft::WarpSize,
                           project_smem,
                           stream.get()>>>(d_rows.data_handle(),
