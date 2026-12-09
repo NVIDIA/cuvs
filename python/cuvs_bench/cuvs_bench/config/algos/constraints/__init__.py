@@ -81,7 +81,7 @@ def cuvs_directional_build(params, dims):
     return (
         cuvs_cagra_build(params, dims)
         and params.get("graph_degree", 64) in (32, 64)
-        and params.get("k_ranks", 16) in (4, 8, 16, 32)
+        and params.get("k_ranks", 0) in (0, 4, 8, 16, 32)
     )
 
 

@@ -238,12 +238,14 @@ class DirectionalBuildTest : public ::testing::TestWithParam<DirectionalInputs> 
     index<T, uint32_t> idx(res_);
     const auto graph_in = build_index(idx);
 
-    const int64_t n      = ps_.n_rows;
-    const int64_t deg    = ps_.graph_degree;
-    const int64_t pd     = (ps_.dim + 31) / 32 * 32;
-    const int64_t rq_dim = 8 * ps_.k_ranks;
-    const int64_t words  = rq_dim / 32;
-    const int64_t coded  = std::min(rq_dim, pd);
+    const int64_t n   = ps_.n_rows;
+    const int64_t deg = ps_.graph_degree;
+    const int64_t pd  = (ps_.dim + 31) / 32 * 32;
+    // k_ranks 0 picks 16 for up to 128 dimensions and 32 above.
+    const uint32_t k_ranks = ps_.k_ranks != 0 ? ps_.k_ranks : (ps_.dim <= 128 ? 16 : 32);
+    const int64_t rq_dim   = 8 * k_ranks;
+    const int64_t words    = rq_dim / 32;
+    const int64_t coded    = std::min(rq_dim, pd);
     // cuBLAS may run the matmul rotation in TF32.
     const float tol = std::is_same_v<T, half> ? 2e-2f : 5e-3f;
 
@@ -251,6 +253,7 @@ class DirectionalBuildTest : public ::testing::TestWithParam<DirectionalInputs> 
     ASSERT_EQ(static_cast<int64_t>(idx.dim()), ps_.dim);
     ASSERT_EQ(static_cast<int64_t>(idx.padded_dim()), pd);
     ASSERT_EQ(static_cast<int64_t>(idx.graph_degree()), deg);
+    ASSERT_EQ(idx.k_ranks(), k_ranks);
     ASSERT_EQ(static_cast<int64_t>(idx.rq_dim()), rq_dim);
     ASSERT_EQ(static_cast<int64_t>(idx.code_words()), words);
     ASSERT_EQ(idx.metric(), ps_.metric);
@@ -463,6 +466,9 @@ inline auto build_inputs() -> std::vector<DirectionalInputs>
     // 8 * k_ranks > padded_dim: the codes cover the whole rotated vector.
     {2000, 24, 32, 8, DistanceType::L2Expanded, rk::fht_kac, false},
     {2000, 100, 32, 8, DistanceType::L2Expanded, rk::matmul, false},
+    // k_ranks 0: picked from the dimension (16 here, 32 for the 300-d case).
+    {2000, 128, 32, 0, DistanceType::L2Expanded, rk::fht_kac, false},
+    {2000, 300, 32, 0, DistanceType::InnerProduct, rk::fht_kac, true},
     {2000, 100, 64, 8, DistanceType::L2Expanded, rk::fht_kac, true},
     {2000, 100, 32, 8, DistanceType::InnerProduct, rk::fht_kac, true},
     // Index in pinned host memory.

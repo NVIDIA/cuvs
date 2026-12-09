@@ -36,6 +36,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [Brute Force](/api-reference/cpp-api-neighbors-brute-force)
 - [Cagra](/api-reference/cpp-api-neighbors-cagra)
 - [Common](/api-reference/cpp-api-neighbors-common)
+- [Directional](/api-reference/cpp-api-neighbors-directional)
 - [Dynamic Batching](/api-reference/cpp-api-neighbors-dynamic-batching)
 - [Epsilon Neighborhood](/api-reference/cpp-api-neighbors-epsilon-neighborhood)
 - [Gpipnn](/api-reference/cpp-api-neighbors-gpipnn)

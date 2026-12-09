@@ -37,6 +37,13 @@ inline constexpr bool is_supported_k_ranks(uint32_t k_ranks)
   return k_ranks == 4 || k_ranks == 8 || k_ranks == 16 || k_ranks == 32;
 }
 
+/** index_params::k_ranks with 0 resolved from the dimension: 16 up to 128 dimensions, else 32. */
+inline constexpr auto resolve_k_ranks(uint32_t k_ranks, int64_t dim) -> uint32_t
+{
+  if (k_ranks != 0) { return k_ranks; }
+  return dim <= 128 ? 16 : 32;
+}
+
 /**
  * Largest supported number of vectors. Directional beam search keeps an ID in the low 31 bits of a
  * candidate-list entry and reserves the two largest 31-bit values as sentinels.

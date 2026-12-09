@@ -139,7 +139,7 @@ Directional beam search (experimental). The build constructs a `CAGRA` graph and
 
 | Parameter | Type | Required | Data Type | Default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `k_ranks` | `build` | N | [4, 8, 16, 32] | 16 | Width of each edge code, in bytes. The codes cover the first `8 * k_ranks` dimensions of the rotated vectors. |
+| `k_ranks` | `build` | N | [0, 4, 8, 16, 32] | 0 | Width of each edge code, in bytes. The codes cover the first `8 * k_ranks` dimensions of the rotated vectors. 0 picks 16 for up to 128 dimensions and 32 above that. |
 | `rotator` | `build` | N | [`fht_kac`, `matmul`] | `fht_kac` | Random rotation applied to the dataset and the queries |
 | `seed` | `build` | N | Positive integer | 12345 | Seed of the random rotation |
 | `max_batch_size` | `build` | N | Positive integer >=0 | 0 | Rows encoded per batch. 0 selects a batch of about 512 MiB. |

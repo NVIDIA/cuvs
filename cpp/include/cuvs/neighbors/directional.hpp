@@ -49,11 +49,14 @@ namespace directional {
 struct index_params : cuvs::neighbors::index_params {
   /**
    * Size of the per-edge codes, in units of 8 dimensions: each edge's code covers
-   * `8 * k_ranks` rotated coordinates. Must be 4, 8, 16 or 32. Larger values estimate distances
+   * `8 * k_ranks` rotated coordinates. Must be 0, 4, 8, 16 or 32. Larger values estimate distances
    * more accurately and use more memory. Recall is best when the codes cover every coordinate, that
    * is, when `8 * k_ranks` is at least the dimension rounded up to a multiple of 32.
+   *
+   * 0 (the default) picks the value from the dimension: 16 for up to 128 dimensions, where the
+   * codes cover every coordinate, and 32 above that. Use `index::k_ranks()` to read the value used.
    */
-  uint32_t k_ranks = 16;
+  uint32_t k_ranks = 0;
   /** Random rotation applied to the vectors before coding them. */
   cuvs::preprocessing::quantize::rabitq::rotator_kind rotator =
     cuvs::preprocessing::quantize::rabitq::rotator_kind::fht_kac;

@@ -282,8 +282,9 @@ auto build(raft::resources const& res,
   RAFT_EXPECTS(metric == cuvs::distance::DistanceType::L2Expanded ||
                  metric == cuvs::distance::DistanceType::InnerProduct,
                "directional::build: only the L2Expanded and InnerProduct metrics are supported");
-  RAFT_EXPECTS(is_supported_k_ranks(params.k_ranks),
-               "directional::build: k_ranks must be 4, 8, 16 or 32 (got %u)",
+  const uint32_t k_ranks = resolve_k_ranks(params.k_ranks, dim);
+  RAFT_EXPECTS(is_supported_k_ranks(k_ranks),
+               "directional::build: k_ranks must be 0, 4, 8, 16 or 32 (got %u)",
                params.k_ranks);
   RAFT_EXPECTS(is_supported_degree(degree),
                "directional::build: graph degree must be 32 or 64 (got %ld)",
@@ -318,12 +319,12 @@ auto build(raft::resources const& res,
 
   index<T, uint32_t> idx(res, metric);
   A::dim(idx)         = static_cast<uint32_t>(dim);
-  A::k_ranks(idx)     = params.k_ranks;
+  A::k_ranks(idx)     = k_ranks;
   A::memory_type(idx) = params.memory_type;
   A::rotator(idx)     = rabitq::make_rotator<float>(res, qp, dim);
 
   const int64_t pd      = A::rotator(idx).padded_dim;
-  const int64_t rq_dim  = int64_t{8} * params.k_ranks;
+  const int64_t rq_dim  = int64_t{8} * k_ranks;
   const int64_t n_words = rq_dim / 32;
 
   // The arrays of the index live in params.memory_type; the batch buffers are always on the device.

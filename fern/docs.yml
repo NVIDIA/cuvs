@@ -394,6 +394,8 @@ navigation:
             path: "./pages/cpp_api/cpp-api-neighbors-cagra.md"
           - page: "Neighbors Common"
             path: "./pages/cpp_api/cpp-api-neighbors-common.md"
+          - page: "Neighbors Directional"
+            path: "./pages/cpp_api/cpp-api-neighbors-directional.md"
           - page: "Neighbors Dynamic Batching"
             path: "./pages/cpp_api/cpp-api-neighbors-dynamic-batching.md"
           - page: "Neighbors Epsilon Neighborhood"
