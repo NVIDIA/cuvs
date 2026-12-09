@@ -171,8 +171,8 @@ static size_t top_p_total_smem_bytes(int n_lists)
   return top_p_static_smem_bytes() + top_p_smem_bytes(n_lists);
 }
 
-// Rejects a list count that the device cannot score per query, at build time rather than at the
-// first assign. The index lives on the device it is built on, which is the one that runs assign.
+// Rejects a number of non-empty lists that the device cannot score per query, before any routing
+// table is uploaded. The index lives on the device that runs assign.
 static void check_top_p_fits(int n_lists)
 {
   const size_t bytes = top_p_total_smem_bytes(n_lists);
@@ -1168,6 +1168,8 @@ static auto make_flat_src(raft::resources const& res,
   }
   const int M = static_cast<int>(fs.kept.size());
   RAFT_EXPECTS(M > 0, "the ivf_flat index is empty");
+  // Only the non-empty lists are scored, so they (not `n_lists`) must fit in shared memory.
+  check_top_p_fits(M);
   fs.M            = M;
   fs.total_groups = h_group_prefix.back();
   h_order.resize(M);
@@ -1290,7 +1292,6 @@ void assign(raft::resources const& res,
             raft::device_vector_view<uint32_t, int64_t> labels)
 {
   try {
-    check_top_p_fits(static_cast<int>(fi.n_lists()));
     const auto fs = make_flat_src(res, fi);
     std::optional<index> rm;
     if (params.algo == assign_algo::GEMM_LOOP || plan_fused(fs.dim).bn == 0) {
@@ -1310,5 +1311,7 @@ void assign(raft::resources const& res,
     throw;
   }
 }
+
+bool fused_available(int dim) { return plan_fused(dim).bn != 0; }
 
 }  // namespace cuvs::cluster::kmeans::detail::ivf_assign

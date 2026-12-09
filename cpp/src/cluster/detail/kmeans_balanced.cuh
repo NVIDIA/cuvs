@@ -821,14 +821,21 @@ void predict(const raft::resources& handle,
                "Number of features in dataset and IVF index are different");
   if (n_rows == 0) { return; }
 
+  // The assigner loads rows 16 bytes at a time. Float data that is 16-byte aligned is used in place;
+  // anything else (another type, or a float view that starts mid-allocation) goes through aligned
+  // staging chunks.
   if constexpr (std::is_same_v<T, float>) {
-    ivf_assign::assign(
-      handle,
-      search_params,
-      idx,
-      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(dataset, n_rows, dim),
-      raft::make_device_vector_view<uint32_t, int64_t>(labels, n_rows));
-  } else {
+    if (reinterpret_cast<uintptr_t>(dataset) % 16 == 0) {
+      ivf_assign::assign(
+        handle,
+        search_params,
+        idx,
+        raft::make_device_matrix_view<const float, int64_t, raft::row_major>(dataset, n_rows, dim),
+        raft::make_device_vector_view<uint32_t, int64_t>(labels, n_rows));
+      return;
+    }
+  }
+  {
     auto mem_res = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
     // The mapped chunk takes at most a quarter of the free workspace (but at least one row, so the
     // loop always progresses) and at most 1M rows.
@@ -840,11 +847,15 @@ void predict(const raft::resources& handle,
     rmm::device_uvector<float> mapped(static_cast<size_t>(chunk) * dim, stream, mem_res);
     for (int64_t offset = 0; offset < static_cast<int64_t>(n_rows); offset += chunk) {
       const int64_t rows = std::min<int64_t>(chunk, static_cast<int64_t>(n_rows) - offset);
-      raft::linalg::map(
-        handle,
-        raft::make_device_vector_view<const T, int64_t>(dataset + offset * dim, rows * dim),
-        raft::make_device_vector_view<float, int64_t>(mapped.data(), rows * dim),
-        mapping_op);
+      if constexpr (std::is_same_v<T, float>) {
+        raft::copy(mapped.data(), dataset + offset * dim, rows * dim, stream);
+      } else {
+        raft::linalg::map(
+          handle,
+          raft::make_device_vector_view<const T, int64_t>(dataset + offset * dim, rows * dim),
+          raft::make_device_vector_view<float, int64_t>(mapped.data(), rows * dim),
+          mapping_op);
+      }
       ivf_assign::assign(handle,
                          search_params,
                          idx,

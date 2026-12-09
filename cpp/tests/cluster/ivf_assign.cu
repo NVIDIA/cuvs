@@ -161,10 +161,8 @@ class IvfAssignTest : public ::testing::TestWithParam<inputs> {
 
   auto fused_supported() const -> bool
   {
-    int dev = 0, major = 0;
-    RAFT_CUDA_TRY(cudaGetDevice(&dev));
-    RAFT_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-    return major >= 8;  // every tested dim is a multiple of 4; the k-tail is zero-filled
+    // The library's own check: compute capability, shared memory and a usable sm_80+ kernel image.
+    return ivf_assign::fused_available(static_cast<int>(GetParam().dim));
   }
 
   raft::device_resources res_;

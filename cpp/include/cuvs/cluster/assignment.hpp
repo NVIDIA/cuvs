@@ -26,12 +26,16 @@ namespace cluster {
  * built by balanced k-means). Each vector scores the list centers, probes its `n_probes` best lists
  * and takes the best centroid among them. Unlike a per-query IVF-Flat search, the work is organized
  * by list: the vectors are bucketed by the lists they probe, and each list is scored against its
- * centroids with one fused tensor-core kernel (TF32) that reads the index's lists in place. The
+ * centroids with one fused tensor-core kernel (TF32) that reads the index's lists in place. Where
+ * that kernel cannot run (a device older than sm_80, or a build without sm_80+ code), each call
+ * instead unpacks the lists to a row-major copy, synchronizes the stream and scores one GEMM per
+ * list, which is slower; count on this when estimating the cost of reusing an index. The
  * per-vector cost is about (n_lists + n_probes * n_centroids / n_lists) * dim multiply-adds,
  * versus n_centroids * dim for an exhaustive scan, so it pays off when there are many centroids.
  * The result is approximate: a vector whose nearest centroid lies in a list it does not probe gets
  * the best centroid among the lists it does probe. Probing every list (`n_probes >= n_lists`) is
- * exhaustive. The data must have a dimension divisible by 4.
+ * exhaustive and gains nothing: the method is meant for `n_probes` much smaller than the number
+ * of lists. The data must have a dimension divisible by 4.
  *
  * The gain grows with the number of centroids: it is roughly break-even around a few tens of
  * thousands of centroids and grows steadily beyond that, while fewer centroids favor the

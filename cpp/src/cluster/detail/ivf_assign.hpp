@@ -91,5 +91,12 @@ void assign(raft::resources const& res,
             raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
             raft::device_vector_view<uint32_t, int64_t> labels);
 
+/**
+ * Whether the fused kernel can run on the current device for vectors of dimension `dim`: the same
+ * check `assign_algo::AUTO` applies before it falls back to the GEMM loop (compute capability,
+ * shared memory and a usable sm_80+ kernel image).
+ */
+bool fused_available(int dim);
+
 }  // namespace cluster::kmeans::detail::ivf_assign
 }  // namespace CUVS_EXPORT cuvs
