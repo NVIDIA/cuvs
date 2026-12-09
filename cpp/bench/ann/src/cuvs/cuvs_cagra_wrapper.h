@@ -10,6 +10,7 @@
 #include "cuvs_ann_bench_utils.h"
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
+#include <cuvs/core/roaring_allowlist.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/common.hpp>
@@ -31,12 +32,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <raft/util/integer_utils.hpp>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -138,6 +142,13 @@ auto to_graph_only_index(const raft::resources& res, HostIndexT& host_index)
 enum class AllocatorType { kHostPinned, kHostHugePage, kDevice };
 enum class CagraBuildAlgo { kAuto, kIvfPq, kNnDescent };
 enum class CagraMergeType { kPhysical, kLogical };
+/** The cuVS filter class built for the dataset's query filters. */
+enum class CagraFilterType {
+  /** `bitset_filter`: one filter per search call. */
+  kBitset,
+  /** `roaring_bitmap_filter`: one allowlist per query. */
+  kRoaring
+};
 
 template <typename T, typename IdxT>
 class cuvs_cagra : public algo<T>, public algo_gpu {
@@ -151,8 +162,9 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   struct search_param : public search_param_base {
     cuvs::neighbors::cagra::search_params p;
     float refine_ratio;
-    AllocatorType graph_mem   = AllocatorType::kDevice;
-    AllocatorType dataset_mem = AllocatorType::kDevice;
+    AllocatorType graph_mem     = AllocatorType::kDevice;
+    AllocatorType dataset_mem   = AllocatorType::kDevice;
+    CagraFilterType filter_type = CagraFilterType::kBitset;
     [[nodiscard]] auto needs_dataset() const -> bool override { return true; }
     /* Dynamic batching */
     bool dynamic_batching = false;
@@ -272,6 +284,8 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
 
   /** The filter of every search call, prepared by `set_query_filters`; shared by copies. */
   struct call_filters {
+    // Roaring filters reference these allowlists; declared first so it outlives `filters`.
+    std::shared_ptr<const void> keep_alive;
     size_t batch_size;
     // Indexed by call: call `c` searches the queries [c * batch_size, (c + 1) * batch_size).
     std::vector<std::shared_ptr<cuvs::neighbors::filtering::base_filter>> filters;
@@ -279,6 +293,23 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
     std::vector<float> filtering_rates;
   };
   std::shared_ptr<const call_filters> call_filters_;
+  CagraFilterType filter_type_ = CagraFilterType::kBitset;
+
+  /**
+   * Roaring allowlists of the used filters, built from the bitsets. They don't depend on the
+   * search parameters, so they are kept across `set_query_filters` calls for the same filters.
+   */
+  struct allowlist_cache {
+    // Identify the filters the allowlists come from.
+    const uint32_t* host_bitsets = nullptr;
+    size_t n_rows                = 0;
+    size_t n_filters             = 0;
+    std::vector<std::optional<cuvs::core::roaring_allowlist>> allowlists;  // indexed by filter
+  };
+  std::shared_ptr<allowlist_cache> allowlists_;
+
+  void set_bitset_filters(const query_filters& filters);
+  void set_roaring_filters(const query_filters& filters);
 
   std::vector<std::shared_ptr<index_type>> sub_indices_;
   std::vector<std::shared_ptr<host_index_type>> sub_host_indices_;
@@ -460,7 +491,8 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
 {
   if (index_) { filter_ = make_cuvs_filter(filter_bitset, index_->size()); }
   call_filters_.reset();
-  auto sp = dynamic_cast<const search_param&>(param);
+  auto sp      = dynamic_cast<const search_param&>(param);
+  filter_type_ = sp.filter_type;
   bool needs_dynamic_batcher_update =
     (dynamic_batching_max_batch_size_ != sp.dynamic_batching_max_batch_size) ||
     (dynamic_batching_n_queues_ != sp.dynamic_batching_n_queues) ||
@@ -560,10 +592,12 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
 template <typename T, typename IdxT>
 void cuvs_cagra<T, IdxT>::set_query_filters(const query_filters& filters)
 {
+  // The paths of the library that don't take these filters
   RAFT_EXPECTS(!dynamic_batcher_, "cagra: query filters can't be combined with dynamic_batching.");
   RAFT_EXPECTS(
     index_params_.num_dataset_splits <= 1 || index_params_.merge_type == CagraMergeType::kPhysical,
     "cagra: query filters can't be combined with a multi-split index searched as a logical merge.");
+  // Refinement would read the base rows of the "no result" ids a filtered search can return.
   RAFT_EXPECTS(refine_ratio_ <= 1.0f,
                "cagra: query filters can't be combined with refine_ratio > 1.");
   RAFT_EXPECTS(index_ && static_cast<size_t>(index_->size()) == filters.n_rows,
@@ -573,22 +607,37 @@ void cuvs_cagra<T, IdxT>::set_query_filters(const query_filters& filters)
   if (search_params_.persistent) {
     // The persistent kernel restarts whenever the filter changes, which would happen inside the
     // timed calls; it is only meaningful when all calls share one filter.
-    for (size_t i = 1; i < filters.n_queries; i++) {
-      RAFT_EXPECTS(filters.map[i] == filters.map[0],
-                   "cagra: persistent search with query filters needs one filter for all queries.");
+    bool uniform = filter_type_ == CagraFilterType::kBitset;
+    for (size_t i = 1; uniform && i < filters.n_queries; i++) {
+      uniform = filters.map[i] == filters.map[0];
     }
+    RAFT_EXPECTS(uniform,
+                 "cagra: persistent search with query filters needs filter_type 'bitset' and one "
+                 "filter for all queries.");
   }
 
+  if (filter_type_ == CagraFilterType::kBitset) {
+    set_bitset_filters(filters);
+  } else {
+    set_roaring_filters(filters);
+  }
+}
+
+template <typename T, typename IdxT>
+void cuvs_cagra<T, IdxT>::set_bitset_filters(const query_filters& filters)
+{
   // A bitset filter applies to a whole search call, so all queries of a call must share one.
   for (size_t first = 0; first < filters.n_queries; first += filters.batch_size) {
     for (size_t i = first + 1; i < first + filters.batch_size; i++) {
       if (filters.map[i] != filters.map[first]) {
         throw std::runtime_error(
-          "cagra: query filters need one filter per search call, but the call of queries [" +
+          "cagra: filter_type 'bitset' needs one filter per search call, but the call of queries "
+          "[" +
           std::to_string(first) + ", " + std::to_string(first + filters.batch_size) +
           ") mixes filters " + std::to_string(filters.map[first]) + " and " +
           std::to_string(filters.map[i]) +
-          ". Use a batch size of 1 or a query filter map that is uniform within each batch.");
+          ". Use a batch size of 1, a query filter map that is uniform within each batch, or "
+          "filter_type 'roaring'.");
       }
     }
   }
@@ -608,6 +657,83 @@ void cuvs_cagra<T, IdxT>::set_query_filters(const query_filters& filters)
       std::clamp(static_cast<float>(filters.filtering_rates[f]), 0.0f, 0.999f));
   }
   call_filters_ = std::move(result);
+}
+
+template <typename T, typename IdxT>
+void cuvs_cagra<T, IdxT>::set_roaring_filters(const query_filters& filters)
+{
+  auto start = std::chrono::steady_clock::now();
+
+  // One allowlist per filter some query uses, built from the set bits of its bitset.
+  if (!allowlists_ || allowlists_->host_bitsets != filters.host_bitsets ||
+      allowlists_->n_rows != filters.n_rows || allowlists_->n_filters != filters.n_filters) {
+    allowlists_               = std::make_shared<allowlist_cache>();
+    allowlists_->host_bitsets = filters.host_bitsets;
+    allowlists_->n_rows       = filters.n_rows;
+    allowlists_->n_filters    = filters.n_filters;
+    allowlists_->allowlists.resize(filters.n_filters);
+  }
+  auto& allowlists = allowlists_->allowlists;
+  std::vector<uint32_t> ids;
+  size_t n_built = 0;
+  for (size_t i = 0; i < filters.n_queries; i++) {
+    auto f = filters.map[i];
+    if (allowlists[f].has_value()) { continue; }
+    const auto* bits = filters.host_bitsets + static_cast<size_t>(f) * filters.n_words;
+    ids.clear();
+    for (size_t w = 0; w < filters.n_words; w++) {
+      for (uint32_t word = bits[w]; word != 0; word &= word - 1) {
+        auto row = w * 32 + static_cast<size_t>(std::countr_zero(word));
+        if (row < filters.n_rows) { ids.push_back(static_cast<uint32_t>(row)); }
+      }
+    }
+    allowlists[f].emplace(
+      cuvs::core::roaring_allowlist::from_ids(handle_,
+                                              filters.n_rows,
+                                              raft::make_host_vector_view<const uint32_t, int64_t>(
+                                                ids.data(), static_cast<int64_t>(ids.size())),
+                                              true));
+    n_built++;
+  }
+
+  // One roaring_bitmap_filter per search call, from the allowlists of its queries.
+  auto result        = std::make_shared<call_filters>();
+  result->batch_size = filters.batch_size;
+  result->keep_alive = allowlists_;
+  std::vector<cuvs::core::roaring_allowlist_view> views(filters.batch_size);
+  size_t filter_bytes = 0;
+  for (size_t first = 0; first < filters.n_queries; first += filters.batch_size) {
+    for (size_t i = 0; i < filters.batch_size; i++) {
+      views[i] = allowlists[filters.map[first + i]]->view();
+    }
+    auto filter = std::make_shared<cuvs::neighbors::filtering::roaring_bitmap_filter>(
+      handle_, std::span<const cuvs::core::roaring_allowlist_view>(views));
+    filter_bytes += filter->size_bytes();
+    result->filters.push_back(std::move(filter));
+    // The library takes the rate of the batch's smallest allowlist, computed with the filter.
+    result->filtering_rates.push_back(-1.0f);
+  }
+  raft::resource::sync_stream(handle_);
+  call_filters_ = std::move(result);
+
+  size_t allowlist_bytes = 0;
+  size_t n_allowlists    = 0;
+  for (const auto& a : allowlists) {
+    if (a.has_value()) {
+      allowlist_bytes += a->size_bytes();
+      n_allowlists++;
+    }
+  }
+  auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  RAFT_LOG_INFO(
+    "cagra: prepared roaring filters in %.3f s: %zu allowlists (%zu built now), %zu bytes; "
+    "%zu per-call filters, %zu bytes.",
+    seconds,
+    n_allowlists,
+    n_built,
+    allowlist_bytes,
+    call_filters_->filters.size(),
+    filter_bytes);
 }
 
 template <typename T, typename IdxT>

@@ -545,6 +545,18 @@ void parse_search_param(const nlohmann::json& conf,
   }
   // Same ratio as in IVF-PQ
   param.refine_ratio = conf.value("refine_ratio", 1.0f);
+  // The cuVS filter class built for the dataset's query filters
+  if (conf.contains("filter_type")) {
+    const auto& value = conf.at("filter_type");
+    if (value == "bitset") {
+      param.filter_type = cuvs::bench::CagraFilterType::kBitset;
+    } else if (value == "roaring") {
+      param.filter_type = cuvs::bench::CagraFilterType::kRoaring;
+    } else {
+      THROW("Invalid value for filter_type: %s (expected \"bitset\" or \"roaring\")",
+            value.dump().c_str());
+    }
+  }
 
   // enable dynamic batching
   parse_dynamic_batching_params(conf, param);

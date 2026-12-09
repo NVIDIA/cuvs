@@ -178,10 +178,16 @@ def index_built(data_dir):
     return True
 
 
-def _search(data_dir, query_filter, truth, batch_size):
+def _search(data_dir, query_filter, truth, filter_type, batch_size, **extra):
     """Search under the query filters and return the benchmark record."""
-    config = _config(query_filter, truth, {"itopk": 512}, batch_size)
-    out = data_dir / f"out-{query_filter}-{batch_size}.json"
+    config = _config(
+        query_filter,
+        truth,
+        {"itopk": 512, "filter_type": filter_type, **extra},
+        batch_size,
+    )
+    tag = "".join(f"-{k}{v}" for k, v in sorted(extra.items()))
+    out = data_dir / f"out-{filter_type}-{query_filter}-{batch_size}{tag}.json"
     out.unlink(missing_ok=True)
     result = _run(data_dir, "search", config, out)
     # Results are written before the process exits; the exit status is not
@@ -204,6 +210,7 @@ def test_bitset_batch_first_map(data_dir, index_built):
         data_dir,
         f"query_filter-b{BATCH}.u32bin",
         f"truth-b{BATCH}.ibin",
+        "bitset",
         BATCH,
     )
     _assert_filtered_search(
@@ -212,14 +219,70 @@ def test_bitset_batch_first_map(data_dir, index_built):
 
 
 def test_bitset_per_query_map_batch_1(data_dir, index_built):
-    record = _search(data_dir, "query_filter.u32bin", "truth.ibin", 1)
+    record = _search(
+        data_dir, "query_filter.u32bin", "truth.ibin", "bitset", 1
+    )
     _assert_filtered_search(record, _n_empty(data_dir / "query_filter.u32bin"))
 
 
+def test_roaring_per_query_map(data_dir, index_built):
+    record = _search(
+        data_dir, "query_filter.u32bin", "truth.ibin", "roaring", BATCH
+    )
+    _assert_filtered_search(record, _n_empty(data_dir / "query_filter.u32bin"))
+
+
+def test_roaring_matches_bitset_on_uniform_calls(data_dir, index_built):
+    # With one filter per call, both filter classes keep the same rows and
+    # use the same filtering rate.
+    records = [
+        _search(
+            data_dir,
+            f"query_filter-b{BATCH}.u32bin",
+            f"truth-b{BATCH}.ibin",
+            filter_type,
+            BATCH,
+        )
+        for filter_type in ("bitset", "roaring")
+    ]
+    for record in records:
+        _assert_filtered_search(
+            record, _n_empty(data_dir / f"query_filter-b{BATCH}.u32bin")
+        )
+    assert records[1]["RecallMean"] == pytest.approx(
+        records[0]["RecallMean"], abs=0.01
+    )
+
+
+def test_persistent_refuses_mixed_filters(data_dir, index_built):
+    record = _search(
+        data_dir,
+        "query_filter.u32bin",
+        "truth.ibin",
+        "roaring",
+        BATCH,
+        algo="single_cta",
+        persistent=True,
+    )
+    assert record.get("error_occurred", False)
+    assert "persistent" in record["error_message"]
+
+
+def test_invalid_filter_type(data_dir, index_built):
+    record = _search(
+        data_dir, "query_filter.u32bin", "truth.ibin", "bloom", BATCH
+    )
+    assert record.get("error_occurred", False)
+    assert "Invalid value for filter_type" in record["error_message"]
+
+
 def test_bitset_refuses_mixed_calls(data_dir, index_built):
-    record = _search(data_dir, "query_filter.u32bin", "truth.ibin", BATCH)
+    record = _search(
+        data_dir, "query_filter.u32bin", "truth.ibin", "bitset", BATCH
+    )
     assert record.get("error_occurred", False)
     assert "mixes filters" in record["error_message"]
+    assert "roaring" in record["error_message"]
 
 
 def test_truth_must_match_map(data_dir, index_built):
@@ -228,6 +291,7 @@ def test_truth_must_match_map(data_dir, index_built):
         data_dir,
         f"query_filter-b{BATCH}.u32bin",
         "truth.ibin",
+        "bitset",
         BATCH,
     )
     assert record.get("error_occurred", False)
@@ -261,7 +325,7 @@ def test_backend_passes_filter_files(tmp_path):
             name="cagra",
             algo="cuvs_cagra",
             build_param={},
-            search_params=[{"itopk": 64}],
+            search_params=[{"itopk": 64, "filter_type": "roaring"}],
             file=str(tmp_path / "index" / "cagra"),
         )
     ]
@@ -283,4 +347,7 @@ def test_backend_passes_filter_files(tmp_path):
     assert (
         configs[0]["dataset"]["query_filter_file"]
         == "query-filters/query_filter.u32bin"
+    )
+    assert (
+        configs[0]["index"][0]["search_params"][0]["filter_type"] == "roaring"
     )

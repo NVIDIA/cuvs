@@ -159,9 +159,9 @@ Different maps cover the common ways queries share filters:
 | Each search call uses one filter | Entries are equal within each batch of `batch_size` queries. |
 | Every query has its own filter | One entry per query, any filters. |
 
-Only `cuvs_cagra` supports per-query filters; other algorithms stop with an error. It builds one cuVS `bitset_filter` per search call, which applies one filter to the whole call, so it needs a batch size of 1 or a map that is uniform within each batch. It can't be combined with `dynamic_batching`, `refine_ratio > 1`, or a multi-split index with `merge_type: LOGICAL`. With `persistent: true`, all queries must share one filter, since the persistent kernel restarts whenever the filter changes.
+Only `cuvs_cagra` supports per-query filters; other algorithms stop with an error. Its `filter_type` search parameter selects the filter class (see the [parameter tuning guide](/user-guide/benchmarking-guide/cu-vs-bench-tool/cu-vs-bench-parameter-tuning-guide)). `bitset` applies one filter to a whole search call, so it needs a batch size of 1 or a map that is uniform within each batch. `roaring` works with any map and any batch size.
 
-All filter preparation happens before the timed searches: the filtering rates and one filter object per search call. The measured throughput and latency therefore cover the search only, not the cost of building a filter, which an application pays whenever its filters change.
+All filter preparation happens before the timed searches: the filtering rates, the Roaring allowlists, and one filter object per search call. The measured throughput and latency therefore cover the search only, not the cost of building a filter, which an application pays whenever its filters change.
 
 With per-query filters, the search results gain these counters:
 
