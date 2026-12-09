@@ -240,6 +240,128 @@ public class CagraBuildAndSearchIT extends CuVSTestCase {
     }
   }
 
+  private static void assertMessageContains(Throwable t, String... parts) {
+    for (String part : parts) {
+      assertTrue(
+          "message '" + t.getMessage() + "' should contain '" + part + "'",
+          t.getMessage() != null && t.getMessage().contains(part));
+    }
+  }
+
+  /** Invalid arguments to the PQ entry points fail with clear Java-layer exceptions. */
+  @Test
+  public void testPqApiRejectsInvalidArguments() throws Throwable {
+    float[][] dataset = generateData(random, 256, 32);
+    CagraIndexParams indexParams =
+        new CagraIndexParams.Builder()
+            .withCagraGraphBuildAlgo(CagraGraphBuildAlgo.NN_DESCENT)
+            .withMetric(CuvsDistanceType.L2Expanded)
+            .build();
+
+    try (CuVSResources resources = CheckedCuVSResources.create();
+        var hostVectors = CuVSMatrix.ofArray(dataset);
+        var deviceVectors = hostVectors.toDevice(resources);
+        var index =
+            CagraIndex.newBuilder(resources)
+                .withDataset(hostVectors)
+                .withIndexParams(indexParams)
+                .build();
+        var padded = index.makePaddedDatasetView(deviceVectors);
+        var validPq =
+            index.makePqDataset(
+                padded,
+                new ProductQuantizerParams.Builder().withPqDim(8).withUseVq(true).build())) {
+
+      // null arguments
+      assertThrows(NullPointerException.class, () -> index.makePqDataset(null, null));
+      assertThrows(
+          NullPointerException.class, () -> index.updateDataset((CagraIndex.PqDataset) null));
+      assertThrows(
+          NullPointerException.class,
+          () -> index.updateDataset((CagraIndex.PaddedDatasetHandle) null));
+
+      // handles that were never populated (or were already closed)
+      var uninitPadded = new CagraIndex.PaddedDatasetView();
+      var e =
+          assertThrows(
+              IllegalArgumentException.class, () -> index.makePqDataset(uninitPadded, null));
+      assertMessageContains(e, "paddedDataset", "uninitialized");
+
+      var uninitPq = new CagraIndex.PqDataset();
+      e = assertThrows(IllegalArgumentException.class, () -> index.updateDataset(uninitPq));
+      assertMessageContains(e, "pqDataset", "uninitialized");
+
+      e = assertThrows(IllegalArgumentException.class, () -> index.updateDataset(uninitPadded));
+      assertMessageContains(e, "dataset", "uninitialized");
+
+      var closedPq = index.makePqDataset(padded, null);
+      closedPq.close();
+      e = assertThrows(IllegalArgumentException.class, () -> index.updateDataset(closedPq));
+      assertMessageContains(e, "pqDataset", "uninitialized");
+
+      // the index is still usable after the rejected calls
+      index.updateDataset(validPq);
+    }
+  }
+
+  /** Parameter values the native layer rejects surface as an exception naming the native call. */
+  @Test
+  public void testMakePqDatasetNativeErrorsSurfaceInJava() throws Throwable {
+    float[][] dataset = generateData(random, 256, 32);
+    CagraIndexParams indexParams =
+        new CagraIndexParams.Builder()
+            .withCagraGraphBuildAlgo(CagraGraphBuildAlgo.NN_DESCENT)
+            .withMetric(CuvsDistanceType.L2Expanded)
+            .build();
+
+    try (CuVSResources resources = CheckedCuVSResources.create();
+        var hostVectors = CuVSMatrix.ofArray(dataset);
+        var deviceVectors = hostVectors.toDevice(resources);
+        var index =
+            CagraIndex.newBuilder(resources)
+                .withDataset(hostVectors)
+                .withIndexParams(indexParams)
+                .build();
+        var padded = index.makePaddedDatasetView(deviceVectors)) {
+
+      // CAGRA-Q needs subspace PQ.
+      var noSubspaces = new ProductQuantizerParams.Builder().withUseSubspaces(false).build();
+      var e = assertThrows(RuntimeException.class, () -> index.makePqDataset(padded, noSubspaces));
+      assertMessageContains(e, "cuvsDatasetMakePq", "use_subspaces");
+    }
+  }
+
+  /** Using a PQ-related API on a destroyed index fails with a clear message. */
+  @Test
+  public void testPqApiOnDestroyedIndex() throws Throwable {
+    float[][] dataset = generateData(random, 256, 32);
+    CagraIndexParams indexParams =
+        new CagraIndexParams.Builder()
+            .withCagraGraphBuildAlgo(CagraGraphBuildAlgo.NN_DESCENT)
+            .withMetric(CuvsDistanceType.L2Expanded)
+            .build();
+
+    try (CuVSResources resources = CheckedCuVSResources.create();
+        var hostVectors = CuVSMatrix.ofArray(dataset);
+        var deviceVectors = hostVectors.toDevice(resources)) {
+      var index =
+          CagraIndex.newBuilder(resources)
+              .withDataset(hostVectors)
+              .withIndexParams(indexParams)
+              .build();
+      var padded = index.makePaddedDatasetView(deviceVectors);
+      var pq = index.makePqDataset(padded, null);
+      index.close();
+
+      var e = assertThrows(IllegalStateException.class, () -> index.makePqDataset(padded, null));
+      assertMessageContains(e, "destroyed");
+      e = assertThrows(IllegalStateException.class, () -> index.updateDataset(pq));
+      assertMessageContains(e, "destroyed");
+      pq.close();
+      padded.close();
+    }
+  }
+
   @Test
   public void testDeserializeReturnsCallerOwnedStandardDataset() throws Throwable {
     float[][] dataset = createSampleData();
