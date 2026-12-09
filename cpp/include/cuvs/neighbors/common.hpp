@@ -264,12 +264,6 @@ template <typename DataT, typename IdxT>
 struct dataset_view_is_device_accessible<cuvs::dataset_view<DataT, IdxT, empty_spec>>
   : std::true_type {};
 
-// The empty dataset holds no data and so has no accessor; it stands in for "no dataset yet" and is
-// treated as device-resident, as it always was.
-template <typename DataT, typename IdxT>
-struct dataset_view_is_device_accessible<cuvs::dataset_view<DataT, IdxT, empty_spec>>
-  : std::true_type {};
-
 template <typename V>
 inline constexpr bool dataset_view_is_device_accessible_v =
   dataset_view_is_device_accessible<dataset_view_type_t<V>>::value;

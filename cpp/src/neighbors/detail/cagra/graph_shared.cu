@@ -291,8 +291,8 @@ auto select_sort_bbq_kernel(uint32_t degree) -> sort_bbq_kernel_type<DataT>
 template <typename DataT>
 void sort_knn_graph_bbq_impl(raft::resources const& res,
                              cuvs::distance::DistanceType metric,
-                             cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> document,
-                             cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> query,
+                             cuvs::device_bbq_dataset_view<DataT, int64_t> document,
+                             cuvs::device_bbq_dataset_view<DataT, int64_t> query,
                              raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph)
 {
   namespace bbq_detail  = cuvs::preprocessing::quantize::bbq::detail;
@@ -395,8 +395,8 @@ CUVS_DEFINE_CAGRA_GRAPH_SORT(uint8_t)
 #define CUVS_DEFINE_CAGRA_GRAPH_SORT_BBQ(DataT)                                                 \
   void sort_knn_graph_bbq(raft::resources const& res,                                           \
                           cuvs::distance::DistanceType metric,                                  \
-                          cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> document,    \
-                          cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> query,       \
+                          cuvs::device_bbq_dataset_view<DataT, int64_t> document,               \
+                          cuvs::device_bbq_dataset_view<DataT, int64_t> query,                  \
                           raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph) \
   {                                                                                             \
     sort_knn_graph_bbq_impl<DataT>(res, metric, document, query, knn_graph);                    \

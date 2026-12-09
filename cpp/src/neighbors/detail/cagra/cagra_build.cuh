@@ -480,8 +480,8 @@ void build_knn_graph(
  */
 template <typename DataT, typename IdxT>
 void build_knn_graph(raft::resources const& res,
-                     cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> document,
-                     std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> query,
+                     cuvs::device_bbq_dataset_view<DataT, int64_t> document,
+                     std::optional<cuvs::device_bbq_dataset_view<DataT, int64_t>> query,
                      raft::host_matrix_view<IdxT, int64_t, raft::row_major> knn_graph,
                      cuvs::neighbors::nn_descent::index_params build_params)
 {

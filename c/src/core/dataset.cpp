@@ -18,8 +18,6 @@
 #include <cuvs/core/dataset.h>
 #include <cuvs/core/dataset/factories.hpp>
 #include <cuvs/distance/distance.hpp>
-#include <cuvs/preprocessing/quantize/bbq.h>
-#include <cuvs/preprocessing/quantize/bbq.hpp>
 #include <cuvs/neighbors/cagra.h>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 
@@ -27,92 +25,6 @@ using cuvs::core::c_api::destroy_typed_addr;
 using cuvs::core::c_api::device_vpq_owner_t;
 using cuvs::core::c_api::device_vpq_view_t;
 using cuvs::core::c_api::with_dataset_view;
-
-template <typename T>
-void validate_bbq_layouts(cuvs::neighbors::device_bbq_dataset_view<T, int64_t> const& dataset)
-{
-  using layout_t = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
-  if (dataset.quantizers.size() == 1) {
-    auto layout = dataset.quantizers.front().layout;
-    RAFT_EXPECTS(layout == layout_t::packed_1b || layout == layout_t::transposed_2b ||
-                   layout == layout_t::packed_4b || layout == layout_t::packed_7b ||
-                   layout == layout_t::packed_8b,
-                 "cuvsDatasetMakeBbqView: transposed_4b requires an asymmetric layout pair");
-    return;
-  }
-
-  const bool has_1b  = dataset.has_layout(layout_t::packed_1b);
-  const bool has_2bt = dataset.has_layout(layout_t::transposed_2b);
-  const bool has_4b  = dataset.has_layout(layout_t::packed_4b);
-  const bool has_4bt = dataset.has_layout(layout_t::transposed_4b);
-  RAFT_EXPECTS((has_1b && (has_4b || has_2bt || has_4bt)) || (has_2bt && has_4bt),
-               "cuvsDatasetMakeBbqView: unsupported asymmetric BBQ layout pair");
-}
-
-template <typename T>
-auto get_cpp_bbq_quantizer_view(cuvsBbqQuantizer_t quantizer)
-  -> cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>
-{
-  using owner_t = cuvs::preprocessing::quantize::bbq::quantizer<T, int64_t>;
-  using view_t  = cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>;
-  RAFT_EXPECTS(quantizer != nullptr && quantizer->addr != 0,
-               "cuvsDatasetMakeBbqView: null quantizer storage");
-  if (quantizer->is_owning) {
-    return reinterpret_cast<owner_t*>(quantizer->addr)->view();
-  }
-  return *reinterpret_cast<view_t*>(quantizer->addr);
-}
-
-template <typename T>
-auto make_bbq_dataset_view(cuvsBbqQuantizer_t* quantizers, std::size_t num_quantizers)
-  -> std::unique_ptr<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>>
-{
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto dataset         = std::make_unique<dataset_view_t>();
-  int64_t expected_rows{-1};
-  uint32_t expected_dim{};
-  cuvs::distance::DistanceType expected_metric{};
-
-  for (std::size_t i = 0; i < num_quantizers; ++i) {
-    RAFT_EXPECTS(quantizers[i] != nullptr,
-                 "cuvsDatasetMakeBbqView: quantizer %zu is null",
-                 i);
-    auto quantizer = get_cpp_bbq_quantizer_view<T>(quantizers[i]);
-    if (i == 0) {
-      expected_rows   = quantizer.n_rows();
-      expected_dim    = quantizer.dim();
-      expected_metric = quantizer.metric;
-    } else {
-      RAFT_EXPECTS(quantizer.n_rows() == expected_rows && quantizer.dim() == expected_dim,
-                   "cuvsDatasetMakeBbqView: all quantizers must have the same shape");
-      RAFT_EXPECTS(quantizer.metric == expected_metric,
-                   "cuvsDatasetMakeBbqView: all quantizers must use the same metric");
-    }
-    dataset->add_quantizer(quantizer);
-  }
-
-  return dataset;
-}
-
-template <typename T>
-void make_and_bind_bbq_dataset(cuvsBbqQuantizer_t* quantizers,
-                               std::size_t num_quantizers,
-                               DLDataType dtype,
-                               cuvsDataset_t* output)
-{
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto view            = make_bbq_dataset_view<T>(quantizers, num_quantizers);
-  validate_bbq_layouts(*view);
-
-  auto handle          = std::make_unique<cuvsDataset>();
-  handle->addr         = reinterpret_cast<uintptr_t>(view.release());
-  handle->destroy_addr = &destroy_typed_addr<dataset_view_t>;
-  handle->dtype        = dtype;
-  handle->mem_type     = CUVS_DATASET_MEM_TYPE_DEVICE;
-  handle->layout       = CUVS_DATASET_LAYOUT_BBQ;
-  handle->is_owning    = false;
-  *output              = handle.release();
-}
 
 static void bind_vpq_owner_to_dataset(std::unique_ptr<device_vpq_owner_t> owner,
                                       cuvsDataset_t* output)
@@ -503,46 +415,6 @@ extern "C" cuvsError_t cuvsDatasetMakeStandardView(cuvsResources_t res,
       RAFT_FAIL("Unsupported dataset DLtensor dtype: %d and bits: %d",
                 dataset.dtype.code,
                 dataset.dtype.bits);
-    }
-  });
-}
-
-extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t,
-                                              cuvsBbqQuantizer_t* quantizers,
-                                              size_t num_quantizers,
-                                              cuvsDataset_t* dataset)
-{
-  return cuvs::core::translate_exceptions([=] {
-    RAFT_EXPECTS(dataset != nullptr, "cuvsDatasetMakeBbqView: null output dataset");
-    *dataset = nullptr;
-    RAFT_EXPECTS(quantizers != nullptr, "cuvsDatasetMakeBbqView: null quantizer array");
-    RAFT_EXPECTS(num_quantizers == 1 || num_quantizers == 2,
-                 "cuvsDatasetMakeBbqView: expected one or two quantizers");
-    RAFT_EXPECTS(quantizers[0] != nullptr && quantizers[0]->addr != 0,
-                 "cuvsDatasetMakeBbqView: first quantizer has null storage");
-
-    auto dtype = quantizers[0]->dtype;
-    for (size_t i = 1; i < num_quantizers; ++i) {
-      RAFT_EXPECTS(quantizers[i] != nullptr && quantizers[i]->addr != 0,
-                   "cuvsDatasetMakeBbqView: quantizer %zu has null storage",
-                   i);
-      RAFT_EXPECTS(quantizers[i]->dtype.code == dtype.code &&
-                     quantizers[i]->dtype.bits == dtype.bits &&
-                     quantizers[i]->dtype.lanes == dtype.lanes,
-                   "cuvsDatasetMakeBbqView: all quantizers must use the same dtype");
-    }
-    if (dtype.code == kDLFloat && dtype.bits == 32) {
-      make_and_bind_bbq_dataset<float>(quantizers, num_quantizers, dtype, dataset);
-    } else if (dtype.code == kDLFloat && dtype.bits == 16) {
-      make_and_bind_bbq_dataset<half>(quantizers, num_quantizers, dtype, dataset);
-    } else if (dtype.code == kDLInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<int8_t>(quantizers, num_quantizers, dtype, dataset);
-    } else if (dtype.code == kDLUInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<uint8_t>(quantizers, num_quantizers, dtype, dataset);
-    } else {
-      RAFT_FAIL("cuvsDatasetMakeBbqView: unsupported centroid dtype: code=%d, bits=%d",
-                dtype.code,
-                dtype.bits);
     }
   });
 }

@@ -145,6 +145,7 @@ static void with_index_by_layout(sg_cagra_c_api_index_box* box,
   }
 }
 
+using cuvs::core::c_api::bbq_dataset_view_pair_t;
 using cuvs::core::c_api::destroy_typed_addr;
 using cuvs::core::c_api::with_dataset_view;
 using cuvs::core::c_api::device_vpq_owner_t;
@@ -1347,7 +1348,7 @@ static void build_index_from_bbq_datasets(raft::resources* res_ptr,
                                           bbq_dataset_view_pair_t<T> const& datasets,
                                           cuvsCagraIndex_t index)
 {
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
+  using dataset_view_t = cuvs::device_bbq_dataset_view<T, int64_t>;
   auto index_params    = cuvs::neighbors::cagra::index_params();
   convert_c_index_params(*params,
                          static_cast<int64_t>(datasets.document.n_rows()),
@@ -1373,7 +1374,7 @@ static void build_dispatch_on_mem_type_and_layout(raft::resources* res_ptr,
   if (dataset->layout == CUVS_DATASET_LAYOUT_BBQ) {
     RAFT_EXPECTS(dataset->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE,
                  "cuvsCagraBuild: BBQ dataset must be device-resident");
-    using owner_t = cuvs::neighbors::device_bbq_dataset<T, int64_t>;
+    using owner_t = cuvs::device_bbq_dataset<T, int64_t>;
     using view_t  = bbq_dataset_view_pair_t<T>;
     with_dataset_view<owner_t, view_t>(dataset, [&](auto const& view) {
       if constexpr (std::is_same_v<std::decay_t<decltype(view)>, view_t>) {

@@ -1083,8 +1083,8 @@ Build from a device BBQ-quantized dataset view, optionally against a second, wid
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<float, int64_t> dataset,
-std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> dataset_query =
+cuvs::device_bbq_dataset_view<float, int64_t> dataset,
+std::optional<cuvs::device_bbq_dataset_view<float, int64_t>> dataset_query =
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<float, uint32_t>;
 ```
 
@@ -1100,8 +1100,8 @@ The returned index refers to `dataset` when `params.attach_dataset_on_build` is 
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<float, int64_t>` | device BBQ dataset view read on the document side [n_rows, dim] |
-| `dataset_query` | in | `std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>>` | optional device BBQ dataset view read on the query side [n_rows, dim]<br />Default: `std::nullopt`. |
+| `dataset` | in | `cuvs::device_bbq_dataset_view<float, int64_t>` | device BBQ dataset view read on the document side [n_rows, dim] |
+| `dataset_query` | in | `std::optional<cuvs::device_bbq_dataset_view<float, int64_t>>` | optional device BBQ dataset view read on the query side [n_rows, dim]<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1111,17 +1111,17 @@ built `device_bbq_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
+cuvs::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<half, int64_t> dataset,
-std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>> dataset_query =
-std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>;
+cuvs::device_bbq_dataset_view<half, int64_t> dataset,
+std::optional<cuvs::device_bbq_dataset_view<half, int64_t>> dataset_query = std::nullopt)
+-> cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>;
 ```
 
-std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
+std::optional&lt;cuvs::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1129,8 +1129,8 @@ std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<half, int64_t>` |  |
-| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>>` | Default: `std::nullopt`. |
+| `dataset` |  | `cuvs::device_bbq_dataset_view<half, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::device_bbq_dataset_view<half, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1138,17 +1138,17 @@ std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
+cuvs::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> dataset,
-std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>> dataset_query =
+cuvs::device_bbq_dataset_view<int8_t, int64_t> dataset,
+std::optional<cuvs::device_bbq_dataset_view<int8_t, int64_t>> dataset_query =
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<int8_t, uint32_t>;
 ```
 
-std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
+std::optional&lt;cuvs::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1156,8 +1156,8 @@ std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>` |  |
-| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>>` | Default: `std::nullopt`. |
+| `dataset` |  | `cuvs::device_bbq_dataset_view<int8_t, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::device_bbq_dataset_view<int8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1165,17 +1165,17 @@ std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
+cuvs::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t> dataset,
-std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>> dataset_query =
+cuvs::device_bbq_dataset_view<uint8_t, int64_t> dataset,
+std::optional<cuvs::device_bbq_dataset_view<uint8_t, int64_t>> dataset_query =
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>;
 ```
 
-std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
+std::optional&lt;cuvs::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1183,8 +1183,8 @@ std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>` |  |
-| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>>` | Default: `std::nullopt`. |
+| `dataset` |  | `cuvs::device_bbq_dataset_view<uint8_t, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::device_bbq_dataset_view<uint8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
