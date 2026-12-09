@@ -459,10 +459,10 @@ TEST(IvfAssignL2, ExactMatchBeatsNearbyCentroid)
 // the device's per-block opt-in limit. The margin covers the static part.
 static int64_t max_lists_for_smem_optin()
 {
-  int dev = 0, optin = 0;
+  int dev = 0, smem_optin = 0;
   RAFT_CUDA_TRY(cudaGetDevice(&dev));
-  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-  return (static_cast<int64_t>(optin) - 4096) / static_cast<int64_t>(sizeof(float));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  return (static_cast<int64_t>(smem_optin) - 4096) / static_cast<int64_t>(sizeof(float));
 }
 
 // More lists than fit in the default 48 KiB of dynamic shared memory for the list scores (12288
