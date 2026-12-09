@@ -16,6 +16,7 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
@@ -41,6 +42,42 @@ namespace cuvs::neighbors::experimental::directional::detail {
  *   edge_mag_sq     [n_rows, graph_degree]                   uint16 (bfloat16 bits)
  */
 inline constexpr int kSerializationVersion = 1;
+
+/**
+ * Write one array of the index. A pinned array is written straight from host memory; a device
+ * array goes through a host copy.
+ */
+template <typename E>
+void write_array(raft::resources const& res,
+                 std::ostream& os,
+                 raft::device_matrix_view<const E, int64_t, raft::row_major> v,
+                 raft::memory_type mt)
+{
+  if (mt == raft::memory_type::pinned) {
+    raft::serialize_mdspan(
+      res,
+      os,
+      raft::make_host_matrix_view<const E, int64_t>(v.data_handle(), v.extent(0), v.extent(1)));
+  } else {
+    raft::serialize_mdspan(res, os, v);
+  }
+}
+
+/** Read one array of the index, straight into host memory if the array is pinned. */
+template <typename E>
+void read_array(raft::resources const& res,
+                std::istream& is,
+                raft::device_matrix<E, int64_t, raft::row_major>& a,
+                raft::memory_type mt)
+{
+  if (mt == raft::memory_type::pinned) {
+    auto v = raft::make_host_matrix_view<E, int64_t>(a.data_handle(), a.extent(0), a.extent(1));
+    raft::deserialize_mdspan(res, is, v);
+  } else {
+    auto v = a.view();
+    raft::deserialize_mdspan(res, is, v);
+  }
+}
 
 template <typename T>
 void serialize(raft::resources const& res, std::ostream& os, const index<T, uint32_t>& idx)
@@ -69,11 +106,14 @@ void serialize(raft::resources const& res, std::ostream& os, const index<T, uint
   raft::serialize_scalar(res, os, rot.flip_bits.extent(0));
   if (rot.flip_bits.size() > 0) { raft::serialize_mdspan(res, os, rot.flip_bits.view()); }
 
-  raft::serialize_mdspan(res, os, idx.rotated_dataset());
-  raft::serialize_mdspan(res, os, idx.graph());
-  raft::serialize_mdspan(res, os, idx.edge_codes());
-  raft::serialize_mdspan(res, os, idx.edge_rescale());
-  raft::serialize_mdspan(res, os, idx.edge_mag_sq());
+  // Kernels on the stream may still be writing a pinned index; the host reads it directly.
+  raft::resource::sync_stream(res);
+  const auto mt = idx.memory_type();
+  write_array(res, os, idx.rotated_dataset(), mt);
+  write_array(res, os, idx.graph(), mt);
+  write_array(res, os, idx.edge_codes(), mt);
+  write_array(res, os, idx.edge_rescale(), mt);
+  write_array(res, os, idx.edge_mag_sq(), mt);
 }
 
 template <typename T>
@@ -89,11 +129,18 @@ void serialize(raft::resources const& res,
 }
 
 template <typename T>
-void deserialize(raft::resources const& res, std::istream& is, index<T, uint32_t>& idx)
+void deserialize(raft::resources const& res,
+                 std::istream& is,
+                 index<T, uint32_t>& idx,
+                 raft::memory_type mt)
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("directional::deserialize");
   namespace rabitq = cuvs::preprocessing::quantize::rabitq;
   using A          = index_access;
+  RAFT_EXPECTS(is_supported_memory_type(mt),
+               "directional::deserialize: memory_type must be raft::memory_type::device or "
+               "raft::memory_type::pinned (got %d)",
+               static_cast<int>(mt));
 
   char dtype_string[4];
   RAFT_EXPECTS(is.read(dtype_string, 4),
@@ -145,9 +192,10 @@ void deserialize(raft::resources const& res, std::istream& is, index<T, uint32_t
   }
 
   index<T, uint32_t> result(res, metric);
-  A::dim(result)     = dim;
-  A::k_ranks(result) = k_ranks;
-  A::medoid(result)  = medoid;
+  A::dim(result)         = dim;
+  A::k_ranks(result)     = k_ranks;
+  A::medoid(result)      = medoid;
+  A::memory_type(result) = mt;
 
   auto& rot           = A::rotator(result);
   rot.kind            = kind;
@@ -173,31 +221,31 @@ void deserialize(raft::resources const& res, std::istream& is, index<T, uint32_t
 
   const int64_t deg       = graph_degree;
   const int64_t n_words   = int64_t{8} * k_ranks / 32;
-  A::dataset(result)      = raft::make_device_matrix<T, int64_t>(res, n_rows, rot_pd);
-  A::graph(result)        = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, deg);
-  A::edge_codes(result)   = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, n_words * deg);
-  A::edge_rescale(result) = raft::make_device_matrix<half, int64_t>(res, n_rows, deg);
-  A::edge_mag_sq(result)  = raft::make_device_matrix<uint16_t, int64_t>(res, n_rows, deg);
-  auto dataset            = A::dataset(result).view();
-  auto graph              = A::graph(result).view();
-  auto edge_codes         = A::edge_codes(result).view();
-  auto edge_rescale       = A::edge_rescale(result).view();
-  auto edge_mag_sq        = A::edge_mag_sq(result).view();
-  raft::deserialize_mdspan(res, is, dataset);
-  raft::deserialize_mdspan(res, is, graph);
-  raft::deserialize_mdspan(res, is, edge_codes);
-  raft::deserialize_mdspan(res, is, edge_rescale);
-  raft::deserialize_mdspan(res, is, edge_mag_sq);
+  A::dataset(result)      = make_index_matrix<T>(res, mt, n_rows, rot_pd);
+  A::graph(result)        = make_index_matrix<uint32_t>(res, mt, n_rows, deg);
+  A::edge_codes(result)   = make_index_matrix<uint32_t>(res, mt, n_rows, n_words * deg);
+  A::edge_rescale(result) = make_index_matrix<half>(res, mt, n_rows, deg);
+  A::edge_mag_sq(result)  = make_index_matrix<uint16_t>(res, mt, n_rows, deg);
+  read_array(res, is, A::dataset(result), mt);
+  read_array(res, is, A::graph(result), mt);
+  read_array(res, is, A::edge_codes(result), mt);
+  read_array(res, is, A::edge_rescale(result), mt);
+  read_array(res, is, A::edge_mag_sq(result), mt);
+  // The device path copies on the stream; finish before the caller searches on another stream.
+  raft::resource::sync_stream(res);
 
   idx = std::move(result);
 }
 
 template <typename T>
-void deserialize(raft::resources const& res, const std::string& filename, index<T, uint32_t>& idx)
+void deserialize(raft::resources const& res,
+                 const std::string& filename,
+                 index<T, uint32_t>& idx,
+                 raft::memory_type mt)
 {
   std::ifstream is(filename, std::ios::in | std::ios::binary);
   RAFT_EXPECTS(is, "directional::deserialize: cannot open %s", filename.c_str());
-  deserialize(res, is, idx);
+  deserialize(res, is, idx, mt);
 }
 
 }  // namespace cuvs::neighbors::experimental::directional::detail

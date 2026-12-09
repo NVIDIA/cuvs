@@ -10,6 +10,7 @@
 #include <cuvs/neighbors/directional.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/memory_type.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
@@ -25,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <sstream>
 #include <type_traits>
 #include <vector>
 
@@ -44,6 +46,7 @@ struct DirectionalSearchInputs {
   uint32_t rerank;
   float adaptive_gamma;
   double min_recall;
+  raft::memory_type memory = raft::memory_type::device;
 };
 
 inline auto operator<<(std::ostream& os, const DirectionalSearchInputs& p) -> std::ostream&
@@ -52,7 +55,8 @@ inline auto operator<<(std::ostream& os, const DirectionalSearchInputs& p) -> st
      << ", k_ranks=" << p.k_ranks << ", metric=" << static_cast<int>(p.metric)
      << ", from_cagra=" << p.from_cagra << ", k=" << p.k << ", beam_width=" << p.beam_width
      << ", rerank=" << p.rerank << ", adaptive_gamma=" << p.adaptive_gamma
-     << ", min_recall=" << p.min_recall << "}";
+     << ", min_recall=" << p.min_recall
+     << ", memory=" << (p.memory == raft::memory_type::pinned ? "pinned" : "device") << "}";
   return os;
 }
 
@@ -200,8 +204,9 @@ class DirectionalSearchTest : public ::testing::TestWithParam<DirectionalSearchI
   auto build_index() -> index<T, uint32_t>
   {
     index_params params;
-    params.metric  = ps_.metric;
-    params.k_ranks = ps_.k_ranks;
+    params.metric      = ps_.metric;
+    params.k_ranks     = ps_.k_ranks;
+    params.memory_type = ps_.memory;
     auto dataset =
       raft::make_device_matrix_view<const T, int64_t>(data_.data(), ps_.n_rows, ps_.dim);
     if (ps_.from_cagra) {
@@ -310,6 +315,20 @@ class DirectionalSearchTest : public ::testing::TestWithParam<DirectionalSearchI
     // The kernel is deterministic.
     EXPECT_EQ(run_search(idx, sp, ps_.k).ids, ref.ids);
 
+    // The same index in the other memory gives the same results.
+    {
+      std::stringstream ss;
+      serialize(res_, ss, idx);
+      const auto other = ps_.memory == raft::memory_type::pinned ? raft::memory_type::device
+                                                                 : raft::memory_type::pinned;
+      index<T, uint32_t> moved(res_);
+      deserialize(res_, ss, &moved, other);
+      ASSERT_EQ(moved.memory_type(), other);
+      const auto got = run_search(moved, sp, ps_.k);
+      EXPECT_EQ(got.ids, ref.ids);
+      EXPECT_EQ(got.dists, ref.dists);
+    }
+
     // A huge gamma never stops the search early.
     auto sp_gamma           = sp;
     sp_gamma.adaptive_gamma = 1e6f;
@@ -377,14 +396,21 @@ inline auto search_inputs() -> std::vector<DirectionalSearchInputs>
     {3000, 64, 32, 8, L2, false, 100, 256, 64, -1.0f, 0.85},
     {3000, 64, 64, 8, L2, true, 10, 128, 16, -1.0f, 0.85},
     {3000, 64, 32, 8, IP, true, 10, 128, 16, -1.0f, 0.8},
+    // Index in pinned host memory.
+    {3000, 64, 64, 16, L2, false, 10, 128, 32, -1.0f, 0.9, raft::memory_type::pinned},
+    {3000, 300, 32, 32, IP, true, 10, 128, 16, -1.0f, 0.8, raft::memory_type::pinned},
   };
 }
 
 inline auto consistency_inputs() -> std::vector<DirectionalSearchInputs>
 {
+  constexpr auto L2     = DistanceType::L2Expanded;
+  constexpr auto IP     = DistanceType::InnerProduct;
+  constexpr auto pinned = raft::memory_type::pinned;
   return {
-    {2000, 64, 32, 8, DistanceType::L2Expanded, false, 10, 64, 16, -1.0f, 0.0},
-    {2000, 64, 64, 16, DistanceType::InnerProduct, false, 10, 64, 0, -1.0f, 0.0},
+    {2000, 64, 32, 8, L2, false, 10, 64, 16, -1.0f, 0.0},
+    {2000, 64, 64, 16, IP, false, 10, 64, 0, -1.0f, 0.0},
+    {2000, 64, 32, 8, L2, false, 10, 64, 16, -1.0f, 0.0, pinned},
   };
 }
 

@@ -38,6 +38,17 @@ void parse_directional_build_param(const nlohmann::json& conf,
   }
   if (conf.contains("seed")) { p.seed = conf.at("seed"); }
   if (conf.contains("max_batch_size")) { p.max_batch_size = conf.at("max_batch_size"); }
+  if (conf.contains("index_memory_type")) {
+    const std::string mem = conf.at("index_memory_type");
+    if (mem == "device") {
+      p.memory_type = raft::memory_type::device;
+    } else if (mem == "pinned") {
+      p.memory_type = raft::memory_type::pinned;
+    } else {
+      throw std::runtime_error(
+        "cuvs_directional: index_memory_type must be 'device' or 'pinned', got '" + mem + "'");
+    }
+  }
 }
 
 template <typename T>

@@ -298,6 +298,10 @@ auto build(raft::resources const& res,
                static_cast<long>(graph.extent(0)),
                static_cast<long>(n_rows));
   RAFT_EXPECTS(params.max_batch_size >= 0, "directional::build: max_batch_size must be >= 0");
+  RAFT_EXPECTS(is_supported_memory_type(params.memory_type),
+               "directional::build: memory_type must be raft::memory_type::device or "
+               "raft::memory_type::pinned (got %d)",
+               static_cast<int>(params.memory_type));
 
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
   auto mr             = raft::resource::get_large_workspace_resource_ref(res);
@@ -313,21 +317,25 @@ auto build(raft::resources const& res,
   qp.use_fast   = false;
 
   index<T, uint32_t> idx(res, metric);
-  A::dim(idx)     = static_cast<uint32_t>(dim);
-  A::k_ranks(idx) = params.k_ranks;
-  A::rotator(idx) = rabitq::make_rotator<float>(res, qp, dim);
+  A::dim(idx)         = static_cast<uint32_t>(dim);
+  A::k_ranks(idx)     = params.k_ranks;
+  A::memory_type(idx) = params.memory_type;
+  A::rotator(idx)     = rabitq::make_rotator<float>(res, qp, dim);
 
   const int64_t pd      = A::rotator(idx).padded_dim;
   const int64_t rq_dim  = int64_t{8} * params.k_ranks;
   const int64_t n_words = rq_dim / 32;
 
+  // The arrays of the index live in params.memory_type; the batch buffers are always on the device.
+  const auto mt = params.memory_type;
+
   // 1. Rotated copy of the dataset.
-  A::dataset(idx) = raft::make_device_matrix<T, int64_t>(res, n_rows, pd);
+  A::dataset(idx) = make_index_matrix<T>(res, mt, n_rows, pd);
   rotate_dataset<T>(res, A::rotator(idx), data, n_rows, dim, stride, A::dataset(idx).data_handle());
   const T* rotated = A::dataset(idx).data_handle();
 
   // 2. Copy of the graph.
-  A::graph(idx) = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, degree);
+  A::graph(idx) = make_index_matrix<uint32_t>(res, mt, n_rows, degree);
   RAFT_CUDA_TRY(cudaMemcpyAsync(A::graph(idx).data_handle(),
                                 graph.data_handle(),
                                 n_rows * degree * sizeof(uint32_t),
@@ -339,9 +347,9 @@ auto build(raft::resources const& res,
   A::medoid(idx) = find_medoid<T>(res, rotated, n_rows, pd);
 
   // 4. Edge codes, in batches of nodes.
-  A::edge_codes(idx)   = raft::make_device_matrix<uint32_t, int64_t>(res, n_rows, n_words * degree);
-  A::edge_rescale(idx) = raft::make_device_matrix<half, int64_t>(res, n_rows, degree);
-  A::edge_mag_sq(idx)  = raft::make_device_matrix<uint16_t, int64_t>(res, n_rows, degree);
+  A::edge_codes(idx)   = make_index_matrix<uint32_t>(res, mt, n_rows, n_words * degree);
+  A::edge_rescale(idx) = make_index_matrix<half>(res, mt, n_rows, degree);
+  A::edge_mag_sq(idx)  = make_index_matrix<uint16_t>(res, mt, n_rows, degree);
 
   auto encoder = rabitq::make_encoder(res, qp, rq_dim);
   RAFT_EXPECTS(encoder.padded_dim == rq_dim, "directional::build: unexpected RaBitQ code width");

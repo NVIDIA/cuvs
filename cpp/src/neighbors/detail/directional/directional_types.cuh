@@ -8,7 +8,15 @@
 #include <cuvs/neighbors/directional.hpp>
 
 #include <raft/core/detail/macros.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/error.hpp>
+#include <raft/core/memory_type.hpp>
+#include <raft/core/resources.hpp>
 #include <raft/util/cuda_dev_essentials.cuh>
+
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -103,6 +111,39 @@ RAFT_KERNEL copy_pad_kernel(const SrcT* __restrict__ src,
   }
 }
 
+/** Values of index_params::memory_type the index can be stored in. */
+inline constexpr bool is_supported_memory_type(raft::memory_type mt)
+{
+  return mt == raft::memory_type::device || mt == raft::memory_type::pinned;
+}
+
+/**
+ * The memory resource the arrays of an index stored in `mt` are allocated from: the current device
+ * resource, or pinned host memory, which the search kernel reads directly over the bus.
+ */
+inline auto index_memory_resource(raft::memory_type mt) -> rmm::device_async_resource_ref
+{
+  RAFT_EXPECTS(is_supported_memory_type(mt),
+               "directional: memory_type must be raft::memory_type::device or "
+               "raft::memory_type::pinned (got %d)",
+               static_cast<int>(mt));
+  if (mt == raft::memory_type::pinned) {
+    // Never destroyed: an index may outlive any scope this function could tie the resource to.
+    static auto* pinned = new rmm::mr::pinned_host_memory_resource();
+    return *pinned;
+  }
+  return rmm::mr::get_current_device_resource_ref();
+}
+
+/** A row-major [rows, cols] array of an index stored in `mt`. */
+template <typename E>
+auto make_index_matrix(raft::resources const& res, raft::memory_type mt, int64_t rows, int64_t cols)
+  -> raft::device_matrix<E, int64_t, raft::row_major>
+{
+  return raft::make_device_mdarray<E, int64_t, raft::row_major>(
+    res, index_memory_resource(mt), raft::make_extents<int64_t>(rows, cols));
+}
+
 /** Gives the detail layer access to the index's private storage. */
 struct index_access {
   template <typename I>
@@ -119,6 +160,11 @@ struct index_access {
   static auto& k_ranks(I& i)
   {
     return i.k_ranks_;
+  }
+  template <typename I>
+  static auto& memory_type(I& i)
+  {
+    return i.memory_type_;
   }
   template <typename I>
   static auto& medoid(I& i)

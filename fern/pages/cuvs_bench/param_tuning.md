@@ -143,6 +143,7 @@ Directional beam search (experimental). The build constructs a `CAGRA` graph and
 | `rotator` | `build` | N | [`fht_kac`, `matmul`] | `fht_kac` | Random rotation applied to the dataset and the queries |
 | `seed` | `build` | N | Positive integer | 12345 | Seed of the random rotation |
 | `max_batch_size` | `build` | N | Positive integer >=0 | 0 | Rows encoded per batch. 0 selects a batch of about 512 MiB. |
+| `index_memory_type` | `build` | N | [`device`, `pinned`] | `device` | Where the index is stored. `pinned` keeps it in pinned host memory, which the search reads over the PCIe bus: the index takes almost no GPU memory, at a large cost in throughput. It also keeps the base vectors in pinned host memory during the build. |
 
 `search` :
 

@@ -12,6 +12,7 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/memory_type.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
@@ -44,6 +45,7 @@ struct DirectionalInputs {
   DistanceType metric;
   rabitq::rotator_kind rotator;
   bool from_cagra;
+  raft::memory_type memory = raft::memory_type::device;
 };
 
 inline auto operator<<(std::ostream& os, const DirectionalInputs& p) -> std::ostream&
@@ -51,11 +53,29 @@ inline auto operator<<(std::ostream& os, const DirectionalInputs& p) -> std::ost
   os << "{n_rows=" << p.n_rows << ", dim=" << p.dim << ", graph_degree=" << p.graph_degree
      << ", k_ranks=" << p.k_ranks << ", metric=" << static_cast<int>(p.metric)
      << ", rotator=" << (p.rotator == rabitq::rotator_kind::fht_kac ? "fht_kac" : "matmul")
-     << ", from_cagra=" << p.from_cagra << "}";
+     << ", from_cagra=" << p.from_cagra
+     << ", memory=" << (p.memory == raft::memory_type::pinned ? "pinned" : "device") << "}";
   return os;
 }
 
 namespace {
+
+/** Whether every array of the index lives where the index says it does. */
+template <typename T>
+auto arrays_in(const index<T, uint32_t>& idx, raft::memory_type mt) -> bool
+{
+  const cudaMemoryType want =
+    mt == raft::memory_type::pinned ? cudaMemoryTypeHost : cudaMemoryTypeDevice;
+  for (const void* p : {static_cast<const void*>(idx.rotated_dataset().data_handle()),
+                        static_cast<const void*>(idx.graph().data_handle()),
+                        static_cast<const void*>(idx.edge_codes().data_handle()),
+                        static_cast<const void*>(idx.edge_rescale().data_handle()),
+                        static_cast<const void*>(idx.edge_mag_sq().data_handle())}) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, p) != cudaSuccess || attr.type != want) { return false; }
+  }
+  return true;
+}
 
 template <typename T>
 auto to_f(T x) -> float
@@ -164,6 +184,7 @@ class DirectionalBuildTest : public ::testing::TestWithParam<DirectionalInputs> 
     params.k_ranks        = ps_.k_ranks;
     params.rotator        = ps_.rotator;
     params.max_batch_size = 300;  // several batches, the last one partial
+    params.memory_type    = ps_.memory;
     return params;
   }
 
@@ -234,6 +255,8 @@ class DirectionalBuildTest : public ::testing::TestWithParam<DirectionalInputs> 
     ASSERT_EQ(static_cast<int64_t>(idx.code_words()), words);
     ASSERT_EQ(idx.metric(), ps_.metric);
     ASSERT_LT(static_cast<int64_t>(idx.medoid()), n);
+    ASSERT_EQ(idx.memory_type(), ps_.memory);
+    ASSERT_TRUE(arrays_in(idx, ps_.memory));
 
     const auto graph   = copy_to_host(res_, idx.graph().data_handle(), n * deg);
     const auto rot_t   = copy_to_host(res_, idx.rotated_dataset().data_handle(), n * pd);
@@ -364,9 +387,26 @@ class DirectionalBuildTest : public ::testing::TestWithParam<DirectionalInputs> 
 
     std::stringstream ss;
     serialize(res_, ss, idx);
-    index<T, uint32_t> loaded(res_);
-    deserialize(res_, ss, &loaded);
+    const std::string bytes = ss.str();
 
+    // The file does not depend on where the index lived, and loads into either memory.
+    for (auto mt : {raft::memory_type::device, raft::memory_type::pinned}) {
+      SCOPED_TRACE(mt == raft::memory_type::pinned ? "loaded into pinned" : "loaded into device");
+      std::istringstream is(bytes);
+      index<T, uint32_t> loaded(res_);
+      deserialize(res_, is, &loaded, mt);
+      ASSERT_EQ(loaded.memory_type(), mt);
+      ASSERT_TRUE(arrays_in(loaded, mt));
+      expect_same(loaded, idx);
+
+      std::stringstream again;
+      serialize(res_, again, loaded);
+      EXPECT_TRUE(again.str() == bytes);
+    }
+  }
+
+  void expect_same(const index<T, uint32_t>& loaded, const index<T, uint32_t>& idx)
+  {
     ASSERT_EQ(loaded.metric(), idx.metric());
     ASSERT_EQ(loaded.size(), idx.size());
     ASSERT_EQ(loaded.dim(), idx.dim());
@@ -425,6 +465,9 @@ inline auto build_inputs() -> std::vector<DirectionalInputs>
     {2000, 100, 32, 8, DistanceType::L2Expanded, rk::matmul, false},
     {2000, 100, 64, 8, DistanceType::L2Expanded, rk::fht_kac, true},
     {2000, 100, 32, 8, DistanceType::InnerProduct, rk::fht_kac, true},
+    // Index in pinned host memory.
+    {2000, 100, 64, 16, DistanceType::L2Expanded, rk::fht_kac, false, raft::memory_type::pinned},
+    {2000, 300, 32, 32, DistanceType::InnerProduct, rk::fht_kac, true, raft::memory_type::pinned},
   };
 }
 
@@ -434,6 +477,7 @@ inline auto serialize_inputs() -> std::vector<DirectionalInputs>
   return {
     {1000, 100, 32, 8, DistanceType::L2Expanded, rk::fht_kac, false},
     {1000, 100, 64, 16, DistanceType::InnerProduct, rk::matmul, false},
+    {1000, 100, 32, 8, DistanceType::L2Expanded, rk::fht_kac, false, raft::memory_type::pinned},
   };
 }
 
@@ -478,6 +522,14 @@ TEST(Directional, RejectsInvalidInputs)
   params.metric  = DistanceType::CosineExpanded;
   EXPECT_THROW(build(res, params, graph_of(32), dataset), raft::logic_error);
   params.metric = DistanceType::L2Expanded;
+  for (auto mt : {raft::memory_type::host, raft::memory_type::managed}) {
+    params.memory_type = mt;
+    EXPECT_THROW(build(res, params, graph_of(32), dataset), raft::logic_error);
+    std::stringstream empty;
+    index<float, uint32_t> loaded(res);
+    EXPECT_THROW(deserialize(res, empty, &loaded, mt), raft::logic_error);
+  }
+  params.memory_type = raft::memory_type::device;
   EXPECT_THROW(
     build(res,
           params,

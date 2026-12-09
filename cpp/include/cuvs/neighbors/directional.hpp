@@ -14,6 +14,7 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/memory_type.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
@@ -48,8 +49,8 @@ namespace directional {
 struct index_params : cuvs::neighbors::index_params {
   /**
    * Size of the per-edge codes, in units of 8 dimensions: each edge's code covers
-   * `8 * k_ranks` rotated coordinates. Must be 4, 8, 16 or 32. Larger values estimate distances more
-   * accurately and use more memory. Recall is best when the codes cover every coordinate, that
+   * `8 * k_ranks` rotated coordinates. Must be 4, 8, 16 or 32. Larger values estimate distances
+   * more accurately and use more memory. Recall is best when the codes cover every coordinate, that
    * is, when `8 * k_ranks` is at least the dimension rounded up to a multiple of 32.
    */
   uint32_t k_ranks = 16;
@@ -63,6 +64,14 @@ struct index_params : cuvs::neighbors::index_params {
    * temporary buffers take about 512 MiB.
    */
   int64_t max_batch_size = 0;
+  /**
+   * Where the index stores its arrays (the rotated vectors, the graph and the edge codes and
+   * scales): `raft::memory_type::device` (the default) or `raft::memory_type::pinned`, page-locked
+   * host memory that search reads over the PCIe bus. A pinned index takes almost no device memory,
+   * so it can hold datasets that do not fit on the GPU, at a large cost in search throughput.
+   * Building a pinned index also reads the neighbors' rotated vectors over the bus.
+   */
+  raft::memory_type memory_type = raft::memory_type::device;
 };
 
 static_assert(std::is_aggregate_v<index_params>);
@@ -122,8 +131,10 @@ struct index_access;
  * @brief A graph index with RaBitQ-coded edge directions, for directional beam search.
  *
  * The index is self-contained: it owns a copy of the graph, a randomly rotated copy of the
- * dataset, the rotation, and the per-edge codes, all in device memory allocated through the
- * memory resource of the `raft::resources` it was built with.
+ * dataset, the rotation, and the per-edge codes. The rotation is in device memory. The other arrays
+ * are in device memory from the current device memory resource or, if the index was built or
+ * loaded with `raft::memory_type::pinned`, in pinned host memory that the search kernel reads
+ * directly; see `memory_type()`.
  *
  * Per edge `u -> v` (slot `e` of row `u` of the graph) it stores:
  *
@@ -201,6 +212,15 @@ struct index : cuvs::neighbors::index {
   /** See index_params::k_ranks. */
   [[nodiscard]] constexpr inline auto k_ranks() const noexcept -> uint32_t { return k_ranks_; }
 
+  /**
+   * Where the arrays of the index live: `raft::memory_type::device` or `raft::memory_type::pinned`.
+   * The views returned below are device-accessible in both cases.
+   */
+  [[nodiscard]] constexpr inline auto memory_type() const noexcept -> raft::memory_type
+  {
+    return memory_type_;
+  }
+
   /** Number of rotated coordinates covered by each edge code, `8 * k_ranks()`. */
   [[nodiscard]] constexpr inline auto rq_dim() const noexcept -> uint32_t { return 8 * k_ranks_; }
 
@@ -259,9 +279,10 @@ struct index : cuvs::neighbors::index {
   friend struct detail::index_access;
 
   cuvs::distance::DistanceType metric_;
-  uint32_t dim_     = 0;
-  uint32_t k_ranks_ = 16;
-  IdxT medoid_      = 0;
+  uint32_t dim_                  = 0;
+  uint32_t k_ranks_              = 16;
+  IdxT medoid_                   = 0;
+  raft::memory_type memory_type_ = raft::memory_type::device;
 
   cuvs::preprocessing::quantize::rabitq::rotator<float> rotator_;
   /** [n, padded_dim] rotated vectors; the padding columns are rotated zeros, not zeros. */
@@ -427,16 +448,26 @@ void serialize(raft::resources const& res,
 /**
  * @brief Read an index from an input stream, replacing the contents of `idx`.
  *
- * The rotation is read from the stream, so the index gives the same results on any GPU.
+ * The rotation is read from the stream, so the index gives the same results on any GPU. The
+ * stream does not record where the index was stored: an index saved from device memory can be
+ * loaded into pinned host memory and the other way around.
  *
  * @param[in] res raft resources
  * @param[in] is input stream
  * @param[out] idx the index to fill
+ * @param[in] memory_type where to store the arrays of the index: `raft::memory_type::device` or
+ *   `raft::memory_type::pinned`. See index_params::memory_type.
  */
-void deserialize(raft::resources const& res, std::istream& is, index<float, uint32_t>* idx);
+void deserialize(raft::resources const& res,
+                 std::istream& is,
+                 index<float, uint32_t>* idx,
+                 raft::memory_type memory_type = raft::memory_type::device);
 
 /** @brief Read a half-precision index from an input stream. */
-void deserialize(raft::resources const& res, std::istream& is, index<half, uint32_t>* idx);
+void deserialize(raft::resources const& res,
+                 std::istream& is,
+                 index<half, uint32_t>* idx,
+                 raft::memory_type memory_type = raft::memory_type::device);
 
 /**
  * @brief Read an index from a file, replacing the contents of `idx`.
@@ -444,15 +475,19 @@ void deserialize(raft::resources const& res, std::istream& is, index<half, uint3
  * @param[in] res raft resources
  * @param[in] filename path of the file to read
  * @param[out] idx the index to fill
+ * @param[in] memory_type where to store the arrays of the index: `raft::memory_type::device` or
+ *   `raft::memory_type::pinned`. See index_params::memory_type.
  */
 void deserialize(raft::resources const& res,
                  const std::string& filename,
-                 index<float, uint32_t>* idx);
+                 index<float, uint32_t>* idx,
+                 raft::memory_type memory_type = raft::memory_type::device);
 
 /** @brief Read a half-precision index from a file. */
 void deserialize(raft::resources const& res,
                  const std::string& filename,
-                 index<half, uint32_t>* idx);
+                 index<half, uint32_t>* idx,
+                 raft::memory_type memory_type = raft::memory_type::device);
 
 /** @} */
 

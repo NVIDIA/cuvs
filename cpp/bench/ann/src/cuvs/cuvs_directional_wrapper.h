@@ -88,7 +88,11 @@ class cuvs_directional : public algo<T>, public algo_gpu {
   [[nodiscard]] auto get_preference() const -> algo_property override
   {
     algo_property property;
-    property.dataset_memory_type = MemoryType::kDevice;
+    // A pinned index keeps nothing on the device, so keep the base vectors off it too: the build
+    // reads them over the bus and the search does not read them.
+    property.dataset_memory_type = build_param_.directional.memory_type == raft::memory_type::pinned
+                                     ? MemoryType::kHostPinned
+                                     : MemoryType::kDevice;
     property.query_memory_type   = MemoryType::kDevice;
     return property;
   }
@@ -189,7 +193,8 @@ template <typename T>
 void cuvs_directional<T>::load(const std::string& file)
 {
   index_ = std::make_shared<index_type>(handle_, build_param_.directional.metric);
-  cuvs::neighbors::experimental::directional::deserialize(handle_, file, index_.get());
+  cuvs::neighbors::experimental::directional::deserialize(
+    handle_, file, index_.get(), build_param_.directional.memory_type);
 }
 
 }  // namespace cuvs::bench

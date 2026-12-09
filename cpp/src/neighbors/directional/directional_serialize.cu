@@ -19,16 +19,21 @@ namespace cuvs::neighbors::experimental::directional {
   {                                                                                           \
     detail::serialize<T>(res, filename, idx);                                                 \
   }                                                                                           \
-  void deserialize(raft::resources const& res, std::istream& is, index<T, uint32_t>* idx)     \
+  void deserialize(raft::resources const& res,                                                \
+                   std::istream& is,                                                          \
+                   index<T, uint32_t>* idx,                                                   \
+                   raft::memory_type memory_type)                                             \
   {                                                                                           \
     RAFT_EXPECTS(idx != nullptr, "directional::deserialize: idx must not be null");           \
-    detail::deserialize<T>(res, is, *idx);                                                    \
+    detail::deserialize<T>(res, is, *idx, memory_type);                                       \
   }                                                                                           \
-  void deserialize(                                                                           \
-    raft::resources const& res, const std::string& filename, index<T, uint32_t>* idx)         \
+  void deserialize(raft::resources const& res,                                                \
+                   const std::string& filename,                                               \
+                   index<T, uint32_t>* idx,                                                   \
+                   raft::memory_type memory_type)                                             \
   {                                                                                           \
     RAFT_EXPECTS(idx != nullptr, "directional::deserialize: idx must not be null");           \
-    detail::deserialize<T>(res, filename, *idx);                                              \
+    detail::deserialize<T>(res, filename, *idx, memory_type);                                 \
   }
 
 CUVS_INST_DIRECTIONAL_SERIALIZE(float)
