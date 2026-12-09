@@ -544,7 +544,7 @@ cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
 size_t max_pool_size_bytes);
 ```
 
-initial_pool_size_bytes are pinned here. The pool grows on demand, with further cudaHostAlloc calls, up to max_pool_size_bytes, and does not shrink until it is released. Pass the same value for both to pin all memory up front and never grow. When the pool cannot satisfy a request within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled memory), and the caller decides what to do.
+initial_pool_size_bytes are pinned here. The pool grows on demand, with further cudaHostAlloc calls, up to max_pool_size_bytes, and may release free blocks to make room for a larger one. Pass the same value for both to pin all memory once, up front. When the pool cannot satisfy a request within max_pool_size_bytes, cuvsRMMHostAlloc returns an error (it never falls back to unpooled memory), and the caller decides what to do.
 
 Returns an error, without pinning anything, while any allocation from cuvsRMMHostAlloc (pooled or not) has not been freed. Calling it again while a pool is enabled replaces that pool. Allocations may be freed from any thread. Calling cuvsRMMPinnedHostPoolDisable is optional: without it the pool stays in use until the process exits, which releases its memory.
 
