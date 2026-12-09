@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dlpack/dlpack.h>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -20,6 +21,7 @@
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
+#include <raft/util/cudart_utils.hpp>
 
 #include "../core/exceptions.hpp"
 #include "../core/interop.hpp"
@@ -55,14 +57,8 @@ struct cuvs_cagra_c_api_index_lifetime_holder {
 /** Owns how to delete co-located index storage; `cuvsCagraIndex::addr` points here. */
 struct sg_cagra_c_api_index_box {
   void* index_ptr;
-  enum class dataset_layout : uint8_t {
-    device_padded,
-    device_standard,
-    device_vpq,
-    device_bbq,
-    host_padded,
-    host_standard
-  } layout;
+  using dataset_layout = cuvs::neighbors::cagra::c_api_dataset_layout;
+  dataset_layout layout;
   cuvs::neighbors::c_api::detail::owner_record owner_rec;
 };
 
@@ -178,14 +174,13 @@ static void merge_indices_for_layout(
     auto const final_row_count =
       cuvs::neighbors::cagra::detail::merged_dataset_size<T, uint32_t, DatasetViewT>(
         *res_ptr, index_ptrs, row_filter);
-    auto const dim    = static_cast<uint32_t>(index_ptrs.front()->dim());
-    auto const stride = static_cast<int64_t>(index_ptrs.front()->dataset().stride());
+    auto const dim = static_cast<uint32_t>(index_ptrs.front()->dim());
 
     try {
-      auto matrix = raft::make_device_matrix<T, int64_t>(*res_ptr, final_row_count, stride);
       using owner_t = cuvs::neighbors::owning_dataset_for_view_t<DatasetViewT>;
-      auto owner    = std::make_unique<owner_t>(std::move(matrix), dim);
-      auto view     = owner->as_dataset_view();
+      auto owner    = std::make_unique<owner_t>(
+        cuvs::neighbors::detail::make_dense_array<owner_t>(*res_ptr, final_row_count, dim));
+      auto view     = std::as_const(*owner).view();
       auto merged_idx =
         cuvs::neighbors::cagra::merge(
           *res_ptr, params_cpp, index_ptrs, view, merge_params, row_filter);
@@ -218,8 +213,10 @@ static void merge_indices_for_layout(
       cuvs::neighbors::host_standard_dataset_view<T, int64_t>>;
     using host_owner_t = cuvs::neighbors::owning_dataset_for_view_t<host_view_t>;
 
-    auto matrix = raft::make_host_matrix<T, int64_t>(final_row_count, stride);
-    std::fill_n(matrix.data_handle(), static_cast<std::size_t>(matrix.size()), T{});
+    auto matrix = cuvs::neighbors::detail::make_dense_array<host_owner_t>(
+      *res_ptr, final_row_count, dim);
+    auto const stride = static_cast<int64_t>(matrix.mapping().stride(0));
+    std::fill_n(matrix.data_handle(), matrix.mapping().required_span_size(), T{});
 
     std::size_t row_offset = 0;
     auto stream            = raft::resource::get_cuda_stream(*res_ptr);
@@ -227,8 +224,8 @@ static void merge_indices_for_layout(
       auto const& input = index->dataset();
       raft::copy_matrix(matrix.data_handle() + row_offset * static_cast<std::size_t>(stride),
                         static_cast<std::size_t>(stride),
-                        input.view().data_handle(),
-                        static_cast<std::size_t>(input.stride()),
+                        input.data_const_view().data_handle(),
+                        static_cast<std::size_t>(input.data_const_view().stride(0)),
                         static_cast<std::size_t>(dim),
                         static_cast<std::size_t>(input.n_rows()),
                         stream);
@@ -236,8 +233,8 @@ static void merge_indices_for_layout(
     }
     raft::resource::sync_stream(*res_ptr);
 
-    auto owner      = std::make_unique<host_owner_t>(std::move(matrix), dim);
-    auto view       = owner->as_dataset_view();
+    auto owner      = std::make_unique<host_owner_t>(std::move(matrix));
+    auto view       = std::as_const(*owner).view();
     auto merged_idx = cuvs::neighbors::cagra::build(*res_ptr, params_cpp, view);
     auto* holder =
       new cuvs_cagra_c_api_index_lifetime_holder<T, host_view_t>{std::move(merged_idx)};
@@ -402,7 +399,7 @@ static void with_dataset_view(cuvsDataset_t dataset, Fn&& fn)
   RAFT_EXPECTS(dataset->addr != 0, "null dataset storage");
   if (dataset->is_owning) {
     auto* owner = reinterpret_cast<OwnerT*>(dataset->addr);
-    auto view   = owner->as_dataset_view();
+    auto view   = std::as_const(*owner).view();
     fn(view);
   } else {
     fn(*reinterpret_cast<ViewT*>(dataset->addr));
@@ -410,80 +407,90 @@ static void with_dataset_view(cuvsDataset_t dataset, Fn&& fn)
 }
 
 template <typename T>
-void validate_bbq_layouts(cuvs::neighbors::device_bbq_dataset_view<T, int64_t> const& dataset)
+struct bbq_dataset_view_pair_t {
+  cuvs::neighbors::device_bbq_dataset_view<T, int64_t> document;
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>> query;
+};
+
+template <typename T>
+void validate_bbq_layouts(bbq_dataset_view_pair_t<T> const& dataset)
 {
-  using layout_t = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
-  if (dataset.quantizers.size() == 1) {
-    auto layout = dataset.quantizers.front().layout;
-    RAFT_EXPECTS(layout == layout_t::packed_1b || layout == layout_t::transposed_2b ||
-                   layout == layout_t::packed_4b || layout == layout_t::packed_7b ||
-                   layout == layout_t::packed_8b,
+  using layout_t      = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
+  const auto document = dataset.document.manifest_view().layout;
+  if (!dataset.query.has_value()) {
+    RAFT_EXPECTS(document == layout_t::packed_1b || document == layout_t::transposed_2b ||
+                   document == layout_t::packed_4b || document == layout_t::packed_7b ||
+                   document == layout_t::packed_8b,
                  "cuvsDatasetMakeBbqView: transposed_4b requires an asymmetric layout pair");
     return;
   }
 
-  const bool has_1b  = dataset.has_layout(layout_t::packed_1b);
-  const bool has_2bt = dataset.has_layout(layout_t::transposed_2b);
-  const bool has_4b  = dataset.has_layout(layout_t::packed_4b);
-  const bool has_4bt = dataset.has_layout(layout_t::transposed_4b);
-  RAFT_EXPECTS((has_1b && (has_4b || has_2bt || has_4bt)) || (has_2bt && has_4bt),
+  const auto query = dataset.query->manifest_view().layout;
+  RAFT_EXPECTS((document == layout_t::packed_1b &&
+                (query == layout_t::packed_4b || query == layout_t::transposed_2b ||
+                 query == layout_t::transposed_4b)) ||
+                 (document == layout_t::transposed_2b && query == layout_t::transposed_4b),
                "cuvsDatasetMakeBbqView: unsupported asymmetric BBQ layout pair");
 }
 
 template <typename T>
 auto get_cpp_bbq_quantizer_view(cuvsBbqQuantizer_t quantizer)
-  -> cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>
+  -> cuvs::neighbors::device_bbq_dataset_view<T, int64_t>
 {
-  using owner_t = cuvs::preprocessing::quantize::bbq::quantizer<T, int64_t>;
-  using view_t  = cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>;
-  RAFT_EXPECTS(quantizer != nullptr && quantizer->addr != 0,
-               "cuvsDatasetMakeBbqView: null quantizer storage");
-  if (quantizer->is_owning) {
-    return reinterpret_cast<owner_t*>(quantizer->addr)->view();
-  }
-  return *reinterpret_cast<view_t*>(quantizer->addr);
+  RAFT_EXPECTS(quantizer != nullptr, "cuvsDatasetMakeBbqView: quantizer is null");
+  RAFT_EXPECTS(quantizer->addr != 0, "cuvsDatasetMakeBbqView: null quantizer storage");
+  RAFT_EXPECTS(!quantizer->is_owning,
+               "cuvsDatasetMakeBbqView: a quantizer from cuvsBbqQuantizerBuild holds no encoded "
+               "rows; encode a dataset with cuvsBbqQuantizerTransform instead");
+  return *reinterpret_cast<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>*>(quantizer->addr);
 }
 
 template <typename T>
-auto make_bbq_dataset_view(cuvsBbqQuantizer_t* quantizers, std::size_t num_quantizers)
-  -> std::unique_ptr<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>>
+auto make_bbq_dataset_view(raft::resources const& res,
+                           cuvsBbqQuantizer_t* quantizers,
+                           std::size_t num_quantizers)
+  -> std::unique_ptr<bbq_dataset_view_pair_t<T>>
 {
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto dataset         = std::make_unique<dataset_view_t>();
-  int64_t expected_rows{-1};
-  uint32_t expected_dim{};
-  cuvs::distance::DistanceType expected_metric{};
+  using dataset_view_t = bbq_dataset_view_pair_t<T>;
 
-  for (std::size_t i = 0; i < num_quantizers; ++i) {
-    RAFT_EXPECTS(quantizers[i] != nullptr,
-                 "cuvsDatasetMakeBbqView: quantizer %zu is null",
-                 i);
-    auto quantizer = get_cpp_bbq_quantizer_view<T>(quantizers[i]);
-    if (i == 0) {
-      expected_rows   = quantizer.n_rows();
-      expected_dim    = quantizer.dim();
-      expected_metric = quantizer.metric;
-    } else {
-      RAFT_EXPECTS(quantizer.n_rows() == expected_rows && quantizer.dim() == expected_dim,
-                   "cuvsDatasetMakeBbqView: all quantizers must have the same shape");
-      RAFT_EXPECTS(quantizer.metric == expected_metric,
-                   "cuvsDatasetMakeBbqView: all quantizers must use the same metric");
-    }
-    dataset->add_quantizer(quantizer);
-  }
+  auto first = get_cpp_bbq_quantizer_view<T>(quantizers[0]);
+  if (num_quantizers == 1) { return std::make_unique<dataset_view_t>(first, std::nullopt); }
 
-  return dataset;
+  auto second = get_cpp_bbq_quantizer_view<T>(quantizers[1]);
+  RAFT_EXPECTS(second.n_rows() == first.n_rows() && second.dim() == first.dim(),
+               "cuvsDatasetMakeBbqView: all quantizers must have the same shape");
+  RAFT_EXPECTS(second.manifest_view().metric == first.manifest_view().metric,
+               "cuvsDatasetMakeBbqView: all quantizers must use the same metric");
+  // Both sides of a distance share one centroid, so codes encoded against a different centroid
+  // would be compared in the wrong space.
+  float centroid_norms_sq[2];
+  const auto stream = raft::resource::get_cuda_stream(res);
+  raft::copy(&centroid_norms_sq[0], first.manifest_view().centroid_norm_sq.data_handle(), 1, stream);
+  raft::copy(
+    &centroid_norms_sq[1], second.manifest_view().centroid_norm_sq.data_handle(), 1, stream);
+  raft::resource::sync_stream(res);
+  RAFT_EXPECTS(centroid_norms_sq[0] == centroid_norms_sq[1],
+               "cuvsDatasetMakeBbqView: all quantizers must be encoded against the same centroid");
+
+  // The coarser encoding is read on the document side of a distance, whichever order the
+  // quantizers come in.
+  const bool first_is_document =
+    cuvs::preprocessing::quantize::bbq::get_bit_width(first.manifest_view().layout) <=
+    cuvs::preprocessing::quantize::bbq::get_bit_width(second.manifest_view().layout);
+  return std::make_unique<dataset_view_t>(first_is_document ? first : second,
+                                          first_is_document ? second : first);
 }
 
 template <typename T>
-void make_and_bind_bbq_dataset(cuvsBbqQuantizer_t* quantizers,
+void make_and_bind_bbq_dataset(raft::resources const& res,
+                               cuvsBbqQuantizer_t* quantizers,
                                std::size_t num_quantizers,
                                DLDataType dtype,
                                cuvsDataset_t* output)
 {
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto view            = make_bbq_dataset_view<T>(quantizers, num_quantizers);
-  validate_bbq_layouts(*view);
+  using dataset_view_t = bbq_dataset_view_pair_t<T>;
+  auto view            = make_bbq_dataset_view<T>(res, quantizers, num_quantizers);
+  validate_bbq_layouts<T>(*view);
 
   auto handle          = std::make_unique<cuvsDataset>();
   handle->addr         = reinterpret_cast<uintptr_t>(view.release());
@@ -761,16 +768,11 @@ static void update_dataset(raft::resources* res_ptr,
   }
 }
 
-static void _set_graph_build_params(
-  std::variant<std::monostate,
-               cuvs::neighbors::cagra::graph_build_params::ivf_pq_params,
-               cuvs::neighbors::cagra::graph_build_params::nn_descent_params,
-               cuvs::neighbors::cagra::graph_build_params::ace_params,
-               cuvs::neighbors::cagra::graph_build_params::iterative_search_params>& out_params,
-  cuvsCagraIndexParams& params,
-  cuvsCagraGraphBuildAlgo algo,
-  int64_t n_rows,
-  int64_t dim)
+static void _set_graph_build_params(cuvs::neighbors::cagra::graph_build_params_t& out_params,
+                                    cuvsCagraIndexParams& params,
+                                    cuvsCagraGraphBuildAlgo algo,
+                                    int64_t n_rows,
+                                    int64_t dim)
 
 {
   auto metric = static_cast<cuvs::distance::DistanceType>((int)params.metric);
@@ -1329,6 +1331,8 @@ void _merge(cuvsResources_t res,
   params_cpp.intermediate_graph_degree =
     params.intermediate_graph_degree;
   params_cpp.graph_degree = params.graph_degree;
+  params_cpp.variable_graph_degree_fraction = params.variable_graph_degree_fraction;
+  params_cpp.guarantee_connectivity         = params.guarantee_connectivity;
 
   int64_t total_size = 0;
   int64_t dim        = 0;
@@ -1383,7 +1387,7 @@ void get_dataset_view(cuvsCagraIndex_t index, DLManagedTensor* dataset)
         RAFT_FAIL(
           "cuvsCagraIndexGetDataset does not expose quantized datasets as dense DLPack tensors");
       } else {
-        cuvs::core::to_dlpack(idx.dataset().view(), dataset);
+        cuvs::core::to_dlpack(cuvs::neighbors::dense_row_major_view(idx.dataset()), dataset);
       }
     });
 }
@@ -1435,6 +1439,8 @@ static void _populate_cagra_index_params_from_cpp(cuvsCagraIndexParams_t c_param
   c_params->metric = static_cast<cuvsDistanceType>(cpp_params.metric);
   c_params->intermediate_graph_degree = cpp_params.intermediate_graph_degree;
   c_params->graph_degree = cpp_params.graph_degree;
+  c_params->variable_graph_degree_fraction = cpp_params.variable_graph_degree_fraction;
+  c_params->guarantee_connectivity         = cpp_params.guarantee_connectivity;
 
   // Set build algo and parameters based on the variant
   if (std::holds_alternative<cuvs::neighbors::cagra::graph_build_params::nn_descent_params>(
@@ -1478,6 +1484,8 @@ void convert_c_index_params(cuvsCagraIndexParams params,
   out->metric                    = static_cast<cuvs::distance::DistanceType>((int)params.metric);
   out->intermediate_graph_degree = params.intermediate_graph_degree;
   out->graph_degree              = params.graph_degree;
+  out->variable_graph_degree_fraction = params.variable_graph_degree_fraction;
+  out->guarantee_connectivity         = params.guarantee_connectivity;
   _set_graph_build_params(out->graph_build_params, params, params.build_algo, n_rows, dim);
 
 }
@@ -1507,6 +1515,12 @@ void* cagra_c_api_index_ptr(cuvsCagraIndex const* idx)
   // Matches `sg_cagra_c_api_index_box::index_ptr` (first member); keep in sync with that layout.
   if (idx == nullptr || idx->addr == 0) { return nullptr; }
   return *reinterpret_cast<void**>(idx->addr);
+}
+
+c_api_dataset_layout cagra_c_api_index_layout(cuvsCagraIndex const* idx)
+{
+  RAFT_EXPECTS(idx != nullptr && idx->addr != 0, "the CAGRA index handle is empty");
+  return reinterpret_cast<sg_cagra_c_api_index_box*>(idx->addr)->layout;
 }
 }  // namespace cuvs::neighbors::cagra
 
@@ -1766,13 +1780,15 @@ extern "C" cuvsError_t cuvsDatasetMakeStandardView(cuvsResources_t res,
   });
 }
 
-extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t,
+extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t res,
                                               cuvsBbqQuantizer_t* quantizers,
                                               size_t num_quantizers,
                                               cuvsDataset_t* dataset)
 {
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(dataset != nullptr, "cuvsDatasetMakeBbqView: null output dataset");
+    RAFT_EXPECTS(res != 0, "cuvsDatasetMakeBbqView: null resources handle");
+    auto const& res_ref = *reinterpret_cast<raft::resources*>(res);
     *dataset = nullptr;
     RAFT_EXPECTS(quantizers != nullptr, "cuvsDatasetMakeBbqView: null quantizer array");
     RAFT_EXPECTS(num_quantizers == 1 || num_quantizers == 2,
@@ -1791,13 +1807,13 @@ extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t,
                    "cuvsDatasetMakeBbqView: all quantizers must use the same dtype");
     }
     if (dtype.code == kDLFloat && dtype.bits == 32) {
-      make_and_bind_bbq_dataset<float>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<float>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLFloat && dtype.bits == 16) {
-      make_and_bind_bbq_dataset<half>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<half>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<int8_t>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<int8_t>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLUInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<uint8_t>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<uint8_t>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else {
       RAFT_FAIL("cuvsDatasetMakeBbqView: unsupported centroid dtype: code=%d, bits=%d",
                 dtype.code,
@@ -1908,6 +1924,26 @@ static void build_index_from_dataset_view(raft::resources* res_ptr,
   wrap_CPP_index_in_lifetime_holder_and_bind_to_C_index<T, DatasetViewT>(index, index->dtype, raw);
 }
 
+/** Build from the one or two BBQ datasets a `CUVS_DATASET_LAYOUT_BBQ` handle refers to. */
+template <typename T>
+static void build_index_from_bbq_datasets(raft::resources* res_ptr,
+                                          cuvsCagraIndexParams_t params,
+                                          bbq_dataset_view_pair_t<T> const& datasets,
+                                          cuvsCagraIndex_t index)
+{
+  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
+  auto index_params    = cuvs::neighbors::cagra::index_params();
+  convert_c_index_params(*params,
+                         static_cast<int64_t>(datasets.document.n_rows()),
+                         static_cast<int64_t>(datasets.document.dim()),
+                         &index_params);
+  auto cpp_index =
+    cuvs::neighbors::cagra::build(*res_ptr, index_params, datasets.document, datasets.query);
+  auto* raw = new decltype(cpp_index)(std::move(cpp_index));
+  wrap_CPP_index_in_lifetime_holder_and_bind_to_C_index<T, dataset_view_t>(
+    index, index->dtype, raw);
+}
+
 /**
  * Build through the C++ overload matching the memory space and layout the caller's dataset view
  * handle was constructed with.
@@ -1922,9 +1958,13 @@ static void build_dispatch_on_mem_type_and_layout(raft::resources* res_ptr,
     RAFT_EXPECTS(dataset->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE,
                  "cuvsCagraBuild: BBQ dataset must be device-resident");
     using owner_t = cuvs::neighbors::device_bbq_dataset<T, int64_t>;
-    using view_t  = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
+    using view_t  = bbq_dataset_view_pair_t<T>;
     with_dataset_view<owner_t, view_t>(dataset, [&](auto const& view) {
-      build_index_from_dataset_view<T>(res_ptr, params, view, index);
+      if constexpr (std::is_same_v<std::decay_t<decltype(view)>, view_t>) {
+        build_index_from_bbq_datasets<T>(res_ptr, params, view, index);
+      } else {
+        build_index_from_dataset_view<T>(res_ptr, params, view, index);
+      }
     });
     return;
   }
@@ -2247,7 +2287,10 @@ extern "C" cuvsError_t cuvsCagraIndexParamsCreate(cuvsCagraIndexParams_t* params
                                                              .intermediate_graph_degree = 128,
                                                              .graph_degree              = 64,
                                                              .build_algo                = IVF_PQ,
-                                                             .nn_descent_niter          = 20};
+                                                             .nn_descent_niter          = 20,
+                                                             .graph_build_params        = nullptr,
+                                                             .variable_graph_degree_fraction = 1.0,
+                                                             .guarantee_connectivity         = false};
     (*params)->graph_build_params = new cuvsIvfPqParams{nullptr, nullptr, 1};
   });
 }

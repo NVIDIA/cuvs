@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,6 +16,8 @@
 #include <raft/linalg/reduce.cuh>
 #include <raft/linalg/transpose.cuh>
 #include <raft/matrix/argmin.cuh>
+
+#include <optional>
 
 /**
  * @brief Compute SOAR labels for each dataset vector
@@ -124,18 +126,12 @@ void compute_soar_labels(raft::resources const& dev_resources,
   alpha(0) = -2.0;
   beta(0)  = 1.0;
 
-  raft::linalg::gemm<float,
-                     int64_t,
-                     raft::row_major,
-                     raft::row_major,
-                     raft::row_major,
-                     uint32_t,
-                     raft::host_scalar_view<float, uint32_t>>(dev_resources,
-                                                              nc_dataset,
-                                                              centers_transpose.view(),
-                                                              soar_scores.view(),
-                                                              alpha.view(),
-                                                              beta.view());
+  raft::linalg::gemm(dev_resources,
+                     nc_dataset,
+                     centers_transpose.view(),
+                     soar_scores.view(),
+                     std::make_optional(alpha.view()),
+                     std::make_optional(beta.view()));
 
   raft::linalg::matrix_vector_op<raft::Apply::ALONG_ROWS>(
     dev_resources,
