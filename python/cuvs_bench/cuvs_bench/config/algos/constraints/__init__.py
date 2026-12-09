@@ -76,6 +76,20 @@ def cuvs_cagra_search(params, build_params, k, batch_size):
     return True
 
 
+def cuvs_directional_build(params, dims):
+    # The search kernels are compiled for these graph degrees and code widths.
+    return (
+        cuvs_cagra_build(params, dims)
+        and params.get("graph_degree", 64) in (32, 64)
+        and params.get("k_ranks", 16) in (4, 8, 16, 32)
+    )
+
+
+def cuvs_directional_search(params, build_params, k, batch_size):
+    beam_width = params["beam_width"]
+    return beam_width >= k and beam_width + params.get("rerank", 0) <= 1024
+
+
 def cuvs_ivf_sq_search(params, build_params, k, batch_size):
     if "nlist" in build_params and "nprobe" in params:
         return build_params["nlist"] >= params["nprobe"]

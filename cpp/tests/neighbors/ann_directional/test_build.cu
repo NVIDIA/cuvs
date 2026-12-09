@@ -418,6 +418,7 @@ inline auto build_inputs() -> std::vector<DirectionalInputs>
   return {
     {2000, 100, 32, 8, DistanceType::L2Expanded, rk::fht_kac, false},
     {2000, 100, 64, 16, DistanceType::L2Expanded, rk::fht_kac, false},
+    {2000, 300, 64, 32, DistanceType::L2Expanded, rk::fht_kac, false},
     {2000, 100, 32, 4, DistanceType::InnerProduct, rk::fht_kac, false},
     // 8 * k_ranks > padded_dim: the codes cover the whole rotated vector.
     {2000, 24, 32, 8, DistanceType::L2Expanded, rk::fht_kac, false},

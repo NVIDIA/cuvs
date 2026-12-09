@@ -283,7 +283,7 @@ auto build(raft::resources const& res,
                  metric == cuvs::distance::DistanceType::InnerProduct,
                "directional::build: only the L2Expanded and InnerProduct metrics are supported");
   RAFT_EXPECTS(is_supported_k_ranks(params.k_ranks),
-               "directional::build: k_ranks must be 4, 8 or 16 (got %u)",
+               "directional::build: k_ranks must be 4, 8, 16 or 32 (got %u)",
                params.k_ranks);
   RAFT_EXPECTS(is_supported_degree(degree),
                "directional::build: graph degree must be 32 or 64 (got %ld)",

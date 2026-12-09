@@ -369,6 +369,7 @@ inline auto search_inputs() -> std::vector<DirectionalSearchInputs>
     {3000, 64, 32, 8, L2, false, 10, 128, 0, -1.0f, 0.9},
     {3000, 64, 64, 16, L2, false, 10, 128, 32, -1.0f, 0.9},
     {3000, 100, 32, 4, L2, false, 10, 128, 16, -1.0f, 0.85},
+    {3000, 300, 64, 32, L2, false, 10, 128, 0, -1.0f, 0.85},
     // rq_dim > padded_dim
     {3000, 24, 32, 8, L2, false, 10, 64, 0, -1.0f, 0.85},
     {3000, 64, 32, 8, IP, false, 10, 128, 16, -1.0f, 0.85},

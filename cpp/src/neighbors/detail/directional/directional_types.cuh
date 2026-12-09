@@ -26,7 +26,7 @@ inline constexpr bool is_supported_degree(int64_t degree) { return degree == 32 
 /** Values of index_params::k_ranks the search kernels are compiled for. */
 inline constexpr bool is_supported_k_ranks(uint32_t k_ranks)
 {
-  return k_ranks == 4 || k_ranks == 8 || k_ranks == 16;
+  return k_ranks == 4 || k_ranks == 8 || k_ranks == 16 || k_ranks == 32;
 }
 
 /**
@@ -71,6 +71,9 @@ __host__ __device__ inline auto bf16_bits_to_float(uint16_t bits) -> float
 
 /** Size the temporary buffers of one build batch aim for. */
 inline constexpr int64_t kBatchBytes = int64_t{512} << 20;
+
+/** Size of the padded and rotated query buffers of one search batch, at most. */
+inline constexpr int64_t kSearchBatchBytes = int64_t{64} << 20;
 
 inline constexpr int kBlock = 256;
 

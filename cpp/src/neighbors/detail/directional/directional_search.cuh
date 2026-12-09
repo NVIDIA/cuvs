@@ -564,6 +564,7 @@ void dispatch_words(uint32_t words,
     case 1: dispatch_metric<T, kDegree, 1>(ip, args, n_queries, smem, stream); break;
     case 2: dispatch_metric<T, kDegree, 2>(ip, args, n_queries, smem, stream); break;
     case 4: dispatch_metric<T, kDegree, 4>(ip, args, n_queries, smem, stream); break;
+    case 8: dispatch_metric<T, kDegree, 8>(ip, args, n_queries, smem, stream); break;
     default: RAFT_FAIL("directional::search: unsupported code width");
   }
 }
@@ -599,7 +600,10 @@ void search(raft::resources const& res,
   if (n_queries == 0) { return; }
 
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
-  auto mr             = raft::resource::get_large_workspace_resource_ref(res);
+  // The per-batch query buffers are small and allocated on every call: take them from the pooled
+  // workspace. The large workspace may be unpooled (for example managed memory), which would make
+  // each call fault the buffers in again.
+  auto mr = raft::resource::get_workspace_resource_ref(res);
 
   const uint32_t pd  = idx.padded_dim();
   const uint32_t dim = idx.dim();
@@ -630,7 +634,7 @@ void search(raft::resources const& res,
   args.slack          = slack;
 
   const int64_t batch = std::clamp<int64_t>(
-    kBatchBytes / (2 * int64_t{pd} * static_cast<int64_t>(sizeof(float))), 1, n_queries);
+    kSearchBatchBytes / (2 * int64_t{pd} * static_cast<int64_t>(sizeof(float))), 1, n_queries);
   rmm::device_uvector<float> padded(batch * pd, stream, mr);
   rmm::device_uvector<float> rotated(batch * pd, stream, mr);
 
