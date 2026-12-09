@@ -46,10 +46,10 @@ pub use index::{DeserializedIndex, Index};
 
 _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:25`_
 
-## params::\{IndexParams, MergeParams, SearchParams\}
+## params::\{IndexParams, SearchParams\}
 
 ```rust
-pub use params::{IndexParams, MergeParams, SearchParams};
+pub use params::{IndexParams, SearchParams};
 ```
 
 _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:26`_
@@ -82,20 +82,6 @@ Search kernel implementation.
 
 _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:74`_
 
-## MergeAlgo
-
-```rust
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MergeAlgo {
-    /* variants omitted */
-}
-```
-
-Algorithm used to merge multiple CAGRA indices into one.
-
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:110`_
-
 ## HashMode
 
 ```rust
@@ -108,7 +94,7 @@ pub enum HashMode {
 
 Hash-table mode used during search.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:142`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:110`_
 
 ## CagraError
 
@@ -122,4 +108,4 @@ pub enum CagraError {
 
 Error type for CAGRA operations.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:174`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:142`_

@@ -332,3 +332,36 @@ func TestCagraFiltering(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateBitsetCoversAllRows(t *testing.T) {
+	// A sparse allow list must still yield a bitset covering every row, so the
+	// C side never reads past the end for rows after the largest allowed one.
+	bitset, err := createBitset([]uint32{0}, 512)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(bitset) != 16 {
+		t.Errorf("expected 16 words for 512 rows, got %d", len(bitset))
+	}
+	if bitset[0] != 1 {
+		t.Errorf("expected only row 0 set in word 0, got %#x", bitset[0])
+	}
+
+	bitset, err = createBitset([]uint32{31, 32, 511}, 512)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if bitset[0] != 1<<31 || bitset[1] != 1 || bitset[15] != 1<<31 {
+		t.Errorf("unexpected bits: word0=%#x word1=%#x word15=%#x", bitset[0], bitset[1], bitset[15])
+	}
+
+	// Row counts that are not a multiple of 32 round up.
+	bitset, err = createBitset(nil, 33)
+	if err != nil || len(bitset) != 2 {
+		t.Errorf("expected 2 words for 33 rows, got %d (err %v)", len(bitset), err)
+	}
+
+	if _, err = createBitset([]uint32{512}, 512); err == nil {
+		t.Error("expected an error for a row outside the index")
+	}
+}
