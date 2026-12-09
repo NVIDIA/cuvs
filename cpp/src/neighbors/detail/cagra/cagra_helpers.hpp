@@ -14,12 +14,12 @@ constexpr static size_t kOptimizeBatchSize = 256 * 1024;
 /** The query chunk size (search batch size) of the iterative CAGRA graph build. */
 constexpr static size_t kIterativeBuildChunkSize = 8192;
 
-/** The largest node sample of a graph bridging pass; its candidate pools are brute-force results.
+/** The largest node sample of a graph bridging pass; its candidate lists are brute-force results.
  */
 constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 
-/** The device memory of one batch of candidate pools in a graph bridging pass. */
-constexpr static size_t kBridgePoolBatchBytes = size_t{256} << 20;
+/** The device memory of one batch of candidate lists in a graph bridging pass. */
+constexpr static size_t kBridgeCandidateBatchBytes = size_t{256} << 20;
 
 /** Whether a build bridges its graph after optimize if it is disconnected. Only builds without
  *  guarantee_connectivity do; with it, the MST connects the graph instead. */

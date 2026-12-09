@@ -111,7 +111,7 @@ std::tuple<size_t, size_t, size_t, size_t> optimize_workspace_size(size_t n_rows
 
 // Per node: component labels, in-degrees, component sizes and sample flags. Per sampled node of
 // a pass: its vector (also staged in the dataset type for host data), graph row, id and label, m
-// links, and twice m symmetric link keys with their ranks. Plus one batch of candidate pools.
+// links, and twice m symmetric link keys with their ranks. Plus one batch of candidate lists.
 size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree)
 {
   const size_t s        = std::min(n_rows, kBridgeMaxSample);
@@ -120,7 +120,7 @@ size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_
   const size_t per_sample =
     dim * (sizeof(float) + dtype_size) + (graph_degree + 2) * sizeof(uint32_t) +
     m * (sizeof(uint32_t) + sizeof(float)) + 4 * m * (sizeof(uint64_t) + sizeof(float));
-  return n_rows * per_node + s * per_sample + kBridgePoolBatchBytes;
+  return n_rows * per_node + s * per_sample + kBridgeCandidateBatchBytes;
 }
 
 // All sizes are in bytes

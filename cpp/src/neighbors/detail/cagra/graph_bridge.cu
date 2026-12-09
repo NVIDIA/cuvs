@@ -51,11 +51,11 @@ constexpr uint32_t kPruneWarps   = 4;
 constexpr uint32_t kMaxLinks     = 256;
 constexpr uint32_t kProjectWarps = 4;
 constexpr uint64_t kMaxSample    = helpers::kBridgeMaxSample;
-// A pool holds kPoolCoverage times the median number of samples per component.
-constexpr uint64_t kPoolCoverage = 8;
-constexpr uint64_t kMinPool      = 128;
-constexpr uint64_t kMaxPool      = 1024;
-constexpr int kMaxPasses         = 3;
+// Candidates per node: kCandidateCoverage times the median number of samples per component.
+constexpr uint64_t kCandidateCoverage = 8;
+constexpr uint64_t kMinCandidates     = 128;
+constexpr uint64_t kMaxCandidates     = 1024;
+constexpr int kMaxPasses              = 3;
 // Share of a full row that bridges may replace.
 constexpr double kMaxRowShare = 0.5;
 // Joining what the passes leave: sampled nodes per component and exact neighbors per node.
@@ -96,6 +96,13 @@ __host__ __device__ inline auto splitmix64(uint64_t x) -> uint64_t
   return x ^ (x >> 31);
 }
 
+/** Sampling takes about every rate-th node of a component but at most about cap */
+__host__ __device__ inline auto sample_rate(uint64_t ratio, uint64_t size, uint64_t cap) -> uint64_t
+{
+  const uint64_t capped = raft::ceildiv(size, cap);
+  return ratio > capped ? ratio : capped;
+}
+
 __device__ __forceinline__ auto warp_sum(float v) -> float
 {
   for (int offset = raft::WarpSize / 2; offset > 0; offset >>= 1) {
@@ -130,7 +137,7 @@ __global__ void kern_flatten(uint32_t* parent, uint64_t n)
   if (i < n) { parent[i] = uf_find(parent, static_cast<uint32_t>(i)); }
 }
 
-/** Takes each node with probability 1 / max(ratio, size / cap) of its component, and every root. */
+/** Takes each node with probability 1 / sample_rate of its component, and every root. */
 __global__ void kern_sample(const uint32_t* labels,
                             const uint32_t* sizes,
                             uint64_t n,
@@ -142,7 +149,7 @@ __global__ void kern_sample(const uint32_t* labels,
   const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   if (i >= n) { return; }
   const uint32_t root = labels[i];
-  const uint32_t rate = max(ratio, raft::ceildiv(sizes[root], cap));
+  const uint64_t rate = sample_rate(ratio, sizes[root], cap);
   flags[i]            = root == i || splitmix64(seed ^ splitmix64(i)) % rate == 0;
 }
 
@@ -178,7 +185,7 @@ __global__ void kern_gather_rows(const T* data,
 }
 
 /**
- * HNSW neighbor selection over a candidate pool, one block per sample row q. Candidates are
+ * HNSW neighbor selection over a list of candidates, one block per sample row q. Candidates are
  * visited nearest first; c is rejected if an accepted k has dist(c, k) < dist(q, c). If no
  * accepted link leaves q's component, the nearest candidate of another component takes the last
  * slot.
@@ -187,9 +194,9 @@ template <bool InnerProduct>
 __global__ void kern_prune(const float* __restrict__ vectors,  // [s, dim]
                            uint32_t dim,
                            uint64_t s,
-                           const uint32_t* __restrict__ labels,  // [s]
-                           const int64_t* __restrict__ pool,     // [rows, pool_size]
-                           uint32_t pool_size,
+                           const uint32_t* __restrict__ labels,     // [s]
+                           const int64_t* __restrict__ candidates,  // [rows, num_candidates]
+                           uint32_t num_candidates,
                            uint64_t row_offset,
                            uint32_t m,
                            uint32_t* __restrict__ links,    // [s, m]
@@ -216,12 +223,12 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [s, dim]
   if (threadIdx.x == 0) { n_kept = 0; }
   __syncthreads();
 
-  const int64_t* row_pool = pool + uint64_t(blockIdx.x) * pool_size;
-  for (uint32_t base = 0; base < pool_size; base += kPruneWarps) {
+  const int64_t* row_candidates = candidates + uint64_t(blockIdx.x) * num_candidates;
+  for (uint32_t base = 0; base < num_candidates; base += kPruneWarps) {
     const uint32_t kept_now = n_kept;
     if (kept_now >= m) { break; }
     const uint32_t idx = base + warp;
-    const int64_t c    = idx < pool_size ? row_pool[idx] : int64_t{-1};
+    const int64_t c    = idx < num_candidates ? row_candidates[idx] : int64_t{-1};
     bool ok            = uint64_t(c) < s && uint64_t(c) != q;
     float d_qc         = 0.f;
     if (ok) {
@@ -246,7 +253,7 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [s, dim]
     }
     __syncthreads();
 
-    // Accept the chunk's survivors in pool order, testing the later ones against each.
+    // Accept the chunk's survivors in candidate order, testing the later ones against each.
     for (uint32_t w = 0; w < kPruneWarps; w++) {
       if (!cand_ok[w]) { continue; }
       const uint32_t slot = n_kept;
@@ -274,9 +281,9 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [s, dim]
       foreign |= labels[kept_id[t]] != own;
     }
     if (!__any_sync(0xffffffffu, foreign)) {
-      for (uint32_t base = 0; base < pool_size; base += raft::WarpSize) {
+      for (uint32_t base = 0; base < num_candidates; base += raft::WarpSize) {
         const uint32_t idx = base + lane;
-        const int64_t c    = idx < pool_size ? row_pool[idx] : int64_t{-1};
+        const int64_t c    = idx < num_candidates ? row_candidates[idx] : int64_t{-1};
         const unsigned hit = __ballot_sync(0xffffffffu, uint64_t(c) < s && labels[c] != own);
         if (hit == 0) { continue; }
         const int64_t f = __shfl_sync(0xffffffffu, c, __ffs(hit) - 1);
@@ -501,35 +508,48 @@ auto component_sizes(raft::resources const& res,
 }
 
 struct sample_plan {
-  uint64_t ratio  = 0;
-  uint64_t pool   = 0;
-  uint64_t sample = 0;  // expected
+  uint64_t ratio          = 0;
+  uint64_t num_candidates = 0;
+  uint64_t sample         = 0;  // expected
 };
 
+/** Expected number of nodes kern_sample takes from a component */
+auto expected_samples(uint64_t ratio, uint64_t size, uint64_t cap) -> uint64_t
+{
+  return 1 + size / sample_rate(ratio, size, cap);
+}
+
+/** Candidates per sample node: enough to reach beyond the query's own component. */
+auto candidate_count(std::vector<uint32_t> const& sizes, uint64_t ratio, uint64_t cap) -> uint64_t
+{
+  const uint64_t median = expected_samples(ratio, sizes[sizes.size() / 2], cap);
+  return std::clamp<uint64_t>(
+    raft::round_up_safe<uint64_t>(kCandidateCoverage * median, 32), kMinCandidates, kMaxCandidates);
+}
+
 /**
- * Sampling at 1 / ratio, but at most kMaxPool / kPoolCoverage nodes per component, so that a
- * pool of kPoolCoverage times the median component's samples reaches beyond the component.
+ * Picks the sampling ratio and the number of candidates per node for one bridging pass.
  * The ratio doubles until the expected sample is at most kMaxSample.
  */
 auto plan_sample(std::vector<uint32_t> const& sizes, uint64_t ratio) -> sample_plan
 {
-  const uint64_t cap = kMaxPool / kPoolCoverage;
-  auto samples       = [cap](uint64_t r, uint64_t size) {
-    return 1 + size / std::max(r, raft::ceildiv(size, cap));
-  };
-  sample_plan plan;
-  plan.ratio = ratio;
-  for (;;) {
-    plan.sample = 0;
+  const uint64_t cap = kMaxCandidates / kCandidateCoverage;
+  auto total_samples = [&](uint64_t r) {
+    uint64_t total = 0;
     for (auto size : sizes) {
-      plan.sample += samples(plan.ratio, size);
+      total += expected_samples(r, size, cap);
     }
-    if (plan.sample <= kMaxSample || plan.ratio >= sizes.back()) { break; }
+    return total;
+  };
+
+  sample_plan plan;
+  plan.ratio  = ratio;
+  plan.sample = total_samples(plan.ratio);
+  while (plan.sample > kMaxSample && plan.ratio < sizes.back()) {
     plan.ratio *= 2;
+    plan.sample = total_samples(plan.ratio);
   }
-  const uint64_t median = samples(plan.ratio, sizes[sizes.size() / 2]);
-  plan.pool             = std::clamp<uint64_t>(
-    raft::round_up_safe<uint64_t>(kPoolCoverage * median, 32), kMinPool, kMaxPool);
+  plan.num_candidates = candidate_count(sizes, plan.ratio, cap);
   return plan;
 }
 
@@ -802,7 +822,7 @@ auto join_components(raft::resources const& res,
 
 /**
  * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
- * candidate pool per sampled node among the samples, prunes it HNSW-style to m = degree / 4 links
+ * candidate list per sampled node among the samples, prunes it HNSW-style to m = degree / 4 links
  * (with at least one leaving the component), and writes the links both ways into the graph.
  * Then every node without in-edges gets one, and join_components joins the components that
  * remain. Out of device memory, it stops early and leaves a valid graph.
@@ -849,10 +869,10 @@ void bridge_host_graph(raft::resources const& res,
 
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "cagra::graph::bridge_components(%zu, %zu)", n, degree);
-  auto stream            = raft::resource::get_cuda_stream(res);
-  auto policy            = raft::resource::get_thrust_policy(res);
-  const uint32_t m       = std::clamp<uint32_t>(degree / 4, 1, kMaxLinks);
-  const auto pool_metric = ip ? DistanceType::InnerProduct : DistanceType::L2Expanded;
+  auto stream                 = raft::resource::get_cuda_stream(res);
+  auto policy                 = raft::resource::get_thrust_policy(res);
+  const uint32_t m            = std::clamp<uint32_t>(degree / 4, 1, kMaxLinks);
+  const auto candidate_metric = ip ? DistanceType::InnerProduct : DistanceType::L2Expanded;
   const bridge_input<T> in{dataset, dataset_on_device, dim, ip, cosine};
   std::vector<uint32_t> sizes;
   try {
@@ -877,32 +897,35 @@ void bridge_host_graph(raft::resources const& res,
                                 d_sizes.view(),
                                 d_flags.view(),
                                 plan.ratio,
-                                kMaxPool / kPoolCoverage,
+                                kMaxCandidates / kCandidateCoverage,
                                 0x2955ull + pass);
       const uint64_t s = sample.h_ids.size();
       if (s < 2) { break; }
       auto d_vectors = gather_vectors(res, in, sample);
 
-      // Candidate pools, pruned in batches; the nearest candidate is the row itself.
-      const uint64_t pool = std::min<uint64_t>(plan.pool + 1, s);
+      // Candidates per sample node, searched and pruned in batches; the nearest candidate is the
+      // row itself.
+      const uint64_t num_candidates = std::min<uint64_t>(plan.num_candidates + 1, s);
       cuvs::neighbors::brute_force::index_params bf_params;
-      bf_params.metric = pool_metric;
+      bf_params.metric = candidate_metric;
       auto bf_index    = cuvs::neighbors::brute_force::build(
         res, bf_params, raft::make_const_mdspan(d_vectors.view()));
       const uint64_t batch = std::clamp<uint64_t>(
-        helpers::kBridgePoolBatchBytes / (pool * (sizeof(int64_t) + sizeof(float))), 1, s);
-      auto d_pool_ids   = raft::make_device_matrix<int64_t, int64_t>(res, batch, pool);
-      auto d_pool_dists = raft::make_device_matrix<float, int64_t>(res, batch, pool);
+        helpers::kBridgeCandidateBatchBytes / (num_candidates * (sizeof(int64_t) + sizeof(float))),
+        1,
+        s);
+      auto d_cand_ids   = raft::make_device_matrix<int64_t, int64_t>(res, batch, num_candidates);
+      auto d_cand_dists = raft::make_device_matrix<float, int64_t>(res, batch, num_candidates);
       auto d_links      = raft::make_device_matrix<uint32_t, int64_t>(res, s, m);
       auto d_link_dists = raft::make_device_matrix<float, int64_t>(res, s, m);
       for (uint64_t lo = 0; lo < s; lo += batch) {
         const uint64_t rows = std::min<uint64_t>(batch, s - lo);
         auto queries        = raft::make_device_matrix_view<const float, int64_t>(
           d_vectors.data_handle() + lo * dim, rows, dim);
-        auto ids =
-          raft::make_device_matrix_view<int64_t, int64_t>(d_pool_ids.data_handle(), rows, pool);
-        auto dists =
-          raft::make_device_matrix_view<float, int64_t>(d_pool_dists.data_handle(), rows, pool);
+        auto ids = raft::make_device_matrix_view<int64_t, int64_t>(
+          d_cand_ids.data_handle(), rows, num_candidates);
+        auto dists = raft::make_device_matrix_view<float, int64_t>(
+          d_cand_dists.data_handle(), rows, num_candidates);
         cuvs::neighbors::brute_force::search(
           res, cuvs::neighbors::brute_force::search_params{}, bf_index, queries, ids, dists);
         prune_kernel<<<static_cast<uint32_t>(rows),
@@ -912,8 +935,8 @@ void bridge_host_graph(raft::resources const& res,
                                        dim,
                                        s,
                                        sample.labels.data_handle(),
-                                       d_pool_ids.data_handle(),
-                                       static_cast<uint32_t>(pool),
+                                       d_cand_ids.data_handle(),
+                                       static_cast<uint32_t>(num_candidates),
                                        lo,
                                        m,
                                        d_links.data_handle(),
@@ -1006,13 +1029,14 @@ void bridge_host_graph(raft::resources const& res,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       RAFT_LOG_INFO(
         "CAGRA graph bridging pass %d: %lu -> %lu weakly connected components; %lu of %lu nodes "
-        "sampled, pool %lu, %llu links written (%llu edges replaced in %llu rows), %.0f ms",
+        "sampled, %lu candidates each, %llu links written (%llu edges replaced in %llu rows), "
+        "%.0f ms",
         pass + 1,
         before,
         sizes.size(),
         s,
         n,
-        pool - 1,
+        num_candidates - 1,
         counters[0],
         counters[1],
         counters[2],
