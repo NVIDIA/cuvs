@@ -12,6 +12,8 @@ public abstract class CuVSServiceProvider
 
 Service-provider class for `CuVSProvider`.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSServiceProvider.java:16`_
+
 ## Public and Protected Members
 
 ### get
@@ -32,6 +34,4 @@ Initialize and return an `CuVSProvider` provided by this provider.
 
 the CuVSProvider provided by this provider
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSServiceProvider.java:22`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSServiceProvider.java:16`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSServiceProvider.java:23`_
