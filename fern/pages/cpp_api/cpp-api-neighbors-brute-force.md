@@ -135,7 +135,7 @@ cuvs::distance::DistanceType metric,
 DistT metric_arg = 0.0);
 ```
 
-This class stores a non-owning reference to the dataset and norms. Having precomputed norms gives us a performance advantage at query time.
+This class stores a non-owning reference to the dataset and norms. Having precomputed norms gives us a performance advantage at query time. The caller must keep the borrowed buffers alive until all uses of this index complete. If the norms are borrowed from another index, updating that owner invalidates its old norms views. Complete searches using this index before updating the owner, then rebuild this index or refresh its dataset and norms with update_dataset() before further use.
 
 **Parameters**
 
@@ -191,7 +191,7 @@ cuvs::distance::DistanceType metric,
 DistT metric_arg = 0.0);
 ```
 
-This class stores a non-owning reference to the dataset and norms, with the dataset being supplied on device in a col_major format
+This class stores a non-owning reference to the dataset and norms, with the dataset being supplied on device in a col_major format. The caller must keep the borrowed norms alive until all uses of this index complete. If the norms are borrowed from another index, updating that owner invalidates its old norms views. Complete searches using this index before updating the owner, then rebuild this index or refresh its dataset and norms with update_dataset() before further use.
 
 **Parameters**
 
@@ -217,7 +217,11 @@ void update_dataset(raft::resources const& res,
 raft::device_matrix_view<const T, int64_t, raft::row_major> dataset);
 ```
 
-Cached norms are recomputed for distance metrics that use them. The index stores a non-owning view; the caller must keep the dataset alive.
+Cached norms are recomputed for distance metrics that use them. The index stores a non-owning view. The caller must keep the dataset alive.
+
+Updating invalidates views of the previous index-owned norms, even if the dataset storage stays the same. Reacquire norms() after the update if has_norms() is true. Rebuild or refresh any other index borrowing the old norms before using it again.
+
+Before calling, the caller must ensure all queued work using the previous dataset or norms has completed, including work on other CUDA streams and work using borrowed views. The caller must serialize host access to this index during the update and order subsequent GPU work after the update work on the CUDA stream supplied by res, using stream synchronization or explicit dependencies when accessing the index from another stream.
 
 **Parameters**
 
@@ -241,7 +245,9 @@ raft::host_matrix_view<const T, int64_t, raft::row_major> dataset);
 
 Cached norms are recomputed for distance metrics that use them.
 
-We create a copy of the dataset on the device. The index manages the lifetime of this copy.
+We create a copy of the dataset on the device. The index manages the lifetime of this copy. Updating invalidates views of the previous index-owned dataset and norms. Reacquire norms() after the update if has_norms() is true. Rebuild or refresh any other index borrowing the old buffers before using it again.
+
+Before calling, the caller must ensure all queued work using the previous dataset or norms has completed, including work on other CUDA streams and work using borrowed views. The caller must serialize host access to this index during the update and order subsequent GPU work after the update work on the CUDA stream supplied by res, using stream synchronization or explicit dependencies when accessing the index from another stream.
 
 **Parameters**
 
@@ -322,11 +328,13 @@ raft::device_matrix_view<const T, int64_t, raft::row_major> dataset() const noex
 <a id="neighbors-brute-force-index-norms"></a>
 ### neighbors::brute_force::index::norms
 
-Dataset norms
+Dataset norms.
 
 ```cpp
 raft::device_vector_view<const DistT, int64_t, raft::row_major> norms() const;
 ```
+
+Returns a non-owning view. Updating this index invalidates views of its previous owned norms. Complete all work using such views before updating, then reacquire norms() if has_norms() is true. An index borrowing these norms must be rebuilt or refreshed before further use. When these norms are borrowed, the caller must also preserve the backing buffer's lifetime.
 
 **Returns**
 
