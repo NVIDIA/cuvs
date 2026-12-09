@@ -7,7 +7,7 @@
 #include "../../src/preprocessing/quantize/detail/bbq_distance.cuh"
 #include "ann_nn_descent.cuh"
 
-#include <cuvs/preprocessing/quantize/bbq.hpp>
+#include <cuvs/core/dataset/bbq.hpp>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
@@ -29,8 +29,8 @@
 namespace cuvs::neighbors::nn_descent {
 
 using cuvs::preprocessing::quantize::bbq::get_bit_width;
-using cuvs::preprocessing::quantize::bbq::detail::make_device_bbq_dataset;
 using cuvs::preprocessing::quantize::bbq::detail::quantize_to_device;
+using cuvs::preprocessing::quantize::bbq::detail::validate_layout_pair;
 
 struct AnnNNDescentBbqInputs : AnnNNDescentInputs {
   cuvs::preprocessing::quantize::bbq::bbq_code_layout layout;
@@ -53,17 +53,22 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnNNDescentBbqInput
 inline auto reference_edge_distances(
   raft::resources const& handle,
   const AnnNNDescentBbqInputs& ps,
-  cuvs::neighbors::device_bbq_dataset_view<float, int64_t> dataset,
+  cuvs::neighbors::device_bbq_dataset_view<float, int64_t> document,
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> query_view,
   const std::vector<uint32_t>& ids_host) -> std::vector<float>
 {
   // Evaluate each edge in its returned direction. In an asymmetric index
   // the same two rows have different scores when document and query swap.
-  auto queries_size = ids_host.size();
-  auto stream       = raft::resource::get_cuda_stream(handle);
-  auto doc          = dataset.get_quantizer(ps.second_dataset_layout.value_or(ps.layout));
-  auto query        = dataset.get_quantizer(ps.layout);
-  auto ids          = raft::make_device_vector<uint32_t>(handle, queries_size);
-  auto ref          = raft::make_device_vector<float>(handle, queries_size);
+  auto queries_size  = ids_host.size();
+  auto stream        = raft::resource::get_cuda_stream(handle);
+  auto query_dataset = query_view.value_or(document);
+  auto quantizer     = document.manifest_view();
+  auto doc_layout    = quantizer.layout;
+  auto query_layout  = query_dataset.manifest_view().layout;
+  auto doc           = document.data_view();
+  auto query         = query_dataset.data_view();
+  auto ids           = raft::make_device_vector<uint32_t>(handle, queries_size);
+  auto ref           = raft::make_device_vector<float>(handle, queries_size);
   raft::copy(ids.data_handle(), ids_host.data(), queries_size, stream);
   auto* neighbors = ids.data_handle();
   auto metric     = ps.metric;
@@ -73,15 +78,16 @@ inline auto reference_edge_distances(
     int row       = pos / degree;
     int col       = neighbors[pos];
     auto raw      = bbq::code_inner_product(&doc.codes(row, 0),
-                                       doc.layout,
+                                       doc_layout,
                                        &query.codes(col, 0),
-                                       query.layout,
+                                       query_layout,
                                        bbq::get_encoded_row_length(doc));
     float score   = bbq::bbq_calculate_metric(raw,
                                             bbq::get_dequant_factors(doc, row),
                                             bbq::get_dequant_factors(query, col),
                                             doc,
                                             query,
+                                            quantizer,
                                             metric,
                                             raft::identity_op{},
                                             row,
@@ -153,14 +159,18 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
       raft::update_host(host_data.data(), database.data_handle(), host_data.size(), stream_);
       raft::resource::sync_stream(handle_);
 
-      auto owning_dataset = quantize_to_device(handle_,
-                                               host_data.data(),
-                                               ps.n_rows,
-                                               ps.dim,
-                                               ps.metric,
-                                               ps.layout,
-                                               ps.second_dataset_layout.value_or(ps.layout));
-      auto dataset        = owning_dataset.view();
+      // The second layout, when set, is the coarser document side; `layout` is then the query.
+      const auto document_layout = ps.second_dataset_layout.value_or(ps.layout);
+      validate_layout_pair(ps.layout, document_layout);
+      const auto document = quantize_to_device(
+        handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, document_layout);
+      std::optional<cuvs::neighbors::device_bbq_dataset<float, int64_t>> query;
+      if (ps.second_dataset_layout.has_value()) {
+        query =
+          quantize_to_device(handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, ps.layout);
+      }
+      std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> query_view;
+      if (query.has_value()) { query_view = query->view(); }
       nn_descent::index_params index_params;
       index_params.metric                    = ps.metric;
       index_params.graph_degree              = ps.graph_degree;
@@ -168,7 +178,7 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
       index_params.max_iterations            = 100;
       index_params.return_distances          = true;
 
-      auto index = nn_descent::build(handle_, index_params, dataset);
+      auto index = nn_descent::build(handle_, index_params, document.view(), query_view);
 
       raft::copy(indices_NNDescent.data(), index.graph().data_handle(), queries_size, stream_);
       ASSERT_TRUE(index.distances().has_value());
@@ -176,7 +186,8 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
         distances_NNDescent.data(), index.distances().value().data_handle(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
 
-      auto expected = reference_edge_distances(handle_, ps, dataset, indices_NNDescent);
+      auto expected =
+        reference_edge_distances(handle_, ps, document.view(), query_view, indices_NNDescent);
       for (size_t i = 0; i < queries_size; ++i) {
         ASSERT_NEAR(expected[i], distances_NNDescent[i], 1e-4f * (1.0f + std::abs(expected[i])));
       }
