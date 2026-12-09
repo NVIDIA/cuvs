@@ -821,9 +821,9 @@ void predict(const raft::resources& handle,
                "Number of features in dataset and IVF index are different");
   if (n_rows == 0) { return; }
 
-  // The assigner loads rows 16 bytes at a time. Float data that is 16-byte aligned is used in place;
-  // anything else (another type, or a float view that starts mid-allocation) goes through aligned
-  // staging chunks.
+  // The assigner loads rows 16 bytes at a time. Float data that is 16-byte aligned is used in
+  // place; anything else (another type, or a float view that starts mid-allocation) goes through
+  // aligned staging chunks.
   if constexpr (std::is_same_v<T, float>) {
     if (reinterpret_cast<uintptr_t>(dataset) % 16 == 0) {
       ivf_assign::assign(
