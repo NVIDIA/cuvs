@@ -6,12 +6,9 @@
 
 #include "../common/ann_types.hpp"
 #include "../common/util.hpp"
+#include "../cuvs/cuvs_ann_bench_utils.h"
 #include <cuvs/neighbors/refine.hpp>
 
-// Faiss classes partially override overloaded virtual functions, triggering
-// NVCC warning 611 which -Werror=all-warnings promotes to an error.
-#pragma nv_diagnostic push
-#pragma nv_diag_suppress 611
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexIVFFlat.h>
@@ -27,7 +24,6 @@
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/impl/ScalarQuantizer.h>
 #include <faiss/index_io.h>
-#pragma nv_diagnostic pop
 #include <omp.h>
 
 #include <raft/core/device_mdarray.hpp>
