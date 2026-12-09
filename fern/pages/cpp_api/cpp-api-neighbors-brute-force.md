@@ -217,6 +217,8 @@ void update_dataset(raft::resources const& res,
 raft::device_matrix_view<const T, int64_t, raft::row_major> dataset);
 ```
 
+Cached norms are recomputed for distance metrics that use them. The index stores a non-owning view; the caller must keep the dataset alive.
+
 **Parameters**
 
 | Name | Direction | Type | Description |
@@ -236,6 +238,8 @@ Replace the dataset with a new dataset.
 void update_dataset(raft::resources const& res,
 raft::host_matrix_view<const T, int64_t, raft::row_major> dataset);
 ```
+
+Cached norms are recomputed for distance metrics that use them.
 
 We create a copy of the dataset on the device. The index manages the lifetime of this copy.
 
