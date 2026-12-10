@@ -46,7 +46,7 @@ namespace {
 
 struct pool_installation {
   bool active{true};
-  std::optional<raft::mr::device_resource> previous_resource;
+  std::optional<cuda::mr::any_device_resource> previous_resource;
 };
 
 using pool_installation_list = std::list<pool_installation>;
