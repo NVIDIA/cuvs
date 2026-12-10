@@ -4,10 +4,10 @@
  */
 
 #include "../../neighbors/detail/ann_utils.cuh"
+#include "../detail/rotation/rotator.cuh"
 #include "./detail/rabitq/pipeline.cuh"
 #include "./detail/rabitq/quantize.cuh"
 #include "./detail/rabitq/rescale_search.cuh"
-#include "./detail/rabitq/rotator.cuh"
 
 #include <cuvs/preprocessing/quantize/rabitq.hpp>
 
@@ -18,8 +18,6 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
-
-#include <rmm/device_uvector.hpp>
 
 #include <cuda_runtime.h>
 
@@ -48,23 +46,13 @@ void check_params(params const& p)
 
 void check_rotator(rabitq::rotator<float> const& rot)
 {
-  RAFT_EXPECTS(rot.padded_dim > 0,
-               "rabitq: rotator is not initialized (padded_dim == 0); use make_rotator()");
-  RAFT_EXPECTS(rot.padded_dim % 32 == 0, "rabitq: rotator.padded_dim must be a multiple of 32");
-  if (rot.kind == rotator_kind::matmul) {
-    RAFT_EXPECTS(rot.rotation_matrix.extent(0) == rot.padded_dim &&
-                   rot.rotation_matrix.extent(1) == rot.padded_dim,
-                 "rabitq: rotator.rotation_matrix must be padded_dim x padded_dim");
-  } else {
-    RAFT_EXPECTS(rot.flip_bits.extent(0) == detail::flip_bytes(rot.padded_dim),
-                 "rabitq: rotator.flip_bits must hold flip_bytes(padded_dim) bytes");
-  }
+  rotation::detail::check_rotator(rot.view());
 }
 
 void check_encoder(rabitq::encoder const& q)
 {
   RAFT_EXPECTS(q.dim > 0, "rabitq: encoder is not initialized (dim == 0); use make_encoder()");
-  RAFT_EXPECTS(q.padded_dim == detail::padded_dim(q.dim),
+  RAFT_EXPECTS(q.padded_dim == rotation::detail::padded_dim(q.dim),
                "rabitq: encoder.padded_dim is inconsistent with encoder.dim");
   check_params(q.params_quantizer);
 }
@@ -117,17 +105,13 @@ void check_factors(int64_t n_rows,
 /**
  * Calculate the number of rows per internal transform() batch.
  *
- * Every stage after the input read (pad, rotate, centroid subtraction, quantize)
- * sweeps the batch's `batch x padded_dim` residual scratch, so a batch whose
- * scratch fits in ~3/8 of the L2 cache keeps those passes in L2 instead of DRAM:
- * 1.1-1.7x faster than one unbatched call for fht_kac on an RTX PRO 6000 (128 MB
- * L2). Below 2K rows the fixed per-batch cost outweighs that, and beyond 64K rows
- * (32K for a narrow matmul) nothing more is gained. A matmul rotator wider than
- * 256 is GEMM-bound instead and runs best on large batches. As in
- * IVF-PQ's extend, the batch is then halved until its scratch fits the free
- * workspace, here half of it: the rest covers the smaller temporaries (rotated
- * centroid, padding) and fragmentation. Host input adds `staging_row_bytes` per
- * row for the buffers its rows are copied into.
+ * Rotation, centroid subtraction and quantization sweep the batch's
+ * `batch x padded_dim` residual scratch. Keeping it within a fraction of L2
+ * lets these stages reuse cached data. Small batches incur more launch overhead;
+ * wider matmul rotations are GEMM-bound and benefit from larger batches.
+ * As in IVF-PQ's extend, halve the batch until its scratch fits within half
+ * the free workspace, leaving room for the rotated centroid and fragmentation.
+ * Host input adds `staging_row_bytes` per row for the input staging buffers.
  */
 [[nodiscard]] auto get_transform_batch_size(raft::resources const& res,
                                             rabitq::encoder const& q,
@@ -153,10 +137,8 @@ void check_factors(int64_t n_rows,
       batch *= 2;
     }
   }
-  // matmul pads into a second batch x padded_dim temporary (pad_and_rotate).
-  const size_t row_bytes =
-    row_floats * sizeof(float) * (matmul && q.dim != q.padded_dim ? 2 : 1) + staging_row_bytes;
-  const size_t budget = raft::resource::get_workspace_free_bytes(res) / 2;
+  const size_t row_bytes = row_floats * sizeof(float) + staging_row_bytes;
+  const size_t budget    = raft::resource::get_workspace_free_bytes(res) / 2;
   while (batch > kMinWorkspaceRows && static_cast<size_t>(batch) * row_bytes > budget) {
     batch /= 2;
   }
@@ -248,14 +230,13 @@ void transform_impl(raft::resources const& res,
   }
   if (n_rows == 0) { return; }
 
-  auto stream    = raft::resource::get_cuda_stream(res);
   auto workspace = raft::resource::get_workspace_resource_ref(res);
   const int64_t batch =
     get_transform_batch_size(res, q, rot, n_rows, staging_row_bytes<Accessor>(res, q.dim));
-  rmm::device_uvector<float> residuals(
-    static_cast<size_t>(batch) * static_cast<size_t>(q.padded_dim), stream, workspace);
-  rmm::device_uvector<float> rotated_centroid(
-    centroid.has_value() ? static_cast<size_t>(q.padded_dim) : 0, stream, workspace);
+  auto residuals = raft::make_device_mdarray<float, int64_t>(
+    res, workspace, raft::make_extents<int64_t>(batch, q.padded_dim));
+  auto rotated_centroid = raft::make_device_mdarray<float, int64_t>(
+    res, workspace, raft::make_extents<int64_t>(centroid.has_value() ? q.padded_dim : 0));
 
   // Rows are quantized independently, so batching only bounds the scratch.
   for_each_batch(res, dataset, batch, [&](const float* rows, int64_t r0, int64_t n) {
@@ -264,8 +245,7 @@ void transform_impl(raft::resources const& res,
       raft::make_device_matrix_view<const float, int64_t>(rows, n, q.dim),
       rot.view(),
       centroid,
-      raft::make_device_vector_view<float, int64_t>(rotated_centroid.data(),
-                                                    static_cast<int64_t>(rotated_centroid.size())),
+      rotated_centroid.view(),
       static_cast<size_t>(q.params_quantizer.ex_bits),
       q.const_scaling_factor,
       q.params_quantizer.use_fast,
@@ -273,7 +253,7 @@ void transform_impl(raft::resources const& res,
         codes.data_handle() + r0 * q.padded_dim, n, q.padded_dim),
       raft::make_device_vector_view<float, int64_t>(delta.data_handle() + r0, n),
       raft::make_device_vector_view<float, int64_t>(vl.data_handle() + r0, n),
-      raft::make_device_matrix_view<float, int64_t>(residuals.data(), n, q.padded_dim),
+      raft::make_device_matrix_view<float, int64_t>(residuals.data_handle(), n, q.padded_dim),
       static_cast<int>(q.params_quantizer.delta_mode),
       static_cast<int>(q.params_quantizer.coarse_samples),
       static_cast<int>(q.params_quantizer.fine_samples));
@@ -301,15 +281,15 @@ void transform_full_impl(raft::resources const& res,
   }
   if (n_rows == 0) { return; }
 
-  auto stream    = raft::resource::get_cuda_stream(res);
   auto workspace = raft::resource::get_workspace_resource_ref(res);
   const int64_t batch =
     get_transform_batch_size(res, q, rot, n_rows, staging_row_bytes<Accessor>(res, q.dim));
-  rmm::device_uvector<float> residuals(
-    static_cast<size_t>(batch) * static_cast<size_t>(q.padded_dim), stream, workspace);
+  auto residuals = raft::make_device_mdarray<float, int64_t>(
+    res, workspace, raft::make_extents<int64_t>(batch, q.padded_dim));
   // The full-factor formula always reads the rotated centroid; the detail layer
   // zero-fills this buffer when no centroid is given.
-  rmm::device_uvector<float> rotated_centroid(static_cast<size_t>(q.padded_dim), stream, workspace);
+  auto rotated_centroid = raft::make_device_mdarray<float, int64_t>(
+    res, workspace, raft::make_extents<int64_t>(q.padded_dim));
 
   // Rows are quantized independently, so batching only bounds the scratch.
   for_each_batch(res, dataset, batch, [&](const float* rows, int64_t r0, int64_t n) {
@@ -318,7 +298,7 @@ void transform_full_impl(raft::resources const& res,
       raft::make_device_matrix_view<const float, int64_t>(rows, n, q.dim),
       rot.view(),
       centroid,
-      raft::make_device_vector_view<float, int64_t>(rotated_centroid.data(), q.padded_dim),
+      rotated_centroid.view(),
       static_cast<size_t>(q.params_quantizer.ex_bits),
       q.const_scaling_factor,
       q.params_quantizer.use_fast,
@@ -326,7 +306,7 @@ void transform_full_impl(raft::resources const& res,
         codes.data_handle() + r0 * q.padded_dim, n, q.padded_dim),
       raft::make_device_matrix_view<float, int64_t>(
         factors.data_handle() + r0 * kNumFactors, n, kNumFactors),
-      raft::make_device_matrix_view<float, int64_t>(residuals.data(), n, q.padded_dim),
+      raft::make_device_matrix_view<float, int64_t>(residuals.data_handle(), n, q.padded_dim),
       static_cast<int>(q.params_quantizer.coarse_samples),
       static_cast<int>(q.params_quantizer.fine_samples));
   });
@@ -389,15 +369,17 @@ void transform_residuals_full_impl(
   auto stream    = raft::resource::get_cuda_stream(res);
   auto workspace = raft::resource::get_workspace_resource_ref(res);
   // The kernel always reads a centroid; stand in with zeros when there is none.
-  rmm::device_uvector<float> zero_centroid(
-    rotated_centroid.has_value() ? 0 : static_cast<size_t>(q.padded_dim), stream, workspace);
+  auto zero_centroid = raft::make_device_mdarray<float, int64_t>(
+    res, workspace, raft::make_extents<int64_t>(rotated_centroid.has_value() ? 0 : q.padded_dim));
   const float* d_centroid = nullptr;
   if (rotated_centroid.has_value()) {
     d_centroid = rotated_centroid->data_handle();
   } else {
-    RAFT_CUDA_TRY(cudaMemsetAsync(
-      zero_centroid.data(), 0, static_cast<size_t>(q.padded_dim) * sizeof(float), stream.get()));
-    d_centroid = zero_centroid.data();
+    RAFT_CUDA_TRY(cudaMemsetAsync(zero_centroid.data_handle(),
+                                  0,
+                                  static_cast<size_t>(q.padded_dim) * sizeof(float),
+                                  stream.get()));
+    d_centroid = zero_centroid.data_handle();
   }
 
   detail::quantize_full_on_residuals(
@@ -418,24 +400,8 @@ void transform_residuals_full_impl(
 template <typename T>
 auto make_rotator(raft::resources const& res, params const& params, int64_t dim) -> rotator<T>
 {
-  RAFT_EXPECTS(dim > 0, "rabitq::make_rotator: dim must be positive");
   check_params(params);
-
-  rotator<T> rot{res};
-  rot.kind       = params.rotator;
-  rot.padded_dim = detail::padded_dim(dim);
-
-  auto stream = raft::resource::get_cuda_stream(res);
-  if (rot.kind == rotator_kind::matmul) {
-    rot.rotation_matrix =
-      raft::make_device_matrix<T, int64_t, raft::row_major>(res, rot.padded_dim, rot.padded_dim);
-    detail::init_state_matmul(res, params.seed, rot.rotation_matrix.view());
-  } else {
-    rot.flip_bits =
-      raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(rot.padded_dim));
-    detail::init_state_fht_kac(stream.get(), params.seed, rot.flip_bits.view());
-  }
-  return rot;
+  return rotation::make_rotator(res, dim, params.rotator, params.seed);
 }
 
 template CUVS_EXPORT auto make_rotator<float>(raft::resources const&, params const&, int64_t)
@@ -452,7 +418,7 @@ encoder make_encoder(raft::resources const& res, params const& params, int64_t d
   encoder q;
   q.params_quantizer = params;
   q.dim              = dim;
-  q.padded_dim       = detail::padded_dim(dim);
+  q.padded_dim       = rotation::detail::padded_dim(dim);
   // RaBitQ is data-oblivious: the only thing to "learn" is the shared scaling
   // factor of the fast path, and it is estimated from random probe vectors.
   if (params.use_fast) {
@@ -484,18 +450,7 @@ void rotate(raft::resources const& res,
             raft::device_matrix_view<const float, int64_t, raft::row_major> in,
             raft::device_matrix_view<float, int64_t, raft::row_major> out)
 {
-  check_rotator(rotator);
-  const int64_t n_rows = in.extent(0);
-  check_rows(n_rows);
-  RAFT_EXPECTS(out.extent(0) == n_rows, "rabitq::rotate: in and out must have the same row count");
-  RAFT_EXPECTS(in.extent(1) == rotator.padded_dim && out.extent(1) == rotator.padded_dim,
-               "rabitq::rotate: in and out must be n_rows x rotator.padded_dim (pad the rows "
-               "yourself; rotate() does not pad)");
-  auto view = rotator.view();
-  RAFT_EXPECTS(in.data_handle() != out.data_handle() || detail::supports_inplace_rotate(view),
-               "rabitq::rotate: in-place rotation is only supported by rotator_kind::fht_kac");
-  if (n_rows == 0) { return; }
-  detail::rotate(res, view, in, out);
+  rotation::rotate(res, rotator.view(), in, out);
 }
 
 void transform(raft::resources const& res,
