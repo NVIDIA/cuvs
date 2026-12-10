@@ -43,7 +43,8 @@ struct CagraSingleCtaSearchPlanner
   void add_search_kernel_fragment(bool topk_by_bitonic_sort,
                                   bool bitonic_sort_and_merge_multi_warps,
                                   bool persistent,
-                                  single_cta_tune tune = single_cta_tune::sm70)
+                                  single_cta_tune tune = single_cta_tune::sm70,
+                                  bool early_exit      = false)
   {
     auto add = [&]<bool Bitonic, bool MultiWarps>() {
       if (persistent) {
@@ -55,14 +56,15 @@ struct CagraSingleCtaSearchPlanner
                                                                             MultiWarps>>();
         return;
       }
-      dispatch_search_tune(tune, [&]<typename TuneTag>() {
+      dispatch_search_tune(tune, early_exit, [&]<typename TuneTag, bool EarlyExit>() {
         this->template add_static_fragment<fragment_tag_search_single_cta<DataTag,
                                                                           SourceIndexTag,
                                                                           IndexTag,
                                                                           DistanceTag,
                                                                           Bitonic,
                                                                           MultiWarps,
-                                                                          TuneTag>>();
+                                                                          TuneTag,
+                                                                          EarlyExit>>();
       });
     };
     if (topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
@@ -77,15 +79,24 @@ struct CagraSingleCtaSearchPlanner
   }
 
  private:
-  /// Search fragments come in sm70 and sm100 tunings.
+  /// Search fragments come in sm70 and sm100 tunings; early-exit variants for float only.
   template <typename Lambda>
-  static void dispatch_search_tune(single_cta_tune tune, Lambda&& l)
+  static void dispatch_search_tune(single_cta_tune tune, bool early_exit, Lambda&& l)
   {
-    if (tune == single_cta_tune::sm100) {
-      std::forward<Lambda>(l).template operator()<tag_tune_sm100>();
-    } else {
-      std::forward<Lambda>(l).template operator()<tag_tune_sm70>();
+    auto with_tune = [&]<bool EarlyExit>() {
+      if (tune == single_cta_tune::sm100) {
+        std::forward<Lambda>(l).template operator()<tag_tune_sm100, EarlyExit>();
+      } else {
+        std::forward<Lambda>(l).template operator()<tag_tune_sm70, EarlyExit>();
+      }
+    };
+    if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_f>) {
+      if (early_exit) {
+        with_tune.template operator()<true>();
+        return;
+      }
     }
+    with_tune.template operator()<false>();
   }
 };
 

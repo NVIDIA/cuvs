@@ -785,16 +785,28 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
   }
 };
 
-template <typename DataT>
-single_cta_tuning select_single_cta_tuning(uint32_t dim, const DataT* queries_ptr)
+template <typename DataT, typename IndexT, typename DistanceT>
+single_cta_tuning select_single_cta_tuning(
+  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+  const DataT* queries_ptr,
+  size_t itopk_size)
 {
   const auto tune = single_cta_tune_for_compute_capability(raft::getComputeCapability().first);
   single_cta_tuning tuning{.search = tune, .distance = tune};
   // cp.async.bulk copies whole 16 B query rows.
   using align16 = raft::Pow2<size_t{16}>;
-  if (!align16::isAligned(queries_ptr) || !align16::isAligned(dim * sizeof(DataT))) {
+  if (!kSingleCtaTunedDistance || !align16::isAligned(queries_ptr) ||
+      !align16::isAligned(dataset_desc.dim * sizeof(DataT))) {
     tuning.distance = single_cta_tune::sm70;
   }
+  // Squared L2 partial distances only grow. Pays at itopk <= 128 on 9.x, <= 256 on 10.0+.
+  const bool squared_l2  = dataset_desc.metric == cuvs::distance::DistanceType::L2Expanded ||
+                           dataset_desc.metric == cuvs::distance::DistanceType::L2Unexpanded;
+  const size_t max_itopk = tuning.distance == single_cta_tune::sm100  ? 256
+                           : tuning.distance == single_cta_tune::sm90 ? 128
+                                                                      : 0;
+  tuning.early_exit =
+    std::is_same_v<DataT, float> && !dataset_desc.is_vpq && squared_l2 && itopk_size <= max_itopk;
   return tuning;
 }
 
@@ -922,7 +934,7 @@ void select_and_run(
       ->launch(topk_indices_ptr, topk_distances_ptr, queries_ptr, num_queries, topk);
     return;
   } else {
-    const auto tuning = select_single_cta_tuning(dataset_desc.dim, queries_ptr);
+    const auto tuning = select_single_cta_tuning(dataset_desc, queries_ptr, ps.itopk_size);
     std::shared_ptr<rtcx::algorithm_launcher> launcher =
       make_cagra_single_cta_jit_launcher<DataT,
                                          IndexT,

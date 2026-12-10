@@ -76,8 +76,11 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
                                                  dataset_desc.dataset_block_dim,
                                                  tuning.distance);
   }
-  planner.add_search_kernel_fragment(
-    topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps, persistent, tuning.search);
+  planner.add_search_kernel_fragment(topk_by_bitonic_sort,
+                                     bitonic_sort_and_merge_multi_warps,
+                                     persistent,
+                                     tuning.search,
+                                     tuning.early_exit);
   planner.add_sample_filter_device_function(std::move(sample_filter_udf_fragment));
   return planner.get_launcher();
 }

@@ -28,6 +28,7 @@ inline constexpr bool kSingleCtaTunedDistance = CUDART_VERSION >= 13040;
 struct single_cta_tuning {
   single_cta_tune search   = single_cta_tune::sm70;
   single_cta_tune distance = single_cta_tune::sm70;  ///< setup_workspace + compute_distance
+  bool early_exit          = false;
 };
 
 /// Search steps enabled by a fragment's tuning.
@@ -45,6 +46,8 @@ struct single_cta_features {
   static constexpr bool kPlainLoads = kSm100 && kFloat;
   /// Pack the unvisited children before the distance loop so teams share real rows evenly.
   static constexpr bool kCompact = kSm100;
+  /// compute_distance_early_exit stops after a block pass once over the threshold.
+  static constexpr bool kEarlyExit = kTuned && kFloat;
 };
 
 }  // namespace cuvs::neighbors::cagra::detail

@@ -37,6 +37,16 @@ compute_distance(const typename dataset_descriptor_base_t<DataT, IndexT, Distanc
                  bool valid,
                  uint32_t team_size_bits);
 
+/// compute_distance that may return the upper bound once the distance exceeds `threshold`; only
+/// the tuned distance fragments stop early.
+template <typename DataT, typename IndexT, typename DistanceT>
+extern __device__ DistanceT compute_distance_early_exit(
+  const typename dataset_descriptor_base_t<DataT, IndexT, DistanceT>::args_t args,
+  IndexT dataset_index,
+  bool valid,
+  uint32_t team_size_bits,
+  DistanceT threshold);
+
 /// Prefetch hint for a row computed soon; a no-op unless the distance fragment is tuned.
 template <typename DataT, typename IndexT, typename DistanceT>
 extern __device__ void prefetch_dataset_row(

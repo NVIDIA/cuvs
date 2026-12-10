@@ -15,6 +15,7 @@
 #include "../compute_distance_vpq.hpp"
 #include "../device_memory_ops.hpp"
 
+#include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/warp_primitives.cuh>
 #include <type_traits>
@@ -30,11 +31,28 @@ RAFT_DEVICE_INLINE_FUNCTION auto dynamic_smem_ptr(uint32_t addr) -> const T*
                                     (addr - uint32_t(__cvta_generic_to_shared(dynamic_smem))));
 }
 
-template <typename DescriptorT, typename TuneTag = tag_tune_sm70>
+/// team_sum for when other teams of the warp may be inactive.
+template <uint32_t TeamSize, typename T>
+RAFT_DEVICE_INLINE_FUNCTION auto active_team_sum(T x) -> T
+{
+  const auto team_lane = (threadIdx.x % raft::WarpSize) / TeamSize * TeamSize;
+  const auto mask      = (0xffffffffu >> (raft::WarpSize - TeamSize)) << team_lane;
+#pragma unroll
+  for (uint32_t offset = TeamSize / 2; offset > 0; offset /= 2) {
+    x += raft::shfl_xor(x, offset, TeamSize, mask);
+  }
+  return x;
+}
+
+/// `EarlyExit`: after each block pass but the last (run by all team lanes), give up once the partial
+/// distance exceeds `threshold`; the team then sums to the upper bound.
+template <typename DescriptorT, typename TuneTag = tag_tune_sm70, bool EarlyExit = false>
 RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   const typename DescriptorT::DATA_T* __restrict__ dataset_ptr,
   uint32_t dim,
-  uint32_t query_smem_ptr) -> typename DescriptorT::DISTANCE_T
+  uint32_t query_smem_ptr,
+  typename DescriptorT::DISTANCE_T threshold =
+    raft::upper_bound<typename DescriptorT::DISTANCE_T>()) -> typename DescriptorT::DISTANCE_T
 {
   using DATA_T                    = typename DescriptorT::DATA_T;
   using DISTANCE_T                = typename DescriptorT::DISTANCE_T;
@@ -95,19 +113,29 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
         }
       }
     }
+    if constexpr (EarlyExit) {
+      const uint32_t lane     = threadIdx.x % kTeamSize;
+      const uint32_t pass_end = elem_offset - lane * vlen + kDatasetBlockDim;
+      if (pass_end < dim && active_team_sum<kTeamSize>(r) > threshold) {
+        return lane == 0 ? raft::upper_bound<DISTANCE_T>() : DISTANCE_T{0};
+      }
+    }
   }
   return r;
 }
 
-template <typename DescriptorT, typename TuneTag = tag_tune_sm70>
+template <typename DescriptorT, typename TuneTag = tag_tune_sm70, bool EarlyExit = false>
 _RAFT_DEVICE __noinline__ auto compute_distance_standard_impl(
-  const typename DescriptorT::args_t args, const typename DescriptorT::INDEX_T dataset_index) ->
-  typename DescriptorT::DISTANCE_T
+  const typename DescriptorT::args_t args,
+  const typename DescriptorT::INDEX_T dataset_index,
+  typename DescriptorT::DISTANCE_T threshold =
+    raft::upper_bound<typename DescriptorT::DISTANCE_T>()) -> typename DescriptorT::DISTANCE_T
 {
-  auto distance = compute_distance_standard_worker_impl<DescriptorT, TuneTag>(
+  auto distance = compute_distance_standard_worker_impl<DescriptorT, TuneTag, EarlyExit>(
     DescriptorT::ptr(args) + (static_cast<std::uint64_t>(DescriptorT::ld(args)) * dataset_index),
     args.dim,
-    args.smem_ws_ptr);
+    args.smem_ws_ptr,
+    threshold);
 
   distance =
     apply_normalization_standard<DescriptorT::kTeamSize,
@@ -405,6 +433,42 @@ __device__ DistanceT compute_distance_impl(
                   "compute_distance_impl: unsupported PQ_BITS/PQ_LEN/CodebookT/QueryT for CAGRA "
                   "JIT descriptor");
     return DistanceT{};
+  }
+}
+
+template <uint32_t TeamSize,
+          uint32_t DatasetBlockDim,
+          uint32_t PQ_BITS,
+          uint32_t PQ_LEN,
+          typename CodebookT,
+          typename DataT,
+          typename IndexT,
+          typename DistanceT,
+          typename QueryT,
+          cuvs::neighbors::cagra::internal_dtype SmemDType,
+          typename TuneTag>
+__device__ DistanceT compute_distance_early_exit_impl(
+  const typename dataset_descriptor_base_t<DataT, IndexT, DistanceT>::args_t args,
+  IndexT dataset_index,
+  DistanceT threshold)
+{
+  if constexpr (PQ_BITS == 0 && PQ_LEN == 0 && std::is_same_v<CodebookT, void> &&
+                single_cta_features<TuneTag, DataT>::kEarlyExit) {
+    using desc_t =
+      standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
+    return compute_distance_standard_impl<desc_t, TuneTag, true>(args, dataset_index, threshold);
+  } else {
+    return compute_distance_impl<TeamSize,
+                                 DatasetBlockDim,
+                                 PQ_BITS,
+                                 PQ_LEN,
+                                 CodebookT,
+                                 DataT,
+                                 IndexT,
+                                 DistanceT,
+                                 QueryT,
+                                 SmemDType,
+                                 TuneTag>(args, dataset_index);
   }
 }
 

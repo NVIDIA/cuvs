@@ -46,7 +46,8 @@ using cuvs::neighbors::detail::sample_filter;
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_random_nodes_jit;
 
 // device::compute_distance_to_child_nodes_jit for single-CTA, with the TuneTag features.
-template <typename TuneTag, typename IndexT, typename DistanceT, typename DataT>
+// EarlyExit: stop a child once its partial distance exceeds prune_threshold.
+template <typename TuneTag, bool EarlyExit, typename IndexT, typename DistanceT, typename DataT>
 RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
   IndexT* __restrict__ result_child_indices_ptr,
   DistanceT* __restrict__ result_child_distances_ptr,
@@ -57,7 +58,8 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
   const uint32_t visited_hash_bitlen,
   const IndexT* __restrict__ parent_indices,
   const IndexT* __restrict__ internal_topk_list,
-  const uint32_t search_width)
+  const uint32_t search_width,
+  const DistanceT prune_threshold)
 {
   using features                    = single_cta_features<TuneTag, DataT>;
   constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
@@ -135,9 +137,16 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
     const auto child_id = valid_i ? result_child_indices_ptr[i] : invalid_index;
 
     const bool valid_child = child_id != invalid_index;
-    const auto child_dist =
-      cuvs::neighbors::cagra::detail::compute_distance<DataT, IndexT, DistanceT>(
+    DistanceT child_dist;
+    if constexpr (EarlyExit) {
+      child_dist = cuvs::neighbors::cagra::detail::compute_distance_early_exit<DataT,
+                                                                                IndexT,
+                                                                                DistanceT>(
+        args, child_id, valid_child, team_size_bits, prune_threshold);
+    } else {
+      child_dist = cuvs::neighbors::cagra::detail::compute_distance<DataT, IndexT, DistanceT>(
         args, child_id, valid_child, team_size_bits);
+    }
     __syncwarp();
 
     // Store the distance
@@ -162,7 +171,8 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename DistanceT,
           typename SourceIndexT,
           typename BitsetT = cagra_bitset<SourceIndexT>,
-          typename TuneTag = tag_tune_sm70>
+          typename TuneTag = tag_tune_sm70,
+          bool EarlyExit   = false>
 RAFT_DEVICE_INLINE_FUNCTION void search_core(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -389,7 +399,14 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     __syncthreads();
     // compute the norms between child nodes and query node using JIT version
     _CLK_START();
-    compute_distance_to_child_nodes<TuneTag, IndexT, DistanceT, DataT>(
+    // The internal top-k is sorted here; a child must beat its last entry.
+    DistanceT prune_threshold = utils::get_max_value<DistanceT>();
+    if constexpr (EarlyExit) {
+      prune_threshold = result_distances_buffer[TOPK_BY_BITONIC_SORT
+                                                  ? device::swizzling(internal_topk - 1)
+                                                  : internal_topk - 1];
+    }
+    compute_distance_to_child_nodes<TuneTag, EarlyExit, IndexT, DistanceT, DataT>(
       result_indices_buffer + internal_topk,
       result_distances_buffer + internal_topk,
       smem_desc,
@@ -399,7 +416,8 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       hash_bitlen,
       parent_list_buffer,
       result_indices_buffer,
-      search_width);
+      search_width,
+      prune_threshold);
     // Critical: __syncthreads() must be reached by ALL threads
     // If any thread is stuck in compute_distance_to_child_nodes, this will hang
     __syncthreads();
@@ -568,7 +586,8 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
-          typename TuneTag = tag_tune_sm70>
+          typename TuneTag = tag_tune_sm70,
+          bool EarlyExit   = false>
 __device__ void search_kernel_jit(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -605,33 +624,34 @@ __device__ void search_kernel_jit(
               DistanceT,
               SourceIndexT,
               cagra_bitset<SourceIndexT>,
-              TuneTag>(result_indices_ptr,
-                       result_distances_ptr,
-                       top_k,
-                       queries_ptr,
-                       knn_graph,
-                       graph_degree,
-                       source_indices_ptr,
-                       num_distilation,
-                       rand_xor_mask,
-                       seed_ptr,
-                       num_seeds,
-                       visited_hashmap_ptr,
-                       max_candidates,
-                       max_itopk,
-                       internal_topk,
-                       search_width,
-                       min_iteration,
-                       max_iteration,
-                       num_executed_iterations,
-                       hash_bitlen,
-                       small_hash_bitlen,
-                       small_hash_reset_interval,
-                       query_id,
-                       query_id_offset,
-                       dataset_desc,
-                       filter_payload,
-                       graph_size);
+              TuneTag,
+              EarlyExit>(result_indices_ptr,
+                         result_distances_ptr,
+                         top_k,
+                         queries_ptr,
+                         knn_graph,
+                         graph_degree,
+                         source_indices_ptr,
+                         num_distilation,
+                         rand_xor_mask,
+                         seed_ptr,
+                         num_seeds,
+                         visited_hashmap_ptr,
+                         max_candidates,
+                         max_itopk,
+                         internal_topk,
+                         search_width,
+                         min_iteration,
+                         max_iteration,
+                         num_executed_iterations,
+                         hash_bitlen,
+                         small_hash_bitlen,
+                         small_hash_reset_interval,
+                         query_id,
+                         query_id_offset,
+                         dataset_desc,
+                         filter_payload,
+                         graph_size);
 }
 
 // JIT persistent device implementation - called from extern "C" __global__ entry in generated .cu

@@ -77,7 +77,8 @@ template <typename DataTag,
           typename DistanceTag,
           bool TopkByBitonicSort,
           bool BitonicSortAndMergeMultiWarps,
-          typename TuneTag = tag_tune_sm70>
+          typename TuneTag = tag_tune_sm70,
+          bool EarlyExit   = false>
 struct fragment_tag_search_single_cta {};
 
 template <typename DataTag,
