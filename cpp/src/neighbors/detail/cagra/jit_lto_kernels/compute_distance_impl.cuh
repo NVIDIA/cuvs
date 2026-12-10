@@ -6,6 +6,7 @@
 #pragma once
 
 #include "extern_device_functions.cuh"
+#include "search_single_cta_features.cuh"
 
 #include "../../neighbors_device_intrinsics.cuh"
 #include "../compute_distance_standard-impl.cuh"
@@ -20,7 +21,7 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
-template <typename DescriptorT>
+template <typename DescriptorT, typename TuneTag = tag_tune_sm70>
 RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   const typename DescriptorT::DATA_T* __restrict__ dataset_ptr,
   uint32_t dim,
@@ -35,6 +36,7 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   constexpr auto vlen             = device::get_vlen<LOAD_T, DATA_T>();
   constexpr auto reg_nelem =
     raft::div_rounding_up_unsafe<uint32_t>(kDatasetBlockDim, kTeamSize * vlen);
+  using features = single_cta_features<TuneTag, DATA_T>;
 
   DISTANCE_T r = 0;
   for (uint32_t elem_offset = (threadIdx.x % kTeamSize) * vlen; elem_offset < dim;
@@ -51,27 +53,40 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
     for (uint32_t e = 0; e < reg_nelem; e++) {
       const uint32_t k = e * (kTeamSize * vlen) + elem_offset;
       if (k >= dim) break;
+      if constexpr (features::kQueryTma) {
+        // Unswizzled (setup_workspace_standard_tma_impl): one 16 B load per lane.
+        static_assert(std::is_same_v<QUERY_T, float> && vlen == 4);
+        uint4 q;
+        device::lds(q, query_smem_ptr + sizeof(QUERY_T) * k);
 #pragma unroll
-      for (uint32_t v = 0; v < vlen; v++) {
-        QUERY_T d;
-        device::lds(
-          d,
-          query_smem_ptr +
-            sizeof(QUERY_T) * device::swizzling<kDatasetBlockDim, vlen * kTeamSize>(k + v));
-        r += dist_op<QUERY_T, DISTANCE_T>(
-          d, cuvs::spatial::knn::detail::utils::mapping<QUERY_T>{}(data[e][v]));
+        for (uint32_t v = 0; v < vlen; v++) {
+          r += dist_op<QUERY_T, DISTANCE_T>(
+            reinterpret_cast<const QUERY_T(&)[vlen]>(q)[v],
+            cuvs::spatial::knn::detail::utils::mapping<QUERY_T>{}(data[e][v]));
+        }
+      } else {
+#pragma unroll
+        for (uint32_t v = 0; v < vlen; v++) {
+          QUERY_T d;
+          device::lds(
+            d,
+            query_smem_ptr +
+              sizeof(QUERY_T) * device::swizzling<kDatasetBlockDim, vlen * kTeamSize>(k + v));
+          r += dist_op<QUERY_T, DISTANCE_T>(
+            d, cuvs::spatial::knn::detail::utils::mapping<QUERY_T>{}(data[e][v]));
+        }
       }
     }
   }
   return r;
 }
 
-template <typename DescriptorT>
+template <typename DescriptorT, typename TuneTag = tag_tune_sm70>
 _RAFT_DEVICE __noinline__ auto compute_distance_standard_impl(
   const typename DescriptorT::args_t args, const typename DescriptorT::INDEX_T dataset_index) ->
   typename DescriptorT::DISTANCE_T
 {
-  auto distance = compute_distance_standard_worker_impl<DescriptorT>(
+  auto distance = compute_distance_standard_worker_impl<DescriptorT, TuneTag>(
     DescriptorT::ptr(args) + (static_cast<std::uint64_t>(DescriptorT::ld(args)) * dataset_index),
     args.dim,
     args.smem_ws_ptr);
@@ -344,7 +359,8 @@ template <uint32_t TeamSize,
           typename IndexT,
           typename DistanceT,
           typename QueryT,
-          cuvs::neighbors::cagra::internal_dtype SmemDType>
+          cuvs::neighbors::cagra::internal_dtype SmemDType,
+          typename TuneTag = tag_tune_sm70>
 __device__ DistanceT compute_distance_impl(
   const typename dataset_descriptor_base_t<DataT, IndexT, DistanceT>::args_t args,
   IndexT dataset_index)
@@ -352,7 +368,7 @@ __device__ DistanceT compute_distance_impl(
   if constexpr (PQ_BITS == 0 && PQ_LEN == 0 && std::is_same_v<CodebookT, void>) {
     using desc_t =
       standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
-    return compute_distance_standard_impl<desc_t>(args, dataset_index);
+    return compute_distance_standard_impl<desc_t, TuneTag>(args, dataset_index);
   } else if constexpr (PQ_BITS > 0 && PQ_LEN > 0 && std::is_same_v<CodebookT, half> &&
                        std::is_same_v<QueryT, half>) {
     using desc_t = cagra_q_dataset_descriptor_t<TeamSize,

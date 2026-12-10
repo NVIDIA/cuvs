@@ -19,6 +19,7 @@ using index_t    = @index_type@;
 using distance_t = @distance_type@;
 using query_t    = @query_type@;
 using codebook_t = @codebook_type@;
+using tune_t     = cuvs::neighbors::cagra::detail::tag_tune_@tune@;
 
 }  // namespace
 
@@ -50,7 +51,8 @@ __device__ distance_t compute_distance<data_t, index_t, distance_t>(const args_t
                                                           index_t,
                                                           distance_t,
                                                           query_t,
-                                                          k_smem_dtype>(args, dataset_index)
+                                                          k_smem_dtype,
+                                                          tune_t>(args, dataset_index)
                                   : distance_t{};
     return device::team_sum(per_thread, team_size_bits);
   }

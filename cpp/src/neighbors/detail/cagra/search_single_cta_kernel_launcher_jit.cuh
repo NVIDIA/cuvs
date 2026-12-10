@@ -785,10 +785,17 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
   }
 };
 
-inline single_cta_tuning select_single_cta_tuning()
+template <typename DataT>
+single_cta_tuning select_single_cta_tuning(uint32_t dim, const DataT* queries_ptr)
 {
   const auto tune = single_cta_tune_for_compute_capability(raft::getComputeCapability().first);
-  return {.search = tune, .distance = tune};
+  single_cta_tuning tuning{.search = tune, .distance = tune};
+  // cp.async.bulk copies whole 16 B query rows.
+  using align16 = raft::Pow2<size_t{16}>;
+  if (!align16::isAligned(queries_ptr) || !align16::isAligned(dim * sizeof(DataT))) {
+    tuning.distance = single_cta_tune::sm70;
+  }
+  return tuning;
 }
 
 template <typename DataT,
@@ -879,7 +886,7 @@ void select_and_run(
         bitonic_sort_and_merge_multi_warps,
         false /* persistent */,
         make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
-        select_single_cta_tuning());
+        select_single_cta_tuning(dataset_desc.dim, queries_ptr));
     if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed

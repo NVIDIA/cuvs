@@ -36,6 +36,9 @@ struct single_cta_features {
   static constexpr bool kTuned = !std::is_same_v<TuneTag, tag_tune_sm70>;
   static constexpr bool kSm100 = std::is_same_v<TuneTag, tag_tune_sm100>;
   static constexpr bool kFloat = std::is_same_v<DataT, float>;
+
+  /// One cp.async.bulk query copy, kept unswizzled for 16 B shared loads.
+  static constexpr bool kQueryTma = kTuned && kFloat;
 };
 
 }  // namespace cuvs::neighbors::cagra::detail
