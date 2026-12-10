@@ -17,6 +17,7 @@
 #include <raft/core/operators.hpp>      // For raft::shfl_xor
 #include <raft/util/integer_utils.hpp>  // For raft::round_up_safe
 #include <raft/util/pow2_utils.cuh>
+#include <raft/util/warp_primitives.cuh>
 
 #include <cub/warp/warp_scan.cuh>
 
@@ -65,7 +66,7 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
 
   // Read child indices of parents from knn graph and check if the distance computation is
   // necessary.
-  for (uint32_t i = threadIdx.x; i < num_k; i += blockDim.x) {
+  auto child_of = [&](uint32_t i) {
     const IndexT smem_parent_id = parent_indices[i / knn_k];
     IndexT child_id             = invalid_index;
     if (smem_parent_id != invalid_index) {
@@ -76,13 +77,41 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
         hashmap::insert(visited_hashmap_ptr, visited_hash_bitlen, child_id) == 0) {
       child_id = invalid_index;
     }
-    result_child_indices_ptr[i] = child_id;
+    return child_id;
+  };
+  uint32_t n_slots = num_k;  // slots the distance loop covers
+  if constexpr (features::kCompact) {
+    // Per-warp counts borrow the child distances (>= 32 entries, written after this loop).
+    auto* warp_counts      = reinterpret_cast<uint32_t*>(result_child_distances_ptr);
+    const uint32_t warp    = threadIdx.x / raft::WarpSize;
+    const uint32_t lane    = raft::laneId();
+    const uint32_t n_warps = blockDim.x / raft::WarpSize;
+    n_slots                = 0;
+    for (uint32_t base = 0; base < num_k; base += blockDim.x) {
+      if (base > 0) { __syncthreads(); }  // previous chunk done with warp_counts
+      const uint32_t i      = base + threadIdx.x;
+      const IndexT child_id = i < num_k ? child_of(i) : invalid_index;
+      const uint32_t ballot = raft::ballot(child_id != invalid_index);
+      if (lane == 0) { warp_counts[warp] = __popc(ballot); }
+      __syncthreads();
+      uint32_t pos = n_slots + __popc(ballot & ((1u << lane) - 1u));
+      for (uint32_t w = 0; w < n_warps; w++) {
+        const uint32_t c = warp_counts[w];
+        if (w < warp) { pos += c; }
+        n_slots += c;
+      }
+      if (child_id != invalid_index) { result_child_indices_ptr[pos] = child_id; }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < num_k; i += blockDim.x) {
+      result_child_indices_ptr[i] = child_of(i);
+    }
   }
   __syncthreads();
 
   const auto team_size_bits = smem_desc->team_size_bitshift_from_smem();
   const uint32_t n_teams    = blockDim.x >> team_size_bits;
-  const auto max_i          = raft::round_up_safe(num_k, device::warp_size >> team_size_bits);
+  const auto max_i          = raft::round_up_safe(n_slots, device::warp_size >> team_size_bits);
   const auto args           = smem_desc->args.load();
   const bool lead_lane      = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
 
@@ -90,7 +119,7 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
   IndexT ahead_id = invalid_index;
   if constexpr (features::kPrefetch) {
     const uint32_t s = (threadIdx.x >> team_size_bits) + n_teams;
-    if (lead_lane && s < num_k) { ahead_id = result_child_indices_ptr[s]; }
+    if (lead_lane && s < n_slots) { ahead_id = result_child_indices_ptr[s]; }
   }
 
   for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += n_teams) {
@@ -100,9 +129,9 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
                                                                                        ahead_id);
       }
       const uint32_t s = i + 2 * n_teams;
-      ahead_id         = (lead_lane && s < num_k) ? result_child_indices_ptr[s] : invalid_index;
+      ahead_id         = (lead_lane && s < n_slots) ? result_child_indices_ptr[s] : invalid_index;
     }
-    const bool valid_i  = i < num_k;
+    const bool valid_i  = i < n_slots;
     const auto child_id = valid_i ? result_child_indices_ptr[i] : invalid_index;
 
     const bool valid_child = child_id != invalid_index;
@@ -114,6 +143,13 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
     // Store the distance
     if (valid_i && lead_lane) {
       result_child_distances_ptr[i] = valid_child ? child_dist : raft::upper_bound<DistanceT>();
+    }
+  }
+  if constexpr (features::kCompact) {
+    // The merge reads all num_k slots.
+    for (uint32_t i = n_slots + threadIdx.x; i < num_k; i += blockDim.x) {
+      result_child_indices_ptr[i]   = invalid_index;
+      result_child_distances_ptr[i] = raft::upper_bound<DistanceT>();
     }
   }
 }

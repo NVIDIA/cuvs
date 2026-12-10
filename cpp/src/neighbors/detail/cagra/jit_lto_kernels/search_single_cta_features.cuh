@@ -43,6 +43,8 @@ struct single_cta_features {
   static constexpr bool kPrefetch = kSm100 && kFloat;
   /// Plain C++ loads in the distance loop, which the compiler may schedule (unlike asm volatile).
   static constexpr bool kPlainLoads = kSm100 && kFloat;
+  /// Pack the unvisited children before the distance loop so teams share real rows evenly.
+  static constexpr bool kCompact = kSm100;
 };
 
 }  // namespace cuvs::neighbors::cagra::detail
