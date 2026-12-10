@@ -183,7 +183,9 @@ template <typename FilterT>
 template <typename PayloadT>
 void* get_cagra_device_payload(PayloadT payload, cudaStream_t stream)
 {
-  static cagra_device_payload_owner<PayloadT> owner;
+  // Never destroyed: its destructor would free device memory during exit(), after the streams it
+  // used are gone and CUDA may be shutting down. The driver releases the memory at process exit.
+  static auto& owner = *new cagra_device_payload_owner<PayloadT>;
   return owner.dev_ptr(payload, stream);
 }
 

@@ -129,6 +129,52 @@ Run the custom dataset with:
 python -m cuvs_bench.run --dataset mydata-1M --dataset-path=/path/to/data/folder --dataset-configuration=mydataset.yaml --algorithms=cuvs_cagra
 ```
 
+## Per-query filters
+
+A dataset can give every query its own filter: a set of base rows the query may return. Two files describe the filters, and the ground truth must hold the exact answers under them:
+
+| Key | Shape | Content |
+| --- | --- | --- |
+| `filters_file` | `F x ceil(N / 32)` `uint32` | One bitset per filter over the `N` base rows. Row `r` passes filter `f` if bit `r % 32` of word `r / 32` of row `f` is set. |
+| `query_filter_file` | `Q x 1` `uint32` | Query `i` is searched under filter `map[i]`. |
+| `groundtruth_neighbors_file` | `Q x K` `int32` | The exact `K` nearest rows of each query among the rows its filter passes. A query whose filter passes fewer than `K` rows pads its row with `-1`. |
+
+Both files use the binary format above. The two keys go together; they can't be combined with `subset_size` or with the C++ `filtering_rate` key. Only the filters the map uses are loaded onto the GPU, so `filters_file` can hold a large pool of filters.
+
+```yaml
+- name: mydata-1M-filtered
+  base_file: mydata-1M/base.fbin
+  query_file: mydata-1M/queries.fbin
+  groundtruth_neighbors_file: mydata-1M/filtered/groundtruth.neighbors.ibin
+  filters_file: mydata-1M/filtered/filters.u32bin
+  query_filter_file: mydata-1M/filtered/query_filter.u32bin
+  distance: euclidean
+```
+
+Different maps cover the common ways queries share filters:
+
+| Case | Map |
+| --- | --- |
+| All queries share one filter | Every entry is the same. |
+| Each search call uses one filter | Entries are equal within each batch of `batch_size` queries. |
+| Every query has its own filter | One entry per query, any filters. |
+
+Only `cuvs_cagra` supports per-query filters; other algorithms stop with an error. Its `filter_type` search parameter selects the filter class (see the [parameter tuning guide](/user-guide/benchmarking-guide/cu-vs-bench-tool/cu-vs-bench-parameter-tuning-guide)). `bitset` applies one filter to a whole search call, so it needs a batch size of 1 or a map that is uniform within each batch. `roaring` works with any map and any batch size.
+
+All filter preparation happens before the timed searches: the filtering rates, the Roaring allowlists, and one filter object per search call. The measured throughput and latency therefore cover the search only, not the cost of building a filter, which an application pays whenever its filters change.
+
+With per-query filters, the search results gain these counters:
+
+| Counter | Meaning |
+| --- | --- |
+| `RecallMean` | Mean of the per-query recall over queries with a non-empty ground truth. |
+| `RecallMin` | The lowest per-query recall among them. |
+| `Short` | Queries with fewer valid results than `min(k, ground truth size)`. An id outside the base set counts as no result. |
+| `Failing` | Returned rows that fail the query's filter. It should be 0. |
+| `EmptyTruth` | Queries whose filter passes no row. They are left out of `RecallMean` and `RecallMin`. |
+
+In throughput mode, the counters are averaged over the benchmark threads, like `Recall`. If a ground-truth neighbor fails its query's filter, the ground truth doesn't match the map, and the benchmark stops with an error instead of reporting a recall.
+
 ## Summary
 
 cuVS Bench expects a small set of binary vector and ground-truth files plus a YAML descriptor that tells the benchmark runner where those files live. Built-in helpers can download common datasets, convert HDF5 sources, split ground truth, and generate exact neighbors when needed. For custom datasets, prepare the files, write a descriptor, and pass it with `--dataset-configuration`.

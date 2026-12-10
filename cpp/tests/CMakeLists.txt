@@ -239,11 +239,13 @@ ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_BUGS_TEST
   PATH neighbors/ann_cagra/bug_extreme_inputs_oob.cu
        neighbors/ann_cagra/bug_multi_cta_crash.cu
+       neighbors/ann_cagra/bug_multi_cta_topk_overflow.cu
        neighbors/ann_cagra/bug_graph_smaller_than_dataset.cu
        neighbors/ann_cagra/bug_iterative_cagra_build.cu
        neighbors/ann_cagra/bug_issue_93_reproducer.cu
        neighbors/ann_cagra/bug_issue_2523_hashmap_bitlen.cu
        neighbors/ann_cagra/bug_nan_queries_multi_kernel.cu
+       neighbors/ann_cagra/bug_filter_payload_exit.cu
   GPUS 1
   PERCENT 100
 )

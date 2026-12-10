@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -8,6 +8,7 @@
 
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -44,6 +45,11 @@ class configuration {
     std::string dtype;
 
     std::optional<double> filtering_rate{std::nullopt};
+
+    // Per-query filters: `filters_file` holds one bitset per filter over the base set, and
+    // `query_filter_file` maps each query to the filter it is searched under. Both or neither.
+    std::optional<std::string> filters_file{std::nullopt};
+    std::optional<std::string> query_filter_file{std::nullopt};
   };
 
   [[nodiscard]] inline auto get_dataset_conf() const -> const dataset_conf&
@@ -98,6 +104,26 @@ class configuration {
       dataset_conf_.subset_first_row = conf.at("subset_first_row");
     }
     if (conf.contains("subset_size")) { dataset_conf_.subset_size = conf.at("subset_size"); }
+
+    if (conf.contains("filters_file") != conf.contains("query_filter_file")) {
+      throw std::runtime_error(
+        "The dataset keys 'filters_file' and 'query_filter_file' must be given together.");
+    }
+    if (conf.contains("filters_file")) {
+      if (dataset_conf_.filtering_rate.has_value()) {
+        throw std::runtime_error(
+          "The dataset keys 'filters_file'/'query_filter_file' and 'filtering_rate' exclude each "
+          "other.");
+      }
+      // The filters address the full base set, and the index must cover the same rows.
+      if (dataset_conf_.subset_first_row != 0 || dataset_conf_.subset_size != 0) {
+        throw std::runtime_error(
+          "The dataset keys 'filters_file'/'query_filter_file' can't be combined with "
+          "'subset_first_row' or 'subset_size'.");
+      }
+      dataset_conf_.filters_file      = combine_path(data_prefix, conf.at("filters_file"));
+      dataset_conf_.query_filter_file = combine_path(data_prefix, conf.at("query_filter_file"));
+    }
 
     if (conf.contains("dtype")) {
       dataset_conf_.dtype = conf.at("dtype");

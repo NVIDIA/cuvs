@@ -414,6 +414,11 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 dataset_config["groundtruth_neighbors_file"] = (
                     dataset.groundtruth_neighbors_file
                 )
+            # Per-query filters (optional, C++ requires both or neither)
+            if dataset.filters_file:
+                dataset_config["filters_file"] = dataset.filters_file
+            if dataset.query_filter_file:
+                dataset_config["query_filter_file"] = dataset.query_filter_file
 
             # Build index list from ALL IndexConfig objects (matches runners.py)
             index_list = [

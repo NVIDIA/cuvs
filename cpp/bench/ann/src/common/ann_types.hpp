@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,8 @@
 
 #include "cuda_stub.hpp"  // cudaStream_t
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -80,6 +82,40 @@ struct algo_property {
   MemoryType query_memory_type;
 };
 
+/**
+ * Per-query filters, passed to `algo::set_query_filters` before the timed search loop.
+ *
+ * There are `n_filters` bitsets over the `n_rows` rows of the base set; base row `r` passes
+ * filter `f` if bit `r % 32` of word `r / 32` of bitset `f` is set. Query `i` is searched under
+ * filter `map[i]`. The pointers are not owned and stay valid for the whole search benchmark.
+ */
+struct query_filters {
+  /** Number of rows of the base set the bitsets cover. */
+  size_t n_rows;
+  /** Number of uint32_t words per bitset. */
+  size_t n_words;
+  /** Number of bitsets. */
+  uint32_t n_filters;
+  /** All bitsets in host memory, row-major [n_filters, n_words]. */
+  const uint32_t* host_bitsets;
+  /**
+   * Device bitsets: `device_bitsets()[f]` points to bitset `f` in device memory, or is null if no
+   * query uses filter `f`. The first call copies the used bitsets to the device.
+   */
+  std::function<const uint32_t* const*()> device_bitsets;
+  /** The map: query `i` is searched under filter `map[i]`. */
+  const uint32_t* map;
+  /** `filtering_rates[f]`: share of the rows filter `f` removes, in [0, 1]; NaN if unused. */
+  const double* filtering_rates;
+  /** Number of queries per `search()` call. */
+  size_t batch_size;
+  /**
+   * Number of queries the benchmark searches (a multiple of `batch_size`). The calls start at
+   * the multiples of `batch_size` below this number.
+   */
+  size_t n_queries;
+};
+
 class algo_base {
  public:
   using index_type = int64_t;
@@ -135,6 +171,22 @@ class algo : public algo_base {
   virtual void build(const T* dataset, size_t nrow) = 0;
 
   virtual void set_search_param(const search_param& param, const void* filter_bitset) = 0;
+
+  /**
+   * Give the algorithm per-query filters. Called after `set_search_param` and before the timed
+   * loop, so that the algorithm can prepare everything the filtered searches need.
+   */
+  virtual void set_query_filters(const query_filters& /*filters*/)
+  {
+    throw std::runtime_error("query filters are not supported by this algorithm");
+  }
+
+  /**
+   * Select the filter of the next `search()` call, whose queries start at `first_query`. Called
+   * inside the timed loop before every `search()`, so it should be a lookup, not work.
+   */
+  virtual void select_batch(size_t /*first_query*/) {}
+
   // TODO(snanditale): this assumes that an algorithm can always return k results.
   // This is not always possible.
   virtual void search(const T* queries,
