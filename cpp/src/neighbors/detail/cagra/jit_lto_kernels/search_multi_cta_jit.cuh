@@ -23,6 +23,7 @@
 
 #include "cagra_filter_payload.cuh"
 #include "device_common_jit.cuh"
+#include "../search_seed_context.cuh"
 #include "extern_device_functions.cuh"
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
@@ -153,8 +154,11 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // compute distance to randomly selecting nodes using JIT version
   _CLK_START();
   const INDEX_T* const local_seed_ptr = seed_ptr ? seed_ptr + (num_seeds * query_id) : nullptr;
-  uint32_t block_id                   = cta_id + (num_cta_per_query * row);
-  uint32_t num_blocks                 = num_cta_per_query * num_queries * gridDim.z;
+  // The explicit seed pointer is already offset to the current query.
+  auto const seed_context = initialization_block_context(
+    cta_id, num_cta_per_query, row, num_queries, gridDim.z, seed_ptr != nullptr);
+  uint32_t block_id   = seed_context.block_id;
+  uint32_t num_blocks = seed_context.num_blocks;
 
   compute_distance_to_random_nodes_jit<IndexT, DistanceT, DataT>(result_indices_buffer,
                                                                  result_distances_buffer,
