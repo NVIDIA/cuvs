@@ -41,6 +41,8 @@ struct single_cta_features {
   static constexpr bool kQueryTma = kTuned && kFloat;
   /// L2 bulk prefetch of each team's next child row.
   static constexpr bool kPrefetch = kSm100 && kFloat;
+  /// Plain C++ loads in the distance loop, which the compiler may schedule (unlike asm volatile).
+  static constexpr bool kPlainLoads = kSm100 && kFloat;
 };
 
 }  // namespace cuvs::neighbors::cagra::detail

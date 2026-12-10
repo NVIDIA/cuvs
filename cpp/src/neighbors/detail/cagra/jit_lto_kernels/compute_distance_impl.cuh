@@ -21,6 +21,15 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
+/// Pointer to a shared-window address that keeps plain loads in ld.shared.
+template <typename T>
+RAFT_DEVICE_INLINE_FUNCTION auto dynamic_smem_ptr(uint32_t addr) -> const T*
+{
+  extern __shared__ __align__(16) uint8_t dynamic_smem[];
+  return reinterpret_cast<const T*>(dynamic_smem +
+                                    (addr - uint32_t(__cvta_generic_to_shared(dynamic_smem))));
+}
+
 template <typename DescriptorT, typename TuneTag = tag_tune_sm70>
 RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   const typename DescriptorT::DATA_T* __restrict__ dataset_ptr,
@@ -46,8 +55,13 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
     for (uint32_t e = 0; e < reg_nelem; e++) {
       const uint32_t k = e * (kTeamSize * vlen) + elem_offset;
       if (k >= dim) break;
-      device::ldg_cg(reinterpret_cast<LOAD_T&>(data[e]),
-                     reinterpret_cast<const LOAD_T*>(dataset_ptr + k));
+      if constexpr (features::kPlainLoads) {
+        reinterpret_cast<LOAD_T&>(data[e]) =
+          __ldcg(reinterpret_cast<const LOAD_T*>(dataset_ptr + k));
+      } else {
+        device::ldg_cg(reinterpret_cast<LOAD_T&>(data[e]),
+                       reinterpret_cast<const LOAD_T*>(dataset_ptr + k));
+      }
     }
 #pragma unroll
     for (uint32_t e = 0; e < reg_nelem; e++) {
@@ -57,7 +71,11 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
         // Unswizzled (setup_workspace_standard_tma_impl): one 16 B load per lane.
         static_assert(std::is_same_v<QUERY_T, float> && vlen == 4);
         uint4 q;
-        device::lds(q, query_smem_ptr + sizeof(QUERY_T) * k);
+        if constexpr (features::kPlainLoads) {
+          q = *dynamic_smem_ptr<uint4>(query_smem_ptr + sizeof(QUERY_T) * k);
+        } else {
+          device::lds(q, query_smem_ptr + sizeof(QUERY_T) * k);
+        }
 #pragma unroll
         for (uint32_t v = 0; v < vlen; v++) {
           r += dist_op<QUERY_T, DISTANCE_T>(
