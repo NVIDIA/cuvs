@@ -2,21 +2,9 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Imported from the standalone RaBitQ GPU quantizer. Behaviour unchanged
- * except that the launchers request only the shared memory they use and opt in
- * to more than the default limit, the full-factor launcher forwards the
- * rescale sample counts, and the block sums use cub::BlockReduce (a different
- * summation order, so results can differ in the last bits).
  */
 
-//
-// Fused RaBitQ scalar quantization kernels operating on pre-computed residuals.
-//
-// Extracted from IVF-RaBitQ-GPU-main/inc/gpu_index/quantizer_standalone.cu —
-// only the fused warp-cooperative path (sa_quantize_fused_kernel +
-// sa_compute_delta_vl_kernel) is kept, plus the free-function entry points
-// referenced by the benchmark.
-//
+// Scalar quantization on rotated, padded residuals.
 
 #include "../../../../neighbors/detail/smem_utils.cuh"
 #include "quantize.cuh"
@@ -57,25 +45,24 @@ static __device__ __forceinline__ float evaluate_rescale_sample(
 // Fused rescale search + quantize + factor kernel (fast and non-fast paths).
 // The per-vector factors are accumulated during the final quantize loop while
 // the codes are still in registers, so no second pass over the residual and
-// codes is needed. kFullFactors selects the factor set:
-//   false: (delta, vl) via d_delta / d_vl / delta_mode
-//   true : (f_add, f_rescale, f_error) via d_centroid / d_factors
+// codes is needed. kDistanceFactors controls centroid reads and distance outputs;
+// reconstruction factors are written only when requested.
 // ---------------------------------------------------------------------------
-template <typename CodeT, int kBlockSize, bool kFullFactors>
-__global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
-                                         CodeT* __restrict__ d_total_code,
-                                         int N,
-                                         int padded_dim,
-                                         int ex_bits,
-                                         float const_scaling_factor,
-                                         bool use_fast,
-                                         int n_coarse_samples,
-                                         int n_fine_samples,
-                                         float* __restrict__ d_delta,
-                                         float* __restrict__ d_vl,
-                                         int delta_mode,
-                                         const float* __restrict__ d_centroid,
-                                         float* __restrict__ d_factors)
+template <typename CodeT, int kBlockSize, bool kDistanceFactors>
+__global__ void quantize_kernel(const float* __restrict__ d_residual,
+                                CodeT* __restrict__ d_total_code,
+                                int N,
+                                int padded_dim,
+                                int ex_bits,
+                                float const_scaling_factor,
+                                bool use_fast,
+                                int n_coarse_samples,
+                                int n_fine_samples,
+                                float* __restrict__ d_delta,
+                                float* __restrict__ d_vl,
+                                int delta_mode,
+                                const float* __restrict__ d_centroid,
+                                float* __restrict__ d_factors)
 {
   constexpr int kNWarps = kBlockSize / 32;
   constexpr float kEps  = 1e-5f;
@@ -219,74 +206,40 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
   int offset = 1 << ex_bits;
   float cb   = -((float)(1 << ex_bits) - 0.5f);
 
-  if constexpr (!kFullFactors) {
-    // sums = { |u+cb|^2, res . (u+cb) }
-    float sums[2] = {0.0f, 0.0f};
-    for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
-      float r       = res[i];
-      float abs_val = fabsf(r) * inv_norm;
-      int k         = __float2int_rd(t * abs_val + kEps);
-      if (k > mask) k = mask;
-      int total = (r >= 0.0f) ? (k + offset) : (mask - k);
-      code[i]   = static_cast<CodeT>(total);
-      float u   = (float)total + cb;
-      sums[0] += u * u;
-      sums[1] += r * u;
+  // Reconstruction needs two sums; distance estimation additionally reads the centroid.
+  float sums[kDistanceFactors ? 3 : 2] = {};
+  for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
+    float r       = res[i];
+    float abs_val = fabsf(r) * inv_norm;
+    int k         = __float2int_rd(t * abs_val + kEps);
+    if (k > mask) k = mask;
+    int total   = (r >= 0.0f) ? (k + offset) : (mask - k);
+    code[i]     = static_cast<CodeT>(total);
+    float level = float(total) + cb;
+    sums[0] += level * level;
+    sums[1] += r * level;
+    if constexpr (kDistanceFactors) { sums[2] += d_centroid[i] * level; }
+  }
+  blockred::blockReduceSum<kBlockSize>(sums);
+  if (threadIdx.x == 0) {
+    float norm_res = sqrtf(norm_sum[0]);
+    if constexpr (kDistanceFactors) {
+      float denom    = sums[1] + 1e-30f;
+      float ratio    = norm_sum[0] * sums[0] / (denom * denom);
+      float inner    = fmaxf(0.0f, (ratio - 1.0f) / (float(padded_dim) - 1.0f));
+      float* factors = d_factors + size_t(vec_id) * 3;
+      factors[0]     = norm_sum[0] + 2.0f * norm_sum[0] * (sums[2] / denom);
+      factors[1]     = -2.0f * norm_sum[0] / denom;
+      factors[2]     = 2.0f * norm_res * 1.9f * sqrtf(inner);
     }
-    blockred::blockReduceSum<kBlockSize>(sums);
-    if (threadIdx.x == 0) {
-      float norm_res = sqrtf(norm_sum[0]);
-      float norm_ucb = sqrtf(sums[0]);
-      float cos_sim  = sums[1] / (norm_res * norm_ucb + 1e-30f);
-
-      float ratio = norm_res / (norm_ucb + 1e-30f);
-      float delta;
-      if (delta_mode == 1)
-        delta = ratio / (cos_sim + 1e-30f);
-      else if (delta_mode == 2)
-        delta = ratio;
-      else
-        delta = ratio * cos_sim;
+    if (d_delta != nullptr) {
+      float norm_code = sqrtf(sums[0]);
+      float cos_sim   = sums[1] / (norm_res * norm_code + 1e-30f);
+      float ratio     = norm_res / (norm_code + 1e-30f);
+      float delta =
+        delta_mode == 1 ? ratio / (cos_sim + 1e-30f) : (delta_mode == 2 ? ratio : ratio * cos_sim);
       d_delta[vec_id] = delta;
       d_vl[vec_id]    = delta * cb;
-    }
-  } else {
-    // sums = { res . xu, cent . xu, |xu|^2 };  |res|^2 is norm_sum[0]
-    float sums[3] = {0.0f, 0.0f, 0.0f};
-    for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
-      float r       = res[i];
-      float abs_val = fabsf(r) * inv_norm;
-      int k         = __float2int_rd(t * abs_val + kEps);
-      if (k > mask) k = mask;
-      int total   = (r >= 0.0f) ? (k + offset) : (mask - k);
-      code[i]     = static_cast<CodeT>(total);
-      float xu_cb = (float)total + cb;
-      sums[0] += r * xu_cb;
-      sums[1] += d_centroid[i] * xu_cb;
-      sums[2] += xu_cb * xu_cb;
-    }
-    blockred::blockReduceSum<kBlockSize>(sums);
-    if (threadIdx.x == 0) {
-      constexpr float kEpsilon = 1.9f;
-      float l2_sq              = norm_sum[0];
-      float ip_resi_xucb       = sums[0];
-      float ip_cent_xucb       = sums[1];
-      float xu_sq              = sums[2];
-
-      float l2_norm = sqrtf(l2_sq);
-      float denom   = ip_resi_xucb + 1e-30f;
-
-      float f_add     = l2_sq + 2.0f * l2_sq * (ip_cent_xucb / denom);
-      float f_rescale = -2.0f * l2_sq / denom;
-
-      float ratio   = (l2_sq * xu_sq) / (denom * denom);
-      float inner   = fmaxf(0.0f, (ratio - 1.0f) / ((float)padded_dim - 1.0f));
-      float f_error = 2.0f * l2_norm * kEpsilon * sqrtf(inner);
-
-      float* factors = d_factors + (size_t)vec_id * 3;
-      factors[0]     = f_add;
-      factors[1]     = f_rescale;
-      factors[2]     = f_error;
     }
   }
 }
@@ -296,23 +249,25 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
 // ---------------------------------------------------------------------------
 // Keys the shared-memory state per kernel. Both output modes have the same signature but not the
 // same static shared memory, so one must not be raised to the other's limit.
-template <typename CodeT, bool kFullFactors>
+template <typename CodeT, bool kDistanceFactors>
 struct quantize_smem_key {};
 
-template <typename CodeT>
-static void launch_quantize_fused(cudaStream_t stream,
-                                  const float* d_residual,
-                                  size_t N,
-                                  uint32_t padded_dim,
-                                  size_t ex_bits,
-                                  float const_scaling_factor,
-                                  bool use_fast,
-                                  int delta_mode,
-                                  int coarse_samples,
-                                  int fine_samples,
-                                  CodeT* d_total_code,
-                                  float* d_delta,
-                                  float* d_vl)
+template <typename CodeT, bool kDistanceFactors>
+static void launch_quantize(cudaStream_t stream,
+                            const float* d_residual,
+                            size_t N,
+                            uint32_t padded_dim,
+                            size_t ex_bits,
+                            float const_scaling_factor,
+                            bool use_fast,
+                            int delta_mode,
+                            int coarse_samples,
+                            int fine_samples,
+                            CodeT* d_total_code,
+                            float* d_delta,
+                            float* d_vl,
+                            const float* d_centroid,
+                            float* d_factors)
 {
   constexpr int block  = 256;
   int iN               = static_cast<int>(N);
@@ -322,10 +277,11 @@ static void launch_quantize_fused(cudaStream_t stream,
 
   // The kernel only reads its shared memory while searching for a per-vector scale.
   const size_t q_smem = (use_fast || ex_bits == 0) ? 0 : (padded_dim + 2 * nwarps) * sizeof(float);
-  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, false>;
+  auto kernel         = &quantize_kernel<CodeT, block, kDistanceFactors>;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<quantize_smem_key<CodeT, false>>(
+  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<
+    quantize_smem_key<CodeT, kDistanceFactors>>(
     static_cast<std::uint32_t>(q_smem),
     [&]() {
       kernel<<<iN, block, q_smem, stream>>>(d_residual,
@@ -340,109 +296,6 @@ static void launch_quantize_fused(cudaStream_t stream,
                                             d_delta,
                                             d_vl,
                                             delta_mode,
-                                            nullptr,
-                                            nullptr);
-    },
-    cuda_kernel);
-  RAFT_CUDA_TRY(cudaGetLastError());
-}
-
-void quantize_fused_on_residuals(
-  cudaStream_t stream,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  size_t ex_bits,
-  float const_scaling_factor,
-  bool use_fast,
-  raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-  raft::device_vector_view<float, int64_t> delta,
-  raft::device_vector_view<float, int64_t> vl,
-  int delta_mode,
-  int coarse_samples,
-  int fine_samples)
-{
-  launch_quantize_fused(stream,
-                        residuals.data_handle(),
-                        static_cast<size_t>(residuals.extent(0)),
-                        static_cast<uint32_t>(residuals.extent(1)),
-                        ex_bits,
-                        const_scaling_factor,
-                        use_fast,
-                        delta_mode,
-                        coarse_samples,
-                        fine_samples,
-                        codes.data_handle(),
-                        delta.data_handle(),
-                        vl.data_handle());
-}
-
-void quantize_fused_on_residuals(
-  cudaStream_t stream,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  size_t ex_bits,
-  float const_scaling_factor,
-  bool use_fast,
-  raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-  raft::device_vector_view<float, int64_t> delta,
-  raft::device_vector_view<float, int64_t> vl,
-  int delta_mode,
-  int coarse_samples,
-  int fine_samples)
-{
-  launch_quantize_fused(stream,
-                        residuals.data_handle(),
-                        static_cast<size_t>(residuals.extent(0)),
-                        static_cast<uint32_t>(residuals.extent(1)),
-                        ex_bits,
-                        const_scaling_factor,
-                        use_fast,
-                        delta_mode,
-                        coarse_samples,
-                        fine_samples,
-                        codes.data_handle(),
-                        delta.data_handle(),
-                        vl.data_handle());
-}
-
-template <typename CodeT>
-static void launch_quantize_full(cudaStream_t stream,
-                                 const float* d_residual,
-                                 const float* d_centroid,
-                                 size_t N,
-                                 uint32_t padded_dim,
-                                 size_t ex_bits,
-                                 float const_scaling_factor,
-                                 bool use_fast,
-                                 int coarse_samples,
-                                 int fine_samples,
-                                 CodeT* d_total_code,
-                                 float* d_factors)
-{
-  constexpr int block  = 256;
-  int iN               = static_cast<int>(N);
-  int iD               = static_cast<int>(padded_dim);
-  int iB               = static_cast<int>(ex_bits);
-  constexpr int nwarps = block / 32;
-
-  // The kernel only reads its shared memory while searching for a per-vector scale.
-  const size_t q_smem = (use_fast || ex_bits == 0) ? 0 : (padded_dim + 2 * nwarps) * sizeof(float);
-  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, true>;
-  cudaKernel_t cuda_kernel;
-  RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<quantize_smem_key<CodeT, true>>(
-    static_cast<std::uint32_t>(q_smem),
-    [&]() {
-      kernel<<<iN, block, q_smem, stream>>>(d_residual,
-                                            d_total_code,
-                                            iN,
-                                            iD,
-                                            iB,
-                                            const_scaling_factor,
-                                            use_fast,
-                                            coarse_samples,
-                                            fine_samples,
-                                            nullptr,
-                                            nullptr,
-                                            0,
                                             d_centroid,
                                             d_factors);
     },
@@ -450,56 +303,59 @@ static void launch_quantize_full(cudaStream_t stream,
   RAFT_CUDA_TRY(cudaGetLastError());
 }
 
-void quantize_full_on_residuals(
-  cudaStream_t stream,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  raft::device_vector_view<const float, int64_t> centroid,
-  size_t ex_bits,
-  float const_scaling_factor,
-  bool use_fast,
-  raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
-  raft::device_matrix_view<float, int64_t, raft::row_major> factors,
-  int coarse_samples,
-  int fine_samples)
+template <typename CodeT>
+void quantize_on_residuals(cudaStream_t stream,
+                           raft::device_matrix_view<const float, int64_t> residuals,
+                           raft::device_vector_view<const float, int64_t> centroid,
+                           encoder const& q,
+                           raft::device_matrix_view<CodeT, int64_t> codes,
+                           std::optional<raft::device_matrix_view<float, int64_t>> factors,
+                           float* delta,
+                           float* vl)
 {
-  launch_quantize_full(stream,
-                       residuals.data_handle(),
-                       centroid.data_handle(),
-                       static_cast<size_t>(residuals.extent(0)),
-                       static_cast<uint32_t>(residuals.extent(1)),
-                       ex_bits,
-                       const_scaling_factor,
-                       use_fast,
-                       coarse_samples,
-                       fine_samples,
-                       codes.data_handle(),
-                       factors.data_handle());
+  if (residuals.extent(0) == 0) { return; }
+  auto launch = [&]<bool distance>() {
+    launch_quantize<CodeT, distance>(stream,
+                                     residuals.data_handle(),
+                                     residuals.extent(0),
+                                     residuals.extent(1),
+                                     q.params_quantizer.ex_bits,
+                                     q.const_scaling_factor,
+                                     q.params_quantizer.use_fast,
+                                     static_cast<int>(q.params_quantizer.delta_mode),
+                                     q.params_quantizer.coarse_samples,
+                                     q.params_quantizer.fine_samples,
+                                     codes.data_handle(),
+                                     delta,
+                                     vl,
+                                     centroid.data_handle(),
+                                     factors ? factors->data_handle() : nullptr);
+  };
+  if (factors) {
+    launch.template operator()<true>();
+  } else {
+    launch.template operator()<false>();
+  }
 }
 
-void quantize_full_on_residuals(
-  cudaStream_t stream,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> residuals,
-  raft::device_vector_view<const float, int64_t> centroid,
-  size_t ex_bits,
-  float const_scaling_factor,
-  bool use_fast,
-  raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
-  raft::device_matrix_view<float, int64_t, raft::row_major> factors,
-  int coarse_samples,
-  int fine_samples)
-{
-  launch_quantize_full(stream,
-                       residuals.data_handle(),
-                       centroid.data_handle(),
-                       static_cast<size_t>(residuals.extent(0)),
-                       static_cast<uint32_t>(residuals.extent(1)),
-                       ex_bits,
-                       const_scaling_factor,
-                       use_fast,
-                       coarse_samples,
-                       fine_samples,
-                       codes.data_handle(),
-                       factors.data_handle());
-}
+template void quantize_on_residuals<uint8_t>(
+  cudaStream_t,
+  raft::device_matrix_view<const float, int64_t>,
+  raft::device_vector_view<const float, int64_t>,
+  encoder const&,
+  raft::device_matrix_view<uint8_t, int64_t>,
+  std::optional<raft::device_matrix_view<float, int64_t>>,
+  float*,
+  float*);
+
+template void quantize_on_residuals<uint16_t>(
+  cudaStream_t,
+  raft::device_matrix_view<const float, int64_t>,
+  raft::device_vector_view<const float, int64_t>,
+  encoder const&,
+  raft::device_matrix_view<uint16_t, int64_t>,
+  std::optional<raft::device_matrix_view<float, int64_t>>,
+  float*,
+  float*);
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail

@@ -513,6 +513,7 @@ ConfigureTest(
        preprocessing/spectral_embedding.cu
        preprocessing/product_quantization.cu
        preprocessing/rabitq_quantization.cu
+       preprocessing/rotation.cu
        preprocessing/pca.cu
        preprocessing/bbq_quantization.cu
   GPUS 1
