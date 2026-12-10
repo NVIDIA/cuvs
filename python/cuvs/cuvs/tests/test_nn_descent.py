@@ -79,6 +79,26 @@ def test_nn_descent_edge_distances(degree, iterations):
     np.testing.assert_array_equal(index.distances, expected)
 
 
+@pytest.mark.parametrize(
+    "first, second", [(65536.0, 65536.0), (1.0, 1.0 + 2**-12)]
+)
+def test_nn_descent_host_float32_seed_distance(first, second):
+    x = np.zeros((2, 32), dtype=np.float32)
+    x[:, 0] = [first, second]
+    params = nn_descent.IndexParams(
+        metric="sqeuclidean",
+        graph_degree=1,
+        intermediate_graph_degree=1,
+        max_iterations=1,
+        return_distances=True,
+    )
+
+    index = nn_descent.build(params, x)
+    np.testing.assert_array_equal(index.graph, [[1], [0]])
+    expected = np.full((2, 1), (first - second) ** 2, dtype=np.float32)
+    np.testing.assert_array_equal(index.distances, expected)
+
+
 @pytest.mark.parametrize("n_cols", [2, 17, 32])
 @pytest.mark.parametrize("dist_comp_dtype", ["auto", "fp32", "fp16"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float16])

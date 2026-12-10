@@ -38,11 +38,13 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/std/bit>
 #include <cuda_runtime.h>
 
 #include <mma.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -1947,15 +1949,13 @@ int insert_to_ordered_list(InternalID_t<Index_t>* list,
   return idx_insert;
 };
 
-// Copies `h_graph` (stride `in_degree`) into `out` (stride `out_degree`), dropping self-edges and
-// repeated ids, then pads each short list with distinct random ids.
+// Compact each row in place, dropping self-edges and repeated IDs before filling short rows.
 //
 // The device-side lists can hold the same id twice: insert_to_global_graph only rejects an
 // incoming element when it compares equal to its immediate sorted neighbours, which misses a
 // second copy that arrived with a different distance.
 template <typename Index_t, typename RecordScore>
-void shrink_graph_removing_duplicates(Index_t* out,
-                                      const InternalID_t<Index_t>* h_graph,
+void shrink_graph_removing_duplicates(InternalID_t<Index_t>* h_graph,
                                       const size_t nrow,
                                       const size_t in_degree,
                                       const size_t out_degree,
@@ -1980,15 +1980,15 @@ void shrink_graph_removing_duplicates(Index_t* out,
 
 #pragma omp for
     for (size_t i = 0; i < nrow; i++) {
-      auto* output_neighbor_list_ptr = out + i * out_degree;
+      auto* neighbors = h_graph + i * in_degree;
 
       size_t out_j = 0;
       // Copy neighbor list while removing duplicates.
       for (size_t in_j = 0; in_j < out_degree; in_j++) {
-        size_t idx = h_graph[i * in_degree + in_j].id();
+        size_t idx = neighbors[in_j].id();
         // Unfilled slots carry a sentinel id; leave them to the random fill below.
         if (idx >= nrow || idx == i || !test_and_set(idx)) { continue; }
-        output_neighbor_list_ptr[out_j] = static_cast<Index_t>(idx);
+        neighbors[out_j].id_with_flag() = static_cast<Index_t>(idx);
         record_score(i, out_j, in_j);
         out_j++;
       }
@@ -2003,7 +2003,7 @@ void shrink_graph_removing_duplicates(Index_t* out,
           idx    = rnd % nrow;
           placed = (idx != i) && test_and_set(idx);
         }
-        output_neighbor_list_ptr[j] = static_cast<Index_t>(idx);
+        neighbors[j].id_with_flag() = static_cast<Index_t>(idx);
         record_score(i, j, out_degree);
       }
 
@@ -2012,30 +2012,34 @@ void shrink_graph_removing_duplicates(Index_t* out,
       // only bits set anywhere are ones this row's own entries set, so the whole word covering
       // idx can be zeroed outright rather than masking off just its one bit.
       for (size_t k = 0; k < out_degree; k++) {
-        size_t idx          = static_cast<size_t>(output_neighbor_list_ptr[k]);
+        size_t idx          = static_cast<size_t>(neighbors[k].id());
         seen_bits[idx >> 6] = 0;
       }
     }
   }
 }
 
-template <typename Index_t, typename Score>
+template <bool UseHostScores, typename Index_t, typename Score>
 __global__ void fill_missing_distances(float* distances,
                                        const Index_t* ids,
                                        size_t first_row,
                                        size_t count,
                                        size_t k,
-                                       size_t stride,
-                                       Score score)
+                                       Score score,
+                                       const float* host_scores_on_device)
 {
   auto pos = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (pos < count && distances[pos] == std::numeric_limits<float>::max()) {
-    auto row       = pos / k;
-    distances[pos] = score(static_cast<int>(first_row + row), ids[row * stride + pos % k]);
+    auto row = static_cast<int>(first_row + pos / k);
+    if constexpr (UseHostScores) {
+      distances[pos] = score(host_scores_on_device[pos], row, ids[pos]);
+    } else {
+      distances[pos] = score(row, ids[pos]);
+    }
   }
 }
 
-template <typename Index_t, typename Score>
+template <typename Index_t, typename Score, typename HostScore = std::nullptr_t>
 void finalize_graph(raft::resources const& res,
                     GnndGraph<Index_t>& graph,
                     BuildConfig const& config,
@@ -2043,24 +2047,19 @@ void finalize_graph(raft::resources const& res,
                     float* output_distances,
                     Score score,
                     bool postprocess,
-                    bool reuse_scores = true)
+                    bool reuse_scores = true,
+                    HostScore host_score = nullptr)
 {
   const size_t nrow   = graph.nrow;
   const size_t degree = config.node_degree;
   const size_t k      = config.output_graph_degree;
-  static_assert(sizeof(DistData_t) >= sizeof(Index_t));
-  auto* ids = reinterpret_cast<Index_t*>(graph.h_dists.data_handle());
-  std::vector<Index_t> scored_ids;
   if (output_distances == nullptr || k == 0) {
     shrink_graph_removing_duplicates(
-      ids, graph.h_graph, nrow, graph.node_degree, degree, [](size_t, size_t, size_t) {});
+      graph.h_graph, nrow, graph.node_degree, degree, [](size_t, size_t, size_t) {});
   } else {
-    // Keep the candidate distances alive while compacting IDs. Within a row,
-    // retained scores only move left, so they can be compacted in place.
-    scored_ids.resize(nrow * degree);
-    ids = scored_ids.data();
+    // IDs and retained scores only move toward the beginning of their own row.
     shrink_graph_removing_duplicates(
-      ids, graph.h_graph, nrow, graph.node_degree, degree, [&](size_t row, size_t dst, size_t src) {
+      graph.h_graph, nrow, graph.node_degree, degree, [&](size_t row, size_t dst, size_t src) {
         if (dst < k) {
           graph.h_dists(row, dst) = !reuse_scores || src == degree
                                       ? std::numeric_limits<float>::max()
@@ -2080,6 +2079,9 @@ void finalize_graph(raft::resources const& res,
     const size_t batch_rows = std::min(nrow, std::max(size_t{1}, (size_t{1} << 18) / degree));
     rmm::device_uvector<Index_t> device_ids(
       0, stream, raft::resource::get_workspace_resource_ref(res));
+    std::vector<float> host_scores;
+    rmm::device_uvector<float> device_scores(
+      0, stream, raft::resource::get_workspace_resource_ref(res));
     for (size_t first = 0; first < nrow; first += batch_rows) {
       size_t rows  = std::min(batch_rows, nrow - first);
       bool missing = !reuse_scores;
@@ -2088,11 +2090,44 @@ void finalize_graph(raft::resources const& res,
         missing     = std::find(begin, begin + k, std::numeric_limits<float>::max()) != begin + k;
       }
       if (missing) {
-        device_ids.resize(rows * degree, stream);
-        raft::copy(device_ids.data(), ids + first * degree, rows * degree, stream);
-        fill_missing_distances<<<raft::ceildiv(rows * k, size_t{128}), 128, 0, stream>>>(
-          output_distances + first * k, device_ids.data(), first, rows * k, k, degree, score);
+        device_ids.resize(rows * k, stream);
+        RAFT_CUDA_TRY(cudaMemcpy2DAsync(device_ids.data(),
+                                        k * sizeof(Index_t),
+                                        output_graph + first * graph.node_degree,
+                                        graph.node_degree * sizeof(Index_t),
+                                        k * sizeof(Index_t),
+                                        rows,
+                                        cudaMemcpyHostToDevice,
+                                        stream));
+        constexpr bool use_host_scores = !std::is_same_v<HostScore, std::nullptr_t>;
+        if constexpr (use_host_scores) {
+          // Use original host coordinates for missing edges. The epilogue may need device data.
+          host_scores.resize(rows * k);
+#pragma omp parallel for
+          for (size_t i = 0; i < rows; ++i) {
+            auto row = first + i;
+            for (size_t j = 0; j < k; ++j) {
+              if (graph.h_dists(row, j) == std::numeric_limits<float>::max()) {
+                host_scores[i * k + j] = host_score(row, output_graph[row * graph.node_degree + j]);
+              }
+            }
+          }
+          device_scores.resize(rows * k, stream);
+          raft::copy(device_scores.data(), host_scores.data(), rows * k, stream);
+        }
+        const auto blocks = raft::ceildiv(rows * k, size_t{128});
+        fill_missing_distances<use_host_scores><<<blocks, 128, 0, stream>>>(output_distances + first * k,
+                                                                         device_ids.data(),
+                                                                         first,
+                                                                         rows * k,
+                                                                         k,
+                                                                         score,
+                                                                         device_scores.data());
         RAFT_CUDA_TRY(cudaPeekAtLastError());
+        if constexpr (use_host_scores) {
+          // The next batch can reuse host_scores once its transfer is complete.
+          raft::resource::sync_stream(res);
+        }
       }
     }
     auto view = raft::make_device_vector_view(output_distances, nrow * k);
@@ -2104,10 +2139,11 @@ void finalize_graph(raft::resources const& res,
     raft::resource::sync_stream(res);
   }
   graph.h_graph = nullptr;
-#pragma omp parallel for
-  for (size_t i = 0; i < nrow; ++i) {
-    for (size_t j = 0; j < degree; ++j) {
-      output_graph[i * degree + j] = ids[i * degree + j];
+  if (degree != graph.node_degree) {
+    for (size_t i = 1; i < nrow; ++i) {
+      std::memmove(output_graph + i * degree,
+                   output_graph + i * graph.node_degree,
+                   degree * sizeof(Index_t));
     }
   }
 }
@@ -2119,7 +2155,7 @@ struct dense_edge_score {
   cuvs::distance::DistanceType metric;
   Epilogue epilogue;
 
-  __device__ float operator()(int row, int neighbor) const
+  __host__ __device__ float before_epilogue(int row, int neighbor) const
   {
     using DT    = cuvs::distance::DistanceType;
     auto* a     = data + size_t(row) * dim;
@@ -2137,13 +2173,16 @@ struct dense_edge_score {
         value += fabsf(x - y);
       } else if (metric == DT::BitwiseHamming) {
         if constexpr (std::is_integral_v<T>) {
-          value += __popc(static_cast<uint8_t>(a[d]) ^ static_cast<uint8_t>(b[d]));
+          auto bits = static_cast<uint8_t>(a[d]) ^ static_cast<uint8_t>(b[d]);
+          value += cuda::std::popcount(static_cast<unsigned>(bits));
         }
       } else if (metric == DT::BitwiseJaccard) {
         // norm_a counts the union here.
         if constexpr (std::is_integral_v<T>) {
-          value += __popc(static_cast<uint8_t>(a[d]) ^ static_cast<uint8_t>(b[d]));
-          norm_a += __popc(static_cast<uint8_t>(a[d]) | static_cast<uint8_t>(b[d]));
+          auto bits_a = static_cast<unsigned>(static_cast<uint8_t>(a[d]));
+          auto bits_b = static_cast<unsigned>(static_cast<uint8_t>(b[d]));
+          value += cuda::std::popcount(bits_a ^ bits_b);
+          norm_a += cuda::std::popcount(bits_a | bits_b);
         }
       } else {
         value += (x - y) * (x - y);
@@ -2160,7 +2199,12 @@ struct dense_edge_score {
     } else if (!identity && metric == DT::L2SqrtExpanded) {
       value = sqrtf(value);
     }
-    return epilogue(value, row, neighbor);
+    return value;
+  }
+
+  __device__ float operator()(int row, int neighbor) const
+  {
+    return epilogue(before_epilogue(row, neighbor), row, neighbor);
   }
 };
 
@@ -2834,22 +2878,26 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
   raft::resource::sync_stream(res);
   graph_.sort_lists();
 
-  auto finish = [&](auto* ptr) {
-    using T = std::remove_cv_t<std::remove_pointer_t<decltype(ptr)>>;
-    finalize_graph(
-      res,
-      graph_,
-      build_config_,
-      output_graph,
-      return_distances ? output_distances : nullptr,
-      dense_edge_score<T, DistEpilogue_t>{ptr, ndim_, build_config_.metric, dist_epilogue},
-      std::is_same_v<DistEpilogue_t, raft::identity_op>);
-  };
-  if (downcast_host_data) {
-    finish(static_cast<const half*>(d_data_ptr_));
-  } else {
-    finish(static_cast<const input_t*>(d_data_ptr_));
+  constexpr bool identity = std::is_same_v<DistEpilogue_t, raft::identity_op>;
+  if constexpr (std::is_same_v<input_t, float>) {
+    if (downcast_host_data && return_distances) {
+      dense_edge_score<float, DistEpilogue_t> original{
+        data, ndim_, build_config_.metric, dist_epilogue};
+      finalize_graph(
+        res, graph_, build_config_, output_graph, output_distances, dist_epilogue, identity, true,
+        [&](int row, int neighbor) { return original.before_epilogue(row, neighbor); });
+      return;
+    }
   }
+  finalize_graph(
+    res,
+    graph_,
+    build_config_,
+    output_graph,
+    return_distances ? output_distances : nullptr,
+    dense_edge_score<input_t, DistEpilogue_t>{
+      static_cast<const input_t*>(d_data_ptr_), ndim_, build_config_.metric, dist_epilogue},
+    identity);
 }
 
 template <typename Data_t, typename Index_t>

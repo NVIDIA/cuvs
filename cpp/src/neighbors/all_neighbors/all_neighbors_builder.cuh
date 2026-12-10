@@ -28,6 +28,7 @@
 #include <raft/matrix/gather.cuh>
 #include <raft/util/cudart_utils.hpp>
 
+#include <algorithm>
 #include <variant>
 
 namespace cuvs::neighbors::all_neighbors::detail {
@@ -425,6 +426,9 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
         this->k);
       nnd_params.graph_degree = this->k;
     }
+    // The effective graph degree is capped by the intermediate degree.
+    nnd_params.intermediate_graph_degree =
+      std::max<size_t>(nnd_params.intermediate_graph_degree, this->k);
 
     size_t extended_graph_degree, graph_degree;
 
@@ -435,6 +439,7 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
                                                              nnd_params.metric,
                                                              extended_graph_degree,
                                                              graph_degree);
+    RAFT_EXPECTS(extended_graph_degree >= this->k, "NN Descent working rows must hold k neighbors");
     build_config.output_graph_degree = this->k;
     nnd_builder.emplace(this->res, build_config);
     int_graph.emplace(raft::make_host_matrix<int, IdxT, row_major>(

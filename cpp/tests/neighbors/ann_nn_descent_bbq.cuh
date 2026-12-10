@@ -186,6 +186,9 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
         distances_NNDescent.data(), index.distances().value().data_handle(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
 
+      for (size_t i = 0; i < indices_NNDescent.size(); ++i) {
+        ASSERT_LT(indices_NNDescent[i], document.n_rows()) << "Invalid neighbor ID at slot " << i;
+      }
       auto expected =
         reference_edge_distances(handle_, ps, document.view(), query_view, indices_NNDescent);
       for (size_t i = 0; i < queries_size; ++i) {
