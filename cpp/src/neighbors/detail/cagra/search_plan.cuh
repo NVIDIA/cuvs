@@ -98,6 +98,23 @@ struct lightweight_uvector {
   }
 };
 
+/** Largest single-CTA small (shared memory) visited hash: 8K entries. */
+constexpr uint32_t kMaxSmallHashBitlen = 13;
+
+/** Iterations a small hash of `bitlen` bits holds before it must be reset. */
+inline auto small_hash_reset_interval_for(size_t itopk_size,
+                                          size_t num_candidates,
+                                          uint32_t bitlen,
+                                          float max_fill_rate) -> size_t
+{
+  size_t interval = 1;
+  while (itopk_size + num_candidates * (interval + 1) <=
+         hashmap::get_size(bitlen) * max_fill_rate) {
+    interval += 1;
+  }
+  return interval;
+}
+
 struct search_plan_impl_base : public search_params {
   int64_t dataset_size;
   int64_t dim;
@@ -314,8 +331,8 @@ struct search_plan_impl : public search_plan_impl_base {
         // visited per iteration.
         //
         const auto max_visited_nodes = itopk_size + (search_width * graph_degree * 1);
-        unsigned min_bitlen          = 8;   // 256
-        unsigned max_bitlen          = 13;  // 8K
+        unsigned min_bitlen          = 8;  // 256
+        unsigned max_bitlen          = kMaxSmallHashBitlen;
         if (min_bitlen < hashmap_min_bitlen) { min_bitlen = hashmap_min_bitlen; }
         hash_bitlen = min_bitlen;
         while (hash_bitlen <= max_bitlen &&
@@ -340,13 +357,8 @@ struct search_plan_impl : public search_plan_impl_base {
         // table reset is reduced to once every 2 or more iterations without
         // changing the hash table size. In that case, reduce the reset frequency.
         //
-        small_hash_reset_interval = 1;
-        while (1) {
-          const auto max_visited_nodes =
-            itopk_size + (search_width * graph_degree * (small_hash_reset_interval + 1));
-          if (max_visited_nodes > hashmap::get_size(hash_bitlen) * max_fill_rate) { break; }
-          small_hash_reset_interval += 1;
-        }
+        small_hash_reset_interval = small_hash_reset_interval_for(
+          itopk_size, search_width * graph_degree, hash_bitlen, max_fill_rate);
         break;
       }
       if (hash_bitlen == 0) {

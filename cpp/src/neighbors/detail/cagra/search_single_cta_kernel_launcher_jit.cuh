@@ -798,6 +798,53 @@ single_cta_tuning select_single_cta_tuning(uint32_t dim, const DataT* queries_pt
   return tuning;
 }
 
+/**
+ * Grow the small visited hash while the CTAs per SM hold, until it stops resetting within
+ * max_iterations (fewer revisits). Pays on CC 10.0+, and on 9.x at itopk <= 128.
+ */
+template <typename KernelT, typename IndexT>
+void grow_small_hash(single_cta_tune tune,
+                     cudaKernel_t kernel,
+                     uint32_t block_size,
+                     const search_params& ps,
+                     uint32_t num_itopk_candidates,
+                     uint32_t& smem_size,
+                     int64_t& hash_bitlen,
+                     size_t& small_hash_bitlen,
+                     size_t& small_hash_reset_interval)
+{
+  if (small_hash_bitlen == 0) { return; }
+  const bool pays =
+    tune == single_cta_tune::sm100 || (tune == single_cta_tune::sm90 && ps.itopk_size <= 128);
+  if (!pays) { return; }
+  auto reset_interval = [&](uint32_t bitlen) {
+    return small_hash_reset_interval_for(
+      ps.itopk_size, num_itopk_candidates, bitlen, ps.hashmap_max_fill_rate);
+  };
+  int device   = 0;
+  int max_smem = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&device));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  auto ctas_per_sm = [&](uint32_t smem) {
+    cuvs::neighbors::detail::raise_max_dynamic_smem_size<KernelT>(smem, kernel);
+    int n = 0;
+    RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, block_size, smem));
+    return n;
+  };
+  const int base_ctas = ctas_per_sm(smem_size);
+  for (uint32_t b = small_hash_bitlen + 1;
+       b <= kMaxSmallHashBitlen && reset_interval(b - 1) <= ps.max_iterations;
+       b++) {
+    const uint32_t grown =
+      smem_size + sizeof(IndexT) * (hashmap::get_size(b) - hashmap::get_size(small_hash_bitlen));
+    if (grown > static_cast<uint32_t>(max_smem) || ctas_per_sm(grown) < base_ctas) { break; }
+    smem_size                 = grown;
+    hash_bitlen               = b;
+    small_hash_bitlen         = b;
+    small_hash_reset_interval = reset_interval(b);
+  }
+}
+
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
@@ -875,6 +922,7 @@ void select_and_run(
       ->launch(topk_indices_ptr, topk_distances_ptr, queries_ptr, num_queries, topk);
     return;
   } else {
+    const auto tuning = select_single_cta_tuning(dataset_desc.dim, queries_ptr);
     std::shared_ptr<rtcx::algorithm_launcher> launcher =
       make_cagra_single_cta_jit_launcher<DataT,
                                          IndexT,
@@ -886,8 +934,20 @@ void select_and_run(
         bitonic_sort_and_merge_multi_warps,
         false /* persistent */,
         make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
-        select_single_cta_tuning(dataset_desc.dim, queries_ptr));
+        tuning);
     if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
+
+    using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
+    auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
+    grow_small_hash<kernel_t, IndexT>(tuning.search,
+                                      kernel.handle,
+                                      block_size,
+                                      ps,
+                                      num_itopk_candidates,
+                                      smem_size,
+                                      hash_bitlen,
+                                      small_hash_bitlen,
+                                      small_hash_reset_interval);
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed
     const auto* dev_desc = dataset_desc.dev_ptr(stream);
@@ -911,9 +971,6 @@ void select_and_run(
                    block_size,
                    num_queries,
                    smem_size);
-
-    using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
-    auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
 
     cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<kernel_t>(
       smem_size,
