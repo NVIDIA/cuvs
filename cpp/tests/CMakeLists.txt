@@ -117,6 +117,7 @@ endfunction()
 ConfigureTest(
   NAME NEIGHBORS_TEST
   PATH neighbors/brute_force.cu
+       neighbors/brute_force_update.cu
        neighbors/sparse_stream.cu
        neighbors/brute_force_prefiltered.cu
        neighbors/sparse_brute_force.cu
