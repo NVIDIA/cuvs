@@ -536,3 +536,5 @@ ConfigureTest(
 # Install tests ####################################################################################
 # ##################################################################################################
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/gtests/libcuvs)
+
+ConfigureTest(NAME NEIGHBORS_CAGRA_SEED_CONTEXT_TEST PATH neighbors/ann_cagra/bug_query_seed_indexing.cu)
