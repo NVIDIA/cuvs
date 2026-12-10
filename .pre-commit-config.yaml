@@ -4,7 +4,7 @@
 repos:
   # Runs first so a leaked credential blocks the commit before any formatter runs.
   - repo: https://github.com/NVIDIA/security-workflows
-    rev: v0.3.0
+    rev: v0.7.0
     hooks:
       - id: secret-scan-trufflehog
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -56,6 +56,13 @@ repos:
         args: ["-fallback-style=none", "-style=file", "-i"]
   - repo: local
     hooks:
+      - id: test-maven-assembly
+        name: Test Maven release assembly
+        entry: python -m pytest -q java/ci/test_assemble_maven_repo.py
+        language: python
+        additional_dependencies: ["pytest>=8.4,<10"]
+        pass_filenames: false
+        files: ^java/(ci/.*[.]py|cuvs-lucene/pom[.]xml)$
       - id: fern-api-reference
         name: fern-api-reference
         description: 'Regenerate the Fern API reference pages from the sources'
