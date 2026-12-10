@@ -1,5 +1,6 @@
 [
   {
+    "tune": "sm70",
     "is_jaccard": "false",
     "_data": [
       {
@@ -91,6 +92,7 @@
     ]
   },
   {
+    "tune": "sm70",
     "is_jaccard": "false",
     "_data": [
       {
@@ -170,6 +172,7 @@
     ]
   },
   {
+    "tune": "sm70",
     "is_jaccard": "false",
     "_data": [
       {
@@ -251,6 +254,7 @@
     ]
   },
   {
+    "tune": "sm70",
     "is_jaccard": "true",
     "_data": [
       {

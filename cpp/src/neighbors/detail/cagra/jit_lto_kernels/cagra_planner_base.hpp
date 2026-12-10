@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "search_single_cta_features.cuh"
+
 #include <cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>
 #include <cuvs/detail/jit_lto/common_fragments.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -38,12 +40,15 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   {
   }
 
-  /// Standard codebook: workspace fragments always use `pq_bits=0`, `pq_len=0`.
+  /// Standard codebook: workspace fragments always use `pq_bits=0`, `pq_len=0`. `tune` must match
+  /// add_compute_distance_device_function's.
   template <typename CB                                                  = CodebookTag,
             std::enable_if_t<std::is_same_v<CB, tag_codebook_none>, int> = 0>
-  void add_setup_workspace_device_function(uint32_t team_size, uint32_t dataset_block_dim)
+  void add_setup_workspace_device_function(uint32_t team_size,
+                                           uint32_t dataset_block_dim,
+                                           single_cta_tune tune = single_cta_tune::sm70)
   {
-    auto add = [&]<uint32_t TeamSz, uint32_t Dim, uint32_t PqBitsV, uint32_t PqLenV>() {
+    auto add = [&]<uint32_t TeamSz, uint32_t Dim, typename TuneTag>() {
       this->add_static_fragment<fragment_tag_setup_workspace<DataTag,
                                                              IndexTag,
                                                              DistanceTag,
@@ -51,13 +56,15 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                                                              CodebookTag,
                                                              TeamSz,
                                                              Dim,
-                                                             PqBitsV,
-                                                             PqLenV,
-                                                             tag_smem_f16>>();
+                                                             0u,
+                                                             0u,
+                                                             tag_smem_f16,
+                                                             TuneTag>>();
     };
     dispatch_cagra_standard_team_dim(
-      team_size, dataset_block_dim, [&add]<uint32_t TeamSz, uint32_t Dim>() {
-        add.template operator()<TeamSz, Dim, 0u, 0u>();
+      team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
+        dispatch_distance_tune(
+          tune, [&]<typename TuneTag>() { add.template operator()<TeamSz, Dim, TuneTag>(); });
       });
   }
 
@@ -102,7 +109,8 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
             std::enable_if_t<std::is_same_v<CB, tag_codebook_none>, int> = 0>
   void add_compute_distance_device_function(cuvs::distance::DistanceType metric,
                                             uint32_t team_size,
-                                            uint32_t dataset_block_dim)
+                                            uint32_t dataset_block_dim,
+                                            single_cta_tune tune = single_cta_tune::sm70)
   {
     if (metric == cuvs::distance::DistanceType::BitwiseJaccard) {
       if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_u8> &&
@@ -128,7 +136,7 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
     }
     add_dist_op_device_function(metric);
     add_normalization_device_function(metric, team_size, dataset_block_dim);
-    auto add = [&]<uint32_t TeamSz, uint32_t Dim, uint32_t PqBitsV, uint32_t PqLenV>() {
+    auto add = [&]<uint32_t TeamSz, uint32_t Dim, typename TuneTag>() {
       this->add_static_fragment<fragment_tag_compute_distance<DataTag,
                                                               IndexTag,
                                                               DistanceTag,
@@ -136,13 +144,16 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                                                               CodebookTag,
                                                               TeamSz,
                                                               Dim,
-                                                              PqBitsV,
-                                                              PqLenV,
-                                                              tag_smem_f16>>();
+                                                              0u,
+                                                              0u,
+                                                              tag_smem_f16,
+                                                              false,
+                                                              TuneTag>>();
     };
     dispatch_cagra_standard_team_dim(
-      team_size, dataset_block_dim, [&add]<uint32_t TeamSz, uint32_t Dim>() {
-        add.template operator()<TeamSz, Dim, 0u, 0u>();
+      team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
+        dispatch_distance_tune(
+          tune, [&]<typename TuneTag>() { add.template operator()<TeamSz, Dim, TuneTag>(); });
       });
   }
 
@@ -183,6 +194,26 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   }
 
  private:
+  /// Tuned fragments exist for float data and query only.
+  template <typename Lambda>
+  static void dispatch_distance_tune(single_cta_tune tune, Lambda&& l)
+  {
+    if constexpr (kSingleCtaTunedDistance &&
+                  std::is_same_v<DataTag, cuvs::neighbors::detail::tag_f> &&
+                  std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_f>) {
+      switch (tune) {
+        case single_cta_tune::sm90:
+          std::forward<Lambda>(l).template operator()<tag_tune_sm90>();
+          return;
+        case single_cta_tune::sm100:
+          std::forward<Lambda>(l).template operator()<tag_tune_sm100>();
+          return;
+        default: break;
+      }
+    }
+    std::forward<Lambda>(l).template operator()<tag_tune_sm70>();
+  }
+
   template <typename Lambda>
   static void dispatch_cagra_smem_dtype(cuvs::neighbors::cagra::internal_dtype smem_dtype,
                                         Lambda&& l)

@@ -1,5 +1,6 @@
 [
   {
+    "_tune": [{"tune": "sm70"}, {"tune": "sm100"}],
     "_data": [
       {"data_type": "float", "data_abbrev": "f"},
       {"data_type": "__half", "data_abbrev": "h"},

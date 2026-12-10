@@ -34,6 +34,7 @@
 #include "extern_device_functions.cuh"
 // Include shared JIT device functions
 #include "device_common_jit.cuh"
+#include "search_single_cta_features.cuh"
 
 namespace cuvs::neighbors::cagra::detail::single_cta_search {
 
@@ -53,7 +54,8 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
-          typename BitsetT = cagra_bitset<SourceIndexT>>
+          typename BitsetT = cagra_bitset<SourceIndexT>,
+          typename TuneTag = tag_tune_sm70>
 RAFT_DEVICE_INLINE_FUNCTION void search_core(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -460,7 +462,8 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename DataT,
           typename IndexT,
           typename DistanceT,
-          typename SourceIndexT>
+          typename SourceIndexT,
+          typename TuneTag = tag_tune_sm70>
 __device__ void search_kernel_jit(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -495,33 +498,35 @@ __device__ void search_kernel_jit(
               DataT,
               IndexT,
               DistanceT,
-              SourceIndexT>(result_indices_ptr,
-                            result_distances_ptr,
-                            top_k,
-                            queries_ptr,
-                            knn_graph,
-                            graph_degree,
-                            source_indices_ptr,
-                            num_distilation,
-                            rand_xor_mask,
-                            seed_ptr,
-                            num_seeds,
-                            visited_hashmap_ptr,
-                            max_candidates,
-                            max_itopk,
-                            internal_topk,
-                            search_width,
-                            min_iteration,
-                            max_iteration,
-                            num_executed_iterations,
-                            hash_bitlen,
-                            small_hash_bitlen,
-                            small_hash_reset_interval,
-                            query_id,
-                            query_id_offset,
-                            dataset_desc,
-                            filter_payload,
-                            graph_size);
+              SourceIndexT,
+              cagra_bitset<SourceIndexT>,
+              TuneTag>(result_indices_ptr,
+                       result_distances_ptr,
+                       top_k,
+                       queries_ptr,
+                       knn_graph,
+                       graph_degree,
+                       source_indices_ptr,
+                       num_distilation,
+                       rand_xor_mask,
+                       seed_ptr,
+                       num_seeds,
+                       visited_hashmap_ptr,
+                       max_candidates,
+                       max_itopk,
+                       internal_topk,
+                       search_width,
+                       min_iteration,
+                       max_iteration,
+                       num_executed_iterations,
+                       hash_bitlen,
+                       small_hash_bitlen,
+                       small_hash_reset_interval,
+                       query_id,
+                       query_id_offset,
+                       dataset_desc,
+                       filter_payload,
+                       graph_size);
 }
 
 // JIT persistent device implementation - called from extern "C" __global__ entry in generated .cu

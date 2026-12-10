@@ -20,6 +20,7 @@
 #include "search_single_cta_kernel_launcher_common.cuh"
 #include "shared_launcher_jit.hpp"  // For shared JIT helper functions
 
+#include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 #include <raft/util/pow2_utils.cuh>
@@ -784,6 +785,12 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
   }
 };
 
+inline single_cta_tuning select_single_cta_tuning()
+{
+  const auto tune = single_cta_tune_for_compute_capability(raft::getComputeCapability().first);
+  return {.search = tune, .distance = tune};
+}
+
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
@@ -871,7 +878,8 @@ void select_and_run(
         topk_by_bitonic_sort,
         bitonic_sort_and_merge_multi_warps,
         false /* persistent */,
-        make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
+        make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
+        select_single_cta_tuning());
     if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed

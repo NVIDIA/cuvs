@@ -39,7 +39,8 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
   bool topk_by_bitonic_sort,
   bool bitonic_sort_and_merge_multi_warps,
   bool persistent,
-  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment)
+  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment,
+  single_cta_tuning tuning)
 {
   single_cta_search::CagraSingleCtaSearchPlanner<DataTag,
                                                  IndexTag,
@@ -68,13 +69,15 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
                                                  dataset_desc.pq_len,
                                                  dataset_desc.smem_dtype);
   } else {
-    planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+    planner.add_setup_workspace_device_function(
+      dataset_desc.team_size, dataset_desc.dataset_block_dim, tuning.distance);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 tuning.distance);
   }
   planner.add_search_kernel_fragment(
-    topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps, persistent);
+    topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps, persistent, tuning.search);
   planner.add_sample_filter_device_function(std::move(sample_filter_udf_fragment));
   return planner.get_launcher();
 }
@@ -311,7 +314,8 @@ std::shared_ptr<rtcx::algorithm_launcher> build_apply_filter_only_launcher(
 
 /// Build a JIT rtcx::algorithm_launcher for single-CTA CAGRA search (runtime VPQ / metric → tag
 /// dispatch). `SampleFilterJitTag` is `cuvs::neighbors::detail::tag_filter_none`,
-/// `tag_filter_bitset`, or use `sample_filter_jit_tag_t<SAMPLE_FILTER_T>`.
+/// `tag_filter_bitset`, or use `sample_filter_jit_tag_t<SAMPLE_FILTER_T>`. `tuning` is ignored for
+/// the persistent kernel.
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
@@ -322,8 +326,10 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
   bool topk_by_bitonic_sort,
   bool bitonic_sort_and_merge_multi_warps,
   bool persistent,
-  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment = nullptr)
+  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment = nullptr,
+  single_cta_tuning tuning                                              = {})
 {
+  if (persistent) { tuning = {}; }
   using DataTag   = decltype(get_data_type_tag<DataT>());
   using IndexTag  = decltype(get_index_type_tag<IndexT>());
   using DistTag   = decltype(get_distance_type_tag<DistanceT>());
@@ -347,7 +353,8 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       persistent,
-      std::move(sample_filter_udf_fragment));
+      std::move(sample_filter_udf_fragment),
+      tuning);
   }
   using CodebookTag = codebook_tag_standard_t;
   if (dataset_desc.metric == cuvs::distance::DistanceType::BitwiseHamming) {
@@ -368,7 +375,8 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       persistent,
-      std::move(sample_filter_udf_fragment));
+      std::move(sample_filter_udf_fragment),
+      tuning);
   }
   if (dataset_desc.metric == cuvs::distance::DistanceType::BitwiseJaccard) {
     using QueryTag = query_type_tag_standard_jaccard_t<DataTag>;
@@ -387,7 +395,8 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       persistent,
-      std::move(sample_filter_udf_fragment));
+      std::move(sample_filter_udf_fragment),
+      tuning);
   }
   using QueryTag = query_type_tag_standard_t<DataTag, cuvs::distance::DistanceType::L2Expanded>;
   return cagra_jit_launcher_factory_detail::build_single_cta_launcher<DataTag,
@@ -405,7 +414,8 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
     topk_by_bitonic_sort,
     bitonic_sort_and_merge_multi_warps,
     persistent,
-    std::move(sample_filter_udf_fragment));
+    std::move(sample_filter_udf_fragment),
+    tuning);
 }
 
 /// Build a JIT rtcx::algorithm_launcher for multi-CTA CAGRA search.

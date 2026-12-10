@@ -22,6 +22,11 @@ struct tag_metric_l1 {};
 struct tag_norm_noop {};
 struct tag_norm_cosine {};
 
+/// Single-CTA search tuning (see search_single_cta_features.cuh).
+struct tag_tune_sm70 {};
+struct tag_tune_sm90 {};
+struct tag_tune_sm100 {};
+
 /// Multi-kernel planners that do not link `sample_filter` into the JIT link (e.g.
 /// `random_pickup`). Real filters use `cuvs::neighbors::detail::tag_filter_*` on
 /// `CagraPlannerBase`.
@@ -36,7 +41,8 @@ template <typename DataTag,
           uint32_t DatasetBlockDim,
           uint32_t PqBits,
           uint32_t PqLen,
-          typename SmemTag>
+          typename SmemTag,
+          typename TuneTag = tag_tune_sm70>
 struct fragment_tag_setup_workspace {};
 
 template <typename DataTag,
@@ -49,7 +55,8 @@ template <typename DataTag,
           uint32_t PqBits,
           uint32_t PqLen,
           typename SmemTag,
-          bool IsJaccard = false>
+          bool IsJaccard   = false,
+          typename TuneTag = tag_tune_sm70>
 struct fragment_tag_compute_distance {};
 
 template <typename QueryTag, typename DistanceTag, typename MetricTag>
@@ -69,7 +76,8 @@ template <typename DataTag,
           typename IndexTag,
           typename DistanceTag,
           bool TopkByBitonicSort,
-          bool BitonicSortAndMergeMultiWarps>
+          bool BitonicSortAndMergeMultiWarps,
+          typename TuneTag = tag_tune_sm70>
 struct fragment_tag_search_single_cta {};
 
 template <typename DataTag,
