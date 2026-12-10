@@ -5,16 +5,22 @@
 
 #pragma once
 
+#include "../../cluster/detail/ivf_assign.hpp"
 #include "../../core/nvtx.hpp"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
+#include "ivf_pq_assignment.cuh"
 #include "ivf_pq_build.cuh"
 #include "ivf_pq_process_and_fill_codes.cuh"
 
+#include <cuvs/cluster/assignment.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resources.hpp>
+
+#include <optional>
+#include <variant>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
@@ -42,10 +48,20 @@ __launch_bounds__(BlockSize) static __global__ void transform_codes_kernel(
     output_dataset.data_handle(), row_ix, row_ix, pq_dim, output_dataset.extent(1), encoder);
 }
 
+/**
+ * The IVF assignment a transform runs with: the index and the search parameters. When
+ * `index` is null the labels come from the exhaustive assignment against the cluster centers.
+ */
+struct ivf_assignment_plan {
+  const cuvs::neighbors::ivf_flat::index<float, int64_t>* index = nullptr;
+  cuvs::cluster::kmeans::detail::ivf_assign::search_params search_params{};
+};
+
 template <typename T, typename IdxT>
 void transform_batch(raft::resources const& res,
                      const index<IdxT>& index,
                      raft::device_matrix_view<const float, IdxT, raft::row_major> cluster_centers,
+                     const ivf_assignment_plan& ivf_plan,
                      raft::device_matrix_view<const T, IdxT, raft::row_major> dataset,
                      raft::device_vector_view<uint32_t, IdxT> output_labels,
                      raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset)
@@ -54,11 +70,20 @@ void transform_batch(raft::resources const& res,
   rmm::device_async_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
 
   // Compute the labels for each vector
-  cuvs::cluster::kmeans::balanced_params kmeans_params;
-  kmeans_params.metric = coarse_clustering_metric(index.metric());
+  if (ivf_plan.index != nullptr) {
+    cuvs::cluster::kmeans_balanced::predict(res,
+                                            *ivf_plan.index,
+                                            ivf_plan.search_params,
+                                            dataset,
+                                            output_labels,
+                                            utils::mapping<float>{});
+  } else {
+    cuvs::cluster::kmeans::balanced_params kmeans_params;
+    kmeans_params.metric = coarse_clustering_metric(index.metric());
 
-  cuvs::cluster::kmeans_balanced::predict(
-    res, kmeans_params, dataset, cluster_centers, output_labels, utils::mapping<float>{});
+    cuvs::cluster::kmeans_balanced::predict(
+      res, kmeans_params, dataset, cluster_centers, output_labels, utils::mapping<float>{});
+  }
 
   // Compute the residuals for each vector in the dataset
   auto dataset_residuals =
@@ -103,7 +128,8 @@ void transform(raft::resources const& res,
                const index<IdxT>& index,
                raft::device_matrix_view<const T, IdxT, raft::row_major> dataset,
                raft::device_vector_view<uint32_t, IdxT> output_labels,
-               raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset)
+               raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset,
+               const std::optional<cuvs::cluster::assignment_params>& assignment = std::nullopt)
 {
   IdxT n_rows = dataset.extent(0);
   RAFT_EXPECTS(output_labels.extent(0) == n_rows, "incorrect number of rows in output_labels");
@@ -122,9 +148,40 @@ void transform(raft::resources const& res,
   // the kmeans_balanced::predict. Thus, we need the restructuring raft::copy.
   const auto n_clusters = index.n_lists();
 
+  // The IVF assignment, if asked for. A prebuilt index of the caller is used as is (its size,
+  // dimension and metric are checked; that it was built from these cluster centers is the caller's
+  // contract), so the centers are not extracted for it. Without a prebuilt index one is built from
+  // the centers once here, not once per batch.
+  const auto coarse_metric = coarse_clustering_metric(index.metric());
+  const auto* ivf_params   = assignment.has_value()
+                               ? std::get_if<cuvs::cluster::ivf_assignment_params>(&*assignment)
+                               : nullptr;
+  ivf_assignment_plan ivf_plan;
+  std::optional<cuvs::neighbors::ivf_flat::index<float, int64_t>> built_index;
   auto cluster_centers =
-    raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
-  extract_centers(res, index, cluster_centers.view());
+    raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(0, index.dim()));
+  if (ivf_params != nullptr) {
+    ivf_plan.search_params.n_probes = ivf_params->n_probes;
+    if (ivf_params->index != nullptr) {
+      check_assignment_index(*ivf_params->index, n_clusters, index.dim(), coarse_metric);
+      ivf_plan.index = ivf_params->index;
+    } else {
+      cluster_centers = raft::make_device_mdarray<float>(
+        res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
+      extract_centers(res, index, cluster_centers.view());
+      built_index.emplace(
+        build_assignment_index(res,
+                               *ivf_params,
+                               raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+                                 cluster_centers.data_handle(), n_clusters, index.dim()),
+                               coarse_metric));
+      ivf_plan.index = &*built_index;
+    }
+  } else {
+    cluster_centers =
+      raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
+    extract_centers(res, index, cluster_centers.view());
+  }
 
   // Determine if a stream pool exist and make sure there is at least one stream in it so we
   // could use the stream for kernel/copy overlapping by enabling prefetch.
@@ -163,6 +220,7 @@ void transform(raft::resources const& res,
     transform_batch(res,
                     index,
                     raft::make_const_mdspan(cluster_centers.view()),
+                    ivf_plan,
                     batch_dataset,
                     batch_labels,
                     batch_output_dataset);
