@@ -48,7 +48,8 @@ void transform_batch(raft::resources const& res,
                      raft::device_matrix_view<const float, IdxT, raft::row_major> cluster_centers,
                      raft::device_matrix_view<const T, IdxT, raft::row_major> dataset,
                      raft::device_vector_view<uint32_t, IdxT> output_labels,
-                     raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset)
+                     raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset,
+                     bool rotation_is_identity)
 {
   IdxT n_rows                       = dataset.extent(0);
   rmm::device_async_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
@@ -72,6 +73,7 @@ void transform_batch(raft::resources const& res,
                                   dataset.data_handle(),
                                   output_labels.data_handle(),
                                   mr,
+                                  rotation_is_identity,
                                   index.metric());
 
   // Launch kernel to transform the code output
@@ -149,6 +151,9 @@ void transform(raft::resources const& res,
                                                         device_memory,
                                                         enable_prefetch);
 
+  // The identity rotation makes the rotation GEMM a no-op, so it is skipped. Checked once per call.
+  const bool rot_is_identity = rotation_is_identity(res, index.rotation_matrix());
+
   vec_batches.prefetch_next_batch();
   for (const auto& batch : vec_batches) {
     auto batch_dataset =
@@ -165,7 +170,8 @@ void transform(raft::resources const& res,
                     raft::make_const_mdspan(cluster_centers.view()),
                     batch_dataset,
                     batch_labels,
-                    batch_output_dataset);
+                    batch_output_dataset,
+                    rot_is_identity);
     vec_batches.prefetch_next_batch();
     raft::resource::sync_stream(res);
   }
