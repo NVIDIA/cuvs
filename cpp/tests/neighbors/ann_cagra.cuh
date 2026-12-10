@@ -1816,9 +1816,9 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {100},
     {1000},
     {16},
-    {16},                                                      // k
-    {47, 64},                                                  // degree
-    {graph_build_algo::IVF_PQ, graph_build_algo::NN_DESCENT},  // build algo.
+    {16},      // k
+    {47, 64},  // degree
+    {graph_build_algo::IVF_PQ, graph_build_algo::NN_DESCENT, graph_build_algo::BRUTE_FORCE},
     {search_algo::SINGLE_CTA},
     {0, 10},  // query size
     {0},
@@ -2083,26 +2083,6 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {0.99},
     {1.0f, 2.0f, 3.0f},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
-  inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
-
-  // Add two small exact-builder cases instead of expanding the parameter sweep.
-  inputs2 = raft::util::itertools::product<AnnCagraInputs>(
-    {16},   // queries
-    {256},  // rows
-    {16},   // dimensions
-    {8},    // k
-    {32},   // graph degree
-    {graph_build_algo::BRUTE_FORCE},
-    {search_algo::SINGLE_CTA},
-    {0},   // max queries
-    {0},   // team size
-    {64},  // itopk size
-    {1},   // search width
-    {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::InnerProduct},
-    {false},  // device dataset
-    {true},   // include serialized dataset
-    {false},  // source indices
-    {0.99});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
   // GPiPNN graph build, restricted to what it accepts: the metrics it supports,
