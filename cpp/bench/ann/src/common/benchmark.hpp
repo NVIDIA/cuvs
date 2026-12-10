@@ -355,7 +355,7 @@ void bench_search(::benchmark::State& state,
   if (work.bytes) { state.SetBytesProcessed(*work.bytes * n_batches); }
   if (work.flops) {
     state.counters.insert(
-      {"flops_per_second", {*work.flops * n_batches, benchmark::Counter::kIsRate}});
+      {"flops", {*work.flops * n_batches, benchmark::Counter::kIsRate}});
   }
 
   // Each thread calculates recall on their partition of queries.
