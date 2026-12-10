@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
 #include <raft/core/error.hpp>
+#include <unordered_map>
 
 namespace cuvs::neighbors::detail {
 
@@ -24,10 +26,25 @@ struct jit_kernel_smem_state {
 /** One state object per @p KernelT (Meyers singleton). Avoids `static inline` data members in a
  *  class template, which can pull in 16-byte libatomic helpers under NVCC/host linking. */
 template <typename KernelT>
-jit_kernel_smem_state<KernelT>& jit_kernel_smem_state_for() noexcept
+jit_kernel_smem_state<KernelT>& jit_kernel_smem_state_for()
 {
-  static jit_kernel_smem_state<KernelT> state;
-  return state;
+  // cudaKernel_t is context-independent, but dynamic-smem opt-in is per device.
+  // Multiple worker threads on the same device must still share a monotonic
+  // high-water mark. Cache the shared state pointer per thread/device.
+  using state_t = jit_kernel_smem_state<KernelT>;
+  static std::mutex states_mutex;
+  static std::unordered_map<int, std::unique_ptr<state_t>> states;
+  static thread_local int cached_device     = -1;
+  static thread_local state_t* cached_state = nullptr;
+  int device                                = -1;
+  RAFT_EXPECTS(cudaGetDevice(&device) == cudaSuccess, "Cannot resolve kernel device");
+  if (cached_state && cached_device == device) return *cached_state;
+  std::lock_guard<std::mutex> guard(states_mutex);
+  auto& state = states[device];
+  if (!state) state = std::make_unique<state_t>();
+  cached_state  = state.get();
+  cached_device = device;
+  return *cached_state;
 }
 
 /**

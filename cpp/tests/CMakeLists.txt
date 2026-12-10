@@ -536,3 +536,5 @@ ConfigureTest(
 # Install tests ####################################################################################
 # ##################################################################################################
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/gtests/libcuvs)
+
+ConfigureTest(NAME NEIGHBORS_DEVICE_SMEM_STATE_TEST PATH neighbors/ann_cagra/bug_device_smem_state.cu)
