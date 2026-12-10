@@ -190,7 +190,8 @@ struct CUVS_EXPORT GnndGraph {
                     const DistData_t* new_dists,
                     const size_t width,
                     size_t& update_counter);
-  void sort_lists();
+  void sort_lists(size_t first, size_t rows, size_t width);
+  void sort_lists() { sort_lists(0, nrow, node_degree); }
   void clear();
   ~GnndGraph();
 };

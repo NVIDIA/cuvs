@@ -79,6 +79,27 @@ def test_nn_descent_edge_distances(degree, iterations):
     np.testing.assert_array_equal(index.distances, expected)
 
 
+def test_nn_descent_orders_recovered_neighbors():
+    # These coordinates overflow the half-precision working copy. Seed IDs
+    # are in ID order, but row 0 is closer to row 2 than to row 1.
+    x = np.zeros((3, 32), dtype=np.float32)
+    x[:, 0] = [65536.0, 65544.0, 65540.0]
+    params = nn_descent.IndexParams(
+        metric="sqeuclidean",
+        graph_degree=2,
+        intermediate_graph_degree=2,
+        max_iterations=1,
+        return_distances=True,
+    )
+
+    index = nn_descent.build(params, x)
+    expected = np.square(x[:, None] - x[index.graph]).sum(axis=-1)
+    np.testing.assert_array_equal(index.distances, expected)
+    np.testing.assert_array_equal(
+        index.distances, [[16, 64], [16, 64], [16, 16]]
+    )
+
+
 @pytest.mark.parametrize(
     "first, second", [(65536.0, 65536.0), (1.0, 1.0 + 2**-12)]
 )

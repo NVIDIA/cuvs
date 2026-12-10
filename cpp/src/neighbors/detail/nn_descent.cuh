@@ -2124,7 +2124,29 @@ void finalize_graph(raft::resources const& res,
                                                                          score,
                                                                          device_scores.data());
         RAFT_CUDA_TRY(cudaPeekAtLastError());
-        if constexpr (use_host_scores) {
+        if (k > 1) {
+          // A recovered edge can be closer than a retained one. Reorder the
+          // returned IDs and scores together before converting the metric.
+          auto* scores = &graph.h_dists(first, 0);
+          RAFT_CUDA_TRY(cudaMemcpy2DAsync(scores,
+                                          graph.node_degree * sizeof(float),
+                                          output_distances + first * k,
+                                          k * sizeof(float),
+                                          k * sizeof(float),
+                                          rows,
+                                          cudaMemcpyDeviceToHost,
+                                          stream));
+          raft::resource::sync_stream(res);
+          graph.sort_lists(first, rows, k);
+          RAFT_CUDA_TRY(cudaMemcpy2DAsync(output_distances + first * k,
+                                          k * sizeof(float),
+                                          scores,
+                                          graph.node_degree * sizeof(float),
+                                          k * sizeof(float),
+                                          rows,
+                                          cudaMemcpyHostToDevice,
+                                          stream));
+        } else if constexpr (use_host_scores) {
           // The next batch can reuse host_scores once its transfer is complete.
           raft::resource::sync_stream(res);
         }
@@ -2383,17 +2405,18 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
 }
 
 template <typename Index_t>
-void GnndGraph<Index_t>::sort_lists()
+void GnndGraph<Index_t>::sort_lists(size_t first, size_t rows, size_t width)
 {
 #pragma omp parallel for
-  for (size_t i = 0; i < nrow; i++) {
+  for (size_t i = first; i < first + rows; i++) {
     std::vector<std::pair<DistData_t, Index_t>> new_list;
-    for (size_t j = 0; j < node_degree; j++) {
+    new_list.reserve(width);
+    for (size_t j = 0; j < width; j++) {
       new_list.emplace_back(h_dists.data_handle()[i * node_degree + j],
                             h_graph[i * node_degree + j].id());
     }
     std::sort(new_list.begin(), new_list.end());
-    for (size_t j = 0; j < node_degree; j++) {
+    for (size_t j = 0; j < width; j++) {
       h_graph[i * node_degree + j].id_with_flag() = new_list[j].second;
       h_dists.data_handle()[i * node_degree + j]  = new_list[j].first;
     }
