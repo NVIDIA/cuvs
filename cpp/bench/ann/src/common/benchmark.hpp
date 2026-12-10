@@ -174,6 +174,69 @@ void bench_build(::benchmark::State& state,
   algo->save(index.file);
 }
 
+/**
+ * Per-query quality of a filtered search, summed over the scored queries.
+ *
+ * A returned id outside [0, rows) means "no result" (an algorithm returns such a sentinel when
+ * fewer than k rows pass the filter), whatever its value.
+ */
+struct query_quality {
+  double recall_sum         = 0.0;  // sum of per-query recall over queries with a non-empty truth
+  double recall_min         = 1.0;  // the worst per-query recall among them
+  std::size_t scored        = 0;    // number of queries with a non-empty truth
+  std::size_t short_results = 0;    // queries with fewer valid results than min(k, truth size)
+  std::size_t failing       = 0;    // returned in-range ids that fail the query's filter
+  std::size_t empty_truth   = 0;    // queries whose truth is empty (their filter passes no row)
+  std::size_t truth_failing = 0;    // true neighbors that fail the query's filter
+
+  template <typename IdxT, typename index_type>
+  void add(const query_filter_set& filters,
+           const ground_truth_map<IdxT>& gt_maps,
+           std::size_t query_idx,
+           const index_type* candidates,
+           std::uint32_t k,
+           std::size_t matching,
+           std::size_t total)
+  {
+    const auto filter = filters.filter_of(query_idx);
+    const auto n_rows = filters.n_rows();
+    auto in_range = [n_rows](auto id) { return id >= 0 && static_cast<std::size_t>(id) < n_rows; };
+    std::size_t n_valid = 0;
+    for (std::uint32_t i = 0; i < k; i++) {
+      auto id = candidates[i];
+      if (!in_range(id)) { continue; }
+      n_valid++;
+      if (!filters.passes(filter, id)) { failing++; }
+    }
+    if (!gt_maps.has_truth(query_idx)) { return; }
+    const auto& truth = gt_maps.truth(query_idx);
+    for (const auto& [id, rank] : truth) {
+      if (!in_range(id) || !filters.passes(filter, id)) { truth_failing++; }
+    }
+    if (truth.empty()) {
+      empty_truth++;
+      return;
+    }
+    // `total` is min(k, truth size), as computed by `ground_truth_map::count_matches`
+    auto recall = static_cast<double>(matching) / static_cast<double>(total);
+    recall_sum += recall;
+    recall_min = std::min(recall_min, recall);
+    scored++;
+    if (n_valid < total) { short_results++; }
+  }
+
+  void merge(const query_quality& other)
+  {
+    recall_sum += other.recall_sum;
+    recall_min = std::min(recall_min, other.recall_min);
+    scored += other.scored;
+    short_results += other.short_results;
+    failing += other.failing;
+    empty_truth += other.empty_truth;
+    truth_failing += other.truth_failing;
+  }
+};
+
 template <typename T>
 void bench_search(::benchmark::State& state,
                   const configuration::index& index,
@@ -269,6 +332,25 @@ void bench_search(::benchmark::State& state,
       return;
     }
 
+    if (const auto* qf = dataset->query_filters(); qf != nullptr) {
+      try {
+        a->set_query_filters(query_filters{
+          qf->n_rows(),
+          qf->n_words(),
+          qf->n_filters(),
+          qf->host_bitset(0),
+          [qf]() { return qf->device_bitsets().data(); },
+          qf->map(),
+          qf->filtering_rates().data(),
+          n_queries,
+          query_set_size,
+        });
+      } catch (const std::exception& ex) {
+        state.SkipWithError("Query filters: " + std::string(ex.what()));
+        return;
+      }
+    }
+
     query_set = dataset->query_set(current_algo_props->query_memory_type);
     load_barrier.arrive(state.threads());
   } else {
@@ -315,6 +397,7 @@ void bench_search(::benchmark::State& state,
         [[maybe_unused]] auto ntx_lap = nvtx.lap();
         [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
         try {
+          a->select_batch(batch_offset);
           a->search(query_set + batch_offset * dataset->dim(),
                     n_queries,
                     k,
@@ -385,12 +468,20 @@ void bench_search(::benchmark::State& state,
     std::vector<std::size_t> local_match_count(num_workers, 0);
     std::vector<std::size_t> local_total_count(num_workers, 0);
 
+    // With query filters, also score every query on its own.
+    const auto* qf = dataset->query_filters();
+    std::vector<query_quality> local_quality(num_workers);
+
     auto recall_range = [&](size_t start, size_t end, int tid) {
       for (size_t i_out_idx = start; i_out_idx < end; ++i_out_idx) {
         auto* candidates       = neighbors_host + i_out_idx * k;
-        auto [matching, total] = gt_maps->count_matches(orig_query_idx(i_out_idx), candidates, k);
+        auto query_idx         = orig_query_idx(i_out_idx);
+        auto [matching, total] = gt_maps->count_matches(query_idx, candidates, k);
         local_match_count[tid] += matching;
         local_total_count[tid] += total;
+        if (qf != nullptr) {
+          local_quality[tid].add(*qf, *gt_maps, query_idx, candidates, k, matching, total);
+        }
       }
     };
 
@@ -418,6 +509,35 @@ void bench_search(::benchmark::State& state,
     enough under assumption that the filtering is more-or-less uniform.
     */
     state.counters.insert({"Recall", {actual_recall, benchmark::Counter::kAvgThreads}});
+
+    if (qf != nullptr) {
+      query_quality quality{};
+      for (const auto& q : local_quality) {
+        quality.merge(q);
+      }
+      if (quality.truth_failing > 0) {
+        state.SkipWithError(
+          "The ground truth doesn't match the query filters: " +
+          std::to_string(quality.truth_failing) +
+          " true neighbors fail the filter of their query. The ground truth must hold the exact "
+          "answers under 'query_filter_file'.");
+        return;
+      }
+      /* NOTE: quality counters in the throughput mode
+
+      Like `Recall`, the counters are averaged over the threads. Each thread scores the queries of
+      its own result buffer; given enough iterations, every thread scores the whole query set.
+      */
+      const auto avg = benchmark::Counter::kAvgThreads;
+      if (quality.scored > 0) {
+        state.counters.insert(
+          {"RecallMean", {quality.recall_sum / static_cast<double>(quality.scored), avg}});
+        state.counters.insert({"RecallMin", {quality.recall_min, avg}});
+      }
+      state.counters.insert({"Short", {static_cast<double>(quality.short_results), avg}});
+      state.counters.insert({"Failing", {static_cast<double>(quality.failing), avg}});
+      state.counters.insert({"EmptyTruth", {static_cast<double>(quality.empty_truth), avg}});
+    }
   }
 }
 
@@ -538,6 +658,9 @@ void dispatch_benchmark(std::string cmdline,
   auto base_file     = dataset_conf.base_file;
   auto query_file    = dataset_conf.query_file;
   auto gt_file       = dataset_conf.groundtruth_neighbors_file;
+  // Query filters are used in the search mode only.
+  auto filters_file      = search_mode ? dataset_conf.filters_file : std::nullopt;
+  auto query_filter_file = search_mode ? dataset_conf.query_filter_file : std::nullopt;
   auto dataset =
     std::make_shared<bench::dataset<T>>(dataset_conf.name,
                                         base_file,
@@ -546,7 +669,9 @@ void dispatch_benchmark(std::string cmdline,
                                         query_file,
                                         dataset_conf.distance,
                                         gt_file,
-                                        search_mode ? dataset_conf.filtering_rate : std::nullopt);
+                                        search_mode ? dataset_conf.filtering_rate : std::nullopt,
+                                        filters_file,
+                                        query_filter_file);
   ::benchmark::AddCustomContext("dataset", dataset_conf.name);
   ::benchmark::AddCustomContext("distance", dataset_conf.distance);
   std::vector<configuration::index>& indices = conf.get_indices();

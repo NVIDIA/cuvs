@@ -55,6 +55,10 @@ class Dataset:
         Path to ground truth neighbors file
     groundtruth_distances_file : Optional[str]
         Path to ground truth distances file
+    filters_file : Optional[str]
+        Path to the per-query filter bitsets (one bitset per filter)
+    query_filter_file : Optional[str]
+        Path to the map from each query to its filter
     metadata : Optional[Dict[str, Any]]
         Additional dataset metadata like {"subset_size": 10000}
     """
@@ -71,6 +75,8 @@ class Dataset:
         query_file: Optional[str] = None,
         groundtruth_neighbors_file: Optional[str] = None,
         groundtruth_distances_file: Optional[str] = None,
+        filters_file: Optional[str] = None,
+        query_filter_file: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ):
         self.name = name
@@ -96,6 +102,8 @@ class Dataset:
         self.query_file = query_file
         self.groundtruth_neighbors_file = groundtruth_neighbors_file
         self.groundtruth_distances_file = groundtruth_distances_file
+        self.filters_file = filters_file
+        self.query_filter_file = query_filter_file
         self.metadata = metadata or {}
 
     @property

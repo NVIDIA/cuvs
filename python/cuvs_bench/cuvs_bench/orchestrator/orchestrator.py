@@ -669,6 +669,8 @@ class BenchmarkOrchestrator:
             query_file=dataset_config.query_file,
             groundtruth_neighbors_file=dataset_config.groundtruth_neighbors_file,
             groundtruth_distances_file=dataset_config.groundtruth_distances_file,
+            filters_file=dataset_config.filters_file,
+            query_filter_file=dataset_config.query_filter_file,
             distance_metric=dataset_config.distance,
             metadata={"subset_size": dataset_config.subset_size},
         )
