@@ -39,6 +39,8 @@ struct single_cta_features {
 
   /// One cp.async.bulk query copy, kept unswizzled for 16 B shared loads.
   static constexpr bool kQueryTma = kTuned && kFloat;
+  /// L2 bulk prefetch of each team's next child row.
+  static constexpr bool kPrefetch = kSm100 && kFloat;
 };
 
 }  // namespace cuvs::neighbors::cagra::detail

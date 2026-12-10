@@ -42,10 +42,81 @@ namespace cuvs::neighbors::cagra::detail::single_cta_search {
 // sample_filter is declared in extern_device_functions.cuh
 using cuvs::neighbors::detail::sample_filter;
 
-// JIT versions of compute_distance_to_random_nodes and compute_distance_to_child_nodes
-// are now shared in device_common_jit.cuh - use fully qualified names
-using cuvs::neighbors::cagra::detail::device::compute_distance_to_child_nodes_jit;
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_random_nodes_jit;
+
+// device::compute_distance_to_child_nodes_jit for single-CTA, with the TuneTag features.
+template <typename TuneTag, typename IndexT, typename DistanceT, typename DataT>
+RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
+  IndexT* __restrict__ result_child_indices_ptr,
+  DistanceT* __restrict__ result_child_distances_ptr,
+  const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* smem_desc,
+  const IndexT* __restrict__ knn_graph,
+  const uint32_t knn_k,
+  IndexT* __restrict__ visited_hashmap_ptr,
+  const uint32_t visited_hash_bitlen,
+  const IndexT* __restrict__ parent_indices,
+  const IndexT* __restrict__ internal_topk_list,
+  const uint32_t search_width)
+{
+  using features                    = single_cta_features<TuneTag, DataT>;
+  constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
+  constexpr IndexT invalid_index    = ~static_cast<IndexT>(0);
+  const uint32_t num_k              = knn_k * search_width;
+
+  // Read child indices of parents from knn graph and check if the distance computation is
+  // necessary.
+  for (uint32_t i = threadIdx.x; i < num_k; i += blockDim.x) {
+    const IndexT smem_parent_id = parent_indices[i / knn_k];
+    IndexT child_id             = invalid_index;
+    if (smem_parent_id != invalid_index) {
+      const auto parent_id = internal_topk_list[smem_parent_id] & ~index_msb_1_mask;
+      child_id             = knn_graph[(i % knn_k) + (static_cast<int64_t>(knn_k) * parent_id)];
+    }
+    if (child_id != invalid_index &&
+        hashmap::insert(visited_hashmap_ptr, visited_hash_bitlen, child_id) == 0) {
+      child_id = invalid_index;
+    }
+    result_child_indices_ptr[i] = child_id;
+  }
+  __syncthreads();
+
+  const auto team_size_bits = smem_desc->team_size_bitshift_from_smem();
+  const uint32_t n_teams    = blockDim.x >> team_size_bits;
+  const auto max_i          = raft::round_up_safe(num_k, device::warp_size >> team_size_bits);
+  const auto args           = smem_desc->args.load();
+  const bool lead_lane      = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
+
+  // The lead lane reads the team's next slot one round ahead, for its prefetch.
+  IndexT ahead_id = invalid_index;
+  if constexpr (features::kPrefetch) {
+    const uint32_t s = (threadIdx.x >> team_size_bits) + n_teams;
+    if (lead_lane && s < num_k) { ahead_id = result_child_indices_ptr[s]; }
+  }
+
+  for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += n_teams) {
+    if constexpr (features::kPrefetch) {
+      if (ahead_id != invalid_index) {
+        cuvs::neighbors::cagra::detail::prefetch_dataset_row<DataT, IndexT, DistanceT>(args,
+                                                                                       ahead_id);
+      }
+      const uint32_t s = i + 2 * n_teams;
+      ahead_id         = (lead_lane && s < num_k) ? result_child_indices_ptr[s] : invalid_index;
+    }
+    const bool valid_i  = i < num_k;
+    const auto child_id = valid_i ? result_child_indices_ptr[i] : invalid_index;
+
+    const bool valid_child = child_id != invalid_index;
+    const auto child_dist =
+      cuvs::neighbors::cagra::detail::compute_distance<DataT, IndexT, DistanceT>(
+        args, child_id, valid_child, team_size_bits);
+    __syncwarp();
+
+    // Store the distance
+    if (valid_i && lead_lane) {
+      result_child_distances_ptr[i] = valid_child ? child_dist : raft::upper_bound<DistanceT>();
+    }
+  }
+}
 
 // JIT search_core - setup_workspace/compute_distance via function pointers
 template <bool TOPK_BY_BITONIC_SORT,
@@ -282,7 +353,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     __syncthreads();
     // compute the norms between child nodes and query node using JIT version
     _CLK_START();
-    compute_distance_to_child_nodes_jit<IndexT, DistanceT, DataT>(
+    compute_distance_to_child_nodes<TuneTag, IndexT, DistanceT, DataT>(
       result_indices_buffer + internal_topk,
       result_distances_buffer + internal_topk,
       smem_desc,
@@ -290,13 +361,11 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       graph_degree,
       local_visited_hashmap_ptr,
       hash_bitlen,
-      (IndexT*)nullptr,
-      0u,
       parent_list_buffer,
       result_indices_buffer,
       search_width);
     // Critical: __syncthreads() must be reached by ALL threads
-    // If any thread is stuck in compute_distance_to_child_nodes_jit, this will hang
+    // If any thread is stuck in compute_distance_to_child_nodes, this will hang
     __syncthreads();
     _CLK_REC(clk_compute_distance);
 

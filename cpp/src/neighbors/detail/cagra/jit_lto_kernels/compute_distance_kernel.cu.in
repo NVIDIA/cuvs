@@ -58,4 +58,20 @@ __device__ distance_t compute_distance<data_t, index_t, distance_t>(const args_t
   }
 }
 
+template <>
+__device__ void prefetch_dataset_row<data_t, index_t, distance_t>(const args_t args,
+                                                                  index_t dataset_index)
+{
+  prefetch_dataset_row_impl<k_team_size,
+                            k_dataset_block_dim,
+                            k_pq_bits,
+                            k_pq_len,
+                            codebook_t,
+                            data_t,
+                            index_t,
+                            distance_t,
+                            query_t,
+                            tune_t>(args, dataset_index);
+}
+
 }  // namespace cuvs::neighbors::cagra::detail

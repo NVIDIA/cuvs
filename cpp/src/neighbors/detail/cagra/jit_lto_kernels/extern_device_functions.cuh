@@ -37,6 +37,12 @@ compute_distance(const typename dataset_descriptor_base_t<DataT, IndexT, Distanc
                  bool valid,
                  uint32_t team_size_bits);
 
+/// Prefetch hint for a row computed soon; a no-op unless the distance fragment is tuned.
+template <typename DataT, typename IndexT, typename DistanceT>
+extern __device__ void prefetch_dataset_row(
+  const typename dataset_descriptor_base_t<DataT, IndexT, DistanceT>::args_t args,
+  IndexT dataset_index);
+
 }  // namespace cuvs::neighbors::cagra::detail
 
 namespace cuvs::neighbors::detail {

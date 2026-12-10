@@ -390,4 +390,30 @@ __device__ DistanceT compute_distance_impl(
   }
 }
 
+template <uint32_t TeamSize,
+          uint32_t DatasetBlockDim,
+          uint32_t PQ_BITS,
+          uint32_t PQ_LEN,
+          typename CodebookT,
+          typename DataT,
+          typename IndexT,
+          typename DistanceT,
+          typename QueryT,
+          typename TuneTag>
+__device__ void prefetch_dataset_row_impl(
+  const typename dataset_descriptor_base_t<DataT, IndexT, DistanceT>::args_t args,
+  IndexT dataset_index)
+{
+  if constexpr (PQ_BITS == 0 && PQ_LEN == 0 && std::is_same_v<CodebookT, void> &&
+                single_cta_features<TuneTag, DataT>::kPrefetch) {
+    using desc_t =
+      standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
+    const DataT* row =
+      desc_t::ptr(args) + static_cast<std::uint64_t>(desc_t::ld(args)) * dataset_index;
+    const uint32_t bytes = raft::round_up_safe<uint32_t>(args.dim * sizeof(DataT), 16);
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(__cvta_generic_to_global(row)),
+                 "r"(bytes));
+  }
+}
+
 }  // namespace cuvs::neighbors::cagra::detail
