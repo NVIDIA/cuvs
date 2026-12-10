@@ -351,6 +351,22 @@ const std::vector<NNInputs<IdxT>> input_fp32_fused = [] {
                     uint64_t(31415926),
                     0.1,
                     cuvs::distance::detail::Top1nnBackend::Cutile});
+  // Full-dim tiles
+  for (int k : {4, 36, 64, 100, 128}) {
+    for (auto metric : {DistanceType::L2Expanded,
+                        DistanceType::L2SqrtExpanded,
+                        DistanceType::CosineExpanded,
+                        DistanceType::InnerProduct}) {
+      inputs.push_back({10000,
+                        777,
+                        k,
+                        metric,
+                        metric == DistanceType::L2SqrtExpanded,
+                        uint64_t(31415926),
+                        0.1,
+                        cuvs::distance::detail::Top1nnBackend::Cutile});
+    }
+  }
 #endif
   return inputs;
 }();
@@ -724,6 +740,31 @@ const std::vector<NNInputs<IdxT>> input_fp16_cutile = {
    3071,
    DistanceType::L2Expanded,
    false,
+   uint64_t(31415926),
+   0.1,
+   cuvs::distance::detail::Top1nnBackend::Cutile},
+  // Full-dim tiles
+  {10000,
+   777,
+   8,
+   DistanceType::L2Expanded,
+   false,
+   uint64_t(31415926),
+   0.1,
+   cuvs::distance::detail::Top1nnBackend::Cutile},
+  {10000,
+   777,
+   40,
+   DistanceType::CosineExpanded,
+   false,
+   uint64_t(31415926),
+   0.1,
+   cuvs::distance::detail::Top1nnBackend::Cutile},
+  {10000,
+   777,
+   104,
+   DistanceType::L2SqrtExpanded,
+   true,
    uint64_t(31415926),
    0.1,
    cuvs::distance::detail::Top1nnBackend::Cutile},

@@ -423,6 +423,72 @@
           "data_abbrev": "f",
           "_abi": [
             {
+              "matrix_layout": "full_dim",
+              "tile_m": 128,
+              "tile_n": 128,
+              "occupancy": 2,
+              "_tile_k_full": [
+                {
+                  "tile_k": 32,
+                  "abi_abbrev": "fd32",
+                  "abi_tag": "cutile_abi_full_dim<32>"
+                },
+                {
+                  "tile_k": 64,
+                  "abi_abbrev": "fd64",
+                  "abi_tag": "cutile_abi_full_dim<64>"
+                },
+                {
+                  "tile_k": 128,
+                  "abi_abbrev": "fd128",
+                  "abi_tag": "cutile_abi_full_dim<128>"
+                }
+              ]
+            }
+          ],
+          "gpu_code": "sm_90",
+          "cc_major": 9,
+          "cc_minor": 0,
+          "arch_tag": "cutile_arch_9_0"
+        },
+        {
+          "data_type": "half",
+          "data_abbrev": "h",
+          "_abi": [
+            {
+              "matrix_layout": "full_dim",
+              "tile_m": 128,
+              "tile_n": 128,
+              "occupancy": 2,
+              "_tile_k_full": [
+                {
+                  "tile_k": 32,
+                  "abi_abbrev": "fd32",
+                  "abi_tag": "cutile_abi_full_dim<32>"
+                },
+                {
+                  "tile_k": 64,
+                  "abi_abbrev": "fd64",
+                  "abi_tag": "cutile_abi_full_dim<64>"
+                },
+                {
+                  "tile_k": 128,
+                  "abi_abbrev": "fd128",
+                  "abi_tag": "cutile_abi_full_dim<128>"
+                }
+              ]
+            }
+          ],
+          "gpu_code": "sm_90",
+          "cc_major": 9,
+          "cc_minor": 0,
+          "arch_tag": "cutile_arch_9_0"
+        },
+        {
+          "data_type": "float",
+          "data_abbrev": "f",
+          "_abi": [
+            {
               "matrix_layout": "high_dim",
               "abi_abbrev": "hd",
               "abi_tag": "cutile_abi_high_dim",

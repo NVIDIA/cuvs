@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <string>
 #include <type_traits>
 
 #include <cuvs/detail/jit_lto/TileAlgorithmPlanner.hpp>
@@ -241,6 +242,63 @@ struct Fused1nnTilePlanner<DataT, cutile_abi_high_dim>
                                      fused_1nn_matrix_tile_f_cutile_arch_12_0_hd,
                                      cutile_abi_high_dim,
                                      cutile_arch_12_0>>();
+    }
+  }
+};
+
+/**
+ * sm_90 tile of the full-dim export for K <= TileK, generated from the JSON entries with
+ * abi_abbrev="fd<TileK>"; void when there is none.
+ */
+template <bool IsFloat, int TileK>
+auto fused_1nn_full_dim_tile_sm90()
+{
+  if constexpr (IsFloat && TileK == 32) {
+    return fused_1nn_matrix_tile_f_cutile_arch_9_0_fd32{};
+  } else if constexpr (IsFloat && TileK == 64) {
+    return fused_1nn_matrix_tile_f_cutile_arch_9_0_fd64{};
+  } else if constexpr (IsFloat && TileK == 128) {
+    return fused_1nn_matrix_tile_f_cutile_arch_9_0_fd128{};
+  } else if constexpr (!IsFloat && TileK == 32) {
+    return fused_1nn_matrix_tile_h_cutile_arch_9_0_fd32{};
+  } else if constexpr (!IsFloat && TileK == 64) {
+    return fused_1nn_matrix_tile_h_cutile_arch_9_0_fd64{};
+  } else if constexpr (!IsFloat && TileK == 128) {
+    return fused_1nn_matrix_tile_h_cutile_arch_9_0_fd128{};
+  } else {
+    return;
+  }
+}
+
+template <typename DataT, int TileK>
+struct Fused1nnTilePlanner<DataT, cutile_abi_full_dim<TileK>>
+  : cuvs::detail::jit_lto::TileAlgorithmPlanner {
+  using DataTag  = std::conditional_t<std::is_same_v<DataT, float>,
+                                      cuvs::neighbors::detail::tag_f,
+                                      cuvs::neighbors::detail::tag_h>;
+  using IndexTag = cuvs::neighbors::detail::tag_index_i32;
+  using Tile90   = decltype(fused_1nn_full_dim_tile_sm90<std::is_same_v<DataT, float>, TileK>());
+
+  inline static cuvs::detail::jit_lto::TileLauncherCache launcher_cache{};
+
+  /** Must match kernel_symbol(..., "full_dim", TileK) in fused_1nn_kernel.py. */
+  Fused1nnTilePlanner()
+    : TileAlgorithmPlanner(
+        std::string(std::is_same_v<DataT, float> ? "fused_1nn_f_i32_fd" : "fused_1nn_h_i32_fd") +
+          std::to_string(TileK),
+        launcher_cache)
+  {
+  }
+
+  void add_entrypoint()
+  {
+    if constexpr (!std::is_void_v<Tile90>) {
+      this->add_static_fragment<
+        fragment_tag_fused_1nn_cubin<DataTag,
+                                     IndexTag,
+                                     Tile90,
+                                     cutile_abi_full_dim<TileK>,
+                                     cuvs::detail::jit_lto::cutile_arch_9_0>>();
     }
   }
 };
