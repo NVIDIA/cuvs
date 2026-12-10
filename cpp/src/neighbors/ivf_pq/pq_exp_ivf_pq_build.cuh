@@ -3,7 +3,7 @@
 #pragma once
 
 #include "ivf_pq_build.cuh"
-#include "pq_exp_new.cuh"  // train_per_subset_batched_2d / _3d, gpu_timer
+#include "pq_exp_new.cuh"  // train_per_subset_batched_3d, gpu_timer
 #include "pq_exp_old.cuh"  // train_per_subset_old
 
 #include <raft/util/cudart_utils.hpp>
@@ -20,7 +20,6 @@ namespace cuvs::neighbors::ivf_pq::detail {
 /** Which PER_SUBSPACE training build_batched runs. Chosen in the test with PQ_EXP_VARIANT. */
 enum class pq_exp_variant {
   old_loop,    // train_per_subset_old: looped baseline (copy of the library version)
-  batched_2d,  // train_per_subset_batched_2d: residuals as [pq_n_rows, rot_dim]
   batched_3d   // train_per_subset_batched_3d: residuals as [pq_dim, pq_n_rows, pq_len]
 };
 
@@ -29,13 +28,16 @@ struct pq_exp_options {
   pq_exp_variant variant = pq_exp_variant::old_loop;
   // If non-null, build_batched writes the PQ-training time (ms) here and does not print it.
   float* train_ms = nullptr;
+  // If non-null (and the variant is old_loop), the total k-means cost curve of the PQ training is written
+  // here: the cost summed over the subspaces, every kCostEvery iterations (see pq_exp_old.cuh).
+  std::vector<double>* cost_curve = nullptr;
 };
 
 // ---------------------------------------------------------------------------------------------
 // COPY of build() from ivf_pq_build.cuh (the overload that takes `dataset` and returns an index,
 // approx. lines 1240-1399; re-check line numbers against the current tree). Body is unchanged
 // except for the name (build -> build_batched), the NVTX labels, the options parameter, and the
-// training switch (opts.variant picks train_per_subset_old / _batched_2d / _batched_3d;
+// training switch (opts.variant picks train_per_subset_old / _batched_3d;
 // PER_CLUSTER still calls the library's train_per_cluster).
 // ---------------------------------------------------------------------------------------------
 template <typename T, typename IdxT, typename accessor>
@@ -185,16 +187,8 @@ auto build_batched(
                                  trainset.data_handle(),
                                  labels.data(),
                                  params.kmeans_n_iters,
-                                 params.max_train_points_per_pq_code);
-            break;
-          case pq_exp_variant::batched_2d:
-            train_per_subset_batched_2d(handle,
-                                        impl.get(),
-                                        n_rows_train,
-                                        trainset.data_handle(),
-                                        labels.data(),
-                                        params.kmeans_n_iters,
-                                        params.max_train_points_per_pq_code);
+                                 params.max_train_points_per_pq_code,
+                                 opts.cost_curve);
             break;
           case pq_exp_variant::batched_3d:
             train_per_subset_batched_3d(handle,
@@ -226,7 +220,7 @@ auto build_batched(
       std::printf("[train] %s: %.1f ms\n",
                   opts.variant == pq_exp_variant::old_loop
                     ? "old"
-                    : (opts.variant == pq_exp_variant::batched_2d ? "2d" : "3d"),
+                    : "3d",
                   train_ms);
     }
   }
@@ -268,56 +262,6 @@ inline float time_ms(raft::resources const& handle,
   }
   std::sort(times.begin(), times.end());
   return times[times.size() / 2];
-}
-
-// ---------------------------------------------------------------------------------------------
-// Comparison
-// ---------------------------------------------------------------------------------------------
-
-struct compare_result {
-  double max_abs = 0;  // largest |a - b|
-  double max_rel = 0;  // largest |a - b| / max(|b|, tiny)
-  size_t n_bad   = 0;  // elements with |a - b| > atol + rtol * |b|
-  size_t n       = 0;
-};
-
-/** Compares two device buffers of n elements. a = new result, b = reference. */
-template <typename T>
-inline auto compare_device(raft::resources const& handle,
-                           const T* a,
-                           const T* b,
-                           size_t n,
-                           double atol = 1e-5,
-                           double rtol = 1e-4) -> compare_result
-{
-  auto stream = raft::resource::get_cuda_stream(handle);
-  std::vector<T> ha(n), hb(n);
-  raft::update_host(ha.data(), a, n, stream);
-  raft::update_host(hb.data(), b, n, stream);
-  RAFT_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-
-  compare_result r;
-  r.n = n;
-  for (size_t i = 0; i < n; i++) {
-    double x = static_cast<double>(ha[i]);
-    double y = static_cast<double>(hb[i]);
-    double d = std::abs(x - y);
-    r.max_abs = std::max(r.max_abs, d);
-    r.max_rel = std::max(r.max_rel, d / std::max(std::abs(y), 1e-30));
-    if (d > atol + rtol * std::abs(y)) r.n_bad++;
-  }
-  return r;
-}
-
-inline void print_compare(const char* stage, const compare_result& r)
-{
-  std::printf("[compare] %-28s n=%zu  max_abs=%.3e  max_rel=%.3e  n_bad=%zu  -> %s\n",
-              stage,
-              r.n,
-              r.max_abs,
-              r.max_rel,
-              r.n_bad,
-              r.n_bad == 0 ? "MATCH" : "MISMATCH");
 }
 
 inline void print_timing(const char* stage, float old_ms, float new_ms)

@@ -4,160 +4,46 @@
 //
 // Run:
 //   ./cpp/build/gtests/PQ_EXPERIMENT                         # old looped baseline
-//   PQ_EXP_VARIANT=2d ./cpp/build/gtests/PQ_EXPERIMENT       # residuals as [pq_n_rows, rot_dim]
 //   PQ_EXP_VARIANT=3d ./cpp/build/gtests/PQ_EXPERIMENT       # residuals as [pq_dim, pq_n_rows, pq_len]
 //
+// Correctness test of the batched calc_centers_and_sizes (random data and labels, no build):
+//   ./cpp/build/gtests/PQ_EXPERIMENT --gtest_filter=PqExperiment.CalcCentersAndSizes
+//
 // Environment variables:
-//   PQ_EXP_VARIANT=old|2d|3d   which PER_SUBSPACE training to run (default: old)
+//   PQ_EXP_VARIANT=old|3d      which PER_SUBSPACE training to run (default: old)
 //   PQ_EXP_REPEATS=N           number of timed runs (default 5)
 //   PQ_EXP_WARMUP=N            number of untimed warm-up runs before them (default 1)
-//   PQ_EXP_CHECK=1             2d/3d only: also run the old per-subspace residual loop, time it and
-//                              compare the results (use with PQ_EXP_REPEATS=1)
+//   PQ_EXP_PQ_DIM=N            number of subspaces (default 32); pq_len = ceil(dim / N)
+//   PQ_EXP_DIM=N               dimension of the random dataset (default 128)
+//   PQ_EXP_N_ROWS=N            number of rows of the random dataset (default 100000)
+//   PQ_EXP_PQ_BITS=N           bits per PQ code, so 2^N centers per subspace (default 8)
+//   PQ_EXP_KMEANS_ITERS=N      iterations of the k-means of each subspace (default 20)
+//   PQ_EXP_N_LISTS=N           number of coarse lists (default 1024, the library's default)
+//   PQ_EXP_TRAINSET_FRACTION=F fraction of the rows used for training (default: the library's 0.5)
+//   PQ_EXP_PQ_DIM=0            let the library choose pq_dim (dim >= 128: about dim / 2, so pq_len 2)
+//   PQ_EXP_RUN_EM=1            run the EM loop of the old k-means (default: off, see pq_exp_old.cuh)
+//   PQ_EXP_BALANCE=on|off      rebalancing as the library (on, default), or no adjust_centers at all
+//   PQ_EXP_CSV=path            append one result row per run (reconstruction error etc.)
+//   PQ_EXP_DATA=path           use the first PQ_EXP_N_ROWS rows of this .fbin file (header: uint32
+//                              rows, uint32 dim; then float32 or uint8 row-major, told apart by
+//                              the file size; uint8 is converted to float) instead of random data;
+//                              by default ALL rows of the file are used (PQ_EXP_N_ROWS limits them);
+//                              the dataset is kept in host memory, as the library's build takes it;
+//                              PQ_EXP_DIM is then ignored (the dimension comes from the file)
+//
+// The rebalancing test (settings A-E, with and without rebalancing, error + recall, prints the tables;
+// no flags, the datasets and settings are lists inside the test):
+//   ./cpp/build/gtests/PQ_EXPERIMENT --gtest_filter=PqExperiment.Rebalancing
 //
 // Only output lines starting with [train], [build], [summary], [timing], [compare] are ours:
 //   ./cpp/build/gtests/PQ_EXPERIMENT | grep -E '^\[(train|build|summary|timing|compare)\]'
 
 #include <gtest/gtest.h>
 
-#include "pq_exp_ivf_pq_build.cuh"  // build_batched, timers, compare helpers
-#include "pq_exp_new.cuh"           // new batched versions
-#include "pq_exp_old.cuh"           // old / reference versions
-
-#include <cuvs/neighbors/ivf_pq.hpp>
-#include <raft/core/device_mdarray.hpp>
-#include <raft/core/resources.hpp>
-#include <raft/random/rng.cuh>
-
-#include <algorithm>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <string>
-#include <vector>
-
-namespace pqd = cuvs::neighbors::ivf_pq::detail;
-
-namespace {
-
-int env_int(const char* name, int default_value)
-{
-  const char* v = std::getenv(name);
-  if (v == nullptr || *v == '\0') return default_value;
-  return std::atoi(v);
-}
-
-struct stats {
-  double mean = 0, stddev = 0, median = 0, min = 0, max = 0;
-};
-
-stats compute_stats(std::vector<float> v)
-{
-  stats s;
-  if (v.empty()) return s;
-  std::sort(v.begin(), v.end());
-  double sum = 0;
-  for (float x : v) {
-    sum += x;
-  }
-  s.mean = sum / v.size();
-  double sq = 0;
-  for (float x : v) {
-    sq += (x - s.mean) * (x - s.mean);
-  }
-  s.stddev = v.size() > 1 ? std::sqrt(sq / (v.size() - 1)) : 0.0;
-  s.median = v[v.size() / 2];
-  s.min    = v.front();
-  s.max    = v.back();
-  return s;
-}
-
-void print_stats(const char* what, const char* variant, const stats& s, int n, int warmup)
-{
-  std::printf(
-    "[summary] %-6s %-7s mean=%7.1f ms  std=%5.1f  median=%7.1f  min=%7.1f  max=%7.1f  "
-    "(n=%d, warmup=%d)\n",
-    what,
-    variant,
-    s.mean,
-    s.stddev,
-    s.median,
-    s.min,
-    s.max,
-    n,
-    warmup);
-}
-
-// Builds an index on a toy dataset several times and reports timing statistics.
-void run_build(pqd::pq_exp_variant variant, const char* variant_name, int n_warmup, int n_repeats)
-{
-  raft::resources handle;
-
-  // toy dataset: random floats on the device
-  int64_t n_rows = 100000, dim = 128;
-  auto dataset = raft::make_device_matrix<float, int64_t>(handle, n_rows, dim);
-  raft::random::RngState rng(1234);
-  raft::random::normal(handle, rng, dataset.data_handle(), n_rows * dim, 0.0f, 1.0f);
-
-  // params
-  cuvs::neighbors::ivf_pq::index_params params;
-  params.n_lists           = 256;
-  params.pq_dim            = 32;
-  params.pq_bits           = 8;
-  params.kmeans_n_iters    = 20;
-  params.codebook_kind     = cuvs::neighbors::ivf_pq::codebook_gen::PER_SUBSPACE;
-  params.metric            = cuvs::distance::DistanceType::L2Expanded;
-  params.add_data_on_build = false;  // we only care about training the codebooks
-
-  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-
-  std::vector<float> train_times, build_times;
-  for (int i = 0; i < n_warmup + n_repeats; i++) {
-    float train_ms = 0;
-    pqd::pq_exp_options opts;
-    opts.variant  = variant;
-    opts.train_ms = &train_ms;  // build_batched stores the PQ-training time here
-
-    pqd::gpu_timer timer;
-    timer.start(stream);
-    auto idx = pqd::build_batched<float, int64_t>(
-      handle, params, raft::make_const_mdspan(dataset.view()), opts);
-    float build_ms = timer.stop(stream);
-
-    bool is_warmup = i < n_warmup;
-    std::printf("[train] %s run %d%s: %.1f ms   [build] %.1f ms\n",
-                variant_name,
-                i,
-                is_warmup ? " (warmup)" : "",
-                train_ms,
-                build_ms);
-    if (!is_warmup) {
-      train_times.push_back(train_ms);
-      build_times.push_back(build_ms);
-    }
-  }
-
-  print_stats("train", variant_name, compute_stats(train_times), n_repeats, n_warmup);
-  print_stats("build", variant_name, compute_stats(build_times), n_repeats, n_warmup);
-}
-
-}  // namespace
-
-// Variant is selected with PQ_EXP_VARIANT=old|2d|3d (default: old).
-TEST(PqExperiment, Build)
-{
-  const char* env  = std::getenv("PQ_EXP_VARIANT");
-  std::string name = (env != nullptr && *env != '\0') ? env : "old";
-  pqd::pq_exp_variant variant;
-  if (name == "old") {
-    variant = pqd::pq_exp_variant::old_loop;
-  } else if (name == "2d") {
-    variant = pqd::pq_exp_variant::batched_2d;
-  } else if (name == "3d") {
-    variant = pqd::pq_exp_variant::batched_3d;
-  } else {
-    FAIL() << "PQ_EXP_VARIANT must be old, 2d or 3d (got '" << name << "')";
-  }
-  int n_repeats = std::max(1, env_int("PQ_EXP_REPEATS", 5));
-  int n_warmup  = std::max(0, env_int("PQ_EXP_WARMUP", 1));
-  run_build(variant, name.c_str(), n_warmup, n_repeats);
-}
+// The tests, one file per area. Every test is registered with gtest when its file is included, and keeps
+// its name (PqExperiment.<name>), so the --gtest_filter values did not change.
+#include "pq_exp_test_adjust_centers.cuh"  // AdjustCenters
+#include "pq_exp_test_calc_centers.cuh"    // CalcCentersAndSizes, CalcCentersAndSizesPerf
+#include "pq_exp_test_pipeline.cuh"        // Build, BatchedPipeline, BatchedPipelineStats, Rebalancing, ...
+#include "pq_exp_test_predict.cuh"         // Predict, PredictCutile, PredictBatchedPerf, ...
+#include "pq_exp_test_setup.cuh"           // BuildClusters, Residuals, HistogramScratch
