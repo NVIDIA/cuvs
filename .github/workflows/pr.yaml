@@ -36,6 +36,7 @@ jobs:
       - wheel-build-cuvs
       - wheel-tests-cuvs
       - devcontainer
+      - solr-cuvs-validation
     uses: rapidsai/shared-workflows/.github/workflows/pr-builder.yaml@main
     permissions:
       contents: read
@@ -819,3 +820,17 @@ jobs:
         sccache --zero-stats;
         build-all -j0 --verbose;
         sccache --show-adv-stats;
+  # Temporary validation against a successful main nightly. Like the nightly caller, it
+  # names no build run, so the newest successful build of the pinned commit is used.
+  # Remove this job and its pr-builder dependency before merging the nightly-only integration.
+  solr-cuvs-validation:
+    needs: checks
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/solr-cuvs.yaml
+    with:
+      cuvs_commit: 866153ac515c825685d483b1509da3ce8c5c4cda
+      branch: main
+      date: '2026-12-09'
+      continue_on_error: false
