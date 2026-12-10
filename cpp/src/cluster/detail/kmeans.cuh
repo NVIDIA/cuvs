@@ -132,13 +132,18 @@ void initRandom(raft::resources const& handle,
  * 3:   Sample x in X with probability p_x = d^2(x, C) / phi_X (C)
  * 4:   C = C U {x}
  * 5: end for
+ *
+ * When sample_weight is given, every x counts w_x times: step 1 samples x with probability
+ * w_x / sum(w), step 3 with probability w_x d^2(x, C) / sum_y w_y d^2(y, C).
  */
 template <typename DataT, typename IndexT>
-void kmeansPlusPlus(raft::resources const& handle,
-                    const cuvs::cluster::kmeans::params& params,
-                    raft::device_matrix_view<const DataT, IndexT> X,
-                    raft::device_matrix_view<DataT, IndexT> centroidsRawData,
-                    rmm::device_uvector<char>& workspace)
+void kmeansPlusPlus(
+  raft::resources const& handle,
+  const cuvs::cluster::kmeans::params& params,
+  raft::device_matrix_view<const DataT, IndexT> X,
+  raft::device_matrix_view<DataT, IndexT> centroidsRawData,
+  rmm::device_uvector<char>& workspace,
+  std::optional<raft::device_vector_view<const DataT, IndexT>> sample_weight = std::nullopt)
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("kmeansPlusPlus");
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
@@ -146,6 +151,9 @@ void kmeansPlusPlus(raft::resources const& handle,
   auto n_features     = X.extent(1);
   auto n_clusters     = params.n_clusters;
   auto metric         = params.metric;
+
+  RAFT_EXPECTS(!sample_weight.has_value() || sample_weight->extent(0) == n_samples,
+               "invalid parameter (sample_weight!=n_samples)");
 
   // number of seeding trials for each center (except the first)
   auto n_trials = 2 + static_cast<int>(std::ceil(log(n_clusters)));
@@ -165,6 +173,9 @@ void kmeansPlusPlus(raft::resources const& handle,
   auto costPerCandidate   = raft::make_device_vector<DataT, IndexT>(handle, n_trials);
   auto minClusterDistance = raft::make_device_vector<DataT, IndexT>(handle, n_samples);
   auto distBuffer         = raft::make_device_matrix<DataT, IndexT>(handle, n_trials, n_samples);
+  // w_x * d^2(x, C), only needed with sample_weight
+  auto weightedMinClusterDistance =
+    raft::make_device_vector<DataT, IndexT>(handle, sample_weight.has_value() ? n_samples : 0);
 
   rmm::device_uvector<DataT> L2NormBuf_OR_DistBuf(0, stream);
   rmm::device_scalar<DataT> clusterCost(stream);
@@ -172,8 +183,12 @@ void kmeansPlusPlus(raft::resources const& handle,
 
   // Device and matrix views
   raft::device_vector_view<IndexT, IndexT> indices_view(indices.data_handle(), n_trials);
-  auto const_weights_view =
-    raft::make_device_vector_view<const DataT, IndexT>(minClusterDistance.data_handle(), n_samples);
+  auto const_weights_view = raft::make_const_mdspan(minClusterDistance.view());
+  auto sampling_weights_view = sample_weight.has_value()
+                                 ? raft::make_const_mdspan(weightedMinClusterDistance.view())
+                                 : const_weights_view;
+  const DataT* sample_weight_ptr =
+    sample_weight.has_value() ? sample_weight->data_handle() : nullptr;
   auto const_indices_view =
     raft::make_device_vector_view<const IndexT, IndexT>(indices.data_handle(), n_trials);
   auto const_X_view =
@@ -227,9 +242,22 @@ void kmeansPlusPlus(raft::resources const& handle,
   std::mt19937 gen(params.rng_state.seed);
   std::uniform_int_distribution<> dis(0, n_samples - 1);
 
-  // <<< Step-1 >>>: C <-- sample a point uniformly at random from X
+  // <<< Step-1 >>>: C <-- sample a point uniformly (or proportionally to sample_weight) from X
+  IndexT initialCentroidIdx = 0;
+  if (sample_weight.has_value()) {
+    raft::random::discrete(handle,
+                           rng,
+                           raft::make_device_vector_view<IndexT, IndexT>(indices.data_handle(), 1),
+                           *sample_weight);
+    raft::copy(handle,
+               raft::make_host_scalar_view(&initialCentroidIdx),
+               raft::make_device_scalar_view(indices.data_handle()));
+    raft::resource::sync_stream(handle);
+  } else {
+    initialCentroidIdx = dis(gen);
+  }
   auto initialCentroid = raft::make_device_matrix_view<const DataT, IndexT>(
-    X.data_handle() + dis(gen) * n_features, 1, n_features);
+    X.data_handle() + initialCentroidIdx * n_features, 1, n_features);
   int n_clusters_picked = 1;
 
   // store the chosen centroid in the buffer
@@ -263,7 +291,14 @@ void kmeansPlusPlus(raft::resources const& handle,
     // Choose 'n_trials' centroid candidates from X with probability proportional to the squared
     // distance to the nearest existing cluster
 
-    raft::random::discrete(handle, rng, indices_view, const_weights_view);
+    if (sample_weight.has_value()) {
+      raft::linalg::map(handle,
+                        weightedMinClusterDistance.view(),
+                        raft::mul_op{},
+                        const_weights_view,
+                        *sample_weight);
+    }
+    raft::random::discrete(handle, rng, indices_view, sampling_weights_view);
     raft::matrix::gather(handle, const_X_view, const_indices_view, candidates_view);
 
     // Calculate pairwise distance between X and the centroid candidates
@@ -292,7 +327,11 @@ void kmeansPlusPlus(raft::resources const& handle,
         minDistBuf.data_handle(), minDistBuf.extent(0), minDistBuf.extent(1)),
       raft::make_device_vector_view<DataT, IndexT>(costPerCandidate.data_handle(),
                                                    minDistBuf.extent(0)),
-      static_cast<DataT>(0));
+      static_cast<DataT>(0),
+      false,
+      [sample_weight_ptr] __device__(DataT d, IndexT j) {
+        return sample_weight_ptr == nullptr ? d : d * sample_weight_ptr[j];
+      });
 
     // Greedy Choice - Choose the candidate that has minimum cluster cost
     // ArgMin operation below identifies the index of minimum cost in costPerCandidate
@@ -605,26 +644,12 @@ void initScalableKMeansPlusPlus(raft::resources const& handle,
 
     // Step-8: Recluster the weighted points in C into k clusters
     cuvs::cluster::kmeans::detail::kmeansPlusPlus<DataT, IndexT>(
-      handle, params, potentialCentroids, centroidsRawData, workspace);
-
-    auto inertia = raft::make_host_scalar<DataT>(0);
-    auto n_iter  = raft::make_host_scalar<IndexT>(0);
-    cuvs::cluster::kmeans::params recluster_params;
-    recluster_params.n_clusters = params.n_clusters;
-    recluster_params.init       = cuvs::cluster::kmeans::params::InitMethod::Array;
-    recluster_params.n_init     = 1;
-
-    auto weight_opt = std::make_optional(raft::make_const_mdspan(weight.view()));
-    cuvs::cluster::kmeans::detail::kmeans_fit<DataT, IndexT>(
       handle,
-      recluster_params,
-      raft::make_const_mdspan(potentialCentroids),
-      weight_opt,
+      params,
+      potentialCentroids,
       centroidsRawData,
-      inertia.view(),
-      n_iter.view(),
-      std::ref(workspace));
-
+      workspace,
+      raft::make_const_mdspan(weight.view()));
   } else if ((int)potentialCentroids.extent(0) < n_clusters) {
     // supplement with random
     auto n_random_clusters = n_clusters - potentialCentroids.extent(0);
