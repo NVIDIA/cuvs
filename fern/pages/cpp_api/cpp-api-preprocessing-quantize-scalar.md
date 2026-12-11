@@ -27,7 +27,7 @@ enum class quantization_mode {
 | --- | --- | --- |
 | `GLOBAL` | `` | one lower and one upper bound shared by all dimensions. |
 | `PER_DIM` | `` | a lower and an upper bound for each dimension, so each dimension has its own offset and scale. |
-| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. The L2 distance between two decoded rows is then the shared scale times the L2 distance between their codes, up to rounding of the decoded values. Distances between the original rows differ from that by at most the two rows' reconstruction errors (see compute_max_error and the transform that returns row errors), so integer distances of codes bound them only together with those errors. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
+| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. For the same effective scale and offsets, the scale times the L2 distance between codes differs from the original L2 distance by at most the sum of the two row error bounds. Errors are measured against the affine reconstruction `lower + scale * (code + 128)`, not the output of inverse_transform. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
 
 <a id="preprocessing-quantize-scalar-params"></a>
 ### preprocessing::quantize::scalar::params
@@ -367,7 +367,7 @@ Usage example:
 
 `double`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 **Additional overload:** `preprocessing::quantize::scalar::compute_max_error`
 
@@ -397,7 +397,7 @@ Usage example:
 
 `double`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 <a id="preprocessing-quantize-scalar-transform"></a>
 ### preprocessing::quantize::scalar::transform
@@ -438,7 +438,7 @@ raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<double, int64_t> row_errors);
 ```
 
-row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as compute_max_error is, and is infinity when that distance is not finite. For rows encoded with the same effective shared scale and offsets, use the scaled code distance and both row error bounds to bound the L2 distance between the original rows.
 
 Usage example:
 
@@ -617,7 +617,7 @@ Usage example:
 
 `float`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 **Additional overload:** `preprocessing::quantize::scalar::compute_max_error`
 
@@ -647,7 +647,7 @@ Usage example:
 
 `float`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 **Additional overload:** `preprocessing::quantize::scalar::transform`
 
@@ -687,7 +687,7 @@ raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<float, int64_t> row_errors);
 ```
 
-row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. For rows encoded with the same effective shared scale and offsets, use the scaled code distance and both row error bounds to bound the L2 distance between the original rows.
 
 Usage example:
 
@@ -865,7 +865,7 @@ Usage example:
 
 `float`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 **Additional overload:** `preprocessing::quantize::scalar::compute_max_error`
 
@@ -895,7 +895,7 @@ Usage example:
 
 `float`
 
-upper bound on the L2 error between a row and its int8 encode/decode result
+upper bound on the maximum row L2 error to the affine reconstruction
 
 **Additional overload:** `preprocessing::quantize::scalar::transform`
 
@@ -935,7 +935,7 @@ raft::device_matrix_view<int8_t, int64_t> out,
 raft::device_vector_view<float, int64_t> row_errors);
 ```
 
-row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. For rows encoded with the same effective shared scale and offsets, use the scaled code distance and both row error bounds to bound the L2 distance between the original rows.
 
 Usage example:
 

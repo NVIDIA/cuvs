@@ -68,6 +68,47 @@ void expectDeviceValues(raft::resources const& res,
 }
 
 template <typename T>
+auto affineRowErrors(raft::resources const& res,
+                     quantizer_view<const double> quantizer,
+                     T const* values,
+                     int8_t const* codes,
+                     int64_t rows,
+                     int64_t dim)
+{
+  using op_type = detail::quantize_op<T, int8_t>;
+  using view    = quantizer_view<const double>;
+  std::vector<op_type> ops;
+  if (auto const* global = std::get_if<view::global_type>(&quantizer.value)) {
+    ops.assign(dim, op_type{global->min, global->max});
+  } else if (auto const* shared = std::get_if<view::per_dim_shared_scale_type>(&quantizer.value)) {
+    for (auto lo : copyToHost(res, shared->mins.data_handle(), dim)) {
+      ops.emplace_back(lo, lo, shared->width);
+    }
+  } else {
+    auto const& bounds = std::get<view::per_dim_type>(quantizer.value);
+    auto const mins    = copyToHost(res, bounds.mins.data_handle(), dim);
+    auto const maxs    = copyToHost(res, bounds.maxs.data_handle(), dim);
+    for (int64_t j = 0; j < dim; ++j) {
+      ops.emplace_back(mins[j], maxs[j]);
+    }
+  }
+  std::vector<double> errors(rows);
+  for (int64_t r = 0; r < rows; ++r) {
+    long double norm = 0;
+    for (int64_t j = 0; j < dim; ++j) {
+      auto const i     = r * dim + j;
+      auto const x     = static_cast<long double>(static_cast<double>(values[i]));
+      auto const step  = codes[i] - std::numeric_limits<int8_t>::min();
+      auto const error = (x - ops[j].lower) - static_cast<long double>(ops[j].scale) * step;
+      norm             = std::hypot(norm, error);
+    }
+    auto const rounded = static_cast<double>(norm);
+    errors[r]          = rounded > norm ? std::nextafter(rounded, 0.0) : rounded;
+  }
+  return errors;
+}
+
+template <typename T>
 std::vector<T> makeShiftedDataset(int64_t rows, int64_t dim)
 {
   std::vector<T> values(rows * dim);
@@ -232,11 +273,14 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
         },
         cuvs::alloc_behavior::NO_ALLOCATIONS);
       // Also covers the rows outside the range-fitting sample on the large input.
-      expectReconstructionErrorBound(host_input_.data(),
-                                     re_transformed_input_h.data_handle(),
-                                     rows_,
-                                     cols_,
-                                     compute_max_error(handle, quantizer_1.view(), dataset));
+      auto const errors = affineRowErrors(handle,
+                                          quantizer_1.view(),
+                                          host_input_.data(),
+                                          quantized_input_h.data_handle(),
+                                          rows_,
+                                          cols_);
+      EXPECT_GE(compute_max_error(handle, quantizer_1.view(), dataset),
+                *std::max_element(errors.begin(), errors.end()));
 
       auto quantized_input_d_const_view = raft::make_device_matrix_view<const QuantI, int64_t>(
         quantized_input_d.data_handle(), rows_, cols_);
@@ -392,7 +436,10 @@ void testPerDimensionRange(std::vector<float> const& values,
     EXPECT_TRUE(std::isfinite(decoded[i]));
     EXPECT_NEAR(decoded[i], values[i], tolerance) << i;
   }
-  expectReconstructionErrorBound(values.data(), decoded.data(), input.extent(0), dim, max_error);
+  auto const errors =
+    affineRowErrors(res, owner.view(), values.data(), expected.data(), input.extent(0), dim);
+  EXPECT_TRUE(std::isfinite(max_error));
+  EXPECT_GE(max_error, *std::max_element(errors.begin(), errors.end()));
   if (tolerance == 0.f) {
     auto bounds = std::get<bounds_view>(std::as_const(owner).view().value);
     EXPECT_EQ(copyToHost(res, bounds.mins.data_handle(), dim),
@@ -451,14 +498,13 @@ void testTrainingReconstructionError(params p)
   values.back()  = T{500.f};
   auto input     = makeDeviceInput(res, values, dim);
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-  auto decoded   = raft::make_device_matrix<T, int64_t>(res, rows, dim);
   auto owner     = train(res, p, raft::make_const_mdspan(input.view()));
   auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
   transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), decoded.view());
-  auto reconstructed = copyToHost(res, decoded.data_handle(), values.size());
-  auto maximum =
-    expectReconstructionErrorBound(values.data(), reconstructed.data(), rows, dim, max_error);
+  auto const encoded = copyToHost(res, codes.data_handle(), values.size());
+  auto const errors  = affineRowErrors(res, owner.view(), values.data(), encoded.data(), rows, dim);
+  auto const maximum = *std::max_element(errors.begin(), errors.end());
+  EXPECT_GE(max_error, maximum);
   EXPECT_GT(maximum, 0);
   EXPECT_NEAR(static_cast<double>(max_error),
               static_cast<double>(maximum),
@@ -532,15 +578,14 @@ void testTransformRowErrors(params p)
   transform(res, owner.view(), dataset, codes.view(), errors.view());
   transform(res, owner.view(), dataset, plain.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, plain.data_handle(), rows * dim));
-  auto decoded = raft::make_device_matrix<T, int64_t>(res, rows, dim);
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), decoded.view());
-  auto reconstructed = copyToHost(res, decoded.data_handle(), values.size());
-  auto bounds        = copyToHost(res, errors.data_handle(), rows);
+  auto const encoded = copyToHost(res, codes.data_handle(), values.size());
+  auto const expected =
+    affineRowErrors(res, owner.view(), values.data(), encoded.data(), rows, dim);
+  auto bounds = copyToHost(res, errors.data_handle(), rows);
   for (int64_t r = 0; r < rows; ++r) {
     SCOPED_TRACE(r);
-    auto error = expectReconstructionErrorBound(
-      values.data() + r * dim, reconstructed.data() + r * dim, 1, dim, bounds[r]);
-    EXPECT_NEAR(bounds[r], static_cast<double>(error), static_cast<double>(error) * 2e-6);
+    EXPECT_GE(bounds[r], expected[r]);
+    EXPECT_NEAR(bounds[r], expected[r], expected[r] * 2e-6);
   }
   // The largest row bound is the dataset bound.
   auto const maximum = compute_max_error(res, owner.view(), dataset);
@@ -564,6 +609,30 @@ TYPED_TEST(PerDimensionQuantizationTest, PerDimensionTransformRowErrors)
 TYPED_TEST(PerDimensionQuantizationTest, SharedScaleTransformRowErrors)
 {
   testTransformRowErrors<TypeParam>(params{.5f, quantization_mode::PER_DIM_SHARED_SCALE});
+}
+
+TEST(PerDimensionRangeTest, SharedScalePruningErrorIncludesDecodeRounding)
+{
+  raft::resources res;
+  constexpr float lower = 0x1p24f;
+  auto mins             = makeDeviceInput<double>(res, {lower}, 1);
+  auto owner            = quantizer{
+    res, raft::make_device_vector_view<const double, int64_t>(mins.data_handle(), 1), 255 * 0.75};
+  auto input  = makeDeviceInput<float>(res, {lower, lower + 2}, 1);
+  auto data   = raft::make_const_mdspan(input.view());
+  auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
+  auto errors = raft::make_device_vector<float, int64_t>(res, 2);
+  transform(res, owner.view(), data, codes.view(), errors.view());
+  expectDeviceValues(res, codes.data_handle(), {-128, -125});
+  auto const bounds = copyToHost(res, errors.data_handle(), 2);
+  EXPECT_EQ(bounds[0], 0);
+  EXPECT_GE(bounds[1], 0.25f);
+  EXPECT_NEAR(bounds[1], 0.25f, 1e-6f);
+  EXPECT_EQ(compute_max_error(res, owner.view(), data), bounds[1]);
+  EXPECT_LE(2.25f - bounds[1], 2.1f);
+
+  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  expectDeviceValues(res, input.data_handle(), {lower, lower + 2});
 }
 
 // Rows are read 16 bytes at a time when the width and alignment allow. The same rows one element
@@ -701,9 +770,10 @@ void testDoubleReconstructionError(double scale)
   auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, 3, 2);
   transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
-  auto decoded = copyToHost(res, input.data_handle(), values.size());
-  auto maximum = expectReconstructionErrorBound(values.data(), decoded.data(), 3, 2, max_error);
+  auto const encoded = copyToHost(res, codes.data_handle(), values.size());
+  auto const errors  = affineRowErrors(res, owner.view(), values.data(), encoded.data(), 3, 2);
+  auto const maximum = *std::max_element(errors.begin(), errors.end());
+  EXPECT_GE(max_error, maximum);
   EXPECT_GT(maximum, 0);
   EXPECT_TRUE(std::isfinite(max_error));
   EXPECT_NEAR(max_error, maximum, maximum * 2e-6);
@@ -1145,20 +1215,18 @@ TEST(QuantizationDatasetTest, ManifestViewDrivesOperations)
     EXPECT_TRUE(std::isinf(unmeasured.const_manifest_view().max_error));
     expectDeviceValues(res, unmeasured.data_const_view().data_handle(), reference);
 
-    auto codes   = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-    auto errors  = raft::make_device_vector<float, int64_t>(res, rows);
-    auto decoded = raft::make_device_matrix<float, int64_t>(res, rows, dim);
+    auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
+    auto errors = raft::make_device_vector<float, int64_t>(res, rows);
     transform(res, manifest, dataset, codes.view());
     expectDeviceValues(res, codes.data_handle(), reference);
     transform(res, manifest, dataset, codes.view(), errors.view());
     expectDeviceValues(res, codes.data_handle(), reference);
-    inverse_transform(res, manifest, raft::make_const_mdspan(codes.view()), decoded.view());
-    auto reconstructed = copyToHost(res, decoded.data_handle(), values.size());
-    auto bounds        = copyToHost(res, errors.data_handle(), rows);
+    auto const expected =
+      affineRowErrors(res, manifest, values.data(), reference.data(), rows, dim);
+    auto bounds = copyToHost(res, errors.data_handle(), rows);
     for (int64_t r = 0; r < rows; ++r) {
       SCOPED_TRACE(r);
-      expectReconstructionErrorBound(
-        values.data() + r * dim, reconstructed.data() + r * dim, 1, dim, bounds[r]);
+      EXPECT_GE(bounds[r], expected[r]);
     }
     auto max_error = compute_max_error(res, manifest, dataset);
     EXPECT_EQ(max_error, manifest.max_error);

@@ -46,7 +46,7 @@ struct sq_spec {
   template <typename QuantizerViewT>
   struct manifest_view : QuantizerViewT {
     /**
-     * Upper bound on the L2 error between a dataset row and its int8 encode/decode result.
+     * Upper bound on the maximum row L2 error to the affine reconstruction of the codes.
      * Infinity when the error was not measured, is nonfinite, or exceeds the error type's range.
      * Modifying the codes or the quantizer parameters invalidates a measured bound.
      */

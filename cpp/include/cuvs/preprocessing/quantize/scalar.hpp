@@ -43,11 +43,10 @@ using reconstruction_error_t =
  * - PER_DIM: a lower and an upper bound for each dimension, so each dimension has its own
  *   offset and scale.
  * - PER_DIM_SHARED_SCALE: a lower bound for each dimension and one width shared by all, so each
- *   dimension has its own offset but all share one scale. The L2 distance between two decoded rows
- *   is then the shared scale times the L2 distance between their codes, up to rounding of the
- *   decoded values. Distances between the original rows differ from that by at most the two rows'
- *   reconstruction errors (see compute_max_error and the transform that returns row errors), so
- *   integer distances of codes bound them only together with those errors. Dimensions with very
+ *   dimension has its own offset but all share one scale. For the same effective scale and offsets,
+ *   the scale times the L2 distance between codes differs from the original L2 distance by at most
+ *   the sum of the two row error bounds. Errors are measured against the affine reconstruction
+ *   `lower + scale * (code + 128)`, not the output of inverse_transform. Dimensions with very
  *   different ranges waste code resolution under one scale; rotate such data first, for example
  *   with a random orthogonal rotation such as the RaBitQ rotator.
  */
@@ -264,7 +263,7 @@ quantizer train(raft::resources const& res,
  * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 double compute_max_error(raft::resources const& res,
                          quantizer_view<const double> quantizer,
@@ -292,7 +291,7 @@ double compute_max_error(raft::resources const& res,
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 double compute_max_error(raft::resources const& res,
                          quantizer_view<const double> quantizer,
@@ -327,9 +326,10 @@ void transform(raft::resources const& res,
  * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
  * error.
  *
- * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
- * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
- * distances between codes of rows encoded separately, such as queries and a corpus.
+ * row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as
+ * compute_max_error is, and is infinity when that distance is not finite. For rows encoded with
+ * the same effective shared scale and offsets, use the scaled code distance and both row error
+ * bounds to bound the L2 distance between the original rows.
  *
  * Usage example:
  * @code{.cpp}
@@ -496,7 +496,7 @@ quantizer train(raft::resources const& res,
  * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 float compute_max_error(raft::resources const& res,
                         quantizer_view<const double> quantizer,
@@ -525,7 +525,7 @@ float compute_max_error(raft::resources const& res,
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 float compute_max_error(raft::resources const& res,
                         quantizer_view<const double> quantizer,
@@ -560,9 +560,10 @@ void transform(raft::resources const& res,
  * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
  * error.
  *
- * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
+ * row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as
  * compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range.
- * Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+ * For rows encoded with the same effective shared scale and offsets, use the scaled code
+ * distance and both row error bounds to bound the L2 distance between the original rows.
  *
  * Usage example:
  * @code{.cpp}
@@ -729,7 +730,7 @@ quantizer train(raft::resources const& res,
  * @param[in] quantizer read-only view of a scalar quantizer
  * @param[in] dataset a row-major matrix view on device
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 float compute_max_error(raft::resources const& res,
                         quantizer_view<const double> quantizer,
@@ -758,7 +759,7 @@ float compute_max_error(raft::resources const& res,
  * @param[in] device_buffer_samples maximum rows staged on device per batch; zero stages the
  * entire input in one batch. See params::device_buffer_samples.
  *
- * @return upper bound on the L2 error between a row and its int8 encode/decode result
+ * @return upper bound on the maximum row L2 error to the affine reconstruction
  */
 float compute_max_error(raft::resources const& res,
                         quantizer_view<const double> quantizer,
@@ -793,9 +794,10 @@ void transform(raft::resources const& res,
  * @brief Applies quantization transform to given dataset and bounds each row's reconstruction
  * error.
  *
- * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
+ * row_errors[i] bounds the L2 distance from row i to its affine reconstruction, rounded up as
  * compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range.
- * Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+ * For rows encoded with the same effective shared scale and offsets, use the scaled code
+ * distance and both row error bounds to bound the L2 distance between the original rows.
  *
  * Usage example:
  * @code{.cpp}

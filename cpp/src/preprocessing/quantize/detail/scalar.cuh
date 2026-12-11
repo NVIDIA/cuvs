@@ -282,14 +282,53 @@ bool bounds_fit_float(raft::resources const& res,
 }
 
 template <typename T>
-RAFT_INLINE_FUNCTION reconstruction_error_t<T> element_error(T x, T decoded)
+__device__ T fma_up(T a, T b, T c)
 {
-  using error_t    = reconstruction_error_t<T>;
-  auto const value = static_cast<error_t>(x);
-  auto const back  = static_cast<error_t>(decoded);
-  return cuda::std::isfinite(value) && cuda::std::isfinite(back)
-           ? cuda::std::fabs(value - back)
-           : cuda::std::numeric_limits<error_t>::infinity();
+  if constexpr (std::is_same_v<T, float>) {
+    return __fmaf_ru(a, b, c);
+  } else {
+    return __fma_ru(a, b, c);
+  }
+}
+
+struct add_up {
+  template <typename T>
+  __device__ T operator()(T a, T b) const
+  {
+    return fma_up(T{1}, a, b);
+  }
+};
+
+template <typename T, typename QuantI, typename C>
+__device__ reconstruction_error_t<T> element_error(T x, QuantI code, quantize_op<T, QuantI, C> op)
+{
+  using error_t = reconstruction_error_t<T>;
+  auto value    = static_cast<C>(x);
+  if (!cuda::std::isfinite(value)) { return cuda::std::numeric_limits<error_t>::infinity(); }
+  auto lower       = op.lower;
+  auto step        = static_cast<C>(code) - static_cast<C>(std::numeric_limits<QuantI>::min());
+  auto diff        = value - lower;
+  bool const halve = !cuda::std::isfinite(diff);
+  if (halve) {
+    // A subtraction that overflows has two large operands; halving them is exact.
+    value *= C{0.5};
+    lower *= C{0.5};
+    step *= C{0.5};
+    diff = value - lower;
+  }
+  // Recover the part of value - lower that rounded away (FastTwoSum).
+  auto const tail = cuda::std::fabs(value) >= cuda::std::fabs(lower) ? (value - diff) - lower
+                                                                     : value - (diff + lower);
+  // Bound both signs of the residual so the absolute error cannot be underestimated.
+  auto const pos = add_up{}(fma_up(-op.scale, step, diff), tail);
+  auto const neg = add_up{}(fma_up(op.scale, step, -diff), -tail);
+  auto error     = cuda::std::fmax(pos, neg);
+  if (halve) { error = add_up{}(error, error); }
+  if constexpr (std::is_same_v<error_t, float> && std::is_same_v<C, double>) {
+    return __double2float_ru(error);
+  } else {
+    return error;
+  }
 }
 
 template <typename ErrorT>
@@ -326,7 +365,7 @@ RAFT_KERNEL recompute_row_errors_kernel(raft::device_matrix_view<const T, int64_
     error_t error = 0;
     for (int64_t j = 0; j < dim; ++j) {
       auto const op = ops(j);
-      auto const e  = element_error(x[j], op(op(x[j])));
+      auto const e  = element_error(x[j], op(x[j]), op);
       if (error == 0) {
         error = e;
       } else if (e > 0) {
@@ -340,7 +379,7 @@ RAFT_KERNEL recompute_row_errors_kernel(raft::device_matrix_view<const T, int64_
 }
 
 // One warp per row, optionally computing the L2 reconstruction error alongside the codes.
-// NaN marks rows whose sum of squares overflowed or cannot account for underflowed terms.
+// NaN marks rows whose sum of squares overflowed or is subnormal.
 template <bool kErrors,
           bool kChecked,
           int kVecLen,
@@ -354,28 +393,17 @@ RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> datase
                                reconstruction_error_t<T>* errors,
                                FinalOp final_op)
 {
-  using error_t                = reconstruction_error_t<T>;
-  using limits                 = cuda::std::numeric_limits<error_t>;
-  constexpr auto unit_roundoff = limits::epsilon() / error_t{2};
-  auto const warps_per_block   = static_cast<int64_t>(blockDim.x / raft::WarpSize);
-  auto const lane              = static_cast<int64_t>(threadIdx.x % raft::WarpSize);
-  auto const rows              = dataset.extent(0);
-  auto const dim               = dataset.extent(1);
-  // Errors whose squares underflow add at most dim * min to a sum at least this large: within a
-  // relative epsilon of it.
-  auto const faithful_sum = static_cast<error_t>(dim) * (limits::min() / limits::epsilon());
-  // Each element's error, every addition on its path to the root of the sum, the root, and the
-  // underflowed squares each round once.
-  auto const margin =
-    error_t{1} +
-    static_cast<error_t>(raft::div_rounding_up_safe<int64_t>(dim, raft::WarpSize) + 12) *
-      unit_roundoff;
+  using error_t              = reconstruction_error_t<T>;
+  using limits               = cuda::std::numeric_limits<error_t>;
+  auto const warps_per_block = static_cast<int64_t>(blockDim.x / raft::WarpSize);
+  auto const lane            = static_cast<int64_t>(threadIdx.x % raft::WarpSize);
+  auto const rows            = dataset.extent(0);
+  auto const dim             = dataset.extent(1);
   for (auto row = static_cast<int64_t>(blockIdx.x) * warps_per_block + threadIdx.x / raft::WarpSize;
        row < rows;
        row += static_cast<int64_t>(gridDim.x) * warps_per_block) {
-    T const* x    = dataset.data_handle() + row * dim;
-    error_t sum   = 0;
-    error_t total = 0;
+    T const* x  = dataset.data_handle() + row * dim;
+    error_t sum = 0;
     for (int64_t j = lane * kVecLen; j < dim; j += raft::WarpSize * kVecLen) {
       raft::TxN_t<T, kVecLen> values;
       raft::TxN_t<QuantI, kVecLen> codes;
@@ -387,21 +415,22 @@ RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> datase
         auto const code   = op.template encode<kChecked>(value);
         codes.val.data[k] = code;
         if constexpr (kErrors) {
-          auto const e =
-            cuda::std::fabs(static_cast<error_t>(value) - static_cast<error_t>(op(code)));
-          sum = cuda::std::fma(e, e, sum);
-          total += e;
+          auto const e = element_error(value, code, op);
+          sum          = fma_up(e, e, sum);
         }
       }
       if (out != nullptr) { codes.store(out + row * dim, j); }
     }
     if constexpr (kErrors) {
-      sum   = raft::warpReduce(sum);
-      total = raft::warpReduce(total);
+      sum = raft::warpReduce(sum, add_up{});
       if (lane == 0) {
-        errors[row] = !cuda::std::isfinite(sum) || (sum < faithful_sum && total > 0)
-                        ? limits::quiet_NaN()
-                        : final_op(cuda::std::sqrt(sum) * margin);
+        if (sum != 0 && !cuda::std::isnormal(sum)) {
+          errors[row] = limits::quiet_NaN();
+        } else if constexpr (std::is_same_v<error_t, float>) {
+          errors[row] = final_op(__fsqrt_ru(sum));
+        } else {
+          errors[row] = final_op(__dsqrt_ru(sum));
+        }
       }
     }
   }
