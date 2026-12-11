@@ -68,28 +68,7 @@ struct quantizer_view {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `value` | [`std::variant<global_type, per_dim_type, per_dim_shared_scale_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or borrowed per-dimension bounds. |
-
-<a id="preprocessing-quantize-scalar-quantizer-view-global-type"></a>
-### preprocessing::quantize::scalar::quantizer_view::global_type
-
-Global bounds. Transforms derive an affine mapping with
-
-scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max], computed in double precision, and apply it in the data's precision: double for double data, float for half and float data. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to finite output limits. Equal bounds represent a constant range; every code decodes to that value, saturated to the output type's finite limits.
-
-```cpp
-struct global_type {
-  double min;
-  double max;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `min` | `double` | Lower bound shared by all dimensions. |
-| `max` | `double` | Upper bound shared by all dimensions. |
+| `value` | `std::variant<global_type, per_dim_type, per_dim_shared_scale_type>` | Global bounds or borrowed per-dimension bounds. |
 
 <a id="preprocessing-quantize-scalar-quantizer-view-per-dim-type"></a>
 ### preprocessing::quantize::scalar::quantizer_view::per_dim_type
@@ -117,7 +96,7 @@ struct per_dim_type {
 
 Per-dimension lower bounds with one shared width: dimension j's bounds are
 
-[mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that dimension's bounds, and derive every dimension's scale from the one width, so all dimensions share one scale: width / 255 for int8 codes. The width is copied, like global bounds.
+[mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that dimension's bounds, and derive every dimension's scale from the one width, so all dimensions share one scale.
 
 ```cpp
 struct per_dim_shared_scale_type {
@@ -167,7 +146,7 @@ struct quantizer {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `value` | [`std::variant<global_type, per_dim_type, per_dim_shared_scale_type>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view-global-type) | Global bounds or owning per-dimension bounds. |
+| `value` | `std::variant<global_type, per_dim_type, per_dim_shared_scale_type>` | Global bounds or owning per-dimension bounds. |
 
 <a id="preprocessing-quantize-scalar-quantizer-per-dim-type"></a>
 ### preprocessing::quantize::scalar::quantizer::per_dim_type

@@ -12,7 +12,10 @@
 
 namespace cuvs::preprocessing::quantize::scalar {
 
-quantizer::quantizer(double min, double max) : value{detail::checked_bounds(min, max)} {}
+quantizer::quantizer(double min, double max) : value{global_type{min, max}}
+{
+  detail::validate_global_bounds(min, max);
+}
 
 quantizer::quantizer(raft::resources const& res,
                      raft::device_vector_view<const double, int64_t> mins,

@@ -52,11 +52,10 @@ struct fp_lt_op {
   }
 };
 
-inline quantizer::global_type checked_bounds(double min, double max)
+inline void validate_global_bounds(double min, double max)
 {
   RAFT_EXPECTS(std::isfinite(min) && std::isfinite(max) && min <= max,
                "Bounds must be finite with min <= max");
-  return {min, max};
 }
 
 // ComputeT is FP32 for half and float inputs, unless the bounds require FP64.
@@ -93,7 +92,7 @@ struct quantize_op {
   explicit quantize_op(quantizer_view<const double>::global_type bounds)
     : quantize_op(bounds.min, bounds.max)
   {
-    checked_bounds(bounds.min, bounds.max);
+    validate_global_bounds(bounds.min, bounds.max);
   }
 
   struct derived {};
@@ -808,7 +807,7 @@ quantizer train(
   quantizer result;
   if (params.range == quantization_mode::GLOBAL) {
     auto [min, max] = quantile_min_max(res, dataset, params.quantile);
-    result.value    = checked_bounds(static_cast<double>(min), static_cast<double>(max));
+    result          = quantizer{static_cast<double>(min), static_cast<double>(max)};
   } else {
     auto minima = raft::make_device_vector<T, int64_t>(res, dim);
     auto maxima = raft::make_device_vector<T, int64_t>(res, dim);

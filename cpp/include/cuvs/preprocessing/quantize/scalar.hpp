@@ -95,13 +95,7 @@ struct quantizer_view {
   static_assert(std::is_same_v<std::remove_const_t<T>, double>,
                 "Quantizer bounds are stored in double precision.");
   using vector_view_type = raft::device_vector_view<T, int64_t>;
-  /** Global bounds. Transforms derive an affine mapping with
-   * scale = (max - min) / (q_max - q_min) for the code range [q_min, q_max], computed in double
-   * precision, and apply it in the data's precision: double for double data, float for half and
-   * float data. Encode (x - min) / scale + q_min, rounding to nearest with ties away from zero
-   * and clamping to the full quantized range. Decode min + scale * (code - q_min), saturating to
-   * finite output limits. Equal bounds represent a constant range; every code decodes to that
-   * value, saturated to the output type's finite limits. */
+
   struct global_type {
     /** Lower bound shared by all dimensions. */
     double min = 0;
@@ -119,7 +113,7 @@ struct quantizer_view {
   /** Per-dimension lower bounds with one shared width: dimension j's bounds are
    * [mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that
    * dimension's bounds, and derive every dimension's scale from the one width, so all dimensions
-   * share one scale: width / 255 for int8 codes. The width is copied, like global bounds. */
+   * share one scale. */
   struct per_dim_shared_scale_type {
     /** One finite lower bound per dimension, with mins[j] + width finite. */
     vector_view_type mins;
