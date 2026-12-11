@@ -17,7 +17,10 @@
 #include <raft/core/resource/dry_run_flag.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/reduce.cuh>
+#include <raft/matrix/sample_rows.cuh>
+#include <raft/random/rng.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
+#include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/reduction.cuh>
 #include <raft/util/vectorized.cuh>
@@ -26,10 +29,9 @@
 #include <cmath>
 #include <limits>
 #include <optional>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/random/rng.cuh>
-#include <raft/util/cudart_utils.hpp>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <cub/device/device_merge_sort.cuh>
@@ -39,23 +41,17 @@
 namespace cuvs::preprocessing::quantize::scalar::detail {
 
 template <class T>
-_RAFT_HOST_DEVICE bool fp_lt(const T& a, const T& b)
-{
-  return a < b;
-}
-
-template <>
-_RAFT_HOST_DEVICE bool fp_lt(const half& a, const half& b)
-{
-  return static_cast<float>(a) < static_cast<float>(b);
-}
-
-template <class T>
 struct fp_lt_op {
-  _RAFT_HOST_DEVICE bool operator()(const T& a, const T& b) const { return fp_lt(a, b); }
+  RAFT_INLINE_FUNCTION bool operator()(const T& a, const T& b) const
+  {
+    if constexpr (std::is_same_v<T, half>) {
+      return static_cast<float>(a) < static_cast<float>(b);
+    } else {
+      return a < b;
+    }
+  }
 };
 
-// Bounds are validated before they are stored in a quantizer or used by a transform.
 inline quantizer::global_type checked_bounds(double min, double max)
 {
   RAFT_EXPECTS(std::isfinite(min) && std::isfinite(max) && min <= max,
@@ -63,20 +59,15 @@ inline quantizer::global_type checked_bounds(double min, double max)
   return {min, max};
 }
 
-// Elements are mapped in the data's precision: double for double data, float otherwise.
-template <typename T>
-using data_compute_t = std::conditional_t<std::is_same_v<T, double>, double, float>;
-
-// The affine mapping between data of type T and codes of type QuantI, applied in ComputeT. Data
-// whose bounds the data's own precision cannot hold maps in double instead (see with_ops).
-template <typename T, typename QuantI, typename ComputeT = data_compute_t<T>>
+// ComputeT is FP32 for half and float inputs, unless the bounds require FP64.
+template <typename T,
+          typename QuantI,
+          typename ComputeT = std::conditional_t<std::is_same_v<T, double>, double, float>>
 struct quantize_op {
-  // The scale is derived in double, so ranges wider than the compute type still map.
   using compute_type = ComputeT;
   // Codes are relative to the exact lower bound; a midpoint could round onto a bound.
   compute_type lower;
   compute_type scale;
-  // 1 / scale, which replaces the division per element (infinite for the smallest scales).
   compute_type inverse;
 
   RAFT_INLINE_FUNCTION quantize_op(double lo, double hi) : quantize_op(lo, hi, hi - lo) {}
@@ -105,7 +96,6 @@ struct quantize_op {
     checked_bounds(bounds.min, bounds.max);
   }
 
-  // A mapping whose parameters were derived once, rather than for every element.
   struct derived {};
   RAFT_INLINE_FUNCTION quantize_op(derived,
                                    compute_type lower_bound,
@@ -115,15 +105,13 @@ struct quantize_op {
   {
   }
 
-  // Whether encode_fast(x) is the code of every x: the scale is positive with a normal inverse,
-  // and a difference from the lower bound that overflows lies past a code bound either way.
+  // If the subtraction overflows, the quotient must already be outside the code range.
   RAFT_INLINE_FUNCTION bool fast_for_all() const
   {
     return scale > 0 && cuda::std::isnormal(inverse) &&
            scale <= cuda::std::numeric_limits<compute_type>::max() / 256;
   }
 
-  // Whether encode_fast(x) is x's code.
   RAFT_INLINE_FUNCTION bool is_fast(const T& x) const
   {
     auto const value = static_cast<compute_type>(x);
@@ -131,8 +119,6 @@ struct quantize_op {
            (cuda::std::isfinite(value - lower) || !cuda::std::isfinite(value));
   }
 
-  // x's code, when is_fast(x), by multiplying with the inverse scale. Kernels keep the division
-  // other values need out of their loops, whose speed it would otherwise halve.
   RAFT_INLINE_FUNCTION QuantI encode_fast(const T& x) const
   {
     auto const diff     = static_cast<compute_type>(x) - lower;
@@ -145,10 +131,11 @@ struct quantize_op {
 
   constexpr RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const
   {
-    constexpr auto q_min = static_cast<compute_type>(std::numeric_limits<QuantI>::min());
-    constexpr auto q_max = static_cast<compute_type>(std::numeric_limits<QuantI>::max());
-    auto const value     = static_cast<compute_type>(x);
-    if (scale == 0) { return static_cast<QuantI>(value <= lower ? q_min : q_max); }
+    auto const value = static_cast<compute_type>(x);
+    if (scale == 0) {
+      return value <= lower ? std::numeric_limits<QuantI>::min()
+                            : std::numeric_limits<QuantI>::max();
+    }
     if (is_fast(x)) { return encode_fast(x); }
     // Divide the terms separately if subtracting them would overflow.
     auto const diff = value - lower;
@@ -174,25 +161,20 @@ struct quantize_op {
   }
 };
 
-// Encoding with encode_fast, for bounds whose fast_for_all() holds.
 template <typename T, typename QuantI, typename ComputeT>
 struct fast_encode_op {
   quantize_op<T, QuantI, ComputeT> op;
   RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const { return op.encode_fast(x); }
 };
 
-// The mapping of dimension j. Global bounds map every dimension alike.
 template <typename T, typename QuantI, typename ComputeT>
-struct same_op {
+struct global_ops {
   using op_type = quantize_op<T, QuantI, ComputeT>;
   op_type op;
   RAFT_INLINE_FUNCTION auto operator()(int64_t) const -> op_type { return op; }
-  // Whether encode_fast codes every value of every dimension.
   [[nodiscard]] bool fast_for_all() const { return op.fast_for_all(); }
 };
 
-// Shared-scale bounds map each dimension from its lower bound, in the compute type, with the one
-// scale and inverse.
 template <typename T, typename QuantI, typename ComputeT>
 struct shared_scale_ops {
   using op_type = quantize_op<T, QuantI, ComputeT>;
@@ -203,7 +185,6 @@ struct shared_scale_ops {
   {
     return {typename op_type::derived{}, lower[j], scale, inverse};
   }
-  // Whether encode_fast codes every value of every dimension, which only the scale decides.
   [[nodiscard]] bool fast_for_all() const
   {
     return op_type{typename op_type::derived{}, 0, scale, inverse}.fast_for_all();
@@ -221,11 +202,9 @@ struct per_dim_ops {
   {
     return {typename op_type::derived{}, params[j], params[dim + j], params[2 * dim + j]};
   }
-  // Dimensions may differ, so each element is coded exactly.
   [[nodiscard]] bool fast_for_all() const { return false; }
 };
 
-// The parameters per_dim_ops reads, derived once per call.
 template <typename T, typename QuantI, typename ComputeT>
 auto per_dim_params(raft::resources const& res,
                     quantizer_view<const double>::per_dim_type const& bounds)
@@ -242,7 +221,6 @@ auto per_dim_params(raft::resources const& res,
   return params;
 }
 
-// The lower bounds shared_scale_ops reads, in the compute type.
 template <typename ComputeT>
 auto shared_scale_lowers(raft::resources const& res,
                          quantizer_view<const double>::per_dim_shared_scale_type const& bounds)
@@ -253,32 +231,42 @@ auto shared_scale_lowers(raft::resources const& res,
   return lowers;
 }
 
-// Whether float holds every bound: dimension j's are lows[j] and lows[j] + width, or highs[j].
+template <typename ResultT, typename MapOp>
+ResultT max_over_dimensions(raft::resources const& res,
+                            raft::device_vector_view<const double, int64_t> lower,
+                            ResultT init,
+                            MapOp map)
+{
+  auto maximum = raft::make_device_vector<ResultT, int64_t>(res, 1);
+  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+    res,
+    raft::make_device_matrix_view<const double, int64_t>(lower.data_handle(), 1, lower.extent(0)),
+    maximum.view(),
+    init,
+    false,
+    map,
+    raft::max_op{});
+  auto result = init;
+  raft::copy(res,
+             raft::make_host_scalar_view(&result),
+             raft::make_device_scalar_view(maximum.data_handle()));
+  raft::resource::sync_stream(res);
+  return result;
+}
+
 inline bool bounds_fit_float(raft::resources const& res,
                              raft::device_vector_view<const double, int64_t> lows,
                              double const* highs,
                              double width)
 {
   if (raft::resource::get_dry_run_flag(res)) { return true; }
-  auto misfit = raft::make_device_vector<int, int64_t>(res, 1);
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const double, int64_t>(lows.data_handle(), 1, lows.extent(0)),
-    misfit.view(),
-    0,
-    false,
-    [highs, width] __device__(double lo, int64_t j) {
-      double const hi    = highs != nullptr ? highs[j] : lo + width;
-      double const limit = cuda::std::numeric_limits<float>::max();
-      return static_cast<int>(fabs(lo) > limit || fabs(hi) > limit);
-    },
-    raft::max_op{});
-  int misfit_host = 0;
-  raft::copy(res,
-             raft::make_host_scalar_view(&misfit_host),
-             raft::make_device_scalar_view(misfit.data_handle()));
-  raft::resource::sync_stream(res);
-  return misfit_host == 0;
+  auto const too_wide =
+    max_over_dimensions(res, lows, 0, [highs, width] __device__(double lo, int64_t j) {
+      auto const hi        = highs != nullptr ? highs[j] : lo + width;
+      constexpr auto limit = cuda::std::numeric_limits<float>::max();
+      return static_cast<int>(cuda::std::fabs(lo) > limit || cuda::std::fabs(hi) > limit);
+    });
+  return too_wide == 0;
 }
 
 template <typename T>
@@ -287,14 +275,14 @@ RAFT_INLINE_FUNCTION reconstruction_error_t<T> element_error(T x, T decoded)
   using error_t    = reconstruction_error_t<T>;
   auto const value = static_cast<error_t>(x);
   auto const back  = static_cast<error_t>(decoded);
-  return isfinite(value) && isfinite(back) ? cuda::std::fabs(value - back)
-                                           : cuda::std::numeric_limits<error_t>::infinity();
+  return cuda::std::isfinite(value) && cuda::std::isfinite(back)
+           ? cuda::std::fabs(value - back)
+           : cuda::std::numeric_limits<error_t>::infinity();
 }
 
 template <typename ErrorT>
 RAFT_INLINE_FUNCTION ErrorT round_error_up(ErrorT error)
 {
-  // Apply a conservative margin, then round upwards.
   auto const bound = error * static_cast<ErrorT>(1.0 + 1e-6);
   return error > 0 ? cuda::std::nextafter(bound, cuda::std::numeric_limits<ErrorT>::infinity())
                    : bound;
@@ -308,15 +296,12 @@ struct round_error_up_op {
   }
 };
 
-// The rows encode_rows_kernel marked NaN: their L2 reconstruction errors, accumulated
-// with hypot, through final_op. One thread checks each row, so the scan reads the errors once; the
-// rare marked rows are summed by that thread. A separate kernel keeps this path from costing the
-// encoding loop registers.
-template <typename T, typename QuantI, typename Ops, typename FinalOp>
-RAFT_KERNEL exact_row_errors_kernel(raft::device_matrix_view<const T, int64_t> dataset,
-                                    Ops ops,
-                                    reconstruction_error_t<T>* errors,
-                                    FinalOp final_op)
+// Recompute rows marked NaN using hypot to avoid squaring extreme residuals.
+template <typename T, typename Ops, typename FinalOp>
+RAFT_KERNEL recompute_row_errors_kernel(raft::device_matrix_view<const T, int64_t> dataset,
+                                        Ops ops,
+                                        reconstruction_error_t<T>* errors,
+                                        FinalOp final_op)
 {
   using error_t      = reconstruction_error_t<T>;
   constexpr auto inf = cuda::std::numeric_limits<error_t>::infinity();
@@ -324,7 +309,7 @@ RAFT_KERNEL exact_row_errors_kernel(raft::device_matrix_view<const T, int64_t> d
   for (auto row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        row < dataset.extent(0);
        row += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    if (!isnan(errors[row])) { continue; }
+    if (!cuda::std::isnan(errors[row])) { continue; }
     T const* x    = dataset.data_handle() + row * dim;
     error_t error = 0;
     for (int64_t j = 0; j < dim; ++j) {
@@ -342,13 +327,8 @@ RAFT_KERNEL exact_row_errors_kernel(raft::device_matrix_view<const T, int64_t> d
   }
 }
 
-// One warp per row, in one pass: the row's codes to `out` when it is given and, with kErrors, its
-// L2 reconstruction error through final_op to errors[row]. Each lane takes kVecLen consecutive
-// elements at a time, which the host chose to divide the width and suit the alignment. Without
-// kChecked every code comes from encode_fast, which the host found exact for every value
-// (fast_for_all); with it, each element is coded exactly. Errors are summed as squares in the
-// error type with a margin for its rounding. A row whose sum overflowed, or is too small to hold
-// tiny errors faithfully while not all of them are zero, is marked NaN for exact_row_errors_kernel.
+// One warp per row, optionally computing the L2 reconstruction error alongside the codes.
+// NaN marks rows whose sum of squares overflowed or cannot account for underflowed terms.
 template <bool kErrors,
           bool kChecked,
           int kVecLen,
@@ -424,9 +404,8 @@ void launch_encode_rows(raft::resources const& res,
                         FinalOp final_op)
 {
   if (dataset.extent(0) == 0 || raft::resource::get_dry_run_flag(res)) { return; }
-  constexpr int64_t block_size   = 256;
-  constexpr int64_t rows_per_cta = block_size / raft::WarpSize;
-  // Warps stride over the rows, which beats one row per warp for narrow rows.
+  constexpr int64_t block_size    = 256;
+  constexpr int64_t rows_per_cta  = block_size / raft::WarpSize;
   constexpr int64_t max_grid_size = 65535;
   auto const grid_size =
     std::min(raft::div_rounding_up_safe(dataset.extent(0), rows_per_cta), max_grid_size);
@@ -456,52 +435,32 @@ void launch_encode_rows(raft::resources const& res,
   if constexpr (kErrors) {
     auto const scan_grid_size =
       std::min(raft::div_rounding_up_safe(dataset.extent(0), block_size), max_grid_size);
-    exact_row_errors_kernel<T, QuantI>
-      <<<scan_grid_size, block_size, 0, stream>>>(dataset, ops, errors, final_op);
+    recompute_row_errors_kernel<<<scan_grid_size, block_size, 0, stream>>>(
+      dataset, ops, errors, final_op);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
-}
-
-// Encode a device dataset into `out` (when given) and bound each row's reconstruction error.
-template <typename T, typename QuantI, typename Ops, typename FinalOp = raft::identity_op>
-void encode_rows(raft::resources const& res,
-                 raft::device_matrix_view<const T, int64_t> dataset,
-                 Ops ops,
-                 QuantI* out,
-                 raft::device_vector_view<reconstruction_error_t<T>, int64_t> errors,
-                 FinalOp final_op = {})
-{
-  RAFT_EXPECTS(errors.extent(0) == dataset.extent(0), "Errors must have one entry per row");
-  launch_encode_rows<true>(res, dataset, ops, out, errors.data_handle(), final_op);
 }
 
 template <typename T, typename IdxT = int64_t, typename accessor>
 std::tuple<T, T> quantile_min_max(
   raft::resources const& res,
   raft::mdspan<const T, raft::matrix_extent<IdxT>, raft::row_major, accessor> dataset,
-  double quantile)
+  float quantile)
 {
-  // settings for quantile approximation
   constexpr size_t max_num_samples = 1000000;
   constexpr int seed               = 137;
 
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
 
-  // select subsample
   raft::random::RngState rng(seed);
   size_t n_rows        = dataset.extent(0);
   size_t dim           = dataset.extent(1);
   size_t n_sample_rows = std::min<size_t>(std::ceil(max_num_samples / dim), n_rows);
 
-  // select subsample rows (this returns device data for both device and host input)
-  auto subset = raft::matrix::sample_rows(res, rng, dataset, (IdxT)n_sample_rows);
-
-  // quantile / sort element-wise and pick for now
+  auto subset      = raft::matrix::sample_rows(res, rng, dataset, static_cast<IdxT>(n_sample_rows));
   auto subset_size = static_cast<int64_t>(n_sample_rows * dim);
 
-  // Sort through CUB rather than thrust so that the sort workspace is queried and allocated
-  // explicitly: thrust::sort takes its temporary storage from the thrust policy, which the
-  // dry-run tracker would not see once the sort itself is skipped.
+  // Allocate CUB workspace even in dry-run mode.
   size_t sort_ws_bytes = 0;
   RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
     nullptr, sort_ws_bytes, subset.data_handle(), subset_size, fp_lt_op<T>{}, stream));
@@ -532,30 +491,25 @@ std::tuple<T, T> quantile_min_max(
   return {minmax_h[0], minmax_h[1]};
 }
 
+template <typename UpperBound>
+void validate_dim_bounds(raft::resources const& res,
+                         raft::device_vector_view<const double, int64_t> lower,
+                         UpperBound upper)
+{
+  auto const invalid = max_over_dimensions(res, lower, 0, [upper] __device__(double lo, int64_t j) {
+    auto const hi = upper(lo, j);
+    return static_cast<int>(!cuda::std::isfinite(lo) || !cuda::std::isfinite(hi) || lo > hi);
+  });
+  RAFT_EXPECTS(invalid == 0, "Bounds must be finite with min <= max");
+}
+
 inline quantizer::per_dim_type checked_bounds(raft::resources const& res,
                                               raft::device_vector<double, int64_t>&& minima,
                                               raft::device_vector<double, int64_t>&& maxima)
 {
-  auto const dim      = minima.extent(0);
-  auto invalid        = raft::make_device_vector<int, int64_t>(res, 1);
-  auto const* max_ptr = maxima.data_handle();
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const double, int64_t>(minima.data_handle(), 1, dim),
-    invalid.view(),
-    0,
-    false,
-    [max_ptr] __device__(double lo, int64_t j) {
-      double const hi = max_ptr[j];
-      return static_cast<int>(!isfinite(lo) || !isfinite(hi) || lo > hi);
-    },
-    raft::max_op{});
-  int invalid_bounds = 0;
-  raft::copy(res,
-             raft::make_host_scalar_view(&invalid_bounds),
-             raft::make_device_scalar_view(invalid.data_handle()));
-  raft::resource::sync_stream(res);
-  RAFT_EXPECTS(invalid_bounds == 0, "Bounds must be finite with min <= max");
+  validate_dim_bounds(res,
+                      minima.view(),
+                      [hi = maxima.data_handle()] __device__(double, int64_t j) { return hi[j]; });
   return {std::move(minima), std::move(maxima)};
 }
 
@@ -563,35 +517,20 @@ inline quantizer::per_dim_shared_scale_type checked_bounds(
   raft::resources const& res, raft::device_vector<double, int64_t>&& minima, double width)
 {
   RAFT_EXPECTS(std::isfinite(width) && width >= 0, "The shared width must be finite and >= 0");
-  // Validate each dimension's bounds as per-dimension bounds.
-  auto maxima = raft::make_device_vector<double, int64_t>(res, minima.extent(0));
-  raft::linalg::map(
-    res,
-    maxima.view(),
-    [width] __device__(double lo) { return lo + width; },
-    raft::make_const_mdspan(minima.view()));
-  return {checked_bounds(res, std::move(minima), std::move(maxima)).mins, width};
+  validate_dim_bounds(
+    res, minima.view(), [width] __device__(double lo, int64_t) { return lo + width; });
+  return {std::move(minima), width};
 }
 
 // Widen every dimension's bounds around their midpoint to the widest dimension's width.
 inline quantizer::per_dim_shared_scale_type shared_width(raft::resources const& res,
                                                          quantizer::per_dim_type&& bounds)
 {
-  auto const dim      = bounds.mins.extent(0);
-  auto widest         = raft::make_device_vector<double, int64_t>(res, 1);
-  auto const* max_ptr = bounds.maxs.data_handle();
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+  auto const width = max_over_dimensions(
     res,
-    raft::make_device_matrix_view<const double, int64_t>(bounds.mins.data_handle(), 1, dim),
-    widest.view(),
+    bounds.mins.view(),
     0.0,
-    false,
-    [max_ptr] __device__(double lo, int64_t j) { return max_ptr[j] - lo; },
-    raft::max_op{});
-  double width = 0;
-  raft::copy(
-    res, raft::make_host_scalar_view(&width), raft::make_device_scalar_view(widest.data_handle()));
-  raft::resource::sync_stream(res);
+    [hi = bounds.maxs.data_handle()] __device__(double lo, int64_t j) { return hi[j] - lo; });
   RAFT_EXPECTS(std::isfinite(width), "The widest dimension's range must be finite");
   raft::linalg::map(
     res,
@@ -603,52 +542,44 @@ inline quantizer::per_dim_shared_scale_type shared_width(raft::resources const& 
   return checked_bounds(res, std::move(bounds.mins), width);
 }
 
-// Call f with the quantize_op of global bounds: in the data's precision, or in double for half
-// and float data whose bounds float cannot hold.
 template <typename T, typename QuantI, typename F>
 void with_global_op(quantizer_view<const double>::global_type range, F&& f)
 {
-  auto const limit = static_cast<double>(std::numeric_limits<float>::max());
-  if constexpr (std::is_same_v<data_compute_t<T>, double>) {
-    f(quantize_op<T, QuantI, double>{range});
-  } else if (std::abs(range.min) <= limit && std::abs(range.max) <= limit) {
-    f(quantize_op<T, QuantI, float>{range});
-  } else {
-    f(quantize_op<T, QuantI, double>{range});
+  if constexpr (!std::is_same_v<T, double>) {
+    constexpr double limit = std::numeric_limits<float>::max();
+    if (std::abs(range.min) <= limit && std::abs(range.max) <= limit) {
+      f(quantize_op<T, QuantI, float>{range});
+      return;
+    }
   }
+  f(quantize_op<T, QuantI, double>{range});
 }
 
-// Call f with the mapping of every dimension of dim-wide data: same_op for global bounds, or
-// shared_scale_ops or per_dim_ops with their parameters derived once, after checking that the
-// bounds describe dim dimensions. The mapping is in the data's precision, or in double for half
-// and float data whose bounds float cannot hold. The derived parameters live until f returns.
+// Derive transform parameters once and keep them alive while f submits its work.
 template <typename T, typename QuantI, typename F>
 void with_ops(raft::resources const& res,
               quantizer_view<const double> quantizer,
               int64_t dim,
               F&& f)
 {
-  using view_type = quantizer_view<const double>;
-  // Calls g with the compute type: the data's, unless float is too narrow for the bounds.
-  auto with_compute = [&](bool bounds_fit_float, auto&& g) {
-    if constexpr (std::is_same_v<data_compute_t<T>, double>) {
-      g(double{});
-    } else if (bounds_fit_float) {
-      g(float{});
-    } else {
-      g(double{});
+  using view_type         = quantizer_view<const double>;
+  auto const with_compute = [&](auto lower, double const* upper, double width, auto&& g) {
+    if constexpr (!std::is_same_v<T, double>) {
+      if (bounds_fit_float(res, lower, upper, width)) {
+        g(float{});
+        return;
+      }
     }
+    g(double{});
   };
   if (auto const* range = std::get_if<view_type::global_type>(&quantizer.value)) {
     with_global_op<T, QuantI>(
-      *range, [&](auto op) { f(same_op<T, QuantI, typename decltype(op)::compute_type>{op}); });
+      *range, [&](auto op) { f(global_ops<T, QuantI, typename decltype(op)::compute_type>{op}); });
   } else if (auto const* shared =
                std::get_if<view_type::per_dim_shared_scale_type>(&quantizer.value)) {
     RAFT_EXPECTS(dim > 0 && dim == shared->mins.extent(0),
                  "Input width must match the nonempty bound vectors");
-    bool const fit = std::is_same_v<data_compute_t<T>, double> ||
-                     bounds_fit_float(res, shared->mins, nullptr, shared->width);
-    with_compute(fit, [&](auto c) {
+    with_compute(shared->mins, nullptr, shared->width, [&](auto c) {
       using compute_t   = decltype(c);
       auto const op     = quantize_op<T, QuantI, compute_t>{0.0, shared->width, shared->width};
       auto const lowers = shared_scale_lowers<compute_t>(res, *shared);
@@ -658,9 +589,7 @@ void with_ops(raft::resources const& res,
     auto const& bounds = std::get<view_type::per_dim_type>(quantizer.value);
     RAFT_EXPECTS(dim > 0 && dim == bounds.mins.extent(0) && dim == bounds.maxs.extent(0),
                  "Input width must match the nonempty bound vectors");
-    bool const fit = std::is_same_v<data_compute_t<T>, double> ||
-                     bounds_fit_float(res, bounds.mins, bounds.maxs.data_handle(), 0.0);
-    with_compute(fit, [&](auto c) {
+    with_compute(bounds.mins, bounds.maxs.data_handle(), 0.0, [&](auto c) {
       using compute_t   = decltype(c);
       auto const params = per_dim_params<T, QuantI, compute_t>(res, bounds);
       f(per_dim_ops<T, QuantI, compute_t>{params.data_handle(), dim});
@@ -669,9 +598,9 @@ void with_ops(raft::resources const& res,
 }
 
 template <typename Ops>
-inline constexpr bool is_same_op_v = false;
+inline constexpr bool is_global_ops_v = false;
 template <typename T, typename QuantI, typename ComputeT>
-inline constexpr bool is_same_op_v<same_op<T, QuantI, ComputeT>> = true;
+inline constexpr bool is_global_ops_v<global_ops<T, QuantI, ComputeT>> = true;
 
 // Encoding and decoding share the traversal; the input type selects the operator overload.
 template <typename T, typename QuantI, typename Ops, typename InT, typename OutT>
@@ -684,14 +613,14 @@ void apply_op(raft::resources const& res,
   RAFT_EXPECTS(dataset.extent(0) == out.extent(0) && dim == out.extent(1),
                "Input and output shapes must match");
   constexpr bool encoding = std::is_same_v<InT, T> && std::is_same_v<OutT, QuantI>;
-  if constexpr (is_same_op_v<Ops> && encoding) {
-    if (ops.fast_for_all()) {
-      using compute_t = typename Ops::op_type::compute_type;
-      raft::linalg::map(res, out, fast_encode_op<T, QuantI, compute_t>{ops.op}, dataset);
-    } else {
-      raft::linalg::map(res, out, ops.op, dataset);
+  if constexpr (is_global_ops_v<Ops>) {
+    if constexpr (encoding) {
+      if (ops.fast_for_all()) {
+        using compute_t = typename Ops::op_type::compute_type;
+        raft::linalg::map(res, out, fast_encode_op<T, QuantI, compute_t>{ops.op}, dataset);
+        return;
+      }
     }
-  } else if constexpr (is_same_op_v<Ops>) {
     raft::linalg::map(res, out, ops.op, dataset);
   } else if constexpr (encoding) {
     // Rows keep each dimension's mapping in the same lanes, which an elementwise map does not.
@@ -727,7 +656,8 @@ void transform_with_errors(raft::resources const& res,
                "Input and output shapes must match");
   RAFT_EXPECTS(row_errors.extent(0) == dataset.extent(0), "row_errors must have one entry per row");
   with_ops<T, QuantI>(res, quantizer, dataset.extent(1), [&](auto ops) {
-    encode_rows<T, QuantI>(res, dataset, ops, out.data_handle(), row_errors, round_error_up_op{});
+    launch_encode_rows<true>(
+      res, dataset, ops, out.data_handle(), row_errors.data_handle(), round_error_up_op{});
   });
 }
 
@@ -819,19 +749,16 @@ auto max_error(
                "Dataset must have nonempty rows and dimensions");
   auto const batch_rows = staged_rows(dataset, device_buffer_samples);
   auto errors           = raft::make_device_vector<error_t, int64_t>(res, measure ? batch_rows : 0);
-  auto maximum          = raft::make_device_vector<error_t, int64_t>(res, 1);
+  auto maximum          = raft::make_device_vector<error_t, int64_t>(res, measure ? 1 : 0);
   with_ops<T, QuantI>(res, view, dim, [&](auto ops) {
     for_each_batch(res, dataset, batch_rows, [&](auto input, int64_t offset) {
       auto* const codes = out ? out->data_handle() + offset * dim : nullptr;
       if (measure) {
-        // The codes and the errors come from one pass over the batch.
-        auto batch_errors =
-          raft::make_device_vector_view<error_t, int64_t>(errors.data_handle(), input.extent(0));
-        encode_rows<T, QuantI>(res, input, ops, codes, batch_errors);
+        launch_encode_rows<true>(res, input, ops, codes, errors.data_handle(), raft::identity_op{});
         raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
           res,
           raft::make_device_matrix_view<const error_t, int64_t>(
-            batch_errors.data_handle(), 1, batch_errors.size()),
+            errors.data_handle(), 1, input.extent(0)),
           maximum.view(),
           error_t{0},
           offset != 0,
