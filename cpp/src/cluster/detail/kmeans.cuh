@@ -9,6 +9,8 @@
 #include "kmeans_ann_assignment_core.cuh"
 #include "kmeans_batch_loader.cuh"
 #include "kmeans_common.cuh"
+#include "kmeans_emeans.cuh"
+#include "kmeans_fp16_input.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -50,6 +52,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <limits>
@@ -345,13 +348,17 @@ void kmeansPlusPlus(raft::resources const& handle,
   }  /// <<<< Step-5 >>>
 }
 
-template <typename DataT, typename IndexT, typename Accessor>
+template <typename DataT,
+          typename IndexT,
+          typename Accessor,
+          typename InputT         = DataT,
+          typename WeightAccessor = Accessor>
 void kmeans_fit(
   raft::resources const& handle,
   const cuvs::cluster::kmeans::params& pams,
-  raft::mdspan<const DataT, raft::matrix_extent<IndexT>, raft::row_major, Accessor> X,
+  raft::mdspan<const InputT, raft::matrix_extent<IndexT>, raft::row_major, Accessor> X,
   std::optional<
-    raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, Accessor>>
+    raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, WeightAccessor>>
     sample_weight,
   raft::device_matrix_view<DataT, IndexT> centroids,
   raft::host_scalar_view<DataT> inertia,
@@ -681,13 +688,17 @@ void initScalableKMeansPlusPlus(raft::resources const& handle,
  * @param[out]    n_iter        Number of iterations run for the best
  *                              initialization.
  */
-template <typename DataT, typename IndexT, typename Accessor>
+template <typename DataT,
+          typename IndexT,
+          typename Accessor,
+          typename InputT,
+          typename WeightAccessor>
 void kmeans_fit(
   raft::resources const& handle,
   const cuvs::cluster::kmeans::params& pams,
-  raft::mdspan<const DataT, raft::matrix_extent<IndexT>, raft::row_major, Accessor> X,
+  raft::mdspan<const InputT, raft::matrix_extent<IndexT>, raft::row_major, Accessor> X,
   std::optional<
-    raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, Accessor>>
+    raft::mdspan<const DataT, raft::vector_extent<IndexT>, raft::layout_right, WeightAccessor>>
     sample_weight,
   raft::device_matrix_view<DataT, IndexT> centroids,
   raft::host_scalar_view<DataT> inertia,
@@ -723,6 +734,20 @@ void kmeans_fit(
   }
 
   constexpr bool data_on_device = raft::is_device_mdspan_v<decltype(X)>;
+
+  constexpr bool native_fp16  = std::is_same_v<InputT, half>;
+  constexpr bool may_use_tf32 = !native_fp16 && kmeans_may_require_tf32_norms_v<DataT>;
+  static_assert(std::is_same_v<InputT, DataT> ||
+                (native_fp16 && std::is_same_v<DataT, float> && data_on_device));
+  std::optional<fp16_kmeans_input<IndexT>> fp16_input;
+  if constexpr (native_fp16) { fp16_input.emplace(handle); }
+
+  std::optional<emeans_schedule> ema_schedule;
+  if (pams.emeans) {
+    RAFT_EXPECTS(!sample_weight.has_value(), "e-means currently supports unweighted training only");
+    RAFT_EXPECTS(!pams.use_ann_for_assignment, "e-means does not support ANN assignment");
+    ema_schedule = resolve_emeans(*pams.emeans, n_samples, n_features, n_clusters);
+  }
 
   const DataT* weight_ptr =
     sample_weight.has_value() ? sample_weight.value().data_handle() : nullptr;
@@ -777,7 +802,17 @@ void kmeans_fit(
     raft::random::RngState random_state(iter_params.rng_state.seed);
 
     if (iter_params.init == cuvs::cluster::kmeans::params::InitMethod::Random) {
-      raft::matrix::sample_rows(handle, random_state, X, centroidsRawData);
+      if constexpr (native_fp16) {
+        auto samples = raft::make_device_matrix<half, IndexT>(handle, n_clusters, n_features);
+        raft::matrix::sample_rows(handle, random_state, X, samples.view());
+        raft::linalg::unaryOp(centroidsRawData.data_handle(),
+                              samples.data_handle(),
+                              samples.size(),
+                              raft::cast_op<float>{},
+                              stream);
+      } else {
+        raft::matrix::sample_rows(handle, random_state, X, centroidsRawData);
+      }
     } else if (iter_params.init == cuvs::cluster::kmeans::params::InitMethod::KMeansPlusPlus) {
       auto run_kmeanspp = [&](raft::device_matrix_view<const DataT, IndexT> init_data) {
         if (iter_params.oversampling_factor == 0)
@@ -788,7 +823,16 @@ void kmeans_fit(
       };
 
       if constexpr (data_on_device) {
-        run_kmeanspp(X);
+        if constexpr (native_fp16) {
+          // Existing FP32 seeding remains unchanged. This initialization-only buffer
+          // is released before Lloyd iterations; assignment never promotes the dataset.
+          auto seed_data = raft::make_device_matrix<float, IndexT>(handle, n_samples, n_features);
+          raft::linalg::unaryOp(
+            seed_data.data_handle(), X.data_handle(), X.size(), raft::cast_op<float>{}, stream);
+          run_kmeanspp(raft::make_const_mdspan(seed_data.view()));
+        } else {
+          run_kmeanspp(X);
+        }
       } else {
         raft::matrix::sample_rows(handle, random_state, X, init_sample->view());
         run_kmeanspp(raft::make_const_mdspan(init_sample->view()));
@@ -836,12 +880,20 @@ void kmeans_fit(
     cuvs::spatial::knn::detail::utils::get_prefetch_stream(handle);
   const std::size_t recycle_offset = enable_prefetch ? 2 : 1;
 
-  kmeans_batch_loader<DataT, IndexT, data_on_device> data_batches(
+  kmeans_batch_loader<InputT, IndexT, data_on_device> data_batches(
     handle, X, device_buffer_samples, batch_copy_stream, batch_mr, enable_prefetch);
   const IndexT l2_norm_size = data_on_device ? n_samples : device_buffer_samples;
   auto L2NormBatch          = raft::make_device_vector<DataT, IndexT>(handle, l2_norm_size);
-  auto Tf32NormBatch        = raft::make_device_vector<DataT, IndexT>(
-    handle, kmeans_may_require_tf32_norms_v<DataT> ? l2_norm_size : IndexT{0});
+  auto Tf32NormBatch =
+    raft::make_device_vector<DataT, IndexT>(handle, may_use_tf32 ? l2_norm_size : IndexT{0});
+  const IndexT ema_rows =
+    ema_schedule ? std::min(device_buffer_samples, IndexT(ema_schedule->batch_size)) : IndexT{0};
+  std::optional<emeans_batch_loader<InputT, IndexT, data_on_device>> ema_batches;
+  if (ema_schedule) {
+    ema_batches.emplace(handle, X.data_handle(), n_samples, n_features, ema_rows);
+  }
+  rmm::device_uvector<DataT> ema_norms(ema_rows, stream);
+  rmm::device_uvector<DataT> ema_tf32_norms(may_use_tf32 ? ema_rows : IndexT{0}, stream);
   // Host-path weight batches: only materialized when weights are provided and
   // the data resides on host
   std::optional<kmeans_batch_loader<DataT, IndexT, false>> weight_batches;
@@ -921,8 +973,8 @@ void kmeans_fit(
   bool need_compute_norms = metric == cuvs::distance::DistanceType::L2Expanded ||
                             metric == cuvs::distance::DistanceType::L2SqrtExpanded;
   auto assignment_uses_tf32 =
-    [&](const DataT* batch_ptr, IndexT batch_size, const DataT* centroid_ptr) {
-      if constexpr (kmeans_may_require_tf32_norms_v<DataT>) {
+    [&](const InputT* batch_ptr, IndexT batch_size, const DataT* centroid_ptr) {
+      if constexpr (may_use_tf32) {
         const auto plan = probe_kmeans_top_1_nn(handle,
                                                 batch_ptr,
                                                 centroid_ptr,
@@ -938,15 +990,32 @@ void kmeans_fit(
         return false;
       }
     };
-  auto compute_batch_norms = [&](const DataT* batch_ptr, IndexT batch_size, bool use_tf32_norms) {
+  auto compute_batch_norms = [&](const InputT* batch_ptr,
+                                 IndexT batch_size,
+                                 bool use_tf32_norms,
+                                 DataT* output      = nullptr,
+                                 DataT* tf32_output = nullptr) {
     auto batch_view =
-      raft::make_device_matrix_view<const DataT, IndexT>(batch_ptr, batch_size, n_features);
-    auto norm_view =
-      raft::make_device_vector_view<DataT, IndexT>(L2NormBatch.data_handle(), batch_size);
-    if constexpr (kmeans_may_require_tf32_norms_v<DataT>) {
+      raft::make_device_matrix_view<const InputT, IndexT>(batch_ptr, batch_size, n_features);
+    auto norm_view = raft::make_device_vector_view<DataT, IndexT>(
+      output ? output : L2NormBatch.data_handle(), batch_size);
+    if constexpr (native_fp16) {
+      raft::linalg::coalesced_reduction(
+        handle,
+        batch_view,
+        norm_view,
+        0.f,
+        false,
+        [] __device__(half value, IndexT) {
+          const float v = float(value);
+          return v * v;
+        },
+        raft::add_op{},
+        raft::identity_op{});
+    } else if constexpr (may_use_tf32) {
       if (use_tf32_norms) {
-        auto tf32_norm_view =
-          raft::make_device_vector_view<float, IndexT>(Tf32NormBatch.data_handle(), batch_size);
+        auto tf32_norm_view = raft::make_device_vector_view<float, IndexT>(
+          tf32_output ? tf32_output : Tf32NormBatch.data_handle(), batch_size);
         compute_fp32_tf32_norms(handle, batch_view, norm_view, tf32_norm_view);
       } else {
         raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
@@ -961,6 +1030,9 @@ void kmeans_fit(
   bool device_uses_tf32 = false;
   if constexpr (data_on_device) {
     device_uses_tf32 = assignment_uses_tf32(X.data_handle(), n_samples, cur_centroids_ptr);
+    // Logical minibatches may select a different backend than the full matrix. Cache both
+    // policies so each actual invocation can consume its own native norm representation.
+    device_uses_tf32 |= pams.emeans.has_value() && may_use_tf32;
     if (need_compute_norms) { compute_batch_norms(X.data_handle(), n_samples, device_uses_tf32); }
   }
 
@@ -990,7 +1062,98 @@ void kmeans_fit(
     auto d_done_flag  = raft::make_device_scalar<int>(handle, 0);
     auto h_done_flag  = raft::make_pinned_scalar<int>(handle, 0);
 
-    for (n_current_iter = 1; n_current_iter <= iter_params.max_iter; ++n_current_iter) {
+    if (ema_schedule) {
+      emeans_state<DataT, IndexT, InputT> state(
+        handle, *ema_schedule, static_cast<IndexT>(n_clusters), n_features);
+      auto centers =
+        raft::make_device_matrix_view<DataT, IndexT>(cur_centroids_ptr, n_clusters, n_features);
+      auto prepare = [&] {
+        if constexpr (native_fp16) {
+          fp16_input->refresh(handle, raft::make_const_mdspan(centers));
+        }
+      };
+      auto accumulate = [&](const InputT* data, IndexT rows) {
+        auto norms = raft::make_device_vector_view<const DataT, IndexT>(ema_norms.data(), rows);
+        if constexpr (native_fp16) {
+          compute_batch_norms(data, rows, false, ema_norms.data());
+          fp16_input->process(
+            handle,
+            raft::make_device_matrix_view<const half, IndexT>(data, rows, n_features),
+            raft::make_device_vector_view<const float, IndexT>(batch_weights_buf.data_handle(),
+                                                               rows),
+            raft::make_const_mdspan(centers),
+            metric,
+            iter_params.batch_samples,
+            iter_params.batch_centroids,
+            assignment_output,
+            norms,
+            L2NormBuf_OR_DistBuf,
+            ws,
+            centroid_sums.view(),
+            weight_per_cluster.view(),
+            clustering_cost.view(),
+            batch_workspace,
+            batch_cost.view(),
+            /*collect_cost=*/false);
+        } else {
+          const auto plan = probe_kmeans_top_1_nn(handle,
+                                                  data,
+                                                  centers.data_handle(),
+                                                  rows,
+                                                  static_cast<IndexT>(n_clusters),
+                                                  n_features,
+                                                  metric,
+                                                  iter_params.batch_samples,
+                                                  iter_params.batch_centroids,
+                                                  cuvs::distance::detail::Top1nnBackend::Auto);
+          const bool tf32 =
+            plan.available && plan.norm_policy == cuvs::distance::detail::Top1nnNormPolicy::Tf32;
+          // Shuffled batches need norms of their actual gathered operands.
+          compute_batch_norms(data, rows, tf32, ema_norms.data(), ema_tf32_norms.data());
+          std::optional<raft::device_vector_view<const DataT, IndexT>> tf32_norms;
+          if constexpr (kmeans_may_require_tf32_norms_v<DataT>) {
+            if (tf32) {
+              tf32_norms =
+                raft::make_device_vector_view<const DataT, IndexT>(ema_tf32_norms.data(), rows);
+            }
+          }
+          process_batch<DataT, IndexT>(
+            handle,
+            raft::make_device_matrix_view<const DataT, IndexT>(data, rows, n_features),
+            raft::make_device_vector_view<const DataT, IndexT>(batch_weights_buf.data_handle(),
+                                                               rows),
+            raft::make_const_mdspan(centers),
+            metric,
+            iter_params.batch_samples,
+            iter_params.batch_centroids,
+            assignment_output,
+            norms,
+            tf32_norms,
+            L2NormBuf_OR_DistBuf,
+            ws,
+            centroid_sums.view(),
+            weight_per_cluster.view(),
+            clustering_cost.view(),
+            batch_workspace,
+            batch_cost.view(),
+            cuvs::distance::detail::Top1nnBackend::Auto,
+            nullptr,
+            /*collect_cost=*/false);
+        }
+      };
+      train_emeans(handle,
+                   state,
+                   centers,
+                   centroid_sums.view(),
+                   weight_per_cluster.view(),
+                   *ema_batches,
+                   iter_params.rng_state.seed,
+                   prepare,
+                   accumulate);
+      n_current_iter = static_cast<IndexT>(ema_schedule->epoch_rows.size());
+    }
+    for (IndexT lloyd_iter = 1; !ema_schedule && lloyd_iter <= iter_params.max_iter; ++lloyd_iter) {
+      n_current_iter = lloyd_iter;
       if (n_current_iter > 1) {
         raft::resource::sync_stream(handle);
         if (*h_done_flag.data_handle()) {
@@ -1017,6 +1180,8 @@ void kmeans_fit(
       auto new_centroids_view =
         raft::make_device_matrix_view<DataT, IndexT>(new_centroids_ptr, n_clusters, n_features);
 
+      if constexpr (native_fp16) { fp16_input->refresh(handle, centroids_const); }
+
       // ANN index is rebuilt on EVERY iteration: the centroids change each iteration, so an index
       // built earlier would describe stale centroid positions.
       if (use_ann) {
@@ -1038,7 +1203,7 @@ void kmeans_fit(
         IndexT cur_batch_size = static_cast<IndexT>(data_batch.size());
         const DataT* wt_data  = weight_batch.has_value() ? weight_batch->data() : nullptr;
 
-        auto batch_data_view = raft::make_device_matrix_view<const DataT, IndexT>(
+        auto batch_data_view = raft::make_device_matrix_view<const InputT, IndexT>(
           data_batch.data(), cur_batch_size, n_features);
         auto batch_weights_view =
           cur_batch_weights(static_cast<IndexT>(data_batch.offset()), wt_data, cur_batch_size);
@@ -1070,25 +1235,44 @@ void kmeans_fit(
           }
         }
 
-        process_batch<DataT, IndexT>(handle,
-                                     batch_data_view,
-                                     batch_weights_view,
-                                     centroids_const,
-                                     metric,
-                                     iter_params.batch_samples,
-                                     iter_params.batch_centroids,
-                                     assignment_output,
-                                     l2_const_view,
-                                     tf32_const_view,
-                                     L2NormBuf_OR_DistBuf,
-                                     ws,
-                                     centroid_sums.view(),
-                                     weight_per_cluster.view(),
-                                     clustering_cost.view(),
-                                     batch_workspace,
-                                     batch_cost.view(),
-                                     assignment_backend,
-                                     use_ann ? &ann_index : nullptr);
+        if constexpr (native_fp16) {
+          fp16_input->process(handle,
+                              batch_data_view,
+                              batch_weights_view,
+                              centroids_const,
+                              metric,
+                              iter_params.batch_samples,
+                              iter_params.batch_centroids,
+                              assignment_output,
+                              l2_const_view,
+                              L2NormBuf_OR_DistBuf,
+                              ws,
+                              centroid_sums.view(),
+                              weight_per_cluster.view(),
+                              clustering_cost.view(),
+                              batch_workspace,
+                              batch_cost.view());
+        } else {
+          process_batch<DataT, IndexT>(handle,
+                                       batch_data_view,
+                                       batch_weights_view,
+                                       centroids_const,
+                                       metric,
+                                       iter_params.batch_samples,
+                                       iter_params.batch_centroids,
+                                       assignment_output,
+                                       l2_const_view,
+                                       tf32_const_view,
+                                       L2NormBuf_OR_DistBuf,
+                                       ws,
+                                       centroid_sums.view(),
+                                       weight_per_cluster.view(),
+                                       clustering_cost.view(),
+                                       batch_workspace,
+                                       batch_cost.view(),
+                                       assignment_backend,
+                                       use_ann ? &ann_index : nullptr);
+        }
 
         // The slot is reusable only after every batch consumer above has been submitted. With two
         // buffers the other slot already holds the next batch; with one buffer, refill this slot
@@ -1151,7 +1335,7 @@ void kmeans_fit(
         IndexT cur_batch_size = static_cast<IndexT>(data_batch.size());
         const DataT* wt_data  = weight_batch.has_value() ? weight_batch->data() : nullptr;
 
-        auto batch_data_view = raft::make_device_matrix_view<const DataT, IndexT>(
+        auto batch_data_view = raft::make_device_matrix_view<const InputT, IndexT>(
           data_batch.data(), cur_batch_size, n_features);
         const bool batch_uses_tf32 =
           data_on_device ? device_uses_tf32
@@ -1183,23 +1367,62 @@ void kmeans_fit(
           prefetch_batch((batch_pos + 1) % data_batches.num_batches());
         }
 
-        cuvs::cluster::kmeans::detail::cluster_cost(handle,
-                                                    batch_data_view,
-                                                    centroids_const,
-                                                    batch_cost.view(),
-                                                    l2_const_view,
-                                                    minClusterDistance.view(),
-                                                    L2NormBuf_OR_DistBuf,
-                                                    ws,
-                                                    iter_params.batch_samples,
-                                                    iter_params.batch_centroids,
-                                                    batch_sw,
-                                                    tf32_const_view);
-        raft::linalg::add(clustering_cost.data_handle(),
-                          clustering_cost.data_handle(),
-                          batch_cost.data_handle(),
-                          1,
-                          stream);
+        if constexpr (native_fp16) {
+          // Final inertia uses the authoritative FP32 centroids, not their FP16 shadow.
+          // Promote only reusable bounded chunks; assignment never promotes the whole dataset.
+          const IndexT tile = getDataBatchSize(
+            iter_params.batch_samples > 0 ? iter_params.batch_samples : 32768, cur_batch_size);
+          for (IndexT offset = 0; offset < cur_batch_size;) {
+            const IndexT rows = std::min(tile, cur_batch_size - offset);
+            const auto batch  = fp16_input->promote(
+              handle,
+              raft::make_device_matrix_view<const half, IndexT>(
+                batch_data_view.data_handle() + static_cast<size_t>(offset) * n_features,
+                rows,
+                n_features));
+            std::optional<raft::device_vector_view<const float, IndexT>> weights;
+            if (batch_sw) {
+              weights = raft::make_device_vector_view<const float, IndexT>(
+                batch_sw->data_handle() + offset, rows);
+            }
+            cluster_cost(handle,
+                         batch,
+                         centroids_const,
+                         batch_cost.view(),
+                         raft::make_device_vector_view<const float, IndexT>(
+                           l2_const_view.data_handle() + offset, rows),
+                         minClusterDistance.view(),
+                         L2NormBuf_OR_DistBuf,
+                         ws,
+                         iter_params.batch_samples,
+                         iter_params.batch_centroids,
+                         weights);
+            raft::linalg::add(clustering_cost.data_handle(),
+                              clustering_cost.data_handle(),
+                              batch_cost.data_handle(),
+                              1,
+                              stream);
+            offset += rows;
+          }
+        } else {
+          cuvs::cluster::kmeans::detail::cluster_cost(handle,
+                                                      batch_data_view,
+                                                      centroids_const,
+                                                      batch_cost.view(),
+                                                      l2_const_view,
+                                                      minClusterDistance.view(),
+                                                      L2NormBuf_OR_DistBuf,
+                                                      ws,
+                                                      iter_params.batch_samples,
+                                                      iter_params.batch_centroids,
+                                                      batch_sw,
+                                                      tf32_const_view);
+          raft::linalg::add(clustering_cost.data_handle(),
+                            clustering_cost.data_handle(),
+                            batch_cost.data_handle(),
+                            1,
+                            stream);
+        }
 
         const bool needs_future_batch =
           batch_pos + recycle_offset < data_batches.num_batches() || seed_iter + 1 < n_init;
@@ -1218,7 +1441,9 @@ void kmeans_fit(
 
     if (iter_inertia < inertia[0]) {
       inertia[0] = iter_inertia;
-      n_iter[0]  = std::min(n_current_iter, static_cast<IndexT>(iter_params.max_iter));
+      n_iter[0]  = ema_schedule
+                     ? n_current_iter
+                     : std::min(n_current_iter, static_cast<IndexT>(iter_params.max_iter));
       raft::copy(centroids.data_handle(), cur_centroids_ptr, centroid_buf_size, stream);
     }
     RAFT_LOG_DEBUG("KMeans.fit after iteration-%d/%d: inertia - %f, n_iter - %d",
