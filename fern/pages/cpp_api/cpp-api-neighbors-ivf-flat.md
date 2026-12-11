@@ -17,6 +17,8 @@ The fast path groups the (query, list) pairs by list and scores each list agains
 
 It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties it can differ from the default path's. The distance it returns is the winner's own, computed in fp32. The lists probed are the same as in the default path.
 
+For the L2 and cosine metrics the fast path needs the squared norm of every vector. The first call that uses it computes them with one pass over the index and the index keeps them (4 bytes per vector, not serialized) until its lists may change. Concurrent calls are safe. The scratch memory a call needs is bounded by the free workspace: large batches are processed in tiles.
+
 ```cpp
 enum class fast_top1_mode {
   OFF = 0,
@@ -357,11 +359,13 @@ bool conservative_memory_allocation() const noexcept;
 <a id="neighbors-ivf-flat-index-lists"></a>
 ### neighbors::ivf_flat::index::lists
 
-Lists' data and indices.
+Lists' data and indices. The non-const overload also discards what the index derived from the
 
 ```cpp
 std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() noexcept;
 ```
+
+lists (such as the norms used by `fast_top1_mode::ON`), so call it before changing the lists, not once and then keep the reference across searches.
 
 **Returns**
 

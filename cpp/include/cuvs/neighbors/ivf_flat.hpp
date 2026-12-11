@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cuvs/core/export.hpp>
 #include <cuvs/neighbors/common.hpp>
+#include <memory>
+#include <mutex>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/util/integer_utils.hpp>
@@ -81,6 +83,11 @@ struct index_params : cuvs::neighbors::index_params {
  * It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties
  * it can differ from the default path's. The distance it returns is the winner's own, computed in
  * fp32. The lists probed are the same as in the default path.
+ *
+ * For the L2 and cosine metrics the fast path needs the squared norm of every vector. The first
+ * call that uses it computes them with one pass over the index and the index keeps them (4 bytes
+ * per vector, not serialized) until its lists may change. Concurrent calls are safe. The scratch
+ * memory a call needs is bounded by the free workspace: large batches are processed in tiles.
  */
 enum class fast_top1_mode {
   /** Always use the default search. */
@@ -151,6 +158,23 @@ using list_data = ivf::list<list_spec, SizeT, ValueT, IdxT>;
 /**
  * @}
  */
+
+namespace detail {
+struct fast_top1_access;
+
+/** Data derived from the lists, computed on first use and dropped when the lists may change. */
+struct derived_slot {
+  derived_slot() = default;
+  derived_slot(derived_slot&& other) noexcept : value(std::move(other.value)) {}
+  auto operator=(derived_slot&& other) noexcept -> derived_slot&
+  {
+    value = std::move(other.value);
+    return *this;
+  }
+  std::mutex mutex;
+  std::shared_ptr<void> value;
+};
+}  // namespace detail
 
 /**
  * @defgroup ivf_flat_cpp_index IVF-Flat index
@@ -287,13 +311,19 @@ struct index : cuvs::neighbors::index {
 
   void allocate_center_norms(raft::resources const& res);
 
-  /** Lists' data and indices. */
+  /**
+   * Lists' data and indices. The non-const overload also discards what the index derived from the
+   * lists (such as the norms used by `fast_top1_mode::ON`), so call it before changing the lists,
+   * not once and then keep the reference across searches.
+   */
   std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() noexcept;
   const std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() const noexcept;
 
   void check_consistency();
 
  private:
+  friend struct detail::fast_top1_access;
+
   /**
    * TODO: in theory, we can lift this to the template parameter and keep it at hardware maximum
    * possible value by padding the `dim` of the data https://github.com/NVIDIA/raft/issues/711
@@ -306,6 +336,7 @@ struct index : cuvs::neighbors::index {
   raft::device_vector<uint32_t, uint32_t> list_sizes_;
   raft::device_matrix<float, uint32_t, raft::row_major> centers_;
   std::optional<raft::device_vector<float, uint32_t>> center_norms_;
+  mutable detail::derived_slot norms_cache_;
 
   // Computed members
   raft::device_vector<T*, uint32_t> data_ptrs_;

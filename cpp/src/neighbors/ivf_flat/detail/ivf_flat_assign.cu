@@ -21,11 +21,13 @@
 #include <cub/util_type.cuh>
 #include <cublas_v2.h>
 #include <cuda/functional>
+#include <cuda/stream_ref>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -946,6 +948,19 @@ void assign_gemm_loop(raft::resources const& res,
 
 }  // namespace
 
+// What the index keeps between calls: the per-row norms of its lists.
+struct norms_buffer {
+  rmm::device_uvector<float> data;
+};
+
+// The one place that reaches into the index's private slot for derived data.
+struct fast_top1_access {
+  static auto slot(const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi) -> derived_slot&
+  {
+    return fi.norms_cache_;
+  }
+};
+
 // The lists of a regular ivf_flat index, as the fused kernel reads them in place: pointers and
 // tables over the non-empty lists (O(n_lists)), plus the per-row norms (one float per row).
 struct flat_src {
@@ -962,7 +977,8 @@ struct flat_src {
   raft::device_vector<const float*, int64_t> list_data;
   raft::device_vector<const int64_t*, int64_t> list_ids;
   raft::device_vector<int, int64_t> list_size, list_order, norm_off, group_prefix;
-  raft::device_vector<float, int64_t> norms;
+  std::shared_ptr<const struct norms_buffer> norms_hold;  // keeps `norms` alive
+  const float* norms = nullptr;
   explicit flat_src(raft::resources const& res)
     : centers(raft::make_device_matrix<float, int64_t>(res, 0, 0)),
       center_bias(raft::make_device_vector<float, int64_t>(res, 0)),
@@ -971,8 +987,7 @@ struct flat_src {
       list_size(raft::make_device_vector<int, int64_t>(res, 0)),
       list_order(raft::make_device_vector<int, int64_t>(res, 0)),
       norm_off(raft::make_device_vector<int, int64_t>(res, 0)),
-      group_prefix(raft::make_device_vector<int, int64_t>(res, 0)),
-      norms(raft::make_device_vector<float, int64_t>(res, 0))
+      group_prefix(raft::make_device_vector<int, int64_t>(res, 0))
   {
   }
 };
@@ -1104,7 +1119,7 @@ static void assign_core(raft::resources const& res,
     args.tile_prefix  = tile_prefix.data_handle();
     args.n_lists      = M;
     args.list_data    = fs.list_data.data_handle();
-    args.norms        = fs.norms.data_handle();
+    args.norms        = fs.norms;
     args.norm_off     = fs.norm_off.data_handle();
     args.mode         = fs.mode;
     launch_fused(plan, args, stream);
@@ -1136,6 +1151,38 @@ __global__ void winner_label_kernel(const int* win_list,
 {
   const int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (q < nq) labels[q] = static_cast<uint32_t>(list_ids[win_list[q]][win_pos[q]]);
+}
+
+// The per-row norms of the lists, computed by the first call that needs them and kept by the index
+// until its lists may change. The interleaved lists store no norms; one pass over the rows computes
+// them. Concurrent first calls wait for one computation.
+static auto cached_norms(raft::resources const& res,
+                         const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+                         const flat_src& fs,
+                         int64_t total) -> std::shared_ptr<const norms_buffer>
+{
+  auto& slot = fast_top1_access::slot(fi);
+  std::lock_guard<std::mutex> lock(slot.mutex);
+  if (!slot.value) {
+    cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+    // The index keeps the buffer, possibly beyond this call's stream and workspace: allocate it on
+    // the default stream from the device's current resource.
+    auto buf = std::make_shared<norms_buffer>(norms_buffer{
+      rmm::device_uvector<float>(static_cast<size_t>(total), cuda::stream_ref{cudaStreamLegacy})});
+    RAFT_CUDA_TRY(cudaStreamSynchronize(cudaStreamLegacy));
+    flat_norms_kernel<<<fs.total_groups, 128, 0, stream>>>(fs.list_data.data_handle(),
+                                                           fs.group_prefix.data_handle(),
+                                                           fs.norm_off.data_handle(),
+                                                           fs.M,
+                                                           fs.dim,
+                                                           fs.mode,
+                                                           buf->data.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    // Other streams and threads may read the norms as soon as they are published.
+    raft::resource::sync_stream(res);
+    slot.value = std::move(buf);
+  }
+  return std::static_pointer_cast<const norms_buffer>(slot.value);
 }
 
 // Gathers what the kernels need from a regular ivf_flat index: pointers to the lists (read in
@@ -1199,17 +1246,9 @@ static auto make_flat_src(raft::resources const& res,
   upload(fs.list_order, h_order);
   upload(fs.norm_off, h_norm_off);
   upload(fs.group_prefix, h_group_prefix);
-  fs.norms = raft::make_device_vector<float, int64_t>(res, norm_total);
   if (fs.mode != 0) {
-    // The interleaved lists store no norms; one pass over the rows computes them.
-    flat_norms_kernel<<<fs.total_groups, 128, 0, stream>>>(fs.list_data.data_handle(),
-                                                           fs.group_prefix.data_handle(),
-                                                           fs.norm_off.data_handle(),
-                                                           M,
-                                                           dim,
-                                                           fs.mode,
-                                                           fs.norms.data_handle());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    fs.norms_hold = cached_norms(res, fi, fs, norm_total);
+    fs.norms      = fs.norms_hold->data.data();
   }
 
   // Routing centers of the kept lists (the index keeps its own; cosine ranks lists by direction).

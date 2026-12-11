@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_flat {
@@ -100,6 +101,34 @@ class FastTop1Test : public ::testing::TestWithParam<inputs> {
     raft::resource::sync_stream(res_);
   }
 
+  // Checks the fast path against the default search over the current index.
+  void expect_matches_default()
+  {
+    const inputs p = GetParam();
+    std::vector<int64_t> ids_off, ids_on;
+    std::vector<float> d_off, d_on;
+    search_with(fast_top1_mode::OFF, ids_off, d_off);
+    search_with(fast_top1_mode::ON, ids_on, d_on);
+    const bool min_close = cuvs::distance::is_min_close(p.metric);
+    int64_t same         = 0;
+    for (int64_t q = 0; q < p.n_queries; q++) {
+      ASSERT_GE(ids_on[q], kIdOffset) << "query " << q;
+      const double tol = 1e-3 * std::max(1.0, std::fabs(double(d_off[q])));
+      if (ids_on[q] == ids_off[q]) {
+        same++;
+        EXPECT_NEAR(d_on[q], d_off[q], tol) << "query " << q;
+      } else {
+        // A near-tie: the fast path's winner is at most marginally worse.
+        const double worse = min_close ? double(d_on[q]) - d_off[q] : double(d_off[q]) - d_on[q];
+        EXPECT_LE(worse, 0.02 * std::max(1.0, std::fabs(double(d_off[q])))) << "query " << q;
+      }
+    }
+    // Probing every list makes both searches exhaustive; with fewer probes the lists chosen can
+    // differ between the TF32 and fp32 routing.
+    const double min_agree = p.n_probes == 0 ? 0.99 : 0.9;
+    EXPECT_GE(double(same) / double(p.n_queries), min_agree);
+  }
+
   raft::device_resources res_;
   cudaStream_t stream_ = nullptr;
   std::unique_ptr<raft::device_matrix<float, int64_t>> data_, queries_;
@@ -111,29 +140,13 @@ class FastTop1Test : public ::testing::TestWithParam<inputs> {
 TEST_P(FastTop1Test, MatchesDefaultSearch)
 {
   const inputs p = GetParam();
-  std::vector<int64_t> ids_off, ids_on;
-  std::vector<float> d_off, d_on;
-  search_with(fast_top1_mode::OFF, ids_off, d_off);
-  search_with(fast_top1_mode::ON, ids_on, d_on);
-  const bool min_close = cuvs::distance::is_min_close(p.metric);
-  int64_t same         = 0;
+  expect_matches_default();
+  std::vector<int64_t> ids;
+  std::vector<float> dists;
+  search_with(fast_top1_mode::ON, ids, dists);
   for (int64_t q = 0; q < p.n_queries; q++) {
-    ASSERT_GE(ids_on[q], kIdOffset) << "query " << q;
-    ASSERT_LT(ids_on[q], kIdOffset + p.n_rows) << "query " << q;
-    const double tol = 1e-3 * std::max(1.0, std::fabs(double(d_off[q])));
-    if (ids_on[q] == ids_off[q]) {
-      same++;
-      EXPECT_NEAR(d_on[q], d_off[q], tol) << "query " << q;
-    } else {
-      // A near-tie: the fast path's winner is at most marginally worse.
-      const double worse = min_close ? double(d_on[q]) - d_off[q] : double(d_off[q]) - d_on[q];
-      EXPECT_LE(worse, 0.02 * std::max(1.0, std::fabs(double(d_off[q])))) << "query " << q;
-    }
+    ASSERT_LT(ids[q], kIdOffset + p.n_rows) << "query " << q;
   }
-  // Probing every list makes both searches exhaustive; with fewer probes the lists chosen can
-  // differ between the TF32 and fp32 routing.
-  const double min_agree = p.n_probes == 0 ? 0.99 : 0.9;
-  EXPECT_GE(double(same) / double(p.n_queries), min_agree);
 }
 
 // ON throws where the fast path cannot serve the call, and OFF is not affected.
@@ -168,6 +181,107 @@ TEST_P(FastTop1Test, ThrowsWhenUnsupported)
   // the same call is fine with the default path
   sp.fast_top1 = fast_top1_mode::OFF;
   EXPECT_NO_THROW(search(res_, sp, *idx_, q, nb.view(), di.view()));
+}
+
+// Concurrent first calls compute the norms once and all see the same, complete values.
+TEST_P(FastTop1Test, ConcurrentFirstCalls)
+{
+  const inputs p         = GetParam();
+  constexpr int kThreads = 4;
+  std::vector<std::vector<int64_t>> ids(kThreads);
+  std::vector<std::vector<float>> dists(kThreads);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; t++) {
+    threads.emplace_back([&, t] {
+      raft::device_resources res;
+      search_params sp;
+      sp.n_probes  = p.n_probes == 0 ? p.n_lists : p.n_probes;
+      sp.fast_top1 = fast_top1_mode::ON;
+      auto nb      = raft::make_device_matrix<int64_t, int64_t>(res, p.n_queries, 1);
+      auto di      = raft::make_device_matrix<float, int64_t>(res, p.n_queries, 1);
+      search(res, sp, *idx_, raft::make_const_mdspan(queries_->view()), nb.view(), di.view());
+      ids[t].resize(p.n_queries);
+      dists[t].resize(p.n_queries);
+      auto s = raft::resource::get_cuda_stream(res);
+      raft::update_host(ids[t].data(), nb.data_handle(), p.n_queries, s);
+      raft::update_host(dists[t].data(), di.data_handle(), p.n_queries, s);
+      raft::resource::sync_stream(res);
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  for (int t = 1; t < kThreads; t++) {
+    EXPECT_EQ(ids[t], ids[0]);
+    EXPECT_EQ(dists[t], dists[0]);
+  }
+}
+
+// Vectors added after a call that used the fast path are found by the next one: copies of queries
+// are their own nearest neighbors, and far-away scaled vectors are not picked. (`extend` hands the
+// index its new lists, which also discards the norms kept so far.)
+TEST_P(FastTop1Test, ExtendedVectorsAreFound)
+{
+  const inputs p = GetParam();
+  std::vector<int64_t> ids;
+  std::vector<float> dists;
+  search_with(fast_top1_mode::ON, ids, dists);  // fills the norms
+  constexpr int64_t kCopies = 64;
+  const int64_t n_added     = 2 * kCopies;
+  auto added                = raft::make_device_matrix<float, int64_t>(res_, n_added, p.dim);
+  raft::copy(added.data_handle(), queries_->data_handle(), kCopies * p.dim, stream_);
+  // 10 x another query: far from every query in L2, and orthogonal-ish in direction.
+  raft::linalg::map(res_,
+                    raft::make_device_vector_view<const float, int64_t>(
+                      queries_->data_handle() + kCopies * p.dim, kCopies * p.dim),
+                    raft::make_device_vector_view<float, int64_t>(
+                      added.data_handle() + kCopies * p.dim, kCopies * p.dim),
+                    raft::mul_const_op<float>(10.0f));
+  auto added_ids = raft::make_device_vector<int64_t, int64_t>(res_, n_added);
+  raft::linalg::map_offset(res_, added_ids.view(), raft::add_const_op<int64_t>(2 * kIdOffset));
+  extend(res_,
+         raft::make_const_mdspan(added.view()),
+         std::make_optional(raft::make_const_mdspan(added_ids.view())),
+         idx_.get());
+  expect_matches_default();
+  if (p.metric != DistanceType::InnerProduct) {
+    // a copy of a query is its own nearest neighbor (not so by inner product)
+    search_with(fast_top1_mode::ON, ids, dists);
+    for (int64_t q = 0; q < kCopies; q++) {
+      EXPECT_EQ(ids[q], 2 * kIdOffset + q) << "query " << q;
+      EXPECT_NEAR(dists[q], 0.0f, 1e-3f) << "query " << q;
+    }
+  }
+}
+
+// Rows rewritten in place keep the sizes of the lists, so only discarding the norms kept by the
+// index makes the next call see the new rows. The non-const `lists()` does that. The rows are
+// replaced by far-away scaled vectors, whose norms are much larger than those of the old rows.
+TEST_P(FastTop1Test, InPlaceListEditInvalidatesNorms)
+{
+  const inputs p = GetParam();
+  if (p.metric == DistanceType::InnerProduct) { GTEST_SKIP() << "no norms are kept"; }
+  std::vector<int64_t> ids;
+  std::vector<float> dists;
+  search_with(fast_top1_mode::ON, ids, dists);  // fills the norms
+
+  constexpr uint32_t kRows = 8;
+  auto& lists              = idx_->lists();
+  uint32_t label           = 0;
+  while (label < lists.size() && lists[label]->size.load() < kRows) {
+    label++;
+  }
+  ASSERT_LT(label, lists.size());
+  auto codes = raft::make_device_matrix<float, uint32_t>(res_, kRows, p.dim);
+  raft::linalg::map(
+    res_,
+    raft::make_device_vector_view<const float, int64_t>(queries_->data_handle(), kRows * p.dim),
+    raft::make_device_vector_view<float, int64_t>(codes.data_handle(), kRows * p.dim),
+    raft::mul_const_op<float>(10.0f));
+  helpers::codepacker::pack(
+    res_, raft::make_const_mdspan(codes.view()), idx_->veclen(), 0, lists[label]->data.view());
+  raft::resource::sync_stream(res_);
+  expect_matches_default();
 }
 
 // With little workspace the queries are processed in tiles, with the same result.

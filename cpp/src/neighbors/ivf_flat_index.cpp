@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -193,6 +193,7 @@ void index<T, IdxT>::allocate_center_norms(raft::resources const& res)
 template <typename T, typename IdxT>
 std::vector<std::shared_ptr<list_data<T, IdxT>>>& index<T, IdxT>::lists() noexcept
 {
+  norms_cache_.value.reset();
   return lists_;
 }
 
