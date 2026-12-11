@@ -181,8 +181,6 @@ double min,
 double max);
 ```
 
-Replaces any trained global or per-dimension bounds. Complete outstanding stream work using the quantizer before changing its bounds.
-
 **Parameters**
 
 | Name | Direction | Type | Description |

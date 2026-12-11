@@ -113,9 +113,6 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerGetGlobalBounds(cuvsScalarQuantizer_t
 /**
  * @brief Set global bounds on a scalar quantizer without training.
  *
- * Replaces any trained global or per-dimension bounds.
- * Complete outstanding stream work using the quantizer before changing its bounds.
- *
  * @param[in,out] quantizer scalar quantizer allocated by cuvsScalarQuantizerCreate
  * @param[in] min finite lower bound shared by all dimensions
  * @param[in] max finite upper bound shared by all dimensions, with min <= max
