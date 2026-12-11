@@ -14,6 +14,10 @@ Use these pages when contributing to NVIDIA cuVS or working on integrations that
 - [Java Guidelines](/developer-guide/coding-guidelines/java-guidelines): follow NVIDIA cuVS Java API design, native binding, packaging, and resource-management conventions.
 - [Python Guidelines](/developer-guide/coding-guidelines/python-guidelines): follow NVIDIA cuVS Python API, packaging, and binding conventions.
 
+## DevTech Guidelines
+
+- [DevTech Guidelines](/developer-guide/devtech-guidelines): follow NVIDIA cuVS developer benchmarking, dataset selection, `ANN_BENCH`, and QPS-Recall plotting procedures when validating performance changes.
+
 ## Advanced Topics
 
 - [ABI Stability](/developer-guide/advanced-topics/abi-stability): understand ABI expectations for developer-facing APIs and downstream integrations.
