@@ -39,8 +39,7 @@ using KV = cub::KeyValuePair<int, float>;
 struct index {
   explicit index(raft::resources const& res)
     : perm_centroids(raft::make_device_matrix<float, int64_t>(res, 0, 0)),
-      perm_bias(raft::make_device_vector<float, int64_t>(res, 0)),
-      perm_id(raft::make_device_vector<int32_t, int64_t>(res, 0))
+      perm_bias(raft::make_device_vector<float, int64_t>(res, 0))
   {
   }
   uint32_t n_centroids = 0;
@@ -50,7 +49,6 @@ struct index {
   bool l2              = false;
   raft::device_matrix<float, int64_t, raft::row_major> perm_centroids;  // list-major, TF32
   raft::device_vector<float, int64_t> perm_bias;                        // |c|^2/2 (L2), else empty
-  raft::device_vector<int32_t, int64_t> perm_id;                        // centroid id per row
   std::vector<int32_t> list_offset;                                     // first row of each list
   std::vector<int32_t> list_size;
 };
@@ -65,13 +63,12 @@ struct ArgMaxOp {
 constexpr int kBlock = 256;
 
 // score(r, c) = scores[r * stride + c] - (bias ? bias[c] : 0). One block per row; writes the
-// (id_map'd) winner of pair `pairs[row]`.
+// winner (its column, which is its row in the list) of pair `pairs[row]`.
 __global__ void argmax_scatter_kernel(const float* scores,
                                       int cols,
                                       int stride,
                                       const float* bias,
                                       const int* pairs,
-                                      const int* id_map,
                                       float* res_score,
                                       int* res_id)
 {
@@ -87,7 +84,7 @@ __global__ void argmax_scatter_kernel(const float* scores,
   if (threadIdx.x == 0) {
     int slot        = pairs[blockIdx.x];
     res_score[slot] = r.value;
-    res_id[slot]    = id_map[r.key];
+    res_id[slot]    = r.key;
   }
 }
 
@@ -214,21 +211,31 @@ __global__ void gather_queries_kernel(
     dst[c] = src[c];
 }
 
-__global__ void merge_pairs_kernel(
-  const float* res_score, const int* res_id, int p, int nq, uint32_t* labels)
+// Each query's best candidate among its `p` probed lists: the list (as numbered by the kept
+// lists) and the row in it. A query without a finite score takes row 0 of its first probe.
+__global__ void merge_winner_kernel(const float* res_score,
+                                    const int* res_id,
+                                    const int* probes,
+                                    int p,
+                                    int nq,
+                                    int* win_list,
+                                    int* win_pos)
 {
   int q = blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= nq) return;
   float best = -INFINITY;
-  int arg    = 0;
+  int list   = probes[(size_t)q * p];
+  int pos    = 0;
   for (int j = 0; j < p; j++) {
     float s = res_score[(size_t)q * p + j];
     if (s > best) {
       best = s;
-      arg  = res_id[(size_t)q * p + j];
+      list = probes[(size_t)q * p + j];
+      pos  = res_id[(size_t)q * p + j];
     }
   }
-  labels[q] = static_cast<uint32_t>(arg);
+  win_list[q] = list;
+  win_pos[q]  = pos;
 }
 
 // Row r of x scaled to unit norm (a zero row is left alone). The row is first divided by its
@@ -479,16 +486,15 @@ struct fused_args {
   const int* pair_count;    // pairs (probing queries) per list
   int* counter;             // work counter
   float* res_score;         // [n_queries * n_probes] best score per (query, probe)
-  int* res_id;              // its centroid id
+  int* res_id;              // its row in the list
   const int* order;         // lists by decreasing size
   const int* tile_prefix;   // tiles of the lists in `order`, prefix sum
   int n_lists;
   // The lists of a regular ivf_flat index, read in place.
-  const float* const* list_data;   // [n_lists] interleaved data of each list
-  const int64_t* const* list_ids;  // [n_lists] source id of each row
-  const float* norms;              // per-row L2 half norm or cosine inverse norm (see `mode`)
-  const int* norm_off;             // [n_lists] first entry of each list in `norms`
-  int mode;                        // 0: plain dot product, 1: L2 (subtract norm), 2: cosine
+  const float* const* list_data;  // [n_lists] interleaved data of each list
+  const float* norms;             // per-row L2 half norm or cosine inverse norm (see `mode`)
+  const int* norm_off;            // [n_lists] first entry of each list in `norms`
+  int mode;                       // 0: plain dot product, 1: L2 (subtract norm), 2: cosine
 };
 
 template <int BN>
@@ -718,7 +724,7 @@ __global__ void __launch_bounds__(kFusedThreads, 1) fused_assign_kernel(fused_ar
       }
       const int slot    = a.sorted_pairs[base_pair + tid];
       a.res_score[slot] = sc;
-      a.res_id[slot]    = static_cast<int>(a.list_ids[m][id]);
+      a.res_id[slot]    = id;
     }
     __syncthreads();
   }
@@ -927,7 +933,6 @@ void assign_gemm_loop(raft::resources const& res,
         npad,
         idx.l2 ? idx.perm_bias.data_handle() + row0 : nullptr,
         vals_sorted + off,
-        idx.perm_id.data_handle() + row0,
         res_score,
         res_id);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
@@ -971,12 +976,15 @@ struct flat_src {
 
 // `rm` is the row-major copy of the lists that the GEMM loop needs; null when the fused kernel is
 // used.
+// Finds each query's (approximately) best row: its list, as numbered by `fs.kept`, and its row in
+// that list.
 static void assign_core(raft::resources const& res,
                         const assign_params& params,
                         const flat_src& fs,
                         const index* rm,
                         raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
-                        raft::device_vector_view<uint32_t, int64_t> labels)
+                        int* win_list,
+                        int* win_pos)
 {
   RAFT_EXPECTS(queries.extent(0) <= std::numeric_limits<int>::max(),
                "too many queries in one call (%ld); split the batch",
@@ -987,7 +995,6 @@ static void assign_core(raft::resources const& res,
   // Both the fused kernel (cp.async) and the gather of the GEMM loop load rows 16 bytes at a time.
   RAFT_EXPECTS(reinterpret_cast<uintptr_t>(queries.data_handle()) % 16 == 0,
                "the queries must be 16-byte aligned");
-  RAFT_EXPECTS(labels.extent(0) >= B, "labels is too small");
   if (B == 0) return;
   const int M      = fs.M;
   const int P      = resolve_n_probes(params.n_probes, M);
@@ -1094,7 +1101,6 @@ static void assign_core(raft::resources const& res,
     args.tile_prefix  = tile_prefix.data_handle();
     args.n_lists      = M;
     args.list_data    = fs.list_data.data_handle();
-    args.list_ids     = fs.list_ids.data_handle();
     args.norms        = fs.norms.data_handle();
     args.norm_off     = fs.norm_off.data_handle();
     args.mode         = fs.mode;
@@ -1111,20 +1117,20 @@ static void assign_core(raft::resources const& res,
   }
 
   // (4) merge each query's P partial winners
-  merge_pairs_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
-    res_score.data_handle(), res_id.data_handle(), P, B, labels.data_handle());
+  merge_winner_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+    res_score.data_handle(), res_id.data_handle(), probes.data_handle(), P, B, win_list, win_pos);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 namespace {
 
-__global__ void ids_to_i32_kernel(const int64_t* src, int32_t* dst, int n)
+// Source id of each query's winner, as the label.
+__global__ void winner_label_kernel(
+  const int* win_list, const int* win_pos, const int64_t* const* list_ids, int nq, uint32_t* labels)
 {
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-    dst[i] = static_cast<int32_t>(src[i]);
+  const int q = blockIdx.x * blockDim.x + threadIdx.x;
+  if (q < nq) labels[q] = static_cast<uint32_t>(list_ids[win_list[q]][win_pos[q]]);
 }
-
-}  // namespace
 
 // Gathers what the kernels need from a regular ivf_flat index: pointers to the lists (read in
 // place), per-list tables, routing centers and per-row norms. Empty lists are dropped, so a probe
@@ -1250,7 +1256,6 @@ static auto make_row_major(raft::resources const& res,
   // The GEMM of the last list may read up to `align` rows past it; keep them zero.
   const int64_t rows = K + align;
   rm.perm_centroids  = raft::make_device_matrix<float, int64_t>(res, rows, dim);
-  rm.perm_id         = raft::make_device_vector<int32_t, int64_t>(res, K);
   RAFT_CUDA_TRY(cudaMemsetAsync(
     rm.perm_centroids.data_handle(), 0, (size_t)rows * dim * sizeof(float), stream));
   for (int j = 0; j < M; j++) {
@@ -1264,9 +1269,6 @@ static auto make_row_major(raft::resources const& res,
       0,
       raft::make_device_matrix_view<float, uint32_t, raft::row_major>(
         rm.perm_centroids.data_handle() + (size_t)off * dim, n, dim));
-    ids_to_i32_kernel<<<std::max(1, (n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-      lst->indices.data_handle(), rm.perm_id.data_handle() + off, n);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
   if (fs.mode == 2) {
     normalize_rows_kernel<<<K, kBlock, 0, stream>>>(rm.perm_centroids.data_handle(), dim);
@@ -1284,11 +1286,71 @@ static auto make_row_major(raft::resources const& res,
   return rm;
 }
 
-void assign(raft::resources const& res,
-            const assign_params& params,
-            const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
-            raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
-            raft::device_vector_view<uint32_t, int64_t> labels)
+// One warp per query: the source id of the winner and its fp32 distance, computed from the row
+// itself rather than from the TF32 score that picked it. The values follow ivf_flat::search:
+// squared L2, L2 (sqrt), the raw inner product, or 1 - cosine (1 for a zero vector).
+__global__ void winner_search_kernel(const float* queries,
+                                     int dim,
+                                     cuvs::distance::DistanceType metric,
+                                     const int* win_list,
+                                     const int* win_pos,
+                                     const float* const* list_data,
+                                     const int64_t* const* list_ids,
+                                     int nq,
+                                     int64_t* neighbors,
+                                     float* distances)
+{
+  const int q    = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (q >= nq) return;
+  const int m   = win_list[q];
+  const int pos = win_pos[q];
+  // Interleaved layout: groups of 32 rows, 4 consecutive dimensions of a row together.
+  const float* row = list_data[m] + static_cast<size_t>(pos >> 5) * 32 * dim + (pos & 31) * 4;
+  const float* qr  = queries + static_cast<size_t>(q) * dim;
+  float dot = 0, qq = 0, xx = 0, d2 = 0;
+  for (int c = lane; c < dim / 4; c += 32) {
+    const float4 x = *reinterpret_cast<const float4*>(row + static_cast<size_t>(c) * 128);
+    const float4 y = *reinterpret_cast<const float4*>(qr + 4 * c);
+    dot += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+    qq += y.x * y.x + y.y * y.y + y.z * y.z + y.w * y.w;
+    xx += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    const float a = x.x - y.x, b = x.y - y.y, e = x.z - y.z, f = x.w - y.w;
+    d2 += a * a + b * b + e * e + f * f;
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    qq += __shfl_xor_sync(0xffffffffu, qq, off);
+    xx += __shfl_xor_sync(0xffffffffu, xx, off);
+    d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+  }
+  if (lane == 0) {
+    neighbors[q] = list_ids[m][pos];
+    float v;
+    switch (metric) {
+      case cuvs::distance::DistanceType::L2Expanded: v = d2; break;
+      case cuvs::distance::DistanceType::L2SqrtExpanded: v = sqrtf(d2); break;
+      case cuvs::distance::DistanceType::CosineExpanded: {
+        const float denom = sqrtf(qq) * sqrtf(xx);
+        v                 = (denom > 0 && isfinite(denom)) ? 1.0f - dot / denom : 1.0f;
+        break;
+      }
+      default: v = dot; break;
+    }
+    distances[q] = v;
+  }
+}
+
+}  // namespace
+
+// Runs the assigner over `fi` and hands the winners to `finish(fs, win_list, win_pos)`, which
+// queues the output kernel.
+template <typename FinishF>
+static void run_top1(raft::resources const& res,
+                     const assign_params& params,
+                     const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                     FinishF&& finish)
 {
   try {
     const auto fs = make_flat_src(res, fi);
@@ -1296,7 +1358,12 @@ void assign(raft::resources const& res,
     if (params.algo == assign_algo::GEMM_LOOP || plan_fused(fs.dim).bn == 0) {
       rm.emplace(make_row_major(res, fi, fs));
     }
-    assign_core(res, params, fs, rm ? &*rm : nullptr, queries, labels);
+    const int64_t B = queries.extent(0);
+    auto win_list   = raft::make_device_vector<int, int64_t>(res, B);
+    auto win_pos    = raft::make_device_vector<int, int64_t>(res, B);
+    assign_core(
+      res, params, fs, rm ? &*rm : nullptr, queries, win_list.data_handle(), win_pos.data_handle());
+    if (B > 0) { finish(fs, win_list.data_handle(), win_pos.data_handle()); }
     // `fs` and `rm` are released when this returns, while the work queued above may still read
     // them. Stream-ordered frees make that safe for device memory; the host tables are not read by
     // the device.
@@ -1309,6 +1376,67 @@ void assign(raft::resources const& res,
     }
     throw;
   }
+}
+
+void check_fast_top1(const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi)
+{
+  using cuvs::distance::DistanceType;
+  const auto metric = fi.metric();
+  RAFT_EXPECTS(metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded ||
+                 metric == DistanceType::CosineExpanded || metric == DistanceType::InnerProduct,
+               "fast_top1_mode::ON supports the L2, L2 (sqrt), cosine and inner-product metrics");
+  RAFT_EXPECTS(fi.dim() > 0 && fi.dim() % 4 == 0 && fi.veclen() == 4,
+               "fast_top1_mode::ON needs a dimension divisible by 4");
+  RAFT_EXPECTS(fi.size() > 0, "fast_top1_mode::ON needs a non-empty index");
+  RAFT_EXPECTS(fused_available(static_cast<int>(fi.dim())),
+               "fast_top1_mode::ON needs compute capability >= 8.0, enough shared memory and an "
+               "sm_80+ kernel image");
+}
+
+void assign(raft::resources const& res,
+            const assign_params& params,
+            const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+            raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+            raft::device_vector_view<uint32_t, int64_t> labels)
+{
+  RAFT_EXPECTS(labels.extent(0) >= queries.extent(0), "labels is too small");
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  const int B         = static_cast<int>(queries.extent(0));
+  run_top1(
+    res, params, fi, queries, [&](const flat_src& fs, const int* win_list, const int* win_pos) {
+      winner_label_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
+        win_list, win_pos, fs.list_ids.data_handle(), B, labels.data_handle());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    });
+}
+
+void search_top1(raft::resources const& res,
+                 const assign_params& params,
+                 const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+                 raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                 raft::device_vector_view<int64_t, int64_t> neighbors,
+                 raft::device_vector_view<float, int64_t> distances)
+{
+  check_fast_top1(fi);
+  RAFT_EXPECTS(neighbors.extent(0) >= queries.extent(0) && distances.extent(0) >= queries.extent(0),
+               "neighbors and distances are too small");
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  const int B         = static_cast<int>(queries.extent(0));
+  const auto metric   = fi.metric();
+  run_top1(
+    res, params, fi, queries, [&](const flat_src& fs, const int* win_list, const int* win_pos) {
+      winner_search_kernel<<<(B + 7) / 8, 256, 0, stream>>>(queries.data_handle(),
+                                                            fs.dim,
+                                                            metric,
+                                                            win_list,
+                                                            win_pos,
+                                                            fs.list_data.data_handle(),
+                                                            fs.list_ids.data_handle(),
+                                                            B,
+                                                            neighbors.data_handle(),
+                                                            distances.data_handle());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    });
 }
 
 bool fused_available(int dim) { return plan_fused(dim).bn != 0; }

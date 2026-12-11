@@ -70,6 +70,31 @@ struct index_params : cuvs::neighbors::index_params {
  */
 
 /**
+ * Whether `search` uses the fast path for `k == 1`.
+ *
+ * The fast path groups the (query, list) pairs by list and scores each list against the queries
+ * that probe it with one fused tensor-core kernel. It pays off when each list receives many
+ * queries, that is, for large batches (batch * n_probes / n_lists in the tens or more) and large
+ * numbers of lists; it is slower than the default path for small batches, and for fewer than
+ * about 16K lists the default path is usually faster too.
+ *
+ * It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties
+ * it can differ from the default path's. The distance it returns is the winner's own, computed in
+ * fp32. The lists probed are the same as in the default path.
+ */
+enum class fast_top1_mode {
+  /** Always use the default search. */
+  OFF = 0,
+  /**
+   * Use the fast path, and throw if it cannot serve the call: the index must hold float data with a
+   * dimension divisible by 4 and use the L2, L2 (sqrt), cosine or inner-product metric; `k` must
+   * be 1; no sample filter and no `metric_udf`; and the device must be sm_80 or newer with enough
+   * shared memory.
+   */
+  ON = 1
+};
+
+/**
  * @defgroup ivf_flat_cpp_search_params IVF-Flat index search parameters
  * @{
  */
@@ -78,6 +103,11 @@ struct search_params : cuvs::neighbors::search_params {
   uint32_t n_probes = 20;
   /** Custom metric UDF code. */
   std::optional<std::string> metric_udf = std::nullopt;
+  /**
+   * Fast path for `k == 1` (see `fast_top1_mode`). A per-call option: it is not stored in the
+   * index and does not affect build or extend.
+   */
+  fast_top1_mode fast_top1 = fast_top1_mode::OFF;
 };
 
 static_assert(std::is_aggregate_v<index_params>);

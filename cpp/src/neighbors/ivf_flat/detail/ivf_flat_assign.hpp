@@ -92,6 +92,36 @@ void assign(raft::resources const& res,
             raft::device_vector_view<uint32_t, int64_t> labels);
 
 /**
+ * Top-1 search over a regular ivf_flat index (internal): the same probing and scoring as `assign`,
+ * but the winner's source id is returned as it is stored in the index (`int64`) together with its
+ * distance, recomputed in fp32 from the row itself. Which row wins is decided by the TF32 scores,
+ * so the winner can differ from fp32 search's on near-ties; the distance returned is the winner's
+ * exact fp32 distance.
+ *
+ * The distance follows `ivf_flat::search` for the index's metric: squared L2, L2 (sqrt), the raw
+ * inner product, or 1 - cosine.
+ *
+ * Throws, before any work is queued, if `check_fast_top1` fails.
+ *
+ * @param[in] queries [n_queries, dim] row-major, 16-byte aligned
+ * @param[out] neighbors [>= n_queries] source id of each query's nearest row
+ * @param[out] distances [>= n_queries] its distance
+ */
+void search_top1(raft::resources const& res,
+                 const assign_params& params,
+                 const cuvs::neighbors::ivf_flat::index<float, int64_t>& idx,
+                 raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                 raft::device_vector_view<int64_t, int64_t> neighbors,
+                 raft::device_vector_view<float, int64_t> distances);
+
+/**
+ * Throws if `search_top1` cannot serve `idx`: an unsupported metric, a dimension not divisible
+ * by 4, an empty index, or a device the fused kernel cannot run on (compute capability, shared
+ * memory, kernel image).
+ */
+void check_fast_top1(const cuvs::neighbors::ivf_flat::index<float, int64_t>& idx);
+
+/**
  * Whether the fused kernel can run on the current device for vectors of dimension `dim`: the same
  * check `assign_algo::AUTO` applies before it falls back to the GEMM loop (compute capability,
  * shared memory and a usable sm_80+ kernel image).

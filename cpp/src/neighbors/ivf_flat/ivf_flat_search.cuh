@@ -8,6 +8,7 @@
 #include "../../core/nvtx.hpp"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"                  // cuvs::neighbors::detail::ivf
+#include "detail/ivf_flat_assign.hpp"         // search_top1
 #include "ivf_flat_interleaved_scan_ext.cuh"  // interleaved_scan
 #include <cuvs/neighbors/common.hpp>          // none_sample_filter
 #include <cuvs/neighbors/ivf_flat.hpp>        // cuvs::neighbors::ivf_flat::index
@@ -396,6 +397,27 @@ void search_with_filtering(raft::resources const& handle,
 
   RAFT_EXPECTS(queries.extent(1) == index.dim(),
                "Number of query dimensions should equal number of dimensions in the index.");
+
+  if (params.fast_top1 == fast_top1_mode::ON) {
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<IdxT, int64_t> &&
+                  std::is_same_v<IvfSampleFilterT,
+                                 cuvs::neighbors::filtering::none_sample_filter>) {
+      RAFT_EXPECTS(neighbors.extent(1) == 1, "fast_top1_mode::ON needs k == 1");
+      RAFT_EXPECTS(!params.metric_udf.has_value(),
+                   "fast_top1_mode::ON does not support metric_udf");
+      search_top1(handle,
+                  assign_params{params.n_probes},
+                  index,
+                  queries,
+                  raft::make_device_vector_view<int64_t, int64_t>(neighbors.data_handle(),
+                                                                  neighbors.extent(0)),
+                  raft::make_device_vector_view<float, int64_t>(distances.data_handle(),
+                                                                distances.extent(0)));
+      return;
+    } else {
+      RAFT_FAIL("fast_top1_mode::ON needs float data with int64 indices and no sample filter");
+    }
+  }
 
   auto effective_metric =
     params.metric_udf.has_value() ? cuvs::distance::DistanceType::CustomUDF : index.metric();
