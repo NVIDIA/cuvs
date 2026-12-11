@@ -1519,6 +1519,7 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_flat/ivf_flat_helpers.cu
     ${ivf_flat_interleaved_scan_inst_files}
     ${ivf_flat_serialize_inst_files}
+    src/neighbors/ivf_flat/detail/ivf_flat_assign.cu
     src/neighbors/ivf_pq_index.cu
     src/neighbors/ivf_pq/ivf_pq_build_common.cu
     src/neighbors/ivf_pq/ivf_pq_serialize.cu
