@@ -13,6 +13,7 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/random/rng.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -166,6 +167,32 @@ TEST_P(FastTop1Test, ThrowsWhenUnsupported)
   // the same call is fine with the default path
   sp.fast_top1 = fast_top1_mode::OFF;
   EXPECT_NO_THROW(search(res_, sp, *idx_, q, nb.view(), di.view()));
+}
+
+// With little workspace the queries are processed in tiles, with the same result.
+TEST_P(FastTop1Test, SmallWorkspaceGivesTheSameResult)
+{
+  const inputs p = GetParam();
+  std::vector<int64_t> ids, ids_small;
+  std::vector<float> dists, dists_small;
+  search_with(fast_top1_mode::ON, ids, dists);
+
+  raft::device_resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 4 * 1024 * 1024);
+  search_params sp;
+  sp.n_probes  = p.n_probes == 0 ? p.n_lists : p.n_probes;
+  sp.fast_top1 = fast_top1_mode::ON;
+  auto nb      = raft::make_device_matrix<int64_t, int64_t>(res, p.n_queries, 1);
+  auto di      = raft::make_device_matrix<float, int64_t>(res, p.n_queries, 1);
+  search(res, sp, *idx_, raft::make_const_mdspan(queries_->view()), nb.view(), di.view());
+  ids_small.resize(p.n_queries);
+  dists_small.resize(p.n_queries);
+  auto s = raft::resource::get_cuda_stream(res);
+  raft::update_host(ids_small.data(), nb.data_handle(), p.n_queries, s);
+  raft::update_host(dists_small.data(), di.data_handle(), p.n_queries, s);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(ids_small, ids);
+  EXPECT_EQ(dists_small, dists);
 }
 
 // A dimension that is not a multiple of 4 is rejected by ON.

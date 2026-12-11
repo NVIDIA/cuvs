@@ -1125,10 +1125,13 @@ static void assign_core(raft::resources const& res,
 namespace {
 
 // Source id of each query's winner, as the label.
-__global__ void winner_label_kernel(
-  const int* win_list, const int* win_pos, const int64_t* const* list_ids, int nq, uint32_t* labels)
+__global__ void winner_label_kernel(const int* win_list,
+                                    const int* win_pos,
+                                    const int64_t* const* list_ids,
+                                    int64_t nq,
+                                    uint32_t* labels)
 {
-  const int q = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (q < nq) labels[q] = static_cast<uint32_t>(list_ids[win_list[q]][win_pos[q]]);
 }
 
@@ -1296,12 +1299,12 @@ __global__ void winner_search_kernel(const float* queries,
                                      const int* win_pos,
                                      const float* const* list_data,
                                      const int64_t* const* list_ids,
-                                     int nq,
+                                     int64_t nq,
                                      int64_t* neighbors,
                                      float* distances)
 {
-  const int q    = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  const int lane = threadIdx.x & 31;
+  const int64_t q = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int lane  = threadIdx.x & 31;
   if (q >= nq) return;
   const int m   = win_list[q];
   const int pos = win_pos[q];
@@ -1361,8 +1364,26 @@ static void run_top1(raft::resources const& res,
     const int64_t B = queries.extent(0);
     auto win_list   = raft::make_device_vector<int, int64_t>(res, B);
     auto win_pos    = raft::make_device_vector<int, int64_t>(res, B);
-    assign_core(
-      res, params, fs, rm ? &*rm : nullptr, queries, win_list.data_handle(), win_pos.data_handle());
+    // The scratch of one call is about (4 * n_lists + 28 * n_probes) bytes per query: the list
+    // scores, then the (query, probe) pairs, their sort and the partial results. Tile the queries
+    // so that it takes at most half of the free workspace and the pair count stays within int.
+    const int P             = resolve_n_probes(params.n_probes, fs.M);
+    const int64_t per_query = 4ll * round_up(fs.M, 8) + 28ll * P;
+    const int64_t by_memory =
+      static_cast<int64_t>(raft::resource::get_workspace_free_bytes(res) / 2) / per_query;
+    const int64_t by_pairs = (int64_t{1} << 31) / P - 1;
+    const int64_t tile     = std::max<int64_t>(1, std::min({B, by_memory, by_pairs}));
+    for (int64_t offset = 0; offset < B; offset += tile) {
+      const int64_t rows = std::min(tile, B - offset);
+      assign_core(res,
+                  params,
+                  fs,
+                  rm ? &*rm : nullptr,
+                  raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+                    queries.data_handle() + offset * fs.dim, rows, fs.dim),
+                  win_list.data_handle() + offset,
+                  win_pos.data_handle() + offset);
+    }
     if (B > 0) { finish(fs, win_list.data_handle(), win_pos.data_handle()); }
     // `fs` and `rm` are released when this returns, while the work queued above may still read
     // them. Stream-ordered frees make that safe for device memory; the host tables are not read by
@@ -1401,7 +1422,7 @@ void assign(raft::resources const& res,
 {
   RAFT_EXPECTS(labels.extent(0) >= queries.extent(0), "labels is too small");
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
-  const int B         = static_cast<int>(queries.extent(0));
+  const int64_t B     = queries.extent(0);
   run_top1(
     res, params, fi, queries, [&](const flat_src& fs, const int* win_list, const int* win_pos) {
       winner_label_kernel<<<(B + 255) / 256, 256, 0, stream>>>(
@@ -1421,7 +1442,7 @@ void search_top1(raft::resources const& res,
   RAFT_EXPECTS(neighbors.extent(0) >= queries.extent(0) && distances.extent(0) >= queries.extent(0),
                "neighbors and distances are too small");
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
-  const int B         = static_cast<int>(queries.extent(0));
+  const int64_t B     = queries.extent(0);
   const auto metric   = fi.metric();
   run_top1(
     res, params, fi, queries, [&](const flat_src& fs, const int* win_list, const int* win_pos) {
