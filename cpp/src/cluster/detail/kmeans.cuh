@@ -41,6 +41,7 @@
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -55,6 +56,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <type_traits>
 
 namespace cuvs::cluster::kmeans::detail {
 
@@ -343,6 +345,170 @@ void kmeansPlusPlus(raft::resources const& handle,
 
     RAFT_LOG_DEBUG(" k-means++ - Sampled %d/%d centroids", n_clusters_picked, n_clusters);
   }  /// <<<< Step-5 >>>
+}
+
+template <typename InputT, typename IndexT>
+IndexT kmeans_padded_features(raft::resources const& handle,
+                              const cuvs::cluster::kmeans::params& pams,
+                              const InputT* X,
+                              IndexT n_samples,
+                              IndexT n_features,
+                              bool single_pass)
+{
+  constexpr IndexT kPitch = 16 / sizeof(InputT);
+  if (!pams.auto_pad_features || n_features % kPitch == 0) { return 0; }
+
+  constexpr bool is_float = std::is_same_v<InputT, float>;
+  constexpr bool is_half  = std::is_same_v<InputT, half>;
+  if constexpr (!is_float && !is_half) {
+    // TODO support fp8/int8
+    return 0;
+  }
+
+  constexpr int64_t kMaxFullDimFeatures   = 128;
+  constexpr int kMinPaddedClusters        = 200;
+  constexpr int kMinSinglePassClusters    = 500;
+  constexpr int64_t kMinSinglePassSamples = 250000;
+  constexpr int64_t kMinSinglePassWork    = 30000000;  // n_samples * n_clusters
+  const IndexT padded                     = raft::round_up_safe<IndexT>(n_features, kPitch);
+  const auto n_rows                       = static_cast<int64_t>(n_samples);
+  // Up to kMaxFullDimFeatures, always pad.
+  // Above that, only pad if num clusters is large enough to justify the extra memory and compute.
+  if (is_float && padded > kMaxFullDimFeatures &&
+      pams.n_clusters < (single_pass ? kMinSinglePassClusters : kMinPaddedClusters)) {
+    return 0;
+  }
+  if (is_float && single_pass && n_rows < kMinSinglePassSamples &&
+      n_rows * pams.n_clusters < kMinSinglePassWork) {
+    return 0;
+  }
+  // Only pad if backend is Cutile
+  const auto plan = probe_kmeans_top_1_nn(handle,
+                                          X,
+                                          X,
+                                          n_samples,
+                                          static_cast<IndexT>(pams.n_clusters),
+                                          padded,
+                                          pams.metric,
+                                          pams.batch_samples,
+                                          pams.batch_centroids,
+                                          cuvs::distance::detail::Top1nnBackend::Auto);
+  return plan.available && plan.backend == cuvs::distance::detail::Top1nnBackend::Cutile
+           ? padded
+           : IndexT{0};
+}
+
+template <typename DataT, typename IndexT>
+void copy_columns(raft::resources const& handle,
+                  raft::device_matrix_view<const DataT, IndexT> src,
+                  raft::device_matrix_view<DataT, IndexT> dst)
+{
+  const int64_t src_cols = src.extent(1);
+  const int64_t dst_cols = dst.extent(1);
+  const DataT* in        = src.data_handle();
+  raft::linalg::map_offset(
+    handle,
+    raft::make_device_vector_view<DataT, int64_t>(dst.data_handle(), dst.size()),
+    [in, src_cols, dst_cols] __device__(int64_t i) {
+      const int64_t row = i / dst_cols;
+      const int64_t col = i % dst_cols;
+      return col < src_cols ? in[row * src_cols + col] : static_cast<DataT>(0.0f);
+    });
+}
+
+template <typename DataT, typename IndexT>
+auto make_padded_copy(raft::resources const& handle,
+                      raft::device_matrix_view<const DataT, IndexT> X,
+                      IndexT padded)
+{
+  auto X_padded = raft::make_device_mdarray<DataT, IndexT, raft::row_major>(
+    handle,
+    raft::resource::get_large_workspace_resource_ref(handle),
+    raft::make_extents<IndexT>(X.extent(0), padded));
+  copy_columns(handle, X, X_padded.view());
+  return X_padded;
+}
+
+template <typename InputT, typename IndexT>
+IndexT kmeans_padded_features(raft::resources const& handle,
+                              const cuvs::cluster::kmeans::params& pams,
+                              const InputT* X,
+                              IndexT n_samples,
+                              IndexT n_features,
+                              bool single_pass)
+{
+  if (!pams.auto_pad_features || n_features % kPitch == 0) { return 0; }
+
+  constexpr bool is_float = std::is_same_v<InputT, float>;
+  constexpr bool is_half  = std::is_same_v<InputT, half>;
+  if constexpr (!is_float && !is_half) {
+    // TODO support fp8/int8
+    return 0;
+  }
+
+  constexpr int64_t kMaxFullDimFeatures   = 128;
+  constexpr int kMinPaddedClusters        = 200;
+  constexpr int kMinSinglePassClusters    = 500;
+  constexpr int64_t kMinSinglePassSamples = 250000;
+  constexpr int64_t kMinSinglePassWork    = 30000000;  // n_samples * n_clusters
+  constexpr IndexT kPitch                 = 16 / sizeof(InputT);
+  const IndexT padded                     = raft::round_up_safe<IndexT>(n_features, kPitch);
+  const auto n_rows                       = static_cast<int64_t>(n_samples);
+  // Up to kMaxFullDimFeatures, always pad.
+  // Above that, only pad if num clusters is large enough to justify the extra memory and compute.
+  if (is_float && padded > kMaxFullDimFeatures &&
+      pams.n_clusters < (single_pass ? kMinSinglePassClusters : kMinPaddedClusters)) {
+    return 0;
+  }
+  if (is_float && single_pass && n_rows < kMinSinglePassSamples &&
+      n_rows * pams.n_clusters < kMinSinglePassWork) {
+    return 0;
+  }
+  // Only pad if backend is Cutile
+  const auto plan = probe_kmeans_top_1_nn(handle,
+                                          X,
+                                          X,
+                                          n_samples,
+                                          static_cast<IndexT>(pams.n_clusters),
+                                          padded,
+                                          pams.metric,
+                                          pams.batch_samples,
+                                          pams.batch_centroids,
+                                          cuvs::distance::detail::Top1nnBackend::Auto);
+  return plan.available && plan.backend == cuvs::distance::detail::Top1nnBackend::Cutile
+           ? padded
+           : IndexT{0};
+}
+
+template <typename DataT, typename IndexT>
+void copy_columns(raft::resources const& handle,
+                  raft::device_matrix_view<const DataT, IndexT> src,
+                  raft::device_matrix_view<DataT, IndexT> dst)
+{
+  const int64_t src_cols = src.extent(1);
+  const int64_t dst_cols = dst.extent(1);
+  const DataT* in        = src.data_handle();
+  raft::linalg::map_offset(
+    handle,
+    raft::make_device_vector_view<DataT, int64_t>(dst.data_handle(), dst.size()),
+    [in, src_cols, dst_cols] __device__(int64_t i) {
+      const int64_t row = i / dst_cols;
+      const int64_t col = i % dst_cols;
+      return col < src_cols ? in[row * src_cols + col] : static_cast<DataT>(0.0f);
+    });
+}
+
+template <typename DataT, typename IndexT>
+auto make_padded_copy(raft::resources const& handle,
+                      raft::device_matrix_view<const DataT, IndexT> X,
+                      IndexT padded)
+{
+  auto X_padded = raft::make_device_mdarray<DataT, IndexT, raft::row_major>(
+    handle,
+    raft::resource::get_large_workspace_resource_ref(handle),
+    raft::make_extents<IndexT>(X.extent(0), padded));
+  copy_columns(handle, X, X_padded.view());
+  return X_padded;
 }
 
 template <typename DataT, typename IndexT, typename Accessor>
@@ -716,6 +882,31 @@ void kmeans_fit(
                "invalid parameter (centroids.extent(1) != n_features)");
 
   raft::default_logger().set_level(pams.verbosity);
+  if constexpr (raft::is_device_mdspan_v<decltype(X)>) {
+    const IndexT padded =
+      kmeans_padded_features(handle, pams, X.data_handle(), n_samples, n_features, false);
+    if (padded > 0) {
+      RAFT_LOG_DEBUG("KMeans.fit: padding n_features %zu -> %zu",
+                     static_cast<size_t>(n_features),
+                     static_cast<size_t>(padded));
+      auto X_padded = make_padded_copy(handle, X, padded);
+      auto centroids_padded =
+        raft::make_device_matrix<DataT, IndexT>(handle, static_cast<IndexT>(n_clusters), padded);
+      if (pams.init == cuvs::cluster::kmeans::params::InitMethod::Array) {
+        copy_columns(handle, raft::make_const_mdspan(centroids), centroids_padded.view());
+      }
+      kmeans_fit(handle,
+                 pams,
+                 raft::make_const_mdspan(X_padded.view()),
+                 sample_weight,
+                 centroids_padded.view(),
+                 inertia,
+                 n_iter,
+                 workspace);
+      copy_columns(handle, raft::make_const_mdspan(centroids_padded.view()), centroids);
+      return;
+    }
+  }
 
   IndexT device_buffer_samples = static_cast<IndexT>(pams.device_buffer_samples);
   if (device_buffer_samples <= 0 || device_buffer_samples > static_cast<IndexT>(n_samples)) {
@@ -1296,6 +1487,21 @@ void kmeans_predict(raft::resources const& handle,
                "invalid parameter (centroids.extent(1) != n_features)");
 
   raft::default_logger().set_level(pams.verbosity);
+  const IndexT padded =
+    kmeans_padded_features(handle, pams, X.data_handle(), n_samples, n_features, true);
+  if (padded > 0) {
+    auto X_padded         = make_padded_copy(handle, X, padded);
+    auto centroids_padded = make_padded_copy(handle, centroids, padded);
+    kmeans_predict(handle,
+                   pams,
+                   raft::make_const_mdspan(X_padded.view()),
+                   sample_weight,
+                   raft::make_const_mdspan(centroids_padded.view()),
+                   labels,
+                   normalize_weight,
+                   inertia);
+    return;
+  }
 
   // Allocate memory
   // Device-accessible allocation of expandable storage used as temporary buffers
