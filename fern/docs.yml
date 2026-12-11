@@ -256,6 +256,8 @@ navigation:
             path: "./pages/java_guidelines.md"
           - page: "Python Guidelines"
             path: "./pages/python_guidelines.md"
+      - page: "DevTech Guidelines"
+        path: "./pages/devtech_guidelines.md"
       - section: "Advanced Topics"
         contents:
           - page: "ABI Stability"

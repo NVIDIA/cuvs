@@ -52,6 +52,7 @@
 - Excessive memory allocations in hot paths
 - Warp divergence in compute-heavy kernels
 - Shared memory bank conflicts
+- **Missing benchmark evidence on performance PRs**: Only flag when a PR introduces a new ANN algorithm or explicitly claims a performance optimization yet includes no benchmark numbers or plots in the PR description or comments; point the author to `fern/pages/devtech_guidelines.md`. Do NOT flag bug fixes, correctness fixes, refactors, API/binding/CMake/test/doc changes, or PRs that already provide benchmark results (do not nitpick plot styling).
 
 ### Numerical Stability
 - Floating-point operations prone to catastrophic cancellation
