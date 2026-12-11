@@ -234,7 +234,7 @@ DLManagedTensor* dataset,
 DLManagedTensor* out);
 ```
 
-Per-dimension modes require device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
+Per-dimension modes require device matrices with the same width as training.
 
 **Parameters**
 

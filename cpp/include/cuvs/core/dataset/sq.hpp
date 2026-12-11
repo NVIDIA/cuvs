@@ -73,16 +73,6 @@ struct sq_spec {
     /** See manifest_view::max_error. */
     error_type max_error = std::numeric_limits<error_type>::infinity();
 
-    /** Construct default global bounds with no measured error bound. */
-    manifest_type() = default;
-    /** Take ownership of a quantizer and, optionally, the measured error bound of its codes. */
-    manifest_type(  // NOLINT(google-explicit-constructor)
-      quantizer_type&& quantizer,
-      error_type error = std::numeric_limits<error_type>::infinity())
-      : quantizer_type{std::move(quantizer)}, max_error{error}
-    {
-    }
-
     /** Borrow mutable per-dimension bounds; the owner must outlive stream work using them. */
     [[nodiscard]] auto view() noexcept -> manifest_view_type
     {
