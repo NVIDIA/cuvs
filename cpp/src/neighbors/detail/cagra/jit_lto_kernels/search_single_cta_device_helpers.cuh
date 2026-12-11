@@ -242,7 +242,96 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
   }
 }
 
+// Helper function for exact warp-level top-k when num_itopk <= K_OUT < MAX_CANDIDATES
+template <unsigned MAX_CANDIDATES, unsigned K_OUT, class IdxT = void>
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk(
+  float* candidate_distances,  // [num_candidates]
+  IdxT* candidate_indices,     // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  const unsigned lane_id = threadIdx.x % raft::warp_size();
+  const unsigned warp_id = threadIdx.x / raft::warp_size();
+  if (warp_id > 0) { return; }
+  constexpr unsigned N   = (MAX_CANDIDATES + (raft::warp_size() - 1)) / raft::warp_size();
+  constexpr unsigned K_N = K_OUT / raft::warp_size();
+  float key[N];
+  IdxT val[N];
+  /* Candidates -> Reg */
+  for (unsigned i = 0; i < N; i++) {
+    unsigned j = lane_id + (raft::warp_size() * i);
+    if (j < num_candidates) {
+      key[i] = candidate_distances[j];
+      val[i] = candidate_indices[j];
+    } else {
+      key[i] = utils::get_max_value<float>();
+      val[i] = utils::get_max_value<IdxT>();
+    }
+  }
+  /* Warp Top-K */
+  const unsigned rank_lane = bitonic::warp_topk<float, IdxT, N, K_OUT>(key, val);
+  /* Reg -> Temp_itopk */
+#pragma unroll
+  for (unsigned i = 0; i < K_N; i++) {
+    unsigned j = (K_N * rank_lane) + i;
+    if (j < num_candidates && j < num_itopk) {
+      candidate_distances[device::swizzling(j)] = key[i];
+      candidate_indices[device::swizzling(j)]   = val[i];
+    }
+  }
+}
+
 // Wrapper functions to avoid pre-inlining (impacts register pressure)
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk_wrapper_64_32(
+  float* candidate_distances,        // [num_candidates]
+  std::uint32_t* candidate_indices,  // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  topk_by_bitonic_warp_topk<64, 32, uint32_t>(
+    candidate_distances, candidate_indices, num_candidates, num_itopk);
+}
+
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk_wrapper_128_32(
+  float* candidate_distances,        // [num_candidates]
+  std::uint32_t* candidate_indices,  // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  topk_by_bitonic_warp_topk<128, 32, uint32_t>(
+    candidate_distances, candidate_indices, num_candidates, num_itopk);
+}
+
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk_wrapper_128_64(
+  float* candidate_distances,        // [num_candidates]
+  std::uint32_t* candidate_indices,  // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  topk_by_bitonic_warp_topk<128, 64, uint32_t>(
+    candidate_distances, candidate_indices, num_candidates, num_itopk);
+}
+
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk_wrapper_256_32(
+  float* candidate_distances,        // [num_candidates]
+  std::uint32_t* candidate_indices,  // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  topk_by_bitonic_warp_topk<256, 32, uint32_t>(
+    candidate_distances, candidate_indices, num_candidates, num_itopk);
+}
+
+RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_warp_topk_wrapper_256_64(
+  float* candidate_distances,        // [num_candidates]
+  std::uint32_t* candidate_indices,  // [num_candidates]
+  const std::uint32_t num_candidates,
+  const std::uint32_t num_itopk)
+{
+  topk_by_bitonic_warp_topk<256, 64, uint32_t>(
+    candidate_distances, candidate_indices, num_candidates, num_itopk);
+}
+
 RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full_wrapper_64_false(
   float* candidate_distances,        // [num_candidates]
   std::uint32_t* candidate_indices,  // [num_candidates]
@@ -565,14 +654,35 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
   // use a non-template wrapper function to avoid pre-inlining the topk_by_bitonic_sort_and_full
   // function (vs post-inlining, this impacts register pressure)
   if (max_candidates <= 64) {
-    topk_by_bitonic_sort_and_full_wrapper_64_false(
-      candidate_distances, candidate_indices, num_candidates, num_itopk);
+    if (num_itopk <= 32) {
+      topk_by_bitonic_warp_topk_wrapper_64_32(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    } else {
+      topk_by_bitonic_sort_and_full_wrapper_64_false(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    }
   } else if (max_candidates <= 128) {
-    topk_by_bitonic_sort_and_full_wrapper_128_false(
-      candidate_distances, candidate_indices, num_candidates, num_itopk);
+    if (num_itopk <= 32) {
+      topk_by_bitonic_warp_topk_wrapper_128_32(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    } else if (num_itopk <= 64) {
+      topk_by_bitonic_warp_topk_wrapper_128_64(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    } else {
+      topk_by_bitonic_sort_and_full_wrapper_128_false(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    }
   } else {
-    topk_by_bitonic_sort_and_full_wrapper_256_false(
-      candidate_distances, candidate_indices, num_candidates, num_itopk);
+    if (num_itopk <= 32) {
+      topk_by_bitonic_warp_topk_wrapper_256_32(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    } else if (num_itopk <= 64) {
+      topk_by_bitonic_warp_topk_wrapper_256_64(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    } else {
+      topk_by_bitonic_sort_and_full_wrapper_256_false(
+        candidate_distances, candidate_indices, num_candidates, num_itopk);
+    }
   }
 
   if constexpr (!MULTI_WARPS) {

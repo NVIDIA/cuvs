@@ -273,7 +273,7 @@ ConfigureTest(
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_HELPERS_TEST
   PATH neighbors/ann_cagra/test_optimize_uint32_t.cu neighbors/ann_cagra/test_batch_load_iterator.cu
-       neighbors/ann_cagra/test_serialize_dataset_layouts.cu
+       neighbors/ann_cagra/test_bitonic_topk.cu neighbors/ann_cagra/test_serialize_dataset_layouts.cu
   GPUS 1
   PERCENT 100
 )
