@@ -44,9 +44,10 @@ inline void chooseTileSize(size_t numQueries,
   if (tileRows * numCentroids * elementSize * 2 <= targetUsage) {
     tileCols = numCentroids;
     if (growTileRows) {
-      // The whole index fits in one column tile, so spend the rest of the target on query rows.
+      // The whole index fits in one column tile, so spend the target on query rows. The tiles are
+      // computed one after another in a single buffer, so that buffer can take the whole target.
       size_t rowSize = elementSize * std::max<size_t>(numCentroids, 1);
-      tileRows       = std::min(std::max(tileRows, targetUsage / (2 * rowSize)), numQueries);
+      tileRows       = std::min(std::max(tileRows, targetUsage / rowSize), numQueries);
     }
   } else {
     // only query total memory in case it potentially impacts tilesize
