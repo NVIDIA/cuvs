@@ -17,9 +17,12 @@
 #include <raft/random/rng.cuh>
 #include <raft/random/sample_without_replacement.cuh>
 #include <raft/stats/mean.cuh>
+#include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <thrust/execution_policy.h>
 #include <thrust/sort.h>
+
+#include <limits>
 
 namespace cuvs::preprocessing::quantize::binary::detail {
 
@@ -44,27 +47,30 @@ RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
                                        pack_t* const out_ptr,
                                        const uint32_t ldo)
 {
-  constexpr uint32_t warp_size        = 32;
-  constexpr uint32_t bits_per_pack    = sizeof(pack_t) * 8;
-  constexpr uint32_t packs_per_ballot = warp_size / bits_per_pack;
-  static_assert(warp_size % bits_per_pack == 0);
-  const auto output_dim               = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
+  using ballot_t = decltype(__ballot_sync(raft::warp_full_mask(), false));
 
-  const auto vector_id = size_t{blockIdx.x} * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+  constexpr uint32_t bits_per_pack    = sizeof(pack_t) * 8;
+  constexpr uint32_t packs_per_ballot = raft::WarpSize / bits_per_pack;
+  static_assert(raft::WarpSize == std::numeric_limits<ballot_t>::digits);
+  static_assert(raft::WarpSize % bits_per_pack == 0);
+  const auto output_dim = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
+
+  const auto vector_id =
+    size_t{blockIdx.x} * (blockDim.x / raft::WarpSize) + threadIdx.x / raft::WarpSize;
   if (vector_id >= dataset_size) { return; }
 
-  const auto lane_id = threadIdx.x % warp_size;
-  for (uint32_t out_base = 0; out_base < output_dim; out_base += warp_size) {
+  const auto lane_id = threadIdx.x % raft::WarpSize;
+  for (uint32_t out_base = 0; out_base < output_dim; out_base += raft::WarpSize) {
     // Outer Loop: each iteration produces maximum 32 output elements, until the warp covers whole vector
     // Lane 0 - 3 share uint32 of bytes 0 - 3
     // Lane 4 - 7 share uint32 of bytes 4 - 7
     // ...
     // Lane 28-31 share uint32 of bytes 28-31
-    uint32_t lane_ballot = 0;
+    ballot_t lane_ballot = 0;
 
     for (uint32_t round = 0; round < bits_per_pack; ++round) {
       // Inner loop: each iteration processes 32 consecutive columns, one lane for each column
-      const auto j  = out_base * bits_per_pack + round * warp_size + lane_id;
+      const auto j  = out_base * bits_per_pack + round * raft::WarpSize + lane_id;
       bool positive = false;
       if (j < dataset_dim) {
         auto v = in_ptr[vector_id * ldi + j];
@@ -73,7 +79,7 @@ RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
       }
       // 32 bits are synced across all lanes. Out-of-range lanes still participate, but vote zero.
       // Ballot result are stored into register value of relevant lanes (ie. 0-3, then 4-7, ...)
-      const auto ballot = __ballot_sync(0xffffffffu, positive);
+      const auto ballot = __ballot_sync(raft::warp_full_mask(), positive);
       if (round == lane_id / packs_per_ballot) { lane_ballot = ballot; }
     }
 
@@ -350,9 +356,8 @@ void transform(raft::resources const& res,
     threshold_ptr = threshold->data_handle();
   }
 
-  constexpr uint32_t warp_size    = 32;
   constexpr uint32_t block_size   = 256;
-  constexpr uint32_t vecs_per_cta = block_size / warp_size;
+  constexpr uint32_t vecs_per_cta = block_size / raft::WarpSize;
   const auto grid_size =
     raft::div_rounding_up_safe(dataset_size, static_cast<size_t>(vecs_per_cta));
 
