@@ -51,23 +51,6 @@ typedef struct {
 } cuvsDataset;
 typedef cuvsDataset* cuvsDataset_t;
 
-struct cuvsCagraCompressionParams;
-typedef struct cuvsCagraCompressionParams cuvsPqParams;
-typedef cuvsPqParams* cuvsPqParams_t;
-
-/**
- * @brief Compatibility name for PQ dataset parameters; planned for removal in the 27.02 ABI-breaking release.
- *
- * Use `cuvsPqParams_t` in new code.
- */
-typedef struct cuvsCagraCompressionParams* cuvsCagraCompressionParams_t;
-
-/** Allocate generic PQ dataset parameters with default values. */
-CUVS_EXPORT cuvsError_t cuvsPqParamsCreate(cuvsPqParams_t* params);
-
-/** De-allocate generic PQ dataset parameters. */
-CUVS_EXPORT cuvsError_t cuvsPqParamsDestroy(cuvsPqParams_t params);
-
 /**
  * @brief Create an empty owning dataset handle.
  *
@@ -91,17 +74,6 @@ CUVS_EXPORT cuvsError_t cuvsDatasetMakePadded(cuvsResources_t res,
                                               DLManagedTensor* dataset,
                                               cuvsDatasetMemType_t target_mem_type,
                                               cuvsDataset_t* padded_dataset);
-
-/**
- * @brief Compress a dense dataset into a device PQ dataset.
- *
- * Only device output is currently supported.
- */
-CUVS_EXPORT cuvsError_t cuvsDatasetMakePQ(cuvsResources_t res,
-                                          cuvsPqParams_t params,
-                                          cuvsDataset_t dataset,
-                                          cuvsDatasetMemType_t target_mem_type,
-                                          cuvsDataset_t* pq_dataset);
 
 /**
  * @brief Create a non-owning padded dataset view from a host- or device-resident tensor.

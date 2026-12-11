@@ -77,15 +77,6 @@ typedef struct {
 | `layout` | [`cuvsDatasetLayout_t`](/api-reference/c-api-core-dataset#cuvsdatasetlayout-t) |  |
 | `is_owning` | `bool` |  |
 
-<a id="cuvscagracompressionparams-t"></a>
-### cuvsCagraCompressionParams_t
-
-Compatibility name for PQ dataset parameters; planned for removal in the 27.02 ABI-breaking release.
-
-```c
-typedef struct cuvsCagraCompressionParams* cuvsCagraCompressionParams_t;
-```
-
 ## Dataset concatenation helpers
 
 <a id="cuvsconcatenatedatasets"></a>
