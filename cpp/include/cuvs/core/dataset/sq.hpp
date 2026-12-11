@@ -139,30 +139,26 @@ namespace preprocessing::quantize::scalar {
  * @brief Train and encode a device corpus with the selected quantization mode.
  * For separate training and encoding, use train and transform.
  *
+ * Example with row-major FP32 data already on the device:
+ * @code{.cpp}
+ * auto input = raft::make_device_matrix_view<const float, int64_t>(device_data, rows, dim);
+ * bool const compute_max_error = true;
+ * auto encoded = cuvs::preprocessing::quantize::scalar::make_sq_dataset(
+ *   res, {}, input, compute_max_error);
+ * @endcode
+ *
  * @param[in] res Resources used for training and allocation.
  * @param[in] params Scalar quantizer parameters.
  * @param[in] dataset Device corpus to train on and encode.
- * @param[in] compute_max_error Measure the dataset's maximum reconstruction error over every row.
- * Default: false, which leaves the manifest's max_error infinite.
+ * @param[in] compute_max_error Measure the dataset's maximum reconstruction error over every row
+ * during the encoding pass. Default: false, which leaves the manifest's max_error infinite.
  * @return Device dataset owning the quantized codes, the quantizer and the error bound.
  */
 template <typename T>
-inline device_sq_dataset<T, int64_t, T> make_sq_dataset(
-  raft::resources const& res,
-  params params,
-  raft::device_matrix_view<const T, int64_t> dataset,
-  bool compute_max_error = false)
-{
-  using result_type = device_sq_dataset<T, int64_t, T>;
-  auto quantizer    = train(res, params, dataset);
-  auto codes = raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));
-  transform(res, quantizer.view(), dataset, codes.view());
-  auto error = std::numeric_limits<reconstruction_error_t<T>>::infinity();
-  // Qualified: the parameter hides the function of the same name.
-  if (compute_max_error) { error = scalar::compute_max_error(res, quantizer.view(), dataset); }
-  typename result_type::manifest_type manifest{std::move(quantizer), error};
-  return result_type{std::move(codes), std::move(manifest)};
-}
+device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
+                                                 params params,
+                                                 raft::device_matrix_view<const T, int64_t> dataset,
+                                                 bool compute_max_error = false);
 
 /**
  * @brief Train and encode a host corpus in GPU batches, returning device-resident int8 codes.
@@ -225,6 +221,13 @@ device_sq_dataset<half, int64_t, half> make_sq_dataset(
   bool compute_max_error = false);
 
 /** @} */
+
+extern template device_sq_dataset<float, int64_t, float> make_sq_dataset<float>(
+  raft::resources const&, params, raft::device_matrix_view<const float, int64_t>, bool);
+extern template device_sq_dataset<double, int64_t, double> make_sq_dataset<double>(
+  raft::resources const&, params, raft::device_matrix_view<const double, int64_t>, bool);
+extern template device_sq_dataset<half, int64_t, half> make_sq_dataset<half>(
+  raft::resources const&, params, raft::device_matrix_view<const half, int64_t>, bool);
 
 }  // namespace preprocessing::quantize::scalar
 

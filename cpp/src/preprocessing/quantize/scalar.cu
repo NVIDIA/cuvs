@@ -40,7 +40,28 @@ quantizer::quantizer(raft::resources const& res,
   value = detail::checked_bounds(res, std::move(minima), width);
 }
 
+template <typename T>
+device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
+                                                 params params,
+                                                 raft::device_matrix_view<const T, int64_t> dataset,
+                                                 bool compute_max_error)
+{
+  using result_type = device_sq_dataset<T, int64_t, T>;
+  auto quantizer    = train(res, params, dataset);
+  auto codes = raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));
+  auto error = std::numeric_limits<reconstruction_error_t<T>>::infinity();
+  if (compute_max_error) {
+    error = detail::max_error<T, int8_t>(res, quantizer.view(), dataset, 0, true, codes.view());
+  } else {
+    transform(res, quantizer.view(), dataset, codes.view());
+  }
+  return result_type{std::move(codes),
+                     typename result_type::manifest_type{std::move(quantizer), error}};
+}
+
 #define CUVS_INST_QUANTIZATION(T, QuantI)                                                         \
+  template CUVS_EXPORT device_sq_dataset<T, int64_t, T> make_sq_dataset<T>(                       \
+    raft::resources const&, params, raft::device_matrix_view<const T, int64_t>, bool);            \
   auto train(raft::resources const& res,                                                          \
              const params params,                                                                 \
              raft::device_matrix_view<const T, int64_t> dataset) -> quantizer                     \

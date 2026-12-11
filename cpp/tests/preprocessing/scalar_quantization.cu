@@ -1134,14 +1134,20 @@ TEST(QuantizationDatasetTest, ManifestViewDrivesOperations)
   std::vector<float> values{0.f, 0.f, 4.f, 250.f, 10.f, 1000.f};
   auto input   = makeDeviceInput(res, values, dim);
   auto dataset = raft::make_const_mdspan(input.view());
-  for (auto mode : {quantization_mode::PER_DIM, quantization_mode::PER_DIM_SHARED_SCALE}) {
+  for (auto mode : {quantization_mode::GLOBAL,
+                    quantization_mode::PER_DIM,
+                    quantization_mode::PER_DIM_SHARED_SCALE}) {
     SCOPED_TRACE(static_cast<int>(mode));
-    auto encoded   = make_sq_dataset(res, params{.range = mode}, dataset, true);
-    auto manifest  = encoded.const_manifest_view();
-    auto reference = copyToHost(res, encoded.data_const_view().data_handle(), values.size());
-    auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-    auto errors    = raft::make_device_vector<float, int64_t>(res, rows);
-    auto decoded   = raft::make_device_matrix<float, int64_t>(res, rows, dim);
+    auto encoded    = make_sq_dataset(res, params{.range = mode}, dataset, true);
+    auto manifest   = encoded.const_manifest_view();
+    auto reference  = copyToHost(res, encoded.data_const_view().data_handle(), values.size());
+    auto unmeasured = make_sq_dataset<float>(res, params{.range = mode}, dataset);
+    EXPECT_TRUE(std::isinf(unmeasured.const_manifest_view().max_error));
+    expectDeviceValues(res, unmeasured.data_const_view().data_handle(), reference);
+
+    auto codes   = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
+    auto errors  = raft::make_device_vector<float, int64_t>(res, rows);
+    auto decoded = raft::make_device_matrix<float, int64_t>(res, rows, dim);
     transform(res, manifest, dataset, codes.view());
     expectDeviceValues(res, codes.data_handle(), reference);
     transform(res, manifest, dataset, codes.view(), errors.view());

@@ -52,12 +52,13 @@ Train and encode a device corpus with the selected quantization mode. For separa
 
 ```cpp
 template <typename T>
-inline device_sq_dataset<T, int64_t, T> make_sq_dataset(
-raft::resources const& res,
+device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
 params params,
 raft::device_matrix_view<const T, int64_t> dataset,
 bool compute_max_error = false);
 ```
+
+Example with row-major FP32 data already on the device:
 
 **Parameters**
 
@@ -66,11 +67,11 @@ bool compute_max_error = false);
 | `res` | in | `raft::resources const&` | Resources used for training and allocation. |
 | `params` | in | `params` | Scalar quantizer parameters. |
 | `dataset` | in | `raft::device_matrix_view<const T, int64_t>` | Device corpus to train on and encode. |
-| `compute_max_error` | in | `bool` | Measure the dataset's maximum reconstruction error over every row.<br />Default: false, which leaves the manifest's max_error infinite.<br />Default: `false`. |
+| `compute_max_error` | in | `bool` | Measure the dataset's maximum reconstruction error over every row during the encoding pass. Default: false, which leaves the manifest's max_error infinite.<br />Default: `false`. |
 
 **Returns**
 
-`inline device_sq_dataset<T, int64_t, T>`
+`device_sq_dataset<T, int64_t, T>`
 
 Device dataset owning the quantized codes, the quantizer and the error bound.
 
