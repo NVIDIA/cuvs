@@ -261,18 +261,23 @@ ResultT max_over_dimensions(raft::resources const& res,
   return result;
 }
 
-inline bool bounds_fit_float(raft::resources const& res,
-                             raft::device_vector_view<const double, int64_t> lows,
-                             double const* highs,
-                             double width)
+// Upper is either a view of the upper bounds or the shared width.
+template <typename Upper>
+bool bounds_fit_float(raft::resources const& res,
+                      raft::device_vector_view<const double, int64_t> lows,
+                      Upper upper)
 {
   if (raft::resource::get_dry_run_flag(res)) { return true; }
-  auto const too_wide =
-    max_over_dimensions(res, lows, 0, [highs, width] __device__(double lo, int64_t j) {
-      auto const hi        = highs != nullptr ? highs[j] : lo + width;
-      constexpr auto limit = cuda::std::numeric_limits<float>::max();
-      return static_cast<int>(cuda::std::fabs(lo) > limit || cuda::std::fabs(hi) > limit);
-    });
+  auto const too_wide = max_over_dimensions(res, lows, 0, [upper] __device__(double lo, int64_t j) {
+    double hi;
+    if constexpr (std::is_same_v<Upper, double>) {
+      hi = lo + upper;
+    } else {
+      hi = upper(j);
+    }
+    constexpr auto limit = cuda::std::numeric_limits<float>::max();
+    return static_cast<int>(cuda::std::fabs(lo) > limit || cuda::std::fabs(hi) > limit);
+  });
   return too_wide == 0;
 }
 
@@ -570,9 +575,9 @@ void with_ops(raft::resources const& res,
               F&& f)
 {
   using view_type         = quantizer_view<const double>;
-  auto const with_compute = [&](auto lower, double const* upper, double width, auto&& g) {
+  auto const with_compute = [&](auto lower, auto upper, auto&& g) {
     if constexpr (!std::is_same_v<T, double>) {
-      if (bounds_fit_float(res, lower, upper, width)) {
+      if (bounds_fit_float(res, lower, upper)) {
         g(float{});
         return;
       }
@@ -586,7 +591,7 @@ void with_ops(raft::resources const& res,
                std::get_if<view_type::per_dim_shared_scale_type>(&quantizer.value)) {
     RAFT_EXPECTS(dim > 0 && dim == shared->mins.extent(0),
                  "Input width must match the nonempty bound vectors");
-    with_compute(shared->mins, nullptr, shared->width, [&](auto c) {
+    with_compute(shared->mins, shared->width, [&](auto c) {
       using compute_t   = decltype(c);
       auto const op     = quantize_op<T, QuantI, compute_t>{0.0, shared->width, shared->width};
       auto const lowers = shared_scale_lowers<compute_t>(res, *shared);
@@ -596,7 +601,7 @@ void with_ops(raft::resources const& res,
     auto const& bounds = std::get<view_type::per_dim_type>(quantizer.value);
     RAFT_EXPECTS(dim > 0 && dim == bounds.mins.extent(0) && dim == bounds.maxs.extent(0),
                  "Input width must match the nonempty bound vectors");
-    with_compute(bounds.mins, bounds.maxs.data_handle(), 0.0, [&](auto c) {
+    with_compute(bounds.mins, bounds.maxs, [&](auto c) {
       using compute_t   = decltype(c);
       auto const params = per_dim_params<T, QuantI, compute_t>(res, bounds);
       f(per_dim_ops<T, QuantI, compute_t>{params.data_handle(), dim});
