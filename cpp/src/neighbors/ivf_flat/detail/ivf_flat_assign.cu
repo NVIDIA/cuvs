@@ -5,12 +5,15 @@
 
 #include "ivf_flat_assign.hpp"
 
+#include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+
+#include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
@@ -1431,16 +1434,14 @@ void assign(raft::resources const& res,
     });
 }
 
-void search_top1(raft::resources const& res,
-                 const assign_params& params,
-                 const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
-                 raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
-                 raft::device_vector_view<int64_t, int64_t> neighbors,
-                 raft::device_vector_view<float, int64_t> distances)
+static void search_top1_aligned(
+  raft::resources const& res,
+  const assign_params& params,
+  const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+  raft::device_vector_view<int64_t, int64_t> neighbors,
+  raft::device_vector_view<float, int64_t> distances)
 {
-  check_fast_top1(fi);
-  RAFT_EXPECTS(neighbors.extent(0) >= queries.extent(0) && distances.extent(0) >= queries.extent(0),
-               "neighbors and distances are too small");
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
   const int64_t B     = queries.extent(0);
   const auto metric   = fi.metric();
@@ -1458,6 +1459,47 @@ void search_top1(raft::resources const& res,
                                                             distances.data_handle());
       RAFT_CUDA_TRY(cudaPeekAtLastError());
     });
+}
+
+void search_top1(raft::resources const& res,
+                 const assign_params& params,
+                 const cuvs::neighbors::ivf_flat::index<float, int64_t>& fi,
+                 raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                 raft::device_vector_view<int64_t, int64_t> neighbors,
+                 raft::device_vector_view<float, int64_t> distances)
+{
+  check_fast_top1(fi);
+  const int64_t B = queries.extent(0);
+  RAFT_EXPECTS(neighbors.extent(0) >= B && distances.extent(0) >= B,
+               "neighbors and distances are too small");
+  if (B == 0) { return; }
+  if (reinterpret_cast<uintptr_t>(queries.data_handle()) % 16 == 0) {
+    search_top1_aligned(res, params, fi, queries, neighbors, distances);
+    return;
+  }
+  // The kernels load rows 16 bytes at a time: a view that starts mid-allocation is staged into
+  // aligned chunks of at most a quarter of the free workspace (and 1M rows).
+  const int64_t dim       = queries.extent(1);
+  const int64_t row_bytes = dim * static_cast<int64_t>(sizeof(float));
+  const int64_t by_memory =
+    static_cast<int64_t>(raft::resource::get_workspace_free_bytes(res) / 4) / row_bytes;
+  const int64_t chunk =
+    std::min<int64_t>(B, std::max<int64_t>(1, std::min<int64_t>(by_memory, 1 << 20)));
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  rmm::device_uvector<float> staged(
+    static_cast<size_t>(chunk * dim), stream, raft::resource::get_workspace_resource_ref(res));
+  for (int64_t offset = 0; offset < B; offset += chunk) {
+    const int64_t rows = std::min(chunk, B - offset);
+    raft::copy(staged.data(), queries.data_handle() + offset * dim, rows * dim, stream);
+    search_top1_aligned(
+      res,
+      params,
+      fi,
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+        staged.data(), rows, dim),
+      raft::make_device_vector_view<int64_t, int64_t>(neighbors.data_handle() + offset, rows),
+      raft::make_device_vector_view<float, int64_t>(distances.data_handle() + offset, rows));
+  }
 }
 
 bool fused_available(int dim) { return plan_fused(dim).bn != 0; }

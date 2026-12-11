@@ -9,6 +9,7 @@
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
 
+#include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/operators.hpp>
@@ -193,6 +194,38 @@ TEST_P(FastTop1Test, SmallWorkspaceGivesTheSameResult)
   raft::resource::sync_stream(res);
   EXPECT_EQ(ids_small, ids);
   EXPECT_EQ(dists_small, dists);
+}
+
+// A query view that is not 16-byte aligned gives the same result as an aligned copy.
+TEST_P(FastTop1Test, MisalignedQueries)
+{
+  const inputs p = GetParam();
+  std::vector<int64_t> ids, ids_shifted;
+  std::vector<float> dists, dists_shifted;
+  search_with(fast_top1_mode::ON, ids, dists);
+
+  const int64_t n = p.n_queries * p.dim;
+  auto buffer     = raft::make_device_vector<float, int64_t>(res_, n + 1);
+  raft::copy(buffer.data_handle() + 1, queries_->data_handle(), n, stream_);
+  search_params sp;
+  sp.n_probes  = p.n_probes == 0 ? p.n_lists : p.n_probes;
+  sp.fast_top1 = fast_top1_mode::ON;
+  auto nb      = raft::make_device_matrix<int64_t, int64_t>(res_, p.n_queries, 1);
+  auto di      = raft::make_device_matrix<float, int64_t>(res_, p.n_queries, 1);
+  search(res_,
+         sp,
+         *idx_,
+         raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+           buffer.data_handle() + 1, p.n_queries, p.dim),
+         nb.view(),
+         di.view());
+  ids_shifted.resize(p.n_queries);
+  dists_shifted.resize(p.n_queries);
+  raft::update_host(ids_shifted.data(), nb.data_handle(), ids_shifted.size(), stream_);
+  raft::update_host(dists_shifted.data(), di.data_handle(), dists_shifted.size(), stream_);
+  raft::resource::sync_stream(res_);
+  EXPECT_EQ(ids_shifted, ids);
+  EXPECT_EQ(dists_shifted, dists);
 }
 
 // A dimension that is not a multiple of 4 is rejected by ON.
