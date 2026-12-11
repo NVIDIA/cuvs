@@ -11,6 +11,7 @@ Use these guides for NVIDIA cuVS nearest-neighbor indexing APIs, from exact sear
 - [CAGRA](/user-guide/api-guides/indexing-guide/cagra): build and search GPU-optimized graph indexes.
 - [IVF-Flat](/user-guide/api-guides/indexing-guide/ivf-flat): partition vectors into inverted-file lists while storing full-precision vectors.
 - [IVF-PQ](/user-guide/api-guides/indexing-guide/ivf-pq): combine inverted-file partitioning with product quantization for compact indexes.
+- [Jasper](/user-guide/api-guides/indexing-guide/jasper): build a GPU graph index that supports in-place inserts and deletes.
 - [Multi-GPU](/user-guide/api-guides/indexing-guide/multi-gpu): distribute supported nearest-neighbor indexes across multiple GPUs.
 - [NN-Descent](/user-guide/api-guides/indexing-guide/nn-descent): build approximate nearest-neighbor graphs with an iterative algorithm.
 - [ScaNN](/user-guide/api-guides/indexing-guide/sca-nn): combine partitioning, quantization, and refinement for high-quality approximate search.
