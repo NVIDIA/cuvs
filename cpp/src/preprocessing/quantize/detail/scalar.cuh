@@ -14,6 +14,7 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/dry_run_flag.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/reduce.cuh>
@@ -35,8 +36,13 @@
 #include <vector>
 
 #include <cub/device/device_merge_sort.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
 #include <cuda/std/cmath>
 #include <cuda/std/limits>
+#include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 namespace cuvs::preprocessing::quantize::scalar::detail {
 
@@ -830,6 +836,103 @@ inline int64_t quantile_upper(float quantile, int64_t rows)
   return std::max(static_cast<int64_t>(std::ceil((0.5 + 0.5 * quantile) * rows)) - 1, rows / 2);
 }
 
+constexpr int kQuantileGroup = 32;
+
+template <typename T>
+__global__ void gather_quantile_columns(
+  T const* input, int64_t rows, int64_t dim, int64_t first, int count, T* columns)
+{
+  // Transpose a tile so that both the row-major reads and the column-major writes coalesce.
+  __shared__ T tile[kQuantileGroup][kQuantileGroup + 1];
+  auto const row_base = int64_t{blockIdx.x} * kQuantileGroup;
+  auto const x        = static_cast<int>(threadIdx.x);
+  auto const y        = static_cast<int>(threadIdx.y);
+  for (int i = y; i < kQuantileGroup; i += blockDim.y) {
+    if (row_base + i < rows && x < count) { tile[i][x] = input[(row_base + i) * dim + first + x]; }
+  }
+  __syncthreads();
+  for (int i = y; i < kQuantileGroup; i += blockDim.y) {
+    if (row_base + x < rows && i < count) { columns[i * rows + row_base + x] = tile[x][i]; }
+  }
+}
+
+template <typename T>
+__global__ void store_quantile_bounds(
+  T const* sorted, int64_t rows, int count, int64_t upper, T* mins, T* maxs)
+{
+  auto const col = static_cast<int>(threadIdx.x);
+  if (col < count) {
+    mins[col] = sorted[col * rows + (rows - upper - 1)];
+    maxs[col] = sorted[col * rows + upper];
+  }
+}
+
+template <typename T>
+bool try_segmented_quantiles(raft::resources const& res,
+                             raft::device_matrix_view<const T, int64_t> dataset,
+                             int64_t upper,
+                             T* mins,
+                             T* maxs)
+{
+  auto const rows = dataset.extent(0);
+  auto const dim  = dataset.extent(1);
+  // CUB uses 32-bit segment sizes. Small groups underfill the GPU on long columns.
+  if (dim < kQuantileGroup || rows < 2 || rows > std::numeric_limits<int>::max()) { return false; }
+
+  auto const stream = raft::resource::get_cuda_stream(res);
+  auto const starts =
+    thrust::make_transform_iterator(thrust::make_counting_iterator(int64_t{0}),
+                                    [rows] __host__ __device__(int64_t col) { return col * rows; });
+  auto sort = [&](void* scratch, size_t& bytes, cub::DoubleBuffer<T>& keys, int count) {
+    RAFT_CUDA_TRY(cub::DeviceSegmentedRadixSort::SortKeys(scratch,
+                                                          bytes,
+                                                          keys,
+                                                          rows * count,
+                                                          count,
+                                                          starts,
+                                                          starts + 1,
+                                                          0,
+                                                          sizeof(T) * 8,
+                                                          stream.get()));
+  };
+
+  auto const group_items = rows * kQuantileGroup;
+  auto const key_bytes   = 2 * group_items * sizeof(T);
+  size_t scratch_bytes   = 0;
+  cub::DoubleBuffer<T> query_keys(nullptr, nullptr);
+  sort(nullptr, scratch_bytes, query_keys, kQuantileGroup);
+  scratch_bytes     = std::max(size_t{1}, scratch_bytes);
+  auto const budget = raft::resource::get_workspace_free_bytes(res);
+  if (key_bytes > budget || scratch_bytes > budget - key_bytes) { return false; }
+
+  auto mr = raft::resource::get_workspace_resource_ref(res);
+  rmm::device_buffer keys, scratch;
+  try {
+    keys    = rmm::device_buffer(key_bytes, stream, mr);
+    scratch = rmm::device_buffer(scratch_bytes, stream, mr);
+  } catch (rmm::bad_alloc const&) {
+    // The upstream allocator can run out of memory even within the workspace limit.
+    return false;
+  }
+  if (raft::resource::get_dry_run_flag(res)) { return true; }
+
+  auto* columns    = static_cast<T*>(keys.data());
+  auto const tiles = raft::div_rounding_up_safe(rows, int64_t{kQuantileGroup});
+  for (int64_t first = 0; first < dim; first += kQuantileGroup) {
+    auto const count = static_cast<int>(std::min<int64_t>(kQuantileGroup, dim - first));
+    gather_quantile_columns<<<tiles, dim3(kQuantileGroup, 8), 0, stream.get()>>>(
+      dataset.data_handle(), rows, dim, first, count, columns);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    cub::DoubleBuffer<T> group(columns, columns + group_items);
+    auto bytes = scratch.size();
+    sort(scratch.data(), bytes, group, count);
+    store_quantile_bounds<<<1, kQuantileGroup, 0, stream.get()>>>(
+      group.Current(), rows, count, upper, mins + first, maxs + first);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  }
+  return true;
+}
+
 // Host and device inputs share the same batch processing.
 template <typename T, typename Accessor>
 quantizer train(
@@ -872,32 +975,36 @@ quantizer train(
           raft::max_op{});
       });
     } else if constexpr (data_on_device) {
-      auto column            = raft::make_device_vector<T, int64_t>(res, rows);
-      auto stream            = raft::resource::get_cuda_stream(res).get();
-      size_t workspace_bytes = 0;
-      RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
-        nullptr, workspace_bytes, column.data_handle(), rows, fp_lt_op<T>{}, stream));
-      auto workspace    = raft::make_device_vector<char, int64_t>(res, workspace_bytes);
-      auto const upper  = quantile_upper(params.quantile, rows);
-      auto const lower  = rows - upper - 1;
-      auto const* input = dataset.data_handle();
-      for (int64_t j = 0; j < dim; ++j) {
-        raft::linalg::map_offset(
-          res, column.view(), [input, dim, j] __device__(int64_t i) { return input[i * dim + j]; });
-        if (!raft::resource::get_dry_run_flag(res)) {
-          RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(workspace.data_handle(),
-                                                       workspace_bytes,
-                                                       column.data_handle(),
-                                                       rows,
-                                                       fp_lt_op<T>{},
-                                                       stream));
+      auto const upper = quantile_upper(params.quantile, rows);
+      if (!try_segmented_quantiles<T>(
+            res, dataset, upper, minima.data_handle(), maxima.data_handle())) {
+        auto column            = raft::make_device_vector<T, int64_t>(res, rows);
+        auto stream            = raft::resource::get_cuda_stream(res).get();
+        size_t workspace_bytes = 0;
+        RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
+          nullptr, workspace_bytes, column.data_handle(), rows, fp_lt_op<T>{}, stream));
+        auto workspace    = raft::make_device_vector<char, int64_t>(res, workspace_bytes);
+        auto const lower  = rows - upper - 1;
+        auto const* input = dataset.data_handle();
+        for (int64_t j = 0; j < dim; ++j) {
+          raft::linalg::map_offset(res, column.view(), [input, dim, j] __device__(int64_t i) {
+            return input[i * dim + j];
+          });
+          if (!raft::resource::get_dry_run_flag(res)) {
+            RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(workspace.data_handle(),
+                                                         workspace_bytes,
+                                                         column.data_handle(),
+                                                         rows,
+                                                         fp_lt_op<T>{},
+                                                         stream));
+          }
+          raft::copy(res,
+                     raft::make_device_scalar_view(minima.data_handle() + j),
+                     raft::make_device_scalar_view(column.data_handle() + lower));
+          raft::copy(res,
+                     raft::make_device_scalar_view(maxima.data_handle() + j),
+                     raft::make_device_scalar_view(column.data_handle() + upper));
         }
-        raft::copy(res,
-                   raft::make_device_scalar_view(minima.data_handle() + j),
-                   raft::make_device_scalar_view(column.data_handle() + lower));
-        raft::copy(res,
-                   raft::make_device_scalar_view(maxima.data_handle() + j),
-                   raft::make_device_scalar_view(column.data_handle() + upper));
       }
     } else {
       // Select over the complete column, not independently fitted batch quantiles.

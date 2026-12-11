@@ -975,6 +975,40 @@ TEST(PerDimensionRangeTest, PerDimensionQuantiles)
     {1.0});
 }
 
+TYPED_TEST(PerDimensionQuantizationTest, GroupedQuantiles)
+{
+  using T = TypeParam;
+  rmm::cuda_stream stream;
+  raft::resources res;
+  raft::resource::set_cuda_stream(res, stream.value());
+  constexpr int64_t rows = 67, dim = 65;
+  std::vector<T> values(rows * dim);
+  std::vector<double> mins(dim), maxs(dim);
+  for (int64_t col = 0; col < dim; ++col) {
+    auto const step = col % 3 + 1;
+    for (int64_t row = 0; row < rows; ++row) {
+      values[row * dim + col] =
+        static_cast<T>(static_cast<float>(step * ((row * 7 + col) % rows - 33)));
+    }
+    // The sorted indices at quantile .5 are 16 and 50, independently of column order.
+    mins[col] = -17 * step;
+    maxs[col] = 17 * step;
+  }
+  auto input  = makeDeviceInput(res, values, dim);
+  auto action = [&](raft::resources const& h) {
+    auto owner =
+      train(h, params{.5f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
+    if (!raft::resource::get_dry_run_flag(h)) { expectPerDimensionBounds(h, owner, mins, maxs); }
+  };
+  auto const predicted = raft::util::dry_run_execute(res, action);
+  EXPECT_GE(predicted.device_workspace, 2 * 32 * rows * sizeof(T));
+  execute_with_dry_run_check(res, action, alloc_behavior::ARGUMENT_DRIVEN);
+
+  raft::resource::set_workspace_resource(res, rmm::mr::get_current_device_resource_ref(), 1024);
+  EXPECT_EQ(raft::util::dry_run_execute(res, action).device_workspace, 0);
+  action(res);
+}
+
 TYPED_TEST(PerDimensionQuantizationTest, CustomParametersAndValidation)
 {
   using T = TypeParam;
