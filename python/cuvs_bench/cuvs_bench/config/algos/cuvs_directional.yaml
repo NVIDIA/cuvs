@@ -1,0 +1,70 @@
+name: cuvs_directional
+constraints:
+  build: cuvs_bench.config.algos.constraints.cuvs_directional_build
+  search: cuvs_bench.config.algos.constraints.cuvs_directional_search
+groups:
+  base:
+    build:
+      graph_degree: [32, 64]
+      intermediate_graph_degree: [64, 128]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [8, 16]
+    search:
+      beam_width: [16, 32, 64, 96, 128, 192, 256, 384, 512]
+      rerank: [0, 32]
+  adaptive:
+    build:
+      graph_degree: [64]
+      intermediate_graph_degree: [128]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [8, 16]
+    search:
+      beam_width: [256, 512, 992]
+      rerank: [0, 32]
+      adaptive_gamma: [0.05, 0.1, 0.2, 0.4]
+  rotation:
+    # Estimator quality: code width (k_ranks 16 covers every dimension of 96-d data) x rotation.
+    build:
+      graph_degree: [32, 64]
+      intermediate_graph_degree: [128]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [8, 16]
+      rotator: ["fht_kac", "matmul"]
+    search:
+      beam_width: [32, 64, 128, 256]
+      rerank: [0, 32]
+  large:
+    # High-dimensional data (for example wiki_all_10M, 768-d, or DBpedia OpenAI, 1536-d). k_ranks 32
+    # (the default above 128 dimensions) is much faster than 16 at equal recall there.
+    build:
+      graph_degree: [32, 64]
+      intermediate_graph_degree: [64]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [16, 32]
+      # Keep the base vectors in pinned host memory: the index holds its own rotated copy, and a
+      # 10M x 768 degree-64 build does not fit with a second copy on a 100 GB GPU.
+      dataset_memory_type: ["pinned"]
+    search:
+      beam_width: [32, 64, 96, 128, 192, 256, 384, 512, 768, 992]
+      rerank: [0, 32]
+      dataset_memory_type: ["pinned"]
+  host:
+    # The index stored in pinned host memory, which search reads over the PCIe bus. It takes
+    # almost no GPU memory.
+    build:
+      graph_degree: [32, 64]
+      intermediate_graph_degree: [64]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [32]
+      index_memory_type: ["pinned"]
+    search:
+      beam_width: [32, 64, 96, 128, 192, 256, 384, 512, 768, 992]
+      rerank: [0, 32]
+  test:
+    build:
+      graph_degree: [32]
+      intermediate_graph_degree: [64]
+      graph_build_algo: ["NN_DESCENT"]
+      k_ranks: [8]
+    search:
+      beam_width: [32, 64]

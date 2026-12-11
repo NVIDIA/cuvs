@@ -1561,6 +1561,11 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}
     src/neighbors/gpipnn_build.cu
+    src/neighbors/directional/directional_build_float.cu
+    src/neighbors/directional/directional_build_half.cu
+    src/neighbors/directional/directional_search_float.cu
+    src/neighbors/directional/directional_search_half.cu
+    src/neighbors/directional/directional_serialize.cu
     src/preprocessing/quantize/scalar.cu
     src/preprocessing/quantize/binary.cu
     src/preprocessing/quantize/pq.cu

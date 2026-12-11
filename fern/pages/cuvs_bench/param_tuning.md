@@ -131,6 +131,29 @@ This is a benchmark that enables interoperability between `CAGRA` built `HNSW` s
 
 `search` : Same as `search` of Hnswlib
 
+### cuvs_directional
+
+Directional beam search (experimental). The build constructs a `CAGRA` graph and extends it with a 1-bit RaBitQ code for the direction of every edge. During search the codes estimate each neighbor's distance, so only the most promising candidates have their exact distances computed. Supports `float` and `half` datasets with the `euclidean` and `inner_product` metrics. Filtering is not supported.
+
+`build` : The `CAGRA` build parameters configure the graph, except `num_dataset_splits` and `compression_*`. `graph_degree` must be 32 or 64. The following parameters are added:
+
+| Parameter | Type | Required | Data Type | Default | Description |
+| --- | --- | --- | --- | --- | --- |
+| `k_ranks` | `build` | N | [0, 4, 8, 16, 32] | 0 | Width of each edge code, in bytes. The codes cover the first `8 * k_ranks` dimensions of the rotated vectors. 0 picks 16 for up to 128 dimensions and 32 above that. |
+| `rotator` | `build` | N | [`fht_kac`, `matmul`] | `fht_kac` | Random rotation applied to the dataset and the queries |
+| `seed` | `build` | N | Positive integer | 12345 | Seed of the random rotation |
+| `max_batch_size` | `build` | N | Positive integer >=0 | 0 | Rows encoded per batch. 0 selects a batch of about 512 MiB. |
+| `index_memory_type` | `build` | N | [`device`, `pinned`] | `device` | Where the index is stored. `pinned` keeps it in pinned host memory, which the search reads over the PCIe bus: the index takes almost no GPU memory, at a large cost in throughput. It also keeps the base vectors in pinned host memory during the build. |
+
+`search` :
+
+| Parameter | Type | Required | Data Type | Default | Description |
+| --- | --- | --- | --- | --- | --- |
+| `beam_width` | `search` | Y | Positive integer >= `k` | | Candidate list size. Larger values improve recall at the cost of search time. `beam_width + rerank` must not exceed 1024. |
+| `rerank` | `search` | N | Positive integer >=0 | 0 | Extra candidates kept past `beam_width`. When the search stops, the best `rerank` unexpanded candidates get an exact distance and compete for the top-k. |
+| `adaptive_gamma` | `search` | N | Float | -1 | Adaptive stop rule. With a value >= 0, the search stops before expanding a candidate whose estimated distance exceeds the k-th best estimate by a factor of `1 + adaptive_gamma` (`euclidean`) or by a relative gap of `adaptive_gamma` (`inner_product`). A negative value disables the rule. |
+| `max_iterations` | `search` | N | Positive integer >=0 | 0 | Maximum number of nodes expanded per query. 0 means no limit. |
+
 ### cuvs_vamana
 
 Benchmark for building an in-memory Vamana graph based index on the GPU and interoperability with DiskANN for search.
