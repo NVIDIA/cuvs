@@ -1500,6 +1500,110 @@ void kmeans_predict(raft::resources const& handle,
 }
 
 /**
+ * @brief Predict with native FP16 input against FP32 centroids.
+ *
+ * Each bounded row chunk (`batch_samples` rows, or 32768 when unset) is promoted to FP32
+ * and assigned against the authoritative FP32 centroids with the same backend as the FP32
+ * predict, so labels and inertia match the FP32 predict on the promoted input while the
+ * complete dataset is never promoted. Sample weights, when given, are FP32.
+ */
+template <typename IndexT>
+void kmeans_predict_fp16(raft::resources const& handle,
+                         const cuvs::cluster::kmeans::params& pams,
+                         raft::device_matrix_view<const half, IndexT> X,
+                         std::optional<raft::device_vector_view<const float, IndexT>> sample_weight,
+                         raft::device_matrix_view<const float, IndexT> centroids,
+                         raft::device_vector_view<IndexT, IndexT> labels,
+                         bool normalize_weight,
+                         raft::host_scalar_view<float> inertia)
+{
+  RAFT_EXPECTS(pams.metric == cuvs::distance::DistanceType::L2Expanded ||
+                 pams.metric == cuvs::distance::DistanceType::L2SqrtExpanded,
+               "kmeans only supports L2Expanded or L2SqrtExpanded distance metrics.");
+  RAFT_EXPECTS(!pams.use_ann_for_assignment, "FP16 KMeans does not support ANN assignment");
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("kmeans_predict_fp16");
+  const IndexT n_samples  = X.extent(0);
+  const IndexT n_features = X.extent(1);
+  auto stream             = raft::resource::get_cuda_stream(handle);
+  if (sample_weight.has_value())
+    RAFT_EXPECTS(sample_weight.value().extent(0) == n_samples,
+                 "invalid parameter (sample_weight!=n_samples)");
+  RAFT_EXPECTS(labels.extent(0) == n_samples, "invalid parameter (labels!=n_samples)");
+  RAFT_EXPECTS(pams.n_clusters > 0, "invalid parameter (n_clusters<=0)");
+  RAFT_EXPECTS((int)centroids.extent(0) == pams.n_clusters,
+               "invalid parameter (centroids.extent(0) != n_clusters)");
+  RAFT_EXPECTS(centroids.extent(1) == n_features,
+               "invalid parameter (centroids.extent(1) != n_features)");
+
+  raft::default_logger().set_level(pams.verbosity);
+
+  const float* weight_ptr = sample_weight.has_value() ? sample_weight->data_handle() : nullptr;
+  auto normalized_weight =
+    raft::make_device_vector<float, IndexT>(handle, normalize_weight && weight_ptr ? n_samples : 0);
+  if (normalize_weight && weight_ptr != nullptr) {
+    auto d_wt_sum = raft::make_device_scalar<float>(handle, 0.f);
+    weightSum(handle, sample_weight.value(), d_wt_sum.view(), true);
+    const float* d_wt_sum_ptr = d_wt_sum.data_handle();
+    raft::linalg::map(
+      handle,
+      normalized_weight.view(),
+      [n_samples, d_wt_sum_ptr] __device__(float w) {
+        return w * static_cast<float>(n_samples) / *d_wt_sum_ptr;
+      },
+      sample_weight.value());
+    weight_ptr = normalized_weight.data_handle();
+  }
+
+  fp16_kmeans_input<IndexT> fp16_input(handle);
+  rmm::device_uvector<char> workspace(0, stream);
+  rmm::device_uvector<char> assignment_output(0, stream);
+  rmm::device_uvector<float> L2NormBuf_OR_DistBuf(0, stream);
+  auto total_cost = raft::make_device_scalar<float>(handle, 0.f);
+  auto chunk_cost = raft::make_device_scalar<float>(handle, 0.f);
+
+  const IndexT tile =
+    getDataBatchSize(pams.batch_samples > 0 ? pams.batch_samples : 32768, n_samples);
+  for (IndexT offset = 0; offset < n_samples;) {
+    const IndexT rows = std::min(tile, n_samples - offset);
+    const auto chunk  = fp16_input.promote(
+      handle,
+      raft::make_device_matrix_view<const half, IndexT>(
+        X.data_handle() + static_cast<std::size_t>(offset) * n_features, rows, n_features));
+
+    const auto result = minClusterAndDistanceCompute<float, IndexT>(
+      handle,
+      chunk,
+      centroids,
+      assignment_output,
+      raft::make_device_vector_view<const float, IndexT>(nullptr, IndexT{0}),  // computed there
+      L2NormBuf_OR_DistBuf,
+      pams.metric,
+      pams.batch_samples,
+      pams.batch_centroids,
+      workspace);
+
+    copyClusterLabels(handle, result, labels.data_handle() + offset);
+
+    weightAndComputeClusterCost(
+      handle,
+      result,
+      raft::make_device_vector_view<const float, IndexT>(
+        weight_ptr == nullptr ? nullptr : weight_ptr + offset, weight_ptr == nullptr ? 0 : rows),
+      pams.metric,
+      workspace,
+      chunk_cost.view());
+    raft::linalg::add(total_cost.data_handle(),
+                      total_cost.data_handle(),
+                      chunk_cost.data_handle(),
+                      1,
+                      stream.get());
+    offset += rows;
+  }
+  raft::copy(inertia.data_handle(), total_cost.data_handle(), 1, stream);
+  raft::resource::sync_stream(handle);
+}
+
+/**
  * @brief Transform X to a cluster-distance space.
  *
  * @param[in]     handle        The handle to the cuML library context that

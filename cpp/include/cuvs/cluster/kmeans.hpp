@@ -1114,6 +1114,71 @@ void predict(raft::resources const& handle,
              raft::host_scalar_view<double> inertia);
 
 /**
+ * @brief Predict the closest cluster for each sample of native FP16 device input.
+ *
+ * Centroids, sample weights and inertia are FP32, as produced by the FP16 `fit`.
+ * The input is promoted to FP32 one bounded row chunk at a time (`params.batch_samples`
+ * rows, or 32768 when unset), never as a whole, and each chunk is assigned against the
+ * FP32 centroids exactly as the FP32 `predict` would, so labels and inertia match the
+ * FP32 `predict` on the promoted input. ANN assignment is unsupported.
+ *
+ * @code{.cpp}
+ *   #include <raft/core/resources.hpp>
+ *   #include <cuvs/cluster/kmeans.hpp>
+ *   using namespace  cuvs::cluster;
+ *   ...
+ *   raft::resources handle;
+ *   cuvs::cluster::kmeans::params params;
+ *   // X: raft::device_matrix_view<const half, int>
+ *   float inertia;
+ *   int n_iter;
+ *   auto centroids = raft::make_device_matrix<float, int>(handle, params.n_clusters, X.extent(1));
+ *   kmeans::fit(handle, params, X, std::nullopt, centroids.view(),
+ *               raft::make_host_scalar_view(&inertia), raft::make_host_scalar_view(&n_iter));
+ *   auto labels = raft::make_device_vector<int, int>(handle, X.extent(0));
+ *   kmeans::predict(handle, params, X, std::nullopt, raft::make_const_mdspan(centroids.view()),
+ *                   labels.view(), false, raft::make_host_scalar_view(&inertia));
+ * @endcode
+ *
+ * @param[in]     handle           The raft handle.
+ * @param[in]     params           Parameters for KMeans model.
+ * @param[in]     X                New FP16 data to predict. [dim = n_samples x n_features]
+ * @param[in]     sample_weight    Optional FP32 weights for each observation in X.
+ *                                 [len = n_samples]
+ * @param[in]     centroids        FP32 cluster centroids, row-major.
+ *                                 [dim = n_clusters x n_features]
+ * @param[out]    labels           Index of the cluster each sample in X belongs to.
+ *                                 [len = n_samples]
+ * @param[in]     normalize_weight True if the weights should be normalized
+ * @param[out]    inertia          Sum of squared distances of samples to
+ *                                 their closest cluster center.
+ */
+void predict(raft::resources const& handle,
+             const kmeans::params& params,
+             raft::device_matrix_view<const half, int> X,
+             std::optional<raft::device_vector_view<const float, int>> sample_weight,
+             raft::device_matrix_view<const float, int> centroids,
+             raft::device_vector_view<int, int> labels,
+             bool normalize_weight,
+             raft::host_scalar_view<float> inertia);
+
+/** @brief Native FP16 predict with int64 extents.
+ * @see predict(raft::resources const&, const kmeans::params&,
+ * raft::device_matrix_view<const half, int>,
+ * std::optional<raft::device_vector_view<const float, int>>,
+ * raft::device_matrix_view<const float, int>, raft::device_vector_view<int, int>, bool,
+ * raft::host_scalar_view<float>)
+ */
+void predict(raft::resources const& handle,
+             const kmeans::params& params,
+             raft::device_matrix_view<const half, int64_t> X,
+             std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+             raft::device_matrix_view<const float, int64_t> centroids,
+             raft::device_vector_view<int64_t, int64_t> labels,
+             bool normalize_weight,
+             raft::host_scalar_view<float> inertia);
+
+/**
  * @brief Predict the closest cluster each sample in X belongs to.
  *
  * @code{.cpp}
