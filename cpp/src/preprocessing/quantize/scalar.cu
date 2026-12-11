@@ -129,9 +129,9 @@ device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
                        bool compute_max_error) -> device_sq_dataset<T, int64_t, T>                \
   {                                                                                               \
     using result_type = device_sq_dataset<T, int64_t, T>;                                         \
+    auto quantizer    = detail::train<T>(res, params, dataset);                                   \
     auto codes =                                                                                  \
       raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));       \
-    auto quantizer = detail::train<T>(res, params, dataset);                                      \
     /* The encoding pass also measures the error when requested. */                               \
     auto error = detail::max_error<T, QuantI>(res,                                                \
                                               quantizer.view(),                                   \
