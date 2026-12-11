@@ -315,9 +315,9 @@ void computeClusterCost(raft::resources const& handle,
                      reduction_op);
 }
 
-template <typename DataT, typename IndexT>
+template <typename DataT, typename IndexT, typename InputT = DataT>
 void weightAndComputeClusterCost(raft::resources const& handle,
-                                 const MinClusterAndDistanceResult<DataT, IndexT>& result,
+                                 const MinClusterAndDistanceResult<InputT, IndexT>& result,
                                  raft::device_vector_view<const DataT, IndexT> weights,
                                  cuvs::distance::DistanceType metric,
                                  rmm::device_uvector<char>& workspace,
@@ -624,10 +624,10 @@ void countSamplesInCluster(raft::resources const& handle,
  *                                  if false, this call's contribution is accumulated into the
  *                                  existing `centroid_sums`
  */
-template <typename DataT, typename IndexT, typename LabelsIterator>
+template <typename DataT, typename IndexT, typename LabelsIterator, typename InputT>
 void compute_centroid_adjustments(
   raft::resources const& handle,
-  raft::device_matrix_view<const DataT, IndexT, raft::row_major> X,
+  raft::device_matrix_view<const InputT, IndexT, raft::row_major> X,
   raft::device_vector_view<const DataT, IndexT> sample_weights,
   LabelsIterator cluster_labels,
   IndexT n_clusters,
@@ -786,6 +786,7 @@ __device__ void check_convergence(raft::device_scalar_view<const DataT> clusteri
  * @param[inout]  weight_per_cluster   Running weight counts [n_clusters] (added into)
  * @param[inout]  clustering_cost      Running cost scalar (device) (added into)
  * @param[out]    batch_cost           Reusable scratch scalar for this batch's cost
+ * @param[in]     collect_cost         Whether to accumulate cost (unused by e-means updates)
  */
 template <typename DataT, typename IndexT>
 void process_batch(
@@ -807,7 +808,8 @@ void process_batch(
   rmm::device_uvector<char>& batch_workspace,
   raft::device_scalar_view<DataT> batch_cost,
   cuvs::distance::detail::Top1nnBackend backend = cuvs::distance::detail::Top1nnBackend::Auto,
-  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index = nullptr)
+  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index = nullptr,
+  bool collect_cost                                             = true)
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
 
@@ -837,6 +839,7 @@ void process_batch(
                                  /*reset_sums=*/false);
   };
   result.visit_indices(update_centroids);
+  if (!collect_cost) { return; }
   weightAndComputeClusterCost(handle, result, batch_weights, metric, workspace, batch_cost);
   raft::linalg::add(clustering_cost.data_handle(),
                     clustering_cost.data_handle(),
