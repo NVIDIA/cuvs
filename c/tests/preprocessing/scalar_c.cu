@@ -147,6 +147,7 @@ using ScalarQuantizerCFloat = ScalarQuantizerC<float>;
 TEST_F(ScalarQuantizerCFloat, HostRetraining)
 {
   ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, device), CUVS_SUCCESS);
+  params->quantile = 0;
   ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   check_per_dimension_round_trip();
 }
@@ -165,7 +166,7 @@ TEST_F(ScalarQuantizerCFloat, InvalidTrainingPreservesQuantizer)
 {
   ASSERT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_SUCCESS);
   params->quantile = 0;
-  EXPECT_EQ(train(CUVS_SCALAR_PER_DIM, host), CUVS_ERROR);
+  EXPECT_EQ(train(CUVS_SCALAR_GLOBAL, host), CUVS_ERROR);
   params->quantile = 1;
   EXPECT_EQ(train(static_cast<cuvsScalarQuantizationMode>(3), host), CUVS_ERROR);
   check_per_dimension_round_trip();

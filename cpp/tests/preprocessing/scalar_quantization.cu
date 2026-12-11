@@ -491,7 +491,7 @@ template <typename T>
 void testTrainingReconstructionError(params p)
 {
   raft::resources res;
-  // A partial warp plus a second column per lane, with clipped outliers in different rows.
+  // A partial warp plus a second column per lane, with outliers in different rows.
   constexpr int64_t rows = 9, dim = 35;
   auto values    = makeShiftedDataset<T>(rows, dim);
   values.front() = T{-300.f};
@@ -509,8 +509,8 @@ void testTrainingReconstructionError(params p)
   EXPECT_NEAR(static_cast<double>(max_error),
               static_cast<double>(maximum),
               static_cast<double>(maximum) * 2e-6);
-  if (p.quantile < 1.f) { EXPECT_GT(max_error, 100); }
   if (p.range == quantization_mode::GLOBAL) {
+    if (p.quantile < 1.f) { EXPECT_GT(max_error, 100); }
     auto host_input = raft::make_host_matrix_view<const T, int64_t>(values.data(), rows, dim);
     auto host       = train(res, params{p.quantile}, host_input);
     auto host_error = compute_max_error(res, host.view(), host_input);
@@ -543,19 +543,9 @@ TYPED_TEST(PerDimensionQuantizationTest, PerDimensionTrainingReconstructionError
   testTrainingReconstructionError<TypeParam>(params{1.f, quantization_mode::PER_DIM});
 }
 
-TYPED_TEST(PerDimensionQuantizationTest, PerDimensionClippedReconstructionError)
-{
-  testTrainingReconstructionError<TypeParam>(params{.5f, quantization_mode::PER_DIM});
-}
-
 TYPED_TEST(PerDimensionQuantizationTest, SharedScaleTrainingReconstructionError)
 {
   testTrainingReconstructionError<TypeParam>(params{1.f, quantization_mode::PER_DIM_SHARED_SCALE});
-}
-
-TYPED_TEST(PerDimensionQuantizationTest, SharedScaleClippedReconstructionError)
-{
-  testTrainingReconstructionError<TypeParam>(params{.5f, quantization_mode::PER_DIM_SHARED_SCALE});
 }
 
 template <typename T>
@@ -608,7 +598,7 @@ TYPED_TEST(PerDimensionQuantizationTest, PerDimensionTransformRowErrors)
 
 TYPED_TEST(PerDimensionQuantizationTest, SharedScaleTransformRowErrors)
 {
-  testTransformRowErrors<TypeParam>(params{.5f, quantization_mode::PER_DIM_SHARED_SCALE});
+  testTransformRowErrors<TypeParam>(params{1.f, quantization_mode::PER_DIM_SHARED_SCALE});
 }
 
 TEST(PerDimensionRangeTest, SharedScalePruningErrorIncludesDecodeRounding)
@@ -937,76 +927,35 @@ TEST(PerDimensionRangeTest, AdjacentHalfBounds)
   expectDeviceValues(res, input.data_handle(), values);
 }
 
-TEST(PerDimensionRangeTest, PerDimensionQuantiles)
+TEST(ScalarQuantileTest, GlobalRejectsInvalidQuantiles)
 {
   raft::resources res;
-  constexpr int64_t rows = 1000, dim = 3;
-  std::vector<float> corpus(rows * dim);
-  for (int64_t i = 0; i < rows; ++i) {
-    corpus[i * dim]     = static_cast<float>(i);
-    corpus[i * dim + 1] = 10000.f + 2.f * static_cast<float>(rows - i - 1);
-    corpus[i * dim + 2] = 9.f;
-  }
-  auto input        = makeDeviceInput(res, corpus, dim);
-  auto check_bounds = [&](params p, std::vector<double> mins, std::vector<double> maxs) {
-    auto owner = train(res, p, raft::make_const_mdspan(input.view()));
-    expectPerDimensionBounds(res, owner, mins, maxs);
-  };
-  check_bounds(
-    params{.range = quantization_mode::PER_DIM}, {4.f, 10008.f, 9.f}, {995.f, 11990.f, 9.f});
-  check_bounds(params{1.f, quantization_mode::PER_DIM}, {0.f, 10000.f, 9.f}, {999.f, 11998.f, 9.f});
-  check_bounds(
-    params{.5f, quantization_mode::PER_DIM}, {250.f, 10500.f, 9.f}, {749.f, 11498.f, 9.f});
+  auto input = makeDeviceInput<float>(res, {-10.f, 0.f, 6.f}, 1);
   for (float q : {0.f, -1.f, 1.1f, std::numeric_limits<float>::quiet_NaN()}) {
-    EXPECT_THROW(
-      train(res, params{q, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view())),
-      raft::logic_error);
+    EXPECT_THROW(train(res, params{q}, raft::make_const_mdspan(input.view())), raft::logic_error);
   }
-  // The smallest positive quantile selects the median, on device and on host.
-  std::vector<float> pair{0.f, 1.f};
-  auto two_rows      = makeDeviceInput(res, pair, 1);
-  auto const tiniest = params{std::numeric_limits<float>::denorm_min(), quantization_mode::PER_DIM};
-  expectPerDimensionBounds(
-    res, train(res, tiniest, raft::make_const_mdspan(two_rows.view())), {0.0}, {1.0});
-  expectPerDimensionBounds(
-    res,
-    train(res, tiniest, raft::make_host_matrix_view<const float, int64_t>(pair.data(), 2, 1)),
-    {0.0},
-    {1.0});
 }
 
-TYPED_TEST(PerDimensionQuantizationTest, GroupedQuantiles)
+TYPED_TEST(PerDimensionQuantizationTest, IgnoresQuantile)
 {
   using T = TypeParam;
-  rmm::cuda_stream stream;
   raft::resources res;
-  raft::resource::set_cuda_stream(res, stream.value());
-  constexpr int64_t rows = 67, dim = 65;
-  std::vector<T> values(rows * dim);
-  std::vector<double> mins(dim), maxs(dim);
-  for (int64_t col = 0; col < dim; ++col) {
-    auto const step = col % 3 + 1;
-    for (int64_t row = 0; row < rows; ++row) {
-      values[row * dim + col] =
-        static_cast<T>(static_cast<float>(step * ((row * 7 + col) % rows - 33)));
-    }
-    // The sorted indices at quantile .5 are 16 and 50, independently of column order.
-    mins[col] = -17 * step;
-    maxs[col] = 17 * step;
-  }
-  auto input  = makeDeviceInput(res, values, dim);
-  auto action = [&](raft::resources const& h) {
-    auto owner =
-      train(h, params{.5f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
-    if (!raft::resource::get_dry_run_flag(h)) { expectPerDimensionBounds(h, owner, mins, maxs); }
+  std::vector<T> values{
+    -10.f, 12.f, 9.f, 1.f, 2.f, 9.f, 0.f, 7.f, 9.f, -2.f, 4.f, 9.f, 6.f, 8.f, 9.f};
+  auto host   = raft::make_host_matrix_view<const T, int64_t>(values.data(), 5, 3);
+  auto device = makeDeviceInput(res, values, 3);
+  auto check  = [&](auto input, float q) {
+    auto per_dim = train(res, params{q, quantization_mode::PER_DIM, 2}, input);
+    expectPerDimensionBounds(res, per_dim, {-10., 2., 9.}, {6., 12., 9.});
+    auto shared        = train(res, params{q, quantization_mode::PER_DIM_SHARED_SCALE, 2}, input);
+    auto const& bounds = std::get<quantizer::per_dim_shared_scale_type>(shared.value);
+    EXPECT_EQ(bounds.width, 16.);
+    expectDeviceValues(res, bounds.mins.data_handle(), {-10., -1., 1.});
   };
-  auto const predicted = raft::util::dry_run_execute(res, action);
-  EXPECT_GE(predicted.device_workspace, 2 * 32 * rows * sizeof(T));
-  execute_with_dry_run_check(res, action, alloc_behavior::ARGUMENT_DRIVEN);
-
-  raft::resource::set_workspace_resource(res, rmm::mr::get_current_device_resource_ref(), 1024);
-  EXPECT_EQ(raft::util::dry_run_execute(res, action).device_workspace, 0);
-  action(res);
+  for (float q : {1.f, params{}.quantile, .5f, std::numeric_limits<float>::quiet_NaN()}) {
+    check(host, q);
+    check(raft::make_const_mdspan(device.view()), q);
+  }
 }
 
 TYPED_TEST(PerDimensionQuantizationTest, CustomParametersAndValidation)
@@ -1146,8 +1095,11 @@ TEST(PerDimensionRangeTest, QuantizedTypeLimits)
   std::vector<float> values{-100000.f, -32768.f, 0.f, 32767.f, 100000.f};
   auto input = makeDeviceInput(res, values, 1);
   auto codes = raft::make_device_matrix<QuantI, int64_t>(res, values.size(), 1);
+  // Train on the middle three rows so encoding the full input exercises clipping.
   auto owner = detail::train<float>(
-    res, params{.5f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
+    res,
+    params{1.f, quantization_mode::PER_DIM},
+    raft::make_device_matrix_view<const float, int64_t>(input.data_handle() + 1, 3, 1));
   auto max_error = detail::max_error<float, QuantI>(
     res, std::as_const(owner).view(), raft::make_const_mdspan(input.view()), 0, true, codes.view());
   expectDeviceValues(
@@ -1273,7 +1225,7 @@ void testHostDataset(params p, bool prefetch = false, bool use_pinned = false)
 {
   constexpr int64_t rows = 37, dim = 35;
   auto values = makeShiftedDataset<T>(rows, dim);
-  // The largest clipping error precedes the final batch to check the running maximum.
+  // Outliers in the first and final batches exercise the running bounds.
   values.front() = T{-1200.f};
   values.back()  = T{500.f};
   raft::resources res;
@@ -1355,11 +1307,8 @@ INSTANTIATE_TEST_SUITE_P(
     HostDatasetInputs{"Pinned", {1.f, quantization_mode::PER_DIM, 7}, false, true},
     HostDatasetInputs{"Prefetch", {1.f, quantization_mode::PER_DIM, 7}, true},
     HostDatasetInputs{"PinnedPrefetch", {1.f, quantization_mode::PER_DIM, 7}, true, true},
-    HostDatasetInputs{"ClippedQuantile", {.5f, quantization_mode::PER_DIM, 7}},
-    HostDatasetInputs{"DefaultQuantile", {.99f, quantization_mode::PER_DIM, 7}},
+    HostDatasetInputs{"IgnoredQuantile", {.5f, quantization_mode::PER_DIM, 7}},
     HostDatasetInputs{"SharedScale", {1.f, quantization_mode::PER_DIM_SHARED_SCALE, 7}},
-    HostDatasetInputs{"SharedScaleClippedQuantile",
-                      {.5f, quantization_mode::PER_DIM_SHARED_SCALE, 7}},
     HostDatasetInputs{"GlobalRange", {1.f, quantization_mode::GLOBAL, 7}},
     HostDatasetInputs{"GlobalClippedQuantile", {.5f, quantization_mode::GLOBAL, 7}}),
   [](auto const& info) { return info.param.name; });
@@ -1391,7 +1340,7 @@ void testHostBuildWorkspace(float quantile, bool prefetch = false)
 }
 
 TEST(QuantizationDatasetTest, HostBuildBatchWorkspace) { testHostBuildWorkspace(1.f); }
-TEST(QuantizationDatasetTest, HostBuildClippedWorkspace) { testHostBuildWorkspace(.5f); }
+TEST(QuantizationDatasetTest, HostBuildIgnoredQuantileWorkspace) { testHostBuildWorkspace(.5f); }
 TEST(QuantizationDatasetTest, HostBuildPrefetchWorkspace) { testHostBuildWorkspace(1.f, true); }
 
 TEST(QuantizationDatasetTest, HostBuildRejectsNegativeBatchSize)

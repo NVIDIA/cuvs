@@ -10,7 +10,7 @@ Use scalar quantization when full-precision vectors are too expensive to store o
 
 ### Training a quantizer
 
-Training finds the value range used for the linear mapping. The `quantile` parameter can ignore extreme high and low values so that a small number of outliers do not stretch the range for the entire dataset.
+Training finds the value range used for the linear mapping. In global mode, `quantile` can trim extreme high and low values so that a small number of outliers do not stretch the range.
 
 <Tabs>
 <Tab title="C">
@@ -122,7 +122,7 @@ reconstructed = scalar.inverse_transform(quantizer, codes)
 
 The quantizer stores a minimum and maximum value. Each input value is clipped to that range and mapped into the available `int8` codes. Inverse transform applies the reverse mapping, so reconstructed values are approximate rather than exact.
 
-The range is learned from the training data. With `quantile = 1.0`, the full observed range is used. With a smaller quantile, NVIDIA cuVS ignores a small fraction of values at the high and low ends before choosing the range.
+In global mode, `quantile = 1.0` keeps the full range of the training sample. A smaller quantile trims both tails. Per-dimension modes always use the minimum and maximum of each dimension across all rows and warn if `quantile` is not `1.0`.
 
 ## When to use Scalar Quantization
 
@@ -136,11 +136,11 @@ Avoid scalar quantization when exact values are required, when very small numeri
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `quantile` | `0.99` | Fraction of the distribution used to choose the quantization range. Lower values reduce the influence of outliers but can clip more values. Must be in `(0, 1]`. |
+| `quantile` | `0.99` | Global mode only. Fraction of the distribution used to choose the quantization range. Must be in `(0, 1]`. |
 
 ## Tuning
 
-Start with `quantile = 0.99`. Increase it toward `1.0` when clipping hurts reconstruction quality. Decrease it when a few outliers stretch the range and make most values less precise.
+In global mode, start with `quantile = 0.99`. Increase it toward `1.0` when clipping hurts reconstruction quality. Decrease it when a few outliers stretch the range and make most values less precise.
 
 Check downstream recall or reconstruction error rather than only looking at compression ratio. Scalar quantization always stores one byte per value, so the main tradeoff is how well the learned range matches the data.
 

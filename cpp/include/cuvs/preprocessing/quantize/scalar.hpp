@@ -57,13 +57,13 @@ enum class quantization_mode { GLOBAL, PER_DIM, PER_DIM_SHARED_SCALE };
  */
 struct params {
   /**
-   * Specifies how many outliers at top & bottom will be ignored.
-   * Needs to be within range of (0, 1].
+   * Fraction used to select bounds in GLOBAL mode. Must be in (0, 1] in that mode.
+   * Ignored in per-dimension modes, which warn if this is not 1.
    */
   float quantile = 0.99;
   /**
-   * Per-dimension training uses every row of a nonempty, finite dataset.
-   * It applies the quantile independently to each dimension to select lower and upper bounds.
+   * Per-dimension training uses the minimum and maximum of each dimension across all rows
+   * of a nonempty, finite dataset.
    * Transforms map each dimension's bounds to the quantized range exactly as global bounds are
    * mapped. PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to
    * the width of the widest dimension.
@@ -76,9 +76,6 @@ struct params {
    * Multiple batches use two input buffers when res has an auxiliary stream pool, and one
    * otherwise. Each input buffer uses at most device_buffer_samples * dim * sizeof(T) bytes, in
    * addition to reduction and encoding workspace. Substitute n_rows when it is zero.
-   *
-   * Per-dimension host training with quantile < 1 selects exact quantiles using one column of
-   * host scratch (n_rows * sizeof(T) bytes).
    */
   int64_t device_buffer_samples = 1 << 16;
 };

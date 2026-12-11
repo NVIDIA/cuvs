@@ -47,7 +47,7 @@ struct cuvsScalarQuantizerParams {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `quantile` | `float` | specifies how many outliers at top & bottom will be ignored needs to be within range of (0, 1] |
+| `quantile` | `float` | Fraction used to select bounds in CUVS_SCALAR_GLOBAL mode. Must be in (0, 1] in that mode. Ignored in per-dimension modes, which warn if this is not 1. |
 | `mode` | [`enum cuvsScalarQuantizationMode`](/api-reference/c-api-preprocessing-quantize-scalar#cuvsscalarquantizationmode) | Quantization mode.<br />Defaults to CUVS_SCALAR_GLOBAL. |
 
 <a id="cuvsscalarquantizerparamscreate"></a>
@@ -205,7 +205,7 @@ DLManagedTensor* dataset,
 cuvsScalarQuantizer_t quantizer);
 ```
 
-Supports float16, float32, and float64 in global or per-dimension modes. Per-dimension modes apply the quantile independently to each dimension using every row. CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension.
+Supports float16, float32, and float64 in global or per-dimension modes. Per-dimension modes use each dimension's minimum and maximum across all rows. CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension.
 
 **Parameters**
 

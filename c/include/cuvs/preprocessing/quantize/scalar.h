@@ -37,8 +37,9 @@ enum cuvsScalarQuantizationMode {
  */
 struct cuvsScalarQuantizerParams {
   /**
-   * specifies how many outliers at top & bottom will be ignored
-   * needs to be within range of (0, 1]
+   * Fraction used to select bounds in CUVS_SCALAR_GLOBAL mode. Must be in (0,
+   * 1] in that mode. Ignored in per-dimension modes, which warn if this is
+   * not 1.
    */
   float quantile;
 
@@ -126,14 +127,15 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerSetGlobalBounds(cuvsScalarQuantizer_t
  * @brief Trains a scalar quantizer to be used later for quantizing the dataset.
  *
  * Supports float16, float32, and float64 in global or per-dimension modes.
- * Per-dimension modes apply the quantile independently to each dimension using every row.
- * CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to
- * the width of the widest dimension.
+ * Per-dimension modes use each dimension's minimum and maximum across all rows.
+ * CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around
+ * their midpoint, to the width of the widest dimension.
  *
  * @param[in] res raft resource
  * @param[in] params configure scalar quantizer, e.g. quantile
  * @param[in] dataset a row-major host or device matrix
- * @param[in,out] quantizer scalar quantizer allocated by cuvsScalarQuantizerCreate
+ * @param[in,out] quantizer scalar quantizer allocated by
+ * cuvsScalarQuantizerCreate
  */
 CUVS_EXPORT cuvsError_t cuvsScalarQuantizerTrain(cuvsResources_t res,
                                      cuvsScalarQuantizerParams_t params,
