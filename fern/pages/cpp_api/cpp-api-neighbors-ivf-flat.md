@@ -13,7 +13,7 @@ _Source header: `cuvs/neighbors/ivf_flat.hpp`_
 
 Whether `search` uses the fast path for `k == 1`.
 
-The fast path groups the (query, list) pairs by list and scores each list against the queries that probe it with one fused tensor-core kernel. It pays off when each list receives many queries, that is, for large batches (batch * n_probes / n_lists in the tens or more) and large numbers of lists; it is slower than the default path for small batches, and for fewer than about 16K lists the default path is usually faster too.
+The fast path groups the (query, list) pairs by list and scores each list against the queries that probe it with one fused tensor-core kernel. Larger query batches and larger numbers of lists favor it; for small batches the default path is faster.
 
 It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties it can differ from the default path's. The distance it returns is the winner's own, computed in fp32. The lists probed are the same as in the default path.
 
