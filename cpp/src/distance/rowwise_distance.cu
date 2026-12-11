@@ -26,10 +26,10 @@ using matrix_view = raft::device_matrix_view<const float, index_type, raft::layo
 using score_view  = raft::device_vector_view<float, index_type>;
 using mask_view   = raft::device_vector_view<mask_word, index_type>;
 
-constexpr int warp_size       = 32;
-constexpr int block_size      = 256;
-constexpr int warps_per_block = block_size / warp_size;
-constexpr mask_word full_warp = 0xffffffffu;
+constexpr int block_size            = 256;
+constexpr int warps_per_block       = block_size / raft::WarpSize;
+constexpr index_type mask_word_bits = std::numeric_limits<mask_word>::digits;
+static_assert(mask_word_bits == raft::WarpSize);
 
 struct device_mask {
   const mask_word* words = nullptr;
@@ -38,7 +38,7 @@ struct device_mask {
   __device__ bool valid(index_type i) const
   {
     auto const bit = offset + i;
-    return words == nullptr || ((words[bit / warp_size] >> (bit % warp_size)) & 1u);
+    return words == nullptr || ((words[bit / mask_word_bits] >> (bit % mask_word_bits)) & 1u);
   }
 };
 
@@ -79,7 +79,7 @@ using accumulator =
 __device__ float wide_cosine_distance(const float* x, const float* y, index_type width, int lane)
 {
   cosine_sums<double> partial{};
-  for (index_type feature = lane; feature < width; feature += warp_size) {
+  for (index_type feature = lane; feature < width; feature += raft::WarpSize) {
     partial.accumulate(x[feature], y[feature]);
   }
   auto const dot = raft::warpReduce(partial.dot);
@@ -107,7 +107,7 @@ __device__ bool score_row(
   auto const y_start = y_row * width;
   accumulator<Metric> partial{};
   bool valid = true;
-  for (index_type feature = lane; feature < width; feature += warp_size) {
+  for (index_type feature = lane; feature < width; feature += raft::WarpSize) {
     if constexpr (Nullable) {
       if (!x.element_mask.valid(x_start + feature) || !y.element_mask.valid(y_start + feature)) {
         valid = false;
@@ -127,7 +127,7 @@ __device__ bool score_row(
   }
 
   if constexpr (Nullable) {
-    if (!raft::all(valid, full_warp)) { return false; }
+    if (!raft::all(valid)) { return false; }
   }
 
   if constexpr (Metric == DistanceType::CosineExpanded) {
@@ -138,7 +138,7 @@ __device__ bool score_row(
     constexpr float max_sum = 0x1p96f;
     bool const use_wide     = lane == 0 && !(sums.xx >= min_sum && sums.xx <= max_sum &&
                                          sums.yy >= min_sum && sums.yy <= max_sum);
-    if (raft::shfl(static_cast<int>(use_wide), 0, warp_size, full_warp)) {
+    if (raft::shfl(static_cast<int>(use_wide), 0)) {
       auto const distance =
         wide_cosine_distance(x.values + x_start, y.values + y_start, width, lane);
       if (lane == 0) { scores[row] = distance; }
@@ -153,7 +153,7 @@ __device__ bool score_row(
 }
 
 template <bool Nullable>
-constexpr int rows_per_block = Nullable ? warp_size : warps_per_block;
+constexpr int rows_per_block = Nullable ? raft::WarpSize : warps_per_block;
 
 template <DistanceType Metric, bool Nullable>
 __global__ void rowwise_kernel(device_input x,
@@ -165,8 +165,8 @@ __global__ void rowwise_kernel(device_input x,
                                mask_word* out_validity)
 {
   __shared__ bool valid_rows[rows_per_block<Nullable>];
-  int const lane = threadIdx.x % warp_size;
-  int const warp = threadIdx.x / warp_size;
+  int const lane = threadIdx.x % raft::WarpSize;
+  int const warp = threadIdx.x / raft::WarpSize;
 
   // Assign all 32 bits of an output word to one block. It writes the word once,
   // including zero padding in the tail, without atomics or a mask-packing pass.
@@ -183,7 +183,7 @@ __global__ void rowwise_kernel(device_input x,
     if constexpr (Nullable) {
       __syncthreads();
       if (warp == 0) {
-        auto const bits = raft::ballot(valid_rows[lane], full_warp);
+        auto const bits = raft::ballot(valid_rows[lane]);
         if (lane == 0) { out_validity[tile] = bits; }
       }
       __syncthreads();
@@ -209,10 +209,10 @@ device_mask read_mask(std::optional<BitmaskView> const& mask, index_type bits)
   RAFT_EXPECTS(
     mask->bit_offset >= 0 && mask->bit_offset <= std::numeric_limits<index_type>::max() - bits,
     "Invalid input validity mask offset");
+  auto const bit_count = mask->bit_offset + bits;
   RAFT_EXPECTS(
     bits == 0 || (mask->words.data_handle() != nullptr &&
-                  mask->words.extent(0) >=
-                    raft::div_rounding_up_safe(mask->bit_offset + bits, index_type{warp_size})),
+                  mask->words.extent(0) >= raft::div_rounding_up_safe(bit_count, mask_word_bits)),
     "Input validity mask is too small");
   return {mask->words.data_handle(), mask->bit_offset};
 }
@@ -233,7 +233,7 @@ void launch(raft::resources const& handle,
             index_type width,
             score_view out,
             DistanceType metric,
-            mask_word* out_validity = nullptr)
+            mask_view out_validity = {})
 {
   auto run = [&]<DistanceType Metric>() {
     if (rows == 0) { return; }
@@ -249,7 +249,7 @@ void launch(raft::resources const& handle,
                         width,
                         tiles,
                         out.data_handle(),
-                        out_validity);
+                        out_validity.data_handle());
   };
   switch (metric) {
     case DistanceType::InnerProduct: run.template operator()<DistanceType::InnerProduct>(); break;
@@ -280,7 +280,7 @@ void rowwise_distance(raft::resources const& handle,
                       mask_view out_validity)
 {
   auto const rows  = output_rows(x, y, out);
-  auto const words = raft::div_rounding_up_safe(rows, index_type{warp_size});
+  auto const words = raft::div_rounding_up_safe(rows, mask_word_bits);
   RAFT_EXPECTS(
     words == 0 || (out_validity.data_handle() != nullptr && out_validity.extent(0) >= words),
     "Output validity mask is too small");
@@ -291,7 +291,7 @@ void rowwise_distance(raft::resources const& handle,
                x.extent(1),
                out,
                metric,
-               out_validity.data_handle());
+               out_validity);
 }
 
 }  // namespace cuvs::distance
