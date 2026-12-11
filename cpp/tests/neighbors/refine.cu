@@ -100,16 +100,31 @@ const std::vector<RefineInputs<int64_t>> inputs =
     {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::InnerProduct},
     {false, true});
 
+// CosineExpanded is tested with host data only. The host implementation takes a different code
+// path when n_queries is smaller than the number of OpenMP threads, so use few and many queries.
+const std::vector<RefineInputs<int64_t>> inputs_cosine =
+  raft::util::itertools::product<RefineInputs<int64_t>>(
+    {static_cast<int64_t>(1), static_cast<int64_t>(3), static_cast<int64_t>(137)},
+    {static_cast<int64_t>(1000)},
+    {static_cast<int64_t>(16)},
+    {static_cast<int64_t>(1), static_cast<int64_t>(10), static_cast<int64_t>(33)},
+    {static_cast<int64_t>(33)},
+    {cuvs::distance::DistanceType::CosineExpanded},
+    {true});
+
 typedef RefineTest<float, float, std::int64_t> RefineTestF;
 TEST_P(RefineTestF, AnnRefine) { this->testRefine(); }
 
 INSTANTIATE_TEST_CASE_P(RefineTest, RefineTestF, ::testing::ValuesIn(inputs));
+INSTANTIATE_TEST_CASE_P(RefineCosineTest, RefineTestF, ::testing::ValuesIn(inputs_cosine));
 
 typedef RefineTest<uint8_t, float, std::int64_t> RefineTestF_uint8;
 TEST_P(RefineTestF_uint8, AnnRefine) { this->testRefine(); }
 INSTANTIATE_TEST_CASE_P(RefineTest, RefineTestF_uint8, ::testing::ValuesIn(inputs));
+INSTANTIATE_TEST_CASE_P(RefineCosineTest, RefineTestF_uint8, ::testing::ValuesIn(inputs_cosine));
 
 typedef RefineTest<int8_t, float, std::int64_t> RefineTestF_int8;
 TEST_P(RefineTestF_int8, AnnRefine) { this->testRefine(); }
 INSTANTIATE_TEST_CASE_P(RefineTest, RefineTestF_int8, ::testing::ValuesIn(inputs));
+INSTANTIATE_TEST_CASE_P(RefineCosineTest, RefineTestF_int8, ::testing::ValuesIn(inputs_cosine));
 }  // namespace cuvs::neighbors
