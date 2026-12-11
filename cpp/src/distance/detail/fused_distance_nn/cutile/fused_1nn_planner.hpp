@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <string>
 #include <type_traits>
 
 #include <cuvs/detail/jit_lto/TileAlgorithmPlanner.hpp>
@@ -242,6 +243,78 @@ struct Fused1nnTilePlanner<DataT, cutile_abi_high_dim>
                                      cutile_abi_high_dim,
                                      cutile_arch_12_0>>();
     }
+  }
+};
+
+/** The full-dim tile for K <= TileK (32, 64 or 128) among the fd32 / fd64 / fd128 exports. */
+template <int TileK, typename Fd32, typename Fd64, typename Fd128>
+using fused_1nn_full_dim_tile_t =
+  std::conditional_t<TileK == 32, Fd32, std::conditional_t<TileK == 64, Fd64, Fd128>>;
+
+template <typename DataT, int TileK>
+struct Fused1nnTilePlanner<DataT, cutile_abi_full_dim<TileK>>
+  : cuvs::detail::jit_lto::TileAlgorithmPlanner {
+  static_assert(TileK == 32 || TileK == 64 || TileK == 128,
+                "full-dim tiles are exported for K padded to 32, 64 or 128");
+  using DataTag  = std::conditional_t<std::is_same_v<DataT, float>,
+                                      cuvs::neighbors::detail::tag_f,
+                                      cuvs::neighbors::detail::tag_h>;
+  using IndexTag = cuvs::neighbors::detail::tag_index_i32;
+
+  inline static cuvs::detail::jit_lto::TileLauncherCache launcher_cache{};
+
+  /** Must match kernel_symbol(..., "full_dim", TileK) in fused_1nn_kernel.py. */
+  Fused1nnTilePlanner()
+    : TileAlgorithmPlanner(
+        std::string(std::is_same_v<DataT, float> ? "fused_1nn_f_i32_fd" : "fused_1nn_h_i32_fd") +
+          std::to_string(TileK),
+        launcher_cache)
+  {
+  }
+
+  void add_entrypoint()
+  {
+// Tile aliases fused_1nn_matrix_tile_<f|h>_<arch>_fd<TileK> are generated from the JSON matrix.
+#define CUVS_FUSED_1NN_ADD_FULL_DIM(D, ARCH)                                          \
+  add_full_dim<fused_1nn_full_dim_tile_t<TileK,                                       \
+                                         fused_1nn_matrix_tile_##D##_##ARCH##_fd32,   \
+                                         fused_1nn_matrix_tile_##D##_##ARCH##_fd64,   \
+                                         fused_1nn_matrix_tile_##D##_##ARCH##_fd128>, \
+               cuvs::detail::jit_lto::ARCH>()
+    if constexpr (std::is_same_v<DataT, float>) {
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_8_0);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_8_6);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_9_0);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_10_0);
+#if CUVS_CUTILE_SM103_ENABLED
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_10_3);
+#endif
+#if CUVS_CUTILE_SM107_ENABLED
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_10_7);
+#endif
+      CUVS_FUSED_1NN_ADD_FULL_DIM(f, cutile_arch_12_0);
+    } else {
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_8_0);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_8_6);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_9_0);
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_10_0);
+#if CUVS_CUTILE_SM103_ENABLED
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_10_3);
+#endif
+#if CUVS_CUTILE_SM107_ENABLED
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_10_7);
+#endif
+      CUVS_FUSED_1NN_ADD_FULL_DIM(h, cutile_arch_12_0);
+    }
+#undef CUVS_FUSED_1NN_ADD_FULL_DIM
+  }
+
+ private:
+  template <typename Tile, typename Arch>
+  void add_full_dim()
+  {
+    this->add_static_fragment<
+      fragment_tag_fused_1nn_cubin<DataTag, IndexTag, Tile, cutile_abi_full_dim<TileK>, Arch>>();
   }
 };
 

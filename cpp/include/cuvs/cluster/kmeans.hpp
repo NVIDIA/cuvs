@@ -231,6 +231,17 @@ struct params : base_params {
    * constructing unless the feature is used.
    */
   std::optional<ann_assignment_params> ann_params = std::nullopt;
+
+  /**
+   * Allow automatically pad `n_features` with zero columns to the next 16-byte row when performance
+   * is expected to improve through that. Padding allocates a temporary buffer for the padded data,
+   * and copies the original data into it.
+   *
+   * Applies to `fit`, `predict` and `fit_predict` with device data.
+   *
+   * TODO: dry-run compliance, balanced k-means
+   */
+  bool auto_pad_features = true;
 };
 
 /**

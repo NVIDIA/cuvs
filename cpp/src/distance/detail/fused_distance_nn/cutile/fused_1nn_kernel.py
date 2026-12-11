@@ -72,7 +72,7 @@ def make_kernel(
         raise ValueError(f"Unsupported metric {metric!r}")
     if index_type not in INDEX_TYPES:
         raise ValueError(f"Unsupported index_type {index_type!r}")
-    if matrix_layout not in ("strict", "relaxed", "high_dim"):
+    if matrix_layout not in ("strict", "relaxed", "high_dim", "full_dim"):
         raise ValueError(f"Unsupported matrix_layout {matrix_layout!r}")
 
     mma_dtype = ct.tfloat32 if data_type == "float" else ct.float16
@@ -113,7 +113,12 @@ def make_kernel(
         tm: ConstInt,
         tn: ConstInt,
         tk: ConstInt,
+        tk_full: ConstInt,
     ):
+        """
+        tk_full is an optimization for K <= 128, where the A tile is loaded once per CTA instead of once per K tile.
+        When tk_full > 0, tk is used.
+        """
         bidm = ct.bid(0)
         best_dist = ct.full(best_shape, 3.4e38, acc_dtype)
         best_idx = ct.zeros(best_shape, idx_dtype)
@@ -140,27 +145,49 @@ def make_kernel(
             )
 
         local_indices = ct.arange(tn, dtype=ct.int16)[None, :]
+        if tk_full > 0:
+            # load the whole A-tile once per CTA (columns < K are 0)
+            a_full = to_mma_dtype(
+                ct.load(
+                    A,
+                    index=(bidm, 0),
+                    shape=(tm, tk_full),
+                    padding_mode=zero_pad,
+                )
+            )
         for n in range(num_tiles_n):
             accumulator = ct.full((tm, tn), 0, dtype=acc_dtype)
-            for k in range(num_tiles_k):
-                a = to_mma_dtype(
-                    ct.load(
-                        A,
-                        index=(bidm, k),
-                        shape=(tm, tk),
-                        padding_mode=zero_pad,
-                    )
-                )
+            if tk_full > 0:
                 b_T = to_mma_dtype(
                     ct.load(
                         B,
-                        index=(k, n),
-                        shape=(tk, tn),
+                        index=(0, n),
+                        shape=(tk_full, tn),
                         padding_mode=zero_pad,
                         order=(1, 0),
                     )
                 )
-                accumulator = ct.mma(a, b_T, accumulator)
+                accumulator = ct.mma(a_full, b_T, accumulator)
+            else:
+                for k in range(num_tiles_k):
+                    a = to_mma_dtype(
+                        ct.load(
+                            A,
+                            index=(bidm, k),
+                            shape=(tm, tk),
+                            padding_mode=zero_pad,
+                        )
+                    )
+                    b_T = to_mma_dtype(
+                        ct.load(
+                            B,
+                            index=(k, n),
+                            shape=(tk, tn),
+                            padding_mode=zero_pad,
+                            order=(1, 0),
+                        )
+                    )
+                    accumulator = ct.mma(a, b_T, accumulator)
 
             if metric_code == METRIC_INNER_PRODUCT:
                 score = -accumulator
@@ -226,9 +253,12 @@ def kernel_symbol(
     data_abbrev: str,
     index_abbrev: str,
     matrix_layout: str = "strict",
+    tk_full: int = 0,
 ) -> str:
     """Must stay in sync with fused_1nn_kernel_entrypoint() in fused_1nn_planner.hpp."""
     base = f"fused_1nn_{data_abbrev}_{index_abbrev}"
+    if matrix_layout == "full_dim":
+        return f"{base}_fd{tk_full}"
     if matrix_layout == "strict":
         return base
     if matrix_layout == "relaxed":
