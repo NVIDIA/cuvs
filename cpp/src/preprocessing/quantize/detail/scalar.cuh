@@ -107,39 +107,38 @@ struct quantize_op {
   // If the subtraction overflows, the quotient must already be outside the code range.
   RAFT_INLINE_FUNCTION bool fast_for_all() const
   {
-    return scale > 0 && cuda::std::isnormal(inverse) &&
-           scale <= cuda::std::numeric_limits<compute_type>::max() / 256;
+    return has_fast_inverse() && scale <= cuda::std::numeric_limits<compute_type>::max() / 256;
   }
 
-  RAFT_INLINE_FUNCTION bool is_fast(const T& x) const
+  // The launcher can skip the checks when fast_for_all() holds.
+  template <bool kChecked = true>
+  constexpr RAFT_INLINE_FUNCTION QuantI encode(const T& x) const
   {
     auto const value = static_cast<compute_type>(x);
-    return scale > 0 && cuda::std::isnormal(inverse) &&
-           (cuda::std::isfinite(value - lower) || !cuda::std::isfinite(value));
-  }
+    if constexpr (kChecked) {
+      if (scale == 0) {
+        return value <= lower ? std::numeric_limits<QuantI>::min()
+                              : std::numeric_limits<QuantI>::max();
+      }
+    }
 
-  RAFT_INLINE_FUNCTION QuantI encode_fast(const T& x) const
-  {
-    auto const diff     = static_cast<compute_type>(x) - lower;
+    auto const diff = value - lower;
+    if constexpr (kChecked) {
+      bool const finite_diff = cuda::std::isfinite(diff);
+      if (!has_fast_inverse() || (!finite_diff && cuda::std::isfinite(value))) {
+        // Divide the endpoints separately when subtraction overflows.
+        return clamp_code(finite_diff ? diff / scale : value / scale - lower / scale);
+      }
+    }
+
     auto const estimate = diff * inverse;
-    // One correction step makes a finite product the rounded quotient diff / scale.
+    // Correct the reciprocal-multiply estimate before rounding to a code.
     return clamp_code(cuda::std::isfinite(estimate)
                         ? cuda::std::fma(cuda::std::fma(-estimate, scale, diff), inverse, estimate)
                         : estimate);
   }
 
-  constexpr RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const
-  {
-    auto const value = static_cast<compute_type>(x);
-    if (scale == 0) {
-      return value <= lower ? std::numeric_limits<QuantI>::min()
-                            : std::numeric_limits<QuantI>::max();
-    }
-    if (is_fast(x)) { return encode_fast(x); }
-    // Divide the terms separately if subtracting them would overflow.
-    auto const diff = value - lower;
-    return clamp_code(cuda::std::isfinite(diff) ? diff / scale : value / scale - lower / scale);
-  }
+  constexpr RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const { return encode(x); }
 
   constexpr RAFT_INLINE_FUNCTION T operator()(const QuantI& x) const
   {
@@ -150,6 +149,11 @@ struct quantize_op {
   }
 
  private:
+  RAFT_INLINE_FUNCTION bool has_fast_inverse() const
+  {
+    return scale > 0 && cuda::std::isnormal(inverse);
+  }
+
   // The code of a quotient (x - lower) / scale.
   static RAFT_INLINE_FUNCTION QuantI clamp_code(compute_type quotient)
   {
@@ -160,10 +164,14 @@ struct quantize_op {
   }
 };
 
-template <typename T, typename QuantI, typename ComputeT>
+template <typename Op>
 struct fast_encode_op {
-  quantize_op<T, QuantI, ComputeT> op;
-  RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const { return op.encode_fast(x); }
+  Op op;
+  template <typename T>
+  RAFT_INLINE_FUNCTION auto operator()(const T& x) const
+  {
+    return op.template encode<false>(x);
+  }
 };
 
 template <typename T, typename QuantI, typename ComputeT>
@@ -371,7 +379,7 @@ RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> datase
       for (int k = 0; k < kVecLen; ++k) {
         auto const op     = ops(j + k);
         auto const value  = values.val.data[k];
-        auto const code   = kChecked ? op(value) : op.encode_fast(value);
+        auto const code   = op.template encode<kChecked>(value);
         codes.val.data[k] = code;
         if constexpr (kErrors) {
           auto const e =
@@ -615,8 +623,7 @@ void apply_op(raft::resources const& res,
   if constexpr (is_global_ops_v<Ops>) {
     if constexpr (encoding) {
       if (ops.fast_for_all()) {
-        using compute_t = typename Ops::op_type::compute_type;
-        raft::linalg::map(res, out, fast_encode_op<T, QuantI, compute_t>{ops.op}, dataset);
+        raft::linalg::map(res, out, fast_encode_op{ops.op}, dataset);
         return;
       }
     }
