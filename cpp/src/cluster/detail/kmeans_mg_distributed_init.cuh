@@ -6,6 +6,7 @@
 
 #include "../../core/mnmg_comms.cuh"
 #include "kmeans.cuh"
+#include "kmeans_ann_assignment_core.cuh"
 #include "kmeans_common.cuh"
 #include "kmeans_mg_batched_init.cuh"
 
