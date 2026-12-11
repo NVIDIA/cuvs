@@ -72,7 +72,7 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerParamsDestroy(cuvsScalarQuantizerPara
  * Allocate with cuvsScalarQuantizerCreate and release with cuvsScalarQuantizerDestroy.
  * The quantizer owns its global or per-dimension bounds, stored in double precision, and applies
  * to float16, float32 and float64 data. Read and set global bounds with
- * cuvsScalarQuantizerGetBounds and cuvsScalarQuantizerSetBounds.
+ * cuvsScalarQuantizerGetGlobalBounds and cuvsScalarQuantizerSetGlobalBounds.
  */
 typedef struct {
   uintptr_t addr;
@@ -106,7 +106,7 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerDestroy(cuvsScalarQuantizer_t quantiz
  * @param[out] max upper bound shared by all dimensions
  * @return cuvsError_t
  */
-CUVS_EXPORT cuvsError_t cuvsScalarQuantizerGetBounds(cuvsScalarQuantizer_t quantizer,
+CUVS_EXPORT cuvsError_t cuvsScalarQuantizerGetGlobalBounds(cuvsScalarQuantizer_t quantizer,
                                                      double* min,
                                                      double* max);
 
@@ -121,7 +121,7 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerGetBounds(cuvsScalarQuantizer_t quant
  * @param[in] max finite upper bound shared by all dimensions, with min <= max
  * @return cuvsError_t
  */
-CUVS_EXPORT cuvsError_t cuvsScalarQuantizerSetBounds(cuvsScalarQuantizer_t quantizer,
+CUVS_EXPORT cuvsError_t cuvsScalarQuantizerSetGlobalBounds(cuvsScalarQuantizer_t quantizer,
                                                      double min,
                                                      double max);
 
@@ -132,8 +132,6 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerSetBounds(cuvsScalarQuantizer_t quant
  * Per-dimension modes apply the quantile independently to each dimension using every row.
  * CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to
  * the width of the widest dimension.
- * Successful retraining replaces the previous bounds; failed training preserves them.
- * Complete outstanding stream work using the quantizer before retraining.
  *
  * @param[in] res raft resource
  * @param[in] params configure scalar quantizer, e.g. quantile
@@ -165,7 +163,6 @@ CUVS_EXPORT cuvsError_t cuvsScalarQuantizerTransform(cuvsResources_t res,
  *
  * Note that depending on the chosen data types train dataset the conversion is
  * not lossless. Per-dimension modes require device matrices with the same width as training.
- * The quantizer must outlive stream work using its bounds.
  *
  * @param[in] res raft resource
  * @param[in] quantizer a scalar quantizer

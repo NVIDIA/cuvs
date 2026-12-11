@@ -282,45 +282,61 @@ inline bool bounds_fit_float(raft::resources const& res,
 }
 
 template <typename T>
-RAFT_INLINE_FUNCTION double element_error(T x, T decoded)
+RAFT_INLINE_FUNCTION reconstruction_error_t<T> element_error(T x, T decoded)
 {
-  double const value = static_cast<double>(x);
-  double const back  = static_cast<double>(decoded);
-  return isfinite(value) && isfinite(back) ? fabs(value - back)
-                                           : cuda::std::numeric_limits<double>::infinity();
+  using error_t    = reconstruction_error_t<T>;
+  auto const value = static_cast<error_t>(x);
+  auto const back  = static_cast<error_t>(decoded);
+  return isfinite(value) && isfinite(back) ? cuda::std::fabs(value - back)
+                                           : cuda::std::numeric_limits<error_t>::infinity();
 }
 
-RAFT_INLINE_FUNCTION double round_error_up(double error)
+template <typename ErrorT>
+RAFT_INLINE_FUNCTION ErrorT round_error_up(ErrorT error)
 {
   // Apply a conservative margin, then round upwards.
-  auto const bound = error * (1.0 + 1e-6);
-  return error > 0 ? nextafter(bound, cuda::std::numeric_limits<double>::infinity()) : bound;
+  auto const bound = error * static_cast<ErrorT>(1.0 + 1e-6);
+  return error > 0 ? cuda::std::nextafter(bound, cuda::std::numeric_limits<ErrorT>::infinity())
+                   : bound;
 }
 
 struct round_error_up_op {
-  RAFT_INLINE_FUNCTION double operator()(double error) const { return round_error_up(error); }
+  template <typename ErrorT>
+  RAFT_INLINE_FUNCTION ErrorT operator()(ErrorT error) const
+  {
+    return round_error_up(error);
+  }
 };
 
-// The rows encode_rows_kernel marked NaN: their L2 reconstruction errors, accumulated in double
+// The rows encode_rows_kernel marked NaN: their L2 reconstruction errors, accumulated
 // with hypot, through final_op. One thread checks each row, so the scan reads the errors once; the
 // rare marked rows are summed by that thread. A separate kernel keeps this path from costing the
 // encoding loop registers.
 template <typename T, typename QuantI, typename Ops, typename FinalOp>
 RAFT_KERNEL exact_row_errors_kernel(raft::device_matrix_view<const T, int64_t> dataset,
                                     Ops ops,
-                                    double* errors,
+                                    reconstruction_error_t<T>* errors,
                                     FinalOp final_op)
 {
-  auto const dim = dataset.extent(1);
+  using error_t      = reconstruction_error_t<T>;
+  constexpr auto inf = cuda::std::numeric_limits<error_t>::infinity();
+  auto const dim     = dataset.extent(1);
   for (auto row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        row < dataset.extent(0);
        row += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     if (!isnan(errors[row])) { continue; }
-    T const* x   = dataset.data_handle() + row * dim;
-    double error = 0;
+    T const* x    = dataset.data_handle() + row * dim;
+    error_t error = 0;
     for (int64_t j = 0; j < dim; ++j) {
       auto const op = ops(j);
-      error         = hypot(error, element_error(x[j], op(op(x[j]))));
+      auto const e  = element_error(x[j], op(op(x[j])));
+      if (error == 0) {
+        error = e;
+      } else if (e > 0) {
+        // Allow two ulps for CUDA hypot and avoid accumulating downward rounding.
+        auto const norm = cuda::std::hypot(error, e);
+        error           = cuda::std::nextafter(cuda::std::nextafter(norm, inf), inf);
+      }
     }
     errors[row] = final_op(error);
   }
@@ -331,7 +347,7 @@ RAFT_KERNEL exact_row_errors_kernel(raft::device_matrix_view<const T, int64_t> d
 // elements at a time, which the host chose to divide the width and suit the alignment. Without
 // kChecked every code comes from encode_fast, which the host found exact for every value
 // (fast_for_all); with it, each element is coded exactly. Errors are summed as squares in the
-// compute type with a margin for its rounding. A row whose sum overflowed, or is too small to hold
+// error type with a margin for its rounding. A row whose sum overflowed, or is too small to hold
 // tiny errors faithfully while not all of them are zero, is marked NaN for exact_row_errors_kernel.
 template <bool kErrors,
           bool kChecked,
@@ -343,30 +359,31 @@ template <bool kErrors,
 RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> dataset,
                                Ops ops,
                                QuantI* out,
-                               double* errors,
+                               reconstruction_error_t<T>* errors,
                                FinalOp final_op)
 {
-  using compute_type             = typename Ops::op_type::compute_type;
-  using limits                   = cuda::std::numeric_limits<compute_type>;
-  constexpr double unit_roundoff = limits::epsilon() / 2;
-  auto const warps_per_block     = static_cast<int64_t>(blockDim.x / raft::WarpSize);
-  auto const lane                = static_cast<int64_t>(threadIdx.x % raft::WarpSize);
-  auto const rows                = dataset.extent(0);
-  auto const dim                 = dataset.extent(1);
+  using error_t                = reconstruction_error_t<T>;
+  using limits                 = cuda::std::numeric_limits<error_t>;
+  constexpr auto unit_roundoff = limits::epsilon() / error_t{2};
+  auto const warps_per_block   = static_cast<int64_t>(blockDim.x / raft::WarpSize);
+  auto const lane              = static_cast<int64_t>(threadIdx.x % raft::WarpSize);
+  auto const rows              = dataset.extent(0);
+  auto const dim               = dataset.extent(1);
   // Errors whose squares underflow add at most dim * min to a sum at least this large: within a
   // relative epsilon of it.
-  auto const faithful_sum = static_cast<compute_type>(dim) * (limits::min() / limits::epsilon());
+  auto const faithful_sum = static_cast<error_t>(dim) * (limits::min() / limits::epsilon());
   // Each element's error, every addition on its path to the root of the sum, the root, and the
   // underflowed squares each round once.
-  double const margin =
-    1.0 + static_cast<double>(raft::div_rounding_up_safe<int64_t>(dim, raft::WarpSize) + 12) *
-            unit_roundoff;
+  auto const margin =
+    error_t{1} +
+    static_cast<error_t>(raft::div_rounding_up_safe<int64_t>(dim, raft::WarpSize) + 12) *
+      unit_roundoff;
   for (auto row = static_cast<int64_t>(blockIdx.x) * warps_per_block + threadIdx.x / raft::WarpSize;
        row < rows;
        row += static_cast<int64_t>(gridDim.x) * warps_per_block) {
-    T const* x         = dataset.data_handle() + row * dim;
-    compute_type sum   = 0;
-    compute_type total = 0;
+    T const* x    = dataset.data_handle() + row * dim;
+    error_t sum   = 0;
+    error_t total = 0;
     for (int64_t j = lane * kVecLen; j < dim; j += raft::WarpSize * kVecLen) {
       raft::TxN_t<T, kVecLen> values;
       raft::TxN_t<QuantI, kVecLen> codes;
@@ -379,7 +396,7 @@ RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> datase
         codes.val.data[k] = code;
         if constexpr (kErrors) {
           auto const e =
-            cuda::std::fabs(static_cast<compute_type>(value) - static_cast<compute_type>(op(code)));
+            cuda::std::fabs(static_cast<error_t>(value) - static_cast<error_t>(op(code)));
           sum = cuda::std::fma(e, e, sum);
           total += e;
         }
@@ -391,8 +408,8 @@ RAFT_KERNEL encode_rows_kernel(raft::device_matrix_view<const T, int64_t> datase
       total = raft::warpReduce(total);
       if (lane == 0) {
         errors[row] = !cuda::std::isfinite(sum) || (sum < faithful_sum && total > 0)
-                        ? cuda::std::numeric_limits<double>::quiet_NaN()
-                        : final_op(static_cast<double>(cuda::std::sqrt(sum)) * margin);
+                        ? limits::quiet_NaN()
+                        : final_op(cuda::std::sqrt(sum) * margin);
       }
     }
   }
@@ -403,7 +420,7 @@ void launch_encode_rows(raft::resources const& res,
                         raft::device_matrix_view<const T, int64_t> dataset,
                         Ops ops,
                         QuantI* out,
-                        double* errors,
+                        reconstruction_error_t<T>* errors,
                         FinalOp final_op)
 {
   if (dataset.extent(0) == 0 || raft::resource::get_dry_run_flag(res)) { return; }
@@ -451,7 +468,7 @@ void encode_rows(raft::resources const& res,
                  raft::device_matrix_view<const T, int64_t> dataset,
                  Ops ops,
                  QuantI* out,
-                 raft::device_vector_view<double, int64_t> errors,
+                 raft::device_vector_view<reconstruction_error_t<T>, int64_t> errors,
                  FinalOp final_op = {})
 {
   RAFT_EXPECTS(errors.extent(0) == dataset.extent(0), "Errors must have one entry per row");
@@ -704,7 +721,7 @@ void transform_with_errors(raft::resources const& res,
                            quantizer_view<const double> quantizer,
                            raft::device_matrix_view<const T, int64_t> dataset,
                            raft::device_matrix_view<QuantI, int64_t> out,
-                           raft::device_vector_view<double, int64_t> row_errors)
+                           raft::device_vector_view<reconstruction_error_t<T>, int64_t> row_errors)
 {
   RAFT_EXPECTS(dataset.extent(0) == out.extent(0) && dataset.extent(1) == out.extent(1),
                "Input and output shapes must match");
@@ -793,28 +810,30 @@ auto max_error(
   raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
   int64_t device_buffer_samples,
   bool measure                                                 = true,
-  std::optional<raft::device_matrix_view<QuantI, int64_t>> out = std::nullopt) -> double
+  std::optional<raft::device_matrix_view<QuantI, int64_t>> out = std::nullopt)
+  -> reconstruction_error_t<T>
 {
+  using error_t  = reconstruction_error_t<T>;
   auto const dim = dataset.extent(1);
   RAFT_EXPECTS(dataset.extent(0) > 0 && dim > 0 && dataset.data_handle() != nullptr,
                "Dataset must have nonempty rows and dimensions");
   auto const batch_rows = staged_rows(dataset, device_buffer_samples);
-  auto errors           = raft::make_device_vector<double, int64_t>(res, measure ? batch_rows : 0);
-  auto maximum          = raft::make_device_vector<double, int64_t>(res, 1);
+  auto errors           = raft::make_device_vector<error_t, int64_t>(res, measure ? batch_rows : 0);
+  auto maximum          = raft::make_device_vector<error_t, int64_t>(res, 1);
   with_ops<T, QuantI>(res, view, dim, [&](auto ops) {
     for_each_batch(res, dataset, batch_rows, [&](auto input, int64_t offset) {
       auto* const codes = out ? out->data_handle() + offset * dim : nullptr;
       if (measure) {
         // The codes and the errors come from one pass over the batch.
         auto batch_errors =
-          raft::make_device_vector_view<double, int64_t>(errors.data_handle(), input.extent(0));
+          raft::make_device_vector_view<error_t, int64_t>(errors.data_handle(), input.extent(0));
         encode_rows<T, QuantI>(res, input, ops, codes, batch_errors);
         raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
           res,
-          raft::make_device_matrix_view<const double, int64_t>(
+          raft::make_device_matrix_view<const error_t, int64_t>(
             batch_errors.data_handle(), 1, batch_errors.size()),
           maximum.view(),
-          0.0,
+          error_t{0},
           offset != 0,
           raft::identity_op{},
           raft::max_op{});
@@ -827,7 +846,7 @@ auto max_error(
       }
     });
   });
-  double error = std::numeric_limits<double>::infinity();
+  auto error = std::numeric_limits<error_t>::infinity();
   if (measure) {
     raft::copy(res,
                raft::make_host_scalar_view(&error),

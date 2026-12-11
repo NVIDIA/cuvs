@@ -24,6 +24,14 @@ namespace quantize {
 namespace scalar {
 
 /**
+ * Reconstruction-error precision: FP32 for half and float data, FP64 for double data.
+ * A nonfinite error or one outside the error type's range is reported as positive infinity.
+ */
+template <typename T>
+using reconstruction_error_t =
+  std::conditional_t<std::is_same_v<std::remove_cv_t<T>, double>, double, float>;
+
+/**
  * @defgroup scalar Scalar quantizer utilities
  * @{
  */
@@ -246,8 +254,8 @@ quantizer train(raft::resources const& res,
  * @brief Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
  *
  * Measures every row, including clipped outliers, and rounds the maximum up with a relative
- * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not
- * finite. make_sq_dataset can measure it while encoding the same dataset.
+ * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is
+ * nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
  *
  * Usage example:
  * @code{.cpp}
@@ -478,8 +486,8 @@ quantizer train(raft::resources const& res,
  * @brief Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
  *
  * Measures every row, including clipped outliers, and rounds the maximum up with a relative
- * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not
- * finite. make_sq_dataset can measure it while encoding the same dataset.
+ * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is
+ * nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
  *
  * Usage example:
  * @code{.cpp}
@@ -496,16 +504,17 @@ quantizer train(raft::resources const& res,
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
-double compute_max_error(raft::resources const& res,
-                         quantizer_view<const double> quantizer,
-                         raft::device_matrix_view<const float, int64_t> dataset);
+float compute_max_error(raft::resources const& res,
+                        quantizer_view<const double> quantizer,
+                        raft::device_matrix_view<const float, int64_t> dataset);
 
 /**
  * @brief Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
  *
  * Measures every row in GPU batches, including clipped outliers, and rounds the maximum up
  * with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when
- * the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+ * the error is nonfinite or outside FP32's range. make_sq_dataset can measure it while encoding
+ * the same dataset.
  *
  * Usage example:
  * @code{.cpp}
@@ -524,10 +533,10 @@ double compute_max_error(raft::resources const& res,
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
-double compute_max_error(raft::resources const& res,
-                         quantizer_view<const double> quantizer,
-                         raft::host_matrix_view<const float, int64_t> dataset,
-                         int64_t device_buffer_samples = 1 << 16);
+float compute_max_error(raft::resources const& res,
+                        quantizer_view<const double> quantizer,
+                        raft::host_matrix_view<const float, int64_t> dataset,
+                        int64_t device_buffer_samples = 1 << 16);
 
 /**
  * @brief Applies quantization transform to given dataset
@@ -558,13 +567,13 @@ void transform(raft::resources const& res,
  * error.
  *
  * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
- * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
- * distances between codes of rows encoded separately, such as queries and a corpus.
+ * compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range.
+ * Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
  *
  * Usage example:
  * @code{.cpp}
  * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
- * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
+ * auto row_errors = raft::make_device_vector<float, int64_t>(handle, n_queries);
  * cuvs::preprocessing::quantize::scalar::transform(
  *   handle, quantizer.view(), queries, codes.view(), row_errors.view());
  * @endcode
@@ -580,7 +589,7 @@ void transform(raft::resources const& res,
                quantizer_view<const double> quantizer,
                raft::device_matrix_view<const float, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out,
-               raft::device_vector_view<double, int64_t> row_errors);
+               raft::device_vector_view<float, int64_t> row_errors);
 
 /**
  * @brief Applies global quantization to a host dataset
@@ -710,8 +719,8 @@ quantizer train(raft::resources const& res,
  * @brief Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
  *
  * Measures every row, including clipped outliers, and rounds the maximum up with a relative
- * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not
- * finite. make_sq_dataset can measure it while encoding the same dataset.
+ * 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is
+ * nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
  *
  * Usage example:
  * @code{.cpp}
@@ -728,16 +737,17 @@ quantizer train(raft::resources const& res,
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
-double compute_max_error(raft::resources const& res,
-                         quantizer_view<const double> quantizer,
-                         raft::device_matrix_view<const half, int64_t> dataset);
+float compute_max_error(raft::resources const& res,
+                        quantizer_view<const double> quantizer,
+                        raft::device_matrix_view<const half, int64_t> dataset);
 
 /**
  * @brief Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
  *
  * Measures every row in GPU batches, including clipped outliers, and rounds the maximum up
  * with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when
- * the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+ * the error is nonfinite or outside FP32's range. make_sq_dataset can measure it while encoding
+ * the same dataset.
  *
  * Usage example:
  * @code{.cpp}
@@ -756,10 +766,10 @@ double compute_max_error(raft::resources const& res,
  *
  * @return upper bound on the L2 error between a row and its int8 encode/decode result
  */
-double compute_max_error(raft::resources const& res,
-                         quantizer_view<const double> quantizer,
-                         raft::host_matrix_view<const half, int64_t> dataset,
-                         int64_t device_buffer_samples = 1 << 16);
+float compute_max_error(raft::resources const& res,
+                        quantizer_view<const double> quantizer,
+                        raft::host_matrix_view<const half, int64_t> dataset,
+                        int64_t device_buffer_samples = 1 << 16);
 
 /**
  * @brief Applies quantization transform to given dataset
@@ -790,13 +800,13 @@ void transform(raft::resources const& res,
  * error.
  *
  * row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as
- * compute_max_error is, and is infinity when that distance is not finite. Use it to bound
- * distances between codes of rows encoded separately, such as queries and a corpus.
+ * compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range.
+ * Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
  *
  * Usage example:
  * @code{.cpp}
  * auto codes      = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
- * auto row_errors = raft::make_device_vector<double, int64_t>(handle, n_queries);
+ * auto row_errors = raft::make_device_vector<float, int64_t>(handle, n_queries);
  * cuvs::preprocessing::quantize::scalar::transform(
  *   handle, quantizer.view(), queries, codes.view(), row_errors.view());
  * @endcode
@@ -812,7 +822,7 @@ void transform(raft::resources const& res,
                quantizer_view<const double> quantizer,
                raft::device_matrix_view<const half, int64_t> dataset,
                raft::device_matrix_view<int8_t, int64_t> out,
-               raft::device_vector_view<double, int64_t> row_errors);
+               raft::device_vector_view<float, int64_t> row_errors);
 
 /**
  * @brief Applies global quantization to a host dataset

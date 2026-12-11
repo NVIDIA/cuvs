@@ -515,6 +515,9 @@ TYPED_TEST(PerDimensionQuantizationTest, SharedScaleClippedReconstructionError)
 template <typename T>
 void testTransformRowErrors(params p)
 {
+  using error_t       = std::conditional_t<std::is_same_v<T, double>, double, float>;
+  using manifest_type = typename device_sq_dataset<T, int64_t, T>::manifest_type;
+  static_assert(std::is_same_v<decltype(manifest_type::max_error), error_t>);
   raft::resources res;
   constexpr int64_t rows = 9, dim = 35;
   auto values    = makeShiftedDataset<T>(rows, dim);
@@ -525,7 +528,7 @@ void testTransformRowErrors(params p)
   auto owner     = train(res, p, dataset);
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto plain     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-  auto errors    = raft::make_device_vector<double, int64_t>(res, rows);
+  auto errors    = raft::make_device_vector<error_t, int64_t>(res, rows);
   transform(res, owner.view(), dataset, codes.view(), errors.view());
   transform(res, owner.view(), dataset, plain.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, plain.data_handle(), rows * dim));
@@ -540,9 +543,10 @@ void testTransformRowErrors(params p)
     EXPECT_NEAR(bounds[r], static_cast<double>(error), static_cast<double>(error) * 2e-6);
   }
   // The largest row bound is the dataset bound.
-  EXPECT_EQ(*std::max_element(bounds.begin(), bounds.end()),
-            compute_max_error(res, owner.view(), dataset));
-  auto short_errors = raft::make_device_vector<double, int64_t>(res, rows - 1);
+  auto const maximum = compute_max_error(res, owner.view(), dataset);
+  static_assert(std::is_same_v<decltype(maximum), const error_t>);
+  EXPECT_EQ(*std::max_element(bounds.begin(), bounds.end()), maximum);
+  auto short_errors = raft::make_device_vector<error_t, int64_t>(res, rows - 1);
   EXPECT_THROW(transform(res, owner.view(), dataset, codes.view(), short_errors.view()),
                raft::logic_error);
 }
@@ -567,6 +571,7 @@ TYPED_TEST(PerDimensionQuantizationTest, SharedScaleTransformRowErrors)
 template <typename T>
 void testVectorizedRows(params p)
 {
+  using error_t = reconstruction_error_t<T>;
   raft::resources res;
   auto stream = raft::resource::get_cuda_stream(res);
   // A width every type's vector length divides.
@@ -583,8 +588,8 @@ void testVectorizedRows(params p)
   auto owner      = train(res, p, vectorized);
   auto codes      = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto ref        = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-  auto errors     = raft::make_device_vector<double, int64_t>(res, rows);
-  auto ref_errors = raft::make_device_vector<double, int64_t>(res, rows);
+  auto errors     = raft::make_device_vector<error_t, int64_t>(res, rows);
+  auto ref_errors = raft::make_device_vector<error_t, int64_t>(res, rows);
   transform(res, owner.view(), vectorized, codes.view());
   transform(res, owner.view(), scalar, ref.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, ref.data_handle(), rows * dim));
@@ -762,7 +767,7 @@ TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
     SCOPED_TRACE(owner.value.index());
     auto codes    = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
     auto expected = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
-    auto errors   = raft::make_device_vector<double, int64_t>(res, 2);
+    auto errors   = raft::make_device_vector<float, int64_t>(res, 2);
     transform(res, owner.view(), raft::make_const_mdspan(doubles.view()), expected.view());
     auto const reference = copyToHost(res, expected.data_handle(), 4);
     // Zero lies in the middle of the range, on a rounding tie up to the rounding of the scale.
@@ -776,6 +781,26 @@ TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
       EXPECT_TRUE(std::isfinite(error));
     }
   }
+}
+
+TEST(PerDimensionRangeTest, FloatErrorOverflowAndUnderflow)
+{
+  raft::resources res;
+  auto owner  = quantizer{0.0, 0.0};
+  auto input  = makeDeviceInput<float>(res, {1e-30f, 1e-30f, 1e30f, 1e30f, 3e38f, 3e38f}, 2);
+  auto data   = raft::make_const_mdspan(input.view());
+  auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, 3, 2);
+  auto errors = raft::make_device_vector<float, int64_t>(res, 3);
+  transform(res, owner.view(), data, codes.view(), errors.view());
+
+  auto const bounds = copyToHost(res, errors.data_handle(), 3);
+  for (int64_t row = 0; row < 2; ++row) {
+    auto const expected = std::sqrt(2.0) * static_cast<double>(row == 0 ? 1e-30f : 1e30f);
+    EXPECT_GE(static_cast<double>(bounds[row]), expected);
+    EXPECT_NEAR(static_cast<double>(bounds[row]), expected, expected * 2e-6);
+  }
+  EXPECT_EQ(bounds[2], std::numeric_limits<float>::infinity());
+  EXPECT_EQ(compute_max_error(res, owner.view(), data), bounds[2]);
 }
 
 // Values in a range wider than the largest double encode without overflowing.
@@ -1115,7 +1140,7 @@ TEST(QuantizationDatasetTest, ManifestViewDrivesOperations)
     auto manifest  = encoded.const_manifest_view();
     auto reference = copyToHost(res, encoded.data_const_view().data_handle(), values.size());
     auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
-    auto errors    = raft::make_device_vector<double, int64_t>(res, rows);
+    auto errors    = raft::make_device_vector<float, int64_t>(res, rows);
     auto decoded   = raft::make_device_matrix<float, int64_t>(res, rows, dim);
     transform(res, manifest, dataset, codes.view());
     expectDeviceValues(res, codes.data_handle(), reference);

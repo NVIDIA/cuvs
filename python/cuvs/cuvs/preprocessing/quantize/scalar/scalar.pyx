@@ -62,13 +62,13 @@ cdef class Quantizer:
     @property
     def min(self):
         cdef double min_ = 0, max_ = 0
-        check_cuvs(cuvsScalarQuantizerGetBounds(self.quantizer, &min_, &max_))
+        check_cuvs(cuvsScalarQuantizerGetGlobalBounds(self.quantizer, &min_, &max_))
         return min_
 
     @property
     def max(self):
         cdef double min_ = 0, max_ = 0
-        check_cuvs(cuvsScalarQuantizerGetBounds(self.quantizer, &min_, &max_))
+        check_cuvs(cuvsScalarQuantizerGetGlobalBounds(self.quantizer, &min_, &max_))
         return max_
 
     def __repr__(self):

@@ -372,7 +372,7 @@ quantizer_view<const double> quantizer,
 raft::device_matrix_view<const double, int64_t> dataset);
 ```
 
-Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
 
 Usage example:
 
@@ -617,12 +617,12 @@ Usage example:
 Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
 
 ```cpp
-double compute_max_error(raft::resources const& res,
+float compute_max_error(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::device_matrix_view<const float, int64_t> dataset);
 ```
 
-Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
 
 Usage example:
 
@@ -636,7 +636,7 @@ Usage example:
 
 **Returns**
 
-`double`
+`float`
 
 upper bound on the L2 error between a row and its int8 encode/decode result
 
@@ -645,13 +645,13 @@ upper bound on the L2 error between a row and its int8 encode/decode result
 Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
 
 ```cpp
-double compute_max_error(raft::resources const& res,
+float compute_max_error(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::host_matrix_view<const float, int64_t> dataset,
 int64_t device_buffer_samples = 1 << 16);
 ```
 
-Measures every row in GPU batches, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+Measures every row in GPU batches, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is nonfinite or outside FP32's range. make_sq_dataset can measure it while encoding the same dataset.
 
 Usage example:
 
@@ -666,7 +666,7 @@ Usage example:
 
 **Returns**
 
-`double`
+`float`
 
 upper bound on the L2 error between a row and its int8 encode/decode result
 
@@ -705,10 +705,10 @@ void transform(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::device_matrix_view<const float, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out,
-raft::device_vector_view<double, int64_t> row_errors);
+raft::device_vector_view<float, int64_t> row_errors);
 ```
 
-row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
 
 Usage example:
 
@@ -720,7 +720,7 @@ Usage example:
 | `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const float, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
-| `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
+| `row_errors` | out | `raft::device_vector_view<float, int64_t>` | one error bound per row, on device |
 
 **Returns**
 
@@ -865,12 +865,12 @@ Usage example:
 Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
 
 ```cpp
-double compute_max_error(raft::resources const& res,
+float compute_max_error(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::device_matrix_view<const half, int64_t> dataset);
 ```
 
-Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+Measures every row, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is nonfinite or exceeds the return type's range. make_sq_dataset can measure it while encoding.
 
 Usage example:
 
@@ -884,7 +884,7 @@ Usage example:
 
 **Returns**
 
-`double`
+`float`
 
 upper bound on the L2 error between a row and its int8 encode/decode result
 
@@ -893,13 +893,13 @@ upper bound on the L2 error between a row and its int8 encode/decode result
 Measures the maximum L2 reconstruction error of a trained quantizer over a dataset.
 
 ```cpp
-double compute_max_error(raft::resources const& res,
+float compute_max_error(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::host_matrix_view<const half, int64_t> dataset,
 int64_t device_buffer_samples = 1 << 16);
 ```
 
-Measures every row in GPU batches, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is not finite. make_sq_dataset can measure it while encoding the same dataset.
+Measures every row in GPU batches, including clipped outliers, and rounds the maximum up with a relative 1e-6 margin. The result bounds only the measured rows, and is infinity when the error is nonfinite or outside FP32's range. make_sq_dataset can measure it while encoding the same dataset.
 
 Usage example:
 
@@ -914,7 +914,7 @@ Usage example:
 
 **Returns**
 
-`double`
+`float`
 
 upper bound on the L2 error between a row and its int8 encode/decode result
 
@@ -953,10 +953,10 @@ void transform(raft::resources const& res,
 quantizer_view<const double> quantizer,
 raft::device_matrix_view<const half, int64_t> dataset,
 raft::device_matrix_view<int8_t, int64_t> out,
-raft::device_vector_view<double, int64_t> row_errors);
+raft::device_vector_view<float, int64_t> row_errors);
 ```
 
-row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is not finite. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
+row_errors[i] bounds the L2 distance between row i and the decoding of its codes, rounded up as compute_max_error is, and is infinity when that distance is nonfinite or outside FP32's range. Use it to bound distances between codes of rows encoded separately, such as queries and a corpus.
 
 Usage example:
 
@@ -968,7 +968,7 @@ Usage example:
 | `quantizer` | in | [`quantizer_view<const double>`](/api-reference/cpp-api-preprocessing-quantize-scalar#preprocessing-quantize-scalar-quantizer-view) | read-only view of a scalar quantizer |
 | `dataset` | in | `raft::device_matrix_view<const half, int64_t>` | a row-major matrix view on device |
 | `out` | out | `raft::device_matrix_view<int8_t, int64_t>` | a row-major matrix view on device |
-| `row_errors` | out | `raft::device_vector_view<double, int64_t>` | one error bound per row, on device |
+| `row_errors` | out | `raft::device_vector_view<float, int64_t>` | one error bound per row, on device |
 
 **Returns**
 

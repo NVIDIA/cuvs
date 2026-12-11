@@ -93,7 +93,7 @@ cuvsError_t cuvsScalarQuantizerParamsDestroy(cuvsScalarQuantizerParams_t params)
 
 Defines and stores scalar for quantisation upon training
 
-The quantization is performed by a linear mapping of an interval in the float data type to the full range of the quantized int type. Allocate with cuvsScalarQuantizerCreate and release with cuvsScalarQuantizerDestroy. The quantizer owns its global or per-dimension bounds, stored in double precision, and applies to float16, float32 and float64 data. Read and set global bounds with cuvsScalarQuantizerGetBounds and cuvsScalarQuantizerSetBounds.
+The quantization is performed by a linear mapping of an interval in the float data type to the full range of the quantized int type. Allocate with cuvsScalarQuantizerCreate and release with cuvsScalarQuantizerDestroy. The quantizer owns its global or per-dimension bounds, stored in double precision, and applies to float16, float32 and float64 data. Read and set global bounds with cuvsScalarQuantizerGetGlobalBounds and cuvsScalarQuantizerSetGlobalBounds.
 
 ```c
 typedef struct {
@@ -145,13 +145,13 @@ cuvsError_t cuvsScalarQuantizerDestroy(cuvsScalarQuantizer_t quantizer);
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvsscalarquantizergetbounds"></a>
-### cuvsScalarQuantizerGetBounds
+<a id="cuvsscalarquantizergetglobalbounds"></a>
+### cuvsScalarQuantizerGetGlobalBounds
 
 Get the global bounds of a scalar quantizer.
 
 ```c
-cuvsError_t cuvsScalarQuantizerGetBounds(cuvsScalarQuantizer_t quantizer,
+cuvsError_t cuvsScalarQuantizerGetGlobalBounds(cuvsScalarQuantizer_t quantizer,
 double* min,
 double* max);
 ```
@@ -170,13 +170,13 @@ Fails for a quantizer holding per-dimension bounds.
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvsscalarquantizersetbounds"></a>
-### cuvsScalarQuantizerSetBounds
+<a id="cuvsscalarquantizersetglobalbounds"></a>
+### cuvsScalarQuantizerSetGlobalBounds
 
 Set global bounds on a scalar quantizer without training.
 
 ```c
-cuvsError_t cuvsScalarQuantizerSetBounds(cuvsScalarQuantizer_t quantizer,
+cuvsError_t cuvsScalarQuantizerSetGlobalBounds(cuvsScalarQuantizer_t quantizer,
 double min,
 double max);
 ```
@@ -207,7 +207,7 @@ DLManagedTensor* dataset,
 cuvsScalarQuantizer_t quantizer);
 ```
 
-Supports float16, float32, and float64 in global or per-dimension modes. Per-dimension modes apply the quantile independently to each dimension using every row. CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension. Successful retraining replaces the previous bounds; failed training preserves them. Complete outstanding stream work using the quantizer before retraining.
+Supports float16, float32, and float64 in global or per-dimension modes. Per-dimension modes apply the quantile independently to each dimension using every row. CUVS_SCALAR_PER_DIM_SHARED_SCALE then widens every dimension's bounds, around their midpoint, to the width of the widest dimension.
 
 **Parameters**
 
@@ -261,7 +261,7 @@ DLManagedTensor* dataset,
 DLManagedTensor* out);
 ```
 
-Note that depending on the chosen data types train dataset the conversion is not lossless. Per-dimension modes require device matrices with the same width as training. The quantizer must outlive stream work using its bounds.
+Note that depending on the chosen data types train dataset the conversion is not lossless. Per-dimension modes require device matrices with the same width as training.
 
 **Parameters**
 

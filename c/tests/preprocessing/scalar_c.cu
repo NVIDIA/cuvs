@@ -69,7 +69,7 @@ class ScalarQuantizerC : public ::testing::Test {
   void expect_global_bounds(double expected_min, double expected_max)
   {
     double min = 0, max = 0;
-    ASSERT_EQ(cuvsScalarQuantizerGetBounds(quantizer, &min, &max), CUVS_SUCCESS);
+    ASSERT_EQ(cuvsScalarQuantizerGetGlobalBounds(quantizer, &min, &max), CUVS_SUCCESS);
     EXPECT_EQ(min, expected_min);
     EXPECT_EQ(max, expected_max);
   }
@@ -97,7 +97,7 @@ TYPED_TEST(ScalarQuantizerC, PerDimensionRoundTrip)
   ASSERT_EQ(this->train(CUVS_SCALAR_PER_DIM, this->device), CUVS_SUCCESS);
   // Per-dimension bounds are not global bounds.
   double min = 0, max = 0;
-  EXPECT_EQ(cuvsScalarQuantizerGetBounds(this->quantizer, &min, &max), CUVS_ERROR);
+  EXPECT_EQ(cuvsScalarQuantizerGetGlobalBounds(this->quantizer, &min, &max), CUVS_ERROR);
   this->check_per_dimension_round_trip();
 }
 
@@ -105,7 +105,7 @@ TYPED_TEST(ScalarQuantizerC, PerDimensionOffsetRoundTrip)
 {
   ASSERT_EQ(this->train(CUVS_SCALAR_PER_DIM_SHARED_SCALE, this->device), CUVS_SUCCESS);
   double min = 0, max = 0;
-  EXPECT_EQ(cuvsScalarQuantizerGetBounds(this->quantizer, &min, &max), CUVS_ERROR);
+  EXPECT_EQ(cuvsScalarQuantizerGetGlobalBounds(this->quantizer, &min, &max), CUVS_ERROR);
   ASSERT_EQ(cuvsScalarQuantizerTransform(this->res, this->quantizer, &this->device, &this->encoded), CUVS_SUCCESS);
   ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->encoded, &this->device), CUVS_SUCCESS);
   std::vector<TypeParam> decoded(this->values.size());
@@ -136,8 +136,8 @@ TYPED_TEST(ScalarQuantizerC, GlobalBoundsAndRoundTrip)
   };
   ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->host_encoded, &this->host), CUVS_SUCCESS);
   expect_decoded(original, 10);
-  EXPECT_EQ(cuvsScalarQuantizerSetBounds(this->quantizer, 5, 1), CUVS_ERROR);
-  ASSERT_EQ(cuvsScalarQuantizerSetBounds(this->quantizer, 1, 5), CUVS_SUCCESS);
+  EXPECT_EQ(cuvsScalarQuantizerSetGlobalBounds(this->quantizer, 5, 1), CUVS_ERROR);
+  ASSERT_EQ(cuvsScalarQuantizerSetGlobalBounds(this->quantizer, 1, 5), CUVS_SUCCESS);
   this->expect_global_bounds(1, 5);
   ASSERT_EQ(cuvsScalarQuantizerInverseTransform(this->res, this->quantizer, &this->host_encoded, &this->host), CUVS_SUCCESS);
   expect_decoded({1.f, 1.f, 1.f, 5.f, 5.f, 5.f}, 6);

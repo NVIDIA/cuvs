@@ -37,7 +37,7 @@ struct sq_spec {
   using math_type = MathT;
 
   using quantizer_type = cuvs::preprocessing::quantize::scalar::quantizer;
-  using error_type     = double;
+  using error_type     = cuvs::preprocessing::quantize::scalar::reconstruction_error_t<MathT>;
 
   /**
    * Borrowed quantizer parameters and the error bound of the dataset's codes.
@@ -47,8 +47,8 @@ struct sq_spec {
   struct manifest_view : QuantizerViewT {
     /**
      * Upper bound on the L2 error between a dataset row and its int8 encode/decode result.
-     * Infinity when it was not measured or when the error is not finite. Modifying the codes or
-     * the quantizer parameters invalidates a measured bound.
+     * Infinity when the error was not measured, is nonfinite, or exceeds the error type's range.
+     * Modifying the codes or the quantizer parameters invalidates a measured bound.
      */
     error_type max_error = std::numeric_limits<error_type>::infinity();
 
@@ -157,7 +157,7 @@ inline device_sq_dataset<T, int64_t, T> make_sq_dataset(
   auto quantizer    = train(res, params, dataset);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));
   transform(res, quantizer.view(), dataset, codes.view());
-  auto error = std::numeric_limits<double>::infinity();
+  auto error = std::numeric_limits<reconstruction_error_t<T>>::infinity();
   // Qualified: the parameter hides the function of the same name.
   if (compute_max_error) { error = scalar::compute_max_error(res, quantizer.view(), dataset); }
   typename result_type::manifest_type manifest{std::move(quantizer), error};

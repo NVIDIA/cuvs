@@ -33,7 +33,7 @@ cdef extern from "cuvs/preprocessing/quantize/scalar.h" nogil:
     cuvsError_t cuvsScalarQuantizerDestroy(
         cuvsScalarQuantizer_t quantizer)
 
-    cuvsError_t cuvsScalarQuantizerGetBounds(
+    cuvsError_t cuvsScalarQuantizerGetGlobalBounds(
         cuvsScalarQuantizer_t quantizer, double* min, double* max)
 
     cuvsError_t cuvsScalarQuantizerTrain(cuvsResources_t res,

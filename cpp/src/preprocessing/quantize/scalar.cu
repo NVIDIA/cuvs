@@ -37,86 +37,86 @@ quantizer::quantizer(raft::resources const& res,
   value = detail::checked_bounds(res, std::move(minima), width);
 }
 
-#define CUVS_INST_QUANTIZATION(T, QuantI)                                                   \
-  auto train(raft::resources const& res,                                                    \
-             const params params,                                                           \
-             raft::device_matrix_view<const T, int64_t> dataset) -> quantizer               \
-  {                                                                                         \
-    return detail::train<T>(res, params, dataset);                                          \
-  }                                                                                         \
-  auto train(raft::resources const& res,                                                    \
-             const params params,                                                           \
-             raft::host_matrix_view<const T, int64_t> dataset) -> quantizer                 \
-  {                                                                                         \
-    return detail::train<T>(res, params, dataset);                                          \
-  }                                                                                         \
-  double compute_max_error(raft::resources const& res,                                      \
-                           quantizer_view<const double> quantizer,                          \
-                           raft::device_matrix_view<const T, int64_t> dataset)              \
-  {                                                                                         \
-    return detail::max_error<T, QuantI>(res, quantizer, dataset, 0);                        \
-  }                                                                                         \
-  double compute_max_error(raft::resources const& res,                                      \
-                           quantizer_view<const double> quantizer,                          \
-                           raft::host_matrix_view<const T, int64_t> dataset,                \
-                           int64_t device_buffer_samples)                                   \
-  {                                                                                         \
-    return detail::max_error<T, QuantI>(res, quantizer, dataset, device_buffer_samples);    \
-  }                                                                                         \
-  void transform(raft::resources const& res,                                                \
-                 quantizer_view<const double> quantizer,                                    \
-                 raft::device_matrix_view<const T, int64_t> dataset,                        \
-                 raft::device_matrix_view<QuantI, int64_t> out)                             \
-  {                                                                                         \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                       \
-  }                                                                                         \
-  void transform(raft::resources const& res,                                                \
-                 quantizer_view<const double> quantizer,                                    \
-                 raft::device_matrix_view<const T, int64_t> dataset,                        \
-                 raft::device_matrix_view<QuantI, int64_t> out,                             \
-                 raft::device_vector_view<double, int64_t> row_errors)                      \
-  {                                                                                         \
-    detail::transform_with_errors<T, QuantI>(res, quantizer, dataset, out, row_errors);     \
-  }                                                                                         \
-  void transform(raft::resources const& res,                                                \
-                 quantizer_view<const double> quantizer,                                    \
-                 raft::host_matrix_view<const T, int64_t> dataset,                          \
-                 raft::host_matrix_view<QuantI, int64_t> out)                               \
-  {                                                                                         \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                       \
-  }                                                                                         \
-  void inverse_transform(raft::resources const& res,                                        \
-                         quantizer_view<const double> quantizer,                            \
-                         raft::device_matrix_view<const QuantI, int64_t> dataset,           \
-                         raft::device_matrix_view<T, int64_t> out)                          \
-  {                                                                                         \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                       \
-  }                                                                                         \
-  void inverse_transform(raft::resources const& res,                                        \
-                         quantizer_view<const double> quantizer,                            \
-                         raft::host_matrix_view<const QuantI, int64_t> dataset,             \
-                         raft::host_matrix_view<T, int64_t> out)                            \
-  {                                                                                         \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                       \
-  }                                                                                         \
-  auto make_sq_dataset(raft::resources const& res,                                          \
-                       params params,                                                       \
-                       raft::host_matrix_view<const T, int64_t> dataset,                    \
-                       bool compute_max_error) -> device_sq_dataset<T, int64_t, T>          \
-  {                                                                                         \
-    using result_type = device_sq_dataset<T, int64_t, T>;                                   \
-    auto codes =                                                                            \
-      raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1)); \
-    auto quantizer = detail::train<T>(res, params, dataset);                                \
-    /* The encoding pass also measures the error when requested. */                         \
-    auto error = detail::max_error<T, QuantI>(res,                                          \
-                                              quantizer.view(),                             \
-                                              dataset,                                      \
-                                              params.device_buffer_samples,                 \
-                                              compute_max_error,                            \
-                                              codes.view());                                \
-    return result_type{std::move(codes),                                                    \
-                       typename result_type::manifest_type{std::move(quantizer), error}};   \
+#define CUVS_INST_QUANTIZATION(T, QuantI)                                                         \
+  auto train(raft::resources const& res,                                                          \
+             const params params,                                                                 \
+             raft::device_matrix_view<const T, int64_t> dataset) -> quantizer                     \
+  {                                                                                               \
+    return detail::train<T>(res, params, dataset);                                                \
+  }                                                                                               \
+  auto train(raft::resources const& res,                                                          \
+             const params params,                                                                 \
+             raft::host_matrix_view<const T, int64_t> dataset) -> quantizer                       \
+  {                                                                                               \
+    return detail::train<T>(res, params, dataset);                                                \
+  }                                                                                               \
+  reconstruction_error_t<T> compute_max_error(raft::resources const& res,                         \
+                                              quantizer_view<const double> quantizer,             \
+                                              raft::device_matrix_view<const T, int64_t> dataset) \
+  {                                                                                               \
+    return detail::max_error<T, QuantI>(res, quantizer, dataset, 0);                              \
+  }                                                                                               \
+  reconstruction_error_t<T> compute_max_error(raft::resources const& res,                         \
+                                              quantizer_view<const double> quantizer,             \
+                                              raft::host_matrix_view<const T, int64_t> dataset,   \
+                                              int64_t device_buffer_samples)                      \
+  {                                                                                               \
+    return detail::max_error<T, QuantI>(res, quantizer, dataset, device_buffer_samples);          \
+  }                                                                                               \
+  void transform(raft::resources const& res,                                                      \
+                 quantizer_view<const double> quantizer,                                          \
+                 raft::device_matrix_view<const T, int64_t> dataset,                              \
+                 raft::device_matrix_view<QuantI, int64_t> out)                                   \
+  {                                                                                               \
+    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+  }                                                                                               \
+  void transform(raft::resources const& res,                                                      \
+                 quantizer_view<const double> quantizer,                                          \
+                 raft::device_matrix_view<const T, int64_t> dataset,                              \
+                 raft::device_matrix_view<QuantI, int64_t> out,                                   \
+                 raft::device_vector_view<reconstruction_error_t<T>, int64_t> row_errors)         \
+  {                                                                                               \
+    detail::transform_with_errors<T, QuantI>(res, quantizer, dataset, out, row_errors);           \
+  }                                                                                               \
+  void transform(raft::resources const& res,                                                      \
+                 quantizer_view<const double> quantizer,                                          \
+                 raft::host_matrix_view<const T, int64_t> dataset,                                \
+                 raft::host_matrix_view<QuantI, int64_t> out)                                     \
+  {                                                                                               \
+    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+  }                                                                                               \
+  void inverse_transform(raft::resources const& res,                                              \
+                         quantizer_view<const double> quantizer,                                  \
+                         raft::device_matrix_view<const QuantI, int64_t> dataset,                 \
+                         raft::device_matrix_view<T, int64_t> out)                                \
+  {                                                                                               \
+    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+  }                                                                                               \
+  void inverse_transform(raft::resources const& res,                                              \
+                         quantizer_view<const double> quantizer,                                  \
+                         raft::host_matrix_view<const QuantI, int64_t> dataset,                   \
+                         raft::host_matrix_view<T, int64_t> out)                                  \
+  {                                                                                               \
+    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+  }                                                                                               \
+  auto make_sq_dataset(raft::resources const& res,                                                \
+                       params params,                                                             \
+                       raft::host_matrix_view<const T, int64_t> dataset,                          \
+                       bool compute_max_error) -> device_sq_dataset<T, int64_t, T>                \
+  {                                                                                               \
+    using result_type = device_sq_dataset<T, int64_t, T>;                                         \
+    auto codes =                                                                                  \
+      raft::make_device_matrix<int8_t, int64_t>(res, dataset.extent(0), dataset.extent(1));       \
+    auto quantizer = detail::train<T>(res, params, dataset);                                      \
+    /* The encoding pass also measures the error when requested. */                               \
+    auto error = detail::max_error<T, QuantI>(res,                                                \
+                                              quantizer.view(),                                   \
+                                              dataset,                                            \
+                                              params.device_buffer_samples,                       \
+                                              compute_max_error,                                  \
+                                              codes.view());                                      \
+    return result_type{std::move(codes),                                                          \
+                       typename result_type::manifest_type{std::move(quantizer), error}};         \
   }
 
 CUVS_INST_QUANTIZATION(double, int8_t);

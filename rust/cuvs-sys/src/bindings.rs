@@ -3061,7 +3061,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    pub fn cuvsScalarQuantizerGetBounds(
+    pub fn cuvsScalarQuantizerGetGlobalBounds(
         quantizer: cuvsScalarQuantizer_t,
         min: *mut f64,
         max: *mut f64,
@@ -3069,7 +3069,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    pub fn cuvsScalarQuantizerSetBounds(
+    pub fn cuvsScalarQuantizerSetGlobalBounds(
         quantizer: cuvsScalarQuantizer_t,
         min: f64,
         max: f64,

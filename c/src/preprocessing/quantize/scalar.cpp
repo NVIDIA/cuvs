@@ -166,7 +166,7 @@ extern "C" cuvsError_t cuvsScalarQuantizerDestroy(cuvsScalarQuantizer_t quantize
   });
 }
 
-extern "C" cuvsError_t cuvsScalarQuantizerGetBounds(cuvsScalarQuantizer_t quantizer,
+extern "C" cuvsError_t cuvsScalarQuantizerGetGlobalBounds(cuvsScalarQuantizer_t quantizer,
                                                     double* min,
                                                     double* max)
 {
@@ -180,7 +180,7 @@ extern "C" cuvsError_t cuvsScalarQuantizerGetBounds(cuvsScalarQuantizer_t quanti
   });
 }
 
-extern "C" cuvsError_t cuvsScalarQuantizerSetBounds(cuvsScalarQuantizer_t quantizer,
+extern "C" cuvsError_t cuvsScalarQuantizerSetGlobalBounds(cuvsScalarQuantizer_t quantizer,
                                                     double min,
                                                     double max)
 {
