@@ -386,3 +386,116 @@ float metric_arg = 2.0f);
 **Returns**
 
 `void`
+
+## Row-wise Distances API
+
+<a id="distance-bitmaskview"></a>
+### distance::BitmaskView
+
+Read-only view of a packed validity mask in device memory.
+
+```cpp
+struct BitmaskView {
+  raft::device_vector_view<const std::uint32_t, std::int64_t> words;
+  std::int64_t bit_offset;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `words` | `raft::device_vector_view<const std::uint32_t, std::int64_t>` | Packed words, with the least significant bit first. |
+| `bit_offset` | `std::int64_t` | Index of the first logical bit in words. |
+
+<a id="distance-inputvalidity"></a>
+### distance::InputValidity
+
+Optional validity masks for a contiguous row-major input.
+
+```cpp
+struct InputValidity {
+  std::optional<BitmaskView> rows;
+  std::optional<BitmaskView> elements;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `rows` | [`std::optional<BitmaskView>`](/api-reference/cpp-api-distance-distance#distance-bitmaskview) | One bit per row. |
+| `elements` | [`std::optional<BitmaskView>`](/api-reference/cpp-api-distance-distance#distance-bitmaskview) | One bit per element, in row-major order. |
+
+<a id="distance-rowwise-distance"></a>
+### distance::rowwise_distance
+
+Compute one score per pair of corresponding rows.
+
+```cpp
+void rowwise_distance(
+raft::resources const& handle,
+raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> x,
+raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> y,
+raft::device_vector_view<float, std::int64_t> out,
+DistanceType metric);
+```
+
+Inputs are contiguous row-major FP32 matrices with the same number of columns. With equal row counts, score i compares row i of x with row i of y. Either input can have one row, which is paired with every row of the other input. A singleton paired with a zero-row input produces zero scores.
+
+Supported metrics are DistanceType::InnerProduct, DistanceType::L2Unexpanded (squared L2), and DistanceType::CosineExpanded (1 minus cosine similarity). Subtracting the stored FP32 cosine distance from 1 gives an approximate similarity. Very small similarities can round to zero in this conversion. An empty vector (zero columns) yields NaN. Cosine distance also yields NaN when either norm is zero. NaN elements propagate through the calculation.
+
+The score buffer must be disjoint from the inputs. Work is enqueued on the stream in `handle`. The caller keeps the buffers alive until the work on that stream completes.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | RAFT resources. |
+| `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Left-hand input matrix. |
+| `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Right-hand input matrix. |
+| `out` | out | `raft::device_vector_view<float, std::int64_t>` | One score per row after broadcasting. |
+| `metric` | in | [`DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric to evaluate. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `distance::rowwise_distance`
+
+Compute row-wise scores and an output validity mask.
+
+```cpp
+void rowwise_distance(
+raft::resources const& handle,
+raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> x,
+raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> y,
+raft::device_vector_view<float, std::int64_t> out,
+DistanceType metric,
+InputValidity x_validity,
+InputValidity y_validity,
+raft::device_vector_view<std::uint32_t, std::int64_t> out_validity);
+```
+
+Shapes, broadcasting and numeric results follow the overload above. Each omitted input mask represents an all-valid mask. A score is valid only if both rows and all their elements are valid. Invalid score slots are left untouched. A NaN score can be valid.
+
+All masks use 32-bit words with 1 meaning valid. A row mask has one bit per input row. In an input with D columns, feature j of row i uses element bit i * D + j. Each supplied mask starts at its bit_offset and its word buffer must cover that offset and all the mask entries. Broadcast inputs use their original masks for every comparison.
+
+The output mask starts at bit 0 and requires ceil(out.size() / 32) words. Unused bits in its last word are set to 0. Its buffer must be disjoint from the other buffers and stay alive until the work on the stream completes.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | RAFT resources. |
+| `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Left-hand input matrix. |
+| `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Right-hand input matrix. |
+| `out` | out | `raft::device_vector_view<float, std::int64_t>` | One score per row after broadcasting. |
+| `metric` | in | [`DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric to evaluate. |
+| `x_validity` | in | [`InputValidity`](/api-reference/cpp-api-distance-distance#distance-inputvalidity) | Row and element masks for x. |
+| `y_validity` | in | [`InputValidity`](/api-reference/cpp-api-distance-distance#distance-inputvalidity) | Row and element masks for y. |
+| `out_validity` | out | `raft::device_vector_view<std::uint32_t, std::int64_t>` | Packed mask with one bit per score. |
+
+**Returns**
+
+`void`

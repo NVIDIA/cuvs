@@ -1483,6 +1483,7 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/top_1_nn.cu
     src/distance/kde.cu
     src/distance/pairwise_distance.cu
+    src/distance/rowwise_distance.cu
     src/distance/sparse_distance.cu
     src/neighbors/all_neighbors/all_neighbors.cu
     src/neighbors/ball_cover.cu
