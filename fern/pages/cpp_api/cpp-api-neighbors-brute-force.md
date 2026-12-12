@@ -502,6 +502,56 @@ Usage example:
 
 [`cuvs::neighbors::brute_force::index<half, float>`](/api-reference/cpp-api-neighbors-brute-force#neighbors-brute-force-index)
 
+**Additional overload:** `neighbors::brute_force::build`
+
+Build the index from an int8 dataset for efficient search.
+
+```cpp
+auto build(raft::resources const& handle,
+const cuvs::neighbors::brute_force::index_params& index_params,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
+-> cuvs::neighbors::brute_force::index<int8_t, float>;
+```
+
+The index is searched with int8 queries. Distances are computed on the int8 values with one cuBLAS GEMM per tile, so only the L2, inner product and cosine metrics are supported. The dataset and queries must be row-major with a dimension divisible by 4, and filtered search is not available.
+
+Usage example:
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` |  |
+| `index_params` | in | `const cuvs::neighbors::brute_force::index_params&` | parameters such as the distance metric to use |
+| `dataset` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | a device pointer to a row-major matrix [n_rows, dim] |
+
+**Returns**
+
+[`cuvs::neighbors::brute_force::index<int8_t, float>`](/api-reference/cpp-api-neighbors-brute-force#neighbors-brute-force-index)
+
+**Additional overload:** `neighbors::brute_force::build`
+
+Build the index from an int8 dataset for efficient search.
+
+```cpp
+auto build(raft::resources const& handle,
+const cuvs::neighbors::brute_force::index_params& index_params,
+raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
+-> cuvs::neighbors::brute_force::index<int8_t, float>;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` |  |
+| `index_params` | in | `const cuvs::neighbors::brute_force::index_params&` | parameters such as the distance metric to use |
+| `dataset` | in | `raft::host_matrix_view<const int8_t, int64_t, raft::row_major>` | a host pointer to a row-major matrix [n_rows, dim] |
+
+**Returns**
+
+[`cuvs::neighbors::brute_force::index<int8_t, float>`](/api-reference/cpp-api-neighbors-brute-force#neighbors-brute-force-index)
+
 ## Sparse Brute Force index
 
 <a id="neighbors-brute-force-sparse-index"></a>

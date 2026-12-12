@@ -337,6 +337,150 @@ TEST(BruteForceSmallIndex, PadsMissingNeighbors)
                               stream.get()));
 }
 
+// int8 inputs are searched with one cuBLAS GEMM per tile; compare against exact host distances.
+TEST(BruteForceInt8, MatchesHostDistances)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  struct shape {
+    int64_t n_database, n_queries, dim, k;
+  };
+  for (auto const& [n_database, n_queries, dim, k] :
+       {shape{5000, 100, 64, 10}, shape{4999, 37, 36, 65}}) {
+    std::vector<int8_t> h_database(n_database * dim);
+    std::vector<int8_t> h_queries(n_queries * dim);
+    // A fixed linear congruential sequence covering the whole int8 range.
+    uint32_t state = 12345;
+    auto next      = [&state]() {
+      state = state * 1664525u + 1013904223u;
+      return static_cast<int8_t>(state >> 24);
+    };
+    std::ranges::generate(h_database, next);
+    std::ranges::generate(h_queries, next);
+
+    auto database = raft::make_device_matrix<int8_t, int64_t>(handle, n_database, dim);
+    auto queries  = raft::make_device_matrix<int8_t, int64_t>(handle, n_queries, dim);
+    raft::update_device(database.data_handle(), h_database.data(), h_database.size(), stream);
+    raft::update_device(queries.data_handle(), h_queries.data(), h_queries.size(), stream);
+
+    for (auto metric : {cuvs::distance::DistanceType::L2Expanded,
+                        cuvs::distance::DistanceType::L2SqrtExpanded,
+                        cuvs::distance::DistanceType::L2Unexpanded,
+                        cuvs::distance::DistanceType::L2SqrtUnexpanded,
+                        cuvs::distance::DistanceType::InnerProduct,
+                        cuvs::distance::DistanceType::CosineExpanded}) {
+      index_params index_params;
+      index_params.metric = metric;
+      auto index          = build(handle, index_params, raft::make_const_mdspan(database.view()));
+
+      auto neighbors = raft::make_device_matrix<int64_t, int64_t>(handle, n_queries, k);
+      auto distances = raft::make_device_matrix<float, int64_t>(handle, n_queries, k);
+      search(handle,
+             search_params{},
+             index,
+             raft::make_const_mdspan(queries.view()),
+             neighbors.view(),
+             distances.view());
+
+      std::vector<int64_t> h_neighbors(n_queries * k);
+      std::vector<float> h_distances(n_queries * k);
+      raft::update_host(h_neighbors.data(), neighbors.data_handle(), h_neighbors.size(), stream);
+      raft::update_host(h_distances.data(), distances.data_handle(), h_distances.size(), stream);
+      raft::resource::sync_stream(handle, stream);
+
+      bool const select_min = cuvs::distance::is_min_close(metric);
+      std::vector<double> all(n_database);
+      for (int64_t q = 0; q < n_queries; ++q) {
+        for (int64_t i = 0; i < n_database; ++i) {
+          int64_t dot = 0, q_sq = 0, x_sq = 0;
+          for (int64_t l = 0; l < dim; ++l) {
+            int64_t const a = h_queries[q * dim + l];
+            int64_t const b = h_database[i * dim + l];
+            dot += a * b;
+            q_sq += a * a;
+            x_sq += b * b;
+          }
+          if (metric == cuvs::distance::DistanceType::InnerProduct) {
+            all[i] = static_cast<double>(dot);
+          } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+            all[i] = 1.0 - dot / (std::sqrt(static_cast<double>(q_sq)) *
+                                  std::sqrt(static_cast<double>(x_sq)));
+          } else {
+            auto const sq        = static_cast<double>(q_sq + x_sq - 2 * dot);
+            bool const take_sqrt = metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                                   metric == cuvs::distance::DistanceType::L2SqrtUnexpanded;
+            all[i] = take_sqrt ? std::sqrt(sq) : sq;
+          }
+        }
+        auto expected = all;
+        std::ranges::sort(expected, [select_min](double lhs, double rhs) -> bool {
+          return select_min ? lhs < rhs : lhs > rhs;
+        });
+        for (int64_t i = 0; i < k; ++i) {
+          auto const got = static_cast<double>(h_distances[q * k + i]);
+          // The k nearest distances, in order, and each neighbor is at the distance reported.
+          ASSERT_NEAR(got, expected[i], 1e-5 * std::max(1.0, std::abs(expected[i])))
+            << "metric " << cuvs::neighbors::print_metric{metric} << " query " << q << " rank "
+            << i;
+          auto const neighbor = h_neighbors[q * k + i];
+          ASSERT_GE(neighbor, 0);
+          ASSERT_LT(neighbor, n_database);
+          ASSERT_NEAR(got, all[neighbor], 1e-5 * std::max(1.0, std::abs(got)));
+        }
+      }
+    }
+  }
+}
+
+// Squared L2 of int8 rows is combined in integers, so distances that differ by one stay distinct
+// even when the norms are near 2^24.
+TEST(BruteForceInt8, KeepsCloseDistancesDistinct)
+{
+  raft::resources handle;
+  auto stream                  = raft::resource::get_cuda_stream(handle);
+  constexpr int64_t n_database = 4;
+  constexpr int64_t dim        = 1024;
+  constexpr int64_t k          = 4;
+
+  // Row i differs from the all-127 query in i components by one, so its distance is i.
+  std::vector<int8_t> h_database(n_database * dim, int8_t{127});
+  std::vector<int8_t> h_query(dim, int8_t{127});
+  std::vector<int64_t> expected_neighbors{3, 2, 0, 1};
+  for (int64_t i = 0; i < n_database; ++i) {
+    for (int64_t l = 0; l < expected_neighbors[i]; ++l) {
+      h_database[i * dim + l] = 126;
+    }
+  }
+  std::vector<int64_t> order{2, 3, 1, 0};
+  std::vector<float> expected_distances{0.0f, 1.0f, 2.0f, 3.0f};
+
+  auto database = raft::make_device_matrix<int8_t, int64_t>(handle, n_database, dim);
+  auto query    = raft::make_device_matrix<int8_t, int64_t>(handle, 1, dim);
+  raft::update_device(database.data_handle(), h_database.data(), h_database.size(), stream);
+  raft::update_device(query.data_handle(), h_query.data(), h_query.size(), stream);
+
+  index_params index_params;
+  index_params.metric = cuvs::distance::DistanceType::L2Expanded;
+  auto index          = build(handle, index_params, raft::make_const_mdspan(database.view()));
+  auto neighbors      = raft::make_device_matrix<int64_t, int64_t>(handle, 1, k);
+  auto distances      = raft::make_device_matrix<float, int64_t>(handle, 1, k);
+  search(handle,
+         search_params{},
+         index,
+         raft::make_const_mdspan(query.view()),
+         neighbors.view(),
+         distances.view());
+
+  ASSERT_TRUE(devArrMatchHost(
+    order.data(), neighbors.data_handle(), order.size(), Compare<int64_t>(), stream.get()));
+  ASSERT_TRUE(devArrMatchHost(expected_distances.data(),
+                              distances.data_handle(),
+                              expected_distances.size(),
+                              Compare<float>(),
+                              stream.get()));
+}
+
 // Also test with larger random inputs, including col-major inputs
 struct RandomKNNInputs {
   int num_queries;
