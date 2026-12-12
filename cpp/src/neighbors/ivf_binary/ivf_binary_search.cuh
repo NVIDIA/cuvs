@@ -24,7 +24,7 @@
 #include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/util/pow2_utils.cuh>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <typeinfo>
@@ -51,7 +51,7 @@ void search_impl(raft::resources const& handle,
                  uint32_t max_samples,
                  int64_t* neighbors,
                  float* distances,
-                 rmm::device_async_resource_ref search_mr,
+                 cuda::mr::device_resource_ref search_mr,
                  IvfSampleFilterT sample_filter)
 {
   using IdxT                   = int64_t;
