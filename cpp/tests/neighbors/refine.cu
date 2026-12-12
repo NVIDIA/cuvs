@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace cuvs::neighbors {
@@ -86,8 +87,15 @@ class RefineTest : public ::testing::TestWithParam<RefineInputs<IdxT>> {
     // eval_neighbours compares distances only where an index differs from the reference. Check the
     // cosine distance at every position, so that right ids with wrong values fail too.
     if (data.p.metric == cuvs::distance::DistanceType::CosineExpanded) {
+      // naive_knn does not ask select_k for sorted output, so the order inside a reference row is
+      // not guaranteed, while refine returns its rows in ascending order. Compare with a sorted
+      // copy.
+      std::vector<DistanceT> expected(data.true_refined_distances_host);
+      for (int64_t row = 0; row < data.p.n_queries; row++) {
+        std::sort(expected.begin() + row * data.p.k, expected.begin() + (row + 1) * data.p.k);
+      }
       for (size_t i = 0; i < distances.size(); i++) {
-        ASSERT_NEAR(distances[i], data.true_refined_distances_host[i], 0.001) << "position " << i;
+        ASSERT_NEAR(distances[i], expected[i], 0.001) << "position " << i;
       }
     }
   }
