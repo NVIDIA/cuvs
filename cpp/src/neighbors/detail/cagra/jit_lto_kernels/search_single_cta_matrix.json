@@ -1,10 +1,11 @@
 [
   {
+    "_tune": [{"tune": "sm70"}, {"tune": "sm100"}],
     "_data": [
-      {"data_type": "float", "data_abbrev": "f"},
-      {"data_type": "__half", "data_abbrev": "h"},
-      {"data_type": "uint8_t", "data_abbrev": "u8"},
-      {"data_type": "int8_t", "data_abbrev": "i8"}
+      {"data_type": "float", "data_abbrev": "f", "_early_exit": [{"early_exit": "false"}, {"early_exit": "true"}]},
+      {"data_type": "__half", "data_abbrev": "h", "early_exit": "false"},
+      {"data_type": "uint8_t", "data_abbrev": "u8", "early_exit": "false"},
+      {"data_type": "int8_t", "data_abbrev": "i8", "early_exit": "false"}
     ],
     "_source_index": [{"source_index_type": "uint32_t", "source_index_abbrev": "u32"}],
     "_index": [{"index_type": "uint32_t", "index_abbrev": "u32"}],

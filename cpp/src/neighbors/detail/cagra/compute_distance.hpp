@@ -201,6 +201,7 @@ struct dataset_descriptor_host {
   using dev_descriptor_t         = dataset_descriptor_base_t<DataT, IndexT, DistanceT>;
   uint32_t smem_ws_size_in_bytes = 0;
   uint32_t team_size             = 0;
+  uint32_t dim                   = 0;
 
   // JIT LTO metadata - stored when descriptor is created
   cuvs::distance::DistanceType metric               = cuvs::distance::DistanceType::L2Expanded;
@@ -274,6 +275,7 @@ struct dataset_descriptor_host {
     : value_{std::make_shared<state>(init, sizeof(DescriptorImpl))},
       smem_ws_size_in_bytes{dd_host.smem_ws_size_in_bytes()},
       team_size{dd_host.team_size()},
+      dim{dd_host.args.dim},
       metric{metric_val},
       dataset_block_dim{dataset_block_dim_val},
       is_vpq{is_vpq_val},

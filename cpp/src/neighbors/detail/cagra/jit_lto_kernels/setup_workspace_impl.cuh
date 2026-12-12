@@ -11,10 +11,35 @@
 #include "../compute_distance_vpq-impl.cuh"
 #include "../compute_distance_vpq.hpp"
 #include "../device_memory_ops.hpp"
+#include "search_single_cta_features.cuh"
 
+#include <cuda/ptx>
+
+#include <cstdint>
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail {
+
+/** Copy the descriptor into shared memory, pointing its workspace at `buf`. */
+template <typename DescriptorT>
+RAFT_DEVICE_INLINE_FUNCTION void copy_standard_descriptor(const DescriptorT* that,
+                                                          DescriptorT* r,
+                                                          const void* buf)
+{
+  using word_type           = uint32_t;
+  constexpr uint32_t kCount = sizeof(DescriptorT) / sizeof(word_type);
+  using blob_type           = word_type[kCount];
+  auto& src                 = reinterpret_cast<const blob_type&>(*that);
+  auto& dst                 = reinterpret_cast<blob_type&>(*r);
+  for (uint32_t i = threadIdx.x; i < kCount; i += blockDim.x) {
+    dst[i] = src[i];
+  }
+  const auto smem_ptr_offset =
+    reinterpret_cast<uint8_t*>(&(r->args.smem_ws_ptr)) - reinterpret_cast<uint8_t*>(r);
+  if (threadIdx.x == uint32_t(smem_ptr_offset / sizeof(word_type))) {
+    r->args.smem_ws_ptr = uint32_t(__cvta_generic_to_shared(buf));
+  }
+}
 
 template <typename DescriptorT>
 _RAFT_DEVICE __noinline__ auto setup_workspace_standard_impl(
@@ -26,24 +51,12 @@ _RAFT_DEVICE __noinline__ auto setup_workspace_standard_impl(
   using DATA_T                    = typename DescriptorT::DATA_T;
   using LOAD_T                    = typename DescriptorT::LOAD_T;
   using QUERY_T                   = typename DescriptorT::QUERY_T;
-  using word_type                 = uint32_t;
   constexpr auto kTeamSize        = DescriptorT::kTeamSize;
   constexpr auto kDatasetBlockDim = DescriptorT::kDatasetBlockDim;
   auto* r                         = reinterpret_cast<DescriptorT*>(smem_ptr);
   auto* buf                       = reinterpret_cast<QUERY_T*>(r + 1);
   if (r != that) {
-    constexpr uint32_t kCount = sizeof(DescriptorT) / sizeof(word_type);
-    using blob_type           = word_type[kCount];
-    auto& src                 = reinterpret_cast<const blob_type&>(*that);
-    auto& dst                 = reinterpret_cast<blob_type&>(*r);
-    for (uint32_t i = threadIdx.x; i < kCount; i += blockDim.x) {
-      dst[i] = src[i];
-    }
-    const auto smem_ptr_offset =
-      reinterpret_cast<uint8_t*>(&(r->args.smem_ws_ptr)) - reinterpret_cast<uint8_t*>(r);
-    if (threadIdx.x == uint32_t(smem_ptr_offset / sizeof(word_type))) {
-      r->args.smem_ws_ptr = uint32_t(__cvta_generic_to_shared(buf));
-    }
+    copy_standard_descriptor(that, r, buf);
     __syncthreads();
   }
 
@@ -59,6 +72,45 @@ _RAFT_DEVICE __noinline__ auto setup_workspace_standard_impl(
       buf[j] = 0;
     }
   }
+  return r;
+}
+
+/**
+ * Single-CTA, float query: one cp.async.bulk of the unswizzled query (the host checks 16 B rows).
+ * The mbarrier borrows the result buffer that follows the workspace and is invalidated on return.
+ */
+template <typename DescriptorT>
+_RAFT_DEVICE __noinline__ auto setup_workspace_standard_tma_impl(
+  const DescriptorT* that,
+  void* smem_ptr,
+  const typename DescriptorT::DATA_T* queries_ptr,
+  uint32_t query_id) -> const DescriptorT*
+{
+  using QUERY_T = typename DescriptorT::QUERY_T;
+  static_assert(std::is_same_v<typename DescriptorT::DATA_T, float> &&
+                std::is_same_v<QUERY_T, float>);
+  auto* r   = reinterpret_cast<DescriptorT*>(smem_ptr);
+  auto* buf = reinterpret_cast<QUERY_T*>(r + 1);
+  auto* bar = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(smem_ptr) +
+                                          that->smem_ws_size_in_bytes());
+  if (threadIdx.x == 0) {
+    const uint32_t bytes = that->args.dim * uint32_t(sizeof(QUERY_T));
+    cuda::ptx::mbarrier_init(bar, 1);
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+    cuda::ptx::cp_async_bulk(cuda::ptx::space_shared,
+                             cuda::ptx::space_global,
+                             buf,
+                             queries_ptr + static_cast<uint64_t>(that->args.dim) * query_id,
+                             bytes,
+                             bar);
+    cuda::ptx::mbarrier_arrive_expect_tx(
+      cuda::ptx::sem_release, cuda::ptx::scope_cta, cuda::ptx::space_shared, bar, bytes);
+  }
+  if (r != that) { copy_standard_descriptor(that, r, buf); }
+  __syncthreads();
+  while (!cuda::ptx::mbarrier_try_wait_parity(bar, 0)) {}
+  __syncthreads();
+  if (threadIdx.x == 0) { cuda::ptx::mbarrier_inval(bar); }
   return r;
 }
 
@@ -186,7 +238,8 @@ template <uint32_t TeamSize,
           typename IndexT,
           typename DistanceT,
           typename QueryT,
-          cuvs::neighbors::cagra::internal_dtype SmemDType>
+          cuvs::neighbors::cagra::internal_dtype SmemDType,
+          typename TuneTag = tag_tune_sm70>
 __device__ const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* setup_workspace_impl(
   const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* desc_ptr,
   void* smem,
@@ -198,7 +251,12 @@ __device__ const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* setup_work
       standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
     const desc_t* desc = static_cast<const desc_t*>(desc_ptr);
 
-    const desc_t* result = setup_workspace_standard_impl<desc_t>(desc, smem, queries, query_id);
+    const desc_t* result;
+    if constexpr (single_cta_features<TuneTag, DataT>::kQueryTma) {
+      result = setup_workspace_standard_tma_impl<desc_t>(desc, smem, queries, query_id);
+    } else {
+      result = setup_workspace_standard_impl<desc_t>(desc, smem, queries, query_id);
+    }
     return static_cast<const dataset_descriptor_base_t<DataT, IndexT, DistanceT>*>(result);
   } else if constexpr (PQ_BITS > 0 && PQ_LEN > 0 && std::is_same_v<CodebookT, half> &&
                        std::is_same_v<QueryT, half>) {

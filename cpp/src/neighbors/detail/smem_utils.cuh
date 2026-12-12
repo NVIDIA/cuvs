@@ -31,13 +31,13 @@ jit_kernel_smem_state<KernelT>& jit_kernel_smem_state_for() noexcept
 }
 
 /**
- * @brief (Thread-)Safely invoke a kernel with a maximum dynamic shared memory size.
+ * @brief (Thread-)Safely raise a kernel's maximum dynamic shared memory size to @p smem_size.
  *
  * Maintains a monotonically growing high-water mark for
  * `cudaFuncAttributeMaxDynamicSharedMemorySize`. When the kernel identity changes, the new kernel
  * is brought up to the current high-water mark; when @p smem_size exceeds the high-water mark, it
  * is grown for the current kernel. This guarantees every kernel's attribute is always >= @p
- * smem_size at the time of launch.
+ * smem_size afterwards.
  *
  * This is required because the sequence `cudaFuncSetAttribute` + kernel launch is not executed
  * atomically. Used this way, `cudaFuncAttributeMaxDynamicSharedMemorySize` can only grow and the
@@ -48,15 +48,11 @@ jit_kernel_smem_state<KernelT>& jit_kernel_smem_state_for() noexcept
  * last @p cuda_kernel handle (as opaque bits) alongside the smem high-water mark.
  *
  * @tparam KernelT Kernel function type from kernel_def.hpp (keys static state per signature).
- * @tparam KernelLauncherT Type of the launch callable (e.g. lambda calling launcher->dispatch).
- * @param smem_size Dynamic shared memory required for this launch.
- * @param launch Invoked after attributes are set; takes no arguments.
+ * @param smem_size Dynamic shared memory the kernel must accept.
  * @param cuda_kernel Handle passed to cudaFuncSetAttribute (e.g. launcher->get_kernel()).
  */
-template <typename KernelT, typename KernelLauncherT>
-void safely_launch_kernel_with_smem_size(std::uint32_t smem_size,
-                                         KernelLauncherT const& launch,
-                                         cudaKernel_t cuda_kernel)
+template <typename KernelT>
+void raise_max_dynamic_smem_size(std::uint32_t smem_size, cudaKernel_t cuda_kernel)
 {
   auto& st = jit_kernel_smem_state_for<KernelT>();
 
@@ -92,6 +88,25 @@ void safely_launch_kernel_with_smem_size(std::uint32_t smem_size,
       st.last_smem_size.store(cur_smem_size, std::memory_order_release);
     }
   }
+}
+
+/**
+ * @brief (Thread-)Safely invoke a kernel with a maximum dynamic shared memory size.
+ *
+ * See raise_max_dynamic_smem_size.
+ *
+ * @tparam KernelT Kernel function type from kernel_def.hpp (keys static state per signature).
+ * @tparam KernelLauncherT Type of the launch callable (e.g. lambda calling launcher->dispatch).
+ * @param smem_size Dynamic shared memory required for this launch.
+ * @param launch Invoked after attributes are set; takes no arguments.
+ * @param cuda_kernel Handle passed to cudaFuncSetAttribute (e.g. launcher->get_kernel()).
+ */
+template <typename KernelT, typename KernelLauncherT>
+void safely_launch_kernel_with_smem_size(std::uint32_t smem_size,
+                                         KernelLauncherT const& launch,
+                                         cudaKernel_t cuda_kernel)
+{
+  raise_max_dynamic_smem_size<KernelT>(smem_size, cuda_kernel);
   return launch();
 }
 

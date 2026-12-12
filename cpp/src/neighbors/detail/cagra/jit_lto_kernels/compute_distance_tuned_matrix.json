@@ -1,0 +1,14 @@
+[
+  {
+    "is_jaccard": "false",
+    "_data": [{"data_type": "float", "data_abbrev": "f", "query_type": "float", "query_abbrev": "f"}],
+    "_index": [{"index_type": "uint32_t", "index_abbrev": "u32"}],
+    "_distance": [{"distance_type": "float", "distance_abbrev": "f"}],
+    "team_size": ["8", "16", "32"],
+    "dataset_block_dim": ["128", "256", "512"],
+    "_pq": [{"pq_len": "0", "pq_bits": "0", "pq_prefix": "_standard", "pq_suffix": ""}],
+    "_codebook": [{"codebook_type": "void", "codebook_abbrev": "none"}],
+    "_smem": [{"smem_dtype": "cuvs::neighbors::cagra::internal_dtype::F16", "smem_abbrev": "f16"}],
+    "_tune": [{"tune": "sm90"}, {"tune": "sm100"}]
+  }
+]

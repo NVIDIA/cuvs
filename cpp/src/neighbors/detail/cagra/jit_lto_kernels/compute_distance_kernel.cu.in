@@ -19,6 +19,7 @@ using index_t    = @index_type@;
 using distance_t = @distance_type@;
 using query_t    = @query_type@;
 using codebook_t = @codebook_type@;
+using tune_t     = cuvs::neighbors::cagra::detail::tag_tune_@tune@;
 
 }  // namespace
 
@@ -50,10 +51,56 @@ __device__ distance_t compute_distance<data_t, index_t, distance_t>(const args_t
                                                           index_t,
                                                           distance_t,
                                                           query_t,
-                                                          k_smem_dtype>(args, dataset_index)
+                                                          k_smem_dtype,
+                                                          tune_t>(args, dataset_index)
                                   : distance_t{};
     return device::team_sum(per_thread, team_size_bits);
   }
+}
+
+template <>
+__device__ distance_t compute_distance_early_exit<data_t, index_t, distance_t>(
+  const args_t args,
+  index_t dataset_index,
+  bool valid,
+  uint32_t team_size_bits,
+  distance_t threshold)
+{
+  if constexpr (k_is_jaccard) {
+    return compute_distance<data_t, index_t, distance_t>(
+      args, dataset_index, valid, team_size_bits);
+  } else {
+    const auto per_thread = valid ? compute_distance_early_exit_impl<k_team_size,
+                                                                     k_dataset_block_dim,
+                                                                     k_pq_bits,
+                                                                     k_pq_len,
+                                                                     codebook_t,
+                                                                     data_t,
+                                                                     index_t,
+                                                                     distance_t,
+                                                                     query_t,
+                                                                     k_smem_dtype,
+                                                                     tune_t>(
+                                      args, dataset_index, threshold)
+                                  : distance_t{};
+    return device::team_sum(per_thread, team_size_bits);
+  }
+}
+
+template <>
+__device__ void prefetch_dataset_row<data_t, index_t, distance_t>(const args_t args,
+                                                                  index_t dataset_index)
+{
+  prefetch_dataset_row_impl<k_team_size,
+                            k_dataset_block_dim,
+                            k_pq_bits,
+                            k_pq_len,
+                            codebook_t,
+                            data_t,
+                            index_t,
+                            distance_t,
+                            query_t,
+                            tune_t>(args, dataset_index);
 }
 
 }  // namespace cuvs::neighbors::cagra::detail
