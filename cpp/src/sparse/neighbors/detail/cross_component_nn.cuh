@@ -202,7 +202,7 @@ struct TupleComp {
     if (cuda::std::get<1>(t1) < cuda::std::get<1>(t2)) return true;
     if (cuda::std::get<1>(t1) > cuda::std::get<1>(t2)) return false;
 
-    // then sort by value in descending order
+    // then sort by value in ascending order
     return cuda::std::get<2>(t1).value < cuda::std::get<2>(t2).value;
   }
 };
@@ -497,7 +497,7 @@ void min_components_by_color(raft::sparse::COO<value_t, value_idx>& coo,
 {
   /**
    * Arrays should be ordered by: colors_indptr->colors_n->kvp.value
-   * so the last element of each column in the input CSR should be
+   * so the first element of each (color, neighbor color) group is
    * the min.
    */
   min_components_by_color_kernel<<<raft::ceildiv(nnz, (size_t)256), 256, 0, stream>>>(
@@ -617,8 +617,14 @@ void cross_component_nn(
   raft::sparse::COO<value_t, value_idx, nnz_t> min_edges(stream.get());
   min_edges.allocate(size, n_rows, n_rows, true, stream.get());
 
-  min_components_by_color(
-    min_edges, out_index.data(), src_indices.data(), temp_inds_dists.data(), n_rows, stream.get());
+  // out_index is the exclusive scan of the "differs from the previous row" mask, so row i belongs
+  // to group out_index[i + 1]. Without the offset each group after the first is read one row late.
+  min_components_by_color(min_edges,
+                          out_index.data() + 1,
+                          src_indices.data(),
+                          temp_inds_dists.data(),
+                          n_rows,
+                          stream.get());
 
   /**
    * Symmetrize resulting edge list
