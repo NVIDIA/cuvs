@@ -6,6 +6,65 @@ slug: api-reference/cpp-api-neighbors-ivf-flat
 
 _Source header: `cuvs/neighbors/ivf_flat.hpp`_
 
+## Types
+
+<a id="neighbors-ivf-flat-fast-top1-mode"></a>
+### neighbors::ivf_flat::fast_top1_mode
+
+Whether `search` uses the fast path for `k == 1`.
+
+The fast path groups the (query, list) pairs by list and scores each list against the queries that probe it with one fused tensor-core kernel. Larger query batches and larger numbers of lists favor it; for small batches the default path is faster.
+
+It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties it can differ from the default path's. The distance it returns is the winner's own, computed in fp32. The lists probed are the same as in the default path.
+
+For the L2 and cosine metrics the fast path needs the squared norm of every vector. The first call that uses it computes them with one pass over the index and the index keeps them (4 bytes per vector, not serialized) until its lists may change. Concurrent calls are safe. The scratch memory a call needs is bounded by the free workspace: large batches are processed in tiles.
+
+```cpp
+enum class fast_top1_mode {
+  OFF = 0,
+  ON = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `OFF` | `0` |
+| `ON` | `1` |
+
+<a id="neighbors-ivf-flat-experimental-udf-point"></a>
+### neighbors::ivf_flat::experimental::udf::point
+
+Wrapper for vector elements that provides both packed and unpacked access.
+
+For float: trivial wrapper around scalar values For int8/uint8 with Veclen &gt; 1: wraps packed bytes in a 32-bit word
+
+```cpp
+template <typename T, typename AccT, int Veclen>
+struct point {
+  static constexpr int veclen;
+  storage_type data_;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `veclen` | `static constexpr int` |  |
+| `data_` | `storage_type` |  |
+
+<a id="neighbors-ivf-flat-experimental-udf-metric-interface"></a>
+### neighbors::ivf_flat::experimental::udf::metric_interface
+
+Base interface for custom distance metrics.
+
+```cpp
+template <typename T, typename AccT, int Veclen = 1>
+struct metric_interface;
+```
+
 ## IVF-Flat index search parameters
 
 <a id="neighbors-ivf-flat-search-params"></a>
@@ -17,6 +76,7 @@ IVF-Flat index search parameters
 struct search_params : cuvs::neighbors::search_params {
   uint32_t n_probes;
   std::optional<std::string> metric_udf;
+  fast_top1_mode fast_top1;
 };
 ```
 
@@ -26,6 +86,7 @@ struct search_params : cuvs::neighbors::search_params {
 | --- | --- | --- |
 | `n_probes` | `uint32_t` | The number of clusters to search. |
 | `metric_udf` | `std::optional<std::string>` | Custom metric UDF code. |
+| `fast_top1` | [`fast_top1_mode`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-fast-top1-mode) | Fast path for `k == 1` (see `fast_top1_mode`). A per-call<br />option: it is not stored in the index and does not affect build or extend. |
 
 <a id="neighbors-ivf-flat-list-spec-make-list-extents"></a>
 ### neighbors::ivf_flat::list_spec::make_list_extents
@@ -298,11 +359,13 @@ bool conservative_memory_allocation() const noexcept;
 <a id="neighbors-ivf-flat-index-lists"></a>
 ### neighbors::ivf_flat::index::lists
 
-Lists' data and indices.
+Lists' data and indices. The non-const overload also discards what the index derived from the
 
 ```cpp
 std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() noexcept;
 ```
+
+lists (such as the norms used by `fast_top1_mode::ON`), so call it before changing the lists, not once and then keep the reference across searches.
 
 **Returns**
 
@@ -2314,37 +2377,3 @@ Usage example:
 **Returns**
 
 `void`
-
-## Types
-
-<a id="neighbors-ivf-flat-experimental-udf-point"></a>
-### neighbors::ivf_flat::experimental::udf::point
-
-Wrapper for vector elements that provides both packed and unpacked access.
-
-For float: trivial wrapper around scalar values For int8/uint8 with Veclen &gt; 1: wraps packed bytes in a 32-bit word
-
-```cpp
-template <typename T, typename AccT, int Veclen>
-struct point {
-  static constexpr int veclen;
-  storage_type data_;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `veclen` | `static constexpr int` |  |
-| `data_` | `storage_type` |  |
-
-<a id="neighbors-ivf-flat-experimental-udf-metric-interface"></a>
-### neighbors::ivf_flat::experimental::udf::metric_interface
-
-Base interface for custom distance metrics.
-
-```cpp
-template <typename T, typename AccT, int Veclen = 1>
-struct metric_interface;
-```

@@ -191,6 +191,13 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_IVF_FLAT_ASSIGN_TEST
+  PATH neighbors/ivf_flat_assign.cu neighbors/ivf_flat_fast_top1.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
   PATH neighbors/ann_ivf_binary.cu
   GPUS 1
