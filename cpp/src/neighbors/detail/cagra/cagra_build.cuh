@@ -42,7 +42,7 @@
 // TODO: This shouldn't be calling spatial/knn APIs
 #include "../ann_utils.cuh"
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <array>
@@ -267,7 +267,7 @@ void build_knn_graph(
   }
 
   // If the workspace is smaller than desired, put the I/O buffers into the large workspace.
-  rmm::device_async_resource_ref workspace_mr =
+  cuda::mr::device_resource_ref workspace_mr =
     use_large_workspace ? raft::resource::get_large_workspace_resource_ref(res)
                         : raft::resource::get_workspace_resource_ref(res);
 
@@ -621,8 +621,8 @@ void reconstruct_vpq_queries(raft::resources const& res,
 // Query source:
 //   - omitted VPQ arguments: queries are read directly from `dev_query_view`
 //     (uncompressed build; the view is a slice of the resident padded device dataset, including
-//     CAGRA row padding). `cagra::detail::search_main` accepts that padded row width so search
-//     does not depad/re-pad the chunk.
+//     CAGRA row padding). `cagra::detail::search_main` accepts that padded row width and packs
+//     each search batch into a dense workspace buffer before the batched search.
 //   - VPQ arguments present: `dev_query_view` is ignored and each chunk of queries is reconstructed
 //     on the fly from the VPQ codes into `reconstructed_batch_queries` with CAGRA row padding,
 //     so we never materialize the whole (up to N x stride) reconstructed dataset.

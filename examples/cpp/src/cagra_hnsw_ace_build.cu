@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,6 +16,8 @@
 #include <cuvs/util/host_memory.hpp>
 
 #include <rmm/mr/pool_memory_resource.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cstdio>
 #include <cstdlib>  // for exit
@@ -162,7 +164,7 @@ int main(int argc, char** argv)
   rmm::mr::pool_memory_resource pool_mr(
     rmm::mr::get_current_device_resource_ref(), kWorkspaceLimit, kWorkspaceLimit);
   raft::resource::set_workspace_resource(
-    res, raft::mr::device_resource{std::move(pool_mr)}, kWorkspaceLimit);
+    res, cuda::mr::any_device_resource{std::move(pool_mr)}, kWorkspaceLimit);
 
   raft::memory_tracking_resources tracked(res, args.stats_path, std::chrono::milliseconds(1));
 
