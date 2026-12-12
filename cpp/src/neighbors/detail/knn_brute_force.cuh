@@ -20,6 +20,7 @@
 #include <raft/core/copy.cuh>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/host_mdspan.hpp>
+#include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
@@ -51,12 +52,71 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <variant>
 
 namespace cuvs::neighbors::detail {
+
+/** raft::linalg::transpose, which has no int8 path: col-major int8 input is not supported. */
+template <typename T>
+void transpose_col_major(
+  const raft::resources& handle, T* in, T* out, int n_rows, int n_cols, cudaStream_t stream)
+{
+  if constexpr (std::is_same_v<T, int8_t>) {
+    RAFT_FAIL("int8 brute force does not support col-major input");
+  } else {
+    raft::linalg::transpose(handle, in, out, n_rows, n_cols, stream);
+  }
+}
+
+/**
+ * Inner products of one int8 tile with a single cuBLAS GEMM: out (m x n, row-major) holds the
+ * exact int32 products of the m query rows with the n index rows, converted to float in place.
+ */
+inline void int8_tile_inner_product(const raft::resources& handle,
+                                    const int8_t* queries,
+                                    size_t m,
+                                    const int8_t* index,
+                                    size_t n,
+                                    size_t d,
+                                    float* out)
+{
+  auto stream         = raft::resource::get_cuda_stream(handle);
+  auto* dots          = reinterpret_cast<int32_t*>(out);
+  int32_t const alpha = 1;
+  int32_t const beta  = 0;
+  auto cublas_h       = raft::resource::get_cublas_handle(handle);
+  RAFT_CUBLAS_TRY(cublasSetStream(cublas_h, stream.get()));
+  // Row-major (rows x d) is column-major (d x rows): index^T * queries is column-major (n x m),
+  // which is row-major (m x n).
+  RAFT_CUBLAS_TRY(cublasGemmEx(cublas_h,
+                               CUBLAS_OP_T,
+                               CUBLAS_OP_N,
+                               static_cast<int>(n),
+                               static_cast<int>(m),
+                               static_cast<int>(d),
+                               &alpha,
+                               index,
+                               CUDA_R_8I,
+                               static_cast<int>(d),
+                               queries,
+                               CUDA_R_8I,
+                               static_cast<int>(d),
+                               &beta,
+                               dots,
+                               CUDA_R_32I,
+                               static_cast<int>(n),
+                               CUBLAS_COMPUTE_32I,
+                               CUBLAS_GEMM_DEFAULT));
+  raft::linalg::map(
+    handle,
+    raft::make_device_vector_view<float, int64_t>(out, m * n),
+    [] __device__(int32_t dot) { return static_cast<float>(dot); },
+    raft::make_device_vector_view<const int32_t, int64_t>(dots, m * n));
+}
 
 /**
  * Calculates brute force knn, using a fixed memory budget
@@ -86,6 +146,23 @@ void tiled_brute_force_knn(const raft::resources& handle,
                            cuvs::neighbors::filtering::FilterType filter_type =
                              cuvs::neighbors::filtering::FilterType::Bitmap)
 {
+  if constexpr (std::is_same_v<ElementType, int8_t>) {
+    // int8 distances always come from the GEMM's inner products, so L2 is the expanded form.
+    if (metric == cuvs::distance::DistanceType::L2Unexpanded) {
+      metric = cuvs::distance::DistanceType::L2Expanded;
+    } else if (metric == cuvs::distance::DistanceType::L2SqrtUnexpanded) {
+      metric = cuvs::distance::DistanceType::L2SqrtExpanded;
+    }
+    RAFT_EXPECTS(metric == cuvs::distance::DistanceType::L2Expanded ||
+                   metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                   metric == cuvs::distance::DistanceType::InnerProduct ||
+                   metric == cuvs::distance::DistanceType::CosineExpanded,
+                 "int8 brute force supports only L2, inner product and cosine distances");
+    RAFT_EXPECTS(d % 4 == 0, "int8 brute force requires a dimension divisible by 4");
+    RAFT_EXPECTS(d <= static_cast<size_t>(std::numeric_limits<int32_t>::max() / (128 * 128)),
+                 "int8 brute force dimension is too large for int32 inner products");
+  }
+
   // Figure out the number of rows/cols to tile for
   size_t tile_rows = 0;
   size_t tile_cols = 0;
@@ -191,16 +268,26 @@ void tiled_brute_force_knn(const raft::resources& handle,
 
       // calculate the top-k elements for the current tile, by calculating the
       // full pairwise distance for the tile - and then selecting the top-k from that
-      cuvs::distance::pairwise_distance(
-        handle,
-        raft::make_device_matrix_view<const ElementType, int64_t>(
-          search + i * d, current_query_size, d),
-        raft::make_device_matrix_view<const ElementType, int64_t>(
-          index + j * d, current_centroid_size, d),
-        raft::make_device_matrix_view<DistanceT, int64_t>(
-          temp_distances.data(), current_query_size, current_centroid_size),
-        pairwise_metric,
-        metric_arg);
+      if constexpr (std::is_same_v<ElementType, int8_t>) {
+        int8_tile_inner_product(handle,
+                                search + i * d,
+                                current_query_size,
+                                index + j * d,
+                                current_centroid_size,
+                                d,
+                                temp_distances.data());
+      } else {
+        cuvs::distance::pairwise_distance(
+          handle,
+          raft::make_device_matrix_view<const ElementType, int64_t>(
+            search + i * d, current_query_size, d),
+          raft::make_device_matrix_view<const ElementType, int64_t>(
+            index + j * d, current_centroid_size, d),
+          raft::make_device_matrix_view<DistanceT, int64_t>(
+            temp_distances.data(), current_query_size, current_centroid_size),
+          pairwise_metric,
+          metric_arg);
+      }
 
       if (metric == cuvs::distance::DistanceType::L2Expanded ||
           metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
@@ -216,8 +303,24 @@ void tiled_brute_force_knn(const raft::resources& handle,
             IndexType row = i + (idx / current_centroid_size);
             IndexType col = j + (idx % current_centroid_size);
 
-            cuvs::distance::detail::ops::l2_exp_cutlass_op<DistanceT, DistanceT> l2_op(sqrt);
-            auto val = l2_op(row_norms[row], col_norms[col], dist[idx]);
+            // Captures are read here: a device lambda cannot first use one inside constexpr-if.
+            DistanceT const row_norm = row_norms[row];
+            DistanceT const col_norm = col_norms[col];
+            DistanceT const dot      = dist[idx];
+            bool const take_sqrt     = sqrt;
+            DistanceT val;
+            if constexpr (std::is_same_v<ElementType, int8_t>) {
+              // The norms and the inner product are integers held in floats, exactly up to
+              // dimension 1024: combine them as integers so that close distances stay distinct.
+              auto const sq =
+                std::max<int64_t>(static_cast<int64_t>(row_norm) + static_cast<int64_t>(col_norm) -
+                                    2 * static_cast<int64_t>(dot),
+                                  0);
+              val = take_sqrt ? raft::sqrt(static_cast<DistanceT>(sq)) : static_cast<DistanceT>(sq);
+            } else {
+              cuvs::distance::detail::ops::l2_exp_cutlass_op<DistanceT, DistanceT> l2_op(take_sqrt);
+              val = l2_op(row_norm, col_norm, dot);
+            }
             return distance_epilogue(val, row, col);
           });
       } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
@@ -454,7 +557,7 @@ void brute_force_knn_impl(
   rmm::device_uvector<value_t> search_row_major(0, userStream);
   if (!rowMajorQuery) {
     search_row_major.resize(n * D, userStream);
-    raft::linalg::transpose(handle, search, search_row_major.data(), n, D, userStream.get());
+    transpose_col_major(handle, search, search_row_major.data(), n, D, userStream.get());
     search = search_row_major.data();
   }
 
@@ -478,45 +581,55 @@ void brute_force_knn_impl(
 
     auto stream = raft::resource::get_next_usable_stream(handle, i);
 
-    // fusedL2Knn has no tensor-core path, so half expanded L2 is faster through the tiled GEMM
-    // below.
-    if (k <= 64 && rowMajorQuery == rowMajorIndex && rowMajorQuery == true &&
-        (metric == cuvs::distance::DistanceType::L2Unexpanded ||
-         metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-         (!std::is_same_v<value_t, half> &&
-          (metric == cuvs::distance::DistanceType::L2Expanded ||
-           metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
-      fusedL2Knn(D,
-                 out_i_ptr,
-                 out_d_ptr,
-                 input[i],
-                 search_items,
-                 sizes[i],
-                 n,
-                 k,
-                 rowMajorIndex,
-                 rowMajorQuery,
-                 stream.get(),
-                 metric,
-                 input_norms ? (*input_norms)[i] : nullptr,
-                 search_norms);
+    if constexpr (std::is_same_v<value_t, int8_t>) {
+      RAFT_EXPECTS(metric != cuvs::distance::DistanceType::Haversine,
+                   "int8 brute force supports only L2, inner product and cosine distances");
+    }
 
-      // Perform necessary post-processing
-      if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-          metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-          metric == cuvs::distance::DistanceType::LpUnexpanded) {
-        DistType p = 0.5;  // standard l2
-        if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
-        raft::resources stream_handle(handle);
-        raft::resource::set_cuda_stream(stream_handle, stream);
-        raft::linalg::map(
-          stream_handle,
-          raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
-          [p] __device__(DistType input) { return powf(fabsf(input), p); },
-          raft::make_const_mdspan(
-            raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+    // fusedL2Knn has no tensor-core path, so half expanded L2 is faster through the tiled GEMM
+    // below. int8 is always searched with the tiled GEMM: the fused branch is not compiled for it.
+    bool fused = false;
+    if constexpr (!std::is_same_v<value_t, int8_t>) {
+      if (k <= 64 && rowMajorQuery == rowMajorIndex && rowMajorQuery == true &&
+          (metric == cuvs::distance::DistanceType::L2Unexpanded ||
+           metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+           (!std::is_same_v<value_t, half> &&
+            (metric == cuvs::distance::DistanceType::L2Expanded ||
+             metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
+        fused = true;
+        fusedL2Knn(D,
+                   out_i_ptr,
+                   out_d_ptr,
+                   input[i],
+                   search_items,
+                   sizes[i],
+                   n,
+                   k,
+                   rowMajorIndex,
+                   rowMajorQuery,
+                   stream.get(),
+                   metric,
+                   input_norms ? (*input_norms)[i] : nullptr,
+                   search_norms);
+
+        // Perform necessary post-processing
+        if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+            metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+            metric == cuvs::distance::DistanceType::LpUnexpanded) {
+          DistType p = 0.5;  // standard l2
+          if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
+          raft::resources stream_handle(handle);
+          raft::resource::set_cuda_stream(stream_handle, stream);
+          raft::linalg::map(
+            stream_handle,
+            raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
+            [p] __device__(DistType input) { return powf(fabsf(input), p); },
+            raft::make_const_mdspan(
+              raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+        }
       }
-    } else {
+    }
+    if (!fused) {
       switch (metric) {
         case cuvs::distance::DistanceType::Haversine:
           ASSERT(D == 2,
@@ -534,7 +647,7 @@ void brute_force_knn_impl(
           if (!rowMajorIndex) {
             index = index_row_major.data() + total_rows_processed * D;
             total_rows_processed += sizes[i];
-            raft::linalg::transpose(handle, input[i], index, sizes[i], D, stream.get());
+            transpose_col_major(handle, input[i], index, sizes[i], D, stream.get());
           }
 
           tiled_brute_force_knn<value_t, IdxType>(stream_pool_handle,
@@ -949,7 +1062,9 @@ void search(raft::resources const& res,
     return brute_force_search<T, int64_t, DistT>(res, idx, queries, neighbors, distances);
   } catch (const std::bad_cast&) {
   }
-  if constexpr (std::is_same_v<LayoutT, raft::col_major>) {
+  if constexpr (std::is_same_v<T, int8_t>) {
+    RAFT_FAIL("filtered search isn't available for int8 yet");
+  } else if constexpr (std::is_same_v<LayoutT, raft::col_major>) {
     RAFT_FAIL("filtered search isn't available with col_major queries yet");
   } else {
     try {
@@ -983,7 +1098,11 @@ std::optional<raft::device_vector<DistT, int64_t>> compute_dataset_norms(
   // which lets us avoid calculating these at query time
   std::optional<raft::device_vector<DistT, int64_t>> norms;
 
-  if (metric == cuvs::distance::DistanceType::L2Expanded ||
+  // int8 L2 is always computed in the expanded form.
+  bool const int8_l2 =
+    std::is_same_v<T, int8_t> && (metric == cuvs::distance::DistanceType::L2Unexpanded ||
+                                  metric == cuvs::distance::DistanceType::L2SqrtUnexpanded);
+  if (int8_l2 || metric == cuvs::distance::DistanceType::L2Expanded ||
       metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
       metric == cuvs::distance::DistanceType::CosineExpanded) {
     auto dataset_storage = std::optional<device_matrix<T, int64_t, LayoutT>>{};
