@@ -587,16 +587,16 @@ void brute_force_knn_impl(
     }
 
     // fusedL2Knn has no tensor-core path, so half expanded L2 is faster through the tiled GEMM
-    // below. int8 is always searched with the tiled GEMM.
-    if (!std::is_same_v<value_t, int8_t> && k <= 64 && rowMajorQuery == rowMajorIndex &&
-        rowMajorQuery == true &&
-        (metric == cuvs::distance::DistanceType::L2Unexpanded ||
-         metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-         (!std::is_same_v<value_t, half> &&
-          (metric == cuvs::distance::DistanceType::L2Expanded ||
-           metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
-      // The fused kernel is not instantiated for int8, which never takes this branch.
-      if constexpr (!std::is_same_v<value_t, int8_t>) {
+    // below. int8 is always searched with the tiled GEMM: the fused branch is not compiled for it.
+    bool fused = false;
+    if constexpr (!std::is_same_v<value_t, int8_t>) {
+      if (k <= 64 && rowMajorQuery == rowMajorIndex && rowMajorQuery == true &&
+          (metric == cuvs::distance::DistanceType::L2Unexpanded ||
+           metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+           (!std::is_same_v<value_t, half> &&
+            (metric == cuvs::distance::DistanceType::L2Expanded ||
+             metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
+        fused = true;
         fusedL2Knn(D,
                    out_i_ptr,
                    out_d_ptr,
@@ -611,24 +611,25 @@ void brute_force_knn_impl(
                    metric,
                    input_norms ? (*input_norms)[i] : nullptr,
                    search_norms);
-      }
 
-      // Perform necessary post-processing
-      if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-          metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-          metric == cuvs::distance::DistanceType::LpUnexpanded) {
-        DistType p = 0.5;  // standard l2
-        if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
-        raft::resources stream_handle(handle);
-        raft::resource::set_cuda_stream(stream_handle, stream);
-        raft::linalg::map(
-          stream_handle,
-          raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
-          [p] __device__(DistType input) { return powf(fabsf(input), p); },
-          raft::make_const_mdspan(
-            raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+        // Perform necessary post-processing
+        if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+            metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+            metric == cuvs::distance::DistanceType::LpUnexpanded) {
+          DistType p = 0.5;  // standard l2
+          if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
+          raft::resources stream_handle(handle);
+          raft::resource::set_cuda_stream(stream_handle, stream);
+          raft::linalg::map(
+            stream_handle,
+            raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
+            [p] __device__(DistType input) { return powf(fabsf(input), p); },
+            raft::make_const_mdspan(
+              raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+        }
       }
-    } else {
+    }
+    if (!fused) {
       switch (metric) {
         case cuvs::distance::DistanceType::Haversine:
           ASSERT(D == 2,
