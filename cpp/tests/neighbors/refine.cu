@@ -82,6 +82,14 @@ class RefineTest : public ::testing::TestWithParam<RefineInputs<IdxT>> {
                                                  data.p.k,
                                                  0.001,
                                                  min_recall));
+
+    // eval_neighbours compares distances only where an index differs from the reference. Check the
+    // cosine distance at every position, so that right ids with wrong values fail too.
+    if (data.p.metric == cuvs::distance::DistanceType::CosineExpanded) {
+      for (size_t i = 0; i < distances.size(); i++) {
+        ASSERT_NEAR(distances[i], data.true_refined_distances_host[i], 0.001) << "position " << i;
+      }
+    }
   }
 
  public:
