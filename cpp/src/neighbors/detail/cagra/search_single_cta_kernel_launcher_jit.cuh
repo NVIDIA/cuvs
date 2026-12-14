@@ -846,8 +846,8 @@ void grow_small_hash(single_cta_tune tune,
     cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
   cudaFuncAttributes kernel_attrs;
   RAFT_CUDA_TRY(cudaFuncGetAttributes(&kernel_attrs, kernel));
-  // The occupancy APIs cap dynamic smem at the kernel's current attribute, which depends on what
-  // was launched before. Compute the smem limit from device limits instead (128 B allocation unit).
+  // The occupancy APIs (incl. AvailableDynamicSMemPerBlock) cap dynamic smem at the kernel's
+  // current attribute, which depends on earlier launches. Use device limits (128 B unit) instead.
   auto available_smem = [&](int ctas) -> size_t {
     const size_t per_cta = size_t(smem_per_sm) / ctas / 128 * 128;
     const size_t fixed   = size_t(reserved) + kernel_attrs.sharedSizeBytes;
@@ -855,6 +855,7 @@ void grow_small_hash(single_cta_tune tune,
   };
   int base_ctas = 0;
   RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&base_ctas, kernel, block_size, 0));
+  if (base_ctas == 0) { return; }
   while (base_ctas > 1 && available_smem(base_ctas) < smem_size) {
     base_ctas--;
   }
