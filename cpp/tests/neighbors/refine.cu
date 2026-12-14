@@ -97,6 +97,12 @@ class RefineTest : public ::testing::TestWithParam<RefineInputs<IdxT>> {
       for (size_t i = 0; i < distances.size(); i++) {
         ASSERT_NEAR(distances[i], expected[i], 0.001) << "position " << i;
       }
+      // Two neighbors closer than the tolerance could trade places and still pass the check above,
+      // so check the order of each returned row as well.
+      for (int64_t row = 0; row < data.p.n_queries; row++) {
+        auto first = distances.begin() + row * data.p.k;
+        ASSERT_TRUE(std::is_sorted(first, first + data.p.k)) << "row " << row;
+      }
     }
   }
 
