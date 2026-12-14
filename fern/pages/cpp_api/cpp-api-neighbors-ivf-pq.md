@@ -46,6 +46,29 @@ enum class list_layout {
 | `FLAT` | `0` |
 | `INTERLEAVED` | `1` |
 
+<a id="neighbors-ivf-pq-ivf-assignment-params"></a>
+### neighbors::ivf_pq::ivf_assignment_params
+
+Parameters of the approximate nearest-center assignment (see `index_params::assignment`).
+
+The assignment searches an IVF-Flat index built over the cluster centers: each vector is scored against the centers of its `n_probes` nearest groups of centers only, instead of against all of them.
+
+```cpp
+struct ivf_assignment_params {
+  uint32_t n_lists;
+  uint32_t n_probes;
+  uint32_t kmeans_n_iters;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `n_lists` | `uint32_t` | The number of groups the cluster centers are split into. 0 selects the square root of the number of clusters. |
+| `n_probes` | `uint32_t` | The number of groups probed per vector. More probes are more accurate and slower. 0 selects 16 (or `n_lists` if it is smaller). |
+| `kmeans_n_iters` | `uint32_t` | The number of k-means iterations that split the cluster centers into groups. |
+
 <a id="neighbors-ivf-pq-index-params-from-dataset"></a>
 ### neighbors::ivf_pq::index_params::from_dataset
 

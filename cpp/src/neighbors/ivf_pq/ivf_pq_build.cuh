@@ -9,6 +9,7 @@
 #include "../ivf_common.cuh"
 #include "../ivf_list.cuh"
 #include "../ivf_pq_impl.hpp"
+#include "ivf_pq_assignment.cuh"
 #include "ivf_pq_codepacking.cuh"
 #include "ivf_pq_contiguous_list_data.cuh"
 #include "ivf_pq_list_data.hpp"
@@ -1254,6 +1255,9 @@ auto build(raft::resources const& handle,
 
   RAFT_EXPECTS(n_rows > 0 && dim > 0, "empty dataset");
   RAFT_EXPECTS(n_rows >= params.n_lists, "number of rows can't be less than n_lists");
+  if (params.assignment) {
+    check_assignment_supported(static_cast<uint32_t>(dim), coarse_clustering_metric(params.metric));
+  }
 
   auto impl = std::make_unique<cuvs::neighbors::ivf_pq::owning_impl<IdxT>>(
     handle,
@@ -1391,6 +1395,7 @@ auto build(raft::resources const& handle,
     }
   }
   index<IdxT> idx(std::move(impl));
+  assignment_access::set(idx, params.assignment);
 
   // add the data if necessary
   if (params.add_data_on_build) {
