@@ -864,12 +864,10 @@ __device__ void uf_unite(IdxT* parent, IdxT a, IdxT b)
 }
 
 // Unites the endpoints of every edge in a batch of graph rows starting at node `row_offset`.
-// If `in_degree` is given, it also counts the in-edges of each node.
 template <typename IdxT, class GraphView>
 __global__ void kern_union_edges(GraphView graph_batch,  // [batch_size, degree]
                                  uint64_t row_offset,
-                                 raft::device_vector_view<IdxT, int64_t> parent,  // [graph_size]
-                                 uint32_t* in_degree = nullptr)                   // [graph_size]
+                                 raft::device_vector_view<IdxT, int64_t> parent)  // [graph_size]
 {
   const uint64_t degree = graph_batch.extent(1);
   const uint64_t tid    = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
@@ -878,7 +876,6 @@ __global__ void kern_union_edges(GraphView graph_batch,  // [batch_size, degree]
   const uint64_t src = row_offset + row;
   const uint64_t dst = graph_batch(row, tid % degree);
   if (dst >= static_cast<uint64_t>(parent.extent(0)) || dst == src) { return; }
-  if (in_degree != nullptr) { atomicAdd(in_degree + dst, 1u); }
   uf_unite(parent.data_handle(), static_cast<IdxT>(src), static_cast<IdxT>(dst));
 }
 

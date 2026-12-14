@@ -106,6 +106,22 @@ __device__ __forceinline__ auto warp_distance(const float* a,
   return InnerProduct ? -acc : acc;
 }
 
+/** Counts the in-edges of each node in a batch of graph rows starting at node `row_offset`. */
+template <class GraphView>
+__global__ void kern_count_in_degree(GraphView graph_batch,  // [batch_size, degree]
+                                     uint64_t row_offset,
+                                     uint64_t n,
+                                     uint32_t* in_degree)  // [n]
+{
+  const uint64_t degree = graph_batch.extent(1);
+  const uint64_t tid    = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
+  if (tid >= graph_batch.extent(0) * degree) { return; }
+  const uint64_t row = tid / degree;
+  const uint64_t dst = graph_batch(row, tid % degree);
+  if (dst >= n || dst == row_offset + row) { return; }
+  atomicAdd(in_degree + dst, 1u);
+}
+
 __global__ void kern_flatten(uint32_t* parent, uint64_t n)
 {
   const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
@@ -451,8 +467,10 @@ void label_components(raft::resources const& res,
     res, graph, n, degree, helpers::kOptimizeBatchSize, stream);
   for (const auto& batch : batches) {
     const uint32_t num_blocks = raft::ceildiv<uint64_t>(batch.size() * degree, num_threads);
-    kern_union_edges<uint32_t><<<num_blocks, num_threads, 0, stream.get()>>>(
-      batch.view(), batch.offset(), labels, in_degree.data_handle());
+    kern_union_edges<uint32_t>
+      <<<num_blocks, num_threads, 0, stream.get()>>>(batch.view(), batch.offset(), labels);
+    kern_count_in_degree<<<num_blocks, num_threads, 0, stream.get()>>>(
+      batch.view(), batch.offset(), n, in_degree.data_handle());
   }
   const uint32_t num_blocks = raft::ceildiv<uint64_t>(n, num_threads);
   kern_flatten<<<num_blocks, num_threads, 0, stream.get()>>>(labels.data_handle(), n);
