@@ -351,9 +351,11 @@ __host__ __device__ constexpr auto project_smem_per_warp(uint32_t degree) -> siz
  * Writes the links of each sampled row into its graph row, one warp per row. Links whose target
  * is already in the row are dropped and keep that slot. The others fill the empty slots, then
  * replace up to `max_replace` edges from the end of the row, never the last in-edge of a node.
+ * `rows` holds the sampled rows in sample order, or is the whole graph when `in_graph`.
  * counters: [0] links written, [1] edges replaced, [2] rows changed.
  */
-__global__ void kern_project_rows(uint32_t* rows,  // [s, degree]
+__global__ void kern_project_rows(uint32_t* rows,  // [s, degree], or [n, degree] when in_graph
+                                  bool in_graph,
                                   uint32_t degree,
                                   uint64_t s,
                                   uint64_t n,
@@ -375,7 +377,7 @@ __global__ void kern_project_rows(uint32_t* rows,  // [s, degree]
   auto* fresh   = row + degree;
   auto* usable  = reinterpret_cast<uint16_t*>(fresh + degree);
   auto* cls     = reinterpret_cast<uint8_t*>(usable + degree);  // 0 empty, 1 replaceable, 2 keep
-  uint32_t* g   = rows + a * degree;
+  uint32_t* g   = rows + (in_graph ? uint64_t(sample_ids[a]) : a) * degree;
 
   for (uint32_t j = lane; j < degree; j += raft::WarpSize) {
     const uint32_t w = g[j];
@@ -643,16 +645,20 @@ auto gather_vectors(raft::resources const& res,
  * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
  * candidate list per sampled node among the samples, prunes it HNSW-style to m = degree / 4 links
  * (with at least one leaving the component), and writes the links both ways into the graph.
- * Out of device memory, it stops early and leaves a valid graph.
+ * A device-accessible graph is changed in place; a host graph has its sampled rows staged
+ * through the device. Out of device memory, it stops early and leaves a valid graph.
  */
-template <typename T>
-void bridge_host_graph(raft::resources const& res,
-                       cuvs::distance::DistanceType metric,
-                       const T* dataset,
-                       bool dataset_on_device,
-                       int64_t dataset_stride,
-                       raft::host_matrix_view<uint32_t, int64_t> graph)
+template <typename T, typename Accessor>
+void bridge_graph(
+  raft::resources const& res,
+  cuvs::distance::DistanceType metric,
+  const T* dataset,
+  bool dataset_on_device,
+  int64_t dataset_stride,
+  raft::mdspan<uint32_t, raft::matrix_extent<int64_t>, raft::row_major, Accessor> graph)
 {
+  constexpr bool graph_on_device = Accessor::is_device_accessible;
+
   const auto mode       = bridge_mode_from_env();
   const uint64_t n      = graph.extent(0);
   const uint64_t degree = graph.extent(1);
@@ -809,20 +815,27 @@ void bridge_host_graph(raft::resources const& res,
                           thrust::counting_iterator<uint64_t>(s + 1),
                           d_row_start.data_handle());
 
-      // Write the links into the sampled rows.
-      auto h_rows = raft::make_host_matrix<uint32_t, int64_t>(s, degree);
+      // Write the links into the sampled rows: in place on a device graph, else staged.
+      auto h_rows = raft::make_host_matrix<uint32_t, int64_t>(graph_on_device ? 0 : s, degree);
+      auto d_rows =
+        raft::make_device_matrix<uint32_t, int64_t>(res, graph_on_device ? 0 : s, degree);
+      uint32_t* rows = d_rows.data_handle();
+      if constexpr (graph_on_device) {
+        rows = graph.data_handle();
+      } else {
 #pragma omp parallel for
-      for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
-        std::copy(&graph(sample.h_ids[a], 0), &graph(sample.h_ids[a], 0) + degree, &h_rows(a, 0));
+        for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
+          std::copy(&graph(sample.h_ids[a], 0), &graph(sample.h_ids[a], 0) + degree, &h_rows(a, 0));
+        }
+        raft::copy(d_rows.data_handle(), h_rows.data_handle(), s * degree, stream);
       }
-      auto d_rows     = raft::make_device_matrix<uint32_t, int64_t>(res, s, degree);
       auto d_counters = raft::make_device_vector<unsigned long long, int64_t>(res, 3);
-      raft::copy(d_rows.data_handle(), h_rows.data_handle(), s * degree, stream);
       raft::matrix::fill(res, d_counters.view(), 0ull);
       kern_project_rows<<<raft::ceildiv<uint64_t>(s, kProjectWarps),
                           kProjectWarps * raft::WarpSize,
                           project_smem,
-                          stream.get()>>>(d_rows.data_handle(),
+                          stream.get()>>>(rows,
+                                          graph_on_device,
                                           static_cast<uint32_t>(degree),
                                           s,
                                           n,
@@ -835,12 +848,16 @@ void bridge_host_graph(raft::resources const& res,
       RAFT_CUDA_TRY(cudaPeekAtLastError());
       unsigned long long counters[3];
 
-      raft::copy(h_rows.data_handle(), d_rows.data_handle(), s * degree, stream);
+      if constexpr (!graph_on_device) {
+        raft::copy(h_rows.data_handle(), d_rows.data_handle(), s * degree, stream);
+      }
       raft::copy(counters, d_counters.data_handle(), 3, stream);
       raft::resource::sync_stream(res);
+      if constexpr (!graph_on_device) {
 #pragma omp parallel for
-      for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
-        std::copy(&h_rows(a, 0), &h_rows(a, 0) + degree, &graph(sample.h_ids[a], 0));
+        for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
+          std::copy(&h_rows(a, 0), &h_rows(a, 0) + degree, &graph(sample.h_ids[a], 0));
+        }
       }
 
       relabel();
@@ -876,35 +893,6 @@ void bridge_host_graph(raft::resources const& res,
   }
 }
 
-template <typename T>
-void bridge_device_graph(raft::resources const& res,
-                         cuvs::distance::DistanceType metric,
-                         const T* dataset,
-                         bool dataset_on_device,
-                         int64_t dataset_stride,
-                         raft::device_matrix_view<uint32_t, int64_t> graph)
-{
-  const uint64_t n      = graph.extent(0);
-  const uint64_t degree = graph.extent(1);
-  if (bridge_mode_from_env() == bridge_mode::off || n < 2) { return; }
-  auto stream = raft::resource::get_cuda_stream(res);
-  try {
-    auto d_labels    = raft::make_device_vector<uint32_t, int64_t>(res, n);
-    auto d_in_degree = raft::make_device_vector<uint32_t, int64_t>(res, n);
-    label_components(res, graph.data_handle(), n, degree, d_labels.view(), d_in_degree.view());
-    if (component_sizes(res, d_labels.view(), d_in_degree.view()).size() <= 1) { return; }
-  } catch (std::bad_alloc const& e) {
-    RAFT_LOG_WARN("CAGRA graph bridging skipped, out of memory: %s", e.what());
-    return;
-  }
-  auto h_graph = raft::make_host_matrix<uint32_t, int64_t>(n, degree);
-  raft::copy(h_graph.data_handle(), graph.data_handle(), n * degree, stream);
-  raft::resource::sync_stream(res);
-  bridge_host_graph(res, metric, dataset, dataset_on_device, dataset_stride, h_graph.view());
-  raft::copy(graph.data_handle(), h_graph.data_handle(), n * degree, stream);
-  raft::resource::sync_stream(res);
-}
-
 }  // namespace
 
 #define CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(DataT)                                                \
@@ -915,7 +903,7 @@ void bridge_device_graph(raft::resources const& res,
                          int64_t dataset_stride,                                             \
                          raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)   \
   {                                                                                          \
-    bridge_host_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);       \
+    bridge_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);            \
   }                                                                                          \
   void bridge_components(raft::resources const& res,                                         \
                          cuvs::distance::DistanceType metric,                                \
@@ -924,7 +912,7 @@ void bridge_device_graph(raft::resources const& res,
                          int64_t dataset_stride,                                             \
                          raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph) \
   {                                                                                          \
-    bridge_device_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);     \
+    bridge_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);            \
   }
 
 CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(float)
