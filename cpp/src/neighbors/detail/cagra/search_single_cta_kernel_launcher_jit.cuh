@@ -834,23 +834,37 @@ void grow_small_hash(single_cta_tune tune,
     return small_hash_reset_interval_for(
       ps.itopk_size, num_itopk_candidates, bitlen, ps.hashmap_max_fill_rate);
   };
-  int device   = 0;
-  int max_smem = 0;
+  int device      = 0;
+  int max_smem    = 0;
+  int smem_per_sm = 0;
+  int reserved    = 0;
   RAFT_CUDA_TRY(cudaGetDevice(&device));
   RAFT_CUDA_TRY(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-  // Query only: the launch raises the kernel's shared memory attribute, for the size kept here.
-  auto ctas_per_sm = [&](uint32_t smem) {
-    int n = 0;
-    RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, block_size, smem));
-    return n;
+  RAFT_CUDA_TRY(
+    cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
+  RAFT_CUDA_TRY(
+    cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
+  cudaFuncAttributes kernel_attrs;
+  RAFT_CUDA_TRY(cudaFuncGetAttributes(&kernel_attrs, kernel));
+  // The occupancy APIs cap dynamic smem at the kernel's current attribute, which depends on what
+  // was launched before. Compute the smem limit from device limits instead (128 B allocation unit).
+  auto available_smem = [&](int ctas) -> size_t {
+    const size_t per_cta = size_t(smem_per_sm) / ctas / 128 * 128;
+    const size_t fixed   = size_t(reserved) + kernel_attrs.sharedSizeBytes;
+    return per_cta > fixed ? per_cta - fixed : 0;
   };
-  const int base_ctas = ctas_per_sm(smem_size);
+  int base_ctas = 0;
+  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&base_ctas, kernel, block_size, 0));
+  while (base_ctas > 1 && available_smem(base_ctas) < smem_size) {
+    base_ctas--;
+  }
+  const size_t occupancy_smem = available_smem(base_ctas);
   for (uint32_t b = small_hash_bitlen + 1;
        b <= kMaxSmallHashBitlen && reset_interval(b - 1) <= ps.max_iterations;
        b++) {
     const uint32_t grown =
       smem_size + sizeof(IndexT) * (hashmap::get_size(b) - hashmap::get_size(small_hash_bitlen));
-    if (grown > static_cast<uint32_t>(max_smem) || ctas_per_sm(grown) < base_ctas) { break; }
+    if (grown > static_cast<uint32_t>(max_smem) || grown > occupancy_smem) { break; }
     smem_size                 = grown;
     hash_bitlen               = b;
     small_hash_bitlen         = b;
