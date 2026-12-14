@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -91,6 +92,24 @@ class IvfPqAssignment : public ::testing::TestWithParam<assignment_inputs> {
     raft::update_host(
       out.data(), labels.data_handle(), out.size(), raft::resource::get_cuda_stream(res_));
     raft::resource::sync_stream(res_);
+    return out;
+  }
+
+  // The list each vector of an index that was extended with row-number ids is stored in.
+  auto list_labels(const index<int64_t>& idx) -> std::vector<uint32_t>
+  {
+    std::vector<uint32_t> out(kRows, std::numeric_limits<uint32_t>::max());
+    auto stream = raft::resource::get_cuda_stream(res_);
+    for (uint32_t l = 0; l < idx.n_lists(); l++) {
+      const auto& list = idx.lists()[l];
+      if (!list) { continue; }
+      std::vector<int64_t> ids(list->get_size());
+      raft::update_host(ids.data(), list->indices_ptr(), ids.size(), stream);
+      raft::resource::sync_stream(res_);
+      for (auto id : ids) {
+        out[id] = l;
+      }
+    }
     return out;
   }
 
@@ -174,6 +193,72 @@ INSTANTIATE_TEST_CASE_P(IvfPqAssignment,
                                           assignment_inputs{DistanceType::InnerProduct, 64},
                                           assignment_inputs{DistanceType::CosineExpanded, 64},
                                           assignment_inputs{DistanceType::L2Expanded, 100}));
+
+// extend places the vectors into the lists, by the approximate assignment if the index has one.
+class IvfPqAssignmentExtend : public IvfPqAssignment {
+ protected:
+  // Builds an empty index with the given number of probes (0: no opt-in) and extends it.
+  auto build_and_extend(const assignment_inputs& p,
+                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                        uint32_t n_probes,
+                        bool in_place) -> index<int64_t>
+  {
+    auto params              = make_params(p.metric);
+    params.add_data_on_build = false;
+    if (n_probes != 0) {
+      ivf_assignment_params assignment;
+      assignment.n_probes = n_probes;
+      params.assignment   = assignment;
+    }
+    // The index is trained on the data, but left empty.
+    auto idx = build(res_, params, data);
+    if (in_place) {
+      extend(res_, data, std::nullopt, &idx);
+      return idx;
+    }
+    return extend(res_, data, std::nullopt, idx);
+  }
+};
+
+TEST_P(IvfPqAssignmentExtend, OffByDefault)
+{
+  const auto p   = GetParam();
+  auto data      = make_dataset(p.dim);
+  auto data_view = raft::make_const_mdspan(data.view());
+  auto idx       = build_and_extend(p, data_view, 0, true);
+  EXPECT_EQ(list_labels(idx), exhaustive_labels(idx, data_view));
+}
+
+TEST_P(IvfPqAssignmentExtend, ProbeAllMatchesExhaustive)
+{
+  const auto p   = GetParam();
+  auto data      = make_dataset(p.dim);
+  auto data_view = raft::make_const_mdspan(data.view());
+  auto idx       = build_and_extend(p, data_view, kLists, true);
+  EXPECT_GE(agreement(list_labels(idx), exhaustive_labels(idx, data_view)), 0.999);
+}
+
+// One probe is visibly approximate, in place and on the copy that the non-in-place extend returns
+// (which has to keep the setting of the index it copies).
+TEST_P(IvfPqAssignmentExtend, OneProbeIsApproximate)
+{
+  const auto p   = GetParam();
+  auto data      = make_dataset(p.dim);
+  auto data_view = raft::make_const_mdspan(data.view());
+  for (bool in_place : {true, false}) {
+    auto idx           = build_and_extend(p, data_view, 1, in_place);
+    const double agree = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
+    RecordProperty(in_place ? "agreement_in_place" : "agreement_copy", std::to_string(agree));
+    EXPECT_LT(agree, 0.999) << (in_place ? "in place" : "copy");
+    EXPECT_GT(agree, 0.1) << (in_place ? "in place" : "copy");
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(IvfPqAssignmentExtend,
+                        IvfPqAssignmentExtend,
+                        ::testing::Values(assignment_inputs{DistanceType::L2Expanded, 64},
+                                          assignment_inputs{DistanceType::InnerProduct, 64},
+                                          assignment_inputs{DistanceType::CosineExpanded, 64}));
 
 class IvfPqAssignmentBuild : public IvfPqAssignment {};
 

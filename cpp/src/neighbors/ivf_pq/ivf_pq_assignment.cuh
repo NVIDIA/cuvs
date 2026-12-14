@@ -45,6 +45,16 @@ struct assignment_access {
     return idx.assignment_;
   }
 
+  /**
+   * Gives `target` the assignment state of `source`. The state is shared, which is sound for an
+   * index with the same cluster centers, since the index over the centers is never changed.
+   */
+  template <typename IdxT>
+  static void share(index<IdxT>& target, const index<IdxT>& source)
+  {
+    target.assignment_ = source.assignment_;
+  }
+
   template <typename IdxT>
   static void set(index<IdxT>& idx, const std::optional<ivf_assignment_params>& params)
   {

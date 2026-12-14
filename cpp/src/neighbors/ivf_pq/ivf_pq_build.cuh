@@ -7,6 +7,7 @@
 
 #include "../../core/nvtx.hpp"
 #include "../ivf_common.cuh"
+#include "../ivf_flat/detail/ivf_flat_assign_dataset.cuh"
 #include "../ivf_list.cuh"
 #include "../ivf_pq_impl.hpp"
 #include "ivf_pq_assignment.cuh"
@@ -980,6 +981,7 @@ auto clone(const raft::resources& res, const index<IdxT>& source) -> index<IdxT>
 
   // Wrap in index and recompute internal state
   index<IdxT> target(std::move(impl));
+  assignment_access::share(target, source);
   ivf::detail::recompute_internal_state(res, target);
 
   return target;
@@ -1123,18 +1125,39 @@ void extend(raft::resources const& handle,
                       index->dim(),
                       n_clusters,
                       stream);
+    // The index over the cluster centers for the approximate assignment, if the index has one.
+    const auto* centers_index =
+      get_centers_index(handle,
+                        *index,
+                        raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+                          cluster_centers.data(), n_clusters, index->dim()),
+                        coarse_clustering_metric(index->metric()));
     vec_batches.prefetch_next_batch();
     for (const auto& batch : vec_batches) {
-      auto batch_data_view = raft::make_device_matrix_view<const T, internal_extents_t>(
-        batch.data(), batch.size(), index->dim());
-      auto batch_labels_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
-        new_data_labels.data() + batch.offset(), batch.size());
-      auto centers_view = raft::make_device_matrix_view<const float, internal_extents_t>(
-        cluster_centers.data(), n_clusters, index->dim());
-      cuvs::cluster::kmeans::balanced_params kmeans_params;
-      kmeans_params.metric = coarse_clustering_metric(index->metric());
-      cuvs::cluster::kmeans::predict(
-        handle, kmeans_params, batch_data_view, centers_view, batch_labels_view);
+      if (centers_index != nullptr) {
+        // Approximate assignment (index_params::assignment)
+        cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
+        assign_params.n_probes = assignment_access::get(*index)->params.n_probes;
+        cuvs::neighbors::ivf_flat::detail::assign_dataset(handle,
+                                                          *centers_index,
+                                                          assign_params,
+                                                          batch.data(),
+                                                          static_cast<int64_t>(batch.size()),
+                                                          static_cast<int64_t>(index->dim()),
+                                                          new_data_labels.data() + batch.offset(),
+                                                          utils::mapping<float>{});
+      } else {
+        auto batch_data_view = raft::make_device_matrix_view<const T, internal_extents_t>(
+          batch.data(), batch.size(), index->dim());
+        auto batch_labels_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
+          new_data_labels.data() + batch.offset(), batch.size());
+        auto centers_view = raft::make_device_matrix_view<const float, internal_extents_t>(
+          cluster_centers.data(), n_clusters, index->dim());
+        cuvs::cluster::kmeans::balanced_params kmeans_params;
+        kmeans_params.metric = coarse_clustering_metric(index->metric());
+        cuvs::cluster::kmeans::predict(
+          handle, kmeans_params, batch_data_view, centers_view, batch_labels_view);
+      }
       vec_batches.prefetch_next_batch();
       // User needs to make sure kernel finishes its work before we overwrite batch in the next
       // iteration if different streams are used for kernel and copy.
