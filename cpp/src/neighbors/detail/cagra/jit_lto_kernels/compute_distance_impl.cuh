@@ -493,8 +493,7 @@ __device__ void prefetch_dataset_row_impl(
     const DataT* row =
       desc_t::ptr(args) + static_cast<std::uint64_t>(desc_t::ld(args)) * dataset_index;
     const uint32_t bytes = raft::round_up_safe<uint32_t>(args.dim * sizeof(DataT), 16);
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(__cvta_generic_to_global(row)),
-                 "r"(bytes));
+    device::prefetch_l2(row, bytes);
   }
 }
 

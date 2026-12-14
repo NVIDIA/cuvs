@@ -166,4 +166,12 @@ RAFT_DEVICE_INLINE_FUNCTION void ldg_ca(half2 (&x)[2], const half* addr)
                : "l"(reinterpret_cast<const uint32_t*>(addr)));
 }
 
+/** Prefetch `bytes` (a multiple of 16) of global memory at `addr` into L2. Needs sm_90 or newer. */
+RAFT_DEVICE_INLINE_FUNCTION void prefetch_l2(const void* addr, uint32_t bytes)
+{
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+               :
+               : "l"(__cvta_generic_to_global(addr)), "r"(bytes));
+}
+
 }  // namespace cuvs::neighbors::cagra::detail::device
