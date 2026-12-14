@@ -143,7 +143,7 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
     cuvs::neighbors::ivf_pq::helpers::compressed_dataset_size(res, dataset, params.build_params);
   size_t graph_host_mem = n_rows * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
-  const bool bridge = bridge_enabled(guarantee_connectivity);
+  const bool bridge = !guarantee_connectivity;
   auto [host_workspace_size,
         gpu_workspace_size,
         host_workspace_size_fixed,
@@ -219,7 +219,7 @@ inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources cons
   auto [nnd_host, nnd_dev] = cuvs::neighbors::nn_descent::build_mem_usage(
     res, dataset, intermediate_graph_degree, sizeof(uint32_t));
 
-  const bool bridge = bridge_enabled(guarantee_connectivity);
+  const bool bridge = !guarantee_connectivity;
   auto [host_workspace_size, gpu_workspace_size, host_ws_fixed, gpu_ws_fixed] =
     cuvs::neighbors::cagra::helpers::optimize_workspace_size(dataset.extent(0),
                                                              graph_degree,

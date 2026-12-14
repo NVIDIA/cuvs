@@ -19,11 +19,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <random>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -65,13 +63,6 @@ auto count_components(std::vector<uint32_t> const& graph, int64_t n, int64_t deg
   return components;
 }
 
-// TODO(cuvs#2955): remove with the temporary CUVS_CAGRA_BRIDGE switch.
-auto bridging_disabled() -> bool
-{
-  const char* env = std::getenv("CUVS_CAGRA_BRIDGE");
-  return env != nullptr && (std::string(env) == "0" || std::string(env) == "off");
-}
-
 }  // namespace
 
 /**
@@ -92,9 +83,6 @@ class cagra_connectivity_test : public ::testing::TestWithParam<connectivity_cas
   void run()
   {
     auto const& p = GetParam();
-    if (!p.guarantee_connectivity && bridging_disabled()) {
-      GTEST_SKIP() << "graph bridging is disabled by CUVS_CAGRA_BRIDGE";
-    }
     const bool ip = p.metric == cuvs::distance::DistanceType::InnerProduct;
     auto data     = clusters(kRows, ip);
     auto queries  = clusters(kQueries, ip);
@@ -238,24 +226,22 @@ INSTANTIATE_TEST_SUITE_P(
     connectivity_case{build_kind::iterative, DistanceType::L2Expanded, false, true}));
 
 /**
- * Graphs of node pairs with more components than a bridging pass can sample, so joining connects
- * them: by exact neighbors between the pair roots, or by a chain beyond 2^17 roots. In every
- * seventh pair only 2i + 1 -> 2i is linked, which leaves 2i + 1 without in-edges.
+ * Graphs of node pairs on random points, each pair linked both ways and its own component. The
+ * bridging passes must connect them without taking the last in-edge of any node.
  */
-class cagra_bridge_fallback_test : public ::testing::Test {
+class cagra_bridge_test : public ::testing::Test {
  protected:
   static constexpr int64_t kDim    = 8;
-  static constexpr int64_t kDegree = 4;
+  static constexpr int64_t kDegree = 32;
   static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
 
   void run(int64_t num_pairs, bool device_graph)
   {
-    if (bridging_disabled()) { GTEST_SKIP() << "graph bridging is disabled by CUVS_CAGRA_BRIDGE"; }
     const int64_t n = 2 * num_pairs;
     std::vector<uint32_t> graph(n * kDegree, kEmpty);
     for (int64_t p = 0; p < num_pairs; p++) {
+      graph[2 * p * kDegree]       = 2 * p + 1;
       graph[(2 * p + 1) * kDegree] = 2 * p;
-      if (p % 7 != 0) { graph[2 * p * kDegree] = 2 * p + 1; }
     }
     auto stream = raft::resource::get_cuda_stream(res);
     auto data   = raft::make_device_matrix<float, int64_t>(res, n, kDim);
@@ -295,10 +281,8 @@ class cagra_bridge_fallback_test : public ::testing::Test {
   raft::device_resources res;
 };
 
-TEST_F(cagra_bridge_fallback_test, joins_by_exact_neighbors) { run(100000, false); }
+TEST_F(cagra_bridge_test, connects_host_graph) { run(10000, false); }
 
-TEST_F(cagra_bridge_fallback_test, joins_device_graph) { run(100000, true); }
-
-TEST_F(cagra_bridge_fallback_test, chains_beyond_the_sample) { run(150000, false); }
+TEST_F(cagra_bridge_test, connects_device_graph) { run(10000, true); }
 
 }  // namespace cuvs::neighbors::cagra

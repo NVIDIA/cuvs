@@ -34,10 +34,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <limits>
 #include <new>
-#include <string>
 #include <vector>
 
 namespace cuvs::neighbors::cagra::detail::graph {
@@ -55,19 +53,6 @@ constexpr uint64_t kMaxCandidates     = 1024;
 constexpr int kMaxPasses              = 3;
 // Share of a full row that bridges may replace.
 constexpr double kMaxRowShare = 0.5;
-
-// all: every pruned link of the sampled layer; cross: only the links between components.
-enum class bridge_mode { off, all, cross };
-
-// TODO(cuvs#2955): temporary switch CUVS_CAGRA_BRIDGE=0|cross for A/B tests, remove before merge.
-inline auto bridge_mode_from_env() -> bridge_mode
-{
-  const char* env     = std::getenv("CUVS_CAGRA_BRIDGE");
-  const std::string v = env == nullptr ? "" : env;
-  if (v == "0" || v == "off") { return bridge_mode::off; }
-  if (v == "cross") { return bridge_mode::cross; }
-  return bridge_mode::all;
-}
 
 struct is_nonzero {
   __device__ auto operator()(uint32_t v) const -> bool { return v != 0; }
@@ -299,10 +284,8 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [s, dim]
 /** Each link a-b as the keys (a, b) and (b, a) in sample positions. */
 __global__ void kern_emit_links(const uint32_t* links,
                                 const float* link_dists,
-                                const uint32_t* labels,
                                 uint64_t s,
                                 uint32_t m,
-                                bool cross_only,
                                 uint64_t* keys,
                                 float* dists)
 {
@@ -310,7 +293,7 @@ __global__ void kern_emit_links(const uint32_t* links,
   if (i >= s * m) { return; }
   const uint64_t a = i / m;
   const uint64_t b = links[i];
-  if (b == kNoLink || b == a || (cross_only && labels[a] == labels[b])) {
+  if (b == kNoLink || b == a) {
     keys[2 * i]     = std::numeric_limits<uint64_t>::max();
     keys[2 * i + 1] = std::numeric_limits<uint64_t>::max();
     return;
@@ -646,11 +629,10 @@ void bridge_graph(
 {
   constexpr bool graph_on_device = Accessor::is_device_accessible;
 
-  const auto mode       = bridge_mode_from_env();
   const uint64_t n      = graph.extent(0);
   const uint64_t degree = graph.extent(1);
   const auto dim        = static_cast<uint32_t>(dataset_stride);
-  if (mode == bridge_mode::off || n < 2) { return; }
+  if (n < 2) { return; }
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "cagra::graph::bridge_components(%zu, %zu)", n, degree);
 
@@ -765,10 +747,8 @@ void bridge_graph(
                         0,
                         stream.get()>>>(d_links.data_handle(),
                                         d_link_dists.data_handle(),
-                                        sample.labels.data_handle(),
                                         s,
                                         m,
-                                        mode == bridge_mode::cross,
                                         d_keys.data_handle(),
                                         d_dists.data_handle());
       RAFT_CUDA_TRY(cudaPeekAtLastError());
@@ -914,13 +894,3 @@ CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(uint8_t)
 #undef CUVS_DEFINE_CAGRA_GRAPH_BRIDGE
 
 }  // namespace cuvs::neighbors::cagra::detail::graph
-
-namespace cuvs::neighbors::cagra::helpers {
-
-bool bridge_enabled(bool guarantee_connectivity)
-{
-  return !guarantee_connectivity &&
-         detail::graph::bridge_mode_from_env() != detail::graph::bridge_mode::off;
-}
-
-}  // namespace cuvs::neighbors::cagra::helpers

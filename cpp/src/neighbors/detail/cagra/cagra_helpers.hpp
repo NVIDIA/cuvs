@@ -21,10 +21,6 @@ constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 /** The device memory of one batch of candidate lists in a graph bridging pass. */
 constexpr static size_t kBridgeCandidateBatchBytes = size_t{256} << 20;
 
-/** Whether a build bridges its graph after optimize if it is disconnected. Only builds without
- *  guarantee_connectivity do; with it, the MST connects the graph instead. */
-bool bridge_enabled(bool guarantee_connectivity);
-
 /** Peak device memory of bridging a disconnected graph after optimize. */
 size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree);
 

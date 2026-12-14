@@ -1751,7 +1751,7 @@ auto build_ace(raft::resources const& res, const index_params& params, DatasetVi
 
     // The partition graphs are bridged by their builds; this joins the partitions.
     if constexpr (std::is_same_v<IdxT, uint32_t>) {
-      if (!use_disk_mode && helpers::bridge_enabled(params.guarantee_connectivity)) {
+      if (!use_disk_mode && !params.guarantee_connectivity) {
         graph::bridge_components(res,
                                  params.metric,
                                  dataset_view.data_handle(),

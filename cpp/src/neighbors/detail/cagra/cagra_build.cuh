@@ -860,7 +860,7 @@ auto iterative_build_graph(raft::resources const& res,
   // VPQ inputs have no raw vectors to bridge with.
   constexpr bool can_bridge = std::is_same_v<IdxT, uint32_t> &&
                               !cuvs::neighbors::is_device_vpq_f16_dataset_view_v<DatasetViewT>;
-  const bool bridge = can_bridge && helpers::bridge_enabled(params.guarantee_connectivity);
+  const bool bridge = can_bridge && !params.guarantee_connectivity;
 
   auto knn_prefix = [&](int64_t rows, int64_t degree) {
     return raft::make_device_matrix_view<IdxT, int64_t>(dev_knn_graph.data_handle(), rows, degree);
@@ -1221,8 +1221,7 @@ auto build_cagra_host_graph_from_knn_params(raft::resources const& res,
   auto cagra_graph = raft::make_host_matrix<IdxT, int64_t>(n_rows, graph_degree);
 
   RAFT_LOG_TRACE("optimizing graph");
-  const bool bridge =
-    std::is_same_v<IdxT, uint32_t> && helpers::bridge_enabled(params.guarantee_connectivity);
+  const bool bridge             = std::is_same_v<IdxT, uint32_t> && !params.guarantee_connectivity;
   const uint64_t num_components = optimize<IdxT>(res,
                                                  knn_graph->view(),
                                                  cagra_graph.view(),
