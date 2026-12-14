@@ -37,9 +37,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
-#include <numeric>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -58,10 +56,6 @@ constexpr uint64_t kMaxCandidates     = 1024;
 constexpr int kMaxPasses              = 3;
 // Share of a full row that bridges may replace.
 constexpr double kMaxRowShare = 0.5;
-// Joining what the passes leave: sampled nodes per component and exact neighbors per node.
-constexpr uint32_t kJoinReps      = 8;
-constexpr uint64_t kJoinNeighbors = 32;
-constexpr int kMaxJoinRounds      = 3;
 
 // all: every pruned link of the sampled layer; cross: only the links between components.
 enum class bridge_mode { off, all, cross };
@@ -700,132 +694,11 @@ auto repair_in_degree(raft::host_matrix_view<uint32_t, int64_t> graph,
 }
 
 /**
- * Joins the components left by the passes along a spanning forest of exact nearest edges between
- * up to kJoinReps sampled nodes per component (Kruskal), and chains what that leaves apart, so the
- * graph becomes weakly connected unless a replaced edge splits another component. Components join
- * only once an edge between them is written, so a full row defers to the next nearest pair.
- * Returns the number of joining edges.
- */
-template <typename T>
-auto join_components(raft::resources const& res,
-                     bridge_input<T> const& in,
-                     raft::host_matrix_view<uint32_t, int64_t> graph,
-                     raft::device_vector_view<uint32_t, int64_t> labels,
-                     raft::device_vector_view<uint32_t, int64_t> sizes,
-                     raft::device_vector_view<uint32_t, int64_t> d_in_degree,
-                     raft::device_vector_view<uint8_t, int64_t> flags,
-                     uint64_t num_components,
-                     std::unordered_set<uint64_t>& kept,
-                     int round) -> uint64_t
-{
-  const uint64_t n = graph.extent(0);
-  auto stream      = raft::resource::get_cuda_stream(res);
-  // kern_sample takes each root and about `cap` more nodes per component; roots only when the
-  // ratio exceeds every component.
-  const bool many_reps = num_components * (kJoinReps + 1) <= kMaxSample;
-  auto sample          = draw_sample(res,
-                            labels,
-                            sizes,
-                            flags,
-                            many_reps ? 1 : kNoLink,
-                            many_reps ? kJoinReps : 1,
-                            0x7a11ull + round);
-  const uint64_t r     = sample.h_ids.size();
-  std::vector<uint32_t> h_labels(r);
-  std::vector<uint32_t> in_degree(n);
-  raft::copy(h_labels.data(), sample.labels.data_handle(), r, stream);
-  raft::copy(in_degree.data(), d_in_degree.data_handle(), n, stream);
-  raft::resource::sync_stream(res);
-
-  std::unordered_map<uint32_t, uint32_t> component_of;
-  component_of.reserve(num_components);
-  std::vector<uint32_t> component(r);
-  for (uint64_t a = 0; a < r; a++) {
-    const auto next = static_cast<uint32_t>(component_of.size());
-    component[a]    = component_of.emplace(h_labels[a], next).first->second;
-  }
-  std::vector<uint32_t> parent(component_of.size());
-  std::iota(parent.begin(), parent.end(), 0u);
-  auto find = [&parent](uint32_t x) {
-    while (parent[x] != x) {
-      parent[x] = parent[parent[x]];
-      x         = parent[x];
-    }
-    return x;
-  };
-  uint64_t joined = 0;
-  auto join       = [&](uint32_t a, uint32_t b) {
-    const uint32_t x = find(component[a]);
-    const uint32_t y = find(component[b]);
-    if (x == y) { return true; }
-    const uint32_t u    = sample.h_ids[a];
-    const uint32_t v    = sample.h_ids[b];
-    const bool forward  = insert_edge(graph, u, v, in_degree, kept);
-    const bool backward = insert_edge(graph, v, u, in_degree, kept);
-    if (!forward && !backward) { return false; }
-    parent[std::max(x, y)] = std::min(x, y);
-    joined++;
-    return true;
-  };
-
-  if (r <= kMaxSample) {
-    const uint64_t k = std::min<uint64_t>(r, kJoinNeighbors + 1);
-    auto vectors     = gather_vectors(res, in, sample);
-    cuvs::neighbors::brute_force::index_params bf_params;
-    bf_params.metric =
-      in.ip ? cuvs::distance::DistanceType::InnerProduct : cuvs::distance::DistanceType::L2Expanded;
-    auto bf_index =
-      cuvs::neighbors::brute_force::build(res, bf_params, raft::make_const_mdspan(vectors.view()));
-    auto d_ids   = raft::make_device_matrix<int64_t, int64_t>(res, r, k);
-    auto d_dists = raft::make_device_matrix<float, int64_t>(res, r, k);
-    cuvs::neighbors::brute_force::search(res,
-                                         cuvs::neighbors::brute_force::search_params{},
-                                         bf_index,
-                                         raft::make_const_mdspan(vectors.view()),
-                                         d_ids.view(),
-                                         d_dists.view());
-    std::vector<int64_t> ids(r * k);
-    std::vector<float> dists(r * k);
-    raft::copy(ids.data(), d_ids.data_handle(), r * k, stream);
-    raft::copy(dists.data(), d_dists.data_handle(), r * k, stream);
-    raft::resource::sync_stream(res);
-
-    struct candidate {
-      float dist;
-      uint32_t a;
-      uint32_t b;
-    };
-    std::vector<candidate> candidates;
-    for (uint64_t a = 0; a < r; a++) {
-      for (uint64_t j = 0; j < k; j++) {
-        const int64_t b = ids[a * k + j];
-        if (b < 0 || uint64_t(b) >= r || component[b] == component[a]) { continue; }
-        const float d = dists[a * k + j];
-        candidates.push_back({in.ip ? -d : d, uint32_t(a), uint32_t(b)});
-      }
-    }
-    std::sort(candidates.begin(), candidates.end(), [](auto const& x, auto const& y) {
-      return x.dist < y.dist;
-    });
-    for (auto const& c : candidates) {
-      join(c.a, c.b);
-    }
-  }
-
-  // Each sample of another group joins the last sample that joined.
-  uint32_t anchor = 0;
-  for (uint32_t a = 1; a < r; a++) {
-    if (find(component[a]) != find(component[anchor]) && join(anchor, a)) { anchor = a; }
-  }
-  return joined;
-}
-
-/**
  * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
  * candidate list per sampled node among the samples, prunes it HNSW-style to m = degree / 4 links
  * (with at least one leaving the component), and writes the links both ways into the graph.
- * Then every node without in-edges gets one, and join_components joins the components that
- * remain. Out of device memory, it stops early and leaves a valid graph.
+ * Then every node without in-edges gets one. Out of device memory, it stops early and leaves a
+ * valid graph.
  */
 template <typename T>
 void bridge_host_graph(raft::resources const& res,
@@ -1016,6 +889,7 @@ void bridge_host_graph(raft::resources const& res,
                                           d_counters.data_handle());
       RAFT_CUDA_TRY(cudaPeekAtLastError());
       unsigned long long counters[3];
+
       raft::copy(h_rows.data_handle(), d_rows.data_handle(), s * degree, stream);
       raft::copy(counters, d_counters.data_handle(), 3, stream);
       raft::resource::sync_stream(res);
@@ -1044,8 +918,8 @@ void bridge_host_graph(raft::resources const& res,
       if (sizes.size() >= before) { break; }
     }
 
-    std::unordered_set<uint64_t> kept;
     {
+      std::unordered_set<uint64_t> kept;
       std::vector<uint32_t> in_degree(n);
       raft::copy(in_degree.data(), d_in_degree.data_handle(), n, stream);
       raft::resource::sync_stream(res);
@@ -1054,30 +928,6 @@ void bridge_host_graph(raft::resources const& res,
         RAFT_LOG_INFO("CAGRA graph bridging gave %lu nodes without in-edges one", repaired);
         relabel();
       }
-    }
-    for (int round = 0; round < kMaxJoinRounds && sizes.size() > 1; round++) {
-      const auto start      = std::chrono::steady_clock::now();
-      const uint64_t before = sizes.size();
-      const uint64_t edges  = join_components(res,
-                                             in,
-                                             graph,
-                                             d_labels.view(),
-                                             d_sizes.view(),
-                                             d_in_degree.view(),
-                                             d_flags.view(),
-                                             before,
-                                             kept,
-                                             round);
-      relabel();
-      const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-      RAFT_LOG_INFO(
-        "CAGRA graph joining round %d: %lu -> %lu weakly connected components, %lu edges, %.0f ms",
-        round + 1,
-        before,
-        sizes.size(),
-        edges,
-        ms);
     }
   } catch (std::bad_alloc const& e) {
     RAFT_LOG_WARN("CAGRA graph bridging stopped early, out of memory: %s", e.what());
