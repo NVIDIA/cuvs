@@ -21,7 +21,13 @@ constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 /** The device memory of one batch of candidate lists in a graph bridging pass. */
 constexpr static size_t kBridgeCandidateBatchBytes = size_t{256} << 20;
 
-/** Peak device memory of bridging a disconnected graph after optimize. */
+/** Upper bound of the device memory of bridging a disconnected graph after optimize. */
 size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree);
+
+/** Upper bound of the host memory of bridging a disconnected graph after optimize. */
+size_t bridge_host_workspace_size(size_t n_rows,
+                                  size_t dim,
+                                  size_t dtype_size,
+                                  size_t graph_degree);
 
 }  // namespace cuvs::neighbors::cagra::helpers

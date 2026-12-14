@@ -109,18 +109,37 @@ std::tuple<size_t, size_t, size_t, size_t> optimize_workspace_size(size_t n_rows
   return std::make_tuple(total_host, total_dev, total_host_fixed, total_dev_fixed);
 }
 
-// Per node: component labels, in-degrees, component sizes and sample flags. Per sampled node of
-// a pass: its vector (also staged in the dataset type for host data), graph row, id and label, m
-// links, and twice m symmetric link keys with their ranks. Plus one batch of candidate lists.
+// Per node: component labels, in-degrees and component sizes. Per sampled node of a pass: its
+// vector (also staged in the dataset type for host data) and norm, graph row, id, label and row
+// start, num_links links, and twice num_links symmetric link keys with their ranks. Plus one batch
+// of candidate lists and the distance tile of their brute-force search.
+// The buffers of the phases of a pass (link selection, symmetrization, graph write, relabeling)
+// never coexist, but are summed. The sum also covers what is not listed: the thrust sort
+// temporaries of the symmetrization, the row batch of relabeling a host graph and the output tiles
+// of the brute-force search. select_k takes its buffers from the workspace resource. Not covered:
+// the sizes of very many components, about 12 bytes per component while relabeling.
 size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree)
 {
-  const size_t s        = std::min(n_rows, kBridgeMaxSample);
-  const size_t m        = std::max<size_t>(graph_degree / 4, 1);
-  const size_t per_node = 3 * sizeof(uint32_t) + sizeof(uint8_t);
-  const size_t per_sample =
-    dim * (sizeof(float) + dtype_size) + (graph_degree + 2) * sizeof(uint32_t) +
-    m * (sizeof(uint32_t) + sizeof(float)) + 4 * m * (sizeof(uint64_t) + sizeof(float));
-  return n_rows * per_node + s * per_sample + kBridgeCandidateBatchBytes;
+  const size_t num_samples = std::min(n_rows, kBridgeMaxSample);
+  const size_t num_links   = std::max<size_t>(graph_degree / 4, 1);
+  const size_t per_node    = 3 * sizeof(uint32_t);
+  const size_t per_sample  = dim * (sizeof(float) + dtype_size) + sizeof(float) +
+                            (graph_degree + 2) * sizeof(uint32_t) + sizeof(uint64_t) +
+                            num_links * (sizeof(uint32_t) + sizeof(float)) +
+                            4 * num_links * (sizeof(uint64_t) + sizeof(float));
+  // brute_force compares 512 queries at a time (1024 for dim <= 32) with all samples.
+  const size_t search_tile = (dim <= 32 ? 1024 : 512) * num_samples * sizeof(float);
+  return n_rows * per_node + num_samples * per_sample + kBridgeCandidateBatchBytes + search_tile;
+}
+
+// Per sampled node of a pass: its id, its vector staged in the dataset type for host data, and its
+// graph row staged for a host graph. The staged vectors are freed before the rows are staged, but
+// both are summed.
+size_t bridge_host_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree)
+{
+  const size_t num_samples = std::min(n_rows, kBridgeMaxSample);
+  const size_t per_sample  = sizeof(uint32_t) + dim * dtype_size + graph_degree * sizeof(uint32_t);
+  return num_samples * per_sample;
 }
 
 // All sizes are in bytes
@@ -152,6 +171,8 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
       n_rows, graph_degree, intermediate_graph_degree, sizeof(uint32_t), guarantee_connectivity);
   const size_t bridge_gpu_mem =
     bridge ? bridge_workspace_size(n_rows, dim, dtype_size, graph_degree) : 0;
+  const size_t bridge_host_mem =
+    bridge ? bridge_host_workspace_size(n_rows, dim, dtype_size, graph_degree) : 0;
 
   size_t kmeans_trainset_ratio = std::max<size_t>(
     1,
@@ -202,8 +223,8 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
     {kmeans_gpu_mem, search_phase_dev, gpu_workspace_size, bridge_gpu_mem, create_index_gpu_mem});
 
   // The graph (and its optimize workspace) stays resident across phases
-  size_t total_host =
-    graph_host_mem + host_workspace_size + std::max(kmeans_host_mem, search_io_host);
+  size_t total_host = graph_host_mem + host_workspace_size +
+                      std::max({kmeans_host_mem, search_io_host, bridge_host_mem});
 
   return std::make_pair(total_host, total_dev);
 }
@@ -230,11 +251,16 @@ inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources cons
     bridge ? bridge_workspace_size(
                dataset.extent(0), dataset.extent(1), cuda_data_type_size(dtype), graph_degree)
            : 0;
+  const size_t bridge_host_mem =
+    bridge ? bridge_host_workspace_size(
+               dataset.extent(0), dataset.extent(1), cuda_data_type_size(dtype), graph_degree)
+           : 0;
 
   size_t graph_host_mem =
     dataset.extent(0) * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
-  size_t total_host = nnd_host + graph_host_mem + host_workspace_size;
+  // NN-descent's host buffers are freed before bridging.
+  size_t total_host = graph_host_mem + host_workspace_size + std::max(nnd_host, bridge_host_mem);
   size_t total_dev  = std::max({nnd_dev, gpu_workspace_size, bridge_gpu_mem});
   return std::make_pair(total_host, total_dev);
 }
