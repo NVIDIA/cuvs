@@ -974,11 +974,10 @@ void search(raft::resources const& res,
 }
 
 template <typename T, typename DistT, typename AccessorT, typename LayoutT = raft::row_major>
-cuvs::neighbors::brute_force::index<T, DistT> build(
+std::optional<raft::device_vector<DistT, int64_t>> compute_dataset_norms(
   raft::resources const& res,
   mdspan<const T, matrix_extent<int64_t>, LayoutT, AccessorT> dataset,
-  cuvs::distance::DistanceType metric,
-  DistT metric_arg)
+  cuvs::distance::DistanceType metric)
 {
   // certain distance metrics can benefit by pre-calculating the norms for the index dataset
   // which lets us avoid calculating these at query time
@@ -1001,6 +1000,8 @@ cuvs::neighbors::brute_force::index<T, DistT> build(
     }();
 
     norms = raft::make_device_vector<DistT, int64_t>(res, dataset.extent(0));
+    // Updating to an empty dataset must also discard the old norms without launching a reduction.
+    if (dataset.extent(0) == 0) { return norms; }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
     if (metric == cuvs::distance::DistanceType::CosineExpanded) {
       raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
@@ -1011,7 +1012,17 @@ cuvs::neighbors::brute_force::index<T, DistT> build(
     }
   }
 
+  return norms;
+}
+
+template <typename T, typename DistT, typename AccessorT, typename LayoutT = raft::row_major>
+cuvs::neighbors::brute_force::index<T, DistT> build(
+  raft::resources const& res,
+  mdspan<const T, matrix_extent<int64_t>, LayoutT, AccessorT> dataset,
+  cuvs::distance::DistanceType metric,
+  DistT metric_arg)
+{
   return cuvs::neighbors::brute_force::index<T, DistT>(
-    res, dataset, std::move(norms), metric, metric_arg);
+    res, dataset, compute_dataset_norms<T, DistT>(res, dataset, metric), metric, metric_arg);
 }
 }  // namespace cuvs::neighbors::detail
