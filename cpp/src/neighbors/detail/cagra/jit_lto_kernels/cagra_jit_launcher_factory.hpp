@@ -318,7 +318,7 @@ std::shared_ptr<rtcx::algorithm_launcher> build_apply_filter_only_launcher(
 /// Build a JIT rtcx::algorithm_launcher for single-CTA CAGRA search (runtime VPQ / metric → tag
 /// dispatch). `SampleFilterJitTag` is `cuvs::neighbors::detail::tag_filter_none`,
 /// `tag_filter_bitset`, or use `sample_filter_jit_tag_t<SAMPLE_FILTER_T>`. `tuning` is ignored for
-/// the persistent kernel.
+/// the persistent kernel, and its early exit for filtered searches.
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
@@ -333,6 +333,12 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
   single_cta_tuning tuning                                              = {})
 {
   if (persistent) { tuning = {}; }
+  // An early-exited child keeps the upper bound as its distance. That is only safe while the
+  // internal top-k cannot lose entries: a sample filter vacates slots after the children are
+  // scored, and such a child could then fill one (or the final result) without a real distance.
+  if (!std::is_same_v<SampleFilterJitTag, cuvs::neighbors::detail::tag_filter_none>) {
+    tuning.early_exit = false;
+  }
   using DataTag   = decltype(get_data_type_tag<DataT>());
   using IndexTag  = decltype(get_index_type_tag<IndexT>());
   using DistTag   = decltype(get_distance_type_tag<DistanceT>());

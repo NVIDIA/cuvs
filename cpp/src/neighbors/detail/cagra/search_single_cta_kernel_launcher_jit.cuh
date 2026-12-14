@@ -800,6 +800,7 @@ single_cta_tuning select_single_cta_tuning(
     tuning.distance = single_cta_tune::sm70;
   }
   // Squared L2 partial distances only grow. Pays at itopk <= 128 on 9.x, <= 256 on 10.0+.
+  // The launcher factory drops it again for filtered searches.
   const bool squared_l2  = dataset_desc.metric == cuvs::distance::DistanceType::L2Expanded ||
                            dataset_desc.metric == cuvs::distance::DistanceType::L2Unexpanded;
   const size_t max_itopk = tuning.distance == single_cta_tune::sm100  ? 256
