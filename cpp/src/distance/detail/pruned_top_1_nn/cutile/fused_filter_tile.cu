@@ -14,6 +14,7 @@
 
 #include <raft/core/error.hpp>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 
 #include <cuda_fp16.h>
@@ -140,7 +141,7 @@ void launch_fused_filter(const raft::resources& handle,
   void* bitmap_ptr            = bitmap;
   const int unit              = 1;
 
-  dim3 grid((n_rows + tile.tile_m - 1) / tile.tile_m, 1, 1);
+  dim3 grid(raft::div_rounding_up_safe(n_rows, tile.tile_m), 1, 1);
   dim3 block(1, 1, 1);
   // Each array as (pointer, shape..., stride...), then the scalars; the tile sizes are compiled in.
   raft::launch_kernel(handle,

@@ -29,6 +29,7 @@
 #include <raft/random/rng_state.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/error.hpp>
 
@@ -229,7 +230,7 @@ class pruned_assignment {
       rows_per_group = int64_t{2} * device.multiProcessorCount * tile->tile_m;
     }
 #endif
-    const auto aligned_batch_size = initial_batch_size / rows_per_group * rows_per_group;
+    const auto aligned_batch_size = raft::round_down_safe(initial_batch_size, rows_per_group);
     const auto batch_size =
       std::min(n_rows, aligned_batch_size > 0 ? aligned_batch_size : initial_batch_size);
     const auto budget = std::min<std::size_t>(
@@ -263,7 +264,7 @@ class pruned_assignment {
 
     // Prefer full waves when one fits. The filter's tile height preserves buffer alignment.
     const auto fitting_rows = lo * alignment;
-    const auto wave_rows    = fitting_rows / rows_per_group * rows_per_group;
+    const auto wave_rows    = raft::round_down_safe(fitting_rows, rows_per_group);
     return wave_rows > 0 ? wave_rows : fitting_rows;
   }
 

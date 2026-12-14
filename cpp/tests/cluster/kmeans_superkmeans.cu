@@ -11,6 +11,7 @@
 #include <raft/core/error.hpp>
 #include <raft/core/handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/linalg/unary_op.cuh>
 #include <raft/matrix/sample_rows.cuh>
 #include <raft/random/make_blobs.cuh>
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <string>
 #include <utility>
@@ -381,6 +383,37 @@ TEST_P(KmeansSuperKMeansPruned, Pruned)
 INSTANTIATE_TEST_SUITE_P(DimensionTails,
                          KmeansSuperKMeansPruned,
                          ::testing::Values(kDim, kDim + kRowAlignmentBytes / sizeof(half)));
+
+TEST(KmeansSuperKMeans, ShrinksBatchWithLimitedWorkspace)
+{
+  constexpr int64_t n_rows              = 64 * 1024;
+  constexpr std::size_t workspace_bytes = 32 * 1024 * 1024;
+  raft::handle_t handle;
+  // The FP16 row prefixes alone would consume the entire pool in a single batch.
+  raft::resource::set_workspace_to_pool_resource(handle, workspace_bytes);
+  auto X         = raft::make_device_matrix<float, int64_t>(handle, n_rows, kDim);
+  auto centroids = raft::make_device_matrix<float, int64_t>(handle, kClusters, kDim);
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    X.data_handle(), 0, X.size() * sizeof(float), raft::resource::get_cuda_stream(handle).get()));
+
+  cuvs::cluster::kmeans::experimental::superkmeans_params params;
+  params.n_iters = 2;
+  float inertia  = -1;
+  try {
+    cuvs::cluster::kmeans::experimental::fit(handle,
+                                             params,
+                                             raft::make_const_mdspan(X.view()),
+                                             centroids.view(),
+                                             raft::make_host_scalar_view(&inertia));
+  } catch (const raft::logic_error& e) {
+    if (std::string{e.what()}.find("SuperKMeans pruning kernel is unavailable") !=
+        std::string::npos) {
+      GTEST_SKIP() << e.what();
+    }
+    throw;
+  }
+  EXPECT_EQ(inertia, 0.0f);
+}
 
 TEST(KmeansSuperKMeans, AlignmentRequirements)
 {
