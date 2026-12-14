@@ -177,10 +177,12 @@ void compute_sparse(raft::resources const& handle,
   // A pair is `row of x * n + row of y`, so sorted pairs are ordered by row and then by column.
   thrust::sort(raft::resource::get_thrust_policy(handle), pairs.begin(), pairs.end());
   adj.initialize_sparsity(static_cast<int64_t>(pairs.size()));
+  // raft gives a matrix's shape only through its structure view, and warns when asked for the
+  // view of an empty matrix; a search that finds nothing is not worth a warning.
+  if (pairs.is_empty()) { return; }
   auto structure = adj.structure_view();
   RAFT_EXPECTS(structure.get_n_rows() == m && structure.get_n_cols() == n,
                "adj must have one row per row of x and one column per row of y.");
-  if (pairs.is_empty()) { return; }
   auto pairs_view =
     raft::make_device_vector_view<const int64_t, int64_t>(pairs.data(), pairs.size());
   raft::linalg::map(
