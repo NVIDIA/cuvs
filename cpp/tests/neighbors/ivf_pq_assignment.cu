@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../src/neighbors/ivf_pq/ivf_pq_assignment.cuh"
 #include "../test_utils.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -284,6 +286,60 @@ TEST_F(IvfPqAssignmentBuild, DatasetListsFollowTheOptIn)
   auto agree                  = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
   EXPECT_LT(agree, 0.999);
   EXPECT_GT(agree, 0.1);
+}
+
+// An index keeps its approximate-assignment setting through serialize and deserialize, and the
+// loaded index rebuilds what it needs for it.
+class IvfPqAssignmentSerialize : public IvfPqAssignment {
+ protected:
+  auto round_trip(const index<int64_t>& idx) -> index<int64_t>
+  {
+    std::stringstream stream;
+    serialize(res_, stream, idx);
+    index<int64_t> loaded(res_);
+    deserialize(res_, stream, &loaded);
+    return loaded;
+  }
+
+  // Builds an index on the data, round-trips it, and returns how well the labels that transform
+  // gives for the data with the loaded index agree with the exhaustive assignment.
+  auto loaded_agreement(const std::optional<ivf_assignment_params>& assignment) -> double
+  {
+    auto data         = make_dataset(64);
+    auto data_view    = raft::make_const_mdspan(data.view());
+    auto params       = make_params(DistanceType::L2Expanded);
+    params.assignment = assignment;
+    auto loaded       = round_trip(build(res_, params, data_view));
+    return agreement(transform_labels(loaded, data_view), exhaustive_labels(loaded, data_view));
+  }
+};
+
+TEST_F(IvfPqAssignmentSerialize, OffStaysOff) { EXPECT_EQ(loaded_agreement(std::nullopt), 1.0); }
+
+TEST_F(IvfPqAssignmentSerialize, OptInSurvives)
+{
+  ivf_assignment_params assignment;
+  assignment.n_probes = 1;
+  auto agree          = loaded_agreement(assignment);
+  EXPECT_LT(agree, 0.999);
+  EXPECT_GT(agree, 0.1);
+}
+
+TEST_F(IvfPqAssignmentSerialize, ParamsSurvive)
+{
+  ivf_assignment_params assignment;
+  assignment.n_lists        = 7;
+  assignment.n_probes       = 3;
+  assignment.kmeans_n_iters = 5;
+  auto data                 = make_dataset(64);
+  auto params               = make_params(DistanceType::L2Expanded);
+  params.assignment         = assignment;
+  auto loaded               = round_trip(build(res_, params, raft::make_const_mdspan(data.view())));
+  const auto& state         = detail::assignment_access::get(loaded);
+  ASSERT_TRUE(state);
+  EXPECT_EQ(state->params.n_lists, 7u);
+  EXPECT_EQ(state->params.n_probes, 3u);
+  EXPECT_EQ(state->params.kmeans_n_iters, 5u);
 }
 
 }  // namespace cuvs::neighbors::ivf_pq

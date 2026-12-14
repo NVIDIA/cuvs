@@ -72,14 +72,6 @@ using namespace cuvs::spatial::knn::detail;  // NOLINT
 
 using internal_extents_t = int64_t;  // The default mdspan extent type used internally.
 
-inline cuvs::distance::DistanceType coarse_clustering_metric(
-  cuvs::distance::DistanceType metric) noexcept
-{
-  return metric == cuvs::distance::DistanceType::InnerProduct
-           ? cuvs::distance::DistanceType::L2Expanded
-           : metric;
-}
-
 /**
  * @brief Compute residual vectors from the source dataset given by selected indices.
  *

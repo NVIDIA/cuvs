@@ -24,6 +24,14 @@
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
+inline cuvs::distance::DistanceType coarse_clustering_metric(
+  cuvs::distance::DistanceType metric) noexcept
+{
+  return metric == cuvs::distance::DistanceType::InnerProduct
+           ? cuvs::distance::DistanceType::L2Expanded
+           : metric;
+}
+
 /**
  * The approximate-assignment setting of an index and the IVF-Flat index over its cluster centers
  * that the assignment searches. The IVF-Flat index is derived from the centers, so it is built on
