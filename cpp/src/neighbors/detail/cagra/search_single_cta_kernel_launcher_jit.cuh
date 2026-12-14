@@ -814,6 +814,7 @@ single_cta_tuning select_single_cta_tuning(
 /**
  * Grow the small visited hash while the CTAs per SM hold, until it stops resetting within
  * max_iterations (fewer revisits). Pays on CC 10.0+, and on 9.x at itopk <= 128.
+ * Only when hashmap_min_bitlen is left at 0 (auto): an explicit value keeps the planned size.
  */
 template <typename IndexT>
 void grow_small_hash(single_cta_tune tune,
@@ -826,7 +827,7 @@ void grow_small_hash(single_cta_tune tune,
                      size_t& small_hash_bitlen,
                      size_t& small_hash_reset_interval)
 {
-  if (small_hash_bitlen == 0) { return; }
+  if (small_hash_bitlen == 0 || ps.hashmap_min_bitlen != 0) { return; }
   const bool pays =
     tune == single_cta_tune::sm100 || (tune == single_cta_tune::sm90 && ps.itopk_size <= 128);
   if (!pays) { return; }
@@ -892,12 +893,13 @@ void select_and_run(
   uint32_t topk,
   uint32_t num_itopk_candidates,
   uint32_t block_size,  //
-  uint32_t smem_size,
-  int64_t hash_bitlen,
+  uint32_t& smem_size,
+  int64_t& hash_bitlen,
   IndexT* hashmap_ptr,
-  size_t small_hash_bitlen,
-  size_t small_hash_reset_interval,
+  size_t& small_hash_bitlen,
+  size_t& small_hash_reset_interval,
   uint32_t num_seeds,
+  bool& small_hash_tuned,
   SampleFilterT sample_filter,
   cudaStream_t stream)
 {
@@ -967,15 +969,19 @@ void select_and_run(
 
     using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
     auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
-    grow_small_hash<IndexT>(tuning.search,
-                            kernel.handle,
-                            block_size,
-                            ps,
-                            num_itopk_candidates,
-                            smem_size,
-                            hash_bitlen,
-                            small_hash_bitlen,
-                            small_hash_reset_interval);
+    // The plan keeps the grown hash, so only its first batch of queries pays for the tuning.
+    if (!small_hash_tuned) {
+      grow_small_hash<IndexT>(tuning.search,
+                              kernel.handle,
+                              block_size,
+                              ps,
+                              num_itopk_candidates,
+                              smem_size,
+                              hash_bitlen,
+                              small_hash_bitlen,
+                              small_hash_reset_interval);
+      small_hash_tuned = true;
+    }
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed
     const auto* dev_desc = dataset_desc.dev_ptr(stream);
