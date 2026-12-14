@@ -192,25 +192,35 @@ class BoundedGemmTest : public ::testing::TestWithParam<BoundedGemmInputs> {
     }
     auto adj =
       raft::make_device_coo_matrix<bool, int64_t, int64_t, int64_t>(handle_, p.n_queries, p.n_rows);
-    if (per_row) {
-      std::vector<float> host_radii(p.n_queries);
-      std::transform(limits.begin(), limits.end(), host_radii.begin(), [](int64_t limit) {
-        return static_cast<float>(to_distance(limit));
-      });
-      auto radii = raft::make_device_vector<float, int64_t>(handle_, p.n_queries);
-      raft::update_device(radii.data_handle(), host_radii.data(), host_radii.size(), stream);
-      epsilon_neighborhood::compute(handle_,
-                                    raft::make_const_mdspan(x.view()),
-                                    raft::make_const_mdspan(y.view()),
-                                    adj,
-                                    raft::make_const_mdspan(radii.view()));
-    } else {
-      epsilon_neighborhood::compute(handle_,
-                                    raft::make_const_mdspan(x.view()),
-                                    raft::make_const_mdspan(y.view()),
-                                    adj,
-                                    static_cast<float>(to_distance(eps)));
-    }
+    std::vector<float> host_radii(p.n_queries);
+    std::transform(limits.begin(), limits.end(), host_radii.begin(), [](int64_t limit) {
+      return static_cast<float>(to_distance(limit));
+    });
+    auto radii = raft::make_device_vector<float, int64_t>(handle_, p.n_queries);
+    raft::update_device(radii.data_handle(), host_radii.data(), host_radii.size(), stream);
+    auto const n_expected = static_cast<int64_t>(expected.size());
+    auto const metric     = cuvs::distance::DistanceType::L2Expanded;
+    auto search           = [&](int64_t max_neighbors) {
+      return per_row ? epsilon_neighborhood::compute(handle_,
+                                                     raft::make_const_mdspan(x.view()),
+                                                     raft::make_const_mdspan(y.view()),
+                                                     adj,
+                                                     raft::make_const_mdspan(radii.view()),
+                                                     metric,
+                                                     max_neighbors)
+                               : epsilon_neighborhood::compute(handle_,
+                                                     raft::make_const_mdspan(x.view()),
+                                                     raft::make_const_mdspan(y.view()),
+                                                     adj,
+                                                     static_cast<float>(to_distance(eps)),
+                                                     metric,
+                                                     max_neighbors);
+    };
+    // One neighbor too many for the cap: they are counted, and none is returned.
+    ASSERT_GT(n_expected, 0);
+    ASSERT_EQ(search(n_expected - 1), n_expected);
+    ASSERT_EQ(adj.get_elements().size(), 0u);
+    ASSERT_EQ(search(n_expected), n_expected);
 
     auto structure = adj.structure_view();
     ASSERT_EQ(structure.get_nnz(), static_cast<int64_t>(expected.size()));

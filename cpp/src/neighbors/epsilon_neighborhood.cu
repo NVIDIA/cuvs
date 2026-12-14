@@ -119,18 +119,20 @@ raft::device_vector<distance_t, int64_t> squared_norms(raft::resources const& ha
  * each row's radius, then sort them into row-major order.
  */
 template <typename value_t>
-void compute_sparse(raft::resources const& handle,
-                    raft::device_matrix_view<const value_t, int64_t, raft::row_major> x,
-                    raft::device_matrix_view<const value_t, int64_t, raft::row_major> y,
-                    raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-                    raft::device_vector_view<const float, int64_t> eps,
-                    cuvs::distance::DistanceType metric)
+int64_t compute_sparse(raft::resources const& handle,
+                       raft::device_matrix_view<const value_t, int64_t, raft::row_major> x,
+                       raft::device_matrix_view<const value_t, int64_t, raft::row_major> y,
+                       raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                       raft::device_vector_view<const float, int64_t> eps,
+                       cuvs::distance::DistanceType metric,
+                       int64_t max_neighbors)
 {
   RAFT_EXPECTS(metric == cuvs::distance::DistanceType::L2Expanded ||
                  metric == cuvs::distance::DistanceType::L2Unexpanded,
                "The sparse epsilon neighborhood supports only squared L2 distance.");
   RAFT_EXPECTS(x.extent(1) == y.extent(1), "x and y must have the same number of columns.");
   RAFT_EXPECTS(eps.extent(0) == x.extent(0), "eps must have one radius per row of x.");
+  RAFT_EXPECTS(max_neighbors >= 0, "max_neighbors must not be negative.");
 #if CUVS_CUTILE_ENABLED
   using distance_t = cuvs::neighbors::detail::bounded_gemm_cutile_distance_t<value_t>;
   const int64_t m  = x.extent(0);
@@ -164,7 +166,9 @@ void compute_sparse(raft::resources const& handle,
     },
     eps);
 
-  auto pairs = cuvs::neighbors::detail::launch_bounded_gemm_tile(handle,
+  constexpr auto kMaskBytes = cuvs::neighbors::detail::kBoundedGemmCutileMaskBytes;
+  int64_t n_found           = 0;
+  auto pairs                = cuvs::neighbors::detail::launch_bounded_gemm_tile(handle,
                                                                  y_rows,
                                                                  y_norms.data_handle(),
                                                                  n,
@@ -172,14 +176,17 @@ void compute_sparse(raft::resources const& handle,
                                                                  x_norms.data_handle(),
                                                                  limits.data_handle(),
                                                                  m,
-                                                                 dim);
+                                                                 dim,
+                                                                 kMaskBytes,
+                                                                 max_neighbors,
+                                                                 &n_found);
 
   // A pair is `row of x * n + row of y`, so sorted pairs are ordered by row and then by column.
   thrust::sort(raft::resource::get_thrust_policy(handle), pairs.begin(), pairs.end());
   adj.initialize_sparsity(static_cast<int64_t>(pairs.size()));
   // raft gives a matrix's shape only through its structure view, and warns when asked for the
   // view of an empty matrix; a search that finds nothing is not worth a warning.
-  if (pairs.is_empty()) { return; }
+  if (pairs.is_empty()) { return n_found; }
   auto structure = adj.structure_view();
   RAFT_EXPECTS(structure.get_n_rows() == m && structure.get_n_cols() == n,
                "adj must have one row per row of x and one column per row of y.");
@@ -199,6 +206,7 @@ void compute_sparse(raft::resources const& handle,
     handle,
     raft::make_device_vector_view<bool, int64_t>(adj.get_elements().data(), pairs.size()),
     true);
+  return n_found;
 #else
   RAFT_FAIL("The sparse epsilon neighborhood requires cuVS to be built with cuTile support.");
 #endif
@@ -206,59 +214,65 @@ void compute_sparse(raft::resources const& handle,
 
 /** compute_sparse with the same radius for every row of x. */
 template <typename value_t>
-void compute_sparse(raft::resources const& handle,
-                    raft::device_matrix_view<const value_t, int64_t, raft::row_major> x,
-                    raft::device_matrix_view<const value_t, int64_t, raft::row_major> y,
-                    raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-                    float eps,
-                    cuvs::distance::DistanceType metric)
+int64_t compute_sparse(raft::resources const& handle,
+                       raft::device_matrix_view<const value_t, int64_t, raft::row_major> x,
+                       raft::device_matrix_view<const value_t, int64_t, raft::row_major> y,
+                       raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                       float eps,
+                       cuvs::distance::DistanceType metric,
+                       int64_t max_neighbors)
 {
   RAFT_EXPECTS(!std::isnan(eps), "eps must be a number.");
   auto radii = raft::make_device_vector<float, int64_t>(handle, x.extent(0));
   raft::matrix::fill(handle, radii.view(), eps);
-  compute_sparse(handle, x, y, adj, raft::make_const_mdspan(radii.view()), metric);
+  return compute_sparse(
+    handle, x, y, adj, raft::make_const_mdspan(radii.view()), metric, max_neighbors);
 }
 
 }  // namespace
 
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             float eps,
-             cuvs::distance::DistanceType metric)
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                float eps,
+                cuvs::distance::DistanceType metric,
+                int64_t max_neighbors)
 {
-  compute_sparse(handle, x, y, adj, eps, metric);
+  return compute_sparse(handle, x, y, adj, eps, metric, max_neighbors);
 }
 
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             raft::device_vector_view<const float, int64_t> eps,
-             cuvs::distance::DistanceType metric)
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                raft::device_vector_view<const float, int64_t> eps,
+                cuvs::distance::DistanceType metric,
+                int64_t max_neighbors)
 {
-  compute_sparse(handle, x, y, adj, eps, metric);
+  return compute_sparse(handle, x, y, adj, eps, metric, max_neighbors);
 }
 
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             float eps,
-             cuvs::distance::DistanceType metric)
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                float eps,
+                cuvs::distance::DistanceType metric,
+                int64_t max_neighbors)
 {
-  compute_sparse(handle, x, y, adj, eps, metric);
+  return compute_sparse(handle, x, y, adj, eps, metric, max_neighbors);
 }
 
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             raft::device_vector_view<const float, int64_t> eps,
-             cuvs::distance::DistanceType metric)
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                raft::device_vector_view<const float, int64_t> eps,
+                cuvs::distance::DistanceType metric,
+                int64_t max_neighbors)
 {
-  compute_sparse(handle, x, y, adj, eps, metric);
+  return compute_sparse(handle, x, y, adj, eps, metric, max_neighbors);
 }
 
 // Explicit template instantiations

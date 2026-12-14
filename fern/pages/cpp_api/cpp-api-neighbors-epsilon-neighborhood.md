@@ -55,15 +55,16 @@ Currently, only L2Unexpanded (L2-squared) distance metric is supported. Other me
 Computes the epsilon neighborhood of int8 vectors as a sparse adjacency matrix.
 
 ```cpp
-void compute(raft::resources const& handle,
+int64_t compute(raft::resources const& handle,
 raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
 raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
 raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
 float eps,
-cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 ```
 
-The coordinate (COO) matrix `adj` holds one element (i, j) for every row j of `y` whose squared L2 distance to row i of `x` is at most `eps`, ordered by i and then by j. The matrix is resized to the number of neighbors found, so its memory grows with the neighborhoods instead of with m * n. Distances between int8 vectors are computed exactly.
+The coordinate (COO) matrix `adj` holds one element (i, j) for every row j of `y` whose squared L2 distance to row i of `x` is at most `eps`, ordered by i and then by j. The matrix is resized to the number of neighbors found, so its memory grows with the neighborhoods instead of with m * n; `max_neighbors` bounds it. Distances between int8 vectors are computed exactly.
 
 This overload requires a cuVS build with cuTile support and a GPU it has kernels for; it throws otherwise.
 
@@ -77,22 +78,26 @@ This overload requires a cuVS build with cuTile support and a GPU it has kernels
 | `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
 | `eps` | in | `float` | defines epsilon neighborhood radius, as a squared L2 distance |
 | `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `max_neighbors` | in | `int64_t` | most neighbors to return. When more are found, `adj` is left with no elements and only their number is returned.<br />Default: `std::numeric_limits<int64_t>::max()`. |
 
 **Returns**
 
-`void`
+`int64_t`
+
+the number of neighbors found
 
 **Additional overload:** `neighbors::epsilon_neighborhood::compute`
 
 Computes the epsilon neighborhood of half-precision vectors as a sparse adjacency matrix.
 
 ```cpp
-void compute(raft::resources const& handle,
+int64_t compute(raft::resources const& handle,
 raft::device_matrix_view<const half, int64_t, raft::row_major> x,
 raft::device_matrix_view<const half, int64_t, raft::row_major> y,
 raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
 float eps,
-cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 ```
 
 As the int8 overload, except that distances are computed in single precision as `\|x\|^2 + \|y\|^2 - 2 <x, y>`. Their rounding error grows with the squared norms of the two rows, so a pair whose distance differs from `eps` by less than that error may fall on either side of it; this includes close pairs of rows with large norms.
@@ -107,22 +112,26 @@ As the int8 overload, except that distances are computed in single precision as 
 | `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
 | `eps` | in | `float` | defines epsilon neighborhood radius, as a squared L2 distance |
 | `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `max_neighbors` | in | `int64_t` | most neighbors to return. When more are found, `adj` is left with no elements and only their number is returned.<br />Default: `std::numeric_limits<int64_t>::max()`. |
 
 **Returns**
 
-`void`
+`int64_t`
+
+the number of neighbors found
 
 **Additional overload:** `neighbors::epsilon_neighborhood::compute`
 
 Computes the epsilon neighborhood of int8 vectors with one radius per row of `x`.
 
 ```cpp
-void compute(raft::resources const& handle,
+int64_t compute(raft::resources const& handle,
 raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
 raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
 raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
 raft::device_vector_view<const float, int64_t> eps,
-cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 ```
 
 As the single-radius int8 overload, except that row i of `x` keeps the rows of `y` whose squared L2 distance to it is at most `eps[i]`. A row whose radius is negative or NaN has no neighbors.
@@ -137,22 +146,26 @@ As the single-radius int8 overload, except that row i of `x` keeps the rows of `
 | `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
 | `eps` | in | `raft::device_vector_view<const float, int64_t>` | epsilon neighborhood radius of each row of `x`, as a squared L2 distance [on device] [len = m] |
 | `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `max_neighbors` | in | `int64_t` | most neighbors to return. When more are found, `adj` is left with no elements and only their number is returned.<br />Default: `std::numeric_limits<int64_t>::max()`. |
 
 **Returns**
 
-`void`
+`int64_t`
+
+the number of neighbors found
 
 **Additional overload:** `neighbors::epsilon_neighborhood::compute`
 
 Computes the epsilon neighborhood of half-precision vectors with one radius per row of `x`.
 
 ```cpp
-void compute(raft::resources const& handle,
+int64_t compute(raft::resources const& handle,
 raft::device_matrix_view<const half, int64_t, raft::row_major> x,
 raft::device_matrix_view<const half, int64_t, raft::row_major> y,
 raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
 raft::device_vector_view<const float, int64_t> eps,
-cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 ```
 
 As the single-radius half-precision overload, except that row i of `x` keeps the rows of `y` whose squared L2 distance to it is at most `eps[i]`. A row whose radius is NaN has no neighbors.
@@ -167,7 +180,10 @@ As the single-radius half-precision overload, except that row i of `x` keeps the
 | `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
 | `eps` | in | `raft::device_vector_view<const float, int64_t>` | epsilon neighborhood radius of each row of `x`, as a squared L2 distance [on device] [len = m] |
 | `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `max_neighbors` | in | `int64_t` | most neighbors to return. When more are found, `adj` is left with no elements and only their number is returned.<br />Default: `std::numeric_limits<int64_t>::max()`. |
 
 **Returns**
 
-`void`
+`int64_t`
+
+the number of neighbors found

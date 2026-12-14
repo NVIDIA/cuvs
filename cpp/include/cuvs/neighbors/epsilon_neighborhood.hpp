@@ -12,6 +12,9 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 
+#include <cstdint>
+#include <limits>
+
 namespace CUVS_EXPORT cuvs {
 namespace neighbors {
 namespace epsilon_neighborhood {
@@ -75,7 +78,7 @@ void compute(raft::resources const& handle,
  * The coordinate (COO) matrix `adj` holds one element (i, j) for every row j of `y` whose squared
  * L2 distance to row i of `x` is at most `eps`, ordered by i and then by j. The matrix is resized
  * to the number of neighbors found, so its memory grows with the neighborhoods instead of with
- * m * n. Distances between int8 vectors are computed exactly.
+ * m * n; `max_neighbors` bounds it. Distances between int8 vectors are computed exactly.
  *
  * This overload requires a cuVS build with cuTile support and a GPU it has kernels for; it throws
  * otherwise.
@@ -105,13 +108,17 @@ void compute(raft::resources const& handle,
  * @param[in]  eps    defines epsilon neighborhood radius, as a squared L2 distance
  * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
  *                    supported.
+ * @param[in]  max_neighbors most neighbors to return. When more are found, `adj` is left with no
+ *                    elements and only their number is returned.
+ * @return the number of neighbors found
  */
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             float eps,
-             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                float eps,
+                cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+                int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 
 /**
  * @brief Computes the epsilon neighborhood of half-precision vectors as a sparse adjacency matrix.
@@ -129,13 +136,17 @@ void compute(raft::resources const& handle,
  * @param[in]  eps    defines epsilon neighborhood radius, as a squared L2 distance
  * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
  *                    supported.
+ * @param[in]  max_neighbors most neighbors to return. When more are found, `adj` is left with no
+ *                    elements and only their number is returned.
+ * @return the number of neighbors found
  */
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             float eps,
-             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                float eps,
+                cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+                int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 
 /**
  * @brief Computes the epsilon neighborhood of int8 vectors with one radius per row of `x`.
@@ -152,13 +163,17 @@ void compute(raft::resources const& handle,
  *                    [on device] [len = m]
  * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
  *                    supported.
+ * @param[in]  max_neighbors most neighbors to return. When more are found, `adj` is left with no
+ *                    elements and only their number is returned.
+ * @return the number of neighbors found
  */
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             raft::device_vector_view<const float, int64_t> eps,
-             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                raft::device_vector_view<const float, int64_t> eps,
+                cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+                int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 
 /**
  * @brief Computes the epsilon neighborhood of half-precision vectors with one radius per row of
@@ -176,13 +191,17 @@ void compute(raft::resources const& handle,
  *                    [on device] [len = m]
  * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
  *                    supported.
+ * @param[in]  max_neighbors most neighbors to return. When more are found, `adj` is left with no
+ *                    elements and only their number is returned.
+ * @return the number of neighbors found
  */
-void compute(raft::resources const& handle,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
-             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
-             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
-             raft::device_vector_view<const float, int64_t> eps,
-             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+int64_t compute(raft::resources const& handle,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+                raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+                raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+                raft::device_vector_view<const float, int64_t> eps,
+                cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
+                int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
 
 /** @} */  // end group epsilon_neighborhood_cpp_l2
 

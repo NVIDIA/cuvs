@@ -93,11 +93,14 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
   const bounded_gemm_cutile_distance_t<DataT>* limits,
   int64_t n_queries,
   int64_t dim,
-  size_t max_mask_bytes)
+  size_t max_mask_bytes,
+  int64_t max_pairs,
+  int64_t* n_found)
 {
   RAFT_EXPECTS(is_bounded_gemm_tile_available(dataset, queries, dim),
                "Requested cuTile bounded GEMM backend is unavailable for this input/device");
-  RAFT_EXPECTS(n_rows >= 0 && n_queries >= 0, "cuTile bounded GEMM requires nonnegative sizes");
+  RAFT_EXPECTS(n_rows >= 0 && n_queries >= 0 && max_pairs >= 0,
+               "cuTile bounded GEMM requires nonnegative sizes");
   RAFT_EXPECTS(n_rows == 0 || n_queries <= std::numeric_limits<int64_t>::max() / n_rows,
                "cuTile bounded GEMM reports each pair as an int64");
   RAFT_EXPECTS(dataset_norms != nullptr && query_norms != nullptr && limits != nullptr,
@@ -108,6 +111,7 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
 
   const auto stream = raft::resource::get_cuda_stream(handle);
   rmm::device_uvector<int64_t> pairs(0, stream);
+  if (n_found != nullptr) { *n_found = 0; }
   if (n_rows == 0 || n_queries == 0) { return pairs; }
 
   BoundedGemmTilePlanner<DataT> planner;
@@ -224,12 +228,19 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
                  raft::make_device_vector_view<const uint32_t, int64_t>(mask_words, n_words),
                  raft::make_host_scalar_view<const int64_t, int64_t>(&n_bits),
                  launch_pairs.view());
-      int64_t n_found = 0;
-      raft::update_host(&n_found, launch_pairs.data_handle(), 1, stream);
+      int64_t n_launch = 0;
+      raft::update_host(&n_launch, launch_pairs.data_handle(), 1, stream);
       raft::resource::sync_stream(handle, stream);
-      if (n_found == 0) { continue; }
-      if (static_cast<size_t>(n_pairs + n_found) > pairs.size()) {
-        pairs.resize(std::max<size_t>(n_pairs + n_found, 2 * pairs.size()), stream);
+      if (n_launch == 0) { continue; }
+      n_pairs += n_launch;
+      // Past max_pairs the pairs are only counted, and the ones held so far are let go.
+      if (n_pairs > max_pairs) {
+        pairs = rmm::device_uvector<int64_t>(0, stream);
+        continue;
+      }
+      if (static_cast<size_t>(n_pairs) > pairs.size()) {
+        pairs.resize(std::min<size_t>(std::max<size_t>(n_pairs, 2 * pairs.size()), max_pairs),
+                     stream);
       }
 
       append_set_bits_kernel<<<append_blocks, kAppendBlockSize, 0, stream.get()>>>(
@@ -242,10 +253,10 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
         pairs.data(),
         device_pairs.data_handle());
       RAFT_CUDA_TRY(cudaGetLastError());
-      n_pairs += n_found;
     }
   }
-  pairs.resize(n_pairs, stream);
+  if (n_found != nullptr) { *n_found = n_pairs; }
+  if (n_pairs <= max_pairs) { pairs.resize(n_pairs, stream); }
   return pairs;
 }
 
@@ -262,7 +273,9 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
     const bounded_gemm_cutile_distance_t<DataT>*,                                    \
     int64_t,                                                                         \
     int64_t,                                                                         \
-    size_t)
+    size_t,                                                                          \
+    int64_t,                                                                         \
+    int64_t*)
 
 CUVS_INST_BOUNDED_GEMM_TILE(int8_t);
 CUVS_INST_BOUNDED_GEMM_TILE(half);

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace cuvs::neighbors::detail {
@@ -57,6 +58,8 @@ bool is_bounded_gemm_tile_available(const DataT* dataset, const DataT* queries, 
  * @param[in] dim dimension of the dataset and queries
  * @param[in] max_mask_bytes bytes of survivor bits written per launch; a launch covers at least
  *                           one tile of queries by one tile of dataset rows, whatever this is
+ * @param[in] max_pairs most pairs to return; when more are found, none are returned
+ * @param[out] n_found number of pairs found, when not null
  * @return each pair as `query * n_rows + dataset row`, in no particular order
  */
 template <typename DataT>
@@ -71,6 +74,8 @@ rmm::device_uvector<int64_t> launch_bounded_gemm_tile(
   const bounded_gemm_cutile_distance_t<DataT>* limits,
   int64_t n_queries,
   int64_t dim,
-  size_t max_mask_bytes = kBoundedGemmCutileMaskBytes);
+  size_t max_mask_bytes = kBoundedGemmCutileMaskBytes,
+  int64_t max_pairs     = std::numeric_limits<int64_t>::max(),
+  int64_t* n_found      = nullptr);
 
 }  // namespace cuvs::neighbors::detail
