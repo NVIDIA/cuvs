@@ -44,8 +44,8 @@ RAFT_DEVICE_INLINE_FUNCTION auto active_team_sum(T x) -> T
   return x;
 }
 
-/// `EarlyExit`: after each block pass but the last (run by all team lanes), give up once the partial
-/// distance exceeds `threshold`; the team then sums to the upper bound.
+/// `EarlyExit`: after each block pass but the last (run by all team lanes), give up once the
+/// partial distance exceeds `threshold`; the team then sums to the upper bound.
 template <typename DescriptorT, typename TuneTag = tag_tune_sm70, bool EarlyExit = false>
 RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   const typename DescriptorT::DATA_T* __restrict__ dataset_ptr,

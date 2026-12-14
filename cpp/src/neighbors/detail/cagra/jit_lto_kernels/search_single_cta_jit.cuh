@@ -139,10 +139,9 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes(
     const bool valid_child = child_id != invalid_index;
     DistanceT child_dist;
     if constexpr (EarlyExit) {
-      child_dist = cuvs::neighbors::cagra::detail::compute_distance_early_exit<DataT,
-                                                                                IndexT,
-                                                                                DistanceT>(
-        args, child_id, valid_child, team_size_bits, prune_threshold);
+      child_dist =
+        cuvs::neighbors::cagra::detail::compute_distance_early_exit<DataT, IndexT, DistanceT>(
+          args, child_id, valid_child, team_size_bits, prune_threshold);
     } else {
       child_dist = cuvs::neighbors::cagra::detail::compute_distance<DataT, IndexT, DistanceT>(
         args, child_id, valid_child, team_size_bits);
@@ -402,9 +401,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     // The internal top-k is sorted here; a child must beat its last entry.
     DistanceT prune_threshold = utils::get_max_value<DistanceT>();
     if constexpr (EarlyExit) {
-      prune_threshold = result_distances_buffer[TOPK_BY_BITONIC_SORT
-                                                  ? device::swizzling(internal_topk - 1)
-                                                  : internal_topk - 1];
+      prune_threshold =
+        result_distances_buffer[TOPK_BY_BITONIC_SORT ? device::swizzling(internal_topk - 1)
+                                                     : internal_topk - 1];
     }
     compute_distance_to_child_nodes<TuneTag, EarlyExit, IndexT, DistanceT, DataT>(
       result_indices_buffer + internal_topk,

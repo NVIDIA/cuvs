@@ -71,10 +71,8 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
   } else {
     planner.add_setup_workspace_device_function(
       dataset_desc.team_size, dataset_desc.dataset_block_dim, tuning.distance);
-    planner.add_compute_distance_device_function(dataset_desc.metric,
-                                                 dataset_desc.team_size,
-                                                 dataset_desc.dataset_block_dim,
-                                                 tuning.distance);
+    planner.add_compute_distance_device_function(
+      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim, tuning.distance);
   }
   planner.add_search_kernel_fragment(topk_by_bitonic_sort,
                                      bitonic_sort_and_merge_multi_warps,

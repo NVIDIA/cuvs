@@ -801,8 +801,8 @@ single_cta_tuning select_single_cta_tuning(
   }
   // Squared L2 partial distances only grow. Pays at itopk <= 128 on 9.x, <= 256 on 10.0+.
   // The launcher factory drops it again for filtered searches.
-  const bool squared_l2  = dataset_desc.metric == cuvs::distance::DistanceType::L2Expanded ||
-                           dataset_desc.metric == cuvs::distance::DistanceType::L2Unexpanded;
+  const bool squared_l2 = dataset_desc.metric == cuvs::distance::DistanceType::L2Expanded ||
+                          dataset_desc.metric == cuvs::distance::DistanceType::L2Unexpanded;
   const size_t max_itopk = tuning.distance == single_cta_tune::sm100  ? 256
                            : tuning.distance == single_cta_tune::sm90 ? 128
                                                                       : 0;
@@ -843,8 +843,7 @@ void grow_small_hash(single_cta_tune tune,
   RAFT_CUDA_TRY(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
   RAFT_CUDA_TRY(
     cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
-  RAFT_CUDA_TRY(
-    cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
   cudaFuncAttributes kernel_attrs;
   RAFT_CUDA_TRY(cudaFuncGetAttributes(&kernel_attrs, kernel));
   // The occupancy APIs (incl. AvailableDynamicSMemPerBlock) cap dynamic smem at the kernel's
