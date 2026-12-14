@@ -38,7 +38,6 @@
 #include <limits>
 #include <new>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace cuvs::neighbors::cagra::detail::graph {
@@ -641,64 +640,10 @@ auto gather_vectors(raft::resources const& res,
 }
 
 /**
- * Writes u -> v unless present, into an empty slot or else over the edge to the target with the
- * largest in-degree (at least 2). Slots in `kept` are not replaced, and the new one joins them.
- */
-auto insert_edge(raft::host_matrix_view<uint32_t, int64_t> graph,
-                 uint32_t u,
-                 uint32_t v,
-                 std::vector<uint32_t>& in_degree,
-                 std::unordered_set<uint64_t>& kept) -> bool
-{
-  const uint64_t n      = graph.extent(0);
-  const uint64_t degree = graph.extent(1);
-  uint32_t* row         = &graph(u, 0);
-  if (std::find(row, row + degree, v) != row + degree) { return true; }
-  int64_t slot = -1;
-  for (uint64_t j = 0; j < degree; j++) {
-    if (kept.count(u * degree + j) != 0) { continue; }
-    const uint32_t w = row[j];
-    if (w >= n) {
-      slot = j;
-      break;
-    }
-    if (in_degree[w] > 1 && (slot < 0 || in_degree[w] > in_degree[row[slot]])) { slot = j; }
-  }
-  if (slot < 0) { return false; }
-  if (row[slot] < n) { in_degree[row[slot]]--; }
-  row[slot] = v;
-  in_degree[v]++;
-  kept.insert(u * degree + slot);
-  return true;
-}
-
-/** Gives each node without in-edges one from its nearest out-neighbor with a slot to spare. */
-auto repair_in_degree(raft::host_matrix_view<uint32_t, int64_t> graph,
-                      std::vector<uint32_t>& in_degree,
-                      std::unordered_set<uint64_t>& kept) -> uint64_t
-{
-  const uint64_t n      = graph.extent(0);
-  const uint64_t degree = graph.extent(1);
-  uint64_t repaired     = 0;
-  for (uint64_t v = 0; v < n; v++) {
-    if (in_degree[v] != 0) { continue; }
-    for (uint64_t j = 0; j < degree; j++) {
-      const uint32_t u = graph(v, j);
-      if (u < n && u != v && insert_edge(graph, u, uint32_t(v), in_degree, kept)) {
-        repaired++;
-        break;
-      }
-    }
-  }
-  return repaired;
-}
-
-/**
  * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
  * candidate list per sampled node among the samples, prunes it HNSW-style to m = degree / 4 links
  * (with at least one leaving the component), and writes the links both ways into the graph.
- * Then every node without in-edges gets one. Out of device memory, it stops early and leaves a
- * valid graph.
+ * Out of device memory, it stops early and leaves a valid graph.
  */
 template <typename T>
 void bridge_host_graph(raft::resources const& res,
@@ -916,18 +861,6 @@ void bridge_host_graph(raft::resources const& res,
         counters[2],
         ms);
       if (sizes.size() >= before) { break; }
-    }
-
-    {
-      std::unordered_set<uint64_t> kept;
-      std::vector<uint32_t> in_degree(n);
-      raft::copy(in_degree.data(), d_in_degree.data_handle(), n, stream);
-      raft::resource::sync_stream(res);
-      const uint64_t repaired = repair_in_degree(graph, in_degree, kept);
-      if (repaired > 0) {
-        RAFT_LOG_INFO("CAGRA graph bridging gave %lu nodes without in-edges one", repaired);
-        relabel();
-      }
     }
   } catch (std::bad_alloc const& e) {
     RAFT_LOG_WARN("CAGRA graph bridging stopped early, out of memory: %s", e.what());
