@@ -73,10 +73,6 @@ struct is_nonzero {
   __device__ auto operator()(uint32_t v) const -> bool { return v != 0; }
 };
 
-struct is_set {
-  __device__ auto operator()(uint8_t v) const -> bool { return v != 0; }
-};
-
 struct key_row {
   __host__ __device__ auto operator()(uint64_t key) const -> uint64_t { return key >> 32; }
 };
@@ -131,20 +127,20 @@ __global__ void kern_flatten(uint32_t* parent, uint64_t n)
 }
 
 /** Takes each node with probability 1 / sample_rate of its component, and every root. */
-__global__ void kern_sample(const uint32_t* labels,
-                            const uint32_t* sizes,
-                            uint64_t n,
-                            uint32_t ratio,
-                            uint32_t cap,
-                            uint64_t seed,
-                            uint8_t* flags)
-{
-  const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
-  if (i >= n) { return; }
-  const uint32_t root = labels[i];
-  const uint64_t rate = sample_rate(ratio, sizes[root], cap);
-  flags[i]            = root == i || splitmix64(seed ^ splitmix64(i)) % rate == 0;
-}
+struct is_sampled {
+  const uint32_t* labels;
+  const uint32_t* sizes;
+  uint32_t ratio;
+  uint32_t cap;
+  uint64_t seed;
+
+  __device__ auto operator()(uint32_t i) const -> bool
+  {
+    const uint32_t root = labels[i];
+    const uint64_t rate = sample_rate(ratio, sizes[root], cap);
+    return root == i || splitmix64(seed ^ splitmix64(i)) % rate == 0;
+  }
+};
 
 /** One warp per row: out[r] = data[ids[r]] as float, unit length when `normalize`. */
 template <typename T>
@@ -458,6 +454,8 @@ void label_components(raft::resources const& res,
                       raft::device_vector_view<uint32_t, int64_t> labels,
                       raft::device_vector_view<uint32_t, int64_t> in_degree)
 {
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> block_scope(
+    "cagra::graph::bridge_components/label");
   auto stream = raft::resource::get_cuda_stream(res);
   thrust::sequence(
     raft::resource::get_thrust_policy(res), labels.data_handle(), labels.data_handle() + n);
@@ -495,10 +493,10 @@ auto component_sizes(raft::resources const& res,
   const uint64_t count  = thrust::count_if(policy, first, first + n, is_nonzero{});
   auto d_out            = raft::make_device_vector<uint32_t, int64_t>(res, count);
   thrust::copy_if(policy, first, first + n, d_out.data_handle(), is_nonzero{});
+  thrust::sort(policy, d_out.data_handle(), d_out.data_handle() + count);
   std::vector<uint32_t> out(count);
   raft::copy(out.data(), d_out.data_handle(), count, stream);
   raft::resource::sync_stream(res);
-  std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -508,7 +506,7 @@ struct sample_plan {
   uint64_t sample         = 0;  // expected
 };
 
-/** Expected number of nodes kern_sample takes from a component */
+/** Expected number of nodes is_sampled takes from a component */
 auto expected_samples(uint64_t ratio, uint64_t size, uint64_t cap) -> uint64_t
 {
   return 1 + size / sample_rate(ratio, size, cap);
@@ -565,40 +563,29 @@ struct node_sample {
   std::vector<uint32_t> h_ids;
 };
 
-/** The nodes kern_sample takes, with their component labels. */
+/** The nodes is_sampled takes, with their component labels. */
 auto draw_sample(raft::resources const& res,
                  raft::device_vector_view<uint32_t, int64_t> labels,
                  raft::device_vector_view<uint32_t, int64_t> sizes,
-                 raft::device_vector_view<uint8_t, int64_t> flags,
                  uint64_t ratio,
                  uint32_t cap,
                  uint64_t seed) -> node_sample
 {
-  const uint64_t n           = labels.extent(0);
-  auto stream                = raft::resource::get_cuda_stream(res);
-  auto policy                = raft::resource::get_thrust_policy(res);
-  const uint32_t num_threads = 256;
-  const uint32_t num_blocks  = raft::ceildiv<uint64_t>(n, num_threads);
-  kern_sample<<<num_blocks, num_threads, 0, stream.get()>>>(
-    labels.data_handle(),
-    sizes.data_handle(),
-    n,
-    static_cast<uint32_t>(std::min<uint64_t>(ratio, kNoLink)),
-    cap,
-    seed,
-    flags.data_handle());
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
-  const uint8_t* f = flags.data_handle();
-  const uint64_t s = thrust::count_if(policy, f, f + n, is_set{});
+  const uint64_t n = labels.extent(0);
+  auto stream      = raft::resource::get_cuda_stream(res);
+  auto policy      = raft::resource::get_thrust_policy(res);
+  const is_sampled sampled{labels.data_handle(),
+                           sizes.data_handle(),
+                           static_cast<uint32_t>(std::min<uint64_t>(ratio, kNoLink)),
+                           cap,
+                           seed};
+  const thrust::counting_iterator<uint32_t> first(0);
+  const thrust::counting_iterator<uint32_t> last(static_cast<uint32_t>(n));
+  const uint64_t s = thrust::count_if(policy, first, last, sampled);
   node_sample out{raft::make_device_vector<uint32_t, int64_t>(res, s),
                   raft::make_device_vector<uint32_t, int64_t>(res, s),
                   std::vector<uint32_t>(s)};
-  thrust::copy_if(policy,
-                  thrust::counting_iterator<uint32_t>(0),
-                  thrust::counting_iterator<uint32_t>(static_cast<uint32_t>(n)),
-                  f,
-                  out.ids.data_handle(),
-                  is_set{});
+  thrust::copy_if(policy, first, last, out.ids.data_handle(), sampled);
   thrust::gather(policy,
                  out.ids.data_handle(),
                  out.ids.data_handle() + s,
@@ -664,6 +651,8 @@ void bridge_graph(
   const uint64_t degree = graph.extent(1);
   const auto dim        = static_cast<uint32_t>(dataset_stride);
   if (mode == bridge_mode::off || n < 2) { return; }
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "cagra::graph::bridge_components(%zu, %zu)", n, degree);
 
   using cuvs::distance::DistanceType;
   const bool cosine = metric == DistanceType::CosineExpanded;
@@ -691,8 +680,6 @@ void bridge_graph(
   RAFT_CUDA_TRY(cudaFuncSetAttribute(
     kern_project_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, int(project_smem)));
 
-  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
-    "cagra::graph::bridge_components(%zu, %zu)", n, degree);
   auto stream                 = raft::resource::get_cuda_stream(res);
   auto policy                 = raft::resource::get_thrust_policy(res);
   const uint32_t m            = std::clamp<uint32_t>(degree / 4, 1, kMaxLinks);
@@ -703,7 +690,6 @@ void bridge_graph(
     auto d_labels    = raft::make_device_vector<uint32_t, int64_t>(res, n);
     auto d_in_degree = raft::make_device_vector<uint32_t, int64_t>(res, n);
     auto d_sizes     = raft::make_device_vector<uint32_t, int64_t>(res, n);
-    auto d_flags     = raft::make_device_vector<uint8_t, int64_t>(res, n);
     auto relabel     = [&]() {
       label_components(res, graph.data_handle(), n, degree, d_labels.view(), d_in_degree.view());
       sizes = component_sizes(res, d_labels.view(), d_sizes.view());
@@ -712,6 +698,8 @@ void bridge_graph(
     if (sizes.size() <= 1) { return; }
 
     for (int pass = 0; pass < kMaxPasses && sizes.size() > 1; pass++) {
+      raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pass_scope(
+        "cagra::graph::bridge_components/pass(%d)", pass + 1);
       const auto start      = std::chrono::steady_clock::now();
       const uint64_t before = sizes.size();
       const auto plan       = plan_sample(sizes, m);
@@ -719,7 +707,6 @@ void bridge_graph(
       auto sample      = draw_sample(res,
                                 d_labels.view(),
                                 d_sizes.view(),
-                                d_flags.view(),
                                 plan.ratio,
                                 kMaxCandidates / kCandidateCoverage,
                                 0x2955ull + pass);
@@ -823,6 +810,8 @@ void bridge_graph(
       if constexpr (graph_on_device) {
         rows = graph.data_handle();
       } else {
+        raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> rows_scope(
+          "cagra::graph::bridge_components/rows");
 #pragma omp parallel for
         for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
           std::copy(&graph(sample.h_ids[a], 0), &graph(sample.h_ids[a], 0) + degree, &h_rows(a, 0));
@@ -854,6 +843,8 @@ void bridge_graph(
       raft::copy(counters, d_counters.data_handle(), 3, stream);
       raft::resource::sync_stream(res);
       if constexpr (!graph_on_device) {
+        raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> rows_scope(
+          "cagra::graph::bridge_components/rows");
 #pragma omp parallel for
         for (int64_t a = 0; a < static_cast<int64_t>(s); a++) {
           std::copy(&h_rows(a, 0), &h_rows(a, 0) + degree, &graph(sample.h_ids[a], 0));
