@@ -1460,6 +1460,9 @@ auto build(raft::resources const& handle,
   -> cuvs::neighbors::ivf_pq::index<IdxT>
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("ivf_pq::build(%u)", dim);
+  if (index_params.assignment) {
+    check_assignment_supported(dim, coarse_clustering_metric(index_params.metric));
+  }
   auto stream = raft::resource::get_cuda_stream(handle);
 
   auto pq_dim = index_params.pq_dim == 0 ? index<IdxT>::calculate_pq_dim(dim) : index_params.pq_dim;
@@ -1516,6 +1519,7 @@ auto build(raft::resources const& handle,
                                                 index_params.codes_layout);
 
   index<IdxT> view_index(std::move(impl));
+  assignment_access::set(view_index, index_params.assignment);
 
   utils::memzero(
     view_index.accum_sorted_sizes().data_handle(), view_index.accum_sorted_sizes().size(), stream);

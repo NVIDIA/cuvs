@@ -342,4 +342,40 @@ TEST_F(IvfPqAssignmentSerialize, ParamsSurvive)
   EXPECT_EQ(state->params.kmeans_n_iters, 5u);
 }
 
+// An index made from precomputed centers and codebooks takes the opt-in too: extend places the
+// vectors by the approximate assignment.
+TEST_F(IvfPqAssignmentBuild, FromComponentsFollowsTheOptIn)
+{
+  auto data                = make_dataset(64);
+  auto data_view           = raft::make_const_mdspan(data.view());
+  auto params              = make_params(DistanceType::L2Expanded);
+  params.add_data_on_build = false;
+  auto trained             = build(res_, params, data_view);
+
+  params.assignment           = ivf_assignment_params{};
+  params.assignment->n_probes = 1;
+  auto idx                    = build(res_,
+                   params,
+                   trained.dim(),
+                   trained.pq_centers(),
+                   trained.centers(),
+                   trained.centers_rot(),
+                   trained.rotation_matrix());
+  extend(res_, data_view, std::nullopt, &idx);
+  auto agree = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
+  EXPECT_LT(agree, 0.999);
+  EXPECT_GT(agree, 0.1);
+}
+
+// The constructor that takes index_params refuses a dimension the assignment cannot serve, and
+// keeps the opt-in otherwise.
+TEST_F(IvfPqAssignmentBuild, ConstructorFollowsTheOptIn)
+{
+  auto params       = make_params(DistanceType::L2Expanded);
+  params.assignment = ivf_assignment_params{};
+  EXPECT_THROW(index<int64_t>(res_, params, 30), raft::logic_error);
+  index<int64_t> idx(res_, params, 64);
+  EXPECT_TRUE(detail::assignment_access::get(idx));
+}
+
 }  // namespace cuvs::neighbors::ivf_pq
