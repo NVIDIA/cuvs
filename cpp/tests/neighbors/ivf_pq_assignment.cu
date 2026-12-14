@@ -271,4 +271,19 @@ TEST_F(IvfPqAssignmentBuild, DimensionNotDivisibleByFourThrows)
   EXPECT_THROW(build(res_, params, raft::make_const_mdspan(data.view())), raft::logic_error);
 }
 
+// With the opt-in, build assigns the dataset it adds by the approximate assignment too, using the
+// index it made for the trainset.
+TEST_F(IvfPqAssignmentBuild, DatasetListsFollowTheOptIn)
+{
+  auto data                   = make_dataset(64);
+  auto data_view              = raft::make_const_mdspan(data.view());
+  auto params                 = make_params(DistanceType::L2Expanded);
+  params.assignment           = ivf_assignment_params{};
+  params.assignment->n_probes = 1;
+  auto idx                    = build(res_, params, data_view);
+  auto agree                  = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
+  EXPECT_LT(agree, 0.999);
+  EXPECT_GT(agree, 0.1);
+}
+
 }  // namespace cuvs::neighbors::ivf_pq

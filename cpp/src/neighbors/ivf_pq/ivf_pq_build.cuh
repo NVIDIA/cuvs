@@ -1300,6 +1300,9 @@ auto build(raft::resources const& handle,
   utils::memzero(impl->data_ptrs().data_handle(), impl->data_ptrs().size(), stream);
   utils::memzero(impl->inds_ptrs().data_handle(), impl->inds_ptrs().size(), stream);
 
+  // The index over the cluster centers for the approximate assignment (index_params::assignment).
+  std::optional<cuvs::neighbors::ivf_flat::index<float, int64_t>> centers_index;
+
   {
     raft::random::RngState random_state{137};
     auto trainset_ratio = std::max<size_t>(
@@ -1386,8 +1389,23 @@ auto build(raft::resources const& handle,
     }
     auto labels_view =
       raft::make_device_vector_view<uint32_t, internal_extents_t>(labels.data(), n_rows_train);
-    cuvs::cluster::kmeans::predict(
-      handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
+    if (params.assignment) {
+      centers_index.emplace(build_centers_index(
+        handle, *params.assignment, centers_const_view, coarse_clustering_metric(impl->metric())));
+      cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
+      assign_params.n_probes = params.assignment->n_probes;
+      cuvs::neighbors::ivf_flat::detail::assign_dataset(handle,
+                                                        *centers_index,
+                                                        assign_params,
+                                                        trainset.data_handle(),
+                                                        static_cast<int64_t>(n_rows_train),
+                                                        static_cast<int64_t>(impl->dim()),
+                                                        labels.data(),
+                                                        utils::mapping<float>{});
+    } else {
+      cuvs::cluster::kmeans::predict(
+        handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
+    }
 
     // Make rotation matrix
     helpers::make_rotation_matrix(handle, impl->rotation_matrix(), params.force_random_rotation);
@@ -1419,6 +1437,9 @@ auto build(raft::resources const& handle,
   }
   index<IdxT> idx(std::move(impl));
   assignment_access::set(idx, params.assignment);
+  if (centers_index) {
+    assignment_access::get(idx)->centers_index.emplace(std::move(*centers_index));
+  }
 
   // add the data if necessary
   if (params.add_data_on_build) {
