@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_flat {
@@ -282,6 +283,53 @@ TEST_P(FastTop1Test, InPlaceListEditInvalidatesNorms)
     res_, raft::make_const_mdspan(codes.view()), idx_->veclen(), 0, lists[label]->data.view());
   raft::resource::sync_stream(res_);
   expect_matches_default();
+}
+
+// Lists grown in place through the const `lists()` leave the norms kept by the index describing
+// fewer rows. The next call must not use them: it recomputes them, so the added rows, which are far
+// from every query, still do not win. Only L2 tells far rows apart this way.
+TEST_P(FastTop1Test, GrownListsWithoutInvalidationRecomputeNorms)
+{
+  const inputs p = GetParam();
+  if (p.metric != DistanceType::L2Expanded && p.metric != DistanceType::L2SqrtExpanded) {
+    GTEST_SKIP() << "far rows are told apart by L2 only";
+  }
+  constexpr uint32_t kFarRows = 4;
+  if (p.n_probes != 0 || p.n_queries < kFarRows) {
+    GTEST_SKIP() << "the lists that grow must be probed";
+  }
+  std::vector<int64_t> ids, ids_grown;
+  std::vector<float> dists, dists_grown;
+  search_with(fast_top1_mode::ON, ids, dists);  // fills the norms
+
+  auto far_rows = raft::make_device_matrix<float, uint32_t>(res_, kFarRows, p.dim);
+  raft::linalg::map(
+    res_,
+    raft::make_device_vector_view<const float, int64_t>(queries_->data_handle(), kFarRows * p.dim),
+    raft::make_device_vector_view<float, int64_t>(far_rows.data_handle(), kFarRows * p.dim),
+    raft::mul_const_op<float>(100.0f));
+  bool grown = false;
+  for (const auto& list : std::as_const(*idx_).lists()) {
+    const uint32_t old_size = list->size.load();
+    const uint32_t n_add    = std::min<uint32_t>(kFarRows, list->indices.extent(0) - old_size);
+    if (n_add == 0) { continue; }
+    helpers::codepacker::pack(
+      res_,
+      raft::make_device_matrix_view<const float, uint32_t>(far_rows.data_handle(), n_add, p.dim),
+      idx_->veclen(),
+      old_size,
+      list->data.view());
+    std::vector<int64_t> new_ids(n_add, 3 * kIdOffset);
+    raft::update_device(list->indices.data_handle() + old_size, new_ids.data(), n_add, stream_);
+    list->size.store(old_size + n_add);
+    grown = true;
+  }
+  if (!grown) { GTEST_SKIP() << "no list has spare capacity"; }
+  raft::resource::sync_stream(res_);
+
+  search_with(fast_top1_mode::ON, ids_grown, dists_grown);
+  EXPECT_EQ(ids_grown, ids);
+  EXPECT_EQ(dists_grown, dists);
 }
 
 // With little workspace the queries are processed in tiles, with the same result.

@@ -951,6 +951,7 @@ void assign_gemm_loop(raft::resources const& res,
 // What the index keeps between calls: the per-row norms of its lists.
 struct norms_buffer {
   rmm::device_uvector<float> data;
+  int64_t rows;
 };
 
 // The one place that reaches into the index's private slot for derived data.
@@ -1163,12 +1164,15 @@ static auto cached_norms(raft::resources const& res,
 {
   auto& slot = fast_top1_access::slot(fi);
   std::lock_guard<std::mutex> lock(slot.mutex);
-  if (!slot.value) {
+  // A buffer for a different number of rows is stale (lists changed without a call to the
+  // non-const `lists()`): recompute it rather than read past its end.
+  if (!slot.value || std::static_pointer_cast<norms_buffer>(slot.value)->rows != total) {
     cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
     // The index keeps the buffer, possibly beyond this call's stream and workspace: allocate it on
     // the default stream from the device's current resource.
     auto buf = std::make_shared<norms_buffer>(norms_buffer{
-      rmm::device_uvector<float>(static_cast<size_t>(total), cuda::stream_ref{cudaStreamLegacy})});
+      rmm::device_uvector<float>(static_cast<size_t>(total), cuda::stream_ref{cudaStreamLegacy}),
+      total});
     RAFT_CUDA_TRY(cudaStreamSynchronize(cudaStreamLegacy));
     flat_norms_kernel<<<fs.total_groups, 128, 0, stream>>>(fs.list_data.data_handle(),
                                                            fs.group_prefix.data_handle(),

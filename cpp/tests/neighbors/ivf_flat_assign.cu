@@ -26,9 +26,11 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_flat::detail {
@@ -72,6 +74,16 @@ inline auto operator<<(std::ostream& os, const inputs& p) -> std::ostream&
 // than the TF32 rounding error of the dot product may be swapped. Scores are compared with this
 // tolerance instead of requiring identical labels.
 constexpr double kTf32Tol = 1.0 / 512;
+
+template <typename T>
+struct quantize_op {
+  __device__ auto operator()(float x) const -> T
+  {
+    const float v = x * 32.0f + (std::is_signed_v<T> ? 0.0f : 128.0f);
+    return static_cast<T>(fminf(fmaxf(v, static_cast<float>(std::numeric_limits<T>::min())),
+                                static_cast<float>(std::numeric_limits<T>::max())));
+  }
+};
 
 class IvfAssignTest : public ::testing::TestWithParam<inputs> {
  protected:
@@ -163,6 +175,41 @@ class IvfAssignTest : public ::testing::TestWithParam<inputs> {
   {
     // The library's own check: compute capability, shared memory and a usable sm_80+ kernel image.
     return fused_available(static_cast<int>(GetParam().dim));
+  }
+
+  template <typename T, typename QuantizeOp>
+  void check_assign_dataset_mapped(QuantizeOp quantize)
+  {
+    const inputs p  = GetParam();
+    auto q_small    = raft::make_device_matrix<T, int64_t>(res_, p.n_queries, p.dim);
+    auto q_round    = raft::make_device_matrix<float, int64_t>(res_, p.n_queries, p.dim);
+    const int64_t n = p.n_queries * p.dim;
+    raft::linalg::map(
+      res_,
+      raft::make_device_vector_view<const float, int64_t>(d_queries_->data_handle(), n),
+      raft::make_device_vector_view<T, int64_t>(q_small.data_handle(), n),
+      quantize);
+    raft::linalg::map(res_,
+                      raft::make_device_vector_view<const T, int64_t>(q_small.data_handle(), n),
+                      raft::make_device_vector_view<float, int64_t>(q_round.data_handle(), n),
+                      raft::cast_op<float>());
+    assign_params sp;
+    auto expected = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_queries);
+    assign(res_, sp, *idx_, raft::make_const_mdspan(q_round.view()), expected.view());
+    auto labels = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_queries);
+    assign_dataset(res_,
+                   *idx_,
+                   sp,
+                   q_small.data_handle(),
+                   p.n_queries,
+                   p.dim,
+                   labels.data_handle(),
+                   raft::cast_op<float>());
+    std::vector<uint32_t> a(p.n_queries), b(p.n_queries);
+    raft::update_host(a.data(), expected.data_handle(), a.size(), stream_);
+    raft::update_host(b.data(), labels.data_handle(), b.size(), stream_);
+    raft::resource::sync_stream(res_);
+    EXPECT_EQ(a, b);
   }
 
   raft::device_resources res_;
@@ -294,31 +341,40 @@ TEST_P(IvfAssignTest, AssignDatasetMatchesAssign)
 // the half-rounded queries.
 TEST_P(IvfAssignTest, AssignDatasetHalfData)
 {
+  check_assign_dataset_mapped<half>(raft::cast_op<half>());
+}
+
+// The same for 8-bit integer data (the unsigned values are centered on 128).
+TEST_P(IvfAssignTest, AssignDatasetInt8Data)
+{
+  check_assign_dataset_mapped<int8_t>(quantize_op<int8_t>());
+}
+
+TEST_P(IvfAssignTest, AssignDatasetUint8Data)
+{
+  check_assign_dataset_mapped<uint8_t>(quantize_op<uint8_t>());
+}
+
+// A float view that starts mid-allocation is not 16-byte aligned. It goes through staging and gives
+// the labels of the aligned queries.
+TEST_P(IvfAssignTest, AssignDatasetUnalignedFloatData)
+{
   const inputs p  = GetParam();
-  auto q_half     = raft::make_device_matrix<half, int64_t>(res_, p.n_queries, p.dim);
-  auto q_round    = raft::make_device_matrix<float, int64_t>(res_, p.n_queries, p.dim);
   const int64_t n = p.n_queries * p.dim;
-  raft::linalg::map(
-    res_,
-    raft::make_device_vector_view<const float, int64_t>(d_queries_->data_handle(), n),
-    raft::make_device_vector_view<half, int64_t>(q_half.data_handle(), n),
-    raft::cast_op<half>());
-  raft::linalg::map(res_,
-                    raft::make_device_vector_view<const half, int64_t>(q_half.data_handle(), n),
-                    raft::make_device_vector_view<float, int64_t>(q_round.data_handle(), n),
-                    raft::cast_op<float>());
+  auto shifted    = raft::make_device_vector<float, int64_t>(res_, n + 1);
+  raft::copy(shifted.data_handle() + 1, d_queries_->data_handle(), n, stream_);
   assign_params sp;
   auto expected = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_queries);
-  assign(res_, sp, *idx_, raft::make_const_mdspan(q_round.view()), expected.view());
+  assign(res_, sp, *idx_, raft::make_const_mdspan(d_queries_->view()), expected.view());
   auto labels = raft::make_device_vector<uint32_t, int64_t>(res_, p.n_queries);
   assign_dataset(res_,
                  *idx_,
                  sp,
-                 q_half.data_handle(),
+                 shifted.data_handle() + 1,
                  p.n_queries,
                  p.dim,
                  labels.data_handle(),
-                 raft::cast_op<float>());
+                 raft::identity_op());
   std::vector<uint32_t> a(p.n_queries), b(p.n_queries);
   raft::update_host(a.data(), expected.data_handle(), a.size(), stream_);
   raft::update_host(b.data(), labels.data_handle(), b.size(), stream_);
