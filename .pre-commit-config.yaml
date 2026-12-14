@@ -4,7 +4,7 @@
 repos:
   # Runs first so a leaked credential blocks the commit before any formatter runs.
   - repo: https://github.com/NVIDIA/security-workflows
-    rev: v0.3.0
+    rev: v0.7.0
     hooks:
       - id: secret-scan-trufflehog
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -56,11 +56,21 @@ repos:
         args: ["-fallback-style=none", "-style=file", "-i"]
   - repo: local
     hooks:
+      - id: test-maven-assembly
+        name: Test Maven release assembly
+        entry: python -m pytest -q java/ci/test_assemble_maven_repo.py
+        language: python
+        additional_dependencies: ["pytest>=8.4,<10"]
+        pass_filenames: false
+        files: ^java/(ci/.*[.]py|cuvs-lucene/pom[.]xml)$
       - id: fern-api-reference
         name: fern-api-reference
         description: 'Regenerate the Fern API reference pages from the sources'
         entry: python3 fern/scripts/generate_api_reference.py --quiet
-        language: system
+        language: python
+        # Parses the Java sources (fern/scripts/java_source.py). Keep in sync
+        # with the docs group in dependencies.yaml.
+        additional_dependencies: [tree-sitter==0.27.0, tree-sitter-java==0.23.5]
         pass_filenames: false
         require_serial: true
         files: |
@@ -70,9 +80,11 @@ repos:
             ^python/cuvs/cuvs/.*[.](py|pyx|pxd)$|
             ^java/cuvs-(java|lucene)/src/main/.*[.]java$|
             ^java/cuvs-lucene/lucene-[^/]+/src/since/.*[.]java$|
+            ^java/cuvs-lucene/compat/[^/]+/src/main/.*[.]java$|
+            ^java/cuvs-lucene/lucene-[^/]+/pom[.]xml$|
             ^rust/cuvs/src/.*[.]rs$|
             ^go/.*[.]go$|
-            ^fern/scripts/generate_api_reference[.]py$|
+            ^fern/scripts/(generate_api_reference|java_source)[.]py$|
             ^fern/pages/(c|cpp|python|java|lucene|rust|go)_api/.*[.]md$|
             ^fern/pages/api_reference[.]md$|
             ^fern/docs[.]yml$
@@ -142,7 +154,6 @@ repos:
     rev: v2.4.1
     hooks:
       - id: codespell
-        additional_dependencies: [tomli]
         args: ["--toml", "pyproject.toml"]
         exclude: |
           (?x)

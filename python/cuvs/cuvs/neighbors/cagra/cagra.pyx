@@ -182,7 +182,7 @@ cdef class IndexParams:
 
     metric : str, default = "sqeuclidean"
         String denoting the metric type, valid values for metric are
-        ["sqeuclidean", "inner_product", "cosine"], where:
+        ["sqeuclidean", "inner_product", "cosine", "bitwise_jaccard"], where:
 
             - sqeuclidean is the euclidean distance without the square root
               operation, i.e.: distance(a,b) = \\sum_i (a_i - b_i)^2
@@ -190,6 +190,15 @@ cdef class IndexParams:
               distance(a, b) = \\sum_i a_i * b_i.
             - cosine distance is defined as
               distance(a, b) = 1 - \\sum_i a_i * b_i / ( ||a||_2 * ||b||_2).
+
+            - bitwise_jaccard computes Jaccard distance on packed uint8
+              bitstrings: distance(a, b) = 1 - intersection(a, b) / union(a, b).
+              Two empty bitstrings have distance zero. Each byte stores eight
+              binary features; dimensions are in bytes and unused trailing bits
+              must be zero. Pack dataset and queries with
+              ``numpy.packbits(..., axis=1)``. Use build_algo="nn_descent" or
+              build_algo="iterative_cagra_search". With build_algo="ace", all
+              partitions must use NN-descent; partitions using IVF-PQ are rejected.
 
     intermediate_graph_degree : int, default = 128
     graph_degree : int, default = 64
@@ -216,6 +225,8 @@ cdef class IndexParams:
         Parameters for ACE algorithm. If provided, it will be used for
         building the graph with ACE partitioning.
     refinement_rate: float, default = 1.0
+    guarantee_connectivity: bool, default = False
+        Whether to use MST optimization to guarantee graph connectivity.
 
     """
 
@@ -238,10 +249,18 @@ cdef class IndexParams:
                  ivf_pq_build_params: ivf_pq.IndexParams = None,
                  ivf_pq_search_params: ivf_pq.SearchParams = None,
                  ace_params: AceParams = None,
-                 refinement_rate: float = 1.0):
+                 refinement_rate: float = 1.0,
+                 guarantee_connectivity: bool = False):
         # Declare cdef variables at the top of the function
         cdef cuvsIvfPqParams_t ivf_pq_params_ptr
         cdef cuvsAceParams_t new_ace_params
+
+        if metric == "bitwise_jaccard" and build_algo == "ivf_pq":
+            raise ValueError(
+                'IVF-PQ graph construction does not support BitwiseJaccard distance. '
+                'Use build_algo="nn_descent", build_algo="iterative_cagra_search", '
+                'or build_algo="ace" with NN-descent sub-builds.'
+            )
 
         self.params.metric = <cuvsDistanceType>DISTANCE_TYPES[metric]
         self.params.intermediate_graph_degree = intermediate_graph_degree
@@ -259,6 +278,7 @@ cdef class IndexParams:
             raise ValueError(f"Unknown build_algo '{build_algo}'")
 
         self.params.nn_descent_niter = nn_descent_niter
+        self.params.guarantee_connectivity = guarantee_connectivity
 
         # Handle graph build params based on build algorithm
         if build_algo == "ace":
@@ -336,6 +356,10 @@ cdef class IndexParams:
         return self.params.nn_descent_niter
 
     @property
+    def guarantee_connectivity(self):
+        return self.params.guarantee_connectivity
+
+    @property
     def refinement_rate(self):
         # refinement_rate only applies to IVF-PQ builds
         if self.params.build_algo == cuvsCagraGraphBuildAlgo.IVF_PQ:
@@ -396,7 +420,7 @@ cdef class Index:
         output = DeviceTensorView()
         cdef cydlpack.DLManagedTensor * tensor = \
             <cydlpack.DLManagedTensor*><size_t>output.get_handle()
-        check_cuvs(cuvsCagraIndexGetDataset(self.index, tensor))
+        check_cuvs(cuvsCagraIndexGetDatasetAsDLTensor(self.index, tensor))
 
         # since we're referencing memory internal to this cagra index in the
         # output view, keep the cagra index alive as long as the output view
@@ -469,6 +493,7 @@ def build(IndexParams index_params, dataset, resources=None):
         - L2
         - InnerProduct
         - Cosine
+        - BitwiseJaccard (packed uint8 bitstrings)
 
     Parameters
     ----------

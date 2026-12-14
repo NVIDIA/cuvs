@@ -6,7 +6,7 @@ slug: user-guide/lucene
 
 NVIDIA cuVS Lucene (`cuvs-lucene`) is a pluggable [KnnVectorsFormat](https://lucene.apache.org/core/10_2_0/core/org/apache/lucene/codecs/KnnVectorsFormat.html) that offloads vector index build, and optionally search, from the CPU to NVIDIA GPUs. Because it plugs in through a standard Lucene codec, an existing Lucene application adopts it by setting a codec on its `IndexWriterConfig`; the rest of the indexing and query code is unchanged.
 
-`cuvs-lucene` supports Lucene 10.2 and 10.3, with one artifact per Lucene minor release, and is built on the [NVIDIA cuVS Java APIs](/api-reference/java-api-documentation). For installation and build instructions, see [cuVS Lucene](/installation/java#cuvs-lucene) in the Java installation guide. For class-level details, see the [Lucene API Documentation](/api-reference/lucene-api-documentation).
+`cuvs-lucene` supports Lucene 10.2 through 10.6, with one artifact per Lucene minor release, and is built on the [NVIDIA cuVS Java APIs](/api-reference/java-api-documentation). For installation and build instructions, see [cuVS Lucene](/installation/java#cuvs-lucene) in the Java installation guide. For class-level details, see the [Lucene API Documentation](/api-reference/lucene-api-documentation).
 
 ## When To Use It
 
@@ -39,7 +39,7 @@ The GPU search codec has no such fallback. Its on-disk format has no CPU reader,
 
 ## Lucene Versions and Upgrades
 
-Lucene changes its codec APIs between minor releases, so `cuvs-lucene` is published as one artifact per Lucene minor release, `cuvs-lucene-10.2` and `cuvs-lucene-10.3`; see [cuVS Lucene](/installation/java#cuvs-lucene). Use the one that matches your application's Lucene version. Against another Lucene minor release, its codecs fail when they are used; see [Troubleshooting](#troubleshooting).
+Lucene changes its codec APIs between minor releases, so `cuvs-lucene` is published as one artifact per Lucene minor release, `cuvs-lucene-10.2` through `cuvs-lucene-10.6`; see [cuVS Lucene](/installation/java#cuvs-lucene). Use the one that matches your application's Lucene version. Against another Lucene minor release, its codecs fail when they are used; see [Troubleshooting](#troubleshooting).
 
 Each codec also wraps the default codec of one Lucene release, and Lucene records the codec's name in every segment it writes. The codec that writes therefore changes with Lucene:
 
@@ -47,10 +47,11 @@ Each codec also wraps the default codec of one Lucene release, and Lucene record
 | --- | --- | --- |
 | 10.2 | `Lucene101AcceleratedHNSWCodec` | `CuVS2510GPUSearchCodec` |
 | 10.3 | `Lucene103AcceleratedHNSWCodec` | `Lucene103CuVSGPUSearchCodec` |
+| 10.4, 10.5, 10.6 | `Lucene104AcceleratedHNSWCodec` | `Lucene104CuVSGPUSearchCodec` |
 
-The quantized codecs follow the same pattern, for example `Lucene103AcceleratedHNSWScalarQuantizedCodec`; on Lucene 10.2 they are `Lucene101AcceleratedHNSWScalarQuantizedCodec` and `Lucene101AcceleratedHNSWBinaryQuantizedCodec`. `CuVSCodecs` always returns the codecs that write on the Lucene release in use, so code that creates its codecs through it does not change when the application moves to another Lucene release.
+The quantized codecs follow the same pattern, for example `Lucene104AcceleratedHNSWScalarQuantizedCodec`; on Lucene 10.2 they are `Lucene101AcceleratedHNSWScalarQuantizedCodec` and `Lucene101AcceleratedHNSWBinaryQuantizedCodec`. `CuVSCodecs` always returns the codecs that write on the Lucene release in use, so code that creates its codecs through it does not change when the application moves to another Lucene release.
 
-To upgrade Lucene, switch to the matching `cuvs-lucene` artifact. Every artifact also includes the codecs of the earlier Lucene releases it supports, so existing segments stay readable. Those codecs are read-only, like Lucene's own backward codecs: new segments, including those produced by merges, are written with the current codec. Writing with an older one throws `UnsupportedOperationException`, and since Lucene treats that as a fatal indexing error, it also closes the `IndexWriter` and loses the documents added since the last commit. Configuration that names a codec, rather than creating it through `CuVSCodecs`, has to be updated to the new name before the upgrade.
+To upgrade Lucene, switch to the matching `cuvs-lucene` artifact. Every artifact also includes the codecs of the earlier Lucene releases it supports, so existing segments stay readable. Those codecs are read-only, like Lucene's own backward codecs: new segments, including those produced by merges, are written with the current codec. Writing with an older one throws `UnsupportedOperationException`, and since Lucene treats that as a fatal indexing error, it also closes the `IndexWriter` and loses the documents added since the last commit. When the upgrade changes the codec that writes (see the table above), configuration that names a codec, rather than creating it through `CuVSCodecs`, has to be updated to the new name together with the switch to the new artifact, since the earlier one does not have the new codec. The same applies to the per-field vectors formats: from Lucene 10.4 on, the scalar-quantized format of earlier releases, class `LuceneAcceleratedHNSWScalarQuantizedVectorsFormat`, registered as `Lucene99AcceleratedHNSWScalarQuantizedVectorsFormat`, can only read, because Lucene 10.4 can no longer write the `Lucene99ScalarQuantizedVectorsFormat` it stores its vectors with. Code or configuration that uses it, such as a per-field `knnAlgorithm`, has to switch to `Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat`, which `CuVSCodecs.acceleratedHNSWScalarQuantizedFormat()` returns. A codec that wraps a codec of its own, built with the `(name, delegate)` constructor of `LuceneAcceleratedHNSWScalarQuantizedCodec`, has to switch to the `(name, delegate, acceleratedHNSWParams)` constructor of `Lucene104AcceleratedHNSWScalarQuantizedCodec`, passing `new AcceleratedHNSWParams.Builder().build()` for the defaults. Give the new codec a new name and keep the old codec registered: segments record the codec name they were written with, so the old codec is what reads them, and reusing its name for the new codec makes them unreadable.
 
 Releases before 26.12 published a single `cuvs-lucene` artifact, built for Lucene 10.2. Its coordinates are relocated to `cuvs-lucene-10.2`; see [cuVS Lucene](/installation/java#cuvs-lucene).
 
@@ -58,184 +59,17 @@ Releases before 26.12 published a single `cuvs-lucene` artifact, built for Lucen
 
 Setting one of the codecs on an `IndexWriterConfig` is the only change an existing Lucene application needs. Indexing then proceeds as it would with the default codec, and search uses the stock `KnnFloatVectorQuery`. The program below writes an index into a new temporary directory and does not delete it, so clean up between runs.
 
-```java
-import static org.apache.lucene.index.VectorSimilarityFunction.EUCLIDEAN;
-
-import com.nvidia.cuvs.lucene.AcceleratedHNSWParams;
-import com.nvidia.cuvs.lucene.CuVSCodecs;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Random;
-import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.document.Document;
-import org.apache.lucene.document.Field;
-import org.apache.lucene.document.KnnFloatVectorField;
-import org.apache.lucene.document.StringField;
-import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.KnnFloatVectorQuery;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
-
-public class AcceleratedHnswQuickstart {
-
-  private static final String ID_FIELD = "id";
-  private static final String VECTOR_FIELD = "vector_field";
-
-  public static void main(String[] args) throws Exception {
-    int numDocs = 2000;
-    int dimension = 32;
-    int topK = 5;
-
-    Random random = new Random(222);
-    float[][] dataset = generateDataset(random, numDocs, dimension);
-    Path indexDirPath = Files.createTempDirectory("cuvs-lucene-quickstart");
-
-    AcceleratedHNSWParams params = new AcceleratedHNSWParams.Builder().build();
-    Codec codec = CuVSCodecs.acceleratedHNSW(params);
-    IndexWriterConfig config = new IndexWriterConfig().setCodec(codec);
-
-    // Indexing
-    try (Directory indexDirectory = FSDirectory.open(indexDirPath);
-        IndexWriter indexWriter = new IndexWriter(indexDirectory, config)) {
-      for (int i = 0; i < numDocs; i++) {
-        Document document = new Document();
-        document.add(new StringField(ID_FIELD, Integer.toString(i), Field.Store.YES));
-        document.add(new KnnFloatVectorField(VECTOR_FIELD, dataset[i], EUCLIDEAN));
-        indexWriter.addDocument(document);
-      }
-    }
-
-    // Searching
-    try (Directory indexDirectory = FSDirectory.open(indexDirPath);
-        DirectoryReader reader = DirectoryReader.open(indexDirectory)) {
-      IndexSearcher searcher = new IndexSearcher(reader);
-      float[] queryVector = generateDataset(random, 1, dimension)[0];
-      KnnFloatVectorQuery query = new KnnFloatVectorQuery(VECTOR_FIELD, queryVector, topK);
-      TopDocs results = searcher.search(query, topK);
-
-      for (ScoreDoc scoreDoc : results.scoreDocs) {
-        Document document = searcher.storedFields().document(scoreDoc.doc);
-        System.out.println("doc " + document.get(ID_FIELD) + " score=" + scoreDoc.score);
-      }
-    }
-  }
-
-  private static float[][] generateDataset(Random random, int size, int dimensions) {
-    float[][] dataset = new float[size][dimensions];
-    for (int i = 0; i < size; i++) {
-      for (int j = 0; j < dimensions; j++) {
-        dataset[i][j] = random.nextFloat() * 100;
-      }
-    }
-    return dataset;
-  }
-}
-```
+<Code src="../../../examples/java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/examples/AcceleratedHnswExample.java" title="AcceleratedHnswExample.java" language="java" lines={[7-1000]} />
 
 Substituting `CuVSCodecs.acceleratedHNSWScalarQuantized` or `CuVSCodecs.acceleratedHNSWBinaryQuantized` is the only change needed to use a quantized variant; both take the same [`AcceleratedHNSWParams`](/api-reference/lucene-api-com-nvidia-cuvs-lucene-acceleratedhnswparams).
 
-This program is a condensed version of `AcceleratedHnswExample`. That example and a GPU search one live in the [`examples/java/cuvs-lucene`](https://github.com/NVIDIA/cuvs/tree/main/examples/java/cuvs-lucene) directory of the NVIDIA cuVS repository, which the build compiles through `./build.sh lucene --build-java-examples`.
+This program and the GPU search one below are the examples in the [`examples/java/cuvs-lucene`](https://github.com/NVIDIA/cuvs/tree/main/examples/java/cuvs-lucene) directory of the NVIDIA cuVS repository, which the build compiles through `./build.sh lucene --build-java-examples`; its README shows how to run them.
 
 ## Searching on the GPU
 
-The GPU search codec, from `CuVSCodecs.gpuSearch`, runs both index build and search on the GPU. Configure it with [`GPUSearchParams`](/api-reference/lucene-api-com-nvidia-cuvs-lucene-gpusearchparams). A stock `KnnFloatVectorQuery` already searches on the GPU against this codec, so existing query code keeps working; [`GPUKnnFloatVectorQuery`](/api-reference/lucene-api-com-nvidia-cuvs-lucene-gpuknnfloatvectorquery) adds control over the CAGRA search parameters and lets cuVS serve all segments in a single request, which is usually faster. With the default index type, which builds only a CAGRA index, a search returns at most 1024 hits from each segment. This program is the GPU counterpart of the quickstart, with a filter applied to the search:
+The GPU search codec, from `CuVSCodecs.gpuSearch`, runs both index build and search on the GPU. Configure it with [`GPUSearchParams`](/api-reference/lucene-api-com-nvidia-cuvs-lucene-gpusearchparams). A stock `KnnFloatVectorQuery` already searches on the GPU against this codec, so existing query code keeps working; [`GPUKnnFloatVectorQuery`](/api-reference/lucene-api-com-nvidia-cuvs-lucene-gpuknnfloatvectorquery) adds control over the CAGRA search parameters and lets cuVS serve all segments in a single request, which is usually faster. With the default index type, which builds only a CAGRA index, a search that goes segment by segment, as `KnnFloatVectorQuery` does, gets at most 1024 hits from each segment without a filter; with one, a segment that has to return more is searched exactly on the CPU instead. The `CAGRA_AND_BRUTE_FORCE` index type serves both on the GPU. This program is the GPU counterpart of the quickstart, with a filter applied to the search:
 
-```java
-import static org.apache.lucene.index.VectorSimilarityFunction.EUCLIDEAN;
-
-import com.nvidia.cuvs.lucene.CuVSCodecs;
-import com.nvidia.cuvs.lucene.GPUKnnFloatVectorQuery;
-import com.nvidia.cuvs.lucene.GPUSearchParams;
-import com.nvidia.cuvs.spi.CuVSProvider;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Random;
-import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.document.Document;
-import org.apache.lucene.document.Field;
-import org.apache.lucene.document.KnnFloatVectorField;
-import org.apache.lucene.document.StringField;
-import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.index.Term;
-import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.KnnFloatVectorQuery;
-import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
-
-public class GpuSearchQuickstart {
-
-  private static final String ID_FIELD = "id";
-  private static final String VECTOR_FIELD = "vector_field";
-  private static final String STATUS_FIELD = "status";
-
-  public static void main(String[] args) throws Exception {
-    // Select the process-wide RMM allocator before creating any cuVS resources or codecs.
-    CuVSProvider.provider().enableRMMAsyncMemory();
-
-    int numDocs = 2000;
-    int dimension = 32;
-    int topK = 5;
-
-    Random random = new Random(222);
-    float[][] dataset = generateDataset(random, numDocs, dimension);
-    Path indexDirPath = Files.createTempDirectory("cuvs-lucene-gpu-search");
-
-    GPUSearchParams params = new GPUSearchParams.Builder().build();
-    Codec codec = CuVSCodecs.gpuSearch(params);
-    IndexWriterConfig config = new IndexWriterConfig().setCodec(codec);
-
-    // Indexing
-    try (Directory indexDirectory = FSDirectory.open(indexDirPath);
-        IndexWriter indexWriter = new IndexWriter(indexDirectory, config)) {
-      for (int i = 0; i < numDocs; i++) {
-        Document document = new Document();
-        document.add(new StringField(ID_FIELD, Integer.toString(i), Field.Store.YES));
-        document.add(new KnnFloatVectorField(VECTOR_FIELD, dataset[i], EUCLIDEAN));
-        document.add(
-            new StringField(STATUS_FIELD, i % 2 == 0 ? "active" : "in-active", Field.Store.YES));
-        indexWriter.addDocument(document);
-      }
-    }
-
-    // Searching, restricted to the documents matching the filter
-    try (Directory indexDirectory = FSDirectory.open(indexDirPath);
-        DirectoryReader reader = DirectoryReader.open(indexDirectory)) {
-      IndexSearcher searcher = new IndexSearcher(reader);
-      float[] queryVector = generateDataset(random, 1, dimension)[0];
-      Query filter = new TermQuery(new Term(STATUS_FIELD, "active"));
-      KnnFloatVectorQuery query =
-          new GPUKnnFloatVectorQuery(VECTOR_FIELD, queryVector, topK, filter, topK, 1);
-      TopDocs results = searcher.search(query, topK);
-
-      for (ScoreDoc scoreDoc : results.scoreDocs) {
-        Document document = searcher.storedFields().document(scoreDoc.doc);
-        System.out.println("doc " + document.get(ID_FIELD) + " score=" + scoreDoc.score);
-      }
-    }
-  }
-
-  private static float[][] generateDataset(Random random, int size, int dimensions) {
-    float[][] dataset = new float[size][dimensions];
-    for (int i = 0; i < size; i++) {
-      for (int j = 0; j < dimensions; j++) {
-        dataset[i][j] = random.nextFloat() * 100;
-      }
-    }
-    return dataset;
-  }
-}
-```
+<Code src="../../../examples/java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/examples/IndexAndSearchonGPUExample.java" title="IndexAndSearchonGPUExample.java" language="java" lines={[7-1000]} />
 
 With this codec both index build and search execute on the GPU, including queries that carry a filter and segments that contain deleted documents. Unlike the accelerated HNSW codecs it has no CPU path, so a GPU must be available wherever the index is written or queried.
 
@@ -296,7 +130,11 @@ Install the handle on each search thread before that thread runs its first searc
 
 **`UnsupportedOperationException: The ... codec can only read indexes`.** The application writes with the codec of an earlier Lucene release, which the current release can only read. Lucene closes the `IndexWriter` on this error, so documents added since the last commit are lost. Create the codec through `CuVSCodecs`, or switch to the codec for the current release, and open a new `IndexWriter` with it.
 
+**`UnsupportedOperationException: Lucene99AcceleratedHNSWScalarQuantizedVectorsFormat can only read indexes`.** On Lucene 10.4 and later, the application writes with `LuceneAcceleratedHNSWScalarQuantizedVectorsFormat`, the scalar-quantized vectors format of earlier releases, directly or through a `LuceneAcceleratedHNSWScalarQuantizedCodec` built with a delegate of its own. As with the codecs above, Lucene closes the `IndexWriter` on this error, so documents added since the last commit are lost. Use `Lucene104AcceleratedHNSWScalarQuantizedVectorsFormat`, which `CuVSCodecs.acceleratedHNSWScalarQuantizedFormat()` returns, or the codec `CuVSCodecs.acceleratedHNSWScalarQuantized()` returns; see [Lucene Versions and Upgrades](#lucene-versions-and-upgrades).
+
 **Native libraries do not match.** A missing or mismatched native cuVS library is caught during resource creation and logged at `WARNING` rather than thrown, so it surfaces as one of the two symptoms above rather than as a load error. Make sure the installed native libraries match the `cuvs-lucene` version; see [cuVS Lucene](/installation/java#cuvs-lucene).
+
+**`IllegalStateException: No growth is allowed` while merging, or `ArrayIndexOutOfBoundsException` when reading a merged segment.** Lucene's own HNSW format is merging, on the CPU, segments whose graphs record an HNSW `M` other than the format's. Such a merge starts from the graph of one source segment, usually the largest, and only the `M` that segment records matters. Since Lucene 10.4, the merge fails when that `M` is smaller, and can write a segment that cannot be read when it is larger: searching or merging that segment later fails with `ArrayIndexOutOfBoundsException`, or with `AssertionError: too many neighbors` when assertions are enabled. Earlier releases can fail the merge when it is larger. So a merge that succeeds does not show that the index is safe, since the next one can start from another segment. cuvs-lucene 26.10 and earlier recorded an `M` below the configured `maxConn` in segments with fewer vectors than the graph degree, and in every segment built with the `SIMILAR_SEARCH_PERFORMANCE` heuristic or a `CUSTOM` graph degree below `2 * maxConn`, and an `M` above `maxConn` with a `CUSTOM` graph degree above `2 * maxConn`, which later releases reject. Later releases record `maxConn`. The accelerated HNSW codecs and formats merge segments that record another `M`, on the GPU and with their CPU fallback, which rebuilds their graphs. So before switching a field to Lucene's own format, rewrite the index with them, so that every segment records `maxConn`: add its segments with `IndexWriter.addIndexes(CodecReader...)` to a new index that uses them. `IndexWriter.forceMerge(1)` is not enough, since it leaves an index that is already one segment as it is. Then give Lucene's format that `maxConn` as its `M` (32 by default, where Lucene's default is 16). The CPU fallback cannot rewrite segments that cuvs-lucene 26.10 and earlier built with more than one HNSW layer (`hnswLayers` above 1): their upper layers can have as many neighbors per node as level 0, which fails a CPU merge the same way whatever `M` they record, so rewrite those on a GPU. Rewrite on a GPU, too, a segment that cannot be read: the GPU builds the graph from the vectors alone.
 
 **Errors about native access, or indexing never uses the GPU.** `cuvs-lucene` is compiled for Java 21, but `cuvs-java` reaches the GPU through the Panama FFI APIs, which need a JDK 22 or newer runtime on Linux (`amd64` or `aarch64`). On JDK 21, cuVS reports that it is not supported: the accelerated HNSW codecs build graphs on the CPU, and the GPU search codec throws `UnsupportedOperationException`. Run the JVM with `--enable-native-access=ALL-UNNAMED` to suppress native-access warnings, or `--enable-native-access=com.nvidia.cuvs` if you put `cuvs-java` on the module path.
 
