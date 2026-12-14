@@ -27,7 +27,7 @@ enum class quantization_mode {
 | --- | --- | --- |
 | `GLOBAL` | `` | one lower and one upper bound shared by all dimensions. |
 | `PER_DIM` | `` | a lower and an upper bound for each dimension, so each dimension has its own offset and scale. |
-| `PER_DIM_SHARED_SCALE` | `` | a lower bound for each dimension and one width shared by all, so each dimension has its own offset but all share one scale. For the same effective scale and offsets, the scale times the L2 distance between codes differs from the original L2 distance by at most the sum of the two row error bounds. Errors are measured against the affine reconstruction `lower + scale * (code + 128)`, not the output of inverse_transform. Dimensions with very different ranges waste code resolution under one scale; rotate such data first, for example with a random orthogonal rotation such as the RaBitQ rotator. |
+| `PER_DIM_SHARED_SCALE` | `` | one offset per dimension and one scale for all dimensions. For two rows encoded with the same scale and offsets, multiply the L2 distance between their codes by the scale (see `quantizer_view::per_dim_shared_scale_type`). The result differs from the original L2 distance by at most the sum of the two row error bounds. These bounds use `lower + scale * (code + 128)`, not the output of inverse_transform. If the ranges vary widely, consider rotating the data first, e.g. with the RaBitQ rotator. |
 
 <a id="preprocessing-quantize-scalar-params"></a>
 ### preprocessing::quantize::scalar::params
@@ -94,9 +94,9 @@ struct per_dim_type {
 <a id="preprocessing-quantize-scalar-quantizer-view-per-dim-shared-scale-type"></a>
 ### preprocessing::quantize::scalar::quantizer_view::per_dim_shared_scale_type
 
-Per-dimension lower bounds with one shared width: dimension j's bounds are
+Dimension `j` has bounds `[mins[j], mins[j] + width]`.
 
-[mins[j], mins[j] + width]. Transforms map each dimension as global_type does, with that dimension's bounds, and derive every dimension's scale from the one width, so all dimensions share one scale.
+For half or float input, the int8 scale is `static_cast<float>(width / 255.0)`. Keep that rounding even when computing distances in double. For double input or if any bound is outside the float range, use `width / 255.0` in double instead.
 
 ```cpp
 struct per_dim_shared_scale_type {
