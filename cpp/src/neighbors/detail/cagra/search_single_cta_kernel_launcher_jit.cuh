@@ -815,7 +815,7 @@ single_cta_tuning select_single_cta_tuning(
  * Grow the small visited hash while the CTAs per SM hold, until it stops resetting within
  * max_iterations (fewer revisits). Pays on CC 10.0+, and on 9.x at itopk <= 128.
  */
-template <typename KernelT, typename IndexT>
+template <typename IndexT>
 void grow_small_hash(single_cta_tune tune,
                      cudaKernel_t kernel,
                      uint32_t block_size,
@@ -838,8 +838,8 @@ void grow_small_hash(single_cta_tune tune,
   int max_smem = 0;
   RAFT_CUDA_TRY(cudaGetDevice(&device));
   RAFT_CUDA_TRY(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  // Query only: the launch raises the kernel's shared memory attribute, for the size kept here.
   auto ctas_per_sm = [&](uint32_t smem) {
-    cuvs::neighbors::detail::raise_max_dynamic_smem_size<KernelT>(smem, kernel);
     int n = 0;
     RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, block_size, smem));
     return n;
@@ -952,15 +952,15 @@ void select_and_run(
 
     using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
     auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
-    grow_small_hash<kernel_t, IndexT>(tuning.search,
-                                      kernel.handle,
-                                      block_size,
-                                      ps,
-                                      num_itopk_candidates,
-                                      smem_size,
-                                      hash_bitlen,
-                                      small_hash_bitlen,
-                                      small_hash_reset_interval);
+    grow_small_hash<IndexT>(tuning.search,
+                            kernel.handle,
+                            block_size,
+                            ps,
+                            num_itopk_candidates,
+                            smem_size,
+                            hash_bitlen,
+                            small_hash_bitlen,
+                            small_hash_reset_interval);
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed
     const auto* dev_desc = dataset_desc.dev_ptr(stream);
