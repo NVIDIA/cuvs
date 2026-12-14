@@ -830,6 +830,13 @@ void kmeans_fit(
   cuvs::distance::detail::top_1_nn_cagra_index ann_index;
   const auto assignment_backend = use_ann ? cuvs::distance::detail::Top1nnBackend::Cagra
                                           : cuvs::distance::detail::Top1nnBackend::Auto;
+  // With `seed_from_previous_assignment`, each row's ANN label is kept across iterations;
+  // from the second iteration of a fit on, the row's CAGRA search starts from it.
+  const bool ann_seed =
+    use_ann &&
+    pams.ann_params.value_or(cuvs::cluster::kmeans::ann_assignment_params{})
+      .seed_from_previous_assignment;
+  auto ann_labels = raft::make_device_vector<uint32_t, IndexT>(handle, ann_seed ? n_samples : 0);
 
   auto batch_mr = raft::resource::get_large_workspace_resource_ref(handle);
   auto [batch_copy_stream, enable_prefetch] =
@@ -1070,6 +1077,9 @@ void kmeans_fit(
           }
         }
 
+        if (ann_seed) {
+          ann_index.set_labels(ann_labels.data_handle() + data_batch.offset(), n_current_iter > 1);
+        }
         process_batch<DataT, IndexT>(handle,
                                      batch_data_view,
                                      batch_weights_view,
@@ -1089,6 +1099,7 @@ void kmeans_fit(
                                      batch_cost.view(),
                                      assignment_backend,
                                      use_ann ? &ann_index : nullptr);
+        if (ann_seed) { ann_index.set_labels(nullptr, false); }
 
         // The slot is reusable only after every batch consumer above has been submitted. With two
         // buffers the other slot already holds the next batch; with one buffer, refill this slot

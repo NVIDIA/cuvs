@@ -54,6 +54,18 @@ struct ann_assignment_params {
   cuvs::neighbors::cagra::index_params index_params;
   /** CAGRA search parameters used to find each point's nearest centroid. */
   cuvs::neighbors::cagra::search_params search_params;
+  /**
+   * From the second Lloyd iteration on, start each point's search from the centroid it was
+   * assigned to in the previous iteration, as one of its initial candidates. That centroid is
+   * usually the nearest one or close to it, so the search reaches the nearest centroid in fewer
+   * iterations. When `search_params.max_iterations` is 0 (auto), these seeded searches use
+   * `max(itopk_size / (2 * search_width), min_iterations)` iterations instead of CAGRA's
+   * automatic value; the first Lloyd iteration, which has no previous assignment, keeps the
+   * automatic value. A nonzero `max_iterations` is used as is. With the multi-CTA search algorithm
+   * (chosen for large `itopk_size`) only one of the CTAs of a query starts from the seed. Keeps one
+   * uint32 label per row in device memory.
+   */
+  bool seed_from_previous_assignment = true;
 
   ann_assignment_params()
   {

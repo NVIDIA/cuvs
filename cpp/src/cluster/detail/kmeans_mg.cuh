@@ -284,6 +284,13 @@ void mnmg_fit(
   cuvs::distance::detail::top_1_nn_cagra_index ann_index;
   const auto assignment_backend = use_ann ? cuvs::distance::detail::Top1nnBackend::Cagra
                                           : cuvs::distance::detail::Top1nnBackend::Auto;
+  // With `seed_from_previous_assignment`, each local row's ANN label is kept across iterations;
+  // from the second iteration of a fit on, the row's CAGRA search starts from it.
+  const bool ann_seed =
+    use_ann &&
+    params.ann_params.value_or(cuvs::cluster::kmeans::ann_assignment_params{})
+      .seed_from_previous_assignment;
+  auto ann_labels = raft::make_device_vector<uint32_t, IndexT>(dev_res, ann_seed ? n_local : 0);
 
   auto n_init = params.n_init;
   if (params.init == cuvs::cluster::kmeans::params::InitMethod::Array && n_init != 1) {
@@ -590,6 +597,10 @@ void mnmg_fit(
         // copy stream thereafter.
         prefetch_batch((batch_pos + 1) % data_batches.num_batches());
 
+        if (ann_seed) {
+          ann_index.set_labels(ann_labels.data_handle() + part_offsets[part_idx] + batch_offset,
+                               local_n_iter > 1);
+        }
         cuvs::cluster::kmeans::detail::process_batch<DataT, IndexT>(
           dev_res,
           batch_data_view,
@@ -610,6 +621,7 @@ void mnmg_fit(
           batch_cost.view(),
           assignment_backend,
           use_ann ? &ann_index : nullptr);
+        if (ann_seed) { ann_index.set_labels(nullptr, false); }
 
         const auto next_batch_pos = (batch_pos + recycle_offset) % data_batches.num_batches();
         data_batches.recycle(data_batch, next_batch_pos);

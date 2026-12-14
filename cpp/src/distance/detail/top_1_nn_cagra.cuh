@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../neighbors/detail/cagra/cagra_search_seeds.hpp"
 #include "../top_1_nn.cuh"
 
 #include <cuvs/neighbors/cagra.hpp>
@@ -141,14 +142,49 @@ class top_1_nn_cagra_index {
               float* distances) const
   {
     RAFT_EXPECTS(index_.has_value(), "top_1_nn_cagra_index::search called before build");
-    cuvs::neighbors::cagra::search(
-      handle,
-      search_params_,
-      *index_,
-      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(queries, m, dim_),
-      raft::make_device_matrix_view<uint32_t, int64_t, raft::row_major>(neighbors, m, 1),
-      raft::make_device_matrix_view<float, int64_t, raft::row_major>(distances, m, 1));
+    auto queries_view =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(queries, m, dim_);
+    auto neighbors_view =
+      raft::make_device_matrix_view<uint32_t, int64_t, raft::row_major>(neighbors, m, 1);
+    auto distances_view =
+      raft::make_device_matrix_view<float, int64_t, raft::row_major>(distances, m, 1);
+    if (labels_ != nullptr && seed_from_labels_) {
+      // A seeded search starts next to its result, so it needs neither the walk across the graph
+      // nor the full itopk refinement that CAGRA's automatic max_iterations budgets for.
+      auto seeded_params = search_params_;
+      if (seeded_params.max_iterations == 0) {
+        seeded_params.max_iterations =
+          std::max<std::size_t>(seeded_params.itopk_size /
+                                  (2 * std::max<std::size_t>(1, seeded_params.search_width)),
+                                std::max<std::size_t>(1, seeded_params.min_iterations));
+      }
+      cuvs::neighbors::cagra::detail::search_with_seeds(
+        handle,
+        seeded_params,
+        *index_,
+        queries_view,
+        neighbors_view,
+        distances_view,
+        raft::make_device_matrix_view<const uint32_t, int64_t, raft::row_major>(labels_, m, 1));
+    } else {
+      cuvs::neighbors::cagra::search(
+        handle, search_params_, *index_, queries_view, neighbors_view, distances_view);
+    }
   }
+
+  /**
+   * Carries each row's assignment from one search of the same rows to the next. While set,
+   * `top_1_nn_cagra` on m rows writes the id it finds for row i to `labels[i]`, and when
+   * `seed_from_labels` is true the search first starts row i from the centroid `labels[i]` already
+   * holds. The previous assignment is usually the nearest or close to the nearest centroid, so
+   * the search needs far fewer iterations to reach it. Pass nullptr to clear.
+   */
+  void set_labels(uint32_t* labels, bool seed_from_labels)
+  {
+    labels_           = labels;
+    seed_from_labels_ = labels != nullptr && seed_from_labels;
+  }
+  uint32_t* labels() const { return labels_; }
 
   bool built() const { return index_.has_value(); }
   int64_t size() const { return n_; }
@@ -183,6 +219,8 @@ class top_1_nn_cagra_index {
   }
 
   cuvs::neighbors::cagra::search_params search_params_;
+  uint32_t* labels_      = nullptr;
+  bool seed_from_labels_ = false;
   std::optional<raft::device_matrix<uint32_t, int64_t, raft::row_major>> graph_copy_;
   std::unique_ptr<cuvs::neighbors::device_padded_dataset<float, int64_t>> padded_copy_;
   std::optional<index_type> index_;
@@ -213,10 +251,12 @@ void top_1_nn_cagra(raft::resources const& handle,
     auto* dist      = output.nearest_dist;
     index.search(handle, x, static_cast<int64_t>(m), neighbors, dist);
 
+    auto* labels = index.labels();
     raft::linalg::map_offset(handle,
                              raft::make_device_vector_view<IdxT, IdxT>(output.nearest_idx, m),
                              [=] __device__(IdxT i) {
                                if (sqrt) { dist[i] = sqrtf(fmaxf(dist[i], 0.0f)); }
+                               if (labels != nullptr) { labels[i] = neighbors[i]; }
                                return static_cast<IdxT>(neighbors[i]);
                              });
   } else {
