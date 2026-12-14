@@ -1,8 +1,8 @@
 ---
-slug: developer-guide/devtech-guidelines
+slug: developer-guide/developer-performance-guide
 ---
 
-# DevTech Guidelines
+# Developer Performance Guide
 
 This page defines the performance validation and benchmarking procedure for changes to NVIDIA cuVS algorithm implementations, CUDA kernels, and internal primitives.
 
@@ -11,7 +11,7 @@ This page defines the performance validation and benchmarking procedure for chan
 Use this guide when developing, optimizing, or reviewing performance-sensitive changes inside cuVS. It complements the User Guide's [Benchmarking Guide](/user-guide/benchmarking-guide):
 
 - **User [Benchmarking Guide](/user-guide/benchmarking-guide)**: evaluating and selecting indexes, and running reproducible sweeps or parameter tuning through the `cuvs_bench` Python wrapper.
-- **DevTech Guidelines (this page)**: validating implementation changes (new algorithms, kernel optimizations, and primitive changes) with tight, reproducible before/after comparisons using the C++ `ANN_BENCH` executable directly.
+- **Developer Performance Guide (this page)**: validating implementation changes (new algorithms, kernel optimizations, and primitive changes) with tight, reproducible before/after comparisons using the C++ `ANN_BENCH` executable directly.
 
 ## When to Benchmark
 
@@ -34,7 +34,7 @@ Always evaluate ANN search quality and speed together using **QPS-Recall** plots
 
 ## How to Benchmark with `ANN_BENCH`
 
-Run algorithm benchmarks directly with the `ANN_BENCH` executable (build it from source with `./build.sh bench-ann` and `-DCUVS_ANN_BENCH_SINGLE_EXE=ON`, or build individual `*_ANN_BENCH` targets; see [Build from Source](/user-guide/benchmarking-guide/cu-vs-bench-tool/installation#build-from-source)).
+Run algorithm benchmarks directly with the `ANN_BENCH` executable (build it from source with `./build.sh bench-ann --cmake-args=\"-DCUVS_ANN_BENCH_SINGLE_EXE=ON\"`, or build individual `*_ANN_BENCH` targets with `./build.sh bench-ann`; see [Build from Source](/user-guide/benchmarking-guide/cu-vs-bench-tool/installation#build-from-source)).
 
 Follow these conventions when invoking `ANN_BENCH`:
 
@@ -59,7 +59,7 @@ CONF=$DATA/conf/algo.json
 ANN_BENCH=./cpp/build/bench/ann/ANN_BENCH
 STAMP=$(date +%Y%m%d-%H%M%S)
 
-# Index build
+# Index build (pass --force to overwrite an existing index in $INDEX_DIR)
 "$ANN_BENCH" --build \
   --benchmark_min_time=1x \
   --benchmark_min_warmup_time=0 \
