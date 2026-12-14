@@ -1,12 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#include <cuvs/core/cuda_fp16.hpp>
 #include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
+#include <raft/core/device_coo_matrix.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 
@@ -66,6 +68,74 @@ void compute(raft::resources const& handle,
              raft::device_vector_view<idx_t, matrix_idx_t> vd,
              value_t eps,
              cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
+
+/**
+ * @brief Computes the epsilon neighborhood of int8 vectors as a sparse adjacency matrix.
+ *
+ * The coordinate (COO) matrix `adj` holds one element (i, j) for every row j of `y` whose squared
+ * L2 distance to row i of `x` is at most `eps`, ordered by i and then by j. The matrix is resized
+ * to the number of neighbors found, so its memory grows with the neighborhoods instead of with
+ * m * n. Distances between int8 vectors are computed exactly.
+ *
+ * This overload requires a cuVS build with cuTile support and a GPU it has kernels for; it throws
+ * otherwise.
+ *
+ * @code{.cpp}
+ *  #include <cuvs/neighbors/epsilon_neighborhood.hpp>
+ *  #include <raft/core/device_coo_matrix.hpp>
+ *  #include <raft/core/device_mdarray.hpp>
+ *  #include <raft/core/resources.hpp>
+ *  using namespace cuvs::neighbors;
+ *  raft::resources handle;
+ *  ...
+ *  auto x = raft::make_device_matrix<int8_t, int64_t>(handle, m, k);
+ *  auto y = raft::make_device_matrix<int8_t, int64_t>(handle, n, k);
+ *  auto adj = raft::make_device_coo_matrix<bool, int64_t, int64_t, int64_t>(handle, m, n);
+ *  epsilon_neighborhood::compute(handle, x.view(), y.view(), adj, eps);
+ *  // Row cols[e] of y is a neighbor of row rows[e] of x.
+ *  auto rows = adj.structure_view().get_rows();
+ *  auto cols = adj.structure_view().get_cols();
+ * @endcode
+ *
+ * @param[in]  handle raft handle to manage library resources
+ * @param[in]  x      first matrix [row-major] [on device] [dim = m x k]
+ * @param[in]  y      second matrix [row-major] [on device] [dim = n x k]
+ * @param[out] adj    sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored
+ *                    element is true
+ * @param[in]  eps    defines epsilon neighborhood radius, as a squared L2 distance
+ * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
+ *                    supported.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+             float eps,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+
+/**
+ * @brief Computes the epsilon neighborhood of half-precision vectors as a sparse adjacency matrix.
+ *
+ * As the int8 overload, except that distances are computed in single precision as
+ * `|x|^2 + |y|^2 - 2 <x, y>`. Their rounding error grows with the squared norms of the two rows,
+ * so a pair whose distance differs from `eps` by less than that error may fall on either side of
+ * it; this includes close pairs of rows with large norms.
+ *
+ * @param[in]  handle raft handle to manage library resources
+ * @param[in]  x      first matrix [row-major] [on device] [dim = m x k]
+ * @param[in]  y      second matrix [row-major] [on device] [dim = n x k]
+ * @param[out] adj    sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored
+ *                    element is true
+ * @param[in]  eps    defines epsilon neighborhood radius, as a squared L2 distance
+ * @param[in]  metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
+ *                    supported.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+             raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+             float eps,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
 
 /** @} */  // end group epsilon_neighborhood_cpp_l2
 

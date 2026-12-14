@@ -49,3 +49,65 @@ Currently, only L2Unexpanded (L2-squared) distance metric is supported. Other me
 **Returns**
 
 `void`
+
+**Additional overload:** `neighbors::epsilon_neighborhood::compute`
+
+Computes the epsilon neighborhood of int8 vectors as a sparse adjacency matrix.
+
+```cpp
+void compute(raft::resources const& handle,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+float eps,
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+```
+
+The coordinate (COO) matrix `adj` holds one element (i, j) for every row j of `y` whose squared L2 distance to row i of `x` is at most `eps`, ordered by i and then by j. The matrix is resized to the number of neighbors found, so its memory grows with the neighborhoods instead of with m * n. Distances between int8 vectors are computed exactly.
+
+This overload requires a cuVS build with cuTile support and a GPU it has kernels for; it throws otherwise.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft handle to manage library resources |
+| `x` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | first matrix [row-major] [on device] [dim = m x k] |
+| `y` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | second matrix [row-major] [on device] [dim = n x k] |
+| `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
+| `eps` | in | `float` | defines epsilon neighborhood radius, as a squared L2 distance |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::epsilon_neighborhood::compute`
+
+Computes the epsilon neighborhood of half-precision vectors as a sparse adjacency matrix.
+
+```cpp
+void compute(raft::resources const& handle,
+raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+float eps,
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+```
+
+As the int8 overload, except that distances are computed in single precision as `\|x\|^2 + \|y\|^2 - 2 <x, y>`. Their rounding error grows with the squared norms of the two rows, so a pair whose distance differs from `eps` by less than that error may fall on either side of it; this includes close pairs of rows with large norms.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft handle to manage library resources |
+| `x` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | first matrix [row-major] [on device] [dim = m x k] |
+| `y` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | second matrix [row-major] [on device] [dim = n x k] |
+| `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
+| `eps` | in | `float` | defines epsilon neighborhood radius, as a squared L2 distance |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+
+**Returns**
+
+`void`
