@@ -171,8 +171,9 @@ class BoundedGemmTest : public ::testing::TestWithParam<BoundedGemmInputs> {
     ASSERT_EQ(actual, expected_pairs(kth_distances_));
   }
 
-  // The public API, with the median of the queries' k-th smallest distances as its radius.
-  void run_epsilon_neighborhood()
+  // The public API, with the median of the queries' k-th smallest distances as its radius or,
+  // per row, each query's own k-th smallest distance.
+  void run_epsilon_neighborhood(bool per_row)
   {
     auto const p = GetParam();
     auto stream  = raft::resource::get_cuda_stream(handle_);
@@ -181,7 +182,8 @@ class BoundedGemmTest : public ::testing::TestWithParam<BoundedGemmInputs> {
     auto sorted = kth_distances_;
     std::nth_element(sorted.begin(), sorted.begin() + p.n_queries / 2, sorted.end());
     int64_t const eps   = sorted[p.n_queries / 2];
-    auto const expected = expected_pairs(std::vector<int64_t>(p.n_queries, eps));
+    auto const limits   = per_row ? kth_distances_ : std::vector<int64_t>(p.n_queries, eps);
+    auto const expected = expected_pairs(limits);
 
     auto x = to_device(query_codes_, p.n_queries, p.dim);
     auto y = to_device(dataset_codes_, p.n_rows, p.dim);
@@ -190,11 +192,25 @@ class BoundedGemmTest : public ::testing::TestWithParam<BoundedGemmInputs> {
     }
     auto adj =
       raft::make_device_coo_matrix<bool, int64_t, int64_t, int64_t>(handle_, p.n_queries, p.n_rows);
-    epsilon_neighborhood::compute(handle_,
-                                  raft::make_const_mdspan(x.view()),
-                                  raft::make_const_mdspan(y.view()),
-                                  adj,
-                                  static_cast<float>(to_distance(eps)));
+    if (per_row) {
+      std::vector<float> host_radii(p.n_queries);
+      std::transform(limits.begin(), limits.end(), host_radii.begin(), [](int64_t limit) {
+        return static_cast<float>(to_distance(limit));
+      });
+      auto radii = raft::make_device_vector<float, int64_t>(handle_, p.n_queries);
+      raft::update_device(radii.data_handle(), host_radii.data(), host_radii.size(), stream);
+      epsilon_neighborhood::compute(handle_,
+                                    raft::make_const_mdspan(x.view()),
+                                    raft::make_const_mdspan(y.view()),
+                                    adj,
+                                    raft::make_const_mdspan(radii.view()));
+    } else {
+      epsilon_neighborhood::compute(handle_,
+                                    raft::make_const_mdspan(x.view()),
+                                    raft::make_const_mdspan(y.view()),
+                                    adj,
+                                    static_cast<float>(to_distance(eps)));
+    }
 
     auto structure = adj.structure_view();
     ASSERT_EQ(structure.get_nnz(), static_cast<int64_t>(expected.size()));
@@ -249,13 +265,15 @@ INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
                          ::testing::ValuesIn(bounded_gemm_inputs));
 
 using SparseEpsilonNeighborhoodTestInt8 = BoundedGemmTest<int8_t>;
-TEST_P(SparseEpsilonNeighborhoodTestInt8, Neighbors) { this->run_epsilon_neighborhood(); }
+TEST_P(SparseEpsilonNeighborhoodTestInt8, Neighbors) { this->run_epsilon_neighborhood(false); }
+TEST_P(SparseEpsilonNeighborhoodTestInt8, NeighborsPerRow) { this->run_epsilon_neighborhood(true); }
 INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
                          SparseEpsilonNeighborhoodTestInt8,
                          ::testing::ValuesIn(epsilon_neighborhood_inputs));
 
 using SparseEpsilonNeighborhoodTestHalf = BoundedGemmTest<half>;
-TEST_P(SparseEpsilonNeighborhoodTestHalf, Neighbors) { this->run_epsilon_neighborhood(); }
+TEST_P(SparseEpsilonNeighborhoodTestHalf, Neighbors) { this->run_epsilon_neighborhood(false); }
+TEST_P(SparseEpsilonNeighborhoodTestHalf, NeighborsPerRow) { this->run_epsilon_neighborhood(true); }
 INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
                          SparseEpsilonNeighborhoodTestHalf,
                          ::testing::ValuesIn(epsilon_neighborhood_inputs));

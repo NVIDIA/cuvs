@@ -111,3 +111,63 @@ As the int8 overload, except that distances are computed in single precision as 
 **Returns**
 
 `void`
+
+**Additional overload:** `neighbors::epsilon_neighborhood::compute`
+
+Computes the epsilon neighborhood of int8 vectors with one radius per row of `x`.
+
+```cpp
+void compute(raft::resources const& handle,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+raft::device_vector_view<const float, int64_t> eps,
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+```
+
+As the single-radius int8 overload, except that row i of `x` keeps the rows of `y` whose squared L2 distance to it is at most `eps[i]`. A row whose radius is negative or NaN has no neighbors.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft handle to manage library resources |
+| `x` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | first matrix [row-major] [on device] [dim = m x k] |
+| `y` | in | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` | second matrix [row-major] [on device] [dim = n x k] |
+| `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
+| `eps` | in | `raft::device_vector_view<const float, int64_t>` | epsilon neighborhood radius of each row of `x`, as a squared L2 distance [on device] [len = m] |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::epsilon_neighborhood::compute`
+
+Computes the epsilon neighborhood of half-precision vectors with one radius per row of `x`.
+
+```cpp
+void compute(raft::resources const& handle,
+raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>& adj,
+raft::device_vector_view<const float, int64_t> eps,
+cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+```
+
+As the single-radius half-precision overload, except that row i of `x` keeps the rows of `y` whose squared L2 distance to it is at most `eps[i]`. A row whose radius is NaN has no neighbors.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft handle to manage library resources |
+| `x` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | first matrix [row-major] [on device] [dim = m x k] |
+| `y` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | second matrix [row-major] [on device] [dim = n x k] |
+| `adj` | out | `raft::device_coo_matrix<bool, int64_t, int64_t, int64_t>&` | sparsity-owning COO adjacency matrix [on device] [dim = m x n]; every stored element is true |
+| `eps` | in | `raft::device_vector_view<const float, int64_t>` | epsilon neighborhood radius of each row of `x`, as a squared L2 distance [on device] [len = m] |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is supported.<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+
+**Returns**
+
+`void`
