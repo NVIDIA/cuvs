@@ -55,7 +55,8 @@ bool is_bounded_gemm_tile_available(const DataT* dataset, const DataT* queries, 
  * @param[in] limits largest squared distance kept for each query [n_queries]
  * @param[in] n_queries number of queries
  * @param[in] dim dimension of the dataset and queries
- * @param[in] max_mask_bytes bytes of survivor bits written per launch
+ * @param[in] max_mask_bytes bytes of survivor bits written per launch; a launch covers at least
+ *                           one tile of queries by one tile of dataset rows, whatever this is
  * @return each pair as `query * n_rows + dataset row`, in no particular order
  */
 template <typename DataT>
