@@ -641,27 +641,6 @@ void bridge_graph(
   const bool ip     = metric == DistanceType::InnerProduct || cosine;
   const bool l2 = metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded ||
                   metric == DistanceType::L2Unexpanded || metric == DistanceType::L2SqrtUnexpanded;
-  if (!ip && !l2) {
-    RAFT_LOG_WARN("CAGRA graph bridging does not support metric %d", static_cast<int>(metric));
-    return;
-  }
-  int device     = 0;
-  int smem_optin = 0;
-  RAFT_CUDA_TRY(cudaGetDevice(&device));
-  RAFT_CUDA_TRY(
-    cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-  const size_t prune_smem   = size_t(1 + kPruneWarps) * dim * sizeof(float);
-  const size_t project_smem = kProjectWarps * project_smem_per_warp(degree);
-  if (prune_smem + 4096 > size_t(smem_optin) || project_smem > size_t(smem_optin)) {
-    RAFT_LOG_WARN("CAGRA graph bridging does not support dim %u with degree %lu", dim, degree);
-    return;
-  }
-  auto prune_kernel = ip ? &kern_prune<true> : &kern_prune<false>;
-  RAFT_CUDA_TRY(cudaFuncSetAttribute(
-    prune_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(prune_smem)));
-  RAFT_CUDA_TRY(cudaFuncSetAttribute(
-    kern_project_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, int(project_smem)));
-
   auto stream                 = raft::resource::get_cuda_stream(res);
   auto policy                 = raft::resource::get_thrust_policy(res);
   const uint32_t m            = std::clamp<uint32_t>(degree / 4, 1, kMaxLinks);
@@ -678,6 +657,28 @@ void bridge_graph(
     };
     relabel();
     if (sizes.size() <= 1) { return; }
+
+    // Only a disconnected graph reports why it cannot be bridged.
+    if (!ip && !l2) {
+      RAFT_LOG_WARN("CAGRA graph bridging does not support metric %d", static_cast<int>(metric));
+      return;
+    }
+    int device     = 0;
+    int smem_optin = 0;
+    RAFT_CUDA_TRY(cudaGetDevice(&device));
+    RAFT_CUDA_TRY(
+      cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    const size_t prune_smem   = size_t(1 + kPruneWarps) * dim * sizeof(float);
+    const size_t project_smem = kProjectWarps * project_smem_per_warp(degree);
+    if (prune_smem + 4096 > size_t(smem_optin) || project_smem > size_t(smem_optin)) {
+      RAFT_LOG_WARN("CAGRA graph bridging does not support dim %u with degree %lu", dim, degree);
+      return;
+    }
+    auto prune_kernel = ip ? &kern_prune<true> : &kern_prune<false>;
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      prune_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(prune_smem)));
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      kern_project_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, int(project_smem)));
 
     for (int pass = 0; pass < kMaxPasses && sizes.size() > 1; pass++) {
       raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pass_scope(
