@@ -144,7 +144,10 @@ struct is_sampled {
   }
 };
 
-/** One warp per row: out[r] = data[ids[r]] as float, unit length when `normalize`. */
+/**
+ * Copies the rows `ids` of `data` (rows 0..count-1 when `ids` is null) into the dense float matrix
+ * `out` [count, dim], scaled to unit length when `normalize` (cosine).
+ */
 template <typename T>
 __global__ void kern_gather_rows(const T* data,
                                  uint64_t stride,
@@ -299,7 +302,7 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [num_samples, 
   }
 }
 
-/** Each link a-b as the keys (a, b) and (b, a) in sample positions. */
+/** Writes each link a -> b of `links` in both directions. */
 __global__ void kern_emit_links(const uint32_t* links,
                                 const float* link_dists,
                                 uint64_t num_samples,
@@ -322,13 +325,17 @@ __global__ void kern_emit_links(const uint32_t* links,
   dists[2 * i + 1] = link_dists[i];
 }
 
+/** The bits of `f` as an unsigned integer that sorts like the float, negative values included. */
 __device__ __forceinline__ auto ordered_bits(float f) -> uint32_t
 {
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-/** (row, target) keys to (row, distance) keys, so that each row's links sort nearest first. */
+/**
+ * Replaces the target in each key by the link's distance and moves the target to `targets`,
+ * so that sorting the keys orders each row's links nearest first.
+ */
 __global__ void kern_rank_links(
   const uint64_t* keys, const float* dists, uint64_t count, uint64_t* rank_keys, uint32_t* targets)
 {

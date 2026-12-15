@@ -879,11 +879,8 @@ __global__ void kern_union_edges(GraphView graph_batch,  // [batch_size, degree]
   uf_unite(parent.data_handle(), static_cast<IdxT>(src), static_cast<IdxT>(dst));
 }
 
-// Writes the number of components to stats[0] and the size of the largest one to stats[1]. Lanes
-// with the same root share one atomic, as most nodes belong to the largest component. Every
-// root's last atomicAdd yields its final size and all earlier ones yield less, so the atomicMax
-// over the post-add counts is the largest size. Requires blockDim.x to be a multiple of the warp
-// size.
+// Writes the number of components to stats[0] and the size of the largest one to stats[1]; `sizes`
+// is scratch. Requires blockDim.x to be a multiple of the warp size.
 template <typename IdxT>
 __global__ void kern_component_stats(raft::device_vector_view<IdxT, int64_t> parent,
                                      raft::device_vector_view<uint32_t, int64_t> sizes,
@@ -892,7 +889,6 @@ __global__ void kern_component_stats(raft::device_vector_view<IdxT, int64_t> par
   const uint64_t n       = parent.extent(0);
   const uint64_t i       = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   const uint32_t lane_id = threadIdx.x % 32;
-  // Out-of-range lanes must still reach the full-mask match; roots are < n, so n matches none.
   const IdxT root =
     i < n ? uf_find(parent.data_handle(), static_cast<IdxT>(i)) : static_cast<IdxT>(n);
   const uint32_t group     = __match_any_sync(0xffffffffu, root);

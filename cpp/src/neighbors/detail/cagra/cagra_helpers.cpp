@@ -285,7 +285,6 @@ inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources cons
   size_t graph_host_mem =
     dataset.extent(0) * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
-  // NN-descent's host buffers are freed before bridging.
   size_t total_host = graph_host_mem + host_workspace_size + std::max(nnd_host, bridge_host_mem);
   size_t total_dev  = std::max({nnd_dev, gpu_workspace_size, bridge_gpu_mem});
   return std::make_pair(total_host, total_dev);

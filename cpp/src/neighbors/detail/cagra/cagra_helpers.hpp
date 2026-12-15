@@ -15,8 +15,7 @@ constexpr static size_t kOptimizeBatchSize = 256 * 1024;
 /** The query chunk size (search batch size) of the iterative CAGRA graph build. */
 constexpr static size_t kIterativeBuildChunkSize = 8192;
 
-/** The largest node sample of a graph bridging pass; its candidate lists are brute-force results.
- */
+/** The largest node sample of the bridging pass. */
 constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 
 /** Graph edges per bridging link: a sampled node gets graph_degree / kBridgeDegreePerLink links. */

@@ -500,7 +500,7 @@ auto merge_fastener(raft::resources const& handle,
     raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> scope("cagra::merge/optimize");
     cagra::detail::graph::optimize_device_graph(
       handle, merged_graph.view(), optimized_graph.view(), params.guarantee_connectivity);
-    // Not used after optimize; free it before bridging allocates its buffers.
+
     merged_graph = raft::make_device_matrix<uint32_t, int64_t>(handle, 0, 0);
     if (!params.guarantee_connectivity) {
       cagra::detail::graph::bridge_components(handle,

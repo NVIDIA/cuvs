@@ -53,10 +53,6 @@ CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(uint8_t);
 
 #undef CUVS_DECL_CAGRA_GRAPH_SORT_BBQ
 
-/** Connects the weakly connected components of an optimized CAGRA graph in place.
- *  `dataset` rows are `dataset_stride` elements apart, in device memory if `dataset_on_device`.
- *  A device graph is bridged in place; a host graph has its sampled rows staged through the
- *  device. */
 #define CUVS_DECL_CAGRA_GRAPH_BRIDGE(DataT)                            \
   CUVS_EXPORT void bridge_components(                                  \
     raft::resources const& res,                                        \

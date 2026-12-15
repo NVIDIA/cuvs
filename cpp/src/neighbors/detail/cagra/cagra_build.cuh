@@ -976,7 +976,7 @@ auto iterative_build_graph(raft::resources const& res,
     auto next_graph_size = curr_query_size;
     curr_graph_size      = next_graph_size;
   }
-  // Only the search iterations use the kNN buffer; free it before bridging.
+
   dev_knn_graph =
     raft::make_device_mdarray<IdxT, int64_t>(res, large_mr, raft::make_extents<int64_t>(0, 0));
 
