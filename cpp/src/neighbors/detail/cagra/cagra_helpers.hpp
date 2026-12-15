@@ -18,6 +18,9 @@ constexpr static size_t kIterativeBuildChunkSize = 8192;
  */
 constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 
+/** Graph edges per bridging link: a sampled node gets graph_degree / kBridgeDegreePerLink links. */
+constexpr static size_t kBridgeDegreePerLink = 4;
+
 /** The device memory of one batch of candidate lists in a graph bridging pass. */
 constexpr static size_t kBridgeCandidateBatchBytes = size_t{256} << 20;
 

@@ -109,37 +109,53 @@ std::tuple<size_t, size_t, size_t, size_t> optimize_workspace_size(size_t n_rows
   return std::make_tuple(total_host, total_dev, total_host_fixed, total_dev_fixed);
 }
 
-// Per node: component labels, in-degrees and component sizes. Per sampled node of a pass: its
-// vector (also staged in the dataset type for host data) and norm, graph row, id, label and row
-// start, num_links links, and twice num_links symmetric link keys with their ranks. Plus one batch
-// of candidate lists and the distance tile of their brute-force search.
-// The buffers of the phases of a pass (link selection, symmetrization, graph write, relabeling)
-// never coexist, but are summed. The sum also covers what is not listed: the thrust sort
-// temporaries of the symmetrization, the row batch of relabeling a host graph and the output tiles
-// of the brute-force search. select_k takes its buffers from the workspace resource. Not covered:
-// the sizes of very many components, about 12 bytes per component while relabeling.
+// Calculate CAGRA bridging device memory requirements.
 size_t bridge_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree)
 {
   const size_t num_samples = std::min(n_rows, kBridgeMaxSample);
-  const size_t num_links   = std::max<size_t>(graph_degree / 4, 1);
-  const size_t per_node    = 3 * sizeof(uint32_t);
-  const size_t per_sample  = dim * (sizeof(float) + dtype_size) + sizeof(float) +
-                            (graph_degree + 2) * sizeof(uint32_t) + sizeof(uint64_t) +
-                            num_links * (sizeof(uint32_t) + sizeof(float)) +
-                            4 * num_links * (sizeof(uint64_t) + sizeof(float));
-  // brute_force compares 512 queries at a time (1024 for dim <= 32) with all samples.
-  const size_t search_tile = (dim <= 32 ? 1024 : 512) * num_samples * sizeof(float);
-  return n_rows * per_node + num_samples * per_sample + kBridgeCandidateBatchBytes + search_tile;
+  const size_t num_links   = std::max<size_t>(graph_degree / kBridgeDegreePerLink, 1);
+  const size_t num_edges   = 2 * num_samples * num_links;  // both directions of each link
+
+  // d_labels, d_in_degree, d_sizes
+  size_t bytes = n_rows * 3 * sizeof(uint32_t);
+
+  // Batch of a host graph [kOptimizeBatchSize, degree]
+  bytes += std::min(n_rows, kOptimizeBatchSize) * graph_degree * sizeof(uint32_t);
+
+  // draw_sample: sample.ids, sample.labels
+  bytes += num_samples * 2 * sizeof(uint32_t);
+
+  // select_links: d_sample_vectors + links
+  bytes += num_samples * dim * (sizeof(float) + dtype_size) +
+           num_samples * num_links * (sizeof(uint32_t) + sizeof(float));
+
+  // brute_force: sample + query normst
+  bytes += 2 * num_samples * sizeof(float) + kBridgeCandidateBatchBytes +
+           std::max((dim <= 32 ? 1024 : 512) * num_samples * sizeof(float), size_t{256} << 20);
+
+  // symmetrize_links
+  bytes += num_edges * (3 * sizeof(uint64_t) + 2 * sizeof(float) + sizeof(uint32_t)) +
+           (num_samples + 1) * sizeof(uint64_t);
+
+  // write_links
+  bytes += num_samples * graph_degree * sizeof(uint32_t);
+  return bytes;
 }
 
-// Per sampled node of a pass: its id, its vector staged in the dataset type for host data, and its
-// graph row staged for a host graph. The staged vectors are freed before the rows are staged, but
-// both are summed.
+// Calculate CAGRA bridging host memory requirements.
 size_t bridge_host_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, size_t graph_degree)
 {
   const size_t num_samples = std::min(n_rows, kBridgeMaxSample);
-  const size_t per_sample  = sizeof(uint32_t) + dim * dtype_size + graph_degree * sizeof(uint32_t);
-  return num_samples * per_sample;
+
+  // draw_sample: sample.h_ids
+  size_t bytes = num_samples * sizeof(uint32_t);
+
+  // gather_sample_vectors: h_rows of a host dataset
+  bytes += num_samples * dim * dtype_size;
+
+  // write_links: h_rows of a host graph
+  bytes += num_samples * graph_degree * sizeof(uint32_t);
+  return bytes;
 }
 
 // All sizes are in bytes
@@ -302,6 +318,17 @@ std::pair<size_t, size_t> cagra_build_mem_usage(raft::resources const& res,
                  dataset.extent(0) * (cparams.graph_degree + cparams.intermediate_graph_degree) *
                    sizeof(uint32_t);
     total_dev = total_host;
+
+    if (!cparams.guarantee_connectivity) {
+      // Bridging estimation
+      const size_t n_rows     = dataset.extent(0);
+      const size_t dim        = dataset.extent(1);
+      const size_t dtype_size = cuda_data_type_size(dtype);
+      const size_t bridge_dev =
+        n_rows * dim * dtype_size + n_rows * cparams.graph_degree * sizeof(uint32_t) +
+        bridge_workspace_size(n_rows, dim, dtype_size, cparams.graph_degree);
+      total_dev = std::max(total_dev, bridge_dev);
+    }
   }
 
   size_t extra_gpu_workspace_size = raft::resource::get_workspace_total_bytes(res);

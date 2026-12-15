@@ -843,10 +843,10 @@ auto write_links(
 
 /**
  * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
- * candidate list per sampled node among the samples, prunes it HNSW-style to num_links = degree / 4
- * links (with at least one leaving the component), and writes the links both ways into the graph.
- * A device-accessible graph is changed in place; a host graph has its sampled rows staged
- * through the device. Out of device memory, it stops early and leaves a valid graph.
+ * candidate list per sampled node among the samples, prunes it HNSW-style to num_links = degree /
+ * kBridgeDegreePerLink links (with at least one leaving the component), and writes the links both
+ * ways into the graph. A device-accessible graph is changed in place; a host graph has its sampled
+ * rows staged through the device. Out of device memory, it stops early and leaves a valid graph.
  */
 template <typename T, typename Accessor>
 void bridge_graph(
@@ -874,7 +874,8 @@ void bridge_graph(
     return;
   }
 
-  const uint32_t num_links = std::clamp<uint32_t>(degree / 4, 1, kMaxLinks);
+  const uint32_t num_links =
+    std::clamp<uint32_t>(degree / helpers::kBridgeDegreePerLink, 1, kMaxLinks);
   const bridge_input<T> in{dataset, dataset_on_device, dim, ip, cosine};
   std::vector<uint32_t> sizes;
   try {
