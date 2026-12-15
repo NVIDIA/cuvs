@@ -1849,19 +1849,19 @@ void prune_graph_gpu(
 
 }  // namespace
 
-/** Returns the number of weakly connected components of `new_graph`. */
 template <typename IdxT = uint32_t,
           typename AccessorKnnGraph =
             raft::host_device_accessor<cuda::std::default_accessor<IdxT>, raft::memory_type::host>,
           typename AccessorOutputGraph =
             raft::host_device_accessor<cuda::std::default_accessor<IdxT>, raft::memory_type::host>>
-auto optimize(
+void optimize(
   raft::resources const& res_const,
   raft::mdspan<IdxT, raft::matrix_extent<int64_t>, raft::row_major, AccessorKnnGraph> knn_graph,
   raft::mdspan<IdxT, raft::matrix_extent<int64_t>, raft::row_major, AccessorOutputGraph> new_graph,
   const bool guarantee_connectivity           = true,
   const bool use_gpu_for_mst_optimization     = true,
-  const double variable_graph_degree_fraction = 1.0) -> uint64_t
+  const double variable_graph_degree_fraction = 1.0,
+  uint64_t* num_components                    = nullptr)
 {
   // TODO(achirkin): come up with a reasonable API to initialize a non-empty stream pool.
   // raft::resource::set_cuda_stream_pool below modifies the resource, so it cannot be const.
@@ -1996,8 +1996,9 @@ auto optimize(
   }
 
   // d_rev_graph_count is no longer needed after the merge and serves as scratch here.
-  const uint64_t num_components =
+  const uint64_t wcc =
     log_connected_components<IdxT>(res, d_uf_parent.view(), d_rev_graph_count.view());
+  if (num_components != nullptr) { *num_components = wcc; }
 
   raft::resource::sync_stream(res);
 
@@ -2024,7 +2025,6 @@ auto optimize(
 
     check_duplicates_and_out_of_range<IdxT, AccessorOutputGraph>(res, new_graph);
   }
-  return num_components;
 }
 
 }  // namespace cuvs::neighbors::cagra::detail::graph

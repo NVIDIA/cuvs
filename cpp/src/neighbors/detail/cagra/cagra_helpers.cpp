@@ -10,6 +10,7 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
+#include <raft/core/logger.hpp>
 #include <utility>
 
 namespace cuvs::neighbors::cagra::helpers {
@@ -156,6 +157,15 @@ size_t bridge_host_workspace_size(size_t n_rows, size_t dim, size_t dtype_size, 
   // write_links: h_rows of a host graph
   bytes += num_samples * graph_degree * sizeof(uint32_t);
   return bytes;
+}
+
+void warn_bridging_unsupported(uint64_t num_components, const char* reason)
+{
+  if (num_components <= 1) { return; }
+  RAFT_LOG_WARN(
+    "CAGRA graph bridging does not support %s; the graph keeps its %lu weakly connected components",
+    reason,
+    num_components);
 }
 
 // All sizes are in bytes

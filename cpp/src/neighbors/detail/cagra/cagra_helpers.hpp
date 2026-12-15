@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace cuvs::neighbors::cagra::helpers {
 
@@ -32,5 +33,8 @@ size_t bridge_host_workspace_size(size_t n_rows,
                                   size_t dim,
                                   size_t dtype_size,
                                   size_t graph_degree);
+
+/** Warns if bridging is not supported but WCC>1. */
+void warn_bridging_unsupported(uint64_t num_components, const char* reason);
 
 }  // namespace cuvs::neighbors::cagra::helpers
