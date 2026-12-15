@@ -7,8 +7,10 @@
 
 #include "../../core/nvtx.hpp"
 #include "../ivf_common.cuh"
+#include "../ivf_flat/detail/ivf_flat_assign_dataset.cuh"
 #include "../ivf_list.cuh"
 #include "../ivf_pq_impl.hpp"
+#include "ivf_pq_assignment.cuh"
 #include "ivf_pq_codepacking.cuh"
 #include "ivf_pq_contiguous_list_data.cuh"
 #include "ivf_pq_list_data.hpp"
@@ -69,14 +71,6 @@ namespace cuvs::neighbors::ivf_pq::detail {
 using namespace cuvs::spatial::knn::detail;  // NOLINT
 
 using internal_extents_t = int64_t;  // The default mdspan extent type used internally.
-
-inline cuvs::distance::DistanceType coarse_clustering_metric(
-  cuvs::distance::DistanceType metric) noexcept
-{
-  return metric == cuvs::distance::DistanceType::InnerProduct
-           ? cuvs::distance::DistanceType::L2Expanded
-           : metric;
-}
 
 /**
  * @brief Compute residual vectors from the source dataset given by selected indices.
@@ -979,6 +973,7 @@ auto clone(const raft::resources& res, const index<IdxT>& source) -> index<IdxT>
 
   // Wrap in index and recompute internal state
   index<IdxT> target(std::move(impl));
+  assignment_access::share(target, source);
   ivf::detail::recompute_internal_state(res, target);
 
   return target;
@@ -1122,18 +1117,39 @@ void extend(raft::resources const& handle,
                       index->dim(),
                       n_clusters,
                       stream);
+    // The index over the cluster centers for the approximate assignment, if the index has one.
+    const auto* centers_index =
+      get_centers_index(handle,
+                        *index,
+                        raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+                          cluster_centers.data(), n_clusters, index->dim()),
+                        coarse_clustering_metric(index->metric()));
     vec_batches.prefetch_next_batch();
     for (const auto& batch : vec_batches) {
-      auto batch_data_view = raft::make_device_matrix_view<const T, internal_extents_t>(
-        batch.data(), batch.size(), index->dim());
-      auto batch_labels_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
-        new_data_labels.data() + batch.offset(), batch.size());
-      auto centers_view = raft::make_device_matrix_view<const float, internal_extents_t>(
-        cluster_centers.data(), n_clusters, index->dim());
-      cuvs::cluster::kmeans::balanced_params kmeans_params;
-      kmeans_params.metric = coarse_clustering_metric(index->metric());
-      cuvs::cluster::kmeans::predict(
-        handle, kmeans_params, batch_data_view, centers_view, batch_labels_view);
+      if (centers_index != nullptr) {
+        // Approximate assignment (index_params::assignment)
+        cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
+        assign_params.n_probes = assignment_access::get(*index)->params.n_probes;
+        cuvs::neighbors::ivf_flat::detail::assign_dataset(handle,
+                                                          *centers_index,
+                                                          assign_params,
+                                                          batch.data(),
+                                                          static_cast<int64_t>(batch.size()),
+                                                          static_cast<int64_t>(index->dim()),
+                                                          new_data_labels.data() + batch.offset(),
+                                                          utils::mapping<float>{});
+      } else {
+        auto batch_data_view = raft::make_device_matrix_view<const T, internal_extents_t>(
+          batch.data(), batch.size(), index->dim());
+        auto batch_labels_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
+          new_data_labels.data() + batch.offset(), batch.size());
+        auto centers_view = raft::make_device_matrix_view<const float, internal_extents_t>(
+          cluster_centers.data(), n_clusters, index->dim());
+        cuvs::cluster::kmeans::balanced_params kmeans_params;
+        kmeans_params.metric = coarse_clustering_metric(index->metric());
+        cuvs::cluster::kmeans::predict(
+          handle, kmeans_params, batch_data_view, centers_view, batch_labels_view);
+      }
       vec_batches.prefetch_next_batch();
       // User needs to make sure kernel finishes its work before we overwrite batch in the next
       // iteration if different streams are used for kernel and copy.
@@ -1254,6 +1270,9 @@ auto build(raft::resources const& handle,
 
   RAFT_EXPECTS(n_rows > 0 && dim > 0, "empty dataset");
   RAFT_EXPECTS(n_rows >= params.n_lists, "number of rows can't be less than n_lists");
+  if (params.assignment) {
+    check_assignment_supported(static_cast<uint32_t>(dim), coarse_clustering_metric(params.metric));
+  }
 
   auto impl = std::make_unique<cuvs::neighbors::ivf_pq::owning_impl<IdxT>>(
     handle,
@@ -1272,6 +1291,9 @@ auto build(raft::resources const& handle,
   utils::memzero(impl->list_sizes().data_handle(), impl->list_sizes().size(), stream);
   utils::memzero(impl->data_ptrs().data_handle(), impl->data_ptrs().size(), stream);
   utils::memzero(impl->inds_ptrs().data_handle(), impl->inds_ptrs().size(), stream);
+
+  // The index over the cluster centers for the approximate assignment (index_params::assignment).
+  std::optional<cuvs::neighbors::ivf_flat::index<float, int64_t>> centers_index;
 
   {
     raft::random::RngState random_state{137};
@@ -1359,8 +1381,24 @@ auto build(raft::resources const& handle,
     }
     auto labels_view =
       raft::make_device_vector_view<uint32_t, internal_extents_t>(labels.data(), n_rows_train);
-    cuvs::cluster::kmeans::predict(
-      handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
+    if (params.assignment) {
+      const auto& ivf_assignment = std::get<ivf_assignment_params>(*params.assignment);
+      centers_index.emplace(build_centers_index(
+        handle, ivf_assignment, centers_const_view, coarse_clustering_metric(impl->metric())));
+      cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
+      assign_params.n_probes = ivf_assignment.n_probes;
+      cuvs::neighbors::ivf_flat::detail::assign_dataset(handle,
+                                                        *centers_index,
+                                                        assign_params,
+                                                        trainset.data_handle(),
+                                                        static_cast<int64_t>(n_rows_train),
+                                                        static_cast<int64_t>(impl->dim()),
+                                                        labels.data(),
+                                                        utils::mapping<float>{});
+    } else {
+      cuvs::cluster::kmeans::predict(
+        handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
+    }
 
     // Make rotation matrix
     helpers::make_rotation_matrix(handle, impl->rotation_matrix(), params.force_random_rotation);
@@ -1391,6 +1429,10 @@ auto build(raft::resources const& handle,
     }
   }
   index<IdxT> idx(std::move(impl));
+  assignment_access::set(idx, params.assignment);
+  if (centers_index) {
+    assignment_access::get(idx)->centers_index.emplace(std::move(*centers_index));
+  }
 
   // add the data if necessary
   if (params.add_data_on_build) {
@@ -1419,6 +1461,9 @@ auto build(raft::resources const& handle,
   -> cuvs::neighbors::ivf_pq::index<IdxT>
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("ivf_pq::build(%u)", dim);
+  if (index_params.assignment) {
+    check_assignment_supported(dim, coarse_clustering_metric(index_params.metric));
+  }
   auto stream = raft::resource::get_cuda_stream(handle);
 
   auto pq_dim = index_params.pq_dim == 0 ? index<IdxT>::calculate_pq_dim(dim) : index_params.pq_dim;
@@ -1475,6 +1520,7 @@ auto build(raft::resources const& handle,
                                                 index_params.codes_layout);
 
   index<IdxT> view_index(std::move(impl));
+  assignment_access::set(view_index, index_params.assignment);
 
   utils::memzero(
     view_index.accum_sorted_sizes().data_handle(), view_index.accum_sorted_sizes().size(), stream);

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -42,6 +42,28 @@ enum class list_layout {  // NOLINT
   FLAT = 0,  // NOLINT
   /** Interleaved layout: codes from multiple vectors interleaved for coalesced memory access. */
   INTERLEAVED = 1,  // NOLINT
+};
+
+/**
+ * Parameters of the approximate nearest-center assignment (see `index_params::assignment`).
+ *
+ * The assignment searches an IVF-Flat index built over the cluster centers: each vector is scored
+ * against the centers of its `n_probes` nearest groups of centers only, instead of against all
+ * of them.
+ */
+struct ivf_assignment_params {
+  /**
+   * The number of groups the cluster centers are split into. 0 selects the square root of the
+   * number of clusters.
+   */
+  uint32_t n_lists = 0;
+  /**
+   * The number of groups probed per vector. More probes are more accurate and slower. 0 selects 16
+   * (or `n_lists` if it is smaller).
+   */
+  uint32_t n_probes = 0;
+  /** The number of k-means iterations that split the cluster centers into groups. */
+  uint32_t kmeans_n_iters = 20;
 };
 
 struct index_params : cuvs::neighbors::index_params {
@@ -132,6 +154,20 @@ struct index_params : cuvs::neighbors::index_params {
   uint32_t max_train_points_per_pq_code = 256;
 
   /**
+   * Assign vectors to the clusters approximately instead of by an exhaustive scan of the cluster
+   * centers. The index keeps the setting, and `extend` and `transform` use it.
+   *
+   * Off by default. The assignment is approximate, so a vector can land in a cluster that is not
+   * its nearest. It needs a dimension divisible by 4, and it only pays off with many clusters;
+   * with few clusters the exhaustive scan is faster. `build` throws if the dimension or the metric
+   * is not supported.
+   *
+   * The alternatives of the variant are the assignment strategies IVF-PQ supports; there is one
+   * for now.
+   */
+  std::optional<std::variant<ivf_assignment_params>> assignment = std::nullopt;
+
+  /**
    * Creates index_params based on shape of the input dataset.
    * Usage example:
    * @code{.cpp}
@@ -217,6 +253,11 @@ struct search_params : cuvs::neighbors::search_params {
 
 static_assert(std::is_aggregate_v<index_params>);
 static_assert(std::is_aggregate_v<search_params>);
+
+namespace detail {
+struct assignment_state;
+struct assignment_access;
+}  // namespace detail
 
 /** Size of the interleaved group. */
 constexpr static uint32_t kIndexGroupSize = 32;
@@ -671,7 +712,11 @@ class index : public index_iface<IdxT>, cuvs::neighbors::index {
   static uint32_t calculate_pq_dim(uint32_t dim);
 
  private:
+  friend struct detail::assignment_access;
+
   std::unique_ptr<index_iface<IdxT>> impl_;
+  /** The approximate-assignment setting and what it derives from the centers (not serialized). */
+  std::shared_ptr<detail::assignment_state> assignment_;
 };
 /**
  * @}
