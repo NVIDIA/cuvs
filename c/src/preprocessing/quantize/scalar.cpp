@@ -70,8 +70,7 @@ void _transform(cuvsResources_t res,
   auto res_ptr = reinterpret_cast<raft::resources*>(res);
 
   RAFT_EXPECTS(quantizer_->addr != 0, "quantizer must be allocated by cuvsScalarQuantizerCreate");
-  scalar::quantizer_view<const double> quantizer =
-    reinterpret_cast<scalar::quantizer*>(quantizer_->addr)->view();
+  auto const& quantizer = *reinterpret_cast<scalar::quantizer*>(quantizer_->addr);
 
   auto dataset = dataset_tensor->dl_tensor;
   if (cuvs::core::is_dlpack_device_compatible(dataset)) {
@@ -107,8 +106,7 @@ void _inverse_transform(cuvsResources_t res,
   auto res_ptr = reinterpret_cast<raft::resources*>(res);
 
   RAFT_EXPECTS(quantizer_->addr != 0, "quantizer must be allocated by cuvsScalarQuantizerCreate");
-  scalar::quantizer_view<const double> quantizer =
-    reinterpret_cast<scalar::quantizer*>(quantizer_->addr)->view();
+  auto const& quantizer = *reinterpret_cast<scalar::quantizer*>(quantizer_->addr);
 
   auto dataset = dataset_tensor->dl_tensor;
   if (cuvs::core::is_dlpack_device_compatible(dataset)) {
@@ -173,7 +171,7 @@ extern "C" cuvsError_t cuvsScalarQuantizerGetGlobalBounds(cuvsScalarQuantizer_t 
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(quantizer->addr != 0, "quantizer must be allocated by cuvsScalarQuantizerCreate");
     auto const& q = *reinterpret_cast<scalar::quantizer*>(quantizer->addr);
-    auto const* bounds = std::get_if<scalar::quantizer::global_type>(&q.value);
+    auto const* bounds = std::get_if<scalar::quantizer::global_type>(&q.bounds());
     RAFT_EXPECTS(bounds != nullptr, "A per-dimension quantizer has no global bounds");
     *min = bounds->min;
     *max = bounds->max;

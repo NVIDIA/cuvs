@@ -23,14 +23,19 @@ struct sq_spec;
 <a id="sq-spec-manifest-view"></a>
 ### sq_spec::manifest_view
 
-Borrowed quantizer parameters and the error bound of the dataset's codes.
-
-The quantizer view base keeps the parameters directly accessible.
+The dataset must outlive the manifest view and any work using its quantizer.
 
 ```cpp
-template <typename QuantizerViewT>
-struct manifest_view;
+struct manifest_view {
+  quantizer_type const* quantizer;
+};
 ```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `quantizer` | `quantizer_type const*` | The immutable quantizer used to encode the dataset. |
 
 <a id="sq-spec-manifest-type"></a>
 ### sq_spec::manifest_type
@@ -40,8 +45,16 @@ Owns the quantizer, with either global or per-dimension bounds, and the error bo
 dataset's codes.
 
 ```cpp
-struct manifest_type;
+struct manifest_type {
+  quantizer_type quantizer;
+};
 ```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `quantizer` | `quantizer_type` |  |
 
 ## Scalar-quantized dataset construction
 

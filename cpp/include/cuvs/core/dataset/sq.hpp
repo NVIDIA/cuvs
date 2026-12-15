@@ -39,50 +39,28 @@ struct sq_spec {
   using quantizer_type = cuvs::preprocessing::quantize::scalar::quantizer;
   using error_type     = cuvs::preprocessing::quantize::scalar::reconstruction_error_t<MathT>;
 
-  /**
-   * Borrowed quantizer parameters and the error bound of the dataset's codes.
-   * The quantizer view base keeps the parameters directly accessible.
-   */
-  template <typename QuantizerViewT>
-  struct manifest_view : QuantizerViewT {
+  /** The dataset must outlive the manifest view and any work using its quantizer. */
+  struct manifest_view {
+    /** The immutable quantizer used to encode the dataset. */
+    quantizer_type const* quantizer = nullptr;
     /**
      * Upper bound on the maximum row L2 error to the affine reconstruction of the codes.
      * Infinity when the error was not measured, is nonfinite, or exceeds the error type's range.
-     * Modifying the codes or the quantizer parameters invalidates a measured bound.
+     * Modifying the codes invalidates a measured bound.
      */
     error_type max_error = std::numeric_limits<error_type>::infinity();
-
-    /** Construct default quantizer parameters with no measured error bound. */
-    manifest_view() = default;
-    /** Borrow quantizer parameters together with the error bound of the codes they produced. */
-    manifest_view(  // NOLINT(google-explicit-constructor)
-      QuantizerViewT quantizer,
-      error_type error = std::numeric_limits<error_type>::infinity())
-      : QuantizerViewT{quantizer}, max_error{error}
-    {
-    }
   };
-  using manifest_view_type       = manifest_view<typename quantizer_type::view_type>;
-  using const_manifest_view_type = manifest_view<typename quantizer_type::const_view_type>;
+  using manifest_view_type       = manifest_view;
+  using const_manifest_view_type = manifest_view;
 
   /**
    * Owns the quantizer, with either global or per-dimension bounds, and the error bound of the
    * dataset's codes.
    */
-  struct manifest_type : quantizer_type {
+  struct manifest_type {
+    quantizer_type quantizer;
     /** See manifest_view::max_error. */
     error_type max_error = std::numeric_limits<error_type>::infinity();
-
-    /** Borrow mutable per-dimension bounds; the owner must outlive stream work using them. */
-    [[nodiscard]] auto view() noexcept -> manifest_view_type
-    {
-      return {quantizer_type::view(), max_error};
-    }
-    /** Borrow read-only bounds; the owner must outlive stream work using per-dimension bounds. */
-    [[nodiscard]] auto view() const noexcept -> const_manifest_view_type
-    {
-      return {quantizer_type::view(), max_error};
-    }
   };
 
   template <typename T, typename IdxT>
@@ -99,23 +77,23 @@ struct sq_spec {
 
     // NOTE: every accessor is inherited; the dimension is still one code per component, so even
     // `get_dim` is the dense one.
-    /** Borrow mutable per-dimension bounds from the owning manifest. */
+    /** Borrow read-only quantizer parameters from the owning manifest. */
     [[nodiscard]] static auto get_manifest_view(manifest_type& manifest) noexcept
       -> manifest_view_type
     {
-      return manifest.view();
+      return get_manifest_const_view(manifest);
     }
     /** Borrow read-only quantizer parameters; the manifest must outlive use of the view. */
     [[nodiscard]] static auto get_manifest_const_view(const manifest_type& manifest) noexcept
       -> const_manifest_view_type
     {
-      return manifest.view();
+      return {&manifest.quantizer, manifest.max_error};
     }
-    /** Convert a mutable view to read-only; its owner must outlive stream work using it. */
+    /** Both dataset views borrow the same read-only quantizer parameters. */
     [[nodiscard]] static auto get_manifest_const_view(manifest_view_type manifest) noexcept
       -> const_manifest_view_type
     {
-      return {manifest, manifest.max_error};
+      return manifest;
     }
   };
 };

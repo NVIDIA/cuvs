@@ -69,23 +69,23 @@ void expectDeviceValues(raft::resources const& res,
 
 template <typename T>
 auto affineRowErrors(raft::resources const& res,
-                     quantizer_view<const double> quantizer,
+                     quantizer const& quantizer,
                      T const* values,
                      int8_t const* codes,
                      int64_t rows,
                      int64_t dim)
 {
   using op_type = detail::quantize_op<T, int8_t>;
-  using view    = quantizer_view<const double>;
   std::vector<op_type> ops;
-  if (auto const* global = std::get_if<view::global_type>(&quantizer.value)) {
+  if (auto const* global = std::get_if<quantizer::global_type>(&quantizer.bounds())) {
     ops.assign(dim, op_type{global->min, global->max});
-  } else if (auto const* shared = std::get_if<view::per_dim_shared_scale_type>(&quantizer.value)) {
+  } else if (auto const* shared =
+               std::get_if<quantizer::per_dim_shared_scale_type>(&quantizer.bounds())) {
     for (auto lo : copyToHost(res, shared->mins.data_handle(), dim)) {
       ops.emplace_back(lo, lo, shared->width);
     }
   } else {
-    auto const& bounds = std::get<view::per_dim_type>(quantizer.value);
+    auto const& bounds = std::get<quantizer::per_dim_type>(quantizer.bounds());
     auto const mins    = copyToHost(res, bounds.mins.data_handle(), dim);
     auto const maxs    = copyToHost(res, bounds.maxs.data_handle(), dim);
     for (int64_t j = 0; j < dim; ++j) {
@@ -219,7 +219,7 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
       },
       cuvs::alloc_behavior::DATA_DRIVEN,
       min_train_alloc);
-    auto bounds_1 = std::get<quantizer::global_type>(quantizer_1.value);
+    auto bounds_1 = std::get<quantizer::global_type>(quantizer_1.bounds());
     std::cerr << "Q1: min = " << (double)bounds_1.min << ", max = " << (double)bounds_1.max
               << std::endl;
 
@@ -230,14 +230,14 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
         handle,
         [&](raft::resources const& h) {
           cuvs::preprocessing::quantize::scalar::transform(
-            h, quantizer_1.view(), dataset, quantized_input_d.view());
+            h, quantizer_1, dataset, quantized_input_d.view());
         },
         cuvs::alloc_behavior::NO_ALLOCATIONS);
       cuvs::execute_with_dry_run_check(
         handle,
         [&](raft::resources const& h) {
           cuvs::preprocessing::quantize::scalar::transform(
-            h, quantizer_1.view(), dataset_h, quantized_input_h.view());
+            h, quantizer_1, dataset_h, quantized_input_h.view());
         },
         cuvs::alloc_behavior::NO_ALLOCATIONS);
 
@@ -269,17 +269,13 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
         handle,
         [&](raft::resources const& h) {
           cuvs::preprocessing::quantize::scalar::inverse_transform(
-            h, quantizer_1.view(), quantized_input_h_const_view, re_transformed_input_h.view());
+            h, quantizer_1, quantized_input_h_const_view, re_transformed_input_h.view());
         },
         cuvs::alloc_behavior::NO_ALLOCATIONS);
       // Also covers the rows outside the range-fitting sample on the large input.
-      auto const errors = affineRowErrors(handle,
-                                          quantizer_1.view(),
-                                          host_input_.data(),
-                                          quantized_input_h.data_handle(),
-                                          rows_,
-                                          cols_);
-      EXPECT_GE(compute_max_error(handle, quantizer_1.view(), dataset),
+      auto const errors = affineRowErrors(
+        handle, quantizer_1, host_input_.data(), quantized_input_h.data_handle(), rows_, cols_);
+      EXPECT_GE(compute_max_error(handle, quantizer_1, dataset),
                 *std::max_element(errors.begin(), errors.end()));
 
       auto quantized_input_d_const_view = raft::make_device_matrix_view<const QuantI, int64_t>(
@@ -289,7 +285,7 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
         handle,
         [&](raft::resources const& h) {
           cuvs::preprocessing::quantize::scalar::inverse_transform(
-            h, quantizer_1.view(), quantized_input_d_const_view, re_transformed_input_d.view());
+            h, quantizer_1, quantized_input_d_const_view, re_transformed_input_d.view());
         },
         cuvs::alloc_behavior::NO_ALLOCATIONS);
       raft::print_device_vector(
@@ -317,7 +313,7 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
       },
       cuvs::alloc_behavior::DATA_DRIVEN,
       min_train_alloc);
-    auto bounds_2 = std::get<quantizer::global_type>(quantizer_2.value);
+    auto bounds_2 = std::get<quantizer::global_type>(quantizer_2.bounds());
     std::cerr << "Q2: min = " << (double)bounds_2.min << ", max = " << (double)bounds_2.max
               << std::endl;
 
@@ -332,9 +328,9 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
       auto quantized_input_h = raft::make_host_matrix<QuantI, int64_t>(rows_, cols_);
       auto quantized_input_d = raft::make_device_matrix<QuantI, int64_t>(handle, rows_, cols_);
       cuvs::preprocessing::quantize::scalar::transform(
-        handle, quantizer_2.view(), dataset, quantized_input_d.view());
+        handle, quantizer_2, dataset, quantized_input_d.view());
       cuvs::preprocessing::quantize::scalar::transform(
-        handle, quantizer_2.view(), dataset_h, quantized_input_h.view());
+        handle, quantizer_2, dataset_h, quantized_input_h.view());
 
       {
         rmm::device_uvector<int> quantization_for_print(print_size, stream);
@@ -359,7 +355,7 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
     {
       auto quantized_input = raft::make_device_matrix<QuantI, int64_t>(handle, rows_, cols_);
       cuvs::preprocessing::quantize::scalar::transform(
-        handle, quantizer_1.view(), dataset, quantized_input.view());
+        handle, quantizer_1, dataset, quantized_input.view());
       thrust::sort_by_key(raft::resource::get_thrust_policy(handle),
                           input_.data(),
                           input_.data() + input_.size(),
@@ -405,14 +401,14 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
   std::vector<T> host_input_;
 };
 
-using bounds_view = quantizer_view<const double>::per_dim_type;
+using per_dim_bounds = quantizer::per_dim_type;
 
 void expectPerDimensionBounds(raft::resources const& res,
                               quantizer const& owner,
                               std::vector<double> const& mins,
                               std::vector<double> const& maxs)
 {
-  auto bounds = std::get<quantizer_view<const double>::per_dim_type>(owner.view().value);
+  auto const& bounds = std::get<quantizer::per_dim_type>(owner.bounds());
   expectDeviceValues(res, bounds.mins.data_handle(), mins);
   expectDeviceValues(res, bounds.maxs.data_handle(), maxs);
 }
@@ -426,22 +422,22 @@ void testPerDimensionRange(std::vector<float> const& values,
   auto input = makeDeviceInput(res, values, dim);
   auto owner =
     train(res, params{1.f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
-  auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
+  auto max_error = compute_max_error(res, owner, raft::make_const_mdspan(input.view()));
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, input.extent(0), dim);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), expected);
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   auto decoded = copyToHost(res, input.data_handle(), values.size());
   for (size_t i = 0; i < values.size(); ++i) {
     EXPECT_TRUE(std::isfinite(decoded[i]));
     EXPECT_NEAR(decoded[i], values[i], tolerance) << i;
   }
   auto const errors =
-    affineRowErrors(res, owner.view(), values.data(), expected.data(), input.extent(0), dim);
+    affineRowErrors(res, owner, values.data(), expected.data(), input.extent(0), dim);
   EXPECT_TRUE(std::isfinite(max_error));
   EXPECT_GE(max_error, *std::max_element(errors.begin(), errors.end()));
   if (tolerance == 0.f) {
-    auto bounds = std::get<bounds_view>(std::as_const(owner).view().value);
+    auto const& bounds = std::get<per_dim_bounds>(owner.bounds());
     EXPECT_EQ(copyToHost(res, bounds.mins.data_handle(), dim),
               copyToHost(res, bounds.maxs.data_handle(), dim));
     EXPECT_EQ(max_error, 0.f);
@@ -499,10 +495,10 @@ void testTrainingReconstructionError(params p)
   auto input     = makeDeviceInput(res, values, dim);
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto owner     = train(res, p, raft::make_const_mdspan(input.view()));
-  auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  auto max_error = compute_max_error(res, owner, raft::make_const_mdspan(input.view()));
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   auto const encoded = copyToHost(res, codes.data_handle(), values.size());
-  auto const errors  = affineRowErrors(res, owner.view(), values.data(), encoded.data(), rows, dim);
+  auto const errors  = affineRowErrors(res, owner, values.data(), encoded.data(), rows, dim);
   auto const maximum = *std::max_element(errors.begin(), errors.end());
   EXPECT_GE(max_error, maximum);
   EXPECT_GT(maximum, 0);
@@ -513,9 +509,9 @@ void testTrainingReconstructionError(params p)
     if (p.quantile < 1.f) { EXPECT_GT(max_error, 100); }
     auto host_input = raft::make_host_matrix_view<const T, int64_t>(values.data(), rows, dim);
     auto host       = train(res, params{p.quantile}, host_input);
-    auto host_error = compute_max_error(res, host.view(), host_input);
-    auto const host_bounds = std::get<quantizer::global_type>(host.value);
-    auto const bounds      = std::get<quantizer::global_type>(owner.value);
+    auto host_error = compute_max_error(res, host, host_input);
+    auto const host_bounds = std::get<quantizer::global_type>(host.bounds());
+    auto const bounds      = std::get<quantizer::global_type>(owner.bounds());
     EXPECT_EQ(host_bounds.min, bounds.min);
     EXPECT_EQ(host_bounds.max, bounds.max);
     if (p.quantile == 1.f) {
@@ -565,24 +561,23 @@ void testTransformRowErrors(params p)
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto plain     = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto errors    = raft::make_device_vector<error_t, int64_t>(res, rows);
-  transform(res, owner.view(), dataset, codes.view(), errors.view());
-  transform(res, owner.view(), dataset, plain.view());
+  transform(res, owner, dataset, codes.view(), errors.view());
+  transform(res, owner, dataset, plain.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, plain.data_handle(), rows * dim));
-  auto const encoded = copyToHost(res, codes.data_handle(), values.size());
-  auto const expected =
-    affineRowErrors(res, owner.view(), values.data(), encoded.data(), rows, dim);
-  auto bounds = copyToHost(res, errors.data_handle(), rows);
+  auto const encoded  = copyToHost(res, codes.data_handle(), values.size());
+  auto const expected = affineRowErrors(res, owner, values.data(), encoded.data(), rows, dim);
+  auto bounds         = copyToHost(res, errors.data_handle(), rows);
   for (int64_t r = 0; r < rows; ++r) {
     SCOPED_TRACE(r);
     EXPECT_GE(bounds[r], expected[r]);
     EXPECT_NEAR(bounds[r], expected[r], expected[r] * 2e-6);
   }
   // The largest row bound is the dataset bound.
-  auto const maximum = compute_max_error(res, owner.view(), dataset);
+  auto const maximum = compute_max_error(res, owner, dataset);
   static_assert(std::is_same_v<decltype(maximum), const error_t>);
   EXPECT_EQ(*std::max_element(bounds.begin(), bounds.end()), maximum);
   auto short_errors = raft::make_device_vector<error_t, int64_t>(res, rows - 1);
-  EXPECT_THROW(transform(res, owner.view(), dataset, codes.view(), short_errors.view()),
+  EXPECT_THROW(transform(res, owner, dataset, codes.view(), short_errors.view()),
                raft::logic_error);
 }
 
@@ -612,16 +607,16 @@ TEST(PerDimensionRangeTest, SharedScalePruningErrorIncludesDecodeRounding)
   auto data   = raft::make_const_mdspan(input.view());
   auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
   auto errors = raft::make_device_vector<float, int64_t>(res, 2);
-  transform(res, owner.view(), data, codes.view(), errors.view());
+  transform(res, owner, data, codes.view(), errors.view());
   expectDeviceValues(res, codes.data_handle(), {-128, -125});
   auto const bounds = copyToHost(res, errors.data_handle(), 2);
   EXPECT_EQ(bounds[0], 0);
   EXPECT_GE(bounds[1], 0.25f);
   EXPECT_NEAR(bounds[1], 0.25f, 1e-6f);
-  EXPECT_EQ(compute_max_error(res, owner.view(), data), bounds[1]);
+  EXPECT_EQ(compute_max_error(res, owner, data), bounds[1]);
   EXPECT_LE(2.25f - bounds[1], 2.1f);
 
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   expectDeviceValues(res, input.data_handle(), {lower, lower + 2});
 }
 
@@ -649,11 +644,11 @@ void testVectorizedRows(params p)
   auto ref        = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
   auto errors     = raft::make_device_vector<error_t, int64_t>(res, rows);
   auto ref_errors = raft::make_device_vector<error_t, int64_t>(res, rows);
-  transform(res, owner.view(), vectorized, codes.view());
-  transform(res, owner.view(), scalar, ref.view());
+  transform(res, owner, vectorized, codes.view());
+  transform(res, owner, scalar, ref.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, ref.data_handle(), rows * dim));
-  transform(res, owner.view(), vectorized, codes.view(), errors.view());
-  transform(res, owner.view(), scalar, ref.view(), ref_errors.view());
+  transform(res, owner, vectorized, codes.view(), errors.view());
+  transform(res, owner, scalar, ref.view(), ref_errors.view());
   expectDeviceValues(res, codes.data_handle(), copyToHost(res, ref.data_handle(), rows * dim));
   // The lanes add the squares in another order, so the bounds agree up to rounding.
   auto const bounds     = copyToHost(res, errors.data_handle(), rows);
@@ -673,7 +668,7 @@ TYPED_TEST(PerDimensionQuantizationTest, VectorizedRowsMatchScalarRows)
   }
 }
 
-using shared_scale_view = quantizer_view<const double>::per_dim_shared_scale_type;
+using shared_scale_bounds = quantizer::per_dim_shared_scale_type;
 
 TYPED_TEST(PerDimensionQuantizationTest, SharedScaleCentersEachDimension)
 {
@@ -685,15 +680,15 @@ TYPED_TEST(PerDimensionQuantizationTest, SharedScaleCentersEachDimension)
                      params{1.f, quantization_mode::PER_DIM_SHARED_SCALE},
                      raft::make_const_mdspan(input.view()));
   // The widest dimension sets the width; each dimension keeps its own midpoint.
-  auto shared = std::get<shared_scale_view>(std::as_const(owner).view().value);
+  auto const& shared = std::get<shared_scale_bounds>(owner.bounds());
   EXPECT_EQ(shared.width, 255.0);
   expectDeviceValues(res, shared.mins.data_handle(), std::vector<double>{0., -53.75, -118.5});
-  auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
+  auto max_error = compute_max_error(res, owner, raft::make_const_mdspan(input.view()));
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, 2, 3);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-128, -64, -1, 127, 63, -1});
   // One scale for every dimension: equal code steps decode to equal value steps.
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   std::vector<T> expected{0.f, 10.25f, 8.5f, 255.f, 137.25f, 8.5f};
   expectDeviceValues(res, input.data_handle(), expected);
   auto maximum = expectReconstructionErrorBound(corpus.data(), expected.data(), 2, 3, max_error);
@@ -710,13 +705,14 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectSharedScaleBounds)
   raft::update_device(
     mins.data_handle(), lower.data(), lower.size(), raft::resource::get_cuda_stream(res));
   quantizer owner{res, raft::make_const_mdspan(mins.view()), 3.0};
-  auto shared = std::get<shared_scale_view>(std::as_const(owner).view().value);
+  auto const& shared = std::get<shared_scale_bounds>(owner.bounds());
   EXPECT_EQ(shared.width, 3.0);
   expectDeviceValues(res, shared.mins.data_handle(), lower);
   EXPECT_NE(shared.mins.data_handle(), mins.data_handle());
   // Every dimension takes the width's scale, which the first one's rounded bounds would not give.
   using compute_type = typename detail::quantize_op<T, int8_t>::compute_type;
   auto const op      = detail::quantize_op<T, int8_t>{0.0, shared.width, shared.width};
+  EXPECT_EQ(owner.shared_scale<T>(), static_cast<double>(op.scale));
   std::vector<compute_type> const lowers(lower.begin(), lower.end());
   auto const ops =
     detail::shared_scale_ops<T, int8_t, compute_type>{lowers.data(), op.scale, op.inverse};
@@ -724,9 +720,9 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectSharedScaleBounds)
   EXPECT_NE((detail::quantize_op<T, int8_t>{lower[0], lower[0] + 3.0}.scale), op.scale);
   auto input = makeDeviceInput<T>(res, {T{0}, T{2}}, 1);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
-  EXPECT_THROW(transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view()),
+  EXPECT_THROW(transform(res, owner, raft::make_const_mdspan(input.view()), codes.view()),
                raft::logic_error);
-  EXPECT_THROW(compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view())),
+  EXPECT_THROW(compute_max_error(res, owner, raft::make_const_mdspan(input.view())),
                raft::logic_error);
   auto make = [&](std::vector<double> values, double width) {
     raft::update_device(
@@ -745,8 +741,8 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectSharedScaleBounds)
   auto constant = make({-2, 5}, 0);
   auto values   = makeDeviceInput<T>(res, {T{1}, T{7}}, 2);
   auto pair     = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
-  transform(res, constant.view(), raft::make_const_mdspan(values.view()), pair.view());
-  inverse_transform(res, constant.view(), raft::make_const_mdspan(pair.view()), values.view());
+  transform(res, constant, raft::make_const_mdspan(values.view()), pair.view());
+  inverse_transform(res, constant, raft::make_const_mdspan(pair.view()), values.view());
   expectDeviceValues(res, values.data_handle(), std::vector<T>{T{-2}, T{5}});
 }
 
@@ -757,11 +753,11 @@ void testDoubleReconstructionError(double scale)
   auto input = makeDeviceInput(res, values, 2);
   auto owner =
     train(res, params{1.f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
-  auto max_error = compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view()));
+  auto max_error = compute_max_error(res, owner, raft::make_const_mdspan(input.view()));
   auto codes     = raft::make_device_matrix<int8_t, int64_t>(res, 3, 2);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   auto const encoded = copyToHost(res, codes.data_handle(), values.size());
-  auto const errors  = affineRowErrors(res, owner.view(), values.data(), encoded.data(), 3, 2);
+  auto const errors  = affineRowErrors(res, owner, values.data(), encoded.data(), 3, 2);
   auto const maximum = *std::max_element(errors.begin(), errors.end());
   EXPECT_GE(max_error, maximum);
   EXPECT_GT(maximum, 0);
@@ -780,9 +776,9 @@ TEST(PerDimensionRangeTest, SubnormalScale)
   auto owner       = quantizer{0.0, max};
   auto input       = makeDeviceInput<double>(res, {0.0, max}, 2);
   auto codes       = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-128, 127});
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   auto decoded = copyToHost(res, input.data_handle(), 2);
   EXPECT_NEAR(decoded[0], 0.0, max / 254);
   EXPECT_NEAR(decoded[1], max, max / 254);
@@ -793,17 +789,33 @@ TEST(PerDimensionRangeTest, SubnormalScale)
 TEST(PerDimensionRangeTest, SharedScaleKeepsWidestBounds)
 {
   raft::resources res;
-  auto input  = makeDeviceInput<double>(res, {1e16 + 2, 0, 1e16 + 4, 1}, 2);
-  auto owner  = train(res,
+  auto input         = makeDeviceInput<double>(res, {1e16 + 2, 0, 1e16 + 4, 1}, 2);
+  auto owner         = train(res,
                      params{1.f, quantization_mode::PER_DIM_SHARED_SCALE},
                      raft::make_const_mdspan(input.view()));
-  auto shared = std::get<quantizer_view<const double>::per_dim_shared_scale_type>(
-    std::as_const(owner).view().value);
+  auto const& shared = std::get<quantizer::per_dim_shared_scale_type>(owner.bounds());
   EXPECT_EQ(shared.width, 2.0);
   expectDeviceValues(res, shared.mins.data_handle(), std::vector<double>{1e16 + 2, -0.5});
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-128, -64, 127, 63});
+}
+
+TEST(PerDimensionRangeTest, PrecisionAfterWidening)
+{
+  raft::resources res;
+  auto const limit = std::numeric_limits<float>::max();
+  auto const width = std::nextafter(limit, 0.f);
+  auto input       = makeDeviceInput<float>(res, {0.f, limit, width, limit}, 2);
+  auto data        = raft::make_const_mdspan(input.view());
+  auto owner       = train(res, params{1.f, quantization_mode::PER_DIM}, data);
+  EXPECT_THROW(static_cast<void>(owner.shared_scale<float>()), raft::logic_error);
+
+  // Centering the second dimension at FLT_MAX puts its upper bound above FLT_MAX.
+  auto encoded = make_sq_dataset(res, params{1.f, quantization_mode::PER_DIM_SHARED_SCALE}, data);
+  auto const& shared = *encoded.const_manifest_view().quantizer;
+  EXPECT_NE(width / 255.0, static_cast<float>(width / 255.0));
+  EXPECT_EQ(shared.shared_scale<float>(), width / 255.0);
 }
 
 // Float data maps through bounds float cannot hold as double data does, in every mode.
@@ -824,11 +836,11 @@ TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
   owners.emplace_back(
     res, raft::make_device_vector_view<const double, int64_t>(mins.data_handle(), 2), 2e40);
   for (auto const& owner : owners) {
-    SCOPED_TRACE(owner.value.index());
+    SCOPED_TRACE(owner.bounds().index());
     auto codes    = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
     auto expected = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
     auto errors   = raft::make_device_vector<float, int64_t>(res, 2);
-    transform(res, owner.view(), raft::make_const_mdspan(doubles.view()), expected.view());
+    transform(res, owner, raft::make_const_mdspan(doubles.view()), expected.view());
     auto const reference = copyToHost(res, expected.data_handle(), 4);
     // Zero lies in the middle of the range, on a rounding tie up to the rounding of the scale.
     EXPECT_TRUE(reference[0] == -1 || reference[0] == 0) << int(reference[0]);
@@ -836,12 +848,11 @@ TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
     execute_with_dry_run_check(
       res,
       [&](raft::resources const& h) {
-        transform(h, owner.view(), raft::make_const_mdspan(floats.view()), codes.view());
+        transform(h, owner, raft::make_const_mdspan(floats.view()), codes.view());
       },
       alloc_behavior::ARGUMENT_DRIVEN);
     expectDeviceValues(res, codes.data_handle(), reference);
-    transform(
-      res, owner.view(), raft::make_const_mdspan(floats.view()), codes.view(), errors.view());
+    transform(res, owner, raft::make_const_mdspan(floats.view()), codes.view(), errors.view());
     expectDeviceValues(res, codes.data_handle(), reference);
     for (double error : copyToHost(res, errors.data_handle(), 2)) {
       EXPECT_TRUE(std::isfinite(error));
@@ -857,7 +868,7 @@ TEST(PerDimensionRangeTest, FloatErrorOverflowAndUnderflow)
   auto data   = raft::make_const_mdspan(input.view());
   auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, 3, 2);
   auto errors = raft::make_device_vector<float, int64_t>(res, 3);
-  transform(res, owner.view(), data, codes.view(), errors.view());
+  transform(res, owner, data, codes.view(), errors.view());
 
   auto const bounds = copyToHost(res, errors.data_handle(), 3);
   for (int64_t row = 0; row < 2; ++row) {
@@ -866,7 +877,7 @@ TEST(PerDimensionRangeTest, FloatErrorOverflowAndUnderflow)
     EXPECT_NEAR(static_cast<double>(bounds[row]), expected, expected * 2e-6);
   }
   EXPECT_EQ(bounds[2], std::numeric_limits<float>::infinity());
-  EXPECT_EQ(compute_max_error(res, owner.view(), data), bounds[2]);
+  EXPECT_EQ(compute_max_error(res, owner, data), bounds[2]);
 }
 
 // Values in a range wider than the largest double encode without overflowing.
@@ -877,7 +888,7 @@ TEST(PerDimensionRangeTest, ExtremeDoubleRange)
   auto owner       = quantizer{-limit, limit};
   auto input       = makeDeviceInput<double>(res, {-limit, limit / 2, limit}, 3);
   auto codes       = raft::make_device_matrix<int8_t, int64_t>(res, 1, 3);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-128, 63, 127});
 }
 
@@ -891,9 +902,9 @@ TEST(PerDimensionRangeTest, AdjacentDoubleBounds)
     auto owner = quantizer{lo, hi};
     auto input = makeDeviceInput<double>(res, {lo, hi}, 2);
     auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
-    transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+    transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
     expectDeviceValues(res, codes.data_handle(), {-128, 127});
-    inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+    inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
     expectDeviceValues(res, input.data_handle(), std::vector<double>{lo, hi});
   }
 }
@@ -908,15 +919,15 @@ TYPED_TEST(PerDimensionQuantizationTest, CorpusAndQueriesShareQuantizer)
   auto input = makeDeviceInput(res, corpus, 3);
   auto owner =
     train(res, params{.range = quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
-  EXPECT_EQ(compute_max_error(res, owner.view(), raft::make_const_mdspan(input.view())), 0);
+  EXPECT_EQ(compute_max_error(res, owner, raft::make_const_mdspan(input.view())), 0);
   expectPerDimensionBounds(res, owner, {0.f, 10.f, 9.f}, {255.f, 137.5f, 9.f});
   // The corpus manifest, rather than query extrema, controls ties and saturation.
   std::vector<T> queries{127.5f, 73.75f, 1000.f, 128.5f, 72.75f, -1000.f};
   raft::update_device(input.data_handle(), queries.data(), queries.size(), stream);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 3);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {-1, -1, 127, 1, -3, -128});
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   expectDeviceValues(res, input.data_handle(), {127.f, 73.5f, 9.f, 129.f, 72.5f, 9.f});
 }
 
@@ -928,8 +939,8 @@ TEST(PerDimensionRangeTest, AdjacentHalfBounds)
   auto quantizer =
     train(res, params{1.f, quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
-  transform(res, quantizer.view(), raft::make_const_mdspan(input.view()), codes.view());
-  inverse_transform(res, quantizer.view(), raft::make_const_mdspan(codes.view()), input.view());
+  transform(res, quantizer, raft::make_const_mdspan(input.view()), codes.view());
+  inverse_transform(res, quantizer, raft::make_const_mdspan(codes.view()), input.view());
   expectDeviceValues(res, input.data_handle(), values);
 }
 
@@ -954,7 +965,7 @@ TYPED_TEST(PerDimensionQuantizationTest, IgnoresQuantile)
     auto per_dim = train(res, params{q, quantization_mode::PER_DIM, 2}, input);
     expectPerDimensionBounds(res, per_dim, {-10., 2., 9.}, {6., 12., 9.});
     auto shared        = train(res, params{q, quantization_mode::PER_DIM_SHARED_SCALE, 2}, input);
-    auto const& bounds = std::get<quantizer::per_dim_shared_scale_type>(shared.value);
+    auto const& bounds = std::get<shared_scale_bounds>(shared.bounds());
     EXPECT_EQ(bounds.width, 16.);
     expectDeviceValues(res, bounds.mins.data_handle(), {-10., -1., 1.});
   };
@@ -979,21 +990,11 @@ TYPED_TEST(PerDimensionQuantizationTest, CustomParametersAndValidation)
   expectPerDimensionBounds(res, owner, lower, upper);
   auto input = makeDeviceInput<T>(res, {104.f, -106.f}, 2);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {2, -128});
-  scalar::quantizer wrong_bounds;
-  wrong_bounds.value =
-    scalar::quantizer::per_dim_type{raft::make_device_vector<double, int64_t>(res, 2),
-                                    raft::make_device_vector<double, int64_t>(res, 1)};
-  EXPECT_THROW(
-    transform(res, wrong_bounds.view(), raft::make_const_mdspan(input.view()), codes.view()),
-    raft::logic_error);
-  EXPECT_THROW(compute_max_error(res, wrong_bounds.view(), raft::make_const_mdspan(input.view())),
-               raft::logic_error);
   auto wrong_shape = raft::make_device_matrix<int8_t, int64_t>(res, 2, 1);
-  EXPECT_THROW(
-    transform(res, owner.view(), raft::make_const_mdspan(input.view()), wrong_shape.view()),
-    raft::logic_error);
+  EXPECT_THROW(transform(res, owner, raft::make_const_mdspan(input.view()), wrong_shape.view()),
+               raft::logic_error);
   EXPECT_THROW((scalar::quantizer{
                  res,
                  raft::make_const_mdspan(mins.view()),
@@ -1008,7 +1009,7 @@ TYPED_TEST(PerDimensionQuantizationTest, CustomParametersAndValidation)
                raft::logic_error);
 }
 
-TYPED_TEST(PerDimensionQuantizationTest, DirectPerDimensionBounds)
+TYPED_TEST(PerDimensionQuantizationTest, CopiesPerDimensionBounds)
 {
   using T = TypeParam;
   raft::resources res;
@@ -1019,33 +1020,24 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectPerDimensionBounds)
   std::vector<T> values{1.f, 2.f};
   raft::update_device(mins.data_handle(), lower.data(), lower.size(), stream);
   raft::update_device(maxs.data_handle(), upper.data(), upper.size(), stream);
-  quantizer owner;
-  owner.value = quantizer::per_dim_type{std::move(mins), std::move(maxs)};
-  auto input  = raft::make_device_matrix<T, int64_t>(res, 1, 2);
-  auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
+  quantizer owner{res, raft::make_const_mdspan(mins.view()), raft::make_const_mdspan(maxs.view())};
+  static_assert(std::is_same_v<decltype(owner.bounds()), quantizer::bounds_type const&>);
+  auto const& bounds = std::get<quantizer::per_dim_type>(owner.bounds());
+  static_assert(std::is_same_v<decltype(bounds.mins.data_handle()), double const*>);
+  EXPECT_NE(bounds.mins.data_handle(), mins.data_handle());
+  EXPECT_NE(bounds.maxs.data_handle(), maxs.data_handle());
+  // Changing the source vectors doesn't affect the quantizer or its precision.
+  lower = {-1e40, -1024};
+  upper = {3e40, 1016};
+  raft::update_device(mins.data_handle(), lower.data(), lower.size(), stream);
+  raft::update_device(maxs.data_handle(), upper.data(), upper.size(), stream);
+  auto input = raft::make_device_matrix<T, int64_t>(res, 1, 2);
+  auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 2);
   raft::update_device(input.data_handle(), values.data(), values.size(), stream);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(res, codes.data_handle(), {1, 1});
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   expectDeviceValues(res, input.data_handle(), values);
-
-  // Transforms use the owner's current bounds.
-  lower                                  = {-512, -1024};
-  upper                                  = {508, 1016};
-  auto mutable_view                      = owner.view();
-  quantizer_view<const double> read_only = mutable_view;
-  auto bounds       = std::get<quantizer_view<double>::per_dim_type>(mutable_view.value);
-  auto const_bounds = std::get<quantizer_view<const double>::per_dim_type>(read_only.value);
-  static_assert(std::is_same_v<std::remove_cvref_t<decltype(bounds.mins.data_handle())>, double*>);
-  static_assert(
-    std::is_same_v<std::remove_cvref_t<decltype(const_bounds.mins.data_handle())>, const double*>);
-  static_assert(!std::is_convertible_v<quantizer_view<const double>, quantizer_view<double>>);
-  EXPECT_EQ(bounds.mins.data_handle(), const_bounds.mins.data_handle());
-  EXPECT_EQ(bounds.maxs.data_handle(), const_bounds.maxs.data_handle());
-  raft::update_device(bounds.mins.data_handle(), lower.data(), lower.size(), stream);
-  raft::update_device(bounds.maxs.data_handle(), upper.data(), upper.size(), stream);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
-  expectDeviceValues(res, codes.data_handle(), {0, 0});
 }
 
 TYPED_TEST(PerDimensionQuantizationTest, DirectGlobalBounds)
@@ -1056,22 +1048,19 @@ TYPED_TEST(PerDimensionQuantizationTest, DirectGlobalBounds)
   input(0, 0) = T{1};
   input(0, 1) = T{2};
   auto codes  = raft::make_host_matrix<int8_t, int64_t>(1, 2);
-  quantizer owner;
-  owner.value                            = quantizer::global_type{-128, 127};
-  quantizer_view<const double> read_only = owner.view();
-  auto copied_bounds = std::get<quantizer_view<const double>::global_type>(read_only.value);
-  EXPECT_EQ(double(copied_bounds.min), -128.0);
-  EXPECT_EQ(double(copied_bounds.max), 127.0);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  quantizer owner{-128, 127};
+  auto const& bounds = std::get<quantizer::global_type>(owner.bounds());
+  static_assert(!std::is_assignable_v<decltype((bounds.min)), double>);
+  EXPECT_EQ(bounds.min, -128.0);
+  EXPECT_EQ(bounds.max, 127.0);
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
   EXPECT_EQ(codes(0, 0), 1);
   EXPECT_EQ(codes(0, 1), 2);
-  auto& bounds = std::get<quantizer::global_type>(owner.value);
-  bounds.min   = -256;
-  bounds.max   = 254;
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
+  quantizer wider{-256, 254};
+  transform(res, wider, raft::make_const_mdspan(input.view()), codes.view());
   EXPECT_EQ(codes(0, 0), 1);
   EXPECT_EQ(codes(0, 1), 1);
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  inverse_transform(res, wider, raft::make_const_mdspan(codes.view()), input.view());
   EXPECT_EQ(static_cast<double>(input(0, 0)), 2);
   EXPECT_EQ(static_cast<double>(input(0, 1)), 2);
 }
@@ -1085,12 +1074,11 @@ TYPED_TEST(PerDimensionQuantizationTest, HostTransformsRejectPerDimensionQuantiz
   for (auto mode : {quantization_mode::PER_DIM, quantization_mode::PER_DIM_SHARED_SCALE}) {
     auto quantizer = train(res, params{1.f, mode}, raft::make_const_mdspan(values.view()));
     auto codes     = raft::make_host_matrix<int8_t, int64_t>(1, 1);
-    EXPECT_THROW(
-      transform(res, quantizer.view(), raft::make_const_mdspan(values.view()), codes.view()),
-      raft::logic_error);
-    EXPECT_THROW(inverse_transform(
-                   res, quantizer.view(), raft::make_const_mdspan(codes.view()), values.view()),
+    EXPECT_THROW(transform(res, quantizer, raft::make_const_mdspan(values.view()), codes.view()),
                  raft::logic_error);
+    EXPECT_THROW(
+      inverse_transform(res, quantizer, raft::make_const_mdspan(codes.view()), values.view()),
+      raft::logic_error);
   }
 }
 
@@ -1102,18 +1090,17 @@ TEST(PerDimensionRangeTest, QuantizedTypeLimits)
   auto input = makeDeviceInput(res, values, 1);
   auto codes = raft::make_device_matrix<QuantI, int64_t>(res, values.size(), 1);
   // Train on the middle three rows so encoding the full input exercises clipping.
-  auto owner = detail::train<float>(
-    res,
-    params{1.f, quantization_mode::PER_DIM},
-    raft::make_device_matrix_view<const float, int64_t>(input.data_handle() + 1, 3, 1));
+  auto owner =
+    train(res,
+          params{1.f, quantization_mode::PER_DIM},
+          raft::make_device_matrix_view<const float, int64_t>(input.data_handle() + 1, 3, 1));
   auto max_error = detail::max_error<float, QuantI>(
-    res, std::as_const(owner).view(), raft::make_const_mdspan(input.view()), 0, true, codes.view());
-  expectDeviceValues(
-    res, std::get<bounds_view>(std::as_const(owner).view().value).maxs.data_handle(), {32767.f});
+    res, owner, raft::make_const_mdspan(input.view()), 0, true, codes.view());
+  expectDeviceValues(res, std::get<per_dim_bounds>(owner.bounds()).maxs.data_handle(), {32767.f});
   std::vector<QuantI> expected{-32768, -32768, 0, 32767, 32767};
   expectDeviceValues(res, codes.data_handle(), expected);
   detail::apply_quantizer<float, QuantI>(
-    res, std::as_const(owner).view(), raft::make_const_mdspan(codes.view()), input.view());
+    res, owner, raft::make_const_mdspan(codes.view()), input.view());
   auto decoded = copyToHost(res, input.data_handle(), values.size());
   EXPECT_EQ(decoded, (std::vector<float>(expected.begin(), expected.end())));
   auto maximum =
@@ -1126,13 +1113,13 @@ void testGlobalBounds(T min, T max)
 {
   raft::resources res;
   auto owner  = quantizer{static_cast<double>(min), static_cast<double>(max)};
-  auto bounds = std::get<quantizer::global_type>(owner.value);
+  auto bounds = std::get<quantizer::global_type>(owner.bounds());
   EXPECT_EQ(bounds.min, static_cast<double>(min));
   EXPECT_EQ(bounds.max, static_cast<double>(max));
   auto input = makeDeviceInput<T>(res, {T{-100}, min, max, T{100}}, 4);
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 1, 4);
-  transform(res, owner.view(), raft::make_const_mdspan(input.view()), codes.view());
-  inverse_transform(res, owner.view(), raft::make_const_mdspan(codes.view()), input.view());
+  transform(res, owner, raft::make_const_mdspan(input.view()), codes.view());
+  inverse_transform(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   // Float data decodes with the scale rounded to float, so the far bound may move by an ulp.
   double const tolerance =
     std::is_same_v<T, float>
@@ -1162,8 +1149,7 @@ TEST(QuantizationDatasetTest, GlobalRangeDataset)
   EXPECT_EQ(encoded.n_rows(), 1);
   EXPECT_EQ(encoded.dim(), 2u);
   expectDeviceValues(res, encoded.data_const_view().data_handle(), {-128, 127});
-  auto range =
-    std::get<quantizer_view<const double>::global_type>(encoded.const_manifest_view().value);
+  auto range = std::get<quantizer::global_type>(encoded.const_manifest_view().quantizer->bounds());
   EXPECT_EQ(range.min, -1.f);
   EXPECT_EQ(range.max, 1.f);
 }
@@ -1182,7 +1168,7 @@ TEST(QuantizationDatasetTest, PerDimensionDataset)
   auto codes = raft::make_device_matrix<int8_t, int64_t>(res, 2, 2);
   auto quantizer =
     train(res, params{.range = quantization_mode::PER_DIM}, raft::make_const_mdspan(input.view()));
-  transform(res, quantizer.view(), raft::make_const_mdspan(input.view()), codes.view());
+  transform(res, quantizer, raft::make_const_mdspan(input.view()), codes.view());
   expectDeviceValues(
     res, codes.data_handle(), copyToHost(res, encoded.data_const_view().data_handle(), 4));
 }
@@ -1209,18 +1195,18 @@ TEST(QuantizationDatasetTest, ManifestViewDrivesOperations)
 
     auto codes  = raft::make_device_matrix<int8_t, int64_t>(res, rows, dim);
     auto errors = raft::make_device_vector<float, int64_t>(res, rows);
-    transform(res, manifest, dataset, codes.view());
+    transform(res, *manifest.quantizer, dataset, codes.view());
     expectDeviceValues(res, codes.data_handle(), reference);
-    transform(res, manifest, dataset, codes.view(), errors.view());
+    transform(res, *manifest.quantizer, dataset, codes.view(), errors.view());
     expectDeviceValues(res, codes.data_handle(), reference);
     auto const expected =
-      affineRowErrors(res, manifest, values.data(), reference.data(), rows, dim);
+      affineRowErrors(res, *manifest.quantizer, values.data(), reference.data(), rows, dim);
     auto bounds = copyToHost(res, errors.data_handle(), rows);
     for (int64_t r = 0; r < rows; ++r) {
       SCOPED_TRACE(r);
       EXPECT_GE(bounds[r], expected[r]);
     }
-    auto max_error = compute_max_error(res, manifest, dataset);
+    auto max_error = compute_max_error(res, *manifest.quantizer, dataset);
     EXPECT_EQ(max_error, manifest.max_error);
     EXPECT_EQ(*std::max_element(bounds.begin(), bounds.end()), max_error);
   }
@@ -1256,8 +1242,8 @@ void testHostDataset(params p, bool prefetch = false, bool use_pinned = false)
   auto e = expected.const_manifest_view();
   EXPECT_NEAR(double(a.max_error), double(e.max_error), double(e.max_error) * 1e-6);
   if (p.range == quantization_mode::PER_DIM) {
-    auto actual_bounds   = std::get<quantizer_view<const double>::per_dim_type>(a.value);
-    auto expected_bounds = std::get<quantizer_view<const double>::per_dim_type>(e.value);
+    auto const& actual_bounds   = std::get<quantizer::per_dim_type>(a.quantizer->bounds());
+    auto const& expected_bounds = std::get<quantizer::per_dim_type>(e.quantizer->bounds());
     expectDeviceValues(res,
                        actual_bounds.maxs.data_handle(),
                        copyToHost(res, expected_bounds.maxs.data_handle(), dim));
@@ -1265,9 +1251,10 @@ void testHostDataset(params p, bool prefetch = false, bool use_pinned = false)
                        actual_bounds.mins.data_handle(),
                        copyToHost(res, expected_bounds.mins.data_handle(), dim));
   } else if (p.range == quantization_mode::PER_DIM_SHARED_SCALE) {
-    auto actual_bounds = std::get<quantizer_view<const double>::per_dim_shared_scale_type>(a.value);
-    auto expected_bounds =
-      std::get<quantizer_view<const double>::per_dim_shared_scale_type>(e.value);
+    auto const& actual_bounds =
+      std::get<quantizer::per_dim_shared_scale_type>(a.quantizer->bounds());
+    auto const& expected_bounds =
+      std::get<quantizer::per_dim_shared_scale_type>(e.quantizer->bounds());
     EXPECT_EQ(actual_bounds.width, expected_bounds.width);
     expectDeviceValues(res,
                        actual_bounds.mins.data_handle(),
@@ -1275,7 +1262,7 @@ void testHostDataset(params p, bool prefetch = false, bool use_pinned = false)
   }
   // Measuring after standalone training must agree without allocating corpus codes.
   auto trained = train(res, p, host_input);
-  auto error   = compute_max_error(res, trained.view(), host_input, p.device_buffer_samples);
+  auto error   = compute_max_error(res, trained, host_input, p.device_buffer_samples);
   EXPECT_NEAR(double(error), double(a.max_error), double(a.max_error) * 1e-6);
   // By default, the encoding pass leaves the error bound unmeasured.
   auto unmeasured = make_sq_dataset(res, p, host_input);
