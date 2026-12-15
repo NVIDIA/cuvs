@@ -12,6 +12,7 @@
 #include <cuvs/core/export.h>
 #include <cuvs/core/c_api.h>
 #include <cuvs/core/dataset.h>
+#include <cuvs/core/filter.h>
 
 #include <cuvs/cluster/kmeans.h>
 
@@ -46,6 +47,7 @@
 #include <cuvs/preprocessing/quantize/binary.h>
 #include <cuvs/preprocessing/quantize/bbq.h>
 #include <cuvs/preprocessing/quantize/pq.h>
+#include <cuvs/preprocessing/quantize/rabitq.h>
 #include <cuvs/preprocessing/quantize/scalar.h>
 
 #include <cuvs/selection/select_k.h>
