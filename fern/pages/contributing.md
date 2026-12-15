@@ -30,6 +30,11 @@ Performance-critical changes require [proper benchmarks](/developer-guide/coding
     or [help wanted](https://github.com/NVIDIA/cuvs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) labels
 3. Comment on the issue saying you are going to work on it
 4. Code! Make sure to update unit tests!
+    C++ and C tests are declared in JSON files, not in `CMakeLists.txt`. Add the test sources to
+    `cpp/tests/tests.json` or `c/tests/tests.json`. Tests that need a build option are in
+    `mg_algo_tests.json`, `cagra_hnswlib_tests.json` or `mnmg_tests.json` in the same directory.
+    Set options that are specific to one test (GPU reservation, definitions, extra libraries) in
+    the "test options" section of the `CMakeLists.txt` in the same directory.
 5. When done, [create your pull request](https://github.com/NVIDIA/cuvs/compare)
 6. Verify that CI passes all [status checks](https://help.github.com/articles/about-status-checks/). Fix if needed
 7. Wait for other developers to review your code and update code as needed

@@ -1,14 +1,10 @@
 {
   "parse": {
     "additional_commands": {
-      "ConfigureTest": {
-        "flags": ["NOCUDA", "FETCH_CODEBOOKS"],
+      "AddJSONTests": {
         "kwargs": {
-          "NAME": 1,
-          "GPUS": "?",
-          "PERCENT": "?",
-          "ADDITIONAL_DEP": "?",
-          "PATH": "*"
+          "FILE": 1,
+          "ADDITIONAL_DEP": "*"
         }
       },
       "compute_matrix_product": {

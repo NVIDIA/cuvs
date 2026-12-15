@@ -330,6 +330,7 @@ cudaStreamCreate(&per_device_stream);
 - [ ] Are scale axes (`n_rows`, `dim`, degree) sampled (min/max/~diagonal or Low/Med/High) rather than fully crossed?
 - [ ] Are data-movement (host/device) variants in a small dedicated suite rather than crossed with every size?
 - [ ] Are combinations that the test skips at runtime, and never-varied parameters, excluded at generation time (with a comment explaining why)?
+- [ ] Is each new test declared in the correct JSON file (`cpp/tests/*.json` or `c/tests/*.json`) rather than with a new CMake call, and are test-specific options in the "test options" section of the `CMakeLists.txt`?
 
 ---
 
