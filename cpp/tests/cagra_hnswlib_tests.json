@@ -1,0 +1,29 @@
+{
+  "tests": {
+    "NEIGHBORS_HNSW_TEST": {
+      "srcs": [
+        "neighbors/hnsw.cu"
+      ]
+    },
+    "NEIGHBORS_ANN_HNSW_ACE_FLOAT_UINT32_TEST": {
+      "srcs": [
+        "neighbors/ann_hnsw_ace/test_float_uint32_t.cu"
+      ]
+    },
+    "NEIGHBORS_ANN_HNSW_ACE_HALF_UINT32_TEST": {
+      "srcs": [
+        "neighbors/ann_hnsw_ace/test_half_uint32_t.cu"
+      ]
+    },
+    "NEIGHBORS_ANN_HNSW_ACE_INT8_UINT32_TEST": {
+      "srcs": [
+        "neighbors/ann_hnsw_ace/test_int8_t_uint32_t.cu"
+      ]
+    },
+    "NEIGHBORS_ANN_HNSW_ACE_UINT8_UINT32_TEST": {
+      "srcs": [
+        "neighbors/ann_hnsw_ace/test_uint8_t_uint32_t.cu"
+      ]
+    }
+  }
+}

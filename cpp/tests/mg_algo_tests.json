@@ -1,0 +1,15 @@
+{
+  "tests": {
+    "NEIGHBORS_MG_TEST": {
+      "srcs": [
+        "neighbors/mg/test_float.cu",
+        "neighbors/mg/test_cagra_padded_host.cu"
+      ]
+    },
+    "CLUSTER_KMEANS_MG_TEST": {
+      "srcs": [
+        "cluster/kmeans_mg.cu"
+      ]
+    }
+  }
+}
