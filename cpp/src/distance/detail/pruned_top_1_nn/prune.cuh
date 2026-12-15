@@ -28,6 +28,7 @@
 #include <cub/warp/warp_reduce_batched.cuh>
 #include <cub/warp/warp_scan.cuh>
 
+#include <cuda/std/bit>
 #include <cuda_fp16.h>
 
 #include <bit>
@@ -93,18 +94,14 @@ void squared_norms(
     handle, blocks, kThreads, squared_norms_kernel<FilterT, T>, rows, n, stride, cols, out);
 }
 
+// On little-endian GPUs the label occupies the low bits, so atomicMin compares the
+// nonnegative FP32 distance first and uses the label to break ties.
+struct winner {
+  uint32_t label;
+  float distance;
+};
+
 using packed_winner = long long;
-
-// Squared distances are nonnegative, so their FP32 bit patterns sort by distance.
-__device__ __forceinline__ packed_winner pack_winner(float distance, uint32_t label)
-{
-  return (static_cast<packed_winner>(__float_as_uint(distance)) << 32) | label;
-}
-
-__device__ __forceinline__ float winner_distance(packed_winner winner)
-{
-  return __uint_as_float(static_cast<uint32_t>(winner >> 32));
-}
 
 /** Compute the distance to the assigned centroid and optionally stage the row prefix. */
 template <typename T, typename C, typename Distance, typename FilterT>
@@ -134,7 +131,7 @@ RAFT_KERNEL distance_to_assigned_and_copy_kernel(const T* __restrict__ rows,
   distance = raft::warpReduce(distance);
   if (threadIdx.x % raft::warp_size() == 0) {
     if constexpr (std::is_same_v<Distance, packed_winner>) {
-      dist[row] = pack_winner(distance, labels[row]);
+      dist[row] = cuda::std::bit_cast<packed_winner>(winner{labels[row], distance});
     } else {
       dist[row] = distance;
     }
@@ -269,7 +266,7 @@ RAFT_KERNEL count_bitmap_survivors_kernel(int64_t n_rows,
   if (lane == 0 && row < n_rows) {
     offsets[row] = count;
     // Keep the pruning bound fixed while pruning updates winners.
-    if (count != 0) { bound[row] = winner_distance(winners[row]); }
+    if (count != 0) { bound[row] = cuda::std::bit_cast<winner>(winners[row]).distance; }
     if (row == 0) { offsets[n_rows] = 0; }
   }
 }
@@ -343,8 +340,8 @@ __device__ __forceinline__ void prune_warp(const T* rows,
     const bool keep   = lane < live && distance < best * ratio;
     if (last) {
       if (keep) {
-        atomicMin(winners + pair_row(pair),
-                  pack_winner(distance, centroid_offset + pair_centroid(pair)));
+        const winner candidate{centroid_offset + pair_centroid(pair), distance};
+        atomicMin(winners + pair_row(pair), cuda::std::bit_cast<packed_winner>(candidate));
       }
       break;
     }
@@ -418,8 +415,8 @@ __device__ __forceinline__ void prune_warp(const T* rows,
       const bool keep   = distance < best * ratio;
       if (last || !keep) {
         if (lane == 0 && keep) {
-          atomicMin(winners + pair_row(ids),
-                    pack_winner(distance, centroid_offset + pair_centroid(ids)));
+          const winner candidate{centroid_offset + pair_centroid(ids), distance};
+          atomicMin(winners + pair_row(ids), cuda::std::bit_cast<packed_winner>(candidate));
         }
         break;
       }
@@ -529,9 +526,9 @@ RAFT_KERNEL unpack_winners_kernel(int64_t n_rows,
 {
   const int64_t row = blockIdx.x * int64_t{blockDim.x} + threadIdx.x;
   if (row < n_rows) {
-    const packed_winner winner = winners[row];
-    labels[row]                = static_cast<uint32_t>(winner);
-    if (dist != nullptr) { dist[row] = winner_distance(winner); }
+    const auto best = cuda::std::bit_cast<winner>(winners[row]);
+    labels[row]     = best.label;
+    if (dist != nullptr) { dist[row] = best.distance; }
   }
 }
 

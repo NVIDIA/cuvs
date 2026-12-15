@@ -1371,7 +1371,7 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 | `params` | in | [`cuvs::cluster::kmeans::experimental::superkmeans_params const&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-experimental-superkmeans-params) | Parameters for SuperKMeans. |
 | `X` | in | `raft::device_matrix_view<const float, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
 | `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated centroids. [dim = n_clusters x n_features] |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center. Synchronize the handle's stream before reading or releasing the host scalar.<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1399,7 +1399,7 @@ With half input the distance GEMMs run on FP16 tensor cores against an FP16 copy
 | `params` | in | [`cuvs::cluster::kmeans::experimental::superkmeans_params const&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-experimental-superkmeans-params) | Parameters for SuperKMeans. |
 | `X` | in | `raft::device_matrix_view<const half, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
 | `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated centroids. [dim = n_clusters x n_features] |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center. Synchronize the handle's stream before reading or releasing the host scalar.<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1481,7 +1481,7 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 | `X` | in | `raft::device_matrix_view<const float, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
 | `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated centroids. [dim = n_clusters x n_features] |
 | `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the closest centroid for each sample. [len = n_samples] |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center. Synchronize the handle's stream before reading or releasing the host scalar.<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1509,7 +1509,7 @@ std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
 | `X` | in | `raft::device_matrix_view<const half, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
 | `centroids` | out | `raft::device_matrix_view<float, int64_t>` | The generated centroids. [dim = n_clusters x n_features] |
 | `labels` | out | `raft::device_vector_view<uint32_t, int64_t>` | Index of the closest centroid for each sample. [len = n_samples] |
-| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center.<br />Default: `std::nullopt`. |
+| `inertia` | out | `std::optional<raft::host_scalar_view<float>>` | Sum of squared distances of samples to their closest cluster center. Synchronize the handle's stream before reading or releasing the host scalar.<br />Default: `std::nullopt`. |
 
 **Returns**
 

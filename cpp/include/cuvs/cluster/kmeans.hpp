@@ -2057,6 +2057,8 @@ struct superkmeans_params : base_params {
  *                              [dim = n_clusters x n_features]
  * @param[out]    inertia       Sum of squared distances of samples to their
  *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
@@ -2079,6 +2081,8 @@ void fit(const raft::resources& handle,
  *                              [dim = n_clusters x n_features]
  * @param[out]    inertia       Sum of squared distances of samples to their
  *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
  */
 void fit(const raft::resources& handle,
          cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
@@ -2136,6 +2140,8 @@ void predict(const raft::resources& handle,
  *                              [len = n_samples]
  * @param[out]    inertia       Sum of squared distances of samples to their
  *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
@@ -2158,6 +2164,8 @@ void fit_predict(const raft::resources& handle,
  *                              [len = n_samples]
  * @param[out]    inertia       Sum of squared distances of samples to their
  *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
  */
 void fit_predict(const raft::resources& handle,
                  cuvs::cluster::kmeans::experimental::superkmeans_params const& params,

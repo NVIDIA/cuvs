@@ -65,7 +65,6 @@ void inertia(const raft::resources& handle,
   raft::linalg::mapThenSumReduce(
     sum.data_handle(), dist.size(), raft::identity_op{}, stream, dist.data_handle());
   raft::copy(inertia_out.data_handle(), sum.data_handle(), 1, stream);
-  raft::resource::sync_stream(handle);
 }
 
 template <typename T>

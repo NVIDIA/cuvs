@@ -294,6 +294,7 @@ TEST(KmeansSuperKMeans, FitAndPredict)
                                              raft::make_const_mdspan(X.view()),
                                              d_centroids.view(),
                                              raft::make_host_scalar_view(&fit_inertia));
+    raft::resource::sync_stream(handle);
     EXPECT_NEAR(fit_inertia, inertia, 1e-3 * inertia);
   }
 }
@@ -365,6 +366,7 @@ TEST_P(KmeansSuperKMeansPruned, Pruned)
     float inertia = 0;
     cuvs::cluster::kmeans::experimental::fit_predict(
       handle, params, data, centroids.view(), labels.view(), raft::make_host_scalar_view(&inertia));
+    raft::resource::sync_stream(handle);
     EXPECT_NEAR(inertia, lloyd_inertia, 0.01 * lloyd_inertia);
   };
 
@@ -412,6 +414,7 @@ TEST(KmeansSuperKMeans, ShrinksBatchWithLimitedWorkspace)
     }
     throw;
   }
+  raft::resource::sync_stream(handle);
   EXPECT_EQ(inertia, 0.0f);
 }
 
