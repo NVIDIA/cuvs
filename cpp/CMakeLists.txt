@@ -1438,145 +1438,48 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
 
-  add_library(
-    cuvs_objs OBJECT
-    src/cluster/detail/minClusterDistanceCompute.cu
-    src/cluster/agglomerative.cu
-    ${gmm_inst_files}
-    src/cluster/kmeans_cluster_cost.cu
-    src/cluster/kmeans_fit_double.cu
-    src/cluster/kmeans_fit_float.cu
-    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_float.cu>
-    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_double.cu>
-    src/cluster/kmeans_auto_find_k_float.cu
-    src/cluster/kmeans_fit_predict_double.cu
-    src/cluster/kmeans_fit_predict_float.cu
-    src/cluster/kmeans_predict_double.cu
-    src/cluster/kmeans_predict_float.cu
-    src/cluster/kmeans_balanced_fit_float.cu
-    src/cluster/kmeans_balanced_fit_half.cu
-    src/cluster/kmeans_balanced_fit_predict_float.cu
-    src/cluster/kmeans_balanced_predict_float.cu
-    src/cluster/kmeans_balanced_predict_half.cu
-    src/cluster/kmeans_balanced_fit_int8.cu
-    src/cluster/kmeans_balanced_fit_uint8.cu
-    src/cluster/kmeans_balanced_fit_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_uint8.cu
-    src/cluster/kmeans_transform_double.cu
-    src/cluster/kmeans_transform_float.cu
-    src/cluster/single_linkage_float.cu
-    src/cluster/spectral.cu
-    src/core/bitset.cu
-    src/core/bloom_filter.cu
-    src/core/roaring_allowlist.cu
-    src/neighbors/roaring_bitmap_filter.cu
-    src/core/omp_wrapper.cpp
-    src/util/file_io.cpp
-    src/util/host_memory.cpp
-    src/detail/jit_lto/TileAlgorithmPlanner.cpp
-    src/distance/detail/kernels/gram_matrix.cu
-    src/distance/detail/kernels/kernel_factory.cu
-    src/distance/detail/kernels/kernel_matrices.cu
-    ${pairwise_matrix_dispatch_inst_files}
-    src/distance/distance.cu
-    src/distance/top_1_nn.cu
-    src/distance/kde.cu
-    src/distance/pairwise_distance.cu
-    src/distance/sparse_distance.cu
-    src/neighbors/all_neighbors/all_neighbors.cu
-    src/neighbors/ball_cover.cu
-    src/neighbors/epsilon_neighborhood.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
-    src/neighbors/brute_force.cu
-    src/neighbors/brute_force_serialize.cu
-    src/neighbors/cagra.cpp
-    ${cagra_build_inst_files}
-    ${cagra_extend_inst_files}
-    src/neighbors/cagra_optimize.cu
-    src/neighbors/detail/cagra/graph_shared.cu
-    src/neighbors/detail/cagra/cagra_merge_scaffold_shared.cu
-    ${cagra_serialize_inst_files}
-    ${cagra_merge_inst_files}
-    ${iface_cagra_inst_files}
-    ${iface_flat_inst_files}
-    ${iface_pq_inst_files}
-    src/neighbors/detail/cagra/topk_for_cagra/topk.cu
-    ${cuvs_cagra_search_cuda_inst_files}
-    src/neighbors/detail/cagra/cagra_helpers.cpp
-    src/neighbors/dynamic_batching.cu
-    src/neighbors/composite/index.cu
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/cagra.cpp>
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
-    src/neighbors/ivf_binary_index.cpp
-    src/neighbors/ivf_binary/ivf_binary.cu
-    src/neighbors/ivf_common.cu
-    src/neighbors/ivf_flat_index.cpp
-    ${ivf_flat_build_extend_inst_files}
-    ${ivf_flat_search_inst_files}
-    src/neighbors/ivf_flat/ivf_flat_helpers.cu
-    ${ivf_flat_interleaved_scan_inst_files}
-    ${ivf_flat_serialize_inst_files}
-    src/neighbors/ivf_pq_index.cu
-    src/neighbors/ivf_pq/ivf_pq_build_common.cu
-    src/neighbors/ivf_pq/ivf_pq_serialize.cu
-    src/neighbors/ivf_pq/ivf_pq_deserialize.cu
-    ${ivf_pq_build_extend_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_build_precomputed_int64_t.cu
-    ${ivf_pq_compute_similarity_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_contiguous_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_process_and_fill_codes.cu
-    ${ivf_pq_search_inst_files}
-    ${ivf_pq_transform_inst_files}
-    src/neighbors/ivf_rabitq.cu
-    src/neighbors/ivf_rabitq/gpu_index/ivf_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/initializer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/quantizer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/rotator_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_shared_mem_opt.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
-    src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
-    src/neighbors/ivf_sq_index.cpp
-    src/neighbors/ivf_sq/ivf_sq_build_extend_float_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_build_extend_half_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_search_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_serialize_uint8_t.cu
-    src/neighbors/knn_merge_parts.cu
-    src/neighbors/nn_descent.cu
-    ${nn_descent_inst_files}
-    src/neighbors/nn_descent_gnnd_inst.cu
-    src/neighbors/nn_descent_index.cpp
-    ${refine_device_inst_files}
-    ${refine_host_inst_files}
-    src/neighbors/scann/scann_build_float.cu
-    src/neighbors/scann/scann_serialize_float.cu
-    src/neighbors/sample_filter.cu
-    src/neighbors/tiered_index.cu
-    src/neighbors/sparse_brute_force.cu
-    ${vamana_build_inst_files}
-    src/neighbors/vamana_codebooks.cu
-    ${vamana_serialize_inst_files}
-    src/neighbors/gpipnn_build.cu
-    src/preprocessing/quantize/scalar.cu
-    src/preprocessing/quantize/binary.cu
-    src/preprocessing/quantize/pq.cu
-    src/preprocessing/quantize/bbq.cu
-    src/preprocessing/quantize/rabitq.cu
-    src/preprocessing/quantize/detail/rabitq/rotator.cu
-    src/preprocessing/quantize/detail/rabitq/rescale_search.cu
-    src/preprocessing/quantize/detail/rabitq/quantize.cu
-    src/preprocessing/quantize/detail/rabitq/pipeline.cu
-    src/preprocessing/spectral/spectral_embedding.cu
-    src/preprocessing/pca/pca.cu
-    ${select_k_inst_files}
-    src/stats/silhouette_score.cu
-    src/stats/trustworthiness_score.cu
-    ${CUVS_MG_ALGOS}
-    ${jit_lto_files}
+  add_library(cuvs_objs OBJECT)
+
+  include(${rapids-cmake-dir}/cmake/target_sources.cmake)
+  rapids_cmake_target_sources(cuvs_objs JSON srcs.json)
+
+  if(BUILD_MG_ALGOS)
+    rapids_cmake_target_sources(cuvs_objs JSON mg_algo_srcs.json)
+  endif()
+
+  if(BUILD_CAGRA_HNSWLIB)
+    rapids_cmake_target_sources(cuvs_objs JSON cagra_hnswlib_srcs.json)
+  endif()
+
+  # Generated sources are not listed in srcs.json.
+  target_sources(
+    cuvs_objs
+    PRIVATE ${gmm_inst_files}
+            ${pairwise_matrix_dispatch_inst_files}
+            ${cagra_build_inst_files}
+            ${cagra_extend_inst_files}
+            ${cagra_serialize_inst_files}
+            ${cagra_merge_inst_files}
+            ${iface_cagra_inst_files}
+            ${iface_flat_inst_files}
+            ${iface_pq_inst_files}
+            ${cuvs_cagra_search_cuda_inst_files}
+            ${ivf_flat_build_extend_inst_files}
+            ${ivf_flat_search_inst_files}
+            ${ivf_flat_interleaved_scan_inst_files}
+            ${ivf_flat_serialize_inst_files}
+            ${ivf_pq_build_extend_inst_files}
+            ${ivf_pq_compute_similarity_inst_files}
+            ${ivf_pq_search_inst_files}
+            ${ivf_pq_transform_inst_files}
+            ${nn_descent_inst_files}
+            ${refine_device_inst_files}
+            ${refine_host_inst_files}
+            ${vamana_build_inst_files}
+            ${vamana_serialize_inst_files}
+            ${select_k_inst_files}
+            ${CUVS_MG_ALGOS}
+            ${jit_lto_files}
   )
 
   if(CUVS_CUTILE_ENABLED)

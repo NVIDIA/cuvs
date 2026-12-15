@@ -1,0 +1,24 @@
+{
+  "srcs": [
+    "src/cluster/kmeans.cpp",
+    "src/core/c_api.cpp",
+    "src/distance/pairwise_distance.cpp",
+    "src/neighbors/all_neighbors.cpp",
+    "src/neighbors/brute_force.cpp",
+    "src/neighbors/cagra.cpp",
+    "src/neighbors/ivf_flat.cpp",
+    "src/neighbors/ivf_pq.cpp",
+    "src/neighbors/ivf_sq.cpp",
+    "src/neighbors/nn_descent.cpp",
+    "src/neighbors/refine.cpp",
+    "src/neighbors/tiered_index.cpp",
+    "src/neighbors/vamana.cpp",
+    "src/preprocessing/pca.cpp",
+    "src/preprocessing/quantize/bbq.cpp",
+    "src/preprocessing/quantize/binary.cpp",
+    "src/preprocessing/quantize/pq.cpp",
+    "src/preprocessing/quantize/rabitq.cpp",
+    "src/preprocessing/quantize/scalar.cpp",
+    "src/selection/select_k.cpp"
+  ]
+}

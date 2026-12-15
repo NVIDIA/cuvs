@@ -85,35 +85,20 @@ endif()
 
 # ##################################################################################################
 # * cuvs_c -------------------------------------------------------------------------------
-add_library(
-  cuvs_c SHARED
-  src/core/c_api.cpp
-  src/cluster/kmeans.cpp
-  $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/mg_kmeans.cpp>
-  src/neighbors/brute_force.cpp
-  src/neighbors/ivf_flat.cpp
-  src/neighbors/ivf_pq.cpp
-  src/neighbors/ivf_sq.cpp
-  src/neighbors/cagra.cpp
-  $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
-  $<$<BOOL:${BUILD_MG_ALGOS}>:src/neighbors/mg_ivf_pq.cpp>
-  $<$<BOOL:${BUILD_MG_ALGOS}>:src/neighbors/mg_ivf_flat.cpp>
-  $<$<BOOL:${BUILD_MG_ALGOS}>:src/neighbors/mg_cagra.cpp>
-  src/neighbors/nn_descent.cpp
-  src/neighbors/vamana.cpp
-  src/neighbors/refine.cpp
-  src/neighbors/tiered_index.cpp
-  src/neighbors/all_neighbors.cpp
-  src/preprocessing/pca.cpp
-  src/preprocessing/quantize/binary.cpp
-  src/preprocessing/quantize/bbq.cpp
-  src/preprocessing/quantize/pq.cpp
-  src/preprocessing/quantize/rabitq.cpp
-  src/preprocessing/quantize/scalar.cpp
-  src/distance/pairwise_distance.cpp
-  src/selection/select_k.cpp
-)
+add_library(cuvs_c SHARED)
 add_library(cuvs::c_api ALIAS cuvs_c)
+
+include(${rapids-cmake-dir}/cmake/target_sources.cmake)
+rapids_cmake_target_sources(cuvs_c JSON srcs.json)
+
+if(BUILD_MG_ALGOS)
+  rapids_cmake_target_sources(cuvs_c JSON mg_algo_srcs.json)
+endif()
+
+if(BUILD_CAGRA_HNSWLIB)
+  rapids_cmake_target_sources(cuvs_c JSON cagra_hnswlib_srcs.json)
+endif()
+
 set_target_properties(
   cuvs_c
   PROPERTIES BUILD_RPATH "\$ORIGIN"

@@ -1,0 +1,8 @@
+{
+  "srcs": [
+    "src/cluster/mg_kmeans.cpp",
+    "src/neighbors/mg_cagra.cpp",
+    "src/neighbors/mg_ivf_flat.cpp",
+    "src/neighbors/mg_ivf_pq.cpp"
+  ]
+}
