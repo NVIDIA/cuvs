@@ -8,7 +8,9 @@
 
 #include <raft/core/resource/cublas_handle.hpp>
 #include <raft/linalg/detail/cublas_wrappers.hpp>
+#include <raft/linalg/coalesced_reduction.cuh>
 #include <raft/linalg/norm.cuh>
+#include <mma.h>
 
 #include <cub/block/block_reduce.cuh>
 
@@ -24,6 +26,18 @@
 #include <vector>
 
 namespace cuvs::neighbors::ivf_pq::detail {
+
+// The library's tf32_square_op (minClusterDistanceCompute.cu:41): round to TF32, then square.
+struct pq_exp_tf32_square_op {
+  template <typename IndexT>
+  __device__ float operator()(float value, IndexT) const
+  {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    value = nvcuda::wmma::__float_to_tf32(value);
+#endif
+    return value * value;
+  }
+};
 
 // Combines two candidates: the smaller value wins, and on a tie the lower key (the library's
 // Reducer, unfused_distance_nn.cuh:40-54, with float and int fixed).
@@ -219,13 +233,19 @@ inline void top_1_nn_cutile_batched(const raft::resources& handle,
   auto mem_res = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
   const auto& module = get_cutile_predict_module();
 
-  // The squared norms of the centers, as in top_1_nn_unfused_batched.
+  // The squared norms of the centers, rounded to TF32 as the library does for its cuTile search
+  // (compute_tf32_norms in minClusterDistanceCompute.cu, plan.norm_policy == Tf32): every element is
+  // rounded to TF32 before it is squared. Plain float32 norms made the k-means loop run 5-10 iterations
+  // longer than the library's (on deep, sift, wiki and openai).
   rmm::device_uvector<float> center_norms(size_t(n_batches) * size_t(n_clusters), stream, mem_res);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+  raft::linalg::coalesced_reduction(
     handle,
-    raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
-      centers, n_batches * n_clusters, dim),
+    raft::make_device_matrix_view<const float, int64_t>(centers, n_batches * n_clusters, dim),
     raft::make_device_vector_view<float, int64_t>(center_norms.data(), n_batches * n_clusters),
+    0.0f,
+    false,
+    pq_exp_tf32_square_op{},
+    raft::add_op{},
     raft::identity_op{});
 
   // The arguments, in the order of the kernel's signature (pq_exp_export_predict.py). The cuTile calling

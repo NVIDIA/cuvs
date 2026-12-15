@@ -294,6 +294,200 @@ __launch_bounds__((raft::WarpSize * BlockDimY)) RAFT_KERNEL
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// EXPERIMENT (pq_exp_test_adjust_centers.cuh): two more launch layouts of the adjust kernel, so that
+// their speed can be compared with the one above. Two of the three will be deleted.
+//   cluster_x     (A) the kernel above: grid (cluster tiles, batches). At most 65535 batches.
+//   batch_x       (B) grid (batches, cluster tiles): the batch is on x, whose limit is 2^31 - 1.
+//   batch_stride  (C) grid (cluster tiles, min(batches, 65535)): each block loops over the batches
+//                     blockIdx.y, blockIdx.y + gridDim.y, ...
+// B and C share the body below, which is the body of the kernel above (the warp of one receiver
+// cluster of one batch) as a function; its early `return`s are what the stride loop `continue`s on.
+// All lanes of a warp have the same batch, so the control flow is uniform in the warp.
+// ---------------------------------------------------------------------------------------------
+enum class adjust_layout { cluster_x, batch_x, batch_stride };
+
+template <typename T, typename MathT, typename IdxT, typename LabelT, typename CounterT>
+__device__ __forceinline__ void adjust_centers_receiver_warp(IdxT batch,
+                                                             IdxT receiver_cluster,
+                                                             MathT* centers,
+                                                             IdxT n_clusters,
+                                                             IdxT dim,
+                                                             const T* dataset,
+                                                             IdxT n_rows,
+                                                             const LabelT* labels,
+                                                             const CounterT* cluster_sizes,
+                                                             MathT lower_threshold,
+                                                             IdxT average,
+                                                             MathT centroid_offset,
+                                                             IdxT seed,
+                                                             IdxT stride,
+                                                             uint32_t iter,
+                                                             uint32_t balancing_pullback,
+                                                             uint32_t* n_iters_vec,
+                                                             uint32_t* balancing_counter_vec,
+                                                             uint32_t* most_recent_adjustment,
+                                                             uint32_t* max_iters)
+{
+  if (receiver_cluster >= n_clusters) return;
+  if (iter >= n_iters_vec[batch]) return;
+
+  // Move the pointers to this problem (the arguments are copies, so a loop can call this again).
+  centers += static_cast<int64_t>(batch) * n_clusters * dim;
+  dataset += static_cast<int64_t>(batch) * n_rows * dim;
+  labels += static_cast<int64_t>(batch) * n_rows;
+  cluster_sizes += static_cast<int64_t>(batch) * n_clusters;
+
+  auto receiver_size = static_cast<IdxT>(cluster_sizes[receiver_cluster]);
+  if (static_cast<MathT>(receiver_size) >= lower_threshold) return;
+
+  IdxT i = n_rows;
+  IdxT j = raft::laneId();
+  if (j == 0) {
+    IdxT attempt = 0;
+    do {
+      auto counter = static_cast<int64_t>(attempt) * static_cast<int64_t>(stride) +
+                     static_cast<int64_t>(receiver_cluster);
+      auto candidate = static_cast<IdxT>((static_cast<int64_t>(seed) * (counter + 1)) %
+                                         static_cast<int64_t>(n_rows));
+      auto donor_size = cluster_sizes[labels[candidate]];
+      if (static_cast<IdxT>(donor_size) >= average &&
+          static_cast<MathT>(donor_size) >= lower_threshold) {
+        i = candidate;
+      }
+      ++attempt;
+    } while (i >= n_rows && attempt < n_rows);
+  }
+  i = raft::shfl(i, 0);
+  if (i >= n_rows) return;
+
+  auto donor_cluster = static_cast<IdxT>(labels[i]);
+  if (j == 0) {
+    if (atomicMax(&most_recent_adjustment[batch], iter + 1) < iter + 1) {
+      const uint32_t old_counter = balancing_counter_vec[batch];
+      uint32_t new_counter       = old_counter + 1;
+      if (old_counter >= balancing_pullback) {
+        new_counter -= balancing_pullback;
+        const uint32_t new_limit = n_iters_vec[batch] + 1;
+        n_iters_vec[batch]       = new_limit;
+        atomicMax(max_iters, new_limit);
+      }
+      balancing_counter_vec[batch] = new_counter;
+    }
+  }
+  for (; j < dim; j += raft::WarpSize) {
+    auto donor_center = centers[j + dim * donor_cluster];
+    auto donor_point  = static_cast<MathT>(dataset[j + dim * i]);
+    centers[j + dim * receiver_cluster] =
+      donor_center + centroid_offset * (donor_point - donor_center);
+  }
+}
+
+// Layout B: the batch is blockIdx.x, the cluster tile is blockIdx.y.
+template <uint32_t BlockDimY,
+          typename T,
+          typename MathT,
+          typename IdxT,
+          typename LabelT,
+          typename CounterT>
+__launch_bounds__((raft::WarpSize * BlockDimY)) RAFT_KERNEL
+  adjust_centers_random_donor_batched_batch_x_kernel(MathT* centers,
+                                                     IdxT n_batches,
+                                                     IdxT n_clusters,
+                                                     IdxT dim,
+                                                     const T* dataset,
+                                                     IdxT n_rows,
+                                                     const LabelT* labels,
+                                                     const CounterT* cluster_sizes,
+                                                     MathT lower_threshold,
+                                                     IdxT average,
+                                                     MathT centroid_offset,
+                                                     IdxT seed,
+                                                     IdxT stride,
+                                                     uint32_t iter,
+                                                     uint32_t balancing_pullback,
+                                                     uint32_t* n_iters_vec,
+                                                     uint32_t* balancing_counter_vec,
+                                                     uint32_t* most_recent_adjustment,
+                                                     uint32_t* max_iters)
+{
+  IdxT batch            = blockIdx.x;
+  IdxT receiver_cluster = threadIdx.y + BlockDimY * static_cast<IdxT>(blockIdx.y);
+  adjust_centers_receiver_warp(batch,
+                               receiver_cluster,
+                               centers,
+                               n_clusters,
+                               dim,
+                               dataset,
+                               n_rows,
+                               labels,
+                               cluster_sizes,
+                               lower_threshold,
+                               average,
+                               centroid_offset,
+                               seed,
+                               stride,
+                               iter,
+                               balancing_pullback,
+                               n_iters_vec,
+                               balancing_counter_vec,
+                               most_recent_adjustment,
+                               max_iters);
+}
+
+// Layout C: the cluster tile is blockIdx.x; the batches are blockIdx.y, blockIdx.y + gridDim.y, ...
+template <uint32_t BlockDimY,
+          typename T,
+          typename MathT,
+          typename IdxT,
+          typename LabelT,
+          typename CounterT>
+__launch_bounds__((raft::WarpSize * BlockDimY)) RAFT_KERNEL
+  adjust_centers_random_donor_batched_stride_kernel(MathT* centers,
+                                                    IdxT n_batches,
+                                                    IdxT n_clusters,
+                                                    IdxT dim,
+                                                    const T* dataset,
+                                                    IdxT n_rows,
+                                                    const LabelT* labels,
+                                                    const CounterT* cluster_sizes,
+                                                    MathT lower_threshold,
+                                                    IdxT average,
+                                                    MathT centroid_offset,
+                                                    IdxT seed,
+                                                    IdxT stride,
+                                                    uint32_t iter,
+                                                    uint32_t balancing_pullback,
+                                                    uint32_t* n_iters_vec,
+                                                    uint32_t* balancing_counter_vec,
+                                                    uint32_t* most_recent_adjustment,
+                                                    uint32_t* max_iters)
+{
+  IdxT receiver_cluster = threadIdx.y + BlockDimY * static_cast<IdxT>(blockIdx.x);
+  for (IdxT batch = blockIdx.y; batch < n_batches; batch += gridDim.y) {
+    adjust_centers_receiver_warp(batch,
+                                 receiver_cluster,
+                                 centers,
+                                 n_clusters,
+                                 dim,
+                                 dataset,
+                                 n_rows,
+                                 labels,
+                                 cluster_sizes,
+                                 lower_threshold,
+                                 average,
+                                 centroid_offset,
+                                 seed,
+                                 stride,
+                                 iter,
+                                 balancing_pullback,
+                                 n_iters_vec,
+                                 balancing_counter_vec,
+                                 most_recent_adjustment,
+                                 max_iters);
+  }
+}
+
 /**
  * Batched version of adjust_centers (origin: kmeans_balanced.cuh:968) for `n_batches` independent
  * problems with the same n_clusters, dim and n_rows. Only the Random donor selection is kept
@@ -334,7 +528,8 @@ void adjust_centers_batched(const raft::resources& handle,
                             uint32_t* n_iters_vec,
                             uint32_t* balancing_counter_vec,
                             uint32_t* most_recent_adjustment,
-                            uint32_t* max_iters)
+                            uint32_t* max_iters,
+                            adjust_layout layout = adjust_layout::cluster_x)  // EXPERIMENT, see above
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "adjust_centers_batched(%zu, %zu, %zu)",
@@ -369,30 +564,49 @@ void adjust_centers_batched(const raft::resources& handle,
   const dim3 block_dim(raft::WarpSize, kBlockDimY, 1);
   // grid.x: the clusters, kBlockDimY per block (one warp each); grid.y: the problems. The y extent of
   // a grid is limited to 65535, so a group of problems (see top_1_nn_unfused_batched) must not be larger.
-  RAFT_EXPECTS(n_batches <= 65535, "adjust_centers_batched: n_batches is limited by the grid y extent");
-  const dim3 grid_dim(raft::ceildiv(n_clusters, static_cast<IdxT>(kBlockDimY)),
-                      static_cast<unsigned int>(n_batches),
-                      1);
-  adjust_centers_random_donor_batched_kernel<kBlockDimY>
-    <<<grid_dim, block_dim, 0, stream.get()>>>(centers,
-                                               n_batches,
-                                               n_clusters,
-                                               dim,
-                                               dataset,
-                                               n_rows,
-                                               labels,
-                                               cluster_sizes,
-                                               lower_threshold,
-                                               static_cast<IdxT>(n_rows / n_clusters),
-                                               centroid_offset,
-                                               ofst,
-                                               stride,
-                                               balancing_step,
-                                               balancing_pullback,
-                                               n_iters_vec,
-                                               balancing_counter_vec,
-                                               most_recent_adjustment,
-                                               max_iters);
+  const auto n_tiles = static_cast<unsigned int>(
+    raft::ceildiv(n_clusters, static_cast<IdxT>(kBlockDimY)));  // blocks over the clusters
+  // The same arguments for every layout; only the kernel and the grid differ.
+  auto launch = [&](auto kernel, dim3 grid_dim) {
+    kernel<<<grid_dim, block_dim, 0, stream.get()>>>(centers,
+                                                     n_batches,
+                                                     n_clusters,
+                                                     dim,
+                                                     dataset,
+                                                     n_rows,
+                                                     labels,
+                                                     cluster_sizes,
+                                                     lower_threshold,
+                                                     static_cast<IdxT>(n_rows / n_clusters),
+                                                     centroid_offset,
+                                                     ofst,
+                                                     stride,
+                                                     balancing_step,
+                                                     balancing_pullback,
+                                                     n_iters_vec,
+                                                     balancing_counter_vec,
+                                                     most_recent_adjustment,
+                                                     max_iters);
+  };
+  switch (layout) {
+    case adjust_layout::cluster_x:
+      RAFT_EXPECTS(n_batches <= 65535,
+                   "adjust_centers_batched: n_batches is limited by the grid y extent");
+      launch(adjust_centers_random_donor_batched_kernel<kBlockDimY, T, MathT, IdxT, LabelT, CounterT>,
+             dim3(n_tiles, static_cast<unsigned int>(n_batches), 1));
+      break;
+    case adjust_layout::batch_x:
+      RAFT_EXPECTS(n_batches <= 2147483647, "adjust_centers_batched: n_batches is limited by grid x");
+      launch(
+        adjust_centers_random_donor_batched_batch_x_kernel<kBlockDimY, T, MathT, IdxT, LabelT, CounterT>,
+        dim3(static_cast<unsigned int>(n_batches), n_tiles, 1));
+      break;
+    case adjust_layout::batch_stride:
+      launch(
+        adjust_centers_random_donor_batched_stride_kernel<kBlockDimY, T, MathT, IdxT, LabelT, CounterT>,
+        dim3(n_tiles, static_cast<unsigned int>(std::min<IdxT>(n_batches, 65535)), 1));
+      break;
+  }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
