@@ -1,0 +1,111 @@
+{
+  "tests": {
+    "INTEROP_TEST": {
+      "srcs": [
+        "core/interop.cu"
+      ]
+    },
+    "DATASET_C_TEST": {
+      "srcs": [
+        "core/dataset_c.cu"
+      ]
+    },
+    "DISTANCE_C_TEST": {
+      "srcs": [
+        "distance/run_pairwise_distance_c.c",
+        "distance/pairwise_distance_c.cu"
+      ]
+    },
+    "KMEANS_C_TEST": {
+      "srcs": [
+        "cluster/kmeans_c.cu"
+      ]
+    },
+    "SELECT_K_C_TEST": {
+      "srcs": [
+        "selection/select_k_c.cu"
+      ]
+    },
+    "BRUTEFORCE_C_TEST": {
+      "srcs": [
+        "neighbors/run_brute_force_c.c",
+        "neighbors/brute_force_c.cu"
+      ]
+    },
+    "IVF_FLAT_C_TEST": {
+      "srcs": [
+        "neighbors/run_ivf_flat_c.c",
+        "neighbors/ann_ivf_flat_c.cu"
+      ]
+    },
+    "IVF_PQ_C_TEST": {
+      "srcs": [
+        "neighbors/run_ivf_pq_c.c",
+        "neighbors/ann_ivf_pq_c.cu"
+      ]
+    },
+    "IVF_SQ_C_TEST": {
+      "srcs": [
+        "neighbors/run_ivf_sq_c.c",
+        "neighbors/ann_ivf_sq_c.cu"
+      ]
+    },
+    "CAGRA_C_TEST": {
+      "srcs": [
+        "neighbors/ann_cagra_c.cu"
+      ]
+    },
+    "MG_C_TEST": {
+      "srcs": [
+        "neighbors/run_mg_c.c",
+        "neighbors/ann_mg_c.cu"
+      ]
+    },
+    "ALL_NEIGHBORS_C_TEST": {
+      "srcs": [
+        "neighbors/run_all_neighbors_c.c",
+        "neighbors/all_neighbors_c.cu"
+      ]
+    },
+    "PCA_C_TEST": {
+      "srcs": [
+        "preprocessing/pca_c.cu"
+      ]
+    },
+    "RABITQ_C_TEST": {
+      "srcs": [
+        "preprocessing/rabitq_c.cu"
+      ]
+    },
+    "cuvs_c_headers": {
+      "srcs": [
+        "core/headers.c"
+      ]
+    },
+    "cuvs_c_test": {
+      "srcs": [
+        "core/c_api.c"
+      ]
+    },
+    "cuvs_c_resource_pool_test": {
+      "srcs": [
+        "core/resource_pool.cpp"
+      ]
+    },
+    "cuvs_c_resource_stream_pool_test": {
+      "srcs": [
+        "core/resource_stream_pool.cpp"
+      ]
+    },
+    "cuvs_c_host_alloc_test": {
+      "srcs": [
+        "core/host_alloc.cpp"
+      ]
+    },
+    "cuvs_c_neighbors_test": {
+      "srcs": [
+        "neighbors/c_api.c"
+      ]
+    }
+  }
+}

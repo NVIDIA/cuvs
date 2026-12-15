@@ -12,7 +12,7 @@ repos:
     hooks:
       - id: check-json
       - id: pretty-format-json
-        files: ^(cpp|c)/(srcs|mg_algo_srcs|cagra_hnswlib_srcs)[.]json$|^cpp/tests/(tests|mg_algo_tests|cagra_hnswlib_tests|mnmg_tests)[.]json$
+        files: ^(cpp|c)/(srcs|mg_algo_srcs|cagra_hnswlib_srcs)[.]json$|^cpp/tests/(tests|mg_algo_tests|cagra_hnswlib_tests|mnmg_tests)[.]json$|^c/tests/(tests|mg_algo_tests|cagra_hnswlib_tests)[.]json$
         args: ["--autofix", "--indent=2", "--no-sort-keys"]
       - id: trailing-whitespace
       - id: end-of-file-fixer

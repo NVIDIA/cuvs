@@ -1,0 +1,9 @@
+{
+  "tests": {
+    "HNSW_C_TEST": {
+      "srcs": [
+        "neighbors/ann_hnsw_c.cu"
+      ]
+    }
+  }
+}

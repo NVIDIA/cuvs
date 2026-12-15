@@ -1,0 +1,9 @@
+{
+  "tests": {
+    "KMEANS_MG_C_TEST": {
+      "srcs": [
+        "cluster/kmeans_mg_c.cu"
+      ]
+    }
+  }
+}

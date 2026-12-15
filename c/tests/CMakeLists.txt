@@ -21,100 +21,99 @@ include(GNUInstallDirs)
 include(${rapids-cmake-dir}/cpm/gtest.cmake)
 rapids_cpm_gtest(BUILD_STATIC)
 
-function(ConfigureTest)
-
+# Declares the tests that are listed in a JSON file. The JSON file is the source of truth for the
+# test names and the sources of each test:
+#
+# { "tests": { "<NAME>": { "srcs": ["<source>", ...] }, ... } }
+#
+# Options that are specific to a test are set after the declaration, in the "test options" section.
+function(AddJSONTests)
   set(options)
-  set(oneValueArgs NAME GPUS PERCENT)
-  set(multiValueArgs PATH)
+  set(oneValueArgs FILE)
+  set(multiValueArgs)
+  cmake_parse_arguments(_CUVS_JSON "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
-  cmake_parse_arguments(_CUVS_TEST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
-  if(NOT DEFINED _CUVS_TEST_GPUS AND NOT DEFINED _CUVS_TEST_PERCENT)
-    set(_CUVS_TEST_GPUS 1)
-    set(_CUVS_TEST_PERCENT 30)
-  endif()
-  if(NOT DEFINED _CUVS_TEST_GPUS)
-    set(_CUVS_TEST_GPUS 1)
-  endif()
-  if(NOT DEFINED _CUVS_TEST_PERCENT)
-    set(_CUVS_TEST_PERCENT 100)
+  if(NOT DEFINED _CUVS_JSON_FILE)
+    message(FATAL_ERROR "AddJSONTests requires FILE")
   endif()
 
-  set(TEST_NAME ${_CUVS_TEST_NAME})
+  cmake_path(ABSOLUTE_PATH _CUVS_JSON_FILE BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  rapids_json_parse(_cuvs_json FILE "${_CUVS_JSON_FILE}" OBJECTS tests)
+  string(JSON _cuvs_json_len LENGTH "${_cuvs_json_tests}")
+  if(_cuvs_json_len EQUAL 0)
+    return()
+  endif()
+  math(EXPR _cuvs_json_last "${_cuvs_json_len} - 1")
 
-  add_executable(${TEST_NAME} ${_CUVS_TEST_PATH})
-  target_link_libraries(
-    ${TEST_NAME}
-    PRIVATE cuvs::c_api
-            GTest::gtest
-            GTest::gtest_main
-            $<IF:$<BOOL:${CUVSC_STATIC_CUVS_LIBRARY}>,$<COMPILE_ONLY:cuvs::cuvs_static>,cuvs::cuvs>
-            $<TARGET_NAME_IF_EXISTS:conda_env>
-  )
-  set_target_properties(
-    ${TEST_NAME}
-    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUVS_C_BINARY_DIR}/gtests>"
-               INSTALL_RPATH "\$ORIGIN/../../../${lib_dir}"
-               CXX_STANDARD 20
-               CXX_STANDARD_REQUIRED ON
-               CUDA_STANDARD 20
-               CUDA_STANDARD_REQUIRED ON
-  )
+  # cmake-lint: disable=E1120
+  foreach(_idx RANGE 0 ${_cuvs_json_last})
+    string(JSON _test_name MEMBER "${_cuvs_json_tests}" ${_idx})
+    rapids_json_parse(_cuvs_json_test STRING "${_cuvs_json_tests}" KEY ${_test_name} LISTS srcs)
+    if(NOT DEFINED _cuvs_json_test_srcs)
+      message(FATAL_ERROR "${_CUVS_JSON_FILE}: test '${_test_name}' must have srcs")
+    endif()
 
-  target_include_directories(
-    ${TEST_NAME} PRIVATE "$<BUILD_INTERFACE:${CUVS_C_SOURCE_DIR}/tests>"
-                         "$<BUILD_INTERFACE:${CUVS_C_SOURCE_DIR}/../cpp/tests>"
-  )
+    add_executable(${_test_name} ${_cuvs_json_test_srcs})
+    target_link_libraries(
+      ${_test_name}
+      PRIVATE cuvs::c_api
+              GTest::gtest
+              GTest::gtest_main
+              $<IF:$<BOOL:${CUVSC_STATIC_CUVS_LIBRARY}>,$<COMPILE_ONLY:cuvs::cuvs_static>,cuvs::cuvs>
+              $<TARGET_NAME_IF_EXISTS:conda_env>
+    )
+    set_target_properties(
+      ${_test_name}
+      PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUVS_C_BINARY_DIR}/gtests>"
+                 INSTALL_RPATH "\$ORIGIN/../../../${lib_dir}"
+                 CXX_STANDARD 20
+                 CXX_STANDARD_REQUIRED ON
+                 CUDA_STANDARD 20
+                 CUDA_STANDARD_REQUIRED ON
+    )
 
-  rapids_test_add(
-    NAME ${TEST_NAME}
-    COMMAND ${TEST_NAME}
-    GPUS ${_CUVS_TEST_GPUS}
-    PERCENT ${_CUVS_TEST_PERCENT}
-    INSTALL_COMPONENT_SET testing
-  )
+    target_include_directories(
+      ${_test_name} PRIVATE "$<BUILD_INTERFACE:${CUVS_C_SOURCE_DIR}/tests>"
+                            "$<BUILD_INTERFACE:${CUVS_C_SOURCE_DIR}/../cpp/tests>"
+    )
+
+    # The default GPU reservation. Use rapids_test_gpu_requirements to override it.
+    rapids_test_add(
+      NAME ${_test_name}
+      COMMAND ${_test_name}
+      GPUS 1
+      PERCENT 30
+      INSTALL_COMPONENT_SET testing
+    )
+  endforeach()
 endfunction()
 
-ConfigureTest(NAME INTEROP_TEST PATH core/interop.cu)
-ConfigureTest(NAME DATASET_C_TEST PATH core/dataset_c.cu)
-ConfigureTest(
-  NAME DISTANCE_C_TEST PATH distance/run_pairwise_distance_c.c distance/pairwise_distance_c.cu
-)
-ConfigureTest(NAME KMEANS_C_TEST PATH cluster/kmeans_c.cu)
-ConfigureTest(NAME SELECT_K_C_TEST PATH selection/select_k_c.cu)
+# ##################################################################################################
+# * test sources ----------------------------------------------------------------------------------
+include(${rapids-cmake-dir}/json/parse.cmake)
+
+# The test names and sources are in the JSON files.
+AddJSONTests(FILE tests.json)
+
+# These tests depend on a build option, so the condition is here and the sources are in JSON.
 if(BUILD_MG_ALGOS)
-  ConfigureTest(NAME KMEANS_MG_C_TEST PATH cluster/kmeans_mg_c.cu)
+  AddJSONTests(FILE mg_algo_tests.json)
 endif()
-ConfigureTest(NAME BRUTEFORCE_C_TEST PATH neighbors/run_brute_force_c.c neighbors/brute_force_c.cu)
-ConfigureTest(NAME IVF_FLAT_C_TEST PATH neighbors/run_ivf_flat_c.c neighbors/ann_ivf_flat_c.cu)
-ConfigureTest(NAME IVF_PQ_C_TEST PATH neighbors/run_ivf_pq_c.c neighbors/ann_ivf_pq_c.cu)
-ConfigureTest(NAME IVF_SQ_C_TEST PATH neighbors/run_ivf_sq_c.c neighbors/ann_ivf_sq_c.cu)
-ConfigureTest(NAME CAGRA_C_TEST PATH neighbors/ann_cagra_c.cu)
-ConfigureTest(NAME MG_C_TEST PATH neighbors/run_mg_c.c neighbors/ann_mg_c.cu)
-ConfigureTest(
-  NAME ALL_NEIGHBORS_C_TEST PATH neighbors/run_all_neighbors_c.c neighbors/all_neighbors_c.cu
-)
-
-ConfigureTest(NAME PCA_C_TEST PATH preprocessing/pca_c.cu)
-ConfigureTest(NAME RABITQ_C_TEST PATH preprocessing/rabitq_c.cu)
-
 if(BUILD_CAGRA_HNSWLIB)
-  ConfigureTest(NAME HNSW_C_TEST PATH neighbors/ann_hnsw_c.cu)
-  target_link_libraries(HNSW_C_TEST PRIVATE hnswlib::hnswlib)
-  target_compile_definitions(HNSW_C_TEST PUBLIC CUVS_BUILD_CAGRA_HNSWLIB)
+  AddJSONTests(FILE cagra_hnswlib_tests.json)
 endif()
 
 # ##################################################################################################
-# * Validate C API ---------------------------------------------------------------
+# * test options ----------------------------------------------------------------------------------
 
-ConfigureTest(NAME cuvs_c_headers PATH core/headers.c)
-ConfigureTest(NAME cuvs_c_test PATH core/c_api.c)
-ConfigureTest(NAME cuvs_c_resource_pool_test PATH core/resource_pool.cpp)
-ConfigureTest(NAME cuvs_c_resource_stream_pool_test PATH core/resource_stream_pool.cpp)
-ConfigureTest(NAME cuvs_c_host_alloc_test PATH core/host_alloc.cpp)
+# Link libraries
+if(BUILD_CAGRA_HNSWLIB)
+  target_link_libraries(HNSW_C_TEST PRIVATE hnswlib::hnswlib)
+  target_compile_definitions(HNSW_C_TEST PUBLIC CUVS_BUILD_CAGRA_HNSWLIB)
+endif()
 target_link_libraries(cuvs_c_test PRIVATE CUDA::cudart_static)
 target_link_libraries(cuvs_c_resource_pool_test PRIVATE CUDA::cudart_static)
 target_link_libraries(cuvs_c_resource_stream_pool_test PRIVATE CUDA::cudart_static)
-ConfigureTest(NAME cuvs_c_neighbors_test PATH neighbors/c_api.c)
 
 # ##################################################################################################
 # * Validate installed headers are listed in `all.h`
