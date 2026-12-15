@@ -37,10 +37,8 @@ Non-owning view of a rotator, with the constness semantics of an mdspan: `rotato
 ```cpp
 template <typename T = float>
 struct rotator_view {
-  rotator_kind kind;
   int64_t padded_dim;
-  raft::device_matrix_view<T, int64_t, raft::row_major> rotation_matrix;
-  raft::device_vector_view<flip_type, int64_t> flip_bits;
+  std::variant<matrix_type, flip_bits_type> state;
 };
 ```
 
@@ -48,10 +46,21 @@ struct rotator_view {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `kind` | [`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind) | Which implementation the state below belongs to. |
-| `padded_dim` | `int64_t` | Working dimension: `dim` rounded up to a multiple of 32. |
-| `rotation_matrix` | `raft::device_matrix_view<T, int64_t, raft::row_major>` | See rotator::rotation_matrix. |
-| `flip_bits` | `raft::device_vector_view<flip_type, int64_t>` | See rotator::flip_bits. |
+| `padded_dim` | `int64_t` | Working dimension: logical width rounded up to a multiple of 32. |
+| `state` | `std::variant<matrix_type, flip_bits_type>` | Dense rotation matrix or packed FHT/Kac sign-flip bits. |
+
+<a id="preprocessing-rotation-rotator-view-kind"></a>
+### preprocessing::rotation::rotator_view::kind
+
+The implementation is determined by the active state.
+
+```cpp
+[[nodiscard]] auto kind() const noexcept -> rotator_kind;
+```
+
+**Returns**
+
+[`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind)
 
 <a id="preprocessing-rotation-rotator-view-requires"></a>
 ### preprocessing::rotation::rotator_view::requires
@@ -86,10 +95,8 @@ Creating another rotator with the same seed and kind reproduces the state only w
 ```cpp
 template <typename T = float>
 struct rotator {
-  rotator_kind kind;
   int64_t padded_dim;
-  raft::device_matrix<T, int64_t, raft::row_major> rotation_matrix;
-  raft::device_vector<uint8_t, int64_t> flip_bits;
+  state_type state;
 };
 ```
 
@@ -97,29 +104,86 @@ struct rotator {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `kind` | [`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind) | Which implementation the state below belongs to. |
-| `padded_dim` | `int64_t` | Working dimension: `dim` rounded up to a multiple of 32.<br /><br />This is the rotator's full identity alongside `kind` and the state below — both transforms operate purely on the padded width (`fht_kac` derives its segment size as `2^floor_log2(padded_dim)`), so the original unpadded `dim` is not part of the rotator. |
-| `rotation_matrix` | `raft::device_matrix<T, int64_t, raft::row_major>` | `padded_dim x padded_dim` row-major random orthogonal matrix `R`; rotate() maps each row `x` to `R pad(x)`. Empty unless `kind == rotator_kind::matmul`. |
-| `flip_bits` | `raft::device_vector<uint8_t, int64_t>` | Packed sign bits of the four Kac's-walk passes (`4 * padded_dim / 8` bytes). Empty unless `kind == rotator_kind::fht_kac`. |
+| `padded_dim` | `int64_t` | Working dimension: logical width rounded up to a multiple of 32. |
+| `state` | `state_type` | Either a row-major `padded_dim x padded_dim` orthogonal matrix, or the packed sign bits of four FHT/Kac passes (`4 * padded_dim / 8` bytes). |
 
 <a id="preprocessing-rotation-rotator-rotator"></a>
 ### preprocessing::rotation::rotator::rotator
 
-Construct an empty (uninitialized) rotator.
+Construct a random rotation using the requested implementation.
 
 ```cpp
-explicit rotator(raft::resources const& res);
+rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed = 12345ULL);
 ```
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` |  | `raft::resources const&` |  |
+| `res` | in | `raft::resources const&` | raft resource |
+| `dim` | in | `int64_t` | positive logical width; rounded up to a multiple of 32, below 65536 |
+| `kind` | in | [`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind) | rotation implementation; unsupported dimension/device combinations throw |
+| `seed` | in | `uint64_t` | seed used to generate the rotation state<br />Default: `12345ULL`. |
 
 **Returns**
 
-`explicit`
+`void`
+
+**Additional overload:** `preprocessing::rotation::rotator::rotator`
+
+Construct an FHT/Kac rotation when supported, otherwise use dense GEMM.
+
+```cpp
+rotator(raft::resources const& res, int64_t dim, uint64_t seed = 12345ULL);
+```
+
+Selection checks the padded width and the device's shared-memory limit.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resource |
+| `dim` | in | `int64_t` | positive logical width; rounded up to a multiple of 32, below 65536 |
+| `seed` | in | `uint64_t` | seed used to generate the rotation state<br />Default: `12345ULL`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `preprocessing::rotation::rotator::rotator`
+
+Adopt an existing device matrix or packed flip-bit buffer without copying.
+
+```cpp
+rotator(raft::resources const& res, state_type state);
+```
+
+Checks the state shape and device support. The working width is derived from the buffer shape; no random state is generated.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resource |
+| `state` | in | `state_type` | existing rotation state whose ownership is transferred |
+
+**Returns**
+
+`void`
+
+<a id="preprocessing-rotation-rotator-kind"></a>
+### preprocessing::rotation::rotator::kind
+
+The implementation is determined by the active state.
+
+```cpp
+[[nodiscard]] auto kind() const noexcept -> rotator_kind;
+```
+
+**Returns**
+
+[`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind)
 
 <a id="preprocessing-rotation-rotator-view"></a>
 ### preprocessing::rotation::rotator::view
@@ -145,33 +209,6 @@ A read-only non-owning view of the rotator.
 **Returns**
 
 `const_view_type`
-
-<a id="preprocessing-rotation-make-rotator"></a>
-### preprocessing::rotation::make_rotator
-
-Creates a random rotation independent of the input data.
-
-```cpp
-auto make_rotator(raft::resources const& res,
-int64_t dim,
-rotator_kind kind = rotator_kind::fht_kac,
-uint64_t seed     = 12345ULL) -> rotator<float>;
-```
-
-The working dimension is `dim` rounded up to a multiple of 32 and must be below 65536. Keep the returned state to apply the same transform again; regenerating it from a seed can depend on the GPU and library version.
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` | raft resource |
-| `dim` | in | `int64_t` | logical input dimension, positive |
-| `kind` | in | [`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind) | rotation implementation<br />Default: `rotator_kind::fht_kac`. |
-| `seed` | in | `uint64_t` | seed used to generate the rotation state<br />Default: `12345ULL`. |
-
-**Returns**
-
-[`rotator<float>`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator)
 
 <a id="preprocessing-rotation-rotate"></a>
 ### preprocessing::rotation::rotate

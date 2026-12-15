@@ -96,10 +96,10 @@ void rotate_fht_kac(cudaStream_t stream,
 /// Only fht_kac can rotate a buffer onto itself.
 [[nodiscard]] inline bool supports_inplace_rotate(rotator_view<const float> rot)
 {
-  return rot.kind == rotator_kind::fht_kac;
+  return rot.kind() == rotator_kind::fht_kac;
 }
 
-/// Zero-pad input rows to `rot.padded_dim` if needed, then dispatch according to `rot.kind`.
+/// Zero-pad input rows to `rot.padded_dim` if needed, then dispatch according to `rot.kind()`.
 /// Input width must be in [1, rot.padded_dim]; output width must be rot.padded_dim.
 /// Input and output must be disjoint unless already padded and using fht_kac.
 /// Runs on `raft::resource::get_cuda_stream(res)` in both cases. Padding is

@@ -154,25 +154,6 @@ struct quantizer {
 | `rotator` | `rabitq::rotator<T>` | Rotation applied before encoding. |
 | `encoder` | [`rabitq::encoder`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | Encoder applied to the rotated residuals. |
 
-<a id="preprocessing-quantize-rabitq-quantizer-quantizer"></a>
-### preprocessing::quantize::rabitq::quantizer::quantizer
-
-Construct an empty (uninitialized) quantizer.
-
-```cpp
-explicit quantizer(raft::resources const& res);
-```
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `res` |  | `raft::resources const&` |  |
-
-**Returns**
-
-`explicit`
-
 <a id="preprocessing-quantize-rabitq-quantizer-view"></a>
 ### preprocessing::quantize::rabitq::quantizer::view
 

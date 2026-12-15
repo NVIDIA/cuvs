@@ -38,6 +38,7 @@
 #include <cuda_runtime.h>
 #include <raft/core/error.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/pow2_utils.cuh>
 #include <type_traits>
 
@@ -670,7 +671,7 @@ inline void launch_warp_rotate(const float* input,
                                cudaStream_t stream)
 {
   const int vecs_per_block = kWarpKernelBlock / 32;
-  const int grid           = (n_rows + vecs_per_block - 1) / vecs_per_block;
+  const int grid           = raft::div_rounding_up_safe(n_rows, vecs_per_block);
   fht_kac_rotate_warp_kernel<kLogDim>
     <<<grid, kWarpKernelBlock, 0, stream>>>(input, output, flip, n_rows, input_dim, total_scale);
   RAFT_CUDA_TRY(cudaGetLastError());
@@ -773,7 +774,7 @@ inline void dispatch_fused_rotate_nonpow2(const float* input,
       constexpr int kMaxP32 = (1 << kLogT) / 16;
       dispatch_p32<kMinP32, kMaxP32>(padded_dim / 32, [&](auto KP) {
         const int vecs_per_block = kWarpKernelBlock / 32;
-        const int grid           = (n_rows + vecs_per_block - 1) / vecs_per_block;
+        const int grid           = raft::div_rounding_up_safe(n_rows, vecs_per_block);
         fht_kac_rotate_warp_nonpow2_kernel<kLogT, KP.value><<<grid, kWarpKernelBlock, 0, stream>>>(
           input, output, flip, n_rows, input_dim, fac, final_scale);
         RAFT_CUDA_TRY(cudaGetLastError());

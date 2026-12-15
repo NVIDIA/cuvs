@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <variant>
 
 namespace CUVS_EXPORT cuvs {
 namespace preprocessing::rotation {
@@ -44,24 +45,31 @@ template <typename T = float>
 struct rotator_view {
   using flip_type = std::conditional_t<std::is_const_v<T>, const uint8_t, uint8_t>;
 
-  /** Which implementation the state below belongs to. */
-  rotator_kind kind = rotator_kind::fht_kac;
-  /** Working dimension: `dim` rounded up to a multiple of 32. */
+  using matrix_type    = raft::device_matrix_view<T, int64_t, raft::row_major>;
+  using flip_bits_type = raft::device_vector_view<flip_type, int64_t>;
+
+  /** Working dimension: logical width rounded up to a multiple of 32. */
   int64_t padded_dim = 0;
-  /** See rotator::rotation_matrix. */
-  raft::device_matrix_view<T, int64_t, raft::row_major> rotation_matrix;
-  /** See rotator::flip_bits. */
-  raft::device_vector_view<flip_type, int64_t> flip_bits;
+  /** Dense rotation matrix or packed FHT/Kac sign-flip bits. */
+  std::variant<matrix_type, flip_bits_type> state;
+
+  /** The implementation is determined by the active state. */
+  [[nodiscard]] auto kind() const noexcept -> rotator_kind
+  {
+    return std::holds_alternative<matrix_type>(state) ? rotator_kind::matmul
+                                                      : rotator_kind::fht_kac;
+  }
+  [[nodiscard]] auto rotation_matrix() const -> matrix_type { return std::get<matrix_type>(state); }
+  [[nodiscard]] auto flip_bits() const -> flip_bits_type { return std::get<flip_bits_type>(state); }
 
   /** A mutable view decays to the read-only one, the way an mdspan does. */
   template <typename U>
     requires(!std::is_const_v<T> && std::is_same_v<U, const T>)
   operator rotator_view<U>() const noexcept  // NOLINT(google-explicit-constructor)
   {
-    return {kind,
-            padded_dim,
-            raft::make_const_mdspan(rotation_matrix),
-            raft::make_const_mdspan(flip_bits)};
+    return std::visit(
+      [&](auto buffer) -> rotator_view<U> { return {padded_dim, raft::make_const_mdspan(buffer)}; },
+      state);
   }
 };
 
@@ -83,33 +91,63 @@ template <typename T = float>
 struct rotator {
   static_assert(!std::is_const_v<T>, "An owning rotator cannot hold const elements.");
 
-  /** Which implementation the state below belongs to. */
-  rotator_kind kind = rotator_kind::fht_kac;
-  /**
-   * Working dimension: `dim` rounded up to a multiple of 32.
-   *
-   * This is the rotator's full identity alongside `kind` and the state below —
-   * both transforms operate purely on the padded width (`fht_kac` derives its
-   * segment size as `2^floor_log2(padded_dim)`), so the original unpadded `dim`
-   * is not part of the rotator.
-   */
-  int64_t padded_dim = 0;
-  /**
-   * `padded_dim x padded_dim` row-major random orthogonal matrix `R`; rotate()
-   * maps each row `x` to `R pad(x)`. Empty unless `kind == rotator_kind::matmul`.
-   */
-  raft::device_matrix<T, int64_t, raft::row_major> rotation_matrix;
-  /**
-   * Packed sign bits of the four Kac's-walk passes (`4 * padded_dim / 8` bytes).
-   * Empty unless `kind == rotator_kind::fht_kac`.
-   */
-  raft::device_vector<uint8_t, int64_t> flip_bits;
+  using matrix_type    = raft::device_matrix<T, int64_t, raft::row_major>;
+  using flip_bits_type = raft::device_vector<uint8_t, int64_t>;
+  using state_type     = std::variant<matrix_type, flip_bits_type>;
 
-  /** @brief Construct an empty (uninitialized) rotator. */
-  explicit rotator(raft::resources const& res)
-    : rotation_matrix(raft::make_device_matrix<T, int64_t, raft::row_major>(res, 0, 0)),
-      flip_bits(raft::make_device_vector<uint8_t, int64_t>(res, 0))
+  /** Working dimension: logical width rounded up to a multiple of 32. */
+  int64_t padded_dim;
+  /**
+   * Either a row-major `padded_dim x padded_dim` orthogonal matrix, or the packed
+   * sign bits of four FHT/Kac passes (`4 * padded_dim / 8` bytes).
+   */
+  state_type state;
+
+  /**
+   * @brief Construct a random rotation using the requested implementation.
+   *
+   * @param[in] res raft resource
+   * @param[in] dim positive logical width; rounded up to a multiple of 32, below 65536
+   * @param[in] kind rotation implementation; unsupported dimension/device combinations throw
+   * @param[in] seed seed used to generate the rotation state
+   */
+  rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed = 12345ULL);
+
+  /**
+   * @brief Construct an FHT/Kac rotation when supported, otherwise use dense GEMM.
+   *
+   * Selection checks the padded width and the device's shared-memory limit.
+   * @param[in] res raft resource
+   * @param[in] dim positive logical width; rounded up to a multiple of 32, below 65536
+   * @param[in] seed seed used to generate the rotation state
+   */
+  rotator(raft::resources const& res, int64_t dim, uint64_t seed = 12345ULL);
+
+  /**
+   * @brief Adopt an existing device matrix or packed flip-bit buffer without copying.
+   *
+   * Checks the state shape and device support. The working width is derived
+   * from the buffer shape; no random state is generated.
+   * @param[in] res raft resource
+   * @param[in] state existing rotation state whose ownership is transferred
+   */
+  rotator(raft::resources const& res, state_type state);
+
+  /** The implementation is determined by the active state. */
+  [[nodiscard]] auto kind() const noexcept -> rotator_kind
   {
+    return std::holds_alternative<matrix_type>(state) ? rotator_kind::matmul
+                                                      : rotator_kind::fht_kac;
+  }
+  [[nodiscard]] auto rotation_matrix() -> matrix_type& { return std::get<matrix_type>(state); }
+  [[nodiscard]] auto rotation_matrix() const -> matrix_type const&
+  {
+    return std::get<matrix_type>(state);
+  }
+  [[nodiscard]] auto flip_bits() -> flip_bits_type& { return std::get<flip_bits_type>(state); }
+  [[nodiscard]] auto flip_bits() const -> flip_bits_type const&
+  {
+    return std::get<flip_bits_type>(state);
   }
 
   using view_type       = rotator_view<T>;
@@ -118,32 +156,16 @@ struct rotator {
   /** A non-owning view of the rotator. */
   [[nodiscard]] auto view() noexcept -> view_type
   {
-    return {kind, padded_dim, rotation_matrix.view(), flip_bits.view()};
+    return std::visit([&](auto& buffer) -> view_type { return {padded_dim, buffer.view()}; },
+                      state);
   }
   /** A read-only non-owning view of the rotator. */
   [[nodiscard]] auto view() const noexcept -> const_view_type
   {
-    return {kind, padded_dim, rotation_matrix.view(), flip_bits.view()};
+    return std::visit(
+      [&](auto const& buffer) -> const_view_type { return {padded_dim, buffer.view()}; }, state);
   }
 };
-
-/**
- * @brief Creates a random rotation independent of the input data.
- *
- * The working dimension is `dim` rounded up to a multiple of 32 and must be
- * below 65536. Keep the returned state to apply the same transform again;
- * regenerating it from a seed can depend on the GPU and library version.
- *
- * @param[in] res raft resource
- * @param[in] dim logical input dimension, positive
- * @param[in] kind rotation implementation
- * @param[in] seed seed used to generate the rotation state
- * @return an owning rotator with device-resident state
- */
-auto make_rotator(raft::resources const& res,
-                  int64_t dim,
-                  rotator_kind kind = rotator_kind::fht_kac,
-                  uint64_t seed     = 12345ULL) -> rotator<float>;
 
 /**
  * @brief Zero-pads rows if needed and applies the random rotation.

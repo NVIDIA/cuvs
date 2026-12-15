@@ -10,10 +10,12 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_properties.hpp>
 #include <raft/util/itertools.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace cuvs::preprocessing::rotation {
@@ -54,7 +56,7 @@ class RotationTest : public ::testing::TestWithParam<RotationInputs> {
 
   void testRotate()
   {
-    auto owner       = make_rotator(handle_, ps_.dim, ps_.rotator_type, 137ULL);
+    auto owner       = rotator<float>(handle_, ps_.dim, ps_.rotator_type, 137ULL);
     auto rot         = owner.view();
     const int64_t pd = rot.padded_dim;
     const int64_t n  = ps_.rows;
@@ -155,7 +157,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(RotationBasicTest, BufferValidation)
 {
   raft::resources handle;
-  auto owner             = make_rotator(handle, 128);
+  auto owner             = rotator<float>(handle, 128);
   auto rot               = owner.view();
   constexpr int64_t rows = 1000, width = 128;
   auto storage = raft::make_device_vector<float, int64_t>(handle, 3 * rows * width + 4);
@@ -177,14 +179,55 @@ TEST(RotationBasicTest, BufferValidation)
 TEST(RotationBasicTest, StateValidation)
 {
   raft::resources handle;
-  EXPECT_THROW(make_rotator(handle, 0), raft::logic_error);
-  EXPECT_THROW(make_rotator(handle, -1), raft::logic_error);
-  EXPECT_THROW(make_rotator(handle, 65505), raft::logic_error);
-  EXPECT_THROW(make_rotator(handle, 128, static_cast<rotator_kind>(99)), raft::logic_error);
-  rotator<float> empty(handle);
+  EXPECT_THROW(rotator<float>(handle, 0), raft::logic_error);
+  EXPECT_THROW(rotator<float>(handle, -1), raft::logic_error);
+  EXPECT_THROW(rotator<float>(handle, 65505), raft::logic_error);
+  EXPECT_THROW(rotator<float>(handle, 128, static_cast<rotator_kind>(99)), raft::logic_error);
+  rotator_view<const float> empty{};
   auto input  = raft::make_device_matrix_view<const float, int64_t>(nullptr, 0, 128);
   auto output = raft::make_device_matrix_view<float, int64_t>(nullptr, 0, 128);
-  EXPECT_THROW(rotate(handle, empty.view(), input, output), raft::logic_error);
+  EXPECT_THROW(rotate(handle, empty, input, output), raft::logic_error);
+}
+
+TEST(RotationBasicTest, AutomaticSelection)
+{
+  raft::resources handle;
+  auto automatic    = rotator<float>(handle, 256);
+  auto explicit_fht = rotator<float>(handle, 256, rotator_kind::fht_kac);
+  EXPECT_EQ(automatic.kind(), rotator_kind::fht_kac);
+  ASSERT_TRUE(devArrMatch(automatic.flip_bits().data_handle(),
+                          explicit_fht.flip_bits().data_handle(),
+                          automatic.flip_bits().size(),
+                          cuvs::Compare<uint8_t>(),
+                          raft::resource::get_cuda_stream(handle).get()));
+
+  // Model a device whose shared-memory budget cannot accommodate this FHT.
+  auto& props             = raft::resource::get_device_properties(handle);
+  props.sharedMemPerBlock = props.sharedMemPerBlockOptin = 512;
+  EXPECT_THROW((rotator<float>(handle, 256, rotator_kind::fht_kac)), raft::logic_error);
+  auto fallback        = rotator<float>(handle, 256);
+  auto explicit_matmul = rotator<float>(handle, 256, rotator_kind::matmul);
+  EXPECT_EQ(fallback.kind(), rotator_kind::matmul);
+  ASSERT_TRUE(devArrMatch(fallback.rotation_matrix().data_handle(),
+                          explicit_matmul.rotation_matrix().data_handle(),
+                          fallback.rotation_matrix().size(),
+                          cuvs::CompareApprox<float>(1e-6f),
+                          raft::resource::get_cuda_stream(handle).get()));
+}
+
+TEST(RotationBasicTest, AdoptState)
+{
+  raft::resources handle;
+  auto original = rotator<float>(handle, 128);
+  auto* data    = original.flip_bits().data_handle();
+  auto adopted  = rotator<float>(handle, std::move(original.state));
+  EXPECT_EQ(adopted.kind(), rotator_kind::fht_kac);
+  EXPECT_EQ(adopted.padded_dim, 128);
+  EXPECT_EQ(adopted.flip_bits().data_handle(), data);
+  auto invalid = raft::make_device_matrix<float, int64_t>(handle, 32, 64);
+  EXPECT_THROW((rotator<float>(handle, std::move(invalid))), raft::logic_error);
+  auto empty = raft::make_device_vector<uint8_t, int64_t>(handle, 0);
+  EXPECT_THROW((rotator<float>(handle, std::move(empty))), raft::logic_error);
 }
 
 }  // namespace cuvs::preprocessing::rotation

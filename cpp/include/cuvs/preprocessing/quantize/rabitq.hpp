@@ -150,9 +150,6 @@ struct quantizer {
   /** Encoder applied to the rotated residuals. */
   rabitq::encoder encoder;
 
-  /** @brief Construct an empty (uninitialized) quantizer. */
-  explicit quantizer(raft::resources const& res) : rotator(res) {}
-
   using view_type       = quantizer_view<T>;
   using const_view_type = quantizer_view<const T>;
 

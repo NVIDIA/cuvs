@@ -127,7 +127,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     ASSERT_EQ(padded % 32, 0);
     ASSERT_GE(padded, ps_.dim);
     ASSERT_LT(padded - ps_.dim, 32);
-    ASSERT_EQ(static_cast<int>(rot.kind), static_cast<int>(ps_.rotator_type));
+    ASSERT_EQ(static_cast<int>(rot.kind()), static_cast<int>(ps_.rotator_type));
     ASSERT_EQ(quant.params_quantizer.ex_bits, ps_.ex_bits);
     if (ps_.use_fast) {
       ASSERT_TRUE(std::isfinite(quant.const_scaling_factor));
@@ -142,11 +142,11 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   void verify_matmul_state(rotator<float> const& rot)
   {
     const int64_t padded = rot.padded_dim;
-    ASSERT_EQ(rot.rotation_matrix.extent(0), padded);
-    ASSERT_EQ(rot.rotation_matrix.extent(1), padded);
-    ASSERT_EQ(rot.flip_bits.extent(0), 0);
+    ASSERT_EQ(rot.rotation_matrix().extent(0), padded);
+    ASSERT_EQ(rot.rotation_matrix().extent(1), padded);
+    ASSERT_TRUE(std::holds_alternative<rotator<float>::matrix_type>(rot.state));
 
-    auto h = to_host(rot.rotation_matrix.data_handle(),
+    auto h = to_host(rot.rotation_matrix().data_handle(),
                      static_cast<size_t>(padded) * static_cast<size_t>(padded));
     // Spot-check the leading rows: unit norm and mutually orthogonal.
     const int64_t n_check = std::min<int64_t>(padded, 8);
@@ -167,11 +167,10 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   void verify_fht_kac_state(rotator<float> const& rot)
   {
     const int64_t n_bytes = expected_flip_bytes(rot.padded_dim);
-    ASSERT_EQ(rot.flip_bits.extent(0), n_bytes);
-    ASSERT_EQ(rot.rotation_matrix.extent(0), 0);
-    ASSERT_EQ(rot.rotation_matrix.extent(1), 0);
+    ASSERT_EQ(rot.flip_bits().extent(0), n_bytes);
+    ASSERT_TRUE(std::holds_alternative<rotator<float>::flip_bits_type>(rot.state));
 
-    auto h            = to_host(rot.flip_bits.data_handle(), static_cast<size_t>(n_bytes));
+    auto h            = to_host(rot.flip_bits().data_handle(), static_cast<size_t>(n_bytes));
     size_t n_set_bits = 0;
     for (auto byte : h) {
       for (int k = 0; k < 8; ++k) {
@@ -265,14 +264,14 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
                 1e-6f * std::fabs(pipe.encoder.const_scaling_factor) + 1e-20f);
     if (ps_.rotator_type == rotator_kind::matmul) {
       const size_t n = static_cast<size_t>(rot.padded_dim) * static_cast<size_t>(rot.padded_dim);
-      ASSERT_TRUE(devArrMatch(pipe.rotator.rotation_matrix.data_handle(),
-                              rot.rotation_matrix.data_handle(),
+      ASSERT_TRUE(devArrMatch(pipe.rotator.rotation_matrix().data_handle(),
+                              rot.rotation_matrix().data_handle(),
                               n,
                               cuvs::Compare<float>(),
                               stream_));
     } else {
-      ASSERT_TRUE(devArrMatch(pipe.rotator.flip_bits.data_handle(),
-                              rot.flip_bits.data_handle(),
+      ASSERT_TRUE(devArrMatch(pipe.rotator.flip_bits().data_handle(),
+                              rot.flip_bits().data_handle(),
                               static_cast<size_t>(expected_flip_bytes(rot.padded_dim)),
                               cuvs::Compare<uint8_t>(),
                               stream_));
@@ -804,7 +803,7 @@ TEST(RabitqQuantizationBasicTest, Dataset)
 
   const auto* codes_ptr   = codes.data_handle();
   const auto* factors_ptr = factors.data_handle();
-  const auto* flip_ptr    = q.rotator.flip_bits.data_handle();
+  const auto* flip_ptr    = q.rotator.flip_bits().data_handle();
   dataset_t ds{{std::move(codes), std::move(factors)}, std::move(q)};
 
   EXPECT_EQ(ds.n_rows(), kRows);
@@ -812,7 +811,7 @@ TEST(RabitqQuantizationBasicTest, Dataset)
   EXPECT_EQ(ds.data_const_view().codes.data_handle(), codes_ptr);
   EXPECT_EQ(ds.data_const_view().codes.extent(1), kPadded);
   EXPECT_EQ(ds.data_const_view().factors.data_handle(), factors_ptr);
-  EXPECT_EQ(ds.const_manifest_view().rotator.flip_bits.data_handle(), flip_ptr);
+  EXPECT_EQ(ds.const_manifest_view().rotator.flip_bits().data_handle(), flip_ptr);
   EXPECT_EQ(ds.const_manifest_view().encoder.padded_dim, kPadded);
 
   // A mutable view decays to the read-only one, the way an mdspan does.
@@ -820,7 +819,7 @@ TEST(RabitqQuantizationBasicTest, Dataset)
   EXPECT_EQ(view.n_rows(), kRows);
   EXPECT_EQ(view.dim(), kDim);
   EXPECT_EQ(view.data_view().factors.data_handle(), factors_ptr);
-  EXPECT_EQ(view.manifest_view().rotator.flip_bits.data_handle(), flip_ptr);
+  EXPECT_EQ(view.manifest_view().rotator.flip_bits().data_handle(), flip_ptr);
   raft::resource::sync_stream(handle);
 }
 

@@ -125,7 +125,7 @@ void check_factors(int64_t n_rows,
   constexpr int64_t kGemmRows         = 131072;
   constexpr int64_t kMinWorkspaceRows = 128;
 
-  const bool matmul       = rot.kind == rotator_kind::matmul;
+  const bool matmul       = rot.kind() == rotator_kind::matmul;
   const size_t row_floats = static_cast<size_t>(q.padded_dim);
   int64_t batch           = kGemmRows;
   if (!matmul || q.padded_dim <= 256) {
@@ -401,7 +401,7 @@ template <typename T>
 auto make_rotator(raft::resources const& res, params const& params, int64_t dim) -> rotator<T>
 {
   check_params(params);
-  return rotation::make_rotator(res, dim, params.rotator, params.seed);
+  return rotator<T>(res, dim, params.rotator, params.seed);
 }
 
 template CUVS_EXPORT auto make_rotator<float>(raft::resources const&, params const&, int64_t)
@@ -436,10 +436,7 @@ encoder make_encoder(raft::resources const& res, params const& params, int64_t d
 template <typename T>
 auto make_quantizer(raft::resources const& res, params const& params, int64_t dim) -> quantizer<T>
 {
-  quantizer<T> q{res};
-  q.rotator = make_rotator<T>(res, params, dim);
-  q.encoder = make_encoder(res, params, dim);
-  return q;
+  return {make_rotator<T>(res, params, dim), make_encoder(res, params, dim)};
 }
 
 template CUVS_EXPORT auto make_quantizer<float>(raft::resources const&, params const&, int64_t)

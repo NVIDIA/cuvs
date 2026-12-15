@@ -15,14 +15,17 @@
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_properties.hpp>
 #include <raft/linalg/gemm.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace cuvs::preprocessing::rotation::detail {
@@ -167,28 +170,25 @@ void rotate(raft::resources const& res,
             raft::device_matrix_view<float, int64_t, raft::row_major> out)
 {
   if (in.extent(0) == 0) { return; }
-  if (rot.kind == rotator_kind::fht_kac) {
-    rotate_fht_kac(raft::resource::get_cuda_stream(res).get(), rot.flip_bits, in, out);
+  if (rot.kind() == rotator_kind::fht_kac) {
+    rotate_fht_kac(raft::resource::get_cuda_stream(res).get(), rot.flip_bits(), in, out);
   } else {
-    rotate_matmul(res, rot.rotation_matrix, in, out);
+    rotate_matmul(res, rot.rotation_matrix(), in, out);
   }
 }
 
 void check_rotator(rotator_view<const float> rot)
 {
-  RAFT_EXPECTS(rot.kind == rotator_kind::matmul || rot.kind == rotator_kind::fht_kac,
-               "rotation: unsupported rotator kind");
-  RAFT_EXPECTS(rot.padded_dim > 0,
-               "rotation: rotator is not initialized (padded_dim == 0); use make_rotator()");
+  RAFT_EXPECTS(rot.padded_dim > 0, "rotation: padded rotation width must be positive");
   RAFT_EXPECTS(rot.padded_dim < 65536, "rotation: padded rotation width must be below 65536");
   RAFT_EXPECTS(rot.padded_dim % 32 == 0, "rotation: rotator.padded_dim must be a multiple of 32");
-  if (rot.kind == rotator_kind::matmul) {
-    RAFT_EXPECTS(rot.rotation_matrix.extent(0) == rot.padded_dim &&
-                   rot.rotation_matrix.extent(1) == rot.padded_dim,
-                 "rotation: rotator.rotation_matrix must be padded_dim x padded_dim");
+  if (rot.kind() == rotator_kind::matmul) {
+    RAFT_EXPECTS(rot.rotation_matrix().extent(0) == rot.padded_dim &&
+                   rot.rotation_matrix().extent(1) == rot.padded_dim,
+                 "rotation: rotator.rotation_matrix() must be padded_dim x padded_dim");
   } else {
-    RAFT_EXPECTS(rot.flip_bits.extent(0) == detail::flip_bytes(rot.padded_dim),
-                 "rotation: rotator.flip_bits must hold flip_bytes(padded_dim) bytes");
+    RAFT_EXPECTS(rot.flip_bits().extent(0) == detail::flip_bytes(rot.padded_dim),
+                 "rotation: rotator.flip_bits() must hold flip_bytes(padded_dim) bytes");
   }
 }
 
@@ -196,31 +196,87 @@ void check_rotator(rotator_view<const float> rot)
 
 namespace cuvs::preprocessing::rotation {
 
-auto make_rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed)
-  -> rotator<float>
+namespace {
+
+int64_t checked_padded_dim(int64_t dim)
 {
-  RAFT_EXPECTS(dim > 0 && dim <= std::numeric_limits<int>::max() - 31,
-               "rotation::make_rotator: dim must be positive");
+  RAFT_EXPECTS(dim > 0 && dim <= 65504,
+               "rotation: logical width must be positive and pad to below 65536");
+  return detail::padded_dim(dim);
+}
+
+bool fht_supported(raft::resources const& res, int64_t width)
+{
+  // Construction must support the cooperative path used for small batches,
+  // even when a larger batch could use a warp kernel with less shared memory.
+  const auto p = detail::derive_fht_kac(width);
+  const size_t shared_bytes =
+    p.trunc_dim == width
+      ? (detail::fht::coop_log_threads(p.log_dim) > 5 ? width * sizeof(float) : 0)
+      : (width + p.trunc_dim) * sizeof(float) + detail::flip_bytes(width);
+  auto const& prop = raft::resource::get_device_properties(res);
+  return shared_bytes <= std::max(prop.sharedMemPerBlock, prop.sharedMemPerBlockOptin);
+}
+
+rotator<float>::state_type make_state(raft::resources const& res,
+                                      int64_t width,
+                                      rotator_kind kind,
+                                      uint64_t seed)
+{
   RAFT_EXPECTS(kind == rotator_kind::matmul || kind == rotator_kind::fht_kac,
                "rotation: unsupported rotator kind");
-
-  rotator<float> rot{res};
-  rot.kind       = kind;
-  rot.padded_dim = detail::padded_dim(dim);
-  RAFT_EXPECTS(rot.padded_dim < 65536, "rotation: padded rotation width must be below 65536");
-
-  auto stream = raft::resource::get_cuda_stream(res);
-  if (rot.kind == rotator_kind::matmul) {
-    rot.rotation_matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(
-      res, rot.padded_dim, rot.padded_dim);
-    detail::init_state_matmul(res, seed, rot.rotation_matrix.view());
-  } else {
-    rot.flip_bits =
-      raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(rot.padded_dim));
-    detail::init_state_fht_kac(stream.get(), seed, rot.flip_bits.view());
+  if (kind == rotator_kind::matmul) {
+    auto matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(res, width, width);
+    detail::init_state_matmul(res, seed, matrix.view());
+    return matrix;
   }
-  return rot;
+  RAFT_EXPECTS(fht_supported(res, width),
+               "rotation: FHT shared-memory requirement exceeds the device limit");
+  auto flip = raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(width));
+  detail::init_state_fht_kac(raft::resource::get_cuda_stream(res).get(), seed, flip.view());
+  return flip;
 }
+
+}  // namespace
+
+template <typename T>
+rotator<T>::rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed)
+  : padded_dim(checked_padded_dim(dim)), state(make_state(res, padded_dim, kind, seed))
+{
+}
+
+template <typename T>
+rotator<T>::rotator(raft::resources const& res, int64_t dim, uint64_t seed)
+  : rotator(
+      res,
+      dim,
+      fht_supported(res, checked_padded_dim(dim)) ? rotator_kind::fht_kac : rotator_kind::matmul,
+      seed)
+{
+}
+
+template <typename T>
+rotator<T>::rotator(raft::resources const& res, state_type input_state)
+  : padded_dim(0), state(std::move(input_state))
+{
+  if (kind() == rotator_kind::matmul) {
+    padded_dim = rotation_matrix().extent(0);
+  } else {
+    const auto bytes = flip_bits().extent(0);
+    RAFT_EXPECTS(bytes > 0 && bytes <= 65504 / 2, "rotation: invalid flip-bit buffer length");
+    padded_dim = bytes * 2;
+  }
+  detail::check_rotator(view());
+  RAFT_EXPECTS(kind() != rotator_kind::fht_kac || fht_supported(res, padded_dim),
+               "rotation: FHT shared-memory requirement exceeds the device limit");
+}
+
+template CUVS_EXPORT rotator<float>::rotator(raft::resources const&,
+                                             int64_t,
+                                             rotator_kind,
+                                             uint64_t);
+template CUVS_EXPORT rotator<float>::rotator(raft::resources const&, int64_t, uint64_t);
+template CUVS_EXPORT rotator<float>::rotator(raft::resources const&, rotator<float>::state_type);
 
 void rotate(raft::resources const& res,
             rotator_view<const float> rotator,

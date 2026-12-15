@@ -321,7 +321,7 @@ extern "C" cuvsError_t cuvsRabitqRotatorMakeFromState(cuvsResources_t res,
     if (rotator == nullptr) { RAFT_FAIL("rotator is not allocated"); }
     auto res_ptr = reinterpret_cast<raft::resources*>(res);
     auto stream  = raft::resource::get_cuda_stream(*res_ptr);
-    auto ret     = std::make_unique<rabitq::rotator<float>>(*res_ptr);
+    std::unique_ptr<rabitq::rotator<float>> ret;
     switch (kind) {
       case CUVS_RABITQ_ROTATOR_KIND_MATMUL: {
         auto [src, ext] = _saved_state<float, raft::matrix_extent<int64_t>>(state);
@@ -329,11 +329,9 @@ extern "C" cuvsError_t cuvsRabitqRotatorMakeFromState(cuvsResources_t res,
         RAFT_EXPECTS(D > 0 && D % 32 == 0 && ext.extent(1) == D,
                      "matmul state must be a padded_dim x padded_dim matrix, padded_dim a "
                      "positive multiple of 32");
-        ret->kind            = rabitq::rotator_kind::matmul;
-        ret->padded_dim      = D;
-        ret->rotation_matrix =
-          raft::make_device_matrix<float, int64_t, raft::row_major>(*res_ptr, D, D);
-        raft::copy(ret->rotation_matrix.data_handle(), src, D * D, stream);
+        auto matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(*res_ptr, D, D);
+        raft::copy(matrix.data_handle(), src, D * D, stream);
+        ret = std::make_unique<rabitq::rotator<float>>(*res_ptr, std::move(matrix));
         break;
       }
       case CUVS_RABITQ_ROTATOR_KIND_FHT_KAC: {
@@ -343,10 +341,9 @@ extern "C" cuvsError_t cuvsRabitqRotatorMakeFromState(cuvsResources_t res,
         RAFT_EXPECTS(bytes > 0 && (2 * bytes) % 32 == 0,
                      "fht_kac state must hold 4 * padded_dim / 8 bytes, padded_dim a positive "
                      "multiple of 32");
-        ret->kind       = rabitq::rotator_kind::fht_kac;
-        ret->padded_dim = 2 * bytes;
-        ret->flip_bits  = raft::make_device_vector<uint8_t, int64_t>(*res_ptr, bytes);
-        raft::copy(ret->flip_bits.data_handle(), src, bytes, stream);
+        auto flip = raft::make_device_vector<uint8_t, int64_t>(*res_ptr, bytes);
+        raft::copy(flip.data_handle(), src, bytes, stream);
+        ret = std::make_unique<rabitq::rotator<float>>(*res_ptr, std::move(flip));
         break;
       }
       default: RAFT_FAIL("Unsupported rotator kind: %d", static_cast<int>(kind));
@@ -535,10 +532,10 @@ extern "C" cuvsError_t cuvsRabitqRotatorGetKind(cuvsRabitqRotator_t rotator,
 {
   return cuvs::core::translate_exceptions([=] {
     auto* r = _rotator_ptr(rotator);
-    switch (r->kind) {
+    switch (r->kind()) {
       case rabitq::rotator_kind::matmul: *kind = CUVS_RABITQ_ROTATOR_KIND_MATMUL; break;
       case rabitq::rotator_kind::fht_kac: *kind = CUVS_RABITQ_ROTATOR_KIND_FHT_KAC; break;
-      default: RAFT_FAIL("Unsupported rotator kind: %d", static_cast<int>(r->kind));
+      default: RAFT_FAIL("Unsupported rotator kind: %d", static_cast<int>(r->kind()));
     }
   });
 }
@@ -554,12 +551,12 @@ extern "C" cuvsError_t cuvsRabitqRotatorGetState(cuvsRabitqRotator_t rotator,
 {
   return cuvs::core::translate_exceptions([=] {
     auto* r = _rotator_ptr(rotator);
-    switch (r->kind) {
+    switch (r->kind()) {
       case rabitq::rotator_kind::matmul:
-        cuvs::core::to_dlpack(r->rotation_matrix.view(), state);
+        cuvs::core::to_dlpack(r->rotation_matrix().view(), state);
         break;
-      case rabitq::rotator_kind::fht_kac: cuvs::core::to_dlpack(r->flip_bits.view(), state); break;
-      default: RAFT_FAIL("Unsupported rotator kind: %d", static_cast<int>(r->kind));
+      case rabitq::rotator_kind::fht_kac: cuvs::core::to_dlpack(r->flip_bits().view(), state); break;
+      default: RAFT_FAIL("Unsupported rotator kind: %d", static_cast<int>(r->kind()));
     }
   });
 }
