@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <variant>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
@@ -64,10 +65,15 @@ struct assignment_access {
   }
 
   template <typename IdxT>
-  static void set(index<IdxT>& idx, const std::optional<ivf_assignment_params>& params)
+  static void set(index<IdxT>& idx,
+                  const std::optional<std::variant<ivf_assignment_params>>& params)
   {
     idx.assignment_ =
-      params ? std::make_shared<assignment_state>(*params) : std::shared_ptr<assignment_state>();
+      params
+        ? std::visit(
+            [](const ivf_assignment_params& p) { return std::make_shared<assignment_state>(p); },
+            *params)
+        : std::shared_ptr<assignment_state>();
   }
 };
 

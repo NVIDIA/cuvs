@@ -161,8 +161,11 @@ struct index_params : cuvs::neighbors::index_params {
    * its nearest. It needs a dimension divisible by 4, and it only pays off with many clusters;
    * with few clusters the exhaustive scan is faster. `build` throws if the dimension or the metric
    * is not supported.
+   *
+   * The alternatives of the variant are the assignment strategies IVF-PQ supports; there is one
+   * for now.
    */
-  std::optional<ivf_assignment_params> assignment = std::nullopt;
+  std::optional<std::variant<ivf_assignment_params>> assignment = std::nullopt;
 
   /**
    * Creates index_params based on shape of the input dataset.

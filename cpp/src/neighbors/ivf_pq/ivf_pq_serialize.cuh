@@ -23,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <variant>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
@@ -30,6 +31,11 @@ namespace cuvs::neighbors::ivf_pq::detail {
 // Version 4 adds codes_layout field
 // Version 5 adds the approximate assignment setting (index_params::assignment)
 constexpr int kSerializationVersion = 5;
+
+// Kinds of approximate assignment in a serialized index. These numbers are part of the file format:
+// never renumber them, only add new ones.
+constexpr std::uint8_t kAssignmentKindNone = 0;
+constexpr std::uint8_t kAssignmentKindIvf  = 1;
 
 /**
  * Write the index to an output stream
@@ -63,7 +69,8 @@ void serialize(raft::resources const& handle_, Output& os, const index<IdxT>& in
   raft::serialize_scalar(handle_, os, index.n_lists());
   {
     const auto& state = assignment_access::get(index);
-    raft::serialize_scalar(handle_, os, static_cast<bool>(state));
+    // The kind is a stable number, not the position in the variant of index_params::assignment.
+    raft::serialize_scalar(handle_, os, state ? kAssignmentKindIvf : kAssignmentKindNone);
     if (state) {
       raft::serialize_scalar(handle_, os, state->params.n_lists);
       raft::serialize_scalar(handle_, os, state->params.n_probes);
@@ -152,12 +159,19 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   auto codebook_kind = raft::deserialize_scalar<cuvs::neighbors::ivf_pq::codebook_gen>(handle_, is);
   auto codes_layout  = raft::deserialize_scalar<cuvs::neighbors::ivf_pq::list_layout>(handle_, is);
   auto n_lists       = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-  std::optional<ivf_assignment_params> assignment;
-  if (ver >= 5 && raft::deserialize_scalar<bool>(handle_, is)) {
-    assignment.emplace();
-    assignment->n_lists        = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-    assignment->n_probes       = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-    assignment->kmeans_n_iters = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+  std::optional<std::variant<ivf_assignment_params>> assignment;
+  if (ver >= 5) {
+    auto kind = raft::deserialize_scalar<std::uint8_t>(handle_, is);
+    RAFT_EXPECTS(kind == kAssignmentKindNone || kind == kAssignmentKindIvf,
+                 "Unknown approximate assignment kind %u in the serialized index",
+                 static_cast<unsigned>(kind));
+    if (kind == kAssignmentKindIvf) {
+      ivf_assignment_params ivf;
+      ivf.n_lists        = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      ivf.n_probes       = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      ivf.kmeans_n_iters = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      assignment         = ivf;
+    }
   }
 
   RAFT_LOG_DEBUG("n_rows %zu, dim %d, pq_dim %d, pq_bits %d, n_lists %d",

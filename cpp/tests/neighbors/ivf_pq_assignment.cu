@@ -24,6 +24,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_pq {
@@ -277,13 +278,13 @@ TEST_F(IvfPqAssignmentBuild, DimensionNotDivisibleByFourThrows)
 // index it made for the trainset.
 TEST_F(IvfPqAssignmentBuild, DatasetListsFollowTheOptIn)
 {
-  auto data                   = make_dataset(64);
-  auto data_view              = raft::make_const_mdspan(data.view());
-  auto params                 = make_params(DistanceType::L2Expanded);
-  params.assignment           = ivf_assignment_params{};
-  params.assignment->n_probes = 1;
-  auto idx                    = build(res_, params, data_view);
-  auto agree                  = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
+  auto data         = make_dataset(64);
+  auto data_view    = raft::make_const_mdspan(data.view());
+  auto params       = make_params(DistanceType::L2Expanded);
+  params.assignment = ivf_assignment_params{};
+  std::get<ivf_assignment_params>(*params.assignment).n_probes = 1;
+  auto idx                                                     = build(res_, params, data_view);
+  auto agree = agreement(list_labels(idx), exhaustive_labels(idx, data_view));
   EXPECT_LT(agree, 0.999);
   EXPECT_GT(agree, 0.1);
 }
@@ -303,7 +304,8 @@ class IvfPqAssignmentSerialize : public IvfPqAssignment {
 
   // Builds an index on the data, round-trips it, and returns how well the labels that transform
   // gives for the data with the loaded index agree with the exhaustive assignment.
-  auto loaded_agreement(const std::optional<ivf_assignment_params>& assignment) -> double
+  auto loaded_agreement(const std::optional<std::variant<ivf_assignment_params>>& assignment)
+    -> double
   {
     auto data         = make_dataset(64);
     auto data_view    = raft::make_const_mdspan(data.view());
@@ -352,9 +354,9 @@ TEST_F(IvfPqAssignmentBuild, FromComponentsFollowsTheOptIn)
   params.add_data_on_build = false;
   auto trained             = build(res_, params, data_view);
 
-  params.assignment           = ivf_assignment_params{};
-  params.assignment->n_probes = 1;
-  auto idx                    = build(res_,
+  params.assignment                                            = ivf_assignment_params{};
+  std::get<ivf_assignment_params>(*params.assignment).n_probes = 1;
+  auto idx                                                     = build(res_,
                    params,
                    trained.dim(),
                    trained.pq_centers(),

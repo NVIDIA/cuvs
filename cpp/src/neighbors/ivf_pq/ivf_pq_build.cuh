@@ -1382,10 +1382,11 @@ auto build(raft::resources const& handle,
     auto labels_view =
       raft::make_device_vector_view<uint32_t, internal_extents_t>(labels.data(), n_rows_train);
     if (params.assignment) {
+      const auto& ivf_assignment = std::get<ivf_assignment_params>(*params.assignment);
       centers_index.emplace(build_centers_index(
-        handle, *params.assignment, centers_const_view, coarse_clustering_metric(impl->metric())));
+        handle, ivf_assignment, centers_const_view, coarse_clustering_metric(impl->metric())));
       cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
-      assign_params.n_probes = params.assignment->n_probes;
+      assign_params.n_probes = ivf_assignment.n_probes;
       cuvs::neighbors::ivf_flat::detail::assign_dataset(handle,
                                                         *centers_index,
                                                         assign_params,
