@@ -218,30 +218,25 @@ bool fht_supported(raft::resources const& res, int64_t width)
   return shared_bytes <= std::max(prop.sharedMemPerBlock, prop.sharedMemPerBlockOptin);
 }
 
-rotator<float>::state_type make_state(raft::resources const& res,
-                                      int64_t width,
-                                      rotator_kind kind,
-                                      uint64_t seed)
-{
-  RAFT_EXPECTS(kind == rotator_kind::matmul || kind == rotator_kind::fht_kac,
-               "rotation: unsupported rotator kind");
-  if (kind == rotator_kind::matmul) {
-    auto matrix = raft::make_device_matrix<float, int64_t, raft::row_major>(res, width, width);
-    detail::init_state_matmul(res, seed, matrix.view());
-    return matrix;
-  }
-  RAFT_EXPECTS(fht_supported(res, width),
-               "rotation: FHT shared-memory requirement exceeds the device limit");
-  auto flip = raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(width));
-  detail::init_state_fht_kac(raft::resource::get_cuda_stream(res).get(), seed, flip.view());
-  return flip;
-}
-
 }  // namespace
 
 template <typename T>
 rotator<T>::rotator(raft::resources const& res, int64_t dim, rotator_kind kind, uint64_t seed)
-  : padded_dim(checked_padded_dim(dim)), state(make_state(res, padded_dim, kind, seed))
+  : padded_dim(checked_padded_dim(dim)), state([&]() -> state_type {
+      RAFT_EXPECTS(kind == rotator_kind::matmul || kind == rotator_kind::fht_kac,
+                   "rotation: unsupported rotator kind");
+      if (kind == rotator_kind::matmul) {
+        auto matrix =
+          raft::make_device_matrix<T, int64_t, raft::row_major>(res, padded_dim, padded_dim);
+        detail::init_state_matmul(res, seed, matrix.view());
+        return matrix;
+      }
+      RAFT_EXPECTS(fht_supported(res, padded_dim),
+                   "rotation: FHT shared-memory requirement exceeds the device limit");
+      auto flip = raft::make_device_vector<uint8_t, int64_t>(res, detail::flip_bytes(padded_dim));
+      detail::init_state_fht_kac(raft::resource::get_cuda_stream(res).get(), seed, flip.view());
+      return flip;
+    }())
 {
 }
 
