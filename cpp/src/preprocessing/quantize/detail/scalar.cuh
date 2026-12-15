@@ -267,7 +267,6 @@ bool bounds_fit_float(raft::resources const& res,
                       raft::device_vector_view<const double, int64_t> lows,
                       Upper upper)
 {
-  if (raft::resource::get_dry_run_flag(res)) { return true; }
   auto const too_wide = max_over_dimensions(res, lows, 0, [upper] __device__(double lo, int64_t j) {
     double hi;
     if constexpr (std::is_same_v<Upper, double>) {
@@ -278,7 +277,8 @@ bool bounds_fit_float(raft::resources const& res,
     constexpr auto limit = cuda::std::numeric_limits<float>::max();
     return static_cast<int>(cuda::std::fabs(lo) > limit || cuda::std::fabs(hi) > limit);
   });
-  return too_wide == 0;
+  // Dry runs count the reduction's workspace but can't read its result. Budget for FP64.
+  return !raft::resource::get_dry_run_flag(res) && too_wide == 0;
 }
 
 template <typename T>

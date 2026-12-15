@@ -832,7 +832,13 @@ TEST(PerDimensionRangeTest, BoundsWiderThanFloat)
     auto const reference = copyToHost(res, expected.data_handle(), 4);
     // Zero lies in the middle of the range, on a rounding tie up to the rounding of the scale.
     EXPECT_TRUE(reference[0] == -1 || reference[0] == 0) << int(reference[0]);
-    transform(res, owner.view(), raft::make_const_mdspan(floats.view()), codes.view());
+    // These bounds force FP64, so the dry run should match the actual peak.
+    execute_with_dry_run_check(
+      res,
+      [&](raft::resources const& h) {
+        transform(h, owner.view(), raft::make_const_mdspan(floats.view()), codes.view());
+      },
+      alloc_behavior::ARGUMENT_DRIVEN);
     expectDeviceValues(res, codes.data_handle(), reference);
     transform(
       res, owner.view(), raft::make_const_mdspan(floats.view()), codes.view(), errors.view());
@@ -1329,7 +1335,8 @@ void testHostBuildWorkspace(float quantile, bool prefetch = false)
       EXPECT_EQ(encoded.const_manifest_view().max_error, 0.f);
     }
   };
-  execute_with_dry_run_check(res, action, alloc_behavior::ARGUMENT_DRIVEN);
+  // The dry run budgets for FP64, but the trained bounds here fit FP32.
+  execute_with_dry_run_check(res, action, alloc_behavior::DATA_DRIVEN);
   raft::memory_stats_resources stats(res);
   action(stats);
   auto peak = stats.get_bytes_peak();
