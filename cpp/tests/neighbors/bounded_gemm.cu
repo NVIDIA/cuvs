@@ -244,6 +244,87 @@ class BoundedGemmTest : public ::testing::TestWithParam<BoundedGemmInputs> {
     ASSERT_TRUE(std::all_of(elements.begin(), elements.end(), [](uint8_t e) { return e == 1; }));
   }
 
+  // The public API that appends to buffers, with each query's k-th smallest distance as its
+  // radius: into buffers with room to spare, then into ones too small.
+  void run_epsilon_neighborhood_into(bool with_norms)
+  {
+    auto const p = GetParam();
+    auto stream  = raft::resource::get_cuda_stream(handle_);
+    make_data();
+    auto const expected   = expected_pairs(kth_distances_);
+    auto const n_expected = static_cast<int64_t>(expected.size());
+
+    auto x = to_device(query_codes_, p.n_queries, p.dim);
+    auto y = to_device(dataset_codes_, p.n_rows, p.dim);
+    if (!detail::is_bounded_gemm_tile_available(y.data_handle(), x.data_handle(), int64_t{16})) {
+      GTEST_SKIP() << "cuTile bounded GEMM is unavailable on this device";
+    }
+    std::vector<float> host_radii(p.n_queries);
+    std::transform(
+      kth_distances_.begin(), kth_distances_.end(), host_radii.begin(), [](int64_t limit) {
+        return static_cast<float>(to_distance(limit));
+      });
+    auto radii = raft::make_device_vector<float, int64_t>(handle_, p.n_queries);
+    raft::update_device(radii.data_handle(), host_radii.data(), host_radii.size(), stream);
+    auto squared_norms = [&](const std::vector<int8_t>& codes, int64_t n) {
+      std::vector<int64_t> norms(n, 0);
+      for (int64_t i = 0; i < n; ++i) {
+        for (int64_t j = 0; j < p.dim; ++j) {
+          norms[i] += int64_t{codes[i * p.dim + j]} * codes[i * p.dim + j];
+        }
+      }
+      return to_device(norms);
+    };
+    auto x_norms = squared_norms(query_codes_, p.n_queries);
+    auto y_norms = squared_norms(dataset_codes_, p.n_rows);
+
+    // Three slots are taken before the search, which must leave them as they are.
+    int64_t const held = 3;
+    for (int64_t capacity : {held + n_expected + 7, held + n_expected / 2}) {
+      std::vector<int64_t> host_rows(capacity, -1), host_cols(capacity, -1);
+      auto rows  = raft::make_device_vector<int64_t, int64_t>(handle_, capacity);
+      auto cols  = raft::make_device_vector<int64_t, int64_t>(handle_, capacity);
+      auto count = raft::make_device_scalar<int64_t>(handle_, held);
+      raft::update_device(rows.data_handle(), host_rows.data(), capacity, stream);
+      raft::update_device(cols.data_handle(), host_cols.data(), capacity, stream);
+      if (with_norms) {
+        epsilon_neighborhood::compute(handle_,
+                                      raft::make_const_mdspan(x.view()),
+                                      raft::make_const_mdspan(y.view()),
+                                      rows.view(),
+                                      cols.view(),
+                                      count.view(),
+                                      raft::make_const_mdspan(radii.view()),
+                                      raft::make_const_mdspan(x_norms.view()),
+                                      raft::make_const_mdspan(y_norms.view()));
+      } else {
+        epsilon_neighborhood::compute(handle_,
+                                      raft::make_const_mdspan(x.view()),
+                                      raft::make_const_mdspan(y.view()),
+                                      rows.view(),
+                                      cols.view(),
+                                      count.view(),
+                                      raft::make_const_mdspan(radii.view()));
+      }
+      int64_t host_count = 0;
+      raft::update_host(&host_count, count.data_handle(), 1, stream);
+      raft::update_host(host_rows.data(), rows.data_handle(), capacity, stream);
+      raft::update_host(host_cols.data(), cols.data_handle(), capacity, stream);
+      raft::resource::sync_stream(handle_, stream);
+
+      ASSERT_EQ(host_count, held + n_expected);
+      for (int64_t s = 0; s < capacity; ++s) {
+        if (s < held || s >= held + n_expected) {
+          ASSERT_EQ(host_rows[s], -1);
+          ASSERT_EQ(host_cols[s], -1);
+        } else {
+          // The search is one batch, so its pairs come ordered as the expected ones are.
+          ASSERT_EQ(host_rows[s] * p.n_rows + host_cols[s], expected[s - held]);
+        }
+      }
+    }
+  }
+
   raft::resources handle_;
   std::vector<int8_t> dataset_codes_, query_codes_;
   std::vector<int64_t> distances_, kth_distances_;
@@ -277,6 +358,14 @@ INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
 using SparseEpsilonNeighborhoodTestInt8 = BoundedGemmTest<int8_t>;
 TEST_P(SparseEpsilonNeighborhoodTestInt8, Neighbors) { this->run_epsilon_neighborhood(false); }
 TEST_P(SparseEpsilonNeighborhoodTestInt8, NeighborsPerRow) { this->run_epsilon_neighborhood(true); }
+TEST_P(SparseEpsilonNeighborhoodTestInt8, AppendedNeighbors)
+{
+  this->run_epsilon_neighborhood_into(false);
+}
+TEST_P(SparseEpsilonNeighborhoodTestInt8, AppendedNeighborsWithNorms)
+{
+  this->run_epsilon_neighborhood_into(true);
+}
 INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
                          SparseEpsilonNeighborhoodTestInt8,
                          ::testing::ValuesIn(epsilon_neighborhood_inputs));
@@ -284,6 +373,14 @@ INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
 using SparseEpsilonNeighborhoodTestHalf = BoundedGemmTest<half>;
 TEST_P(SparseEpsilonNeighborhoodTestHalf, Neighbors) { this->run_epsilon_neighborhood(false); }
 TEST_P(SparseEpsilonNeighborhoodTestHalf, NeighborsPerRow) { this->run_epsilon_neighborhood(true); }
+TEST_P(SparseEpsilonNeighborhoodTestHalf, AppendedNeighbors)
+{
+  this->run_epsilon_neighborhood_into(false);
+}
+TEST_P(SparseEpsilonNeighborhoodTestHalf, AppendedNeighborsWithNorms)
+{
+  this->run_epsilon_neighborhood_into(true);
+}
 INSTANTIATE_TEST_SUITE_P(BoundedGemmTest,
                          SparseEpsilonNeighborhoodTestHalf,
                          ::testing::ValuesIn(epsilon_neighborhood_inputs));

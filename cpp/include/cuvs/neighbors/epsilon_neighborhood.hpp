@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace CUVS_EXPORT cuvs {
 namespace neighbors {
@@ -202,6 +203,88 @@ int64_t compute(raft::resources const& handle,
                 raft::device_vector_view<const float, int64_t> eps,
                 cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded,
                 int64_t max_neighbors               = std::numeric_limits<int64_t>::max());
+
+/**
+ * @brief Appends the epsilon neighborhood of int8 vectors to buffers the caller owns.
+ *
+ * Every pair (i, j) with row j of `y` within squared L2 distance `eps[i]` of row i of `x` is
+ * appended as `rows[s] = i`, `cols[s] = j`, from slot `n_neighbors` on, and `n_neighbors` is raised
+ * by the number of pairs found. A call appends its pairs in the same order every time: by i and
+ * then by j when the search runs as one batch. Slots past the end of the buffers are not written,
+ * so `n_neighbors` can end above their size: the caller then knows how many pairs there were, and
+ * can search again with larger buffers after setting `n_neighbors` back to its value before the
+ * call.
+ *
+ * Nothing here waits for the GPU, so many searches can be queued one after another on a stream
+ * before `n_neighbors` is read. Distances between int8 vectors are computed exactly. Requires a
+ * cuVS build with cuTile support and a GPU it has kernels for; it throws otherwise.
+ *
+ * @code{.cpp}
+ *  auto rows = raft::make_device_vector<int64_t, int64_t>(handle, capacity);
+ *  auto cols = raft::make_device_vector<int64_t, int64_t>(handle, capacity);
+ *  auto n_neighbors = raft::make_device_scalar<int64_t>(handle, 0);
+ *  epsilon_neighborhood::compute(handle, x.view(), y.view(), rows.view(), cols.view(),
+ *                                n_neighbors.view(), eps.view());
+ * @endcode
+ *
+ * @param[in]    handle raft handle to manage library resources
+ * @param[in]    x      first matrix [row-major] [on device] [dim = m x k]
+ * @param[in]    y      second matrix [row-major] [on device] [dim = n x k]
+ * @param[out]   rows   row of `x` of each neighbor pair [on device]
+ * @param[out]   cols   row of `y` of each neighbor pair [on device] [same size as rows]
+ * @param[inout] n_neighbors number of pairs in `rows` and `cols` [on device]
+ * @param[in]    eps    epsilon neighborhood radius of each row of `x`, as a squared L2 distance
+ *                      [on device] [len = m]. A negative or NaN radius keeps nothing.
+ * @param[in]    x_norms squared L2 norms of the rows of `x` [on device] [len = m]; computed here
+ *                      when not given
+ * @param[in]    y_norms squared L2 norms of the rows of `y` [on device] [len = n]; computed here
+ *                      when not given
+ * @param[in]    metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
+ *                      supported.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const int8_t, int64_t, raft::row_major> y,
+             raft::device_vector_view<int64_t, int64_t> rows,
+             raft::device_vector_view<int64_t, int64_t> cols,
+             raft::device_scalar_view<int64_t> n_neighbors,
+             raft::device_vector_view<const float, int64_t> eps,
+             std::optional<raft::device_vector_view<const int32_t, int64_t>> x_norms = std::nullopt,
+             std::optional<raft::device_vector_view<const int32_t, int64_t>> y_norms = std::nullopt,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
+
+/**
+ * @brief Appends the epsilon neighborhood of half-precision vectors to buffers the caller owns.
+ *
+ * As the int8 overload that appends to buffers, except that distances are computed in single
+ * precision as `|x|^2 + |y|^2 - 2 <x, y>`, with the rounding described for the half-precision
+ * overload above, and the norms are single precision.
+ *
+ * @param[in]    handle raft handle to manage library resources
+ * @param[in]    x      first matrix [row-major] [on device] [dim = m x k]
+ * @param[in]    y      second matrix [row-major] [on device] [dim = n x k]
+ * @param[out]   rows   row of `x` of each neighbor pair [on device]
+ * @param[out]   cols   row of `y` of each neighbor pair [on device] [same size as rows]
+ * @param[inout] n_neighbors number of pairs in `rows` and `cols` [on device]
+ * @param[in]    eps    epsilon neighborhood radius of each row of `x`, as a squared L2 distance
+ *                      [on device] [len = m]. A NaN radius keeps nothing.
+ * @param[in]    x_norms squared L2 norms of the rows of `x` [on device] [len = m]; computed here
+ *                      when not given
+ * @param[in]    y_norms squared L2 norms of the rows of `y` [on device] [len = n]; computed here
+ *                      when not given
+ * @param[in]    metric distance metric to use. Only squared L2 (L2Expanded or L2Unexpanded) is
+ *                      supported.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const half, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const half, int64_t, raft::row_major> y,
+             raft::device_vector_view<int64_t, int64_t> rows,
+             raft::device_vector_view<int64_t, int64_t> cols,
+             raft::device_scalar_view<int64_t> n_neighbors,
+             raft::device_vector_view<const float, int64_t> eps,
+             std::optional<raft::device_vector_view<const float, int64_t>> x_norms = std::nullopt,
+             std::optional<raft::device_vector_view<const float, int64_t>> y_norms = std::nullopt,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
 
 /** @} */  // end group epsilon_neighborhood_cpp_l2
 
