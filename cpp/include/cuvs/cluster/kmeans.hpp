@@ -1122,6 +1122,133 @@ void predict(raft::resources const& handle,
  *   using namespace  cuvs::cluster;
  *   ...
  *   raft::resources handle;
+ *   cuvs::cluster::kmeans::params params;
+ *   int n_samples = 10000, n_features = 15;
+ *   auto X = raft::make_device_matrix<half, int>(handle, n_samples, n_features);
+ *   ...
+ *   float inertia;
+ *   int n_iter;
+ *   auto centroids =
+ *     raft::make_device_matrix<float, int>(handle, params.n_clusters, n_features);
+ *
+ *   kmeans::fit(handle,
+ *               params,
+ *               raft::make_const_mdspan(X.view()),
+ *               std::nullopt,
+ *               centroids.view(),
+ *               raft::make_host_scalar_view(&inertia),
+ *               raft::make_host_scalar_view(&n_iter));
+ *   ...
+ *   auto labels = raft::make_device_vector<int, int>(handle, n_samples);
+ *
+ *   kmeans::predict(handle,
+ *                   params,
+ *                   raft::make_const_mdspan(X.view()),
+ *                   std::nullopt,
+ *                   raft::make_const_mdspan(centroids.view()),
+ *                   labels.view(),
+ *                   false,
+ *                   raft::make_host_scalar_view(&inertia));
+ * @endcode
+ *
+ * @param[in]     handle           The raft handle.
+ * @param[in]     params           Parameters for KMeans model.
+ * @param[in]     X                New FP16 data to predict.
+ *                                 [dim = n_samples x n_features]
+ * @param[in]     sample_weight    Optional FP32 weights for each observation in X.
+ *                                 [len = n_samples]
+ * @param[in]     centroids        FP32 cluster centroids. The data must be in
+ *                                 row-major format.
+ *                                 [dim = n_clusters x n_features]
+ * @param[out]    labels           Index of the cluster each sample in X
+ *                                 belongs to.
+ *                                 [len = n_samples]
+ * @param[in]     normalize_weight True if the weights should be normalized
+ * @param[out]    inertia          Sum of squared distances of samples to
+ *                                 their closest cluster center.
+ */
+void predict(raft::resources const& handle,
+             const kmeans::params& params,
+             raft::device_matrix_view<const half, int> X,
+             std::optional<raft::device_vector_view<const float, int>> sample_weight,
+             raft::device_matrix_view<const float, int> centroids,
+             raft::device_vector_view<int, int> labels,
+             bool normalize_weight,
+             raft::host_scalar_view<float> inertia);
+
+/**
+ * @brief Predict the closest cluster each sample in X belongs to.
+ *
+ * @code{.cpp}
+ *   #include <raft/core/resources.hpp>
+ *   #include <cuvs/cluster/kmeans.hpp>
+ *   using namespace  cuvs::cluster;
+ *   ...
+ *   raft::resources handle;
+ *   cuvs::cluster::kmeans::params params;
+ *   int64_t n_samples = 10000, n_features = 15;
+ *   auto X = raft::make_device_matrix<half, int64_t>(handle, n_samples, n_features);
+ *   ...
+ *   float inertia;
+ *   int64_t n_iter;
+ *   auto centroids =
+ *     raft::make_device_matrix<float, int64_t>(handle, params.n_clusters, n_features);
+ *
+ *   kmeans::fit(handle,
+ *               params,
+ *               raft::make_const_mdspan(X.view()),
+ *               std::nullopt,
+ *               centroids.view(),
+ *               raft::make_host_scalar_view(&inertia),
+ *               raft::make_host_scalar_view(&n_iter));
+ *   ...
+ *   auto labels = raft::make_device_vector<int, int64_t>(handle, n_samples);
+ *
+ *   kmeans::predict(handle,
+ *                   params,
+ *                   raft::make_const_mdspan(X.view()),
+ *                   std::nullopt,
+ *                   raft::make_const_mdspan(centroids.view()),
+ *                   labels.view(),
+ *                   false,
+ *                   raft::make_host_scalar_view(&inertia));
+ * @endcode
+ *
+ * @param[in]     handle           The raft handle.
+ * @param[in]     params           Parameters for KMeans model.
+ * @param[in]     X                New FP16 data to predict.
+ *                                 [dim = n_samples x n_features]
+ * @param[in]     sample_weight    Optional FP32 weights for each observation in X.
+ *                                 [len = n_samples]
+ * @param[in]     centroids        FP32 cluster centroids. The data must be in
+ *                                 row-major format.
+ *                                 [dim = n_clusters x n_features]
+ * @param[out]    labels           Index of the cluster each sample in X
+ *                                 belongs to. Cluster ids fit `int`, since
+ *                                 `params.n_clusters` is an `int`.
+ *                                 [len = n_samples]
+ * @param[in]     normalize_weight True if the weights should be normalized
+ * @param[out]    inertia          Sum of squared distances of samples to
+ *                                 their closest cluster center.
+ */
+void predict(raft::resources const& handle,
+             const kmeans::params& params,
+             raft::device_matrix_view<const half, int64_t> X,
+             std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+             raft::device_matrix_view<const float, int64_t> centroids,
+             raft::device_vector_view<int, int64_t> labels,
+             bool normalize_weight,
+             raft::host_scalar_view<float> inertia);
+
+/**
+ * @brief Predict the closest cluster each sample in X belongs to.
+ *
+ * @code{.cpp}
+ *   #include <raft/core/resources.hpp>
+ *   #include <cuvs/cluster/kmeans.hpp>
+ *   using namespace  cuvs::cluster;
+ *   ...
+ *   raft::resources handle;
  *   cuvs::cluster::kmeans::balanced_params params;
  *   int64_t n_features = 15, n_clusters = 8;
  *   auto centroids = raft::make_device_matrix<float, int64_t>(handle, n_clusters, n_features);
@@ -1789,6 +1916,27 @@ void cluster_cost(
  * @param[in]  X              Training instances to cluster. The data must
  *                            be in row-major format.
  *                            [dim = n_samples x n_features]
+ * @param[in]  centroids      FP32 cluster centroids. The data must be in
+ *                            row-major format.
+ *                            [dim = n_clusters x n_features]
+ * @param[out] cost           Resulting cluster cost
+ * @param[in]  sample_weight  Optional per-sample FP32 weights.
+ *                            [len = n_samples]
+ */
+void cluster_cost(
+  const raft::resources& handle,
+  raft::device_matrix_view<const half, int> X,
+  raft::device_matrix_view<const float, int> centroids,
+  raft::host_scalar_view<float> cost,
+  std::optional<raft::device_vector_view<const float, int>> sample_weight = std::nullopt);
+
+/**
+ * @brief Compute (optionally weighted) cluster cost
+ *
+ * @param[in]  handle         The raft handle
+ * @param[in]  X              Training instances to cluster. The data must
+ *                            be in row-major format.
+ *                            [dim = n_samples x n_features]
  * @param[in]  centroids      Cluster centroids. The data must be in
  *                            row-major format.
  *                            [dim = n_clusters x n_features]
@@ -1823,6 +1971,27 @@ void cluster_cost(
   raft::device_matrix_view<const double, int64_t> centroids,
   raft::host_scalar_view<double> cost,
   std::optional<raft::device_vector_view<const double, int64_t>> sample_weight = std::nullopt);
+
+/**
+ * @brief Compute (optionally weighted) cluster cost
+ *
+ * @param[in]  handle         The raft handle
+ * @param[in]  X              Training instances to cluster. The data must
+ *                            be in row-major format.
+ *                            [dim = n_samples x n_features]
+ * @param[in]  centroids      FP32 cluster centroids. The data must be in
+ *                            row-major format.
+ *                            [dim = n_clusters x n_features]
+ * @param[out] cost           Resulting cluster cost
+ * @param[in]  sample_weight  Optional per-sample FP32 weights.
+ *                            [len = n_samples]
+ */
+void cluster_cost(
+  const raft::resources& handle,
+  raft::device_matrix_view<const half, int64_t> X,
+  raft::device_matrix_view<const float, int64_t> centroids,
+  raft::host_scalar_view<float> cost,
+  std::optional<raft::device_vector_view<const float, int64_t>> sample_weight = std::nullopt);
 /**
  * @}
  */
