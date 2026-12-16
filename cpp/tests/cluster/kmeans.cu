@@ -14,6 +14,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/random/rng.cuh>
 #include <raft/stats/adjusted_rand_index.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace cuvs {
@@ -895,5 +897,76 @@ TEST_P(KmeansBatchLoaderTest, CyclicFourPasses)
 INSTANTIATE_TEST_CASE_P(WithAndWithoutPrefetch,
                         KmeansBatchLoaderTest,
                         ::testing::Values(false, true));
+
+class KmeansAutoPadDryRun : public ::testing::TestWithParam<std::pair<int, bool>> {};
+
+TEST_P(KmeansAutoPadDryRun, FitAndPredict)
+{
+  const auto [n_features, pad] = GetParam();
+  constexpr int n_samples      = 250000;  // large enough for predict to pad as well
+  constexpr int n_clusters     = 40;
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto X      = raft::make_device_matrix<float, int>(handle, n_samples, n_features);
+  raft::random::RngState rng(42ULL);
+  raft::random::uniform(handle, rng, X.data_handle(), X.size(), -1.0f, 1.0f);
+  auto init      = raft::make_device_matrix<float, int>(handle, n_clusters, n_features);
+  auto centroids = raft::make_device_matrix<float, int>(handle, n_clusters, n_features);
+  auto labels    = raft::make_device_vector<int, int>(handle, n_samples);
+  raft::copy(init.data_handle(), X.data_handle(), init.size(), stream);
+
+  cuvs::cluster::kmeans::params params;
+  params.n_clusters        = n_clusters;
+  params.init              = cuvs::cluster::kmeans::params::InitMethod::Array;
+  params.max_iter          = 3;
+  params.tol               = 1e-30;
+  params.auto_pad_features = pad;
+
+  auto fit = [&](raft::resources const& res) {
+    float inertia = 0;
+    int n_iter    = 0;
+    raft::copy(centroids.data_handle(),
+               init.data_handle(),
+               init.size(),
+               raft::resource::get_cuda_stream(res));
+    cuvs::cluster::kmeans::fit(res,
+                               params,
+                               raft::make_const_mdspan(X.view()),
+                               std::nullopt,
+                               centroids.view(),
+                               raft::make_host_scalar_view(&inertia),
+                               raft::make_host_scalar_view(&n_iter));
+  };
+  auto predict = [&](raft::resources const& res) {
+    float inertia = 0;
+    cuvs::cluster::kmeans::predict(res,
+                                   params,
+                                   raft::make_const_mdspan(X.view()),
+                                   std::nullopt,
+                                   raft::make_const_mdspan(init.view()),
+                                   labels.view(),
+                                   false,
+                                   raft::make_host_scalar_view(&inertia));
+  };
+  cuvs::execute_with_dry_run_check(handle, fit, alloc_behavior::ARGUMENT_DRIVEN);
+  cuvs::execute_with_dry_run_check(handle, predict, alloc_behavior::ARGUMENT_DRIVEN);
+
+  // With padding the dry run must see the padded copy of X in the large workspace (the FP32 gate
+  // pads K <= 128 at any cluster count; K = 157 with 40 clusters stays unpadded).
+  if (pad && n_features % 4 != 0 && n_features <= 128) {
+    const std::size_t padded_x =
+      sizeof(float) * static_cast<std::size_t>(n_samples) * ((n_features + 3) / 4 * 4);
+    EXPECT_GE(raft::util::dry_run_execute(handle, fit).device_large_workspace, padded_x);
+    EXPECT_GE(raft::util::dry_run_execute(handle, predict).device_large_workspace, padded_x);
+  }
+}
+
+// (n_features, auto_pad_features): unaligned K padded and not, and an aligned K (no padding).
+INSTANTIATE_TEST_CASE_P(KmeansAutoPadDryRunTests,
+                        KmeansAutoPadDryRun,
+                        ::testing::Values(std::make_pair(17, true),
+                                          std::make_pair(17, false),
+                                          std::make_pair(157, true),
+                                          std::make_pair(32, true)));
 
 }  // namespace cuvs
