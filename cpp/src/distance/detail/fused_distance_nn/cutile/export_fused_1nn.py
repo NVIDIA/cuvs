@@ -142,14 +142,17 @@ def _kernel_signature(
     gpu_code: str,
     matrix_layout: str,
 ) -> KernelSignature:
+    tk_full = tile_k if matrix_layout == "full_dim" else 0
     elem = _dtype_for(data_type)
     idx_dtype = _idx_dtype(index_type)
     matrix = _cuvs_matrix_constraint(
         elem,
         index_dtype=idx_dtype,
-        require_tma_friendly_pitch=matrix_layout in ("strict", "high_dim"),
+        require_tma_friendly_pitch=matrix_layout
+        in ("strict", "high_dim", "full_dim"),
         require_ldgsts_friendly_shape=(
-            matrix_layout == "strict" and gpu_code in ("sm_80", "sm_86")
+            matrix_layout in ("strict", "full_dim")
+            and gpu_code in ("sm_80", "sm_86")
         ),
     )
     norm_elem = ct.float32 if data_type == "half" else elem
@@ -166,6 +169,7 @@ def _kernel_signature(
         abbrev,
         index_abbrev(index_type),
         matrix_layout,
+        tk_full,
     )
 
     return KernelSignature(
@@ -185,6 +189,7 @@ def _kernel_signature(
             ConstantConstraint(tile_m),
             ConstantConstraint(tile_n),
             ConstantConstraint(tile_k),
+            ConstantConstraint(tk_full),
         ],
         calling_convention=CallingConvention.cutile_python_v1(),
     ).with_symbol(symbol)
@@ -206,6 +211,10 @@ def export_binary(
 ) -> str:
     if matrix_layout == "high_dim" and (num_ctas is None or num_ctas <= 1):
         raise ValueError("high_dim exports must specify num_ctas > 1")
+    if matrix_layout == "full_dim" and (tile_k <= 0 or tile_k & (tile_k - 1)):
+        raise ValueError(
+            f"full_dim tile_k (K padded) must be a power of two, got {tile_k}"
+        )
     signature = _kernel_signature(
         data_type,
         metric,
@@ -269,7 +278,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--matrix-layout",
-        choices=("strict", "relaxed", "high_dim"),
+        choices=("strict", "relaxed", "high_dim", "full_dim"),
         default="strict",
     )
     parser.add_argument("--occupancy", type=int)
