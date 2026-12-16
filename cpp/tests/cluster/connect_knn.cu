@@ -26,6 +26,8 @@
 #include <gtest/gtest.h>
 #include <stdio.h>
 #include <test_utils.h>
+
+#include <numeric>
 #include <vector>
 
 namespace cuvs {
@@ -132,40 +134,60 @@ class ConnectKNNTest : public ::testing::TestWithParam<ConnectKNNInputs> {
                                                                           false,
                                                                           true);
 
-    // connect knn graph on host and checking final n_components
-    // because the dataset is a blobs dataset, original n_components results in n_clusters of the
-    // dataset
-    int n_components = cuvs::sparse::neighbors::get_n_components(color.data(), ps.n_rows, stream);
+    // Copy the forest and its colors, to connect them once with X on host and once on device.
+    raft::sparse::solver::Graph_COO<int64_t, int64_t, T> mst_coo_d(mst_coo.n_edges, stream);
+    raft::copy(mst_coo_d.src.data(), mst_coo.src.data(), mst_coo.n_edges, stream);
+    raft::copy(mst_coo_d.dst.data(), mst_coo.dst.data(), mst_coo.n_edges, stream);
+    raft::copy(mst_coo_d.weights.data(), mst_coo.weights.data(), mst_coo.n_edges, stream);
+    mst_coo_d.n_edges = mst_coo.n_edges;
+    rmm::device_uvector<int64_t> color_d(ps.n_rows, stream);
+    raft::copy(color_d.data(), color.data(), ps.n_rows, stream);
 
     auto database_h = raft::make_host_matrix<T, int64_t>(ps.n_rows, ps.dim);
     raft::copy(database_h.data_handle(), database.data(), ps.n_rows * ps.dim, stream);
+    auto database_d =
+      raft::make_device_matrix_view<const T, int64_t>(database.data(), ps.n_rows, ps.dim);
 
+    // Like build_sorted_mst, connect until a single component is left: joining each component
+    // to its nearest components can take more than one round.
+    auto connect = [&](auto X, auto& msf, int64_t* colors, auto reduction_op) {
+      for (int iter = 0; iter < 10; ++iter) {
+        if (cuvs::sparse::neighbors::get_n_components(colors, ps.n_rows, stream) == 1) { break; }
+        cuvs::cluster::agglomerative::detail::connect_knn_graph<int64_t, T>(
+          handle, X, msf, ps.n_rows, ps.dim, colors, reduction_op, ps.metric);
+      }
+      return cuvs::sparse::neighbors::get_n_components(colors, ps.n_rows, stream);
+    };
+
+    // The forest of a blobs dataset has n_clusters components; both paths connect it.
     if (ps.mutual_reach) {
       cuvs::sparse::neighbors::MutualReachabilityFixConnectivitiesRedOp<int64_t, T> reduction_op(
         core_dists.data(), (int64_t)ps.n_rows);
-      cuvs::cluster::agglomerative::detail::connect_knn_graph<int64_t, T>(
-        handle,
-        raft::make_const_mdspan(database_h.view()),
-        mst_coo,
-        ps.n_rows,
-        ps.dim,
-        color.data(),
-        reduction_op,
-        ps.metric);
+      ASSERT_EQ(
+        connect(raft::make_const_mdspan(database_h.view()), mst_coo, color.data(), reduction_op),
+        1);
+      ASSERT_EQ(connect(database_d, mst_coo_d, color_d.data(), reduction_op), 1);
     } else {
-      cuvs::cluster::agglomerative::detail::connect_knn_graph<int64_t, T>(
-        handle,
-        raft::make_const_mdspan(database_h.view()),
-        mst_coo,
-        ps.n_rows,
-        ps.dim,
-        color.data(),
-        raft::identity_op{},
-        ps.metric);
+      ASSERT_EQ(
+        connect(
+          raft::make_const_mdspan(database_h.view()), mst_coo, color.data(), raft::identity_op{}),
+        1);
+      cuvs::sparse::neighbors::FixConnectivitiesRedOp<int64_t, T> reduction_op(ps.n_rows);
+      ASSERT_EQ(connect(database_d, mst_coo_d, color_d.data(), reduction_op), 1);
     }
-    n_components = cuvs::sparse::neighbors::get_n_components(color.data(), ps.n_rows, stream);
 
-    ASSERT_TRUE(n_components == 1);
+    // Both paths join the components through their closest points, so the trees have the
+    // same weight (the edges themselves can differ on ties).
+    ASSERT_EQ(mst_coo.n_edges, ps.n_rows - 1);
+    ASSERT_EQ(mst_coo_d.n_edges, ps.n_rows - 1);
+    std::vector<T> weights_h(mst_coo.n_edges);
+    std::vector<T> weights_d(mst_coo_d.n_edges);
+    raft::copy(weights_h.data(), mst_coo.weights.data(), mst_coo.n_edges, stream);
+    raft::copy(weights_d.data(), mst_coo_d.weights.data(), mst_coo_d.n_edges, stream);
+    raft::resource::sync_stream(handle);
+    double total_h = std::accumulate(weights_h.begin(), weights_h.end(), 0.0);
+    double total_d = std::accumulate(weights_d.begin(), weights_d.end(), 0.0);
+    ASSERT_NEAR(total_h, total_d, 1e-4 * total_d);
   }
 
   void SetUp() override

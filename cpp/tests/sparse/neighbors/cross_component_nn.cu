@@ -18,6 +18,7 @@
 #include "../../../src/neighbors/detail/knn_graph.cuh"
 #include "../../../src/sparse/neighbors/cross_component_nn.cuh"
 #include <cuvs/distance/distance.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/transpose.cuh>
 #include <raft/sparse/convert/csr.cuh>
@@ -31,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
 #include <vector>
 
 namespace cuvs {
@@ -133,6 +135,29 @@ class ConnectComponentsTest
 
     ASSERT_TRUE(devArrMatch(
       out_edges.vals(), out_edges_batched.vals(), out_edges.nnz, CompareApprox<float>(1e-4)));
+
+    // With X on host, the edges are the same, in one tile and in tiles that don't divide n_row.
+    auto data_host = raft::make_host_matrix_view<const value_t, value_idx>(
+      params.data.data(), params.n_row, params.n_col);
+    for (auto [row_batch_size, candidate_batch_size] :
+         std::vector<std::pair<value_idx, value_idx>>{{0, 0}, {3, 4}}) {
+      raft::sparse::COO<value_t, value_idx> out_edges_host(stream.get());
+      cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
+                                                                      out_edges_host,
+                                                                      data_host,
+                                                                      colors.data(),
+                                                                      red_op,
+                                                                      row_batch_size,
+                                                                      candidate_batch_size);
+
+      ASSERT_TRUE(out_edges.nnz == out_edges_host.nnz);
+      ASSERT_TRUE(
+        devArrMatch(out_edges.rows(), out_edges_host.rows(), out_edges.nnz, Compare<int>()));
+      ASSERT_TRUE(
+        devArrMatch(out_edges.cols(), out_edges_host.cols(), out_edges.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(
+        out_edges.vals(), out_edges_host.vals(), out_edges.nnz, CompareApprox<float>(1e-4)));
+    }
 
     /**
      * Construct final edge list
@@ -468,6 +493,32 @@ class ConnectComponentsEdgesTest
                             params.expected_vals.data(),
                             out_edges_batched.nnz,
                             CompareApprox<float>(1e-4)));
+
+    // With X on host, the edges are the same, in one tile and in tiles that don't divide n_row.
+    auto data_host = raft::make_host_matrix_view<const value_t, value_idx>(
+      params.data.data(), params.n_row, params.n_col);
+    for (auto [row_batch_size, candidate_batch_size] :
+         std::vector<std::pair<value_idx, value_idx>>{{0, 0}, {11, 7}}) {
+      raft::sparse::COO<value_t, value_idx> out_edges_host(
+        raft::resource::get_cuda_stream(handle).get());
+      cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
+                                                                      out_edges_host,
+                                                                      data_host,
+                                                                      colors.data(),
+                                                                      red_op,
+                                                                      row_batch_size,
+                                                                      candidate_batch_size);
+
+      ASSERT_TRUE(out_edges_host.nnz == params.expected_rows.size());
+      ASSERT_TRUE(devArrMatch(
+        out_edges_host.rows(), params.expected_rows.data(), out_edges_host.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(
+        out_edges_host.cols(), params.expected_cols.data(), out_edges_host.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(out_edges_host.vals(),
+                              params.expected_vals.data(),
+                              out_edges_host.nnz,
+                              CompareApprox<float>(1e-4)));
+    }
   }
 
   void SetUp() override { basicTest(); }

@@ -12,10 +12,6 @@
 #include <raft/core/memory_type.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
-#include <raft/label/classlabels.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/detail/gather.cuh>
-#include <raft/matrix/diagonal.cuh>
 #include <raft/sparse/op/sort.cuh>
 #include <raft/sparse/solver/mst.cuh>
 #include <raft/util/cuda_utils.cuh>
@@ -26,8 +22,6 @@
 #include <cuda/std/tuple>
 #include <thrust/device_ptr.h>
 #include <thrust/sort.h>
-
-#include <random>
 
 namespace cuvs::cluster::agglomerative::detail {
 
@@ -98,6 +92,46 @@ void merge_msts(raft::sparse::solver::Graph_COO<value_idx, value_idx, value_t>& 
 }
 
 /**
+ * Add the minimum spanning forest of the given cross-component edges to an existing forest.
+ * @tparam value_idx index type
+ * @tparam value_t floating-point value type
+ * @param[in] handle raft handle
+ * @param[in] connected_edges symmetric edge list of nearest cross-component edges
+ * @param[inout] msf edge list containing the mst result
+ * @param[in] m number of rows in X
+ * @param[inout] color the color labels array returned from the mst invocation
+ */
+template <typename value_idx, typename value_t>
+void merge_connecting_edges(raft::resources const& handle,
+                            raft::sparse::COO<value_t, value_idx>& connected_edges,
+                            raft::sparse::solver::Graph_COO<value_idx, value_idx, value_t>& msf,
+                            size_t m,
+                            value_idx* color)
+{
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  rmm::device_uvector<value_idx> indptr2(m + 1, stream);
+  raft::sparse::convert::sorted_coo_to_csr(
+    connected_edges.rows(), connected_edges.nnz, indptr2.data(), m + 1, stream.get());
+
+  // On the second call, we hand the MST the original colors
+  // and the new set of edges and let it restart the optimization process
+  auto new_mst =
+    raft::sparse::solver::mst<value_idx, value_idx, value_t, double>(handle,
+                                                                     indptr2.data(),
+                                                                     connected_edges.cols(),
+                                                                     connected_edges.vals(),
+                                                                     m,
+                                                                     connected_edges.nnz,
+                                                                     color,
+                                                                     stream.get(),
+                                                                     false,
+                                                                     false);
+
+  merge_msts<value_idx, value_t>(msf, new_mst, stream.get());
+}
+
+/**
  * Connect an unconnected knn graph (one in which mst returns an msf). The
  * device buffers underlying the Graph_COO object are modified in-place.
  * @tparam value_idx index type
@@ -140,30 +174,16 @@ void connect_knn_graph(
                                                                   min(m, default_row_batch_size),
                                                                   min(n, default_col_batch_size));
 
-  rmm::device_uvector<value_idx> indptr2(m + 1, stream);
-  raft::sparse::convert::sorted_coo_to_csr(
-    connected_edges.rows(), connected_edges.nnz, indptr2.data(), m + 1, stream.get());
-
-  // On the second call, we hand the MST the original colors
-  // and the new set of edges and let it restart the optimization process
-  auto new_mst =
-    raft::sparse::solver::mst<value_idx, value_idx, value_t, double>(handle,
-                                                                     indptr2.data(),
-                                                                     connected_edges.cols(),
-                                                                     connected_edges.vals(),
-                                                                     m,
-                                                                     connected_edges.nnz,
-                                                                     color,
-                                                                     stream.get(),
-                                                                     false,
-                                                                     false);
-
-  merge_msts<value_idx, value_t>(msf, new_mst, stream.get());
+  merge_connecting_edges(handle, connected_edges, msf, m, color);
 }
 
 /**
  * Connect an unconnected knn graph (one in which mst returns an msf). The
  * device buffers underlying the Graph_COO object are modified in-place.
+ *
+ * Gives the same edges as the overload for X on device, up to ties: each
+ * component is joined to its nearest components through their closest points.
+ * X does not have to fit in device memory, it is copied to the device in tiles.
  * @tparam value_idx index type
  * @tparam value_t floating-point value type
  * @param[in] handle raft handle
@@ -193,141 +213,20 @@ void connect_knn_graph(
     "reduction_op must be identity_op, MutualReachabilityFixConnectivitiesRedOp, or "
     "FixConnectivitiesRedOp");
 
-  auto stream      = raft::resource::get_cuda_stream(handle);
-  int n_components = get_n_components(color, m, stream.get());
+  auto stream = raft::resource::get_cuda_stream(handle);
 
-  rmm::device_uvector<value_idx> d_color_remapped(m, stream);
-  raft::label::make_monotonic(d_color_remapped.data(), color, m, stream.get(), true);
+  raft::sparse::COO<value_t, value_idx> connected_edges(stream.get());
 
-  std::vector<value_idx> h_color(m);
-  raft::copy(handle,
-             raft::make_host_vector_view(h_color.data(), m),
-             raft::make_device_vector_view<const value_idx>(d_color_remapped.data(), m));
-  raft::resource::sync_stream(handle, stream);
+  // X is copied to the device once per row batch, so a large row batch means fewer copies.
+  // Together with the candidate batch, it sets the size of the distance tile on the device
+  // (8192 x 8192 floats = 256 MiB).
+  static constexpr value_idx row_batch_size       = 8192;
+  static constexpr value_idx candidate_batch_size = 8192;
 
-  // make key (color) : value (vector of ids that have that color)
-  std::unordered_map<value_idx, std::vector<value_idx>> component_map;
-  for (value_idx i = 0; i < static_cast<value_idx>(m); ++i) {
-    component_map[h_color[i]].push_back(i);
-  }
+  cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(
+    handle, connected_edges, X, color, reduction_op, row_batch_size, candidate_batch_size, metric);
 
-  std::vector<std::tuple<value_idx, value_idx, value_t>> selected_edges;
-
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<> dis;
-
-  std::vector<value_idx> host_u_indices;
-  std::vector<value_idx> host_v_indices;
-
-  // connect i-1 component and i component
-  for (int i = 1; i < n_components; ++i) {
-    value_idx color_a = i - 1;
-    value_idx color_b = i;
-
-    const auto& nodes_a = component_map[color_a];
-    const auto& nodes_b = component_map[color_b];
-
-    // Randomly pick a data index from each component
-    dis.param(std::uniform_int_distribution<>::param_type(0, nodes_a.size() - 1));
-    value_idx u = nodes_a[dis(gen)];
-
-    dis.param(std::uniform_int_distribution<>::param_type(0, nodes_b.size() - 1));
-    value_idx v = nodes_b[dis(gen)];
-
-    host_u_indices.push_back(u);
-    host_v_indices.push_back(v);
-  }
-
-  size_t new_nnz = n_components - 1;
-
-  auto device_u_indices = raft::make_device_vector<value_idx, value_idx>(handle, new_nnz);
-  auto device_v_indices = raft::make_device_vector<value_idx, value_idx>(handle, new_nnz);
-
-  raft::copy(
-    handle,
-    device_u_indices.view(),
-    raft::make_host_vector_view<const value_idx>(host_u_indices.data(), value_idx(new_nnz)));
-  raft::copy(
-    handle,
-    device_v_indices.view(),
-    raft::make_host_vector_view<const value_idx>(host_v_indices.data(), value_idx(new_nnz)));
-
-  auto data_u = raft::make_device_matrix<value_t, value_idx>(handle, new_nnz, n);
-  auto data_v = raft::make_device_matrix<value_t, value_idx>(handle, new_nnz, n);
-
-  raft::matrix::detail::gather(
-    handle, X, raft::make_const_mdspan(device_u_indices.view()), data_u.view());
-  raft::matrix::detail::gather(
-    handle, X, raft::make_const_mdspan(device_v_indices.view()), data_v.view());
-
-  auto pairwise_dist = raft::make_device_matrix<value_t, value_idx>(handle, new_nnz, new_nnz);
-  cuvs::distance::pairwise_distance(handle,
-                                    raft::make_const_mdspan(data_u.view()),
-                                    raft::make_const_mdspan(data_v.view()),
-                                    pairwise_dist.view(),
-                                    metric);
-
-  auto pairwise_dist_vec = raft::make_device_vector<value_t, value_idx>(handle, n_components - 1);
-  raft::matrix::get_diagonal(
-    handle, raft::make_const_mdspan(pairwise_dist.view()), pairwise_dist_vec.view());
-
-  if constexpr (std::is_same<red_op,
-                             MutualReachabilityFixConnectivitiesRedOp<value_idx, value_t>>::value) {
-    raft::linalg::map_offset(
-      handle,
-      pairwise_dist_vec.view(),
-      [pairwise_dist_ptr    = pairwise_dist_vec.data_handle(),
-       core_dist_ptr        = reduction_op.core_dists,
-       device_u_indices_ptr = device_u_indices.data_handle(),
-       device_v_indices_ptr = device_v_indices.data_handle()] __device__(auto i) {
-        float dist        = pairwise_dist_ptr[i];
-        float u_core_dist = core_dist_ptr[device_u_indices_ptr[i]];
-        float v_core_dist = core_dist_ptr[device_v_indices_ptr[i]];
-        return fmaxf(dist, fmaxf(u_core_dist, v_core_dist));
-      });
-  }
-
-  // Store each connecting edge in both directions: raft::sparse::solver::mst
-  // requires a symmetric input CSR (the device-data variant of
-  // connect_knn_graph satisfies this via raft::sparse::linalg::symmetrize).
-  const size_t sym_nnz = 2 * new_nnz;
-  rmm::device_uvector<value_idx> sym_rows(sym_nnz, stream);
-  rmm::device_uvector<value_idx> sym_cols(sym_nnz, stream);
-  rmm::device_uvector<value_t> sym_vals(sym_nnz, stream);
-  raft::copy_async(sym_rows.data(), device_u_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_rows.data() + new_nnz, device_v_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_cols.data(), device_v_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_cols.data() + new_nnz, device_u_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_vals.data(), pairwise_dist_vec.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_vals.data() + new_nnz, pairwise_dist_vec.data_handle(), new_nnz, stream);
-
-  // sort in order of rows to run sorted_coo_to_csr
-  auto rows_begin = thrust::device_pointer_cast(sym_rows.data());
-  auto cols_begin = thrust::device_pointer_cast(sym_cols.data());
-  auto dist_begin = thrust::device_pointer_cast(sym_vals.data());
-
-  auto zipped_begin = thrust::make_zip_iterator(cuda::std::make_tuple(cols_begin, dist_begin));
-  thrust::sort_by_key(rows_begin, rows_begin + sym_nnz, zipped_begin);
-
-  rmm::device_uvector<value_idx> indptr2(m + 1, stream);
-  raft::sparse::convert::sorted_coo_to_csr(
-    sym_rows.data(), sym_nnz, indptr2.data(), m + 1, stream.get());
-
-  // On the second call, we hand the MST the original colors
-  // and the new set of edges and let it restart the optimization process
-  auto new_mst = raft::sparse::solver::mst<value_idx, value_idx, value_t, double>(handle,
-                                                                                  indptr2.data(),
-                                                                                  sym_cols.data(),
-                                                                                  sym_vals.data(),
-                                                                                  m,
-                                                                                  sym_nnz,
-                                                                                  color,
-                                                                                  stream.get(),
-                                                                                  false,
-                                                                                  false);
-
-  merge_msts<value_idx, value_t>(msf, new_mst, stream.get());
+  merge_connecting_edges(handle, connected_edges, msf, m, color);
 }
 
 /**

@@ -7,6 +7,7 @@
 
 #include "detail/cross_component_nn.cuh"
 #include <cuvs/distance/distance.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/sparse/coo.hpp>
 
@@ -87,6 +88,39 @@ void cross_component_nn(
                              row_batch_size,
                              col_batch_size,
                              metric);
+}
+
+/**
+ * Connects the components of an otherwise unconnected knn graph, like the overload above, when
+ * X is in host memory. X never has to fit in device memory: it is copied to the device in tiles.
+ * The edges are the same as with X on device, up to ties.
+ * @tparam value_idx
+ * @tparam value_t
+ * @param[in] handle raft handle
+ * @param[out] out output edge list containing nearest cross-component
+ *             edges.
+ * @param[in] X original (row-major) dense matrix on host for which knn graph was constructed.
+ * @param[in] orig_colors array containing component number for each row of X, on device
+ * @param[in] reduction_op reduction operation for computing nearest neighbors
+ * @param[in] row_batch_size number of rows whose nearest neighbors are computed at once. X is
+ * copied to the device ceil(n_rows / row_batch_size) times. 0 means all rows.
+ * @param[in] candidate_batch_size number of rows of X they are compared against at once. Together
+ * with row_batch_size, it sets the size of the distance tile on the device. 0 means all rows.
+ * @param[in] metric distance metric
+ */
+template <typename value_idx, typename value_t, typename red_op>
+void cross_component_nn(
+  raft::resources const& handle,
+  raft::sparse::COO<value_t, value_idx>& out,
+  raft::host_matrix_view<const value_t, value_idx> X,
+  const value_idx* orig_colors,
+  red_op reduction_op,
+  value_idx row_batch_size            = 0,
+  value_idx candidate_batch_size      = 0,
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2SqrtExpanded)
+{
+  detail::cross_component_nn(
+    handle, out, X, orig_colors, reduction_op, row_batch_size, candidate_batch_size, metric);
 }
 
 };  // end namespace cuvs::sparse::neighbors
