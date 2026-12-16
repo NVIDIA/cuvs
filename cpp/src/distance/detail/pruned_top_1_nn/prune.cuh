@@ -103,7 +103,16 @@ struct winner {
 
 using packed_winner = long long;
 
-/** Compute the distance to the assigned centroid and optionally stage the row prefix. */
+/**
+ * Compute each row's squared distance to its assigned centroid. The template parameters select
+ * the output and whether to stage a prefix for the fused filter.
+ *
+ * - Inertia uses `Distance = float` and `FilterT = void` and writes only the squared distances.
+ * - Pruning FP16 rows uses `Distance = packed_winner` and `FilterT = void`. The packed distance
+ *   and label seed the winner buffer, and the filter reads the original rows directly.
+ * - Pruning FP32 rows uses `Distance = packed_winner` and `FilterT = half` to seed the winners
+ *   and write the FP16 row prefixes in the same pass.
+ */
 template <typename T, typename C, typename Distance, typename FilterT>
 RAFT_KERNEL distance_to_assigned_and_copy_kernel(const T* __restrict__ rows,
                                                  int64_t n,
@@ -224,14 +233,6 @@ constexpr int kCountWordsPerLane      = kBitmapWordsPerRow / kCountLanesPerRow;
 static_assert(kCentroidBatchSize == kBitmapWordBits * raft::warp_size());
 static_assert(kCountLanesPerRow * kCountWordsPerLane == kBitmapWordsPerRow);
 static_assert(kCountWordsPerLane * sizeof(uint32_t) == kAlignment);
-
-inline auto row_scan_workspace_size(int64_t n_rows) -> std::size_t
-{
-  std::size_t bytes = 0;
-  auto* counts      = static_cast<uint32_t*>(nullptr);
-  RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, counts, n_rows + 1));
-  return bytes;
-}
 
 RAFT_KERNEL count_bitmap_survivors_kernel(int64_t n_rows,
                                           int bitmap_words,

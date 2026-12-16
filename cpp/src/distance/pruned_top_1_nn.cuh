@@ -20,6 +20,7 @@
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
+#include <cub/device/device_scan.cuh>
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -62,12 +63,16 @@ struct workspace_layout {
       return offset;
     };
     const int64_t batch_rows = std::min(m, row_batch_size);
-    bitmap     = aligned_byte_size(batch_rows * kBitmapWordsPerRow * sizeof(uint32_t));
-    offsets    = aligned_byte_size((batch_rows + 1) * sizeof(uint32_t));
-    winners    = aligned_byte_size(batch_rows * sizeof(packed_winner));
-    bounds     = aligned_byte_size(batch_rows * sizeof(float));
-    scan_bytes = row_scan_workspace_size(batch_rows);
-    scan       = aligned_byte_size(scan_bytes);
+    bitmap  = aligned_byte_size(batch_rows * kBitmapWordsPerRow * sizeof(uint32_t));
+    offsets = aligned_byte_size((batch_rows + 1) * sizeof(uint32_t));
+    winners = aligned_byte_size(batch_rows * sizeof(packed_winner));
+    bounds  = aligned_byte_size(batch_rows * sizeof(float));
+
+    // A null scratch pointer queries storage for the in-place scan, including its terminal entry.
+    auto* counts = static_cast<uint32_t*>(nullptr);
+    RAFT_CUDA_TRY(
+      cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, counts, counts, batch_rows + 1));
+    scan = aligned_byte_size(scan_bytes);
     if constexpr (!std::is_same_v<DataT, FilterT>) {
       filter_rows = aligned_byte_size(batch_rows * kFilterCopyDim * sizeof(FilterT));
     }
