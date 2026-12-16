@@ -116,8 +116,14 @@ endfunction()
 
 ConfigureTest(
   NAME NEIGHBORS_TEST
-  PATH neighbors/brute_force.cu neighbors/brute_force_prefiltered.cu neighbors/sparse_brute_force.cu
-       neighbors/refine.cu neighbors/distance_nn.cu neighbors/knn_merge_parts.cu
+  PATH neighbors/brute_force.cu
+       neighbors/brute_force_update.cu
+       neighbors/sparse_stream.cu
+       neighbors/brute_force_prefiltered.cu
+       neighbors/sparse_brute_force.cu
+       neighbors/refine.cu
+       neighbors/distance_nn.cu
+       neighbors/knn_merge_parts.cu
   GPUS 1
   PERCENT 100
 )
@@ -254,6 +260,8 @@ ConfigureTest(
   GPUS 1
   PERCENT 100
 )
+
+ConfigureTest(NAME NEIGHBORS_ANN_CAGRA_JACCARD_TEST PATH neighbors/ann_cagra/test_jaccard.cu)
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_FILTER_UDF_TEST
@@ -491,6 +499,7 @@ ConfigureTest(
        distance/gram.cu
        distance/kde.cu
        distance/masked_nn.cu
+       distance/rowwise_distance.cu
        distance/sparse_distance.cu
        sparse/gram.cu
        sparse/neighbors/cross_component_nn.cu
@@ -506,6 +515,7 @@ ConfigureTest(
        preprocessing/product_quantization.cu
        preprocessing/rabitq_quantization.cu
        preprocessing/pca.cu
+       preprocessing/bbq_quantization.cu
   GPUS 1
   PERCENT 100
 )

@@ -233,7 +233,10 @@ class sparse_knn_t {
         rmm::device_uvector<value_t> batch_dists(dense_size,
                                                  raft::resource::get_cuda_stream(handle));
 
-        RAFT_CUDA_TRY(cudaMemset(batch_dists.data(), 0, batch_dists.size() * sizeof(value_t)));
+        RAFT_CUDA_TRY(cudaMemsetAsync(batch_dists.data(),
+                                      0,
+                                      batch_dists.size() * sizeof(value_t),
+                                      raft::resource::get_cuda_stream(handle).get()));
 
         compute_distances(idx_batcher,
                           query_batcher,
