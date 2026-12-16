@@ -732,6 +732,51 @@ class TestConfigLoaderMethods:
                 search_device="cpu",
             )
 
+    def test_custom_configuration(self, tmp_path):
+        """A custom configuration is given for cuvs_cagra_hnswlib."""
+        algo = "cuvs_cagra_hnswlib"
+        executable_dir = tmp_path / "bin"
+        executable_dir.mkdir()
+        (executable_dir / "CUVS_CAGRA_HNSWLIB_ANN_BENCH").touch()
+        (tmp_path / "configs").mkdir()
+        user_conf = tmp_path / "configs" / f"custom_{algo}.yaml"
+        user_conf.write_text(
+            f"""\
+            name: {algo}
+            groups:
+                base:
+                    build:
+                        M: [67]
+                    search:
+                        ef: [67]
+                extra:
+                    search:
+                        ef: [50]
+            """
+        )
+        loader = CppGBenchConfigLoader()
+        loader._gpu_present = True
+
+        _, configs = loader.load(
+            dataset="sift-128-euclidean",
+            dataset_path=str(tmp_path),
+            algorithms=algo,
+            executable_dir=str(executable_dir),
+            algorithm_configuration=str(user_conf),
+        )
+
+        names = [index.name for config in configs for index in config.indexes]
+
+        base_group_name = [n for n in names if n.startswith(f"{algo}.")]
+        assert len(base_group_name) == 1
+        assert "M67" in base_group_name[0]
+
+        test_group_name = (n for n in names if n.startswith(f"{algo}_test"))
+        assert any(test_group_name)
+
+        extra_group_name = (n for n in names if n.startswith(f"{algo}_extra"))
+        assert any(extra_group_name)
+
     def test_get_dataset_configuration_not_found(self):
         """Test that missing datasets raise ValueError."""
         loader = CppGBenchConfigLoader()

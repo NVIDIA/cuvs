@@ -632,9 +632,13 @@ class ElasticConfigLoader(ConfigLoader):
         if allowed_groups is None and not algo_group_map:
             allowed_groups = ["base"]
 
-        algo_confs_by_name = {
-            algo_conf["name"]: algo_conf for algo_conf in elastic_algos
-        }
+        algo_confs_by_name = {}
+        for algo_conf in elastic_algos:
+            name = algo_conf["name"]
+            if name not in algo_confs_by_name:
+                algo_confs_by_name[name] = {"groups": {}}
+            new_groups = algo_conf.get("groups") or {}
+            algo_confs_by_name[name]["groups"].update(new_groups)
 
         requested_algos = (
             allowed_algos
