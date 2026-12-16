@@ -13,6 +13,7 @@
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_properties.hpp>
+#include <raft/core/resource/dry_run_flag.hpp>
 #include <raft/linalg/unary_op.cuh>
 #include <raft/util/cuda_utils.cuh>
 
@@ -65,6 +66,20 @@ bool should_use_high_dim_tile(IdxT n, IdxT k, int cc_major, int cc_minor)
   return static_cast<int64_t>(k) >= k_thresh && static_cast<int64_t>(n) >= n_thresh;
 }
 
+constexpr int64_t kFused1nnFullDimMaxK = 128;
+
+template <typename IdxT>
+int fused_1nn_full_dim_k(IdxT k)
+{
+  if (static_cast<int64_t>(k) > kFused1nnFullDimMaxK) { return 0; }
+  // round up to the next power of two, starting from 32.
+  int tile_k = 32;
+  while (tile_k < static_cast<int64_t>(k)) {
+    tile_k *= 2;
+  }
+  return tile_k;
+}
+
 bool is_16_byte_aligned(const void* ptr)
 {
   return ptr == nullptr || reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;
@@ -97,6 +112,28 @@ bool has_fused_1nn_tile_launcher()
   Fused1nnTilePlanner<DataT, AbiTag> planner;
   planner.add_entrypoint();
   return planner.try_get_launcher() != nullptr;
+}
+
+/** Whether this device has a full-dim tile for tile_k and `rows` is large enough to use it. */
+template <typename DataT>
+bool use_full_dim_tile(int tile_k, int64_t rows, int num_sms)
+{
+  auto tile_m = [](auto abi) {
+    Fused1nnTilePlanner<DataT, decltype(abi)> planner;
+    planner.add_entrypoint();
+    return planner.try_get_launcher() == nullptr ? 0 : planner.tile_config().tile_m;
+  };
+  int full_dim_tile_m = 0;
+  switch (tile_k) {
+    case 32: full_dim_tile_m = tile_m(cutile_abi_full_dim<32>{}); break;
+    case 64: full_dim_tile_m = tile_m(cutile_abi_full_dim<64>{}); break;
+    case 128: full_dim_tile_m = tile_m(cutile_abi_full_dim<128>{}); break;
+    default: return false;
+  }
+  if (full_dim_tile_m == 0) { return false; }
+  const int strict_abi_tile_m = tile_m(cutile_abi_strict{});
+  const int64_t strict_ctas   = raft::ceildiv<int64_t>(rows, strict_abi_tile_m);
+  return !(full_dim_tile_m > strict_abi_tile_m && strict_ctas < num_sms);
 }
 
 template <typename DataT, typename IdxT, typename AbiTag>
@@ -348,6 +385,7 @@ void launch_fused_1nn_tile(raft::resources const& handle,
                            bool is_sqrt,
                            void* index_workspace)
 {
+  if (raft::resource::get_dry_run_flag(handle)) { return; }
   validate_fused_1nn_tile_launch(
     nearest_idx, nearest_dist, x, y, xn, yn, m, n, k, metric, index_workspace);
 
@@ -358,14 +396,16 @@ void launch_fused_1nn_tile(raft::resources const& handle,
   const bool use_high_dim_abi =
     use_strict_abi &&
     should_use_high_dim_tile<DataT>(n, k, capabilities.cc_major, capabilities.cc_minor);
+  const int full_dim_k = use_strict_abi && !use_high_dim_abi ? fused_1nn_full_dim_k(k) : 0;
 
   // Row batching for L2-optimization
   const auto candidate_bytes =
     static_cast<int64_t>(n) * static_cast<int64_t>(k) * static_cast<int64_t>(sizeof(DataT));
-  const int64_t row_batch =
-    candidate_bytes > raft::resource::get_device_properties(handle).l2CacheSize
-      ? kFused1nnCutileL2RowBatch
-      : fused_1nn_cutile_max_batch_m<DataT>;
+  const auto& props       = raft::resource::get_device_properties(handle);
+  const int num_sms       = props.multiProcessorCount;
+  const int64_t row_batch = candidate_bytes > props.l2CacheSize
+                              ? kFused1nnCutileL2RowBatch
+                              : fused_1nn_cutile_max_batch_m<DataT>;
 
   const auto stream = raft::resource::get_cuda_stream(handle);
   for (int64_t offset = 0; offset < static_cast<int64_t>(m);) {
@@ -398,6 +438,12 @@ void launch_fused_1nn_tile(raft::resources const& handle,
     };
     if (use_high_dim_abi) {
       launch(cutile_abi_high_dim{});
+    } else if (full_dim_k > 0 && use_full_dim_tile<DataT>(full_dim_k, batch_m64, num_sms)) {
+      switch (full_dim_k) {
+        case 32: launch(cutile_abi_full_dim<32>{}); break;
+        case 64: launch(cutile_abi_full_dim<64>{}); break;
+        case 128: launch(cutile_abi_full_dim<128>{}); break;
+      }
     } else if (use_strict_abi) {
       launch(cutile_abi_strict{});
     } else {
