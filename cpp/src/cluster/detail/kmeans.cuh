@@ -841,6 +841,11 @@ void kmeans_fit(
       n_init);
     n_init = 1;
   }
+  if constexpr (native_fp16) {
+    if (pams.init == cuvs::cluster::kmeans::params::InitMethod::Array) {
+      expect_fp16_range(handle, raft::make_const_mdspan(centroids));
+    }
+  }
 
   IndexT centroid_buf_size = n_clusters * n_features;
   rmm::device_uvector<DataT> cur_centroids_buf(centroid_buf_size, stream);
@@ -979,18 +984,8 @@ void kmeans_fit(
     auto norm_view =
       raft::make_device_vector_view<DataT, IndexT>(L2NormBatch.data_handle(), batch_size);
     if constexpr (native_fp16) {
-      raft::linalg::coalesced_reduction(
-        handle,
-        batch_view,
-        norm_view,
-        0.f,
-        false,
-        [] __device__(half value, IndexT) {
-          const float v = float(value);
-          return v * v;
-        },
-        raft::add_op{},
-        raft::identity_op{});
+      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        handle, batch_view, norm_view);
     } else if constexpr (may_use_tf32) {
       if (use_tf32_norms) {
         auto tf32_norm_view =
@@ -1497,6 +1492,125 @@ void kmeans_predict(raft::resources const& handle,
                                                                labelsView,
                                                                normalize_weight,
                                                                inertiaView);
+}
+
+/**
+ * @brief Predict with native FP16 input against FP32 centroids.
+ *
+ * X is processed in batches (`batch_samples` rows, or 32768 when unset).
+ */
+template <typename IndexT, typename LabelT>
+void kmeans_predict_fp16(raft::resources const& handle,
+                         const cuvs::cluster::kmeans::params& pams,
+                         raft::device_matrix_view<const half, IndexT> X,
+                         std::optional<raft::device_vector_view<const float, IndexT>> sample_weight,
+                         raft::device_matrix_view<const float, IndexT> centroids,
+                         raft::device_vector_view<LabelT, IndexT> labels,
+                         bool normalize_weight,
+                         raft::host_scalar_view<float> inertia)
+{
+  RAFT_EXPECTS(pams.metric == cuvs::distance::DistanceType::L2Expanded ||
+                 pams.metric == cuvs::distance::DistanceType::L2SqrtExpanded,
+               "kmeans only supports L2Expanded or L2SqrtExpanded distance metrics.");
+  RAFT_EXPECTS(!pams.use_ann_for_assignment, "FP16 KMeans does not support ANN assignment");
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("kmeans_predict_fp16");
+  const IndexT n_samples  = X.extent(0);
+  const IndexT n_features = X.extent(1);
+  auto stream             = raft::resource::get_cuda_stream(handle);
+  if (sample_weight.has_value())
+    RAFT_EXPECTS(sample_weight.value().extent(0) == n_samples,
+                 "invalid parameter (sample_weight!=n_samples)");
+  RAFT_EXPECTS(labels.extent(0) == n_samples, "invalid parameter (labels!=n_samples)");
+  RAFT_EXPECTS(pams.n_clusters > 0, "invalid parameter (n_clusters<=0)");
+  RAFT_EXPECTS((int)centroids.extent(0) == pams.n_clusters,
+               "invalid parameter (centroids.extent(0) != n_clusters)");
+  RAFT_EXPECTS(centroids.extent(1) == n_features,
+               "invalid parameter (centroids.extent(1) != n_features)");
+
+  raft::default_logger().set_level(pams.verbosity);
+
+  const float* weight_ptr = sample_weight.has_value() ? sample_weight->data_handle() : nullptr;
+  auto normalized_weight =
+    raft::make_device_vector<float, IndexT>(handle, normalize_weight && weight_ptr ? n_samples : 0);
+  if (normalize_weight && weight_ptr != nullptr) {
+    auto d_wt_sum = raft::make_device_scalar<float>(handle, 0.f);
+    weightSum(handle, sample_weight.value(), d_wt_sum.view(), true);
+    const float* d_wt_sum_ptr = d_wt_sum.data_handle();
+    raft::linalg::map(
+      handle,
+      normalized_weight.view(),
+      [n_samples, d_wt_sum_ptr] __device__(float w) {
+        return w * static_cast<float>(n_samples) / *d_wt_sum_ptr;
+      },
+      sample_weight.value());
+    weight_ptr = normalized_weight.data_handle();
+  }
+
+  // FP16 copy of the centroids, for the native FP16 kernel.
+  expect_fp16_range(handle, centroids);
+  fp16_kmeans_input<IndexT> fp16_input(handle);
+  fp16_input.refresh(handle, centroids);
+
+  // Scratch buffers, reused by every chunk.
+  rmm::device_uvector<char> workspace(0, stream);
+  rmm::device_uvector<char> assignment_output(0, stream);
+  rmm::device_uvector<float> L2NormBuf_OR_DistBuf(0, stream);  // only used by FP32 fallback path
+
+  const IndexT tile =
+    getDataBatchSize(pams.batch_samples > 0 ? pams.batch_samples : 32768, n_samples);
+  auto chunk_norms_buf = raft::make_device_vector<float, IndexT>(handle, tile);
+  auto chunk_cost      = raft::make_device_scalar<float>(handle, 0.f);
+  auto total_cost      = raft::make_device_scalar<float>(handle, 0.f);
+
+  for (IndexT offset = 0; offset < n_samples;) {
+    const IndexT rows = std::min(tile, n_samples - offset);
+    const auto chunk  = raft::make_device_matrix_view<const half, IndexT>(
+      X.data_handle() + static_cast<std::size_t>(offset) * n_features, rows, n_features);
+    const auto chunk_weights = raft::make_device_vector_view<const float, IndexT>(
+      weight_ptr == nullptr ? nullptr : weight_ptr + offset, weight_ptr == nullptr ? 0 : rows);
+    const auto chunk_norms =
+      raft::make_device_vector_view<float, IndexT>(chunk_norms_buf.data_handle(), rows);
+    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, chunk, chunk_norms);
+
+    // Write this chunk's labels and add its cost to the total.
+    auto finish = [&](const auto& result) {
+      copyClusterLabels(handle, result, labels.data_handle() + offset);
+      weightAndComputeClusterCost(
+        handle, result, chunk_weights, pams.metric, workspace, chunk_cost.view());
+      raft::linalg::add(total_cost.data_handle(),
+                        total_cost.data_handle(),
+                        chunk_cost.data_handle(),
+                        1,
+                        stream.get());
+    };
+
+    if (auto native = fp16_input.assign(handle,
+                                        chunk,
+                                        raft::make_const_mdspan(chunk_norms),
+                                        pams.metric,
+                                        pams.batch_samples,
+                                        pams.batch_centroids,
+                                        assignment_output,
+                                        workspace)) {
+      // Native: FP16 chunk against the FP16 centroid copy.
+      finish(*native);
+    } else {
+      // Fallback: chunk promoted to FP32, against the FP32 centroids.
+      finish(minClusterAndDistanceCompute<float, IndexT>(handle,
+                                                         fp16_input.promote(handle, chunk),
+                                                         centroids,
+                                                         assignment_output,
+                                                         raft::make_const_mdspan(chunk_norms),
+                                                         L2NormBuf_OR_DistBuf,
+                                                         pams.metric,
+                                                         pams.batch_samples,
+                                                         pams.batch_centroids,
+                                                         workspace));
+    }
+    offset += rows;  // Not += tile: offset must not step past n_samples (int overflow).
+  }
+  raft::copy(inertia.data_handle(), total_cost.data_handle(), 1, stream);
+  raft::resource::sync_stream(handle);
 }
 
 /**
