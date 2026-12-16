@@ -132,7 +132,7 @@ device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
                  raft::device_matrix_view<const T, int64_t> dataset,                              \
                  raft::device_matrix_view<QuantI, int64_t> out)                                   \
   {                                                                                               \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+    detail::apply_quantizer(res, quantizer, dataset, out);                                        \
   }                                                                                               \
   void transform(raft::resources const& res,                                                      \
                  quantizer const& quantizer,                                                      \
@@ -140,28 +140,28 @@ device_sq_dataset<T, int64_t, T> make_sq_dataset(raft::resources const& res,
                  raft::device_matrix_view<QuantI, int64_t> out,                                   \
                  raft::device_vector_view<reconstruction_error_t<T>, int64_t> row_errors)         \
   {                                                                                               \
-    detail::transform_with_errors<T, QuantI>(res, quantizer, dataset, out, row_errors);           \
+    detail::transform_with_errors(res, quantizer, dataset, out, row_errors);                      \
   }                                                                                               \
   void transform(raft::resources const& res,                                                      \
                  quantizer const& quantizer,                                                      \
                  raft::host_matrix_view<const T, int64_t> dataset,                                \
                  raft::host_matrix_view<QuantI, int64_t> out)                                     \
   {                                                                                               \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+    detail::apply_quantizer(res, quantizer, dataset, out);                                        \
   }                                                                                               \
   void inverse_transform(raft::resources const& res,                                              \
                          quantizer const& quantizer,                                              \
                          raft::device_matrix_view<const QuantI, int64_t> dataset,                 \
                          raft::device_matrix_view<T, int64_t> out)                                \
   {                                                                                               \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+    detail::apply_quantizer(res, quantizer, dataset, out);                                        \
   }                                                                                               \
   void inverse_transform(raft::resources const& res,                                              \
                          quantizer const& quantizer,                                              \
                          raft::host_matrix_view<const QuantI, int64_t> dataset,                   \
                          raft::host_matrix_view<T, int64_t> out)                                  \
   {                                                                                               \
-    detail::apply_quantizer<T, QuantI>(res, quantizer, dataset, out);                             \
+    detail::apply_quantizer(res, quantizer, dataset, out);                                        \
   }                                                                                               \
   auto make_sq_dataset(raft::resources const& res,                                                \
                        params params,                                                             \

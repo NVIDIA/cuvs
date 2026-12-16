@@ -1099,8 +1099,7 @@ TEST(PerDimensionRangeTest, QuantizedTypeLimits)
   expectDeviceValues(res, std::get<per_dim_bounds>(owner.bounds()).maxs.data_handle(), {32767.f});
   std::vector<QuantI> expected{-32768, -32768, 0, 32767, 32767};
   expectDeviceValues(res, codes.data_handle(), expected);
-  detail::apply_quantizer<float, QuantI>(
-    res, owner, raft::make_const_mdspan(codes.view()), input.view());
+  detail::apply_quantizer(res, owner, raft::make_const_mdspan(codes.view()), input.view());
   auto decoded = copyToHost(res, input.data_handle(), values.size());
   EXPECT_EQ(decoded, (std::vector<float>(expected.begin(), expected.end())));
   auto maximum =

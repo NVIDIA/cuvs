@@ -586,7 +586,7 @@ template <typename T, typename QuantI, typename ComputeT>
 inline constexpr bool is_global_ops_v<global_ops<T, QuantI, ComputeT>> = true;
 
 // Encoding and decoding share the traversal; the input type selects the operator overload.
-template <typename T, typename QuantI, typename Ops, typename InT, typename OutT>
+template <typename Ops, typename InT, typename OutT>
 void apply_op(raft::resources const& res,
               Ops ops,
               raft::device_matrix_view<const InT, int64_t> dataset,
@@ -595,7 +595,7 @@ void apply_op(raft::resources const& res,
   auto const dim = dataset.extent(1);
   RAFT_EXPECTS(dataset.extent(0) == out.extent(0) && dim == out.extent(1),
                "Input and output shapes must match");
-  constexpr bool encoding = std::is_same_v<InT, T> && std::is_same_v<OutT, QuantI>;
+  constexpr bool encoding = std::is_integral_v<OutT>;
   if constexpr (is_global_ops_v<Ops>) {
     if constexpr (encoding) {
       if (ops.fast_for_all()) {
@@ -614,15 +614,17 @@ void apply_op(raft::resources const& res,
   }
 }
 
-template <typename T, typename QuantI, typename InT, typename OutT>
+template <typename InT, typename OutT>
 void apply_quantizer(raft::resources const& res,
                      quantizer const& quantizer,
                      raft::device_matrix_view<const InT, int64_t> dataset,
                      raft::device_matrix_view<OutT, int64_t> out)
 {
-  with_ops<T, QuantI>(res, quantizer, dataset.extent(1), [&](auto ops) {
-    apply_op<T, QuantI>(res, ops, dataset, out);
-  });
+  constexpr bool encoding = std::is_integral_v<OutT>;
+  using T                 = std::conditional_t<encoding, InT, OutT>;
+  using QuantI            = std::conditional_t<encoding, OutT, InT>;
+  with_ops<T, QuantI>(
+    res, quantizer, dataset.extent(1), [&](auto ops) { apply_op(res, ops, dataset, out); });
 }
 
 // Encode a device dataset and bound each row's reconstruction error, rounded up as max_error is,
@@ -643,12 +645,15 @@ void transform_with_errors(raft::resources const& res,
   });
 }
 
-template <typename T, typename QuantI, typename InT, typename OutT>
+template <typename InT, typename OutT>
 void apply_quantizer(raft::resources const& res,
                      quantizer const& quantizer,
                      raft::host_matrix_view<const InT, int64_t> dataset,
                      raft::host_matrix_view<OutT, int64_t> out)
 {
+  constexpr bool encoding = std::is_integral_v<OutT>;
+  using T                 = std::conditional_t<encoding, InT, OutT>;
+  using QuantI            = std::conditional_t<encoding, OutT, InT>;
   RAFT_EXPECTS(std::holds_alternative<quantizer::global_type>(quantizer.bounds()),
                "Host quantization requires global parameters");
   auto const& range = std::get<quantizer::global_type>(quantizer.bounds());
@@ -748,11 +753,10 @@ auto max_error(
           raft::identity_op{},
           raft::max_op{});
       } else if (out) {
-        apply_op<T, QuantI>(
-          res,
-          ops,
-          input,
-          raft::make_device_matrix_view<QuantI, int64_t>(codes, input.extent(0), dim));
+        apply_op(res,
+                 ops,
+                 input,
+                 raft::make_device_matrix_view<QuantI, int64_t>(codes, input.extent(0), dim));
       }
     });
   });
