@@ -1241,6 +1241,25 @@ if(NOT BUILD_CPU_ONLY)
       "${cutile_fused_1nn_tiles}" @ONLY
     )
     list(APPEND cutile_fused_1nn_files "${cutile_fused_1nn_tiles}")
+
+    set(bounded_gemm_cutile_dir
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/bounded_gemm/cutile"
+    )
+    generate_cutile_kernels(
+      cutile_bounded_gemm_files
+      KERNEL_DIR "${bounded_gemm_cutile_dir}"
+      KERNEL_BASENAME "bounded_gemm"
+      KERNEL_PYTHON "bounded_gemm_kernel.py"
+      EXPORT_SCRIPT "export_bounded_gemm.py"
+      OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/neighbors/bounded_gemm/cutile"
+      MATRIX_JSON_FILE "${bounded_gemm_cutile_dir}/bounded_gemm_cutile_matrix.json"
+                       PYTHON "${cutile_python}" BIN2C "${cutile_bin2c}"
+      FRAGMENT_TAG_FORMAT_CUBIN
+        "cuvs::neighbors::detail::fragment_tag_bounded_gemm_cubin<cuvs::neighbors::detail::tag_@data_abbrev@, cuvs::detail::jit_lto::@arch_tag@>"
+      FRAGMENT_TAG_HEADER_FILES
+        "<cuvs/detail/jit_lto/bounded_gemm/bounded_gemm_fragments.hpp>"
+        "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>" "<cuvs/detail/jit_lto/common_fragments.hpp>"
+    )
   endif()
   # Note that this matrix contains an `arch_includes` placeholder, since we don't currently have a
   # way to do an item-wise transform on a list after computing the matrix product and before
@@ -1583,7 +1602,10 @@ if(NOT BUILD_CPU_ONLY)
     target_sources(
       cuvs_objs
       PRIVATE ${cutile_fused_1nn_files}
-              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu ${cutile_smoke_files}
+              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
+              ${cutile_bounded_gemm_files}
+              src/neighbors/detail/bounded_gemm/cutile/bounded_gemm_tile.cu
+              ${cutile_smoke_files}
     )
   endif()
 
