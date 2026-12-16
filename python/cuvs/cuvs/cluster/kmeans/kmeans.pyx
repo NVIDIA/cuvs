@@ -113,6 +113,14 @@ cdef class KMeansParams:
         Whether to use hierarchical (balanced) kmeans or not
     hierarchical_n_iters : int
         For hierarchical k-means , defines the number of training iterations
+    auto_pad_features : bool, default=True
+        Allow padding the features with zero columns to the next 16-byte row
+        (a multiple of 4 for float32, 8 for float16) when that is expected to
+        make the nearest-centroid assignment faster. Applies to standard k-means
+        with device data; results match the unpadded
+        computation up to floating-point rounding. Each padded call allocates
+        a temporary zero-padded copy of X on the GPU; set to False to never
+        allocate it, e.g. when GPU memory is tight.
     """
 
     def __cinit__(self):
@@ -134,7 +142,8 @@ cdef class KMeansParams:
                  init_size=None,
                  device_buffer_samples=None,
                  hierarchical=None,
-                 hierarchical_n_iters=None):
+                 hierarchical_n_iters=None,
+                 auto_pad_features=None):
         if metric is not None:
             self.params.metric = <cuvsDistanceType>DISTANCE_TYPES[metric]
         if n_clusters is not None:
@@ -165,6 +174,8 @@ cdef class KMeansParams:
                 raise ValueError("Setting hierarchical_n_iters requires"
                                  " `hierarchical` to be also set to True")
             self.params.hierarchical_n_iters = hierarchical_n_iters
+        if auto_pad_features is not None:
+            self.params.auto_pad_features = auto_pad_features
 
     @property
     def metric(self):
@@ -217,6 +228,10 @@ cdef class KMeansParams:
     @property
     def hierarchical_n_iters(self):
         return self.params.hierarchical_n_iters
+
+    @property
+    def auto_pad_features(self):
+        return self.params.auto_pad_features
 
 
 FitOutput = namedtuple("FitOutput", "centroids inertia n_iter")

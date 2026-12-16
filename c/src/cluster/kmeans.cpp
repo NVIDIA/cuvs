@@ -40,6 +40,7 @@ cuvs::cluster::kmeans::params convert_params(const cuvsKMeansParams& params)
   kmeans_params.batch_centroids     = params.batch_centroids;
   kmeans_params.init_size             = params.init_size;
   kmeans_params.device_buffer_samples  = params.device_buffer_samples;
+  kmeans_params.auto_pad_features      = params.auto_pad_features;
   return kmeans_params;
 }
 
@@ -277,7 +278,8 @@ extern "C" cuvsError_t cuvsKMeansParamsCreate(cuvsKMeansParams_t* params)
       .hierarchical         = false,
       .hierarchical_n_iters = static_cast<int>(cpp_balanced_params.n_iters),
       .device_buffer_samples = cpp_params.device_buffer_samples,
-      .init_size            = cpp_params.init_size};
+      .init_size            = cpp_params.init_size,
+      .auto_pad_features    = cpp_params.auto_pad_features};
   });
 }
 

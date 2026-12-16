@@ -233,15 +233,16 @@ struct params : base_params {
    */
   std::optional<ann_assignment_params> ann_params = std::nullopt;
 
-  // TODO(auto_pad_features): add balanced k-means
   /**
-   * Allow padding `n_features` with zero columns to the next 16-byte row
-   * when that is expected to make the nearest-centroid assignment faster
+   * Allow padding `n_features` with zero columns to the next 16-byte row (a multiple of 4 for
+   * `float`, 8 for `half`) when that is expected to make the nearest-centroid assignment faster.
    *
-   * Applies to `fit`, `predict` and `fit_predict` with `float` data in device memory. Host-data
-   * (batched) `fit`, `double` data and balanced k-means are never padded.
+   * Applies to `fit`, `predict` and `fit_predict` with `float` or `half` data in device memory.
+   * Host-data (batched) `fit` and `double` data are never padded. The padded copy of X is
+   * temporary, so this costs GPU memory and a copy per call.
    *
-   * Default: true (prefer performance). Set to `false` to never allocate the padded copy and save GPU memory.
+   * Default: true (prefer performance). Set to `false` to never allocate the padded copy and save
+   * GPU memory.
    */
   bool auto_pad_features = true;
 };

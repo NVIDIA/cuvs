@@ -48,6 +48,7 @@ struct cuvsKMeansParams {
   int hierarchical_n_iters;
   int64_t device_buffer_samples;
   int64_t init_size;
+  bool auto_pad_features;
   cuvsDistanceType metric;
 };
 ```
@@ -68,6 +69,7 @@ struct cuvsKMeansParams {
 | `hierarchical_n_iters` | `int` | For hierarchical k-means , defines the number of training iterations |
 | `device_buffer_samples` | `int64_t` | Number of samples to process per GPU batch for the batched (host-data) API.<br />Default: 0, which uses n_samples (process all at once). For a single host input matrix, this creates one full-dataset input buffer on the GPU, even when a stream pool is configured. Set a positive value less than n_samples to stream that matrix in smaller batches. Multiple batches use one input buffer without a stream pool and two when an auxiliary stream enables transfer/compute overlap. No stream pool is configured by default, so transfers and compute are serialized. Call cuvsResourcesSetStreamPool(res, 1) to enable overlap for multiple batches. Each input buffer uses about device_buffer_samples * n_features * sizeof(value_type) bytes (substitute n_samples when device_buffer_samples is 0), excluding algorithm workspaces and optional sample-weight buffers. |
 | `init_size` | `int64_t` | Number of samples to draw for KMeansPlusPlus initialization. When set to 0, uses heuristic min(3 * n_clusters, n_samples) for host data, or n_samples for device data. |
+| `auto_pad_features` | `bool` | Allow padding n_features with zero columns to the next 16-byte row (a multiple of 4 for float32, 8 for float16) when that is expected to make the nearest-centroid assignment faster. Applies to device data and standard k-means only; The padding allocates a temporary zero-padded copy of X. Set to false to never allocate it, saving memory.<br />Default: true (prefer performance). |
 | `metric` | [`cuvsDistanceType`](/api-reference/c-api-distance-distance#cuvsdistancetype) |  |
 
 <a id="cuvskmeansparamscreate"></a>

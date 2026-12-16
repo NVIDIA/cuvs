@@ -31,11 +31,12 @@ Hyper-parameters for the kmeans algorithm
 | `device_buffer_samples` | `int, default=0` | Number of samples to process per GPU batch when fitting with host (numpy) data. The default, 0, uses n_samples: a single host input matrix is processed all at once using one full-dataset input buffer on the GPU, even when a stream pool is configured. Set a positive value less than n_samples to stream that matrix in smaller batches. Only used by the batched (host-data) code path. Reducing device_buffer_samples can help reduce GPU memory pressure but increases overhead as the number of times centroid adjustments are computed increases. Multiple batches use one input buffer without a stream pool and two when an auxiliary stream enables transfer/compute overlap. Resources have no stream pool by default, so transfers and compute are serialized. Call ``resources.set_stream_pool(1)`` before fitting to enable overlap for multiple batches. Each input buffer uses approximately ``device_buffer_samples * n_features * X.dtype.itemsize`` bytes, excluding algorithm workspaces and optional sample-weight buffers. Substitute n_samples for device_buffer_samples in this estimate when it is 0. |
 | `hierarchical` | `bool` | Whether to use hierarchical (balanced) kmeans or not |
 | `hierarchical_n_iters` | `int` | For hierarchical k-means , defines the number of training iterations |
+| `auto_pad_features` | `bool, default=True` | Allow padding the features with zero columns to the next 16-byte row (a multiple of 4 for float32, 8 for float16) when that is expected to make the nearest-centroid assignment faster. Applies to standard k-means with device data; results match the unpadded computation up to floating-point rounding. Each padded call allocates a temporary zero-padded copy of X on the GPU; set to False to never allocate it, e.g. when GPU memory is tight. |
 
 **Constructor**
 
 ```python
-def __init__(self, *, metric=None, n_clusters=None, init_method=None, max_iter=None, tol=None, n_init=None, oversampling_factor=None, batch_samples=None, batch_centroids=None, init_size=None, device_buffer_samples=None, hierarchical=None, hierarchical_n_iters=None)
+def __init__(self, *, metric=None, n_clusters=None, init_method=None, max_iter=None, tol=None, n_init=None, oversampling_factor=None, batch_samples=None, batch_centroids=None, init_size=None, device_buffer_samples=None, hierarchical=None, hierarchical_n_iters=None, auto_pad_features=None)
 ```
 
 **Members**
@@ -55,6 +56,7 @@ def __init__(self, *, metric=None, n_clusters=None, init_method=None, max_iter=N
 | `device_buffer_samples` | property |
 | `hierarchical` | property |
 | `hierarchical_n_iters` | property |
+| `auto_pad_features` | property |
 
 ### metric
 
@@ -132,6 +134,12 @@ def hierarchical(self)
 
 ```python
 def hierarchical_n_iters(self)
+```
+
+### auto_pad_features
+
+```python
+def auto_pad_features(self)
 ```
 
 ## cluster_cost

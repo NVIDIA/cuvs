@@ -1142,6 +1142,7 @@ void kmeans_fit(
     auto sqrdNormError    = raft::make_device_scalar<DataT>(handle, DataT{0});
 
     auto d_prior_cost = raft::make_device_scalar<DataT>(handle, DataT{0});
+    auto d_prev_cost  = raft::make_device_scalar<DataT>(handle, DataT{0});  // one iteration back
     auto d_done_flag  = raft::make_device_scalar<int>(handle, 0);
     auto h_done_flag  = raft::make_pinned_scalar<int>(handle, 0);
 
@@ -1289,6 +1290,7 @@ void kmeans_fit(
 
       auto d_cost_view  = raft::make_device_scalar_view<const DataT>(clustering_cost.data_handle());
       auto d_prior_view = d_prior_cost.view();
+      auto d_prev_view  = d_prev_cost.view();
       auto d_norm_view  = raft::make_device_scalar_view<const DataT>(sqrdNormError.data_handle());
       auto d_done_view  = d_done_flag.view();
       DataT tol         = iter_params.tol;
@@ -1298,6 +1300,8 @@ void kmeans_fit(
         handle,
         raft::make_device_vector_view<int, int>(d_done_flag.data_handle(), 1),
         [=] __device__(int) {
+          // Keep the previous iteration's cost before check_convergence replaces it.
+          *d_prev_view.data_handle() = *d_prior_view.data_handle();
           check_convergence(d_cost_view, d_prior_view, d_norm_view, tol, iter, d_done_view);
           return *d_done_view.data_handle();
         });
@@ -1309,7 +1313,21 @@ void kmeans_fit(
       // centroid finalization and convergence before it can consume it.
     }
 
-    {
+    // Inertia: reuse the last iteration's cost, which is one centroid update stale, when the cost
+    // changed by less than 0.1% over the last iteration; the skipped update is then
+    // expected to change it even less.
+    constexpr DataT kReuseCostTol = DataT{1e-3};
+    const IndexT n_done = std::min(n_current_iter, static_cast<IndexT>(iter_params.max_iter));
+    bool reuse_cost     = false;
+    if (!use_ann && n_done >= 2) {
+      DataT last_cost, prev_cost;
+      raft::copy(&last_cost, clustering_cost.data_handle(), 1, stream);
+      raft::copy(&prev_cost, d_prev_cost.data_handle(), 1, stream);
+      raft::resource::sync_stream(handle);
+      reuse_cost = std::abs(prev_cost - last_cost) <= kReuseCostTol * std::abs(last_cost);
+      if (reuse_cost) { iter_inertia = last_cost; }
+    }
+    if (!reuse_cost) {
       auto centroids_const = raft::make_device_matrix_view<const DataT, IndexT>(
         cur_centroids_ptr, n_clusters, n_features);
 
@@ -1655,6 +1673,21 @@ void kmeans_predict_fp16(raft::resources const& handle,
                "invalid parameter (centroids.extent(1) != n_features)");
 
   raft::default_logger().set_level(pams.verbosity);
+  const IndexT padded =
+    kmeans_padded_features(handle, pams, X.data_handle(), n_samples, n_features, true);
+  if (padded > 0) {
+    auto X_padded         = make_padded_copy(handle, X, padded);
+    auto centroids_padded = make_padded_copy(handle, centroids, padded);
+    kmeans_predict_fp16<IndexT, LabelT>(handle,
+                                        pams,
+                                        raft::make_const_mdspan(X_padded.view()),
+                                        sample_weight,
+                                        raft::make_const_mdspan(centroids_padded.view()),
+                                        labels,
+                                        normalize_weight,
+                                        inertia);
+    return;
+  }
 
   const float* weight_ptr = sample_weight.has_value() ? sample_weight->data_handle() : nullptr;
   auto normalized_weight =
