@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace cuvs::bench {
 
@@ -51,10 +52,9 @@ struct ground_truth_map {
     We generate the filtered ground truth values and build unordered_maps with them to
     enable O(1) lookup. We need enough ground truth values to compute recall correctly
     though. But the ground truth file only contains `max_k_` values per row; if there are
-    less valid values than k among them, we overestimate the recall. Essentially, we compare
-    the first `gt_maps_[query_idx].size()` values of the algorithm output, and this value can be
-    less than `k`. In the extreme case of very high filtering rate, we may be bypassing
-    entire rows of results. However, this is still better than no recall estimate at all.
+    fewer than `k` eligible values among them, the denominator is smaller than `k`, so recall
+    can be overestimated if eligible neighbors are missing from the file. Rows with no known
+    eligible neighbors do not contribute to recall.
 
     */
     auto ground_truth_set = blob<T>(file_name);
@@ -88,7 +88,8 @@ struct ground_truth_map {
               "Duplicate neighbor id found in ground truth set for query " +
               std::to_string(query_idx));
           }
-          gt_maps_[query_idx][id] = neighbor_rank;
+          auto& ranks = gt_maps_[query_idx];
+          ranks[id]   = ranks.size();
         }
       }
     };

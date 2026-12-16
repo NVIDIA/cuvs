@@ -128,6 +128,17 @@ endif()
 include(cmake/thirdparty/get_nlohmann_json)
 include(cmake/thirdparty/get_sqlite)
 
+if(BUILD_TESTS)
+  add_executable(ANN_BENCH_GROUND_TRUTH_TEST tests/ground_truth_map.cpp)
+  target_compile_features(ANN_BENCH_GROUND_TRUTH_TEST PRIVATE cxx_std_20)
+  target_compile_definitions(ANN_BENCH_GROUND_TRUTH_TEST PRIVATE BUILD_CPU_ONLY)
+  target_link_libraries(
+    ANN_BENCH_GROUND_TRUTH_TEST
+    PRIVATE GTest::gtest_main nlohmann_json::nlohmann_json Threads::Threads ${CMAKE_DL_LIBS}
+  )
+  add_test(NAME ANN_BENCH_GROUND_TRUTH_TEST COMMAND ANN_BENCH_GROUND_TRUTH_TEST)
+endif()
+
 if(CUVS_ANN_BENCH_USE_GGNN)
   include(cmake/thirdparty/get_ggnn)
 endif()
