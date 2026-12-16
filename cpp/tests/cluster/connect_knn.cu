@@ -176,8 +176,10 @@ class ConnectKNNTest : public ::testing::TestWithParam<ConnectKNNInputs> {
       ASSERT_EQ(connect(database_d, mst_coo_d, color_d.data(), reduction_op), 1);
     }
 
-    // Both paths join the components through their closest points, so the trees have the
-    // same weight (the edges themselves can differ on ties).
+    // The device path joins the components through their closest points. On blobs, the host
+    // path's sampled and refined queries find the same pairs, so the trees have the same weight
+    // (the edges themselves can differ on ties). The random join it replaced added 45-49 to
+    // the total weight on these inputs.
     ASSERT_EQ(mst_coo.n_edges, ps.n_rows - 1);
     ASSERT_EQ(mst_coo_d.n_edges, ps.n_rows - 1);
     std::vector<T> weights_h(mst_coo.n_edges);

@@ -42,7 +42,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <numeric>
+#include <random>
 #include <type_traits>
+#include <vector>
 
 namespace cuvs::sparse::neighbors::detail {
 
@@ -440,18 +443,20 @@ DI bool is_closer(const raft::KeyValuePair<value_idx, value_t>& a,
 
 /**
  * Merge one tile of pairwise distances into the running cross-component 1-nn of each of its
- * rows. One warp handles one row.
- * @param[inout] kvp nearest neighbor (key) and distance (value) of every row of X so far
- * @param[in] dists distances between rows [row_offset, row_offset + n_tile_rows) and
+ * query rows. One warp handles one query.
+ * @param[inout] kvp nearest neighbor (key) and distance (value) of every query so far
+ * @param[in] dists distances between queries [query_offset, query_offset + n_tile_rows) and
  *            rows [col_offset, col_offset + n_tile_cols) of X, row-major
+ * @param[in] query_ids row of X of every query
  * @param[in] colors component of every row of X
  * @param[in] reduction_op reduction operation, used for the core distances of mutual reachability
  */
 template <typename value_idx, typename value_t, typename red_op>
 RAFT_KERNEL masked_1nn_tile_kernel(raft::KeyValuePair<value_idx, value_t>* kvp,
                                    const value_t* dists,
+                                   const value_idx* query_ids,
                                    const value_idx* colors,
-                                   value_idx row_offset,
+                                   value_idx query_offset,
                                    value_idx n_tile_rows,
                                    value_idx col_offset,
                                    value_idx n_tile_cols,
@@ -462,7 +467,8 @@ RAFT_KERNEL masked_1nn_tile_kernel(raft::KeyValuePair<value_idx, value_t>* kvp,
   if (row >= n_tile_rows) return;
   int lane = threadIdx.x % raft::WarpSize;
 
-  value_idx global_row     = row_offset + row;
+  value_idx query          = query_offset + row;
+  value_idx global_row     = query_ids[query];
   value_idx row_color      = colors[global_row];
   const value_t* row_dists = dists + static_cast<size_t>(row) * n_tile_cols;
 
@@ -485,49 +491,54 @@ RAFT_KERNEL masked_1nn_tile_kernel(raft::KeyValuePair<value_idx, value_t>* kvp,
     if (is_closer(other, best)) { best = other; }
   }
 
-  if (lane == 0 && is_closer(best, kvp[global_row])) { kvp[global_row] = best; }
+  if (lane == 0 && is_closer(best, kvp[query])) { kvp[query] = best; }
 }
 
 /**
- * Compute the cross-component 1-nearest neighbors for each row in X when X is in host memory.
+ * Compute the cross-component 1-nearest neighbor of some rows of X (the queries) when X is in
+ * host memory.
  *
- * Gives the same nearest neighbors as `perform_1nn` (up to ties), but X does not have to fit in
- * device memory: it is copied to the device in tiles. Each tile of `row_batch_size` rows is
- * compared against every row of X, `candidate_batch_size` rows at a time, so X is copied to the
- * device ceil(n_rows / row_batch_size) times.
+ * X does not have to fit in device memory: queries are copied to the device `row_batch_size`
+ * rows at a time and compared against every row of X, `candidate_batch_size` rows at a time.
+ * X is copied to the device ceil(n_queries / row_batch_size) times.
  * @tparam value_idx
  * @tparam value_t
  * @param[in] handle raft handle
- * @param[out] kvp mapping of closest neighbor vertex and distance for each vertex
- * @param[out] nn_colors components of nearest neighbors for each vertex
- * @param[in] colors components of each vertex, on device
+ * @param[in] query_ids rows of X whose nearest neighbors are computed, on host
+ * @param[in] colors components of each row of X, on device
  * @param[in] X original dense data, on host
- * @param[in] row_batch_size number of rows whose nearest neighbors are computed at once
+ * @param[in] row_batch_size number of queries whose nearest neighbors are computed at once
  * @param[in] candidate_batch_size number of rows of X they are compared against at once
  * @param[in] reduction_op reduction operation for computing nearest neighbors
  * @param[in] metric distance metric
+ * @return nearest neighbor (key, -1 if there is none) and distance (value) of every query, on host
  */
 template <typename value_idx, typename value_t, typename red_op>
-void perform_1nn_host(raft::resources const& handle,
-                      raft::KeyValuePair<value_idx, value_t>* kvp,
-                      value_idx* nn_colors,
-                      value_idx* colors,
-                      raft::host_matrix_view<const value_t, value_idx> X,
-                      value_idx row_batch_size,
-                      value_idx candidate_batch_size,
-                      red_op reduction_op,
-                      cuvs::distance::DistanceType metric)
+std::vector<raft::KeyValuePair<value_idx, value_t>> perform_1nn_host(
+  raft::resources const& handle,
+  const std::vector<value_idx>& query_ids,
+  const value_idx* colors,
+  raft::host_matrix_view<const value_t, value_idx> X,
+  value_idx row_batch_size,
+  value_idx candidate_batch_size,
+  red_op reduction_op,
+  cuvs::distance::DistanceType metric)
 {
-  using OutT       = raft::KeyValuePair<value_idx, value_t>;
-  auto stream      = raft::resource::get_cuda_stream(handle);
-  value_idx n_rows = X.extent(0);
-  value_idx n_cols = X.extent(1);
+  using OutT          = raft::KeyValuePair<value_idx, value_t>;
+  auto stream         = raft::resource::get_cuda_stream(handle);
+  value_idx n_rows    = X.extent(0);
+  value_idx n_cols    = X.extent(1);
+  value_idx n_queries = query_ids.size();
+  row_batch_size      = std::min(row_batch_size, n_queries);
 
-  raft::linalg::map_offset(
-    handle, raft::make_device_vector_view<OutT, value_idx>(kvp, n_rows), [] __device__(value_idx) {
-      return OutT(-1, std::numeric_limits<value_t>::max());
-    });
+  auto kvp = raft::make_device_vector<OutT, value_idx>(handle, n_queries);
+  raft::linalg::map_offset(handle, kvp.view(), [] __device__(value_idx) {
+    return OutT(-1, std::numeric_limits<value_t>::max());
+  });
+  auto d_query_ids = raft::make_device_vector<value_idx, value_idx>(handle, n_queries);
+  raft::copy(d_query_ids.data_handle(), query_ids.data(), n_queries, stream);
 
+  std::vector<value_t> x_staging(static_cast<size_t>(row_batch_size) * n_cols);
   auto x_tile = raft::make_device_matrix<value_t, value_idx>(handle, row_batch_size, n_cols);
   auto y_tile = raft::make_device_matrix<value_t, value_idx>(handle, candidate_batch_size, n_cols);
   auto dists =
@@ -535,12 +546,16 @@ void perform_1nn_host(raft::resources const& handle,
 
   constexpr int block_size = 256;
 
-  for (value_idx row_offset = 0; row_offset < n_rows; row_offset += row_batch_size) {
-    value_idx n_tile_rows = std::min(row_batch_size, n_rows - row_offset);
-    raft::copy(x_tile.data_handle(),
-               X.data_handle() + static_cast<size_t>(row_offset) * n_cols,
-               static_cast<size_t>(n_tile_rows) * n_cols,
-               stream);
+  for (value_idx query_offset = 0; query_offset < n_queries; query_offset += row_batch_size) {
+    value_idx n_tile_rows = std::min(row_batch_size, n_queries - query_offset);
+    for (value_idx i = 0; i < n_tile_rows; ++i) {
+      std::copy_n(X.data_handle() + static_cast<size_t>(query_ids[query_offset + i]) * n_cols,
+                  n_cols,
+                  x_staging.data() + static_cast<size_t>(i) * n_cols);
+    }
+    // Copying from pageable memory returns once the copy is staged, so x_staging can be reused.
+    raft::copy(
+      x_tile.data_handle(), x_staging.data(), static_cast<size_t>(n_tile_rows) * n_cols, stream);
     // pairwise_distance takes 64-bit extents whatever value_idx is.
     auto x_view = raft::make_device_matrix_view<const value_t, int64_t>(
       x_tile.data_handle(), n_tile_rows, n_cols);
@@ -560,10 +575,11 @@ void perform_1nn_host(raft::resources const& handle,
 
       auto n_blocks =
         raft::ceildiv<size_t>(static_cast<size_t>(n_tile_rows) * raft::WarpSize, block_size);
-      masked_1nn_tile_kernel<<<n_blocks, block_size, 0, stream.get()>>>(kvp,
+      masked_1nn_tile_kernel<<<n_blocks, block_size, 0, stream.get()>>>(kvp.data_handle(),
                                                                         dists.data_handle(),
+                                                                        d_query_ids.data_handle(),
                                                                         colors,
-                                                                        row_offset,
+                                                                        query_offset,
                                                                         n_tile_rows,
                                                                         col_offset,
                                                                         n_tile_cols,
@@ -572,12 +588,46 @@ void perform_1nn_host(raft::resources const& handle,
     }
   }
 
-  LookupColorOp<value_idx, value_t> extract_colors_op(colors);
-  raft::linalg::map(
-    handle,
-    raft::make_device_vector_view<value_idx, value_idx>(nn_colors, n_rows),
-    extract_colors_op,
-    raft::make_const_mdspan(raft::make_device_vector_view<const OutT, value_idx>(kvp, n_rows)));
+  std::vector<OutT> h_kvp(n_queries);
+  raft::copy(h_kvp.data(), kvp.data_handle(), n_queries, stream);
+  raft::resource::sync_stream(handle, stream);
+  return h_kvp;
+}
+
+/**
+ * Choose up to `samples_per_component` rows of each component, with a fixed seed so the choice
+ * is the same on every run. 0 means all rows.
+ * @param[in] colors component of each row, drawn from [0, n_components)
+ * @return chosen rows, in increasing order
+ */
+template <typename value_idx>
+std::vector<value_idx> sample_rows_per_component(const std::vector<value_idx>& colors,
+                                                 value_idx n_components,
+                                                 value_idx samples_per_component)
+{
+  value_idx n_rows = colors.size();
+  std::vector<value_idx> rows;
+  if (samples_per_component == 0) {
+    rows.resize(n_rows);
+    std::iota(rows.begin(), rows.end(), value_idx{0});
+    return rows;
+  }
+
+  std::vector<std::vector<value_idx>> members(n_components);
+  for (value_idx i = 0; i < n_rows; ++i) {
+    members[colors[i]].push_back(i);
+  }
+  std::mt19937_64 gen(0);
+  for (auto& m : members) {
+    value_idx n_sampled = std::min<value_idx>(samples_per_component, m.size());
+    // Partial Fisher-Yates shuffle: the first n_sampled members become a uniform sample.
+    for (value_idx i = 0; i < n_sampled; ++i) {
+      std::swap(m[i], m[i + gen() % (m.size() - i)]);
+    }
+    rows.insert(rows.end(), m.begin(), m.begin() + n_sampled);
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
 }
 
 /**
@@ -587,8 +637,7 @@ void perform_1nn_host(raft::resources const& handle,
  * @param[inout] colors components array of source vertices
  * @param[inout] nn_colors nearest neighbors components array
  * @param[inout] kvp nearest neighbor source vertex / distance array
- * @param[inout] src_indices array of source vertex indices which will become arg_sort
- *               indices
+ * @param[inout] src_indices source vertex of each entry, sorted along with the other arrays
  * @param n_rows number of components in `colors`
  * @param stream stream for which to order CUDA operations
  */
@@ -600,9 +649,7 @@ void sort_by_color(raft::resources const& handle,
                    value_idx* src_indices,
                    size_t n_rows)
 {
-  auto exec_policy   = raft::resource::get_thrust_policy(handle);
-  auto arg_sort_iter = cuda::make_counting_iterator<value_idx>(0);
-  thrust::copy(exec_policy, arg_sort_iter, arg_sort_iter + n_rows, src_indices);
+  auto exec_policy = raft::resource::get_thrust_policy(handle);
 
   auto keys = thrust::make_zip_iterator(
     cuda::std::make_tuple(colors, nn_colors, (raft::KeyValuePair<value_idx, value_t>*)kvp));
@@ -663,16 +710,18 @@ void min_components_by_color(raft::sparse::COO<value_t, value_idx>& coo,
 }
 
 /**
- * Reduce the cross-component 1-nns of all data points to the smallest edge from each
+ * Reduce the cross-component 1-nns of data points to the smallest edge from each
  * component to each component it neighbors, and symmetrize the result.
  * @tparam value_idx
  * @tparam value_t
  * @param[in] handle raft handle
  * @param[out] out output edge list containing nearest cross-component edges.
- * @param[inout] colors component of each data point, drawn from a monotonically increasing set.
- *               Sorted in place.
- * @param[inout] nn_colors component of the nearest neighbor of each data point. Sorted in place.
- * @param[inout] kvp nearest neighbor and distance of each data point. Sorted in place.
+ * @param[inout] colors component of the data point of each entry, drawn from a monotonically
+ *               increasing set. Sorted in place.
+ * @param[inout] nn_colors component of the nearest neighbor of each entry. Sorted in place.
+ * @param[inout] kvp nearest neighbor and distance of each entry. Sorted in place.
+ * @param[inout] src_indices data point of each entry. Sorted in place.
+ * @param[in] n_entries number of entries (data points with a computed 1-nn)
  * @param[in] n_rows number of data points
  */
 template <typename value_idx, typename value_t, typename nnz_t>
@@ -681,26 +730,26 @@ void min_cross_component_edges(raft::resources const& handle,
                                value_idx* colors,
                                value_idx* nn_colors,
                                raft::KeyValuePair<value_idx, value_t>* kvp,
+                               value_idx* src_indices,
+                               value_idx n_entries,
                                value_idx n_rows)
 {
   auto stream = raft::resource::get_cuda_stream(handle);
-
-  rmm::device_uvector<value_idx> src_indices(n_rows, stream);
 
   /**
    * Sort data points by color (neighbors are not sorted)
    */
   // max_color + 1 = number of connected components
   // sort nn_colors by key w/ original colors
-  sort_by_color(handle, colors, nn_colors, kvp, src_indices.data(), n_rows);
+  sort_by_color(handle, colors, nn_colors, kvp, src_indices, n_entries);
 
   /**
    * Take the min for any duplicate colors
    */
   // Compute mask of duplicates
-  rmm::device_uvector<value_idx> out_index(n_rows + 1, stream);
+  rmm::device_uvector<value_idx> out_index(n_entries + 1, stream);
   raft::sparse::op::compute_duplicates_mask(
-    out_index.data(), colors, nn_colors, n_rows, stream.get());
+    out_index.data(), colors, nn_colors, n_entries, stream.get());
 
   thrust::exclusive_scan(raft::resource::get_thrust_policy(handle),
                          out_index.data(),
@@ -723,7 +772,7 @@ void min_cross_component_edges(raft::resources const& handle,
   // out_index[i + 1] is the group (color, nn_color pair) of entry i: the exclusive scan of the
   // mask of group starts is one behind.
   min_components_by_color(
-    min_edges, out_index.data() + 1, src_indices.data(), kvp, n_rows, stream.get());
+    min_edges, out_index.data() + 1, src_indices, kvp, n_entries, stream.get());
 
   /**
    * Symmetrize resulting edge list
@@ -810,14 +859,36 @@ void cross_component_nn(
               col_batch_size,
               reduction_op);
 
-  min_cross_component_edges(
-    handle, out, colors.data(), nn_colors.data(), temp_inds_dists.data(), n_rows);
+  rmm::device_uvector<value_idx> src_indices(n_rows, stream);
+  auto arg_sort_iter = cuda::make_counting_iterator<value_idx>(0);
+  thrust::copy(raft::resource::get_thrust_policy(handle),
+               arg_sort_iter,
+               arg_sort_iter + n_rows,
+               src_indices.data());
+
+  min_cross_component_edges(handle,
+                            out,
+                            colors.data(),
+                            nn_colors.data(),
+                            temp_inds_dists.data(),
+                            src_indices.data(),
+                            n_rows,
+                            n_rows);
 }
 
 /**
  * Connects the components of an otherwise unconnected knn graph, like the overload above, when
  * X is in host memory. X never has to fit in device memory: it is copied to the device in tiles
- * (see `perform_1nn_host`). The edges are the same as with X on device, up to ties.
+ * (see `perform_1nn_host`).
+ *
+ * With `samples_per_component` = 0, the 1-nn of every row is computed, which gives the same
+ * edges as with X on device (up to ties) at a cost of O(n_rows^2) distances. Otherwise only the
+ * 1-nn of up to `samples_per_component` rows of each component is computed, at a cost of
+ * O(n_components * samples_per_component * n_rows) distances per round, which grows with the
+ * number of components. The nearest neighbors found then become queries themselves,
+ * for up to `n_refine_rounds` rounds: the neighbor found in B for a sampled point of A is a point
+ * of B close to A, whose own 1-nn in A is at least as close, and so on. This walks each edge
+ * towards a locally closest pair of points.
  * @tparam value_idx
  * @tparam value_t
  * @param[in] handle raft handle
@@ -826,6 +897,9 @@ void cross_component_nn(
  * @param[in] X original (row-major) dense matrix on host for which knn graph was constructed.
  * @param[in] orig_colors array containing component number for each row of X, on device
  * @param[in] reduction_op reduction operation for computing nearest neighbors
+ * @param[in] samples_per_component number of rows of each component whose 1-nn is computed.
+ * 0 means all rows.
+ * @param[in] n_refine_rounds number of rounds in which the nearest neighbors found become queries
  * @param[in] row_batch_size number of rows whose nearest neighbors are computed at once.
  * 0 or a value above the number of rows of X means all rows.
  * @param[in] candidate_batch_size number of rows of X they are compared against at once.
@@ -839,10 +913,13 @@ void cross_component_nn(
   raft::host_matrix_view<const value_t, value_idx> X,
   const value_idx* orig_colors,
   red_op reduction_op,
+  value_idx samples_per_component,
+  int n_refine_rounds,
   value_idx row_batch_size,
   value_idx candidate_batch_size,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2SqrtExpanded)
 {
+  using OutT       = raft::KeyValuePair<value_idx, value_t>;
   auto stream      = raft::resource::get_cuda_stream(handle);
   value_idx n_rows = X.extent(0);
 
@@ -857,21 +934,69 @@ void cross_component_nn(
   raft::label::make_monotonic(
     colors.data(), const_cast<value_idx*>(orig_colors), n_rows, stream.get(), zero_based);
 
-  rmm::device_uvector<value_idx> nn_colors(n_rows, stream);
-  rmm::device_uvector<raft::KeyValuePair<value_idx, value_t>> temp_inds_dists(n_rows, stream);
+  std::vector<value_idx> h_colors(n_rows);
+  raft::copy(h_colors.data(), colors.data(), n_rows, stream);
+  raft::resource::sync_stream(handle, stream);
+  value_idx n_components = *std::max_element(h_colors.begin(), h_colors.end()) + 1;
 
-  perform_1nn_host(handle,
-                   temp_inds_dists.data(),
-                   nn_colors.data(),
-                   colors.data(),
-                   X,
-                   row_batch_size,
-                   candidate_batch_size,
-                   reduction_op,
-                   metric);
+  // Entries of the 1-nn: the row, its nearest neighbor in another component and their distance.
+  std::vector<value_idx> entry_rows;
+  std::vector<OutT> entry_kvp;
+  std::vector<bool> queried(n_rows, false);
 
-  min_cross_component_edges(
-    handle, out, colors.data(), nn_colors.data(), temp_inds_dists.data(), n_rows);
+  auto queries = sample_rows_per_component(h_colors, n_components, samples_per_component);
+  for (int round = 0; round <= n_refine_rounds && !queries.empty(); ++round) {
+    for (auto q : queries) {
+      queried[q] = true;
+    }
+    auto kvp = perform_1nn_host(handle,
+                                queries,
+                                colors.data(),
+                                X,
+                                row_batch_size,
+                                candidate_batch_size,
+                                reduction_op,
+                                metric);
+
+    std::vector<value_idx> next_queries;
+    for (size_t i = 0; i < queries.size(); ++i) {
+      if (kvp[i].key == -1) { continue; }  // only one component
+      entry_rows.push_back(queries[i]);
+      entry_kvp.push_back(kvp[i]);
+      if (!queried[kvp[i].key]) {
+        queried[kvp[i].key] = true;
+        next_queries.push_back(kvp[i].key);
+      }
+    }
+    std::sort(next_queries.begin(), next_queries.end());
+    queries = std::move(next_queries);
+  }
+
+  value_idx n_entries = entry_rows.size();
+  std::vector<value_idx> entry_colors(n_entries);
+  std::vector<value_idx> entry_nn_colors(n_entries);
+  for (value_idx i = 0; i < n_entries; ++i) {
+    entry_colors[i]    = h_colors[entry_rows[i]];
+    entry_nn_colors[i] = h_colors[entry_kvp[i].key];
+  }
+
+  rmm::device_uvector<value_idx> d_rows(n_entries, stream);
+  rmm::device_uvector<value_idx> d_colors(n_entries, stream);
+  rmm::device_uvector<value_idx> d_nn_colors(n_entries, stream);
+  rmm::device_uvector<OutT> d_kvp(n_entries, stream);
+  raft::copy(d_rows.data(), entry_rows.data(), n_entries, stream);
+  raft::copy(d_colors.data(), entry_colors.data(), n_entries, stream);
+  raft::copy(d_nn_colors.data(), entry_nn_colors.data(), n_entries, stream);
+  raft::copy(d_kvp.data(), entry_kvp.data(), n_entries, stream);
+
+  min_cross_component_edges(handle,
+                            out,
+                            d_colors.data(),
+                            d_nn_colors.data(),
+                            d_kvp.data(),
+                            d_rows.data(),
+                            n_entries,
+                            n_rows);
 }
 
 };  // end namespace cuvs::sparse::neighbors::detail

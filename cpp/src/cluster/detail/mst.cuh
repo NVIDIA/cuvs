@@ -181,8 +181,9 @@ void connect_knn_graph(
  * Connect an unconnected knn graph (one in which mst returns an msf). The
  * device buffers underlying the Graph_COO object are modified in-place.
  *
- * Gives the same edges as the overload for X on device, up to ties: each
- * component is joined to its nearest components through their closest points.
+ * Each component is joined to its nearest components through close points: the
+ * nearest neighbors in other components of a sample of its points, refined by using
+ * the neighbors found as queries (see the host overload of cross_component_nn).
  * X does not have to fit in device memory, it is copied to the device in tiles.
  * @tparam value_idx index type
  * @tparam value_t floating-point value type
@@ -222,9 +223,25 @@ void connect_knn_graph(
   // (8192 x 8192 floats = 256 MiB).
   static constexpr value_idx row_batch_size       = 8192;
   static constexpr value_idx candidate_batch_size = 8192;
+  // Computing the 1-nn of every row costs O(m^2) distances, too slow for data that does not fit
+  // on the device. Sampled rows of each component, refined by a few rounds of the neighbors they
+  // find, cost O(n_components * samples * m) and gave the same labels as all rows on HDBSCAN
+  // benchmarks, including components whose closest points are rarely sampled. The cost grows
+  // with the number of components: at m = 2M x 32, it added 0.7 s to the fit with 20 components
+  // and 52 s with 2000. The all-pairs join with X on device took 175 s, whatever the number.
+  static constexpr value_idx samples_per_component = 256;
+  static constexpr int n_refine_rounds             = 3;
 
-  cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(
-    handle, connected_edges, X, color, reduction_op, row_batch_size, candidate_batch_size, metric);
+  cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
+                                                                  connected_edges,
+                                                                  X,
+                                                                  color,
+                                                                  reduction_op,
+                                                                  samples_per_component,
+                                                                  n_refine_rounds,
+                                                                  row_batch_size,
+                                                                  candidate_batch_size,
+                                                                  metric);
 
   merge_connecting_edges(handle, connected_edges, msf, m, color);
 }

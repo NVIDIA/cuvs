@@ -93,7 +93,14 @@ void cross_component_nn(
 /**
  * Connects the components of an otherwise unconnected knn graph, like the overload above, when
  * X is in host memory. X never has to fit in device memory: it is copied to the device in tiles.
- * The edges are the same as with X on device, up to ties.
+ *
+ * With samples_per_component = 0, the edges are the same as with X on device, up to ties, at a
+ * cost of O(n_rows^2) distances. Otherwise the 1-nn of only up to samples_per_component rows of
+ * each component is computed, then refined for n_refine_rounds rounds by using the neighbors
+ * found as queries. That costs O(n_components * samples_per_component * n_rows) distances:
+ * linear in n_rows, but also linear in the number of components, so a graph with thousands of
+ * components costs many times more than one with tens. The edges join each component to
+ * neighboring components through close, not necessarily closest, points.
  * @tparam value_idx
  * @tparam value_t
  * @param[in] handle raft handle
@@ -102,8 +109,11 @@ void cross_component_nn(
  * @param[in] X original (row-major) dense matrix on host for which knn graph was constructed.
  * @param[in] orig_colors array containing component number for each row of X, on device
  * @param[in] reduction_op reduction operation for computing nearest neighbors
+ * @param[in] samples_per_component number of rows of each component whose 1-nn is computed,
+ * chosen with a fixed seed. 0 means all rows.
+ * @param[in] n_refine_rounds number of rounds in which the nearest neighbors found become queries
  * @param[in] row_batch_size number of rows whose nearest neighbors are computed at once. X is
- * copied to the device ceil(n_rows / row_batch_size) times. 0 means all rows.
+ * copied to the device ceil(n_queries / row_batch_size) times. 0 means all rows.
  * @param[in] candidate_batch_size number of rows of X they are compared against at once. Together
  * with row_batch_size, it sets the size of the distance tile on the device. 0 means all rows.
  * @param[in] metric distance metric
@@ -115,12 +125,22 @@ void cross_component_nn(
   raft::host_matrix_view<const value_t, value_idx> X,
   const value_idx* orig_colors,
   red_op reduction_op,
+  value_idx samples_per_component     = 0,
+  int n_refine_rounds                 = 0,
   value_idx row_batch_size            = 0,
   value_idx candidate_batch_size      = 0,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2SqrtExpanded)
 {
-  detail::cross_component_nn(
-    handle, out, X, orig_colors, reduction_op, row_batch_size, candidate_batch_size, metric);
+  detail::cross_component_nn(handle,
+                             out,
+                             X,
+                             orig_colors,
+                             reduction_op,
+                             samples_per_component,
+                             n_refine_rounds,
+                             row_batch_size,
+                             candidate_batch_size,
+                             metric);
 }
 
 };  // end namespace cuvs::sparse::neighbors
