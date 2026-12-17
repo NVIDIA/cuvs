@@ -131,6 +131,9 @@ def predict(Params params, dataset, centroids, labels, soar_labels=None,
     >>> soar_labels = predict(Params(), X, centroids, labels)
     """
 
+    if params is None:
+        raise TypeError("params must be a Params instance")
+
     dataset_ai = wrap_array(dataset)
     _check_input_array(dataset_ai, [np.dtype("float32")])
 
