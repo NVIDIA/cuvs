@@ -11,15 +11,10 @@
 #include <cuvs/core/bloom_filter.hpp>
 #include <raft/core/error.hpp>
 
-#include <cuda_runtime_api.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <list>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace cuvs::neighbors::cagra::detail {
 
@@ -37,101 +32,6 @@ std::uint64_t cagra_payload_hash(PayloadT const& payload)
   }
   return hash;
 }
-
-template <typename PayloadT>
-struct cagra_device_payload_owner {
-  struct state {
-    PayloadT host_payload;
-    PayloadT* device_payload{nullptr};
-    cudaStream_t stream{};
-    cudaEvent_t ready_event{};
-    int device{-1};
-    std::mutex mutex;
-
-    explicit state(PayloadT payload) : host_payload(payload) {}
-
-    ~state() noexcept
-    {
-      if (device_payload != nullptr) {
-        RAFT_CUDA_TRY_NO_THROW(cudaFreeAsync(device_payload, stream));
-      }
-      if (ready_event != nullptr) { RAFT_CUDA_TRY_NO_THROW(cudaEventDestroy(ready_event)); }
-    }
-
-    PayloadT* dev_ptr(cudaStream_t cuda_stream)
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (device_payload == nullptr) {
-        RAFT_CUDA_TRY(cudaGetDevice(&device));
-        RAFT_CUDA_TRY(cudaMallocAsync(
-          reinterpret_cast<void**>(&device_payload), sizeof(PayloadT), cuda_stream));
-        RAFT_CUDA_TRY(cudaMemcpyAsync(
-          device_payload, &host_payload, sizeof(PayloadT), cudaMemcpyHostToDevice, cuda_stream));
-        RAFT_CUDA_TRY(cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming));
-        RAFT_CUDA_TRY(cudaEventRecord(ready_event, cuda_stream));
-        stream = cuda_stream;
-      } else {
-        RAFT_CUDA_TRY(cudaStreamWaitEvent(cuda_stream, ready_event, 0));
-      }
-      return device_payload;
-    }
-  };
-
-  // PayloadT is copied to device by value. Pointer fields inside PayloadT are shallow-copied and
-  // must already point to device-addressable memory that remains valid while the cached payload is
-  // usable.
-  struct cache_key {
-    std::uint64_t payload_hash{};
-    int device{};
-
-    bool operator==(cache_key const& other) const
-    {
-      return payload_hash == other.payload_hash && device == other.device;
-    }
-  };
-
-  struct cache_key_hash {
-    std::size_t operator()(cache_key const& key) const
-    {
-      auto seed = static_cast<std::size_t>(key.payload_hash);
-      seed ^= static_cast<std::size_t>(key.device) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-      return seed;
-    }
-  };
-
-  cagra_device_payload_owner() = default;
-
-  void* dev_ptr(PayloadT payload, cudaStream_t stream) const
-  {
-    int device{};
-    RAFT_CUDA_TRY(cudaGetDevice(&device));
-
-    // Keep cached payload copies for process lifetime to avoid per-search allocation/copy churn.
-    // Cross-stream reuse is ordered by each state's ready_event before kernels consume the pointer.
-    const auto key = cache_key{cagra_payload_hash(payload), device};
-    state* selected_state{};
-    {
-      std::lock_guard<std::mutex> lock(cache_mutex_);
-      auto& entries = cache_[key];
-      for (auto& cached : entries) {
-        if (std::memcmp(&cached.host_payload, &payload, sizeof(PayloadT)) == 0) {
-          selected_state = &cached;
-          break;
-        }
-      }
-      if (selected_state == nullptr) {
-        entries.emplace_back(payload);
-        selected_state = &entries.back();
-      }
-    }
-
-    return selected_state->dev_ptr(stream);
-  }
-
- private:
-  mutable std::mutex cache_mutex_;
-  mutable std::unordered_map<cache_key, std::list<state>, cache_key_hash> cache_;
-};
 
 template <typename T>
 struct is_bitset_filter : std::false_type {};
@@ -180,29 +80,29 @@ template <typename FilterT>
   return ::cuvs::neighbors::detail::bloom_filter_factory::make(*bloom_filter_obj);
 }
 
-template <typename PayloadT>
-void* get_cagra_device_payload(PayloadT payload, cudaStream_t stream)
+/// Host: copy a bitset or bloom filter payload into @ref cagra_sample_filter::inline_data.
+template <typename SourceIndexT, typename PayloadT>
+void set_inline_cagra_filter_payload(cagra_sample_filter<SourceIndexT>& out,
+                                     PayloadT const& payload)
 {
-  static cagra_device_payload_owner<PayloadT> owner;
-  return owner.dev_ptr(payload, stream);
+  static_assert(std::is_trivially_copyable_v<PayloadT>);
+  static_assert(sizeof(PayloadT) <= cagra_sample_filter<SourceIndexT>::inline_capacity,
+                "Filter payload must fit in cagra_sample_filter::inline_data");
+  static_assert(alignof(PayloadT) <= cagra_sample_filter<SourceIndexT>::inline_alignment,
+                "Filter payload alignment must not exceed cagra_sample_filter::inline_alignment");
+  std::memcpy(out.inline_data, &payload, sizeof(PayloadT));
+  out.filter_data     = nullptr;
+  out.has_inline_data = true;
 }
 
 template <typename SourceIndexT, typename FilterT>
-void* make_cagra_bitset_filter_payload(const FilterT& filter, cudaStream_t stream)
-{
-  return get_cagra_device_payload(make_cagra_bitset_filter_storage<SourceIndexT>(filter), stream);
-}
-
-template <typename SourceIndexT, typename FilterT>
-void fill_cagra_sample_filter(cagra_sample_filter<SourceIndexT>& out,
-                              const FilterT& filter,
-                              cudaStream_t stream)
+void fill_cagra_sample_filter(cagra_sample_filter<SourceIndexT>& out, const FilterT& filter)
 {
   using DecayedFilter = std::decay_t<FilterT>;
   if constexpr (is_bitset_filter<DecayedFilter>::value) {
-    out.filter_data = make_cagra_bitset_filter_payload<SourceIndexT>(filter, stream);
+    set_inline_cagra_filter_payload(out, make_cagra_bitset_filter_storage<SourceIndexT>(filter));
   } else if constexpr (is_bloom_filter<DecayedFilter>::value) {
-    out.filter_data = get_cagra_device_payload(make_cagra_bloom_filter_storage(filter), stream);
+    set_inline_cagra_filter_payload(out, make_cagra_bloom_filter_storage(filter));
   } else if constexpr (is_udf_filter<DecayedFilter>::value) {
     out.filter_data = filter.filter_data;
   } else if constexpr (is_roaring_bitmap_filter<DecayedFilter>::value) {
@@ -257,8 +157,7 @@ std::uint32_t cagra_filter_query_id_offset(const SampleFilterT& sample_filter)
 
 /// Host: fill @ref cagra_sample_filter from a CAGRA filter object.
 template <typename SourceIndexT, typename SampleFilterT>
-cagra_sample_filter<SourceIndexT> extract_cagra_sample_filter(const SampleFilterT& sample_filter,
-                                                              cudaStream_t stream)
+cagra_sample_filter<SourceIndexT> extract_cagra_sample_filter(const SampleFilterT& sample_filter)
 {
   cagra_sample_filter<SourceIndexT> out;
   if constexpr (requires {
@@ -266,9 +165,9 @@ cagra_sample_filter<SourceIndexT> extract_cagra_sample_filter(const SampleFilter
                   sample_filter.offset;
                 }) {
     out.query_id_offset = sample_filter.offset;
-    fill_cagra_sample_filter(out, sample_filter.filter, stream);
+    fill_cagra_sample_filter(out, sample_filter.filter);
   } else {
-    fill_cagra_sample_filter(out, sample_filter, stream);
+    fill_cagra_sample_filter(out, sample_filter);
   }
   return out;
 }

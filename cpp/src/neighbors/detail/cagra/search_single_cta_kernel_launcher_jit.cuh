@@ -624,7 +624,7 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
                                           topk_by_bitonic_sort,
                                           bitonic_sort_and_merge_multi_warps))
   {
-    this->filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+    this->filter_payload           = extract_cagra_sample_filter<SourceIndexT>(sample_filter);
     const uint32_t query_id_offset = filter_payload.query_id_offset;
 
     // set kernel launch parameters
@@ -815,7 +815,7 @@ void select_and_run(
   const SourceIndexT* source_indices_ptr =
     source_indices.has_value() ? source_indices->data_handle() : nullptr;
 
-  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   // Use common logic to compute launch config
