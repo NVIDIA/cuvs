@@ -27,8 +27,9 @@ struct cuvsSoarParams {
   /**
    * Weight of the projection of the secondary residual onto the primary residual in the SOAR
    * loss. Larger values penalize secondary centroids whose residual is aligned with the primary
-   * residual, favoring complementary assignments. `0` reduces the loss to plain squared distance,
-   * which the primary centroid itself minimizes, so nothing is spilled. Default: 1.0.
+   * residual, favoring complementary assignments. `0` reduces the loss to squared distance.
+   * The returned label can differ from the primary label if another centroid is closer or tied
+   * for closest. Default: 1.0.
    */
   float lambda;
 };
