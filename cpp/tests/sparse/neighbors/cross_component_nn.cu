@@ -506,9 +506,11 @@ class ConnectComponentsEdgesTest
     // n_row.
     auto data_host = raft::make_host_matrix_view<const value_t, value_idx>(
       params.data.data(), params.n_row, params.n_col);
+    // Tile sizes scale with n_row, so the 1000-row case takes a few tiles, not thousands.
+    value_idx row_tile = params.n_row / 3 + 1, candidate_tile = params.n_row / 4 + 1;
     for (auto [samples_per_component, row_batch_size, candidate_batch_size] :
          std::vector<std::tuple<value_idx, value_idx, value_idx>>{
-           {0, 0, 0}, {0, 11, 7}, {params.n_row, 11, 7}}) {
+           {0, 0, 0}, {0, row_tile, candidate_tile}, {params.n_row, row_tile, candidate_tile}}) {
       raft::sparse::COO<value_t, value_idx> out_edges_host(
         raft::resource::get_cuda_stream(handle).get());
       cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
