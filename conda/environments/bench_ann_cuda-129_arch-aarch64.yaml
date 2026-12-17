@@ -9,7 +9,7 @@ dependencies:
 - clang-tools==20.1.8
 - clang==20.1.8
 - click
-- cmake>=4.0,<4.5
+- cmake>=4.3,<4.5
 - cuda-bindings>=12.9.3,<13.0
 - cuda-nvcc
 - cuda-nvrtc-dev
@@ -45,5 +45,4 @@ dependencies:
 - scikit-learn>=1.5
 - setuptools>=77.0.0
 - sysroot_linux-aarch64==2.28
-- wheel
 name: bench_ann_cuda-129_arch-aarch64
