@@ -19,6 +19,11 @@ from cuvs.neighbors.common import _check_input_array
 LABEL_DTYPES = [np.dtype("uint32"), np.dtype("int32")]
 
 
+cdef void _check_ndim(object array, int ndim, str name) except *:
+    if len(array.shape) != ndim:
+        raise ValueError(f"{name} must be a {ndim}D array")
+
+
 cdef class Params:
     """
     Hyper-parameters for SOAR assignment.
@@ -135,13 +140,16 @@ def predict(Params params, dataset, centroids, labels, soar_labels=None,
         raise TypeError("params must be a Params instance")
 
     dataset_ai = wrap_array(dataset)
+    _check_ndim(dataset_ai, 2, "dataset")
     _check_input_array(dataset_ai, [np.dtype("float32")])
 
     centroids_ai = wrap_array(centroids)
+    _check_ndim(centroids_ai, 2, "centroids")
     _check_input_array(centroids_ai, [np.dtype("float32")],
                        exp_cols=dataset_ai.shape[1])
 
     labels_ai = wrap_array(labels)
+    _check_ndim(labels_ai, 1, "labels")
     _check_input_array(labels_ai, LABEL_DTYPES,
                        exp_rows=dataset_ai.shape[0])
 
@@ -150,6 +158,7 @@ def predict(Params params, dataset, centroids, labels, soar_labels=None,
                                            dtype=labels_ai.dtype)
 
     soar_labels_ai = wrap_array(soar_labels)
+    _check_ndim(soar_labels_ai, 1, "soar_labels")
     _check_input_array(soar_labels_ai, [labels_ai.dtype],
                        exp_rows=dataset_ai.shape[0])
     _, read_only = soar_labels_ai.ai_["data"]
