@@ -361,14 +361,17 @@ void transform(raft::resources const& res,
   const auto grid_size =
     raft::div_rounding_up_safe(dataset_size, static_cast<size_t>(vecs_per_cta));
 
-  binary_quantization_kernel<<<grid_size, block_size, 0, stream>>>(dataset.data_handle(),
-                                                                   dataset.stride(0),
-                                                                   threshold_ptr,
-                                                                   dataset_size,
-                                                                   dataset_dim,
-                                                                   out.data_handle(),
-                                                                   out.stride(0));
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  raft::launch_kernel(res,
+                      grid_size,
+                      block_size,
+                      binary_quantization_kernel<T, QuantI>,
+                      dataset.data_handle(),
+                      dataset.stride(0),
+                      threshold_ptr,
+                      dataset_size,
+                      dataset_dim,
+                      out.data_handle(),
+                      out.stride(0));
 }
 
 template <typename T, typename QuantI>
