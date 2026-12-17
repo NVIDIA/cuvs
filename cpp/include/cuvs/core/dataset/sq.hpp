@@ -39,29 +39,9 @@ struct sq_spec {
   using quantizer_type = cuvs::preprocessing::quantize::scalar::quantizer;
   using error_type     = cuvs::preprocessing::quantize::scalar::reconstruction_error_t<MathT>;
 
-  /** The dataset must outlive the manifest view and any work using its quantizer. */
-  struct manifest_view {
-    /** The immutable quantizer used to encode the dataset. */
-    quantizer_type const* quantizer = nullptr;
-    /**
-     * Upper bound on the maximum row L2 error to the affine reconstruction of the codes.
-     * Infinity when the error was not measured, is nonfinite, or exceeds the error type's range.
-     * Modifying the codes invalidates a measured bound.
-     */
-    error_type max_error = std::numeric_limits<error_type>::infinity();
-  };
-  using manifest_view_type       = manifest_view;
-  using const_manifest_view_type = manifest_view;
-
-  /**
-   * Owns the quantizer, with either global or per-dimension bounds, and the error bound of the
-   * dataset's codes.
-   */
-  struct manifest_type {
-    quantizer_type quantizer;
-    /** See manifest_view::max_error. */
-    error_type max_error = std::numeric_limits<error_type>::infinity();
-  };
+  using manifest_type            = preprocessing::quantize::scalar::quantizer<MathT>;
+    using manifest_view_type       = preprocessing::quantize::scalar::quantizer_view<MathT>;
+    using const_manifest_view_type = preprocessing::quantize::scalar::quantizer_view<const MathT>;
 
   template <typename T, typename IdxT>
   struct apply : storage_spec<IdxT> {
@@ -81,19 +61,13 @@ struct sq_spec {
     [[nodiscard]] static auto get_manifest_view(manifest_type& manifest) noexcept
       -> manifest_view_type
     {
-      return get_manifest_const_view(manifest);
+      return manifest.view();
     }
     /** Borrow read-only quantizer parameters; the manifest must outlive use of the view. */
     [[nodiscard]] static auto get_manifest_const_view(const manifest_type& manifest) noexcept
       -> const_manifest_view_type
     {
-      return {&manifest.quantizer, manifest.max_error};
-    }
-    /** Both dataset views borrow the same read-only quantizer parameters. */
-    [[nodiscard]] static auto get_manifest_const_view(manifest_view_type manifest) noexcept
-      -> const_manifest_view_type
-    {
-      return manifest;
+      return manifest.view();
     }
   };
 };

@@ -20,42 +20,6 @@ template <typename MathT, typename CodePolicy>
 struct sq_spec;
 ```
 
-<a id="sq-spec-manifest-view"></a>
-### sq_spec::manifest_view
-
-The dataset must outlive the manifest view and any work using its quantizer.
-
-```cpp
-struct manifest_view {
-  quantizer_type const* quantizer;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `quantizer` | `quantizer_type const*` | The immutable quantizer used to encode the dataset. |
-
-<a id="sq-spec-manifest-type"></a>
-### sq_spec::manifest_type
-
-Owns the quantizer, with either global or per-dimension bounds, and the error bound of the
-
-dataset's codes.
-
-```cpp
-struct manifest_type {
-  quantizer_type quantizer;
-};
-```
-
-**Fields**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `quantizer` | `quantizer_type` |  |
-
 ## Scalar-quantized dataset construction
 
 <a id="preprocessing-quantize-scalar-make-sq-dataset"></a>

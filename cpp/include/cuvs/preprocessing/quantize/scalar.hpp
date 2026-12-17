@@ -73,7 +73,7 @@ struct params {
    * Default: 65536. Zero processes the entire host input in one batch. Ignored for device input.
    * Multiple batches use two input buffers when res has an auxiliary stream pool, and one
    * otherwise. Each input buffer uses at most device_buffer_samples * dim * sizeof(T) bytes, in
-   * addition to reduction and encoding workspace. Substitute n_rows when it is zero.
+   * addition to reduction and encoding workspace.
    */
   int64_t device_buffer_samples = 1 << 16;
 };
@@ -82,34 +82,35 @@ struct params {
  * Owns the bounds used to quantize half, float or double data.
  * Bounds are fixed at construction. Keep the quantizer alive until GPU work using it finishes.
  */
+ template <typename T>
 struct quantizer {
   /** One range shared by all dimensions. */
   struct global_type {
     /** Lower bound shared by all dimensions. */
-    double min = 0;
+    T min = 0;
     /** Upper bound shared by all dimensions. */
-    double max = 0;
+    T max = 0;
   };
   /** A separate range for each dimension. */
   struct per_dim_type {
     /** One finite lower bound per dimension, with mins[j] <= maxs[j]. */
-    raft::device_vector<double, int64_t> mins;
+    raft::device_vector<T, int64_t> mins;
     /** One finite upper bound per dimension; must have the same extent as mins. */
-    raft::device_vector<double, int64_t> maxs;
+    raft::device_vector<T, int64_t> maxs;
   };
   /** Dimension `j` has bounds `[mins[j], mins[j] + width]`. */
   struct per_dim_shared_scale_type {
     /** One finite lower bound per dimension, with mins[j] + width finite. */
-    raft::device_vector<double, int64_t> mins;
+    raft::device_vector<T, int64_t> mins;
     /** Finite, nonnegative width shared by all dimensions. */
-    double width;
+    T width;
   };
   using bounds_type = std::variant<global_type, per_dim_type, per_dim_shared_scale_type>;
 
   /** Construct default global bounds. */
   quantizer() = default;
   /** Construct from finite global bounds with min <= max. */
-  quantizer(double min, double max);
+  quantizer(T min, T max);
   /** Train from a row-major host or device matrix. */
   template <typename T, typename Accessor>
   quantizer(raft::resources const& res,
@@ -117,13 +118,13 @@ struct quantizer {
             raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset);
   /** Copy nonempty device bounds of equal length, with finite min <= max. */
   quantizer(raft::resources const& res,
-            raft::device_vector_view<const double, int64_t> mins,
-            raft::device_vector_view<const double, int64_t> maxs);
+            raft::device_vector_view<const T, int64_t> mins,
+            raft::device_vector_view<const T, int64_t> maxs);
   /** Copy the lower bounds and use one finite, nonnegative width for all dimensions.
    * `mins` must be nonempty and each `mins[j] + width` must be finite. */
   quantizer(raft::resources const& res,
-            raft::device_vector_view<const double, int64_t> mins,
-            double width);
+            raft::device_vector_view<const T, int64_t> mins,
+            T width);
 
   /** Inspect the quantization bounds. */
   [[nodiscard]] auto bounds() const noexcept -> bounds_type const& { return bounds_; }
@@ -145,6 +146,30 @@ struct quantizer {
   }
 
  private:
+  void validate_bounds(raft::resources const& res);
+
+  bounds_type bounds_{global_type{}};
+  bool fits_float_ = true;
+};
+
+template <typename T>
+struct quantizer_view {
+  struct global_type {
+    T min;
+    T max;
+  };
+  struct per_dim_type {
+    raft::device_vector_view<T, int64_t> mins;
+    raft::device_vector_view<T, int64_t> maxs;
+  };
+  struct per_dim_shared_scale_type {
+    raft::device_vector_view<T, int64_t> mins;
+    T width;
+  };
+  using bounds_type = std::variant<global_type, per_dim_type, per_dim_shared_scale_type>;
+
+
+  private:
   void validate_bounds(raft::resources const& res);
 
   bounds_type bounds_{global_type{}};
