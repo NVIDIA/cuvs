@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -37,6 +37,20 @@ enum cuvsIvfPqCodebookGen {
 enum cuvsIvfPqListLayout {
   CUVS_IVF_PQ_LIST_LAYOUT_FLAT        = 0,
   CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED = 1,
+};
+
+/**
+ * @brief A type for specifying how vectors are assigned to the clusters
+ *
+ */
+enum cuvsIvfPqAssignmentKind {
+  /** Exhaustive scan of the cluster centers (the default). */
+  CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE = 0,
+  /**
+   * Approximate assignment through an IVF-Flat index over the cluster centers; configured by the
+   * `assignment_*` fields of `cuvsIvfPqIndexParams`.
+   */
+  CUVS_IVF_PQ_ASSIGNMENT_IVF = 1,
 };
 
 /**
@@ -133,6 +147,31 @@ struct cuvsIvfPqIndexParams {
    *   This is the default and recommended for search workloads.
    */
   enum cuvsIvfPqListLayout codes_layout;
+  /**
+   * How vectors are assigned to the clusters in `build`, `extend` and `transform`. The index keeps
+   * the setting.
+   *
+   * `CUVS_IVF_PQ_ASSIGNMENT_IVF` is approximate (a vector can land in a cluster that is not its
+   * nearest), needs a dimension divisible by 4 and the L2, L2 (sqrt) or cosine metric (the build
+   * fails otherwise), and only pays off with many clusters; with few clusters the exhaustive scan
+   * is faster. See `cuvs::neighbors::ivf_pq::index_params::assignment`.
+   */
+  enum cuvsIvfPqAssignmentKind assignment_kind;
+  /**
+   * `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of groups the cluster centers are split into.
+   * 0 selects the square root of the number of clusters.
+   */
+  uint32_t assignment_n_lists;
+  /**
+   * `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of groups probed per vector. More probes are
+   * more accurate and slower. 0 selects 16 (or `assignment_n_lists` if it is smaller).
+   */
+  uint32_t assignment_n_probes;
+  /**
+   * `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of k-means iterations that split the cluster
+   * centers into groups.
+   */
+  uint32_t assignment_kmeans_n_iters;
 };
 
 typedef struct cuvsIvfPqIndexParams* cuvsIvfPqIndexParams_t;

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -35,6 +35,17 @@ void convert_c_index_params(cuvsIvfPqIndexParams params, cuvs::neighbors::ivf_pq
   out->conservative_memory_allocation = params.conservative_memory_allocation;
   out->max_train_points_per_pq_code   = params.max_train_points_per_pq_code;
   out->codes_layout = static_cast<cuvs::neighbors::ivf_pq::list_layout>((int)params.codes_layout);
+  switch (params.assignment_kind) {
+    case CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE: out->assignment = std::nullopt; break;
+    case CUVS_IVF_PQ_ASSIGNMENT_IVF:
+      out->assignment = cuvs::neighbors::ivf_pq::ivf_assignment_params{
+        .n_lists        = params.assignment_n_lists,
+        .n_probes       = params.assignment_n_probes,
+        .kmeans_n_iters = params.assignment_kmeans_n_iters};
+      break;
+    default:
+      RAFT_FAIL("Unsupported IVF-PQ assignment kind: %d", static_cast<int>(params.assignment_kind));
+  }
 }
 void convert_c_search_params(cuvsIvfPqSearchParams params,
                              cuvs::neighbors::ivf_pq::search_params* out)
@@ -360,7 +371,11 @@ extern "C" cuvsError_t cuvsIvfPqIndexParamsCreate(cuvsIvfPqIndexParams_t* params
                                        .force_random_rotation          = false,
                                        .conservative_memory_allocation = false,
                                        .max_train_points_per_pq_code   = 256,
-                                       .codes_layout                   = CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED};
+                                       .codes_layout                   = CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED,
+                                       .assignment_kind                = CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE,
+                                       .assignment_n_lists             = 0,
+                                       .assignment_n_probes            = 0,
+                                       .assignment_kmeans_n_iters      = 20};
   });
 }
 

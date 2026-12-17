@@ -46,6 +46,25 @@ enum cuvsIvfPqListLayout {
 | `CUVS_IVF_PQ_LIST_LAYOUT_FLAT` | `0` |
 | `CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED` | `1` |
 
+<a id="cuvsivfpqassignmentkind"></a>
+### cuvsIvfPqAssignmentKind
+
+A type for specifying how vectors are assigned to the clusters
+
+```c
+enum cuvsIvfPqAssignmentKind {
+  CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE = 0,
+  CUVS_IVF_PQ_ASSIGNMENT_IVF = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE` | `0` |
+| `CUVS_IVF_PQ_ASSIGNMENT_IVF` | `1` |
+
 <a id="cuvsivfpqindexparams"></a>
 ### cuvsIvfPqIndexParams
 
@@ -66,6 +85,10 @@ struct cuvsIvfPqIndexParams {
   bool conservative_memory_allocation;
   uint32_t max_train_points_per_pq_code;
   enum cuvsIvfPqListLayout codes_layout;
+  enum cuvsIvfPqAssignmentKind assignment_kind;
+  uint32_t assignment_n_lists;
+  uint32_t assignment_n_probes;
+  uint32_t assignment_kmeans_n_iters;
 };
 ```
 
@@ -86,6 +109,10 @@ struct cuvsIvfPqIndexParams {
 | `conservative_memory_allocation` | `bool` | By default, the algorithm allocates more space than necessary for individual clusters (`list_data`). This allows to amortize the cost of memory allocation and reduce the number of data copies during repeated calls to `extend` (extending the database).<br /><br />The alternative is the conservative allocation behavior; when enabled, the algorithm always allocates the minimum amount of memory required to store the given number of records. Set this flag to `true` if you prefer to use as little GPU memory for the database as possible. |
 | `max_train_points_per_pq_code` | `uint32_t` | The max number of data points to use per PQ code during PQ codebook training. Using more data points per PQ code may increase the quality of PQ codebook but may also increase the build time. The parameter is applied to both PQ codebook generation methods, i.e., PER_SUBSPACE and PER_CLUSTER. In both cases, we will use `pq_book_size * max_train_points_per_pq_code` training points to train each codebook. |
 | `codes_layout` | [`enum cuvsIvfPqListLayout`](/api-reference/c-api-neighbors-ivf-pq#cuvsivfpqlistlayout) | Memory layout of the IVF-PQ list data.<br /><br />- CUVS_IVF_PQ_LIST_LAYOUT_FLAT: Codes are stored contiguously, one vector's codes after another.<br />- CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED: Codes are interleaved for optimized search performance. This is the default and recommended for search workloads. |
+| `assignment_kind` | [`enum cuvsIvfPqAssignmentKind`](/api-reference/c-api-neighbors-ivf-pq#cuvsivfpqassignmentkind) | How vectors are assigned to the clusters in `build`, `extend` and `transform`. The index keeps the setting.<br /><br />`CUVS_IVF_PQ_ASSIGNMENT_IVF` is approximate (a vector can land in a cluster that is not its nearest), needs a dimension divisible by 4 and the L2, L2 (sqrt) or cosine metric (the build fails otherwise), and only pays off with many clusters; with few clusters the exhaustive scan is faster. See `cuvs::neighbors::ivf_pq::index_params::assignment`. |
+| `assignment_n_lists` | `uint32_t` | `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of groups the cluster centers are split into. 0 selects the square root of the number of clusters. |
+| `assignment_n_probes` | `uint32_t` | `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of groups probed per vector. More probes are more accurate and slower. 0 selects 16 (or `assignment_n_lists` if it is smaller). |
+| `assignment_kmeans_n_iters` | `uint32_t` | `CUVS_IVF_PQ_ASSIGNMENT_IVF` only: the number of k-means iterations that split the cluster centers into groups. |
 
 <a id="cuvsivfpqindexparamscreate"></a>
 ### cuvsIvfPqIndexParamsCreate

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -11,17 +11,18 @@
 #include "neighbors/ann_utils.cuh"
 #include <cuvs/neighbors/ivf_pq.h>
 
-extern "C" void run_ivf_pq(int64_t n_rows,
-                           int64_t n_queries,
-                           int64_t n_dim,
-                           uint32_t n_neighbors,
-                           float* index_data,
-                           float* query_data,
-                           float* distances_data,
-                           int64_t* neighbors_data,
-                           cuvsDistanceType metric,
-                           size_t n_probes,
-                           size_t n_lists);
+extern "C" cuvsError_t run_ivf_pq(int64_t n_rows,
+                                  int64_t n_queries,
+                                  int64_t n_dim,
+                                  uint32_t n_neighbors,
+                                  float* index_data,
+                                  float* query_data,
+                                  float* distances_data,
+                                  int64_t* neighbors_data,
+                                  cuvsDistanceType metric,
+                                  size_t n_probes,
+                                  size_t n_lists,
+                                  bool approximate_assignment);
 
 template <typename T>
 void generate_random_data(T* devPtr, size_t size)
@@ -105,17 +106,19 @@ TEST(IvfPqC, BuildSearch)
   generate_random_data(index_data.data(), n_rows * n_dim);
   generate_random_data(query_data.data(), n_queries * n_dim);
 
-  run_ivf_pq(n_rows,
-             n_queries,
-             n_dim,
-             n_neighbors,
-             index_data.data(),
-             query_data.data(),
-             distances_data.data(),
-             neighbors_data.data(),
-             metric,
-             n_probes,
-             n_lists);
+  ASSERT_EQ(CUVS_SUCCESS,
+            run_ivf_pq(n_rows,
+                       n_queries,
+                       n_dim,
+                       n_neighbors,
+                       index_data.data(),
+                       query_data.data(),
+                       distances_data.data(),
+                       neighbors_data.data(),
+                       metric,
+                       n_probes,
+                       n_lists,
+                       false));
 
   recall_eval(query_data.data(),
               index_data.data(),
@@ -128,4 +131,60 @@ TEST(IvfPqC, BuildSearch)
               metric,
               n_probes,
               n_lists);
+}
+
+// Building with the approximate assignment gives an index that searches as well as the default
+// one (the same recall bound), and the build fails for a dimension it does not support.
+TEST(IvfPqC, BuildSearchApproximateAssignment)
+{
+  int64_t n_rows       = 8096;
+  int64_t n_queries    = 128;
+  uint32_t n_neighbors = 8;
+
+  raft::handle_t handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  cuvsDistanceType metric = L2Expanded;
+  size_t n_probes         = 20;
+  size_t n_lists          = 1024;
+
+  for (int64_t n_dim : {32, 30}) {
+    rmm::device_uvector<float> index_data(n_rows * n_dim, stream);
+    rmm::device_uvector<float> query_data(n_queries * n_dim, stream);
+    rmm::device_uvector<int64_t> neighbors_data(n_queries * n_neighbors, stream);
+    rmm::device_uvector<float> distances_data(n_queries * n_neighbors, stream);
+
+    generate_random_data(index_data.data(), n_rows * n_dim);
+    generate_random_data(query_data.data(), n_queries * n_dim);
+
+    auto status = run_ivf_pq(n_rows,
+                             n_queries,
+                             n_dim,
+                             n_neighbors,
+                             index_data.data(),
+                             query_data.data(),
+                             distances_data.data(),
+                             neighbors_data.data(),
+                             metric,
+                             n_probes,
+                             n_lists,
+                             true);
+    if (n_dim % 4 != 0) {
+      ASSERT_EQ(CUVS_ERROR, status);
+      continue;
+    }
+    ASSERT_EQ(CUVS_SUCCESS, status);
+
+    recall_eval(query_data.data(),
+                index_data.data(),
+                neighbors_data.data(),
+                distances_data.data(),
+                n_queries,
+                n_rows,
+                n_dim,
+                n_neighbors,
+                metric,
+                n_probes,
+                n_lists);
+  }
 }
