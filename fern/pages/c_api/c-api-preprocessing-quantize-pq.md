@@ -324,7 +324,7 @@ uint32_t* encoded_dim);
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvsproductquantizergetusevq"></a>
+<a id="cuvsproductquantizergettraincoarse"></a>
 ### cuvsProductQuantizerGetTrainCoarse
 
 Get whether VQ is used.

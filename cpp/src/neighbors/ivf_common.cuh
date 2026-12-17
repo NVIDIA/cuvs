@@ -1,10 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#include <cuda/memory_resource>
+#include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdspan.hpp>
@@ -13,14 +15,16 @@
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/detail/select_warpsort.cuh>  // matrix::detail::select::warpsort::warp_sort_distributed
 
+#include <vector>
+
 namespace cuvs::neighbors::ivf::detail {
 
 // Forward declaration of helper function to avoid including cub/device/* in header
 void sort_cluster_sizes_descending(uint32_t* input,
                                    uint32_t* output,
                                    uint32_t n_lists,
-                                   rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref tmp_res);
+                                   cuda::stream_ref stream,
+                                   cuda::mr::device_resource_ref tmp_res);
 
 /**
  * Default value returned by `search` when the `n_probes` is too small and top-k is too large.
@@ -57,7 +61,7 @@ struct calc_chunk_indices {
                     const uint32_t* clusters_to_probe,
                     uint32_t* chunk_indices,
                     uint32_t* n_samples,
-                    rmm::cuda_stream_view stream);
+                    cuda::stream_ref stream);
   };
 
   static inline auto configure(uint32_t n_probes, uint32_t n_queries) -> configured
@@ -153,19 +157,19 @@ void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, to
                            uint32_t n_queries,
                            uint32_t n_probes,
                            uint32_t topk,
-                           rmm::cuda_stream_view stream)
+                           cuda::stream_ref stream)
 {
   constexpr int kPNThreads = 256;
   const int pn_blocks      = raft::div_rounding_up_unsafe<size_t>(n_queries * topk, kPNThreads);
   postprocess_neighbors_kernel<kPNThreads, IdxT>
-    <<<pn_blocks, kPNThreads, 0, stream>>>(neighbors_out,
-                                           neighbors_in,
-                                           db_indices,
-                                           clusters_to_probe,
-                                           chunk_indices,
-                                           n_queries,
-                                           n_probes,
-                                           topk);
+    <<<pn_blocks, kPNThreads, 0, stream.get()>>>(neighbors_out,
+                                                 neighbors_in,
+                                                 db_indices,
+                                                 clusters_to_probe,
+                                                 chunk_indices,
+                                                 n_queries,
+                                                 n_probes,
+                                                 topk);
 }
 
 /**
@@ -234,6 +238,7 @@ void postprocess_distances(const raft::resources& res,
           res, out_view, raft::cast_op<ScoreOutT>{}, raft::make_const_mdspan(in_view));
       }
     } break;
+    case distance::DistanceType::BitwiseJaccard:
     case distance::DistanceType::BitwiseHamming: break;
     case distance::DistanceType::L1: {
       if (scaling_factor != 1.0) {
@@ -259,16 +264,19 @@ void recompute_internal_state(const raft::resources& res, Index& index)
   auto tmp_res = raft::resource::get_workspace_resource_ref(res);
   rmm::device_uvector<uint32_t> sorted_sizes(index.n_lists(), stream, tmp_res);
 
-  // Actualize the list pointers
+  // Actualize the list pointers: gather them on the host and upload each array with a single copy.
+  // The host buffers outlive the sync_stream below.
   auto data_ptrs = index.data_ptrs();
   auto inds_ptrs = index.inds_ptrs();
+  std::vector<typename decltype(data_ptrs)::value_type> data_ptrs_host(index.n_lists());
+  std::vector<typename decltype(inds_ptrs)::value_type> inds_ptrs_host(index.n_lists());
   for (uint32_t label = 0; label < index.n_lists(); label++) {
-    auto& list          = index.lists()[label];
-    const auto data_ptr = list ? list->data_ptr() : nullptr;
-    const auto inds_ptr = list ? list->indices_ptr() : nullptr;
-    raft::copy(&data_ptrs(label), &data_ptr, 1, stream);
-    raft::copy(&inds_ptrs(label), &inds_ptr, 1, stream);
+    auto& list            = index.lists()[label];
+    data_ptrs_host[label] = list ? list->data_ptr() : nullptr;
+    inds_ptrs_host[label] = list ? list->indices_ptr() : nullptr;
   }
+  raft::copy(data_ptrs.data_handle(), data_ptrs_host.data(), data_ptrs_host.size(), stream);
+  raft::copy(inds_ptrs.data_handle(), inds_ptrs_host.data(), inds_ptrs_host.size(), stream);
 
   // Sort the cluster sizes in the descending order.
   // Use helper function to avoid including cub/device/* in this header

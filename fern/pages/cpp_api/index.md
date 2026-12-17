@@ -11,7 +11,19 @@ These pages are generated from the documented public headers in the cuVS source 
 
 ## Common
 
+- [Bbq](/api-reference/cpp-api-core-dataset-bbq)
+- [Binary](/api-reference/cpp-api-core-dataset-binary)
+- [Bloom Filter](/api-reference/cpp-api-core-bloom-filter)
 - [Common Types](/api-reference/cpp-api-common-types)
+- [Dense](/api-reference/cpp-api-core-dataset-dense)
+- [Empty](/api-reference/cpp-api-core-dataset-empty)
+- [PQ](/api-reference/cpp-api-core-dataset-pq)
+- [Rabitq](/api-reference/cpp-api-core-dataset-rabitq)
+- [Roaring Allowlist](/api-reference/cpp-api-core-roaring-allowlist)
+- [Sparse](/api-reference/cpp-api-core-dataset-sparse)
+- [SQ](/api-reference/cpp-api-core-dataset-sq)
+- [Type](/api-reference/cpp-api-core-dataset-type)
+- [View](/api-reference/cpp-api-core-dataset-view)
 
 ## Distance
 
@@ -27,11 +39,13 @@ These pages are generated from the documented public headers in the cuVS source 
 - [Common](/api-reference/cpp-api-neighbors-common)
 - [Dynamic Batching](/api-reference/cpp-api-neighbors-dynamic-batching)
 - [Epsilon Neighborhood](/api-reference/cpp-api-neighbors-epsilon-neighborhood)
+- [Gpipnn](/api-reference/cpp-api-neighbors-gpipnn)
 - [HNSW](/api-reference/cpp-api-neighbors-hnsw)
 - [Index](/api-reference/cpp-api-neighbors-composite-index)
+- [IVF Binary](/api-reference/cpp-api-neighbors-ivf-binary)
 - [IVF Flat](/api-reference/cpp-api-neighbors-ivf-flat)
 - [IVF PQ](/api-reference/cpp-api-neighbors-ivf-pq)
-- [IVF RaBitQ](/api-reference/cpp-api-neighbors-ivf-rabitq)
+- [IVF Rabitq](/api-reference/cpp-api-neighbors-ivf-rabitq)
 - [IVF SQ](/api-reference/cpp-api-neighbors-ivf-sq)
 - [NN Descent](/api-reference/cpp-api-neighbors-nn-descent)
 - [Refine](/api-reference/cpp-api-neighbors-refine)
@@ -41,9 +55,11 @@ These pages are generated from the documented public headers in the cuVS source 
 
 ## Preprocessing
 
+- [Bbq](/api-reference/cpp-api-preprocessing-quantize-bbq)
 - [Binary](/api-reference/cpp-api-preprocessing-quantize-binary)
 - [PCA](/api-reference/cpp-api-preprocessing-pca)
 - [PQ](/api-reference/cpp-api-preprocessing-quantize-pq)
+- [Rabitq](/api-reference/cpp-api-preprocessing-quantize-rabitq)
 - [Scalar](/api-reference/cpp-api-preprocessing-quantize-scalar)
 - [Spectral Embedding](/api-reference/cpp-api-preprocessing-spectral-embedding)
 
@@ -60,3 +76,4 @@ These pages are generated from the documented public headers in the cuVS source 
 
 - [Cutlass Utils](/api-reference/cpp-api-util-cutlass-utils)
 - [File Io](/api-reference/cpp-api-util-file-io)
+- [Host Memory](/api-reference/cpp-api-util-host-memory)

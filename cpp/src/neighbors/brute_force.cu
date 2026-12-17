@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -42,8 +42,26 @@ index<T, DistT>::index(raft::resources const& res,
     metric_arg_(metric_arg)
 {
   if (norms_) { norms_view_ = raft::make_const_mdspan(norms_.value().view()); }
-  update_dataset(res, dataset);
+  dataset_ = raft::make_device_matrix<T, int64_t>(res, dataset.extent(0), dataset.extent(1));
+  raft::copy(res, dataset_.view(), dataset);
+  dataset_view_ = raft::make_const_mdspan(dataset_.view());
   raft::resource::sync_stream(res);
+}
+
+template <typename T, typename DistT>
+index<T, DistT>::index(raft::resources const&,
+                       raft::device_matrix<T, int64_t, raft::row_major>&& dataset,
+                       std::optional<raft::device_vector<DistT, int64_t>>&& norms,
+                       cuvs::distance::DistanceType metric,
+                       DistT metric_arg)
+  : cuvs::neighbors::index(),
+    metric_(metric),
+    dataset_(std::move(dataset)),
+    norms_(std::move(norms)),
+    metric_arg_(metric_arg)
+{
+  dataset_view_ = raft::make_const_mdspan(dataset_.view());
+  if (norms_) { norms_view_ = raft::make_const_mdspan(norms_->view()); }
 }
 
 template <typename T, typename DistT>
@@ -59,7 +77,7 @@ index<T, DistT>::index(raft::resources const& res,
     metric_arg_(metric_arg)
 {
   if (norms_) { norms_view_ = raft::make_const_mdspan(norms_.value().view()); }
-  update_dataset(res, dataset);
+  dataset_view_ = dataset;
 }
 
 template <typename T, typename DistT>
@@ -103,7 +121,7 @@ index<T, DistT>::index(raft::resources const& res,
                           dataset_.data_handle(),
                           dataset_view.extent(0),
                           dataset_view.extent(1),
-                          raft::resource::get_cuda_stream(res));
+                          raft::resource::get_cuda_stream(res).get());
   dataset_view_ = raft::make_const_mdspan(dataset_.view());
 }
 
@@ -133,7 +151,7 @@ index<T, DistT>::index(raft::resources const& res,
                           dataset_.data_handle(),
                           dataset_view.extent(0),
                           dataset_view.extent(1),
-                          raft::resource::get_cuda_stream(res));
+                          raft::resource::get_cuda_stream(res).get());
   dataset_view_ = raft::make_const_mdspan(dataset_.view());
 }
 
@@ -141,6 +159,11 @@ template <typename T, typename DistT>
 void index<T, DistT>::update_dataset(
   raft::resources const& res, raft::device_matrix_view<const T, int64_t, raft::row_major> dataset)
 {
+  // Stage the new norms before replacing the dataset, including when the old norms were borrowed.
+  auto norms  = detail::compute_dataset_norms<T, DistT>(res, dataset, metric_);
+  norms_      = std::move(norms);
+  norms_view_ = norms_ ? std::make_optional(raft::make_const_mdspan(norms_->view())) : std::nullopt;
+  // Keep owned storage alive: the new view may refer to this index's existing dataset.
   dataset_view_ = dataset;
 }
 
@@ -148,9 +171,10 @@ template <typename T, typename DistT>
 void index<T, DistT>::update_dataset(
   raft::resources const& res, raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)
 {
-  dataset_ = raft::make_device_matrix<T, int64_t>(res, dataset.extent(0), dataset.extent(1));
-  raft::copy(res, dataset_.view(), dataset);
-  dataset_view_ = raft::make_const_mdspan(dataset_.view());
+  auto storage = raft::make_device_matrix<T, int64_t>(res, dataset.extent(0), dataset.extent(1));
+  raft::copy(res, storage.view(), dataset);
+  update_dataset(res, raft::make_const_mdspan(storage.view()));
+  dataset_ = std::move(storage);
 }
 
 #define CUVS_INST_BFKNN(T, DistT)                                                               \

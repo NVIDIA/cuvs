@@ -50,10 +50,12 @@ void decode_pq_dataset(raft::device_matrix_view<data_t, int64_t> decoded_dataset
                        cudaStream_t cuda_stream)
 {
   const auto dataset_size = decoded_dataset.extent(0);
-  RAFT_EXPECTS(pq_dataset.data.extent(0) == dataset_size, "Dataset sizes mismatch");
-  RAFT_EXPECTS(pq_dataset.pq_bits() == 8,
+  const auto books        = pq_dataset.const_manifest_view();
+  const auto codes        = pq_dataset.data_const_view();
+  RAFT_EXPECTS(codes.extent(0) == dataset_size, "Dataset sizes mismatch");
+  RAFT_EXPECTS(books.pq_bits() == 8,
                "decode_pq_dataset currently only supports pq_bits == 8 (got %u)",
-               pq_dataset.pq_bits());
+               books.pq_bits());
 
   constexpr uint32_t block_size  = 256;
   constexpr uint32_t warp_size   = 32;
@@ -63,14 +65,14 @@ void decode_pq_dataset(raft::device_matrix_view<data_t, int64_t> decoded_dataset
   decode_pq_dataset_kernel<data_t, math_t>
     <<<grid_size, block_size, 0, cuda_stream>>>(decoded_dataset.data_handle(),
                                                 decoded_dataset.stride(0),
-                                                pq_dataset.vq_code_book.data_handle(),
-                                                pq_dataset.vq_code_book.stride(0),
-                                                pq_dataset.pq_code_book.data_handle(),
-                                                pq_dataset.pq_len(),
-                                                1u << pq_dataset.pq_bits(),
-                                                pq_dataset.dim(),
+                                                books.vq_code_book.data_handle(),
+                                                books.vq_code_book.stride(0),
+                                                books.pq_code_book.data_handle(),
+                                                books.pq_len(),
+                                                1u << books.pq_bits(),
+                                                books.dim(),
                                                 dataset_size,
-                                                pq_dataset.data.data_handle(),
-                                                pq_dataset.data.stride(0));
+                                                codes.data_handle(),
+                                                codes.stride(0));
 }
 }  // namespace cuvs::neighbors

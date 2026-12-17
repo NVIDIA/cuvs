@@ -91,7 +91,10 @@ cdef class AceParams:
         graph). Used when `use_disk` is true or when the graph does not fit
         in host and GPU memory. This should be the fastest disk in the system
         and hold enough space for twice the dataset, final graph, and label
-        mapping.
+        mapping. The directory may already exist, but ACE's named artifacts
+        must not already exist. Simultaneous builds must use different
+        directories. On failure, ACE removes only artifacts it created and
+        never deletes unrelated directory contents.
     use_disk : bool, default = False
         Whether to use disk-based storage for ACE build. When true, enables
         disk-based operations for memory-efficient graph construction.
@@ -179,7 +182,7 @@ cdef class IndexParams:
 
     metric : str, default = "sqeuclidean"
         String denoting the metric type, valid values for metric are
-        ["sqeuclidean", "inner_product", "cosine"], where:
+        ["sqeuclidean", "inner_product", "cosine", "bitwise_jaccard"], where:
 
             - sqeuclidean is the euclidean distance without the square root
               operation, i.e.: distance(a,b) = \\sum_i (a_i - b_i)^2
@@ -187,6 +190,15 @@ cdef class IndexParams:
               distance(a, b) = \\sum_i a_i * b_i.
             - cosine distance is defined as
               distance(a, b) = 1 - \\sum_i a_i * b_i / ( ||a||_2 * ||b||_2).
+
+            - bitwise_jaccard computes Jaccard distance on packed uint8
+              bitstrings: distance(a, b) = 1 - intersection(a, b) / union(a, b).
+              Two empty bitstrings have distance zero. Each byte stores eight
+              binary features; dimensions are in bytes and unused trailing bits
+              must be zero. Pack dataset and queries with
+              ``numpy.packbits(..., axis=1)``. Use build_algo="nn_descent" or
+              build_algo="iterative_cagra_search". With build_algo="ace", all
+              partitions must use NN-descent; partitions using IVF-PQ are rejected.
 
     intermediate_graph_degree : int, default = 128
     graph_degree : int, default = 64
@@ -213,6 +225,8 @@ cdef class IndexParams:
         Parameters for ACE algorithm. If provided, it will be used for
         building the graph with ACE partitioning.
     refinement_rate: float, default = 1.0
+    guarantee_connectivity: bool, default = False
+        Whether to use MST optimization to guarantee graph connectivity.
 
     """
 
@@ -235,10 +249,18 @@ cdef class IndexParams:
                  ivf_pq_build_params: ivf_pq.IndexParams = None,
                  ivf_pq_search_params: ivf_pq.SearchParams = None,
                  ace_params: AceParams = None,
-                 refinement_rate: float = 1.0):
+                 refinement_rate: float = 1.0,
+                 guarantee_connectivity: bool = False):
         # Declare cdef variables at the top of the function
         cdef cuvsIvfPqParams_t ivf_pq_params_ptr
         cdef cuvsAceParams_t new_ace_params
+
+        if metric == "bitwise_jaccard" and build_algo == "ivf_pq":
+            raise ValueError(
+                'IVF-PQ graph construction does not support BitwiseJaccard distance. '
+                'Use build_algo="nn_descent", build_algo="iterative_cagra_search", '
+                'or build_algo="ace" with NN-descent sub-builds.'
+            )
 
         self.params.metric = <cuvsDistanceType>DISTANCE_TYPES[metric]
         self.params.intermediate_graph_degree = intermediate_graph_degree
@@ -256,6 +278,7 @@ cdef class IndexParams:
             raise ValueError(f"Unknown build_algo '{build_algo}'")
 
         self.params.nn_descent_niter = nn_descent_niter
+        self.params.guarantee_connectivity = guarantee_connectivity
 
         # Handle graph build params based on build algorithm
         if build_algo == "ace":
@@ -333,6 +356,10 @@ cdef class IndexParams:
         return self.params.nn_descent_niter
 
     @property
+    def guarantee_connectivity(self):
+        return self.params.guarantee_connectivity
+
+    @property
     def refinement_rate(self):
         # refinement_rate only applies to IVF-PQ builds
         if self.params.build_algo == cuvsCagraGraphBuildAlgo.IVF_PQ:
@@ -393,7 +420,7 @@ cdef class Index:
         output = DeviceTensorView()
         cdef cydlpack.DLManagedTensor * tensor = \
             <cydlpack.DLManagedTensor*><size_t>output.get_handle()
-        check_cuvs(cuvsCagraIndexGetDataset(self.index, tensor))
+        check_cuvs(cuvsCagraIndexGetDatasetAsDLTensor(self.index, tensor))
 
         # since we're referencing memory internal to this cagra index in the
         # output view, keep the cagra index alive as long as the output view
@@ -466,6 +493,7 @@ def build(IndexParams index_params, dataset, resources=None):
         - L2
         - InnerProduct
         - Cosine
+        - BitwiseJaccard (packed uint8 bitstrings)
 
     Parameters
     ----------
@@ -474,6 +502,9 @@ def build(IndexParams index_params, dataset, resources=None):
         Supported dtype [float, half, int8, uint8]
         **Note:** For ACE build algorithm, the dataset MUST be in host memory.
         Use NumPy arrays or call .get() on CuPy arrays before passing.
+        A ``Dataset`` with ``layout == "pq"`` builds an iterative CAGRA-Q
+        index and requires ``metric="sqeuclidean"`` plus
+        ``build_algo="iterative_cagra_search"``.
     {resources_docstring}
 
     Returns
@@ -527,7 +558,10 @@ def build(IndexParams index_params, dataset, resources=None):
                 dl_data_type_to_numpy(idx.index.dtype)).name
             idx._dataset_source = dataset_obj
 
-            if not is_ace_build:
+            if dataset_obj.layout == "pq":
+                _keep_dataset_alive(idx, dataset_obj)
+                idx._dataset_source = None
+            elif not is_ace_build:
                 if (dataset_obj.layout == "padded" and
                         dataset_obj.memory_type == "device" and
                         dataset_obj.is_owning):
@@ -579,26 +613,26 @@ def build(IndexParams index_params, dataset, resources=None):
 
 
 @auto_sync_resources
-def update_dataset(Index index, padded_dataset, resources=None):
+def update_dataset(Index index, dataset, resources=None):
     """
-    Update any CAGRA index layout with a padded dataset.
+    Update a CAGRA index with a device-padded or device-PQ dataset.
 
-    Accepts a ``Dataset`` or array. The index becomes search-ready in padded layout.
+    Arrays are converted to device-padded datasets. A PQ ``Dataset`` is attached directly.
     """
     if not index.trained:
         raise ValueError("Index needs to be built before attaching dataset.")
 
     cdef Dataset dataset_obj
     source_array = None
-    if isinstance(padded_dataset, Dataset):
-        dataset_obj = padded_dataset
+    if isinstance(dataset, Dataset):
+        dataset_obj = dataset
     else:
-        source_array = padded_dataset
-        dataset_obj = make_device_padded_dataset(padded_dataset, resources=resources)
+        source_array = dataset
+        dataset_obj = make_device_padded_dataset(dataset, resources=resources)
 
     cdef cuvsDataset_t dataset_handle = _cagra_dataset_handle(dataset_obj)
-    if dataset_obj.layout != "padded":
-        raise TypeError("padded_dataset must have padded layout")
+    if dataset_obj.layout not in ("padded", "pq"):
+        raise TypeError("dataset must have padded or PQ layout")
 
     cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
     with cuda_interruptible():
@@ -944,7 +978,8 @@ def save(filename, Index index, bool include_dataset=True, resources=None):
         the dataset in the serialized index will use extra disk space, and
         might not be desired if you already have a copy of the dataset on
         disk. If this option is set to false, you will have to call
-        `index.update_dataset(dataset)` after loading the index.
+        `cagra.update_dataset(index, dataset)` after loading the index. PQ
+        indexes currently require this option to be false.
     {resources_docstring}
 
     Examples

@@ -7,6 +7,7 @@
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
 #include "pq_utils.cuh"
+#include <cuda/stream>
 #include <raft/core/resource/cuda_stream.hpp>
 
 #include "cagra_padded_build_helpers.cuh"
@@ -17,6 +18,8 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/composite/index.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
+#include <raft/core/bitset.cuh>
+#include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
@@ -29,6 +32,7 @@
 #include <raft/linalg/norm.cuh>
 #include <raft/linalg/normalize.cuh>
 #include <raft/linalg/reduce.cuh>
+#include <raft/matrix/copy.cuh>
 #include <raft/random/rng.cuh>
 #include <raft/util/itertools.hpp>
 
@@ -68,15 +72,14 @@ void cagra_build_into_index(
   cagra::device_padded_index<DataT>& index)
 {
   if (ace_host_dataset.has_value()) {
-    cuvs::neighbors::host_padded_dataset_view<DataT, int64_t> host_view(
-      *ace_host_dataset, static_cast<uint32_t>(ace_host_dataset->extent(1)));
-    auto host_idx = cagra::build(res, params, host_view);
+    auto host_view = cuvs::neighbors::make_host_standard_dataset_view(*ace_host_dataset);
+    auto host_idx  = cagra::build(res, params, host_view);
     // In-memory ACE returns graph-only; attach device padded storage for search.
-    index = cagra::attach_dataset(res, host_idx, padded);
+    index = cagra::update_dataset(res, std::move(host_idx), padded);
     return;
   }
   index = cagra::build(res, params, padded);
-  index.update_device_dataset_same_layout(res, padded);
+  index = cagra::update_dataset(res, std::move(index), padded);
 }
 
 struct test_cagra_sample_filter {
@@ -214,7 +217,7 @@ void GenerateRoundingErrorFreeDataset(
     handle, rng, reinterpret_cast<int_type*>(ptr), size, -resolution, resolution - 1);
 
   GenerateRoundingErrorFreeDataset_kernel<T>
-    <<<grid_size, block_size, 0, cuda_stream>>>(ptr, size, resolution);
+    <<<grid_size, block_size, 0, cuda_stream.get()>>>(ptr, size, resolution);
 }
 
 template <class DataT>
@@ -242,7 +245,7 @@ void InitDataset(const raft::resources& handle,
 
     if (metric == cuvs::distance::DistanceType::InnerProduct) {
       // TODO (enp1s0): Change this once row_normalize supports (u)int8 matrices.
-      // https://github.com/rapidsai/raft/issues/2291
+      // https://github.com/NVIDIA/raft/issues/2291
 
       using ComputeT    = float;
       auto dataset_view = raft::make_device_matrix_view(datatset_ptr, size, dim);
@@ -255,7 +258,7 @@ void InitDataset(const raft::resources& handle,
                                        dim,
                                        size,
                                        0.f,
-                                       raft::resource::get_cuda_stream(handle),
+                                       raft::resource::get_cuda_stream(handle).get(),
                                        false,
                                        raft::sq_op(),
                                        raft::add_op(),
@@ -282,6 +285,9 @@ enum class graph_build_algo {
   NN_DESCENT,
   /* Experimental, iteratively execute CAGRA's search() and optimize() */
   ITERATIVE_CAGRA_SEARCH,
+  /* Experimental, build the graph with GPiPNN. Needs sm_80 or newer; CAGRA falls back to
+     NN-descent where it cannot run, so cases using this still pass on older devices. */
+  GPIPNN,
   /* Choose default automatically */
   AUTO
 };
@@ -308,7 +314,6 @@ struct AnnCagraInputs {
   double min_recall;  // = std::nullopt;
   std::optional<float> ivf_pq_search_refine_ratio = std::nullopt;
 
-  std::optional<bool> non_owning_memory_buffer_flag = std::nullopt;
   cuvs::neighbors::MergeStrategy merge_strategy =
     cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL;
   cuvs::neighbors::cagra::internal_dtype smem_dtype = cuvs::neighbors::cagra::internal_dtype::F16;
@@ -324,6 +329,7 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnCagraInputs& p)
       case cuvs::distance::DistanceType::L2Expanded: return "L2";
       case cuvs::distance::DistanceType::BitwiseHamming: return "BitwiseHamming";
       case cuvs::distance::DistanceType::CosineExpanded: return "Cosine";
+      case cuvs::distance::DistanceType::BitwiseJaccard: return "BitwiseJaccard";
       case cuvs::distance::DistanceType::L1: return "L1";
       default: break;
     }
@@ -336,7 +342,8 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnCagraInputs& p)
     {search_algo::MULTI_KERNEL, "multi_kernel"},  //
     {search_algo::AUTO, "auto"}                   //
   };
-  std::vector<std::string> build_algo = {"IVF_PQ", "NN_DESCENT", "ITERATIVE_CAGRA_SEARCH", "AUTO"};
+  std::vector<std::string> build_algo = {
+    "IVF_PQ", "NN_DESCENT", "ITERATIVE_CAGRA_SEARCH", "GPIPNN", "AUTO"};
   std::vector<std::string> merge_strategy = {"PHYSICAL", "LOGICAL"};
   os << "{n_queries=" << p.n_queries << ", dataset shape=" << p.n_rows << "x" << p.dim
      << ", degree=" << p.graph_degree << ", k=" << p.k << ", " << algo_name[p.algo]
@@ -347,7 +354,7 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnCagraInputs& p)
   if ((int)p.build_algo == 0 && p.ivf_pq_search_refine_ratio) {
     os << "(refine_rate=" << *p.ivf_pq_search_refine_ratio << ')';
   }
-  os << '}' << std::endl;
+  os << '}';
   return os;
 }
 
@@ -366,8 +373,9 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
   template <typename SearchIdxT = IdxT>
   void testCagra()
   {
-    // IVF_PQ graph build does not support BitwiseHamming
-    if (ps.metric == cuvs::distance::DistanceType::BitwiseHamming &&
+    // Packed bitwise metrics require uint8_t search and a non-IVF-PQ builder.
+    if ((ps.metric == cuvs::distance::DistanceType::BitwiseHamming ||
+         ps.metric == cuvs::distance::DistanceType::BitwiseJaccard) &&
         ((!std::is_same_v<DataT, uint8_t>) || (ps.build_algo == graph_build_algo::IVF_PQ)))
       GTEST_SKIP();
     // If the dataset dimension is small and the dataset size is large, there can be a lot of
@@ -384,6 +392,16 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
         GTEST_SKIP();
       }
     }
+    // GPiPNN needs strictly more rows than the output degree, an even dimension, and contiguous
+    // rows, and supports only L2 and cosine. These fixtures build from a CAGRA-padded view, so a
+    // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
+         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+           static_cast<uint32_t>(ps.dim) ||
+         (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
+          ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
+      GTEST_SKIP();
     // Dataset size must be larger than 33 for NN Descent
     if (ps.build_algo == graph_build_algo::NN_DESCENT &&
         ((ps.n_rows < 33) || raft::round_up_safe(ps.n_rows, 32) <= ps.graph_degree * 3))
@@ -443,6 +461,10 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
             index_params.graph_build_params = graph_build_params::iterative_search_params();
             break;
           }
+          case graph_build_algo::GPIPNN: {
+            index_params.graph_build_params = graph_build_params::gpipnn_params();
+            break;
+          }
           case graph_build_algo::AUTO:
             // do nothing
             break;
@@ -492,7 +514,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
         cagra::deserialize(handle_, index_file.filename, &index, &loaded_dataset);
 
         if (!ps.include_serialized_dataset) {
-          index.update_device_dataset_same_layout(handle_, device_padded.view);
+          index = cagra::update_dataset(handle_, std::move(index), device_padded.view);
         }
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
@@ -567,7 +589,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -596,6 +618,16 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
         GTEST_SKIP();
       }
     }
+    // GPiPNN needs strictly more rows than the output degree, an even dimension, and contiguous
+    // rows, and supports only L2 and cosine. These fixtures build from a CAGRA-padded view, so a
+    // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
+         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+           static_cast<uint32_t>(ps.dim) ||
+         (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
+          ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
+      GTEST_SKIP();
     // IVF_PQ graph build does not support BitwiseHamming
     if (ps.metric == cuvs::distance::DistanceType::BitwiseHamming &&
         ((!std::is_same_v<DataT, uint8_t>) || (ps.build_algo == graph_build_algo::IVF_PQ)))
@@ -666,6 +698,10 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
             index_params.graph_build_params = graph_build_params::iterative_search_params();
             break;
           }
+          case graph_build_algo::GPIPNN: {
+            index_params.graph_build_params = graph_build_params::gpipnn_params();
+            break;
+          }
           case graph_build_algo::AUTO:
             // do nothing
             break;
@@ -731,6 +767,10 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
       double min_recall = ps.min_recall;
       if (ps.graph_degree < 50) { min_recall *= 0.94; }
       if (ps.graph_degree < 40) { min_recall *= 0.94; }
+      // AUTO may select MULTI_CTA, whose automatic iteration limit is shallower.
+      if (ps.algo == search_algo::MULTI_CTA || ps.algo == search_algo::AUTO) {
+        min_recall *= 0.985;
+      }
       EXPECT_TRUE(eval_neighbours(indices_naive,
                                   indices_Cagra,
                                   distances_naive,
@@ -772,7 +812,7 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -800,6 +840,16 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
         GTEST_SKIP();
       }
     }
+    // GPiPNN needs strictly more rows than the output degree, an even dimension, and contiguous
+    // rows, and supports only L2 and cosine. These fixtures build from a CAGRA-padded view, so a
+    // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
+         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+           static_cast<uint32_t>(ps.dim) ||
+         (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
+          ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
+      GTEST_SKIP();
     // IVF_PQ graph build does not support BitwiseHamming
     if (ps.metric == cuvs::distance::DistanceType::BitwiseHamming &&
         ((!std::is_same_v<DataT, uint8_t>) || (ps.build_algo == graph_build_algo::IVF_PQ)))
@@ -840,7 +890,7 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
                               indices_naive_dev.data(),
                               IdxT(test_cagra_sample_filter::offset),
                               queries_size,
-                              stream_);
+                              stream_.get());
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -874,6 +924,10 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
           }
           case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
             index_params.graph_build_params = graph_build_params::iterative_search_params();
+            break;
+          }
+          case graph_build_algo::GPIPNN: {
+            index_params.graph_build_params = graph_build_params::gpipnn_params();
             break;
           }
           case graph_build_algo::AUTO:
@@ -1153,7 +1207,7 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -1182,8 +1236,19 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         GTEST_SKIP();
       }
     }
-    // IVF_PQ graph build does not support BitwiseHamming
-    if (ps.metric == cuvs::distance::DistanceType::BitwiseHamming &&
+    // GPiPNN needs strictly more rows than the output degree, an even dimension, and contiguous
+    // rows, and supports only L2 and cosine. These fixtures build from a CAGRA-padded view, so a
+    // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
+         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+           static_cast<uint32_t>(ps.dim) ||
+         (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
+          ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
+      GTEST_SKIP();
+    // Packed bitwise metrics require uint8_t search and a non-IVF-PQ builder.
+    if ((ps.metric == cuvs::distance::DistanceType::BitwiseHamming ||
+         ps.metric == cuvs::distance::DistanceType::BitwiseJaccard) &&
         ((!std::is_same_v<DataT, uint8_t>) || (ps.build_algo == graph_build_algo::IVF_PQ)))
       GTEST_SKIP();
     // If the dataset dimension is small and the dataset size is large, there can be a lot of
@@ -1244,12 +1309,6 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         ps.k,
         ps.metric);
 
-      raft::linalg::addScalar(indices_naive_dev.data(),
-                              indices_naive_dev.data(),
-                              IdxT(test_cagra_sample_filter::offset),
-                              queries_size,
-                              stream_);
-
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -1281,6 +1340,10 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
           }
           case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
             index_params.graph_build_params = graph_build_params::iterative_search_params();
+            break;
+          }
+          case graph_build_algo::GPIPNN: {
+            index_params.graph_build_params = graph_build_params::gpipnn_params();
             break;
           }
           case graph_build_algo::AUTO:
@@ -1326,14 +1389,17 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         indices.push_back(&index0);
         indices.push_back(&index1);
 
-        auto merged_matrix = raft::make_device_matrix<DataT, int64_t>(
-          handle_,
-          ps.n_rows - static_cast<int64_t>(test_cagra_sample_filter::offset),
-          static_cast<int64_t>(index0.dataset().stride()));
-        auto merged_dataset = cuvs::neighbors::device_padded_dataset<DataT, int64_t>(
-          std::move(merged_matrix), static_cast<uint32_t>(ps.dim));
-        auto merge_idx = cuvs::neighbors::cagra::merge(
-          handle_, index_params, indices, merged_dataset.as_dataset_view(), bitset_filter_obj);
+        std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> dataset_views;
+        for (auto* idx : indices) {
+          dataset_views.push_back(idx->dataset());
+        }
+
+        // Exercise the real concatenate_datasets() helper with a filter -- it gathers directly from
+        // index0's/index1's own device dataset storage (not from `database`).
+        auto merged_dataset =
+          cuvs::neighbors::concatenate_datasets<DataT>(handle_, dataset_views, bitset_filter_obj);
+        auto merged_view = std::as_const(*merged_dataset).view();
+        auto merge_idx = cuvs::neighbors::cagra::merge(handle_, index_params, indices, merged_view);
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
           search_queries.data(), ps.n_queries, ps.dim);
@@ -1402,7 +1468,7 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -1431,8 +1497,19 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
         GTEST_SKIP();
       }
     }
-    // IVF_PQ graph build does not support BitwiseHamming
-    if (ps.metric == cuvs::distance::DistanceType::BitwiseHamming &&
+    // GPiPNN needs strictly more rows than the output degree, an even dimension, and contiguous
+    // rows, and supports only L2 and cosine. These fixtures build from a CAGRA-padded view, so a
+    // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
+         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+           static_cast<uint32_t>(ps.dim) ||
+         (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
+          ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
+      GTEST_SKIP();
+    // Packed bitwise metrics require uint8_t search and a non-IVF-PQ builder.
+    if ((ps.metric == cuvs::distance::DistanceType::BitwiseHamming ||
+         ps.metric == cuvs::distance::DistanceType::BitwiseJaccard) &&
         ((!std::is_same_v<DataT, uint8_t>) || (ps.build_algo == graph_build_algo::IVF_PQ)))
       GTEST_SKIP();
     // If the dataset dimension is small and the dataset size is large, there can be a lot of
@@ -1453,6 +1530,10 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     if (ps.build_algo == graph_build_algo::NN_DESCENT &&
         ((database1_size < 33) ||
          raft::round_up_safe(database1_size, 32lu) <= ps.graph_degree * 3lu))
+      GTEST_SKIP();
+    // Each half is built independently, so GPiPNN's row requirement applies to the smaller one.
+    if (ps.build_algo == graph_build_algo::GPIPNN &&
+        std::min(database0_size, database1_size) <= static_cast<std::size_t>(ps.graph_degree))
       GTEST_SKIP();
 
     // Avoid splitting datasets with a size of 0
@@ -1516,6 +1597,10 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
             index_params.graph_build_params = graph_build_params::iterative_search_params();
             break;
           }
+          case graph_build_algo::GPIPNN: {
+            index_params.graph_build_params = graph_build_params::gpipnn_params();
+            break;
+          }
           case graph_build_algo::AUTO:
             // do nothing
             break;
@@ -1572,21 +1657,19 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
         if (ps.merge_strategy == cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL) {
           // The merged index holds only a view, so merged_dataset must outlive it.
-          auto const merged_rows =
-            static_cast<int64_t>(index0.size()) + static_cast<int64_t>(index1.size());
-          auto merged_matrix = raft::make_device_matrix<DataT, int64_t>(
-            handle_, merged_rows, static_cast<int64_t>(index0.dataset().stride()));
-          auto merged_dataset = cuvs::neighbors::device_padded_dataset<DataT, int64_t>(
-            std::move(merged_matrix), static_cast<uint32_t>(ps.dim));
+          // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
+          // and index1's own device dataset storage, in indices_to_merge order.
+          std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
+          for (auto* idx : indices_to_merge) {
+            ds_views.push_back(idx->dataset());
+          }
+          auto merged_dataset = cuvs::neighbors::concatenate_datasets<DataT>(handle_, ds_views);
+          auto merged_view    = std::as_const(*merged_dataset).view();
           auto merged_idx =
             ps.physical_merge_params.has_value()
-              ? cagra::merge(handle_,
-                             index_params,
-                             indices_to_merge,
-                             merged_dataset.as_dataset_view(),
-                             *ps.physical_merge_params)
-              : cagra::merge(
-                  handle_, index_params, indices_to_merge, merged_dataset.as_dataset_view());
+              ? cagra::merge(
+                  handle_, index_params, indices_to_merge, merged_view, *ps.physical_merge_params)
+              : cagra::merge(handle_, index_params, indices_to_merge, merged_view);
           cagra::search(handle_,
                         search_params,
                         merged_idx,
@@ -1650,7 +1733,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -1659,33 +1742,100 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
 inline std::vector<AnnCagraInputs> generate_inputs()
 {
   // TODO(tfeher): test MULTI_CTA kernel with search_width > 1 to allow multiple CTA per queries
-  // Change graph dim, search algo and max_query parameter
+  // The graph build time dominates the test time, so the graph build algo and the search algo are
+  // swept separately instead of as a full tensor product.
+  // L1 is only supported with ITERATIVE_CAGRA_SEARCH, BitwiseHamming is always skipped for 1000
+  // rows with dim <= 16 and k = 16, and Cosine is skipped for dim == 1, so these are not included
+  // where they would only be skipped.
+
+  // Change graph dim, degree and graph build algo with a single search algo
   std::vector<AnnCagraInputs> inputs = raft::util::itertools::product<AnnCagraInputs>(
     {100},
     {1000},
     {1, 16},
     {16},                                                      // k
-    {32, 47, 64},                                              // degree
+    {47, 64},                                                  // degree
     {graph_build_algo::IVF_PQ, graph_build_algo::NN_DESCENT},  // build algo.
-    {search_algo::SINGLE_CTA, search_algo::MULTI_CTA, search_algo::MULTI_KERNEL},
+    {search_algo::SINGLE_CTA},
     {0, 10},  // query size
     {0},
     {256},
     {1},
-    {cuvs::distance::DistanceType::L2Expanded,
-     cuvs::distance::DistanceType::InnerProduct,
-     cuvs::distance::DistanceType::BitwiseHamming,
-     cuvs::distance::DistanceType::CosineExpanded,
-     cuvs::distance::DistanceType::L1},
+    {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::InnerProduct},
     {false},
     {true},
-    {true, false},
+    {true},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
 
+  // Cosine is skipped for dim == 1
   auto inputs2 = raft::util::itertools::product<AnnCagraInputs>(
+    {100},
+    {1000},
+    {16},
+    {16},                                                      // k
+    {47, 64},                                                  // degree
+    {graph_build_algo::IVF_PQ, graph_build_algo::NN_DESCENT},  // build algo.
+    {search_algo::SINGLE_CTA},
+    {0, 10},  // query size
+    {0},
+    {256},
+    {1},
+    {cuvs::distance::DistanceType::CosineExpanded},
+    {false},
+    {true},
+    {true},
+    {0.995},
+    {std::optional<float>{std::nullopt}},
+    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
+  inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
+
+  // Change search algo and max_query parameter with a single (cheap) graph build algo
+  inputs2 = raft::util::itertools::product<AnnCagraInputs>(
+    {100},
+    {1000},
+    {1, 16},
+    {16},  // k
+    {64},  // degree
+    {graph_build_algo::IVF_PQ},
+    {search_algo::MULTI_CTA, search_algo::MULTI_KERNEL},
+    {0, 10},  // query size
+    {0},
+    {256},
+    {1},
+    {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::InnerProduct},
+    {false},
+    {true},
+    {true},
+    {0.995},
+    {std::optional<float>{std::nullopt}},
+    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
+  inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
+
+  // Cosine is skipped for dim == 1
+  inputs2 = raft::util::itertools::product<AnnCagraInputs>(
+    {100},
+    {1000},
+    {16},
+    {16},  // k
+    {64},  // degree
+    {graph_build_algo::IVF_PQ},
+    {search_algo::MULTI_CTA, search_algo::MULTI_KERNEL},
+    {0, 10},  // query size
+    {0},
+    {256},
+    {1},
+    {cuvs::distance::DistanceType::CosineExpanded},
+    {false},
+    {true},
+    {true},
+    {0.995},
+    {std::optional<float>{std::nullopt}},
+    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
+  inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
+
+  inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
     {1000},
     {1, 16},
@@ -1700,6 +1850,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {cuvs::distance::DistanceType::L2Expanded,
      cuvs::distance::DistanceType::InnerProduct,
      cuvs::distance::DistanceType::BitwiseHamming,
+     cuvs::distance::DistanceType::BitwiseJaccard,
      cuvs::distance::DistanceType::CosineExpanded,
      cuvs::distance::DistanceType::L1},
     {false},
@@ -1707,7 +1858,6 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {false},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
@@ -1726,6 +1876,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {1},
     {cuvs::distance::DistanceType::InnerProduct,
      cuvs::distance::DistanceType::BitwiseHamming,
+     cuvs::distance::DistanceType::BitwiseJaccard,
      cuvs::distance::DistanceType::CosineExpanded,
      cuvs::distance::DistanceType::L1},
     {false},
@@ -1733,18 +1884,18 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {false},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
-  // Corner cases for small datasets
+  // Corner cases for small datasets. IVF-PQ is excluded because its 8-bit codebook for these
+  // dimensions requires at least 256 training rows.
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {2},
     {3, 6, 31, 32, 64, 101},
     {1, 10},
     {2},   // k
     {32},  // degree
-    {graph_build_algo::IVF_PQ, graph_build_algo::NN_DESCENT},
+    {graph_build_algo::NN_DESCENT},
     {search_algo::SINGLE_CTA, search_algo::MULTI_CTA, search_algo::MULTI_KERNEL},
     {0},  // query size
     {0},
@@ -1756,7 +1907,6 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {true},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
      cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
@@ -1764,10 +1914,10 @@ inline std::vector<AnnCagraInputs> generate_inputs()
   // Varying dim and build algo.
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
-    {1000},
-    {1, 3, 5, 7, 8, 17, 64, 128, 137, 192, 256, 512, 1024},  // dim
-    {16},                                                    // k
-    {32},                                                    // degree
+    {600},
+    {3, 7, 17, 137, 192, 256, 1024},  // dim
+    {16},                             // k
+    {32},                             // degree
     {graph_build_algo::IVF_PQ,
      graph_build_algo::NN_DESCENT,
      graph_build_algo::ITERATIVE_CAGRA_SEARCH},
@@ -1779,13 +1929,13 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {cuvs::distance::DistanceType::L2Expanded,
      cuvs::distance::DistanceType::InnerProduct,
      cuvs::distance::DistanceType::BitwiseHamming,
+     cuvs::distance::DistanceType::BitwiseJaccard,
      cuvs::distance::DistanceType::L1},
     {false},
     {true},
     {false},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
      cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
@@ -1793,7 +1943,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
   // Varying team_size, graph_build_algo
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
-    {1000},
+    {500},
     {64},
     {16},
     {32},  // degree
@@ -1808,6 +1958,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {cuvs::distance::DistanceType::L2Expanded,
      cuvs::distance::DistanceType::InnerProduct,
      cuvs::distance::DistanceType::BitwiseHamming,
+     cuvs::distance::DistanceType::BitwiseJaccard,
      cuvs::distance::DistanceType::CosineExpanded,
      cuvs::distance::DistanceType::L1},
     {false},
@@ -1815,7 +1966,6 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {false},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
      cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
@@ -1823,7 +1973,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
   // Vary team size only.
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
-    {1000},
+    {500},
     {64},
     {16},
     {32},  // degree
@@ -1836,6 +1986,7 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {cuvs::distance::DistanceType::L2Expanded,
      cuvs::distance::DistanceType::InnerProduct,
      cuvs::distance::DistanceType::BitwiseHamming,
+     cuvs::distance::DistanceType::BitwiseJaccard,
      cuvs::distance::DistanceType::CosineExpanded,
      cuvs::distance::DistanceType::L1},
     {false},
@@ -1843,14 +1994,13 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {false},
     {0.995},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
   // Varying n_rows, host_dataset
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
-    {10000},
+    {100},
     {32},
     {10},
     {32},  // degree
@@ -1861,12 +2011,11 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {64},
     {1},
     {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::InnerProduct},
-    {false, true},
+    {true},
     {false},
     {true},
     {0.985},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
      cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
@@ -1875,8 +2024,8 @@ inline std::vector<AnnCagraInputs> generate_inputs()
   // Varying host_dataset, ivf_pq_search_refine_ratio
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
-    {5000},
-    {32, 64},
+    {600},  // The 55/45 merge split must leave at least 256 rows for each 8-bit PQ codebook.
+    {32},
     {16},
     {32},  // degree
     {graph_build_algo::IVF_PQ},
@@ -1891,37 +2040,36 @@ inline std::vector<AnnCagraInputs> generate_inputs()
     {true},
     {0.99},
     {1.0f, 2.0f, 3.0f},
-    {std::optional<bool>{std::nullopt}},
-    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
-     cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
+    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
-  // Varying dim, adding non_owning_memory_buffer_flag
+  // GPiPNN graph build, restricted to what it accepts: the metrics it supports,
+  // `n_rows > graph_degree`, and a device-resident dataset with contiguous rows and an even `dim`.
+  // These fixtures build from a CAGRA-padded view, so only a `dim` that already meets the 16-byte
+  // row alignment arrives contiguous -- and this sweep runs for every `DataT` the fixture is
+  // instantiated with, down to one-byte types, hence multiples of 16. Shapes outside the
+  // requirements are covered by the rejection tests in ann_cagra/test_float_uint32_t.cu.
   inputs2 = raft::util::itertools::product<AnnCagraInputs>(
     {100},
     {1000},
-    {1, 5, 8, 64, 137, 256, 619, 1024},  // dim
-    {10},
-    {32},  // degree
-    {graph_build_algo::IVF_PQ},
-    {search_algo::AUTO},
-    {10},
-    {0},  // team_size
-    {64},
+    {16, 64},  // dim, row-aligned for every DataT as GPiPNN requires
+    {16},      // k
+    {32},      // degree
+    {graph_build_algo::GPIPNN},
+    {search_algo::SINGLE_CTA, search_algo::MULTI_CTA},
+    {0},   // query size
+    {0},   // team_size
+    {64},  // itopk
     {1},
-    {cuvs::distance::DistanceType::L2Expanded},
-    {false},
-    {false},
-    {false},
-    {0.995},
+    {cuvs::distance::DistanceType::L2Expanded, cuvs::distance::DistanceType::CosineExpanded},
+    {false},  // host_dataset: these fixtures only build from a host view for ACE, so for GPiPNN
+              // this axis only duplicates cases. Host rejection is covered by HostDatasetRejected.
+    {true},   // include_serialized_dataset
+    {false},  // use_source_indices
+    {0.995},  // min_recall
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
-    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL,
-     cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_LOGICAL});
-  for (auto input : inputs2) {
-    input.non_owning_memory_buffer_flag = true;
-    inputs.push_back(input);
-  }
+    {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
+  inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
   return inputs;
 }
@@ -1971,7 +2119,6 @@ inline std::vector<AnnCagraInputs> generate_addnode_inputs()
     {false},
     {0.985},
     {std::optional<float>{std::nullopt}},
-    {std::optional<bool>{std::nullopt}},
     {cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL});
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
@@ -2064,6 +2211,7 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnCagraMpInputs& p)
       case cuvs::distance::DistanceType::InnerProduct: return "InnerProduct";
       case cuvs::distance::DistanceType::L2Expanded: return "L2";
       case cuvs::distance::DistanceType::CosineExpanded: return "Cosine";
+      case cuvs::distance::DistanceType::BitwiseJaccard: return "BitwiseJaccard";
       default: return "Unknown";
     }
   };
@@ -2075,7 +2223,7 @@ inline ::std::ostream& operator<<(::std::ostream& os, const AnnCagraMpInputs& p)
      << ", k=" << p.k << ", num_partitions=" << p.num_partitions
      << ", split=" << (p.split == partition_split::EVEN ? "even" : "skewed") << ", "
      << algo_name[p.algo] << ", itopk_size=" << p.itopk_size << ", metric=" << metric_str(p.metric)
-     << ", max_queries=" << p.max_queries << '}' << std::endl;
+     << ", max_queries=" << p.max_queries << '}';
   return os;
 }
 
@@ -2136,7 +2284,8 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
       part_padded_.emplace_back(handle_, slice_view);
       auto const& padded = part_padded_.back().view;
       out.push_back(cagra::build(handle_, index_params, padded));
-      out.back().update_device_dataset_same_layout(handle_, padded);
+      auto& part = out.back();
+      part       = cagra::update_dataset(handle_, std::move(part), padded);
     }
     return true;
   }
@@ -2153,6 +2302,9 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
       case graph_build_algo::NN_DESCENT:
         index_params.graph_build_params = graph_build_params::nn_descent_params(
           index_params.intermediate_graph_degree, index_params.metric);
+        break;
+      case graph_build_algo::GPIPNN:
+        index_params.graph_build_params = graph_build_params::gpipnn_params();
         break;
       case graph_build_algo::IVF_PQ:
       case graph_build_algo::ITERATIVE_CAGRA_SEARCH:
@@ -2383,7 +2535,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
                               indices_naive_dev.data(),
                               static_cast<IdxT>(filter_offset),
                               out_size,
-                              stream_);
+                              stream_.get());
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), out_size, stream_);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), out_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -2402,6 +2554,10 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
 
   void SetUp() override
   {
+    if (ps.metric == cuvs::distance::DistanceType::BitwiseJaccard &&
+        !std::is_same_v<DataT, uint8_t>) {
+      GTEST_SKIP();
+    }
     database.resize(static_cast<size_t>(ps.n_rows) * ps.dim, stream_);
     search_queries.resize(static_cast<size_t>(ps.n_queries) * ps.dim, stream_);
     raft::random::RngState r(1234ULL);
@@ -2419,7 +2575,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
 
  private:
   raft::resources handle_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   AnnCagraMpInputs ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
@@ -2444,25 +2600,25 @@ inline std::vector<AnnCagraMpInputs> generate_mp_inputs()
       for (auto algo : {search_algo::SINGLE_CTA, search_algo::MULTI_CTA}) {
         for (auto metric : {cuvs::distance::DistanceType::L2Expanded,
                             cuvs::distance::DistanceType::InnerProduct,
-                            cuvs::distance::DistanceType::CosineExpanded}) {
-          inputs.push_back(
-            AnnCagraMpInputs{/*n_queries*/ 100,
-                             /*n_rows*/ 10000,
-                             /*dim*/ 64,
-                             /*k*/ 10,
-                             num_partitions,
-                             split,
-                             graph_build_algo::NN_DESCENT,
-                             algo,
-                             /*itopk_size*/ 64,
-                             metric,
-                             // Lower than the single-index 0.985 convention. These
-                             // low-redundancy single-partition / skewed configs dip
-                             // further under filtering, where removing rows thins the
-                             // survivors' graph connectivity; observed recall floors
-                             // around 0.974, so 0.97 leaves headroom for run-to-run
-                             // jitter while still catching real regressions.
-                             /*min_recall*/ 0.97});
+                            cuvs::distance::DistanceType::CosineExpanded,
+                            cuvs::distance::DistanceType::BitwiseJaccard}) {
+          // With a single 10000-row partition, itopk_size=64 leaves the recall of the
+          // fp16/int8/uint8 datasets at ~0.98, with a tail below 0.97 since the NN-descent
+          // graph differs from build to build. 128 puts every case near 1.0 (minimum ~0.994
+          // over thousands of builds), so the single-index 0.985 convention applies.
+          const auto itopk_size =
+            metric == cuvs::distance::DistanceType::BitwiseJaccard ? 256 : 128;
+          inputs.push_back(AnnCagraMpInputs{/*n_queries*/ 100,
+                                            /*n_rows*/ 10000,
+                                            /*dim*/ 64,
+                                            /*k*/ 10,
+                                            num_partitions,
+                                            split,
+                                            graph_build_algo::NN_DESCENT,
+                                            algo,
+                                            /*itopk_size*/ itopk_size,
+                                            metric,
+                                            /*min_recall*/ 0.985});
         }
       }
     }

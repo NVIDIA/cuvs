@@ -25,6 +25,7 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/linalg/gemm.cuh>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/norm.cuh>
 #include <raft/linalg/transpose.cuh>
@@ -51,6 +52,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <variant>
@@ -90,8 +92,22 @@ void tiled_brute_force_knn(const raft::resources& handle,
   size_t tile_cols = 0;
   auto stream      = raft::resource::get_cuda_stream(handle);
 
+  // Grow the row tiles past the default only for metrics computed with a GEMM. The other metrics
+  // use the pairwise distance kernel, whose int offsets overflow on very large tiles.
+  bool grow_tile_rows = metric == cuvs::distance::DistanceType::L2Expanded ||
+                        metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                        metric == cuvs::distance::DistanceType::InnerProduct ||
+                        metric == cuvs::distance::DistanceType::CosineExpanded;
+
+  // select_k keeps k distances and indices per query row in its workspace
   cuvs::neighbors::detail::faiss_select::chooseTileSize(
-    m, n, d, sizeof(DistanceT), tile_rows, tile_cols);
+    m, std::max(n, k), d, sizeof(DistanceT), grow_tile_rows, tile_rows, tile_cols);
+
+  // Round grown row tiles down so each tile's query pointer stays 256-byte aligned.
+  if (tile_rows < m) {
+    size_t row_alignment = 256 / std::gcd<size_t>(256, d * sizeof(ElementType));
+    tile_rows            = tile_rows / row_alignment * row_alignment;
+  }
 
   // for unittesting, its convenient to be able to put a max size on the tiles
   // so we can test the tiling logic without having to use huge inputs.
@@ -100,6 +116,20 @@ void tiled_brute_force_knn(const raft::resources& handle,
 
   // tile_cols must be at least k items
   tile_cols = std::max(tile_cols, k);
+
+  // Expanded L2 ranks a query's rows by |x|^2 - 2 q.x, which one GEMM writes with the index norms
+  // added in its epilogue (raft::linalg::gemm's bias), so no pass over the tile turns dot products
+  // into distances. |q|^2 is added after the selection, to the k kept per row.
+  constexpr bool l2_scores_supported =
+    std::is_same_v<DistanceT, float> &&
+    (std::is_same_v<ElementType, float> || std::is_same_v<ElementType, half>) &&
+    std::is_same_v<DistanceEpilogue, raft::identity_op>;
+  bool const l2_scored =
+    l2_scores_supported && (metric == cuvs::distance::DistanceType::L2Expanded ||
+                            metric == cuvs::distance::DistanceType::L2SqrtExpanded);
+  // cuBLASLt's fast kernels need the tile's rows and the bias (the norms at norms + j) 16-byte
+  // aligned, so column tiles span multiples of 4 index rows.
+  if (l2_scored && tile_cols < n) { tile_cols = std::max(tile_cols - tile_cols % 4, k); }
 
   // stores pairwise distances for the current tile
   rmm::device_uvector<DistanceT> temp_distances(tile_rows * tile_cols, stream);
@@ -148,6 +178,14 @@ void tiled_brute_force_knn(const raft::resources& handle,
     }
     pairwise_metric = cuvs::distance::DistanceType::InnerProduct;
   }
+  // Precomputed norms that aren't 16-byte aligned, such as a slice of a larger vector, would make
+  // every tile's bias misaligned, so they are copied to an aligned buffer once per search.
+  if (l2_scored && precomputed_index_norms != nullptr &&
+      reinterpret_cast<uintptr_t>(precomputed_index_norms) % 16 != 0) {
+    index_norms.resize(n, stream);
+    raft::copy(index_norms.data(), precomputed_index_norms, n, stream);
+    precomputed_index_norms = index_norms.data();
+  }
 
   // if we're tiling over columns, we need additional buffers for temporary output
   // distances/indices
@@ -160,20 +198,10 @@ void tiled_brute_force_knn(const raft::resources& handle,
   auto last_col_tile_size = n % tile_cols;
   if (last_col_tile_size && (last_col_tile_size < k)) { temp_out_cols -= k - last_col_tile_size; }
 
-  // if we have less than k items in the index, we should fill out the result
-  // to indicate that we are missing items (and match behaviour in faiss)
-  if (n < k) {
-    raft::matrix::fill(handle,
-                       raft::make_device_matrix_view(distances, m, k),
-                       std::numeric_limits<DistanceT>::lowest());
-
-    if constexpr (std::is_signed_v<IndexType>) {
-      raft::matrix::fill(handle, raft::make_device_matrix_view(indices, m, k), IndexType{-1});
-    }
-  }
-
-  rmm::device_uvector<DistanceT> temp_out_distances(tile_rows * temp_out_cols, stream);
-  rmm::device_uvector<IndexType> temp_out_indices(tile_rows * temp_out_cols, stream);
+  // Only used when the index is split into column tiles, to merge each tile's top-k.
+  size_t temp_out_size = tile_cols != n ? tile_rows * temp_out_cols : 0;
+  rmm::device_uvector<DistanceT> temp_out_distances(temp_out_size, stream);
+  rmm::device_uvector<IndexType> temp_out_indices(temp_out_size, stream);
 
   bool select_min = cuvs::distance::is_min_close(metric);
 
@@ -184,21 +212,44 @@ void tiled_brute_force_knn(const raft::resources& handle,
       size_t current_centroid_size = std::min(tile_cols, n - j);
       size_t current_k             = std::min(current_centroid_size, k);
 
-      // calculate the top-k elements for the current tile, by calculating the
-      // full pairwise distance for the tile - and then selecting the top-k from that
-      cuvs::distance::pairwise_distance(
-        handle,
-        raft::make_device_matrix_view<const ElementType, int64_t>(
-          search + i * d, current_query_size, d),
-        raft::make_device_matrix_view<const ElementType, int64_t>(
-          index + j * d, current_centroid_size, d),
-        raft::make_device_matrix_view<DistanceT, int64_t>(
-          temp_distances.data(), current_query_size, current_centroid_size),
-        pairwise_metric,
-        metric_arg);
+      if constexpr (l2_scores_supported) {
+        if (l2_scored) {
+          // The row-major [queries x index rows] tile is search * index^T, and the bias adds one
+          // norm per index row (per column of the tile).
+          auto col_norms  = precomputed_index_norms ? precomputed_index_norms : index_norms.data();
+          DistanceT alpha = -2;
+          DistanceT beta  = 0;
+          raft::linalg::gemm(
+            handle,
+            raft::make_device_matrix_view<const ElementType, int64_t, raft::row_major>(
+              search + i * d, current_query_size, d),
+            raft::make_device_matrix_view<const ElementType, int64_t, raft::col_major>(
+              index + j * d, d, current_centroid_size),
+            raft::make_device_matrix_view<DistanceT, int64_t, raft::row_major>(
+              temp_distances.data(), current_query_size, current_centroid_size),
+            std::make_optional(raft::make_host_scalar_view(&alpha)),
+            std::make_optional(raft::make_host_scalar_view(&beta)),
+            std::make_optional(raft::make_device_vector_view<const DistanceT, int64_t>(
+              col_norms + j, current_centroid_size)));
+        }
+      }
+      if (!l2_scored) {
+        // calculate the top-k elements for the current tile, by calculating the
+        // full pairwise distance for the tile - and then selecting the top-k from that
+        cuvs::distance::pairwise_distance(
+          handle,
+          raft::make_device_matrix_view<const ElementType, int64_t>(
+            search + i * d, current_query_size, d),
+          raft::make_device_matrix_view<const ElementType, int64_t>(
+            index + j * d, current_centroid_size, d),
+          raft::make_device_matrix_view<DistanceT, int64_t>(
+            temp_distances.data(), current_query_size, current_centroid_size),
+          pairwise_metric,
+          metric_arg);
+      }
 
-      if (metric == cuvs::distance::DistanceType::L2Expanded ||
-          metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      if (!l2_scored && (metric == cuvs::distance::DistanceType::L2Expanded ||
+                         metric == cuvs::distance::DistanceType::L2SqrtExpanded)) {
         auto row_norms = precomputed_search_norms ? precomputed_search_norms : search_norms.data();
         auto col_norms = precomputed_index_norms ? precomputed_index_norms : index_norms.data();
         auto dist      = temp_distances.data();
@@ -282,6 +333,25 @@ void tiled_brute_force_knn(const raft::resources& handle,
         select_min,
         true);
 
+      if constexpr (l2_scores_supported) {
+        if (l2_scored && current_k > 0) {
+          // |q|^2 + (|x|^2 - 2 q.x) for the k kept per row, clamped and rooted as
+          // l2_exp_cutlass_op.
+          auto row_norms =
+            precomputed_search_norms ? precomputed_search_norms : search_norms.data();
+          auto kept = distances + i * k;
+          bool sqrt = metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+          raft::linalg::map_offset(
+            handle,
+            raft::make_device_vector_view(kept, current_query_size * current_k),
+            [=] __device__(IndexType idx) {
+              DistanceT val = row_norms[i + idx / current_k] + kept[idx];
+              val           = val < DistanceT{0} ? DistanceT{0} : val;
+              return sqrt ? raft::sqrt(val) : val;
+            });
+        }
+      }
+
       // if we're tiling over columns, we need to do a couple things to fix up
       // the output of select_k
       // 1. The column id's in the output are relative to the tile, so we need
@@ -310,7 +380,30 @@ void tiled_brute_force_knn(const raft::resources& handle,
       }
     }
 
-    if (tile_cols != n) {
+    if (n < k) {
+      // if we have less than k items in the index, the single column tile already holds all n
+      // neighbors in sorted order. Copy them to the front of each k-wide output row and fill out
+      // the rest to indicate that we are missing items
+      const DistanceT* in_distances = temp_out_distances.data();
+      const IndexType* in_indices   = temp_out_indices.data();
+      DistanceT missing_distance    = select_min ? std::numeric_limits<DistanceT>::max()
+                                                 : std::numeric_limits<DistanceT>::lowest();
+
+      raft::linalg::map_offset(
+        handle,
+        raft::make_device_vector_view(distances + i * k, current_query_size * k),
+        [=] __device__(size_t idx) {
+          size_t row = idx / k, col = idx % k;
+          return col < n ? in_distances[row * n + col] : missing_distance;
+        });
+      raft::linalg::map_offset(
+        handle,
+        raft::make_device_vector_view(indices + i * k, current_query_size * k),
+        [=] __device__(size_t idx) {
+          size_t row = idx / k, col = idx % k;
+          return col < n ? in_indices[row * n + col] : static_cast<IndexType>(-1);
+        });
+    } else if (tile_cols != n) {
       // select the actual top-k items here from the temporary output
       cuvs::selection::select_k(
         handle,
@@ -426,7 +519,7 @@ void brute_force_knn_impl(
   rmm::device_uvector<value_t> search_row_major(0, userStream);
   if (!rowMajorQuery) {
     search_row_major.resize(n * D, userStream);
-    raft::linalg::transpose(handle, search, search_row_major.data(), n, D, userStream);
+    raft::linalg::transpose(handle, search, search_row_major.data(), n, D, userStream.get());
     search = search_row_major.data();
   }
 
@@ -450,11 +543,14 @@ void brute_force_knn_impl(
 
     auto stream = raft::resource::get_next_usable_stream(handle, i);
 
+    // fusedL2Knn has no tensor-core path, so half expanded L2 is faster through the tiled GEMM
+    // below.
     if (k <= 64 && rowMajorQuery == rowMajorIndex && rowMajorQuery == true &&
         (metric == cuvs::distance::DistanceType::L2Unexpanded ||
          metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-         metric == cuvs::distance::DistanceType::L2Expanded ||
-         metric == cuvs::distance::DistanceType::L2SqrtExpanded)) {
+         (!std::is_same_v<value_t, half> &&
+          (metric == cuvs::distance::DistanceType::L2Expanded ||
+           metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
       fusedL2Knn(D,
                  out_i_ptr,
                  out_d_ptr,
@@ -465,7 +561,7 @@ void brute_force_knn_impl(
                  k,
                  rowMajorIndex,
                  rowMajorQuery,
-                 stream,
+                 stream.get(),
                  metric,
                  input_norms ? (*input_norms)[i] : nullptr,
                  search_norms);
@@ -476,8 +572,10 @@ void brute_force_knn_impl(
           metric == cuvs::distance::DistanceType::LpUnexpanded) {
         DistType p = 0.5;  // standard l2
         if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
+        raft::resources stream_handle(handle);
+        raft::resource::set_cuda_stream(stream_handle, stream);
         raft::linalg::map(
-          handle,
+          stream_handle,
           raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
           [p] __device__(DistType input) { return powf(fabsf(input), p); },
           raft::make_const_mdspan(
@@ -490,7 +588,7 @@ void brute_force_knn_impl(
                  "Haversine distance requires 2 dimensions "
                  "(latitude / longitude).");
 
-          haversine_knn(out_i_ptr, out_d_ptr, input[i], search_items, sizes[i], n, k, stream);
+          haversine_knn(out_i_ptr, out_d_ptr, input[i], search_items, sizes[i], n, k, stream.get());
           break;
         default:
           // Create a new handle with the current stream from the stream pool
@@ -501,7 +599,7 @@ void brute_force_knn_impl(
           if (!rowMajorIndex) {
             index = index_row_major.data() + total_rows_processed * D;
             total_rows_processed += sizes[i];
-            raft::linalg::transpose(handle, input[i], index, sizes[i], D, stream);
+            raft::linalg::transpose(handle, input[i], index, sizes[i], D, stream.get());
           }
 
           tiled_brute_force_knn<value_t, IdxType>(stream_pool_handle,
@@ -825,8 +923,14 @@ void brute_force_search_filtered(
                                               raft::identity_op(),
                                               filter_type);
   } else {
+    // masked_matmul fills the CSR structure from the mask itself, so it is left uninitialized
+    // here; converting first would only run the same conversion twice.
     auto csr = raft::make_device_csr_matrix<DistanceT, IdxT>(res, n_queries, n_dataset, nnz_h);
-    std::visit([&](const auto& actual_view) { actual_view.to_csr(res, csr); }, *filter_view);
+    // cuSPARSE does not document that SDDMM leaves the output values unread when beta == 0, so
+    // zero them rather than hand it uninitialized memory. (raft::linalg::zero takes an int count,
+    // which nnz can exceed.)
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      csr.get_elements().data(), 0, static_cast<size_t>(nnz_h) * sizeof(DistanceT), stream.get()));
 
     // create filter csr view
     auto compressed_csr_view = csr.structure_view();
@@ -872,7 +976,7 @@ void brute_force_search_filtered(
                                         compressed_csr_view.get_n_rows(),
                                         rows.data(),
                                         compressed_csr_view.get_nnz(),
-                                        stream);
+                                        stream.get());
       cuvs::neighbors::detail::epilogue_on_csr(
         res,
         csr.get_elements().data(),
@@ -935,11 +1039,10 @@ void search(raft::resources const& res,
 }
 
 template <typename T, typename DistT, typename AccessorT, typename LayoutT = raft::row_major>
-cuvs::neighbors::brute_force::index<T, DistT> build(
+std::optional<raft::device_vector<DistT, int64_t>> compute_dataset_norms(
   raft::resources const& res,
   mdspan<const T, matrix_extent<int64_t>, LayoutT, AccessorT> dataset,
-  cuvs::distance::DistanceType metric,
-  DistT metric_arg)
+  cuvs::distance::DistanceType metric)
 {
   // certain distance metrics can benefit by pre-calculating the norms for the index dataset
   // which lets us avoid calculating these at query time
@@ -962,6 +1065,8 @@ cuvs::neighbors::brute_force::index<T, DistT> build(
     }();
 
     norms = raft::make_device_vector<DistT, int64_t>(res, dataset.extent(0));
+    // Updating to an empty dataset must also discard the old norms without launching a reduction.
+    if (dataset.extent(0) == 0) { return norms; }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
     if (metric == cuvs::distance::DistanceType::CosineExpanded) {
       raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
@@ -972,7 +1077,17 @@ cuvs::neighbors::brute_force::index<T, DistT> build(
     }
   }
 
+  return norms;
+}
+
+template <typename T, typename DistT, typename AccessorT, typename LayoutT = raft::row_major>
+cuvs::neighbors::brute_force::index<T, DistT> build(
+  raft::resources const& res,
+  mdspan<const T, matrix_extent<int64_t>, LayoutT, AccessorT> dataset,
+  cuvs::distance::DistanceType metric,
+  DistT metric_arg)
+{
   return cuvs::neighbors::brute_force::index<T, DistT>(
-    res, dataset, std::move(norms), metric, metric_arg);
+    res, dataset, compute_dataset_norms<T, DistT>(res, dataset, metric), metric, metric_arg);
 }
 }  // namespace cuvs::neighbors::detail

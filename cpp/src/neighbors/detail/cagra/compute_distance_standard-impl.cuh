@@ -6,6 +6,7 @@
 
 #include "compute_distance_standard.hpp"
 
+#include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
 #include <raft/util/pow2_utils.cuh>
 
@@ -98,8 +99,10 @@ RAFT_KERNEL __launch_bounds__(1, 1)
                                           uint32_t ld,
                                           const DistanceT* dataset_norms = nullptr)
 {
-  using query_t =
-    std::conditional_t<Metric == cuvs::distance::DistanceType::BitwiseHamming, DataT, float>;
+  using query_t = std::conditional_t<Metric == cuvs::distance::DistanceType::BitwiseHamming ||
+                                       Metric == cuvs::distance::DistanceType::BitwiseJaccard,
+                                     DataT,
+                                     float>;
   using desc_type =
     standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, query_t>;
   using base_type = typename desc_type::base_type;
@@ -122,8 +125,10 @@ standard_descriptor_spec<Metric, TeamSize, DatasetBlockDim, DataT, IndexT, Dista
   uint32_t ld,
   const DistanceT* dataset_norms)
 {
-  using query_t =
-    std::conditional_t<Metric == cuvs::distance::DistanceType::BitwiseHamming, DataT, float>;
+  using query_t = std::conditional_t<Metric == cuvs::distance::DistanceType::BitwiseHamming ||
+                                       Metric == cuvs::distance::DistanceType::BitwiseJaccard,
+                                     DataT,
+                                     float>;
   using desc_type =
     standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, query_t>;
   using base_type = typename desc_type::base_type;
@@ -131,23 +136,23 @@ standard_descriptor_spec<Metric, TeamSize, DatasetBlockDim, DataT, IndexT, Dista
   RAFT_EXPECTS(Metric != cuvs::distance::DistanceType::CosineExpanded || dataset_norms != nullptr,
                "Dataset norms must be provided for CosineExpanded metric");
 
-  return host_type{desc_type{ptr, size, dim, ld, dataset_norms},
-                   [=](dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dev_ptr,
-                       rmm::cuda_stream_view stream) {
-                     standard_dataset_descriptor_init_kernel<Metric,
-                                                             TeamSize,
-                                                             DatasetBlockDim,
-                                                             DataT,
-                                                             IndexT,
-                                                             DistanceT>
-                       <<<1, 1, 0, stream>>>(dev_ptr, ptr, size, dim, ld, dataset_norms);
-                     RAFT_CUDA_TRY(cudaPeekAtLastError());
-                   },
-                   Metric,
-                   DatasetBlockDim,
-                   false,  // is_pq
-                   0,      // pq_bits
-                   0};     // pq_len
+  return host_type{
+    desc_type{ptr, size, dim, ld, dataset_norms},
+    [=](dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dev_ptr, cuda::stream_ref stream) {
+      standard_dataset_descriptor_init_kernel<Metric,
+                                              TeamSize,
+                                              DatasetBlockDim,
+                                              DataT,
+                                              IndexT,
+                                              DistanceT>
+        <<<1, 1, 0, stream.get()>>>(dev_ptr, ptr, size, dim, ld, dataset_norms);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    },
+    Metric,
+    DatasetBlockDim,
+    false,  // is_pq
+    0,      // pq_bits
+    0};     // pq_len
 }
 
 }  // namespace cuvs::neighbors::cagra::detail

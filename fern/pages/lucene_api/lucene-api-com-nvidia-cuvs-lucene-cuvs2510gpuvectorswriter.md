@@ -1,0 +1,133 @@
+---
+slug: api-reference/lucene-api-com-nvidia-cuvs-lucene-cuvs2510gpuvectorswriter
+---
+
+# CuVS2510GPUVectorsWriter
+
+_Java package: `com.nvidia.cuvs.lucene`_
+
+```java
+public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter
+```
+
+extends upon KnnVectorsWriter and has implementation for critical methods like flush, merge etc.
+
+## Public and Protected Members
+
+### CAGRA
+
+```java
+CAGRA(true, false)
+```
+
+Builds a CAGRA index.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:81`_
+
+### BRUTE_FORCE
+
+```java
+BRUTE_FORCE(false, true)
+```
+
+Builds a Brute Force index.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:84`_
+
+### CAGRA_AND_BRUTE_FORCE
+
+```java
+CAGRA_AND_BRUTE_FORCE(true, true)
+```
+
+Builds both - CAGRA and Brute Force indexes.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:87`_
+
+### CuVS2510GPUVectorsWriter
+
+```java
+public CuVS2510GPUVectorsWriter( SegmentWriteState state, GPUSearchParams gpuSearchParams, FlatVectorsWriter flatVectorsWriter) throws IOException
+```
+
+Initializes `CuVS2510GPUVectorsWriter`.
+
+**Parameters**
+
+| Name | Description |
+| --- | --- |
+| `state` | instance of the SegmentWriteState |
+| `gpuSearchParams` | An instance of `GPUSearchParams` |
+| `flatVectorsWriter` | instance of FlatVectorsWriter |
+
+**Throws**
+
+| Type | Description |
+| --- | --- |
+| `IOException` | I/O exceptions |
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:113`_
+
+### addField
+
+```java
+@Override public KnnFieldVectorsWriter<?> addField(FieldInfo fieldInfo) throws IOException
+```
+
+Add new field for indexing.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:152`_
+
+### flush
+
+```java
+@Override public void flush(int maxDoc, DocMap sortMap) throws IOException
+```
+
+Creates the CAGRA and/or brute force indexes and writes them to the disk.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:295`_
+
+### ramBytesUsed
+
+```java
+@Override public long ramBytesUsed()
+```
+
+Returns the memory usage of this object in bytes.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:694`_
+
+### finish
+
+```java
+@Override public void finish() throws IOException
+```
+
+Called once at the end before close.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:706`_
+
+### close
+
+```java
+@Override public void close() throws IOException
+```
+
+Close the applicable resources.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:726`_
+
+### mergeOneField
+
+```java
+@Override public IORunnable mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException
+```
+
+Merges one field, building its index as it does, and returns `null`: nothing is left
+for Lucene to run once every field has been merged. On Lucene 10.2 to 10.4, it returns nothing
+(`void`).
+
+_Source: `java/cuvs-lucene/compat/knn-vectors-writer-105-iorunnable/src/main/java/com/nvidia/cuvs/lucene/CompatKnnVectorsWriter.java:29`_
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CuVS2510GPUVectorsWriter.java:60`_

@@ -8,8 +8,12 @@
 #include "ann_utils.cuh"
 #include "neighbors_device_intrinsics.cuh"
 #include "nn_descent_gnnd.hpp"
+#include "promoted_i4_warp_mma.cuh"
 
+#include "../../core/nvtx.hpp"
 #include "../../core/omp_wrapper.hpp"
+#include "../../preprocessing/quantize/detail/bbq_distance.cuh"
+#include <cuvs/core/dataset/bbq.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
 
@@ -38,6 +42,7 @@
 
 #include <mma.h>
 
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -46,6 +51,10 @@
 #include <type_traits>
 
 namespace cuvs::neighbors::nn_descent::detail {
+
+using cuvs::preprocessing::quantize::bbq::bbq_code_layout;
+using cuvs::preprocessing::quantize::bbq::quantizer_view;
+using cuvs::preprocessing::quantize::bbq::detail::bbq_encoding_view_t;
 
 template <typename Index_t>
 struct ResultItem;
@@ -168,7 +177,7 @@ __device__ __forceinline__ int xor_swap(int x, int mask, int dir)
   return x < y == dir ? y : x;
 }
 
-// TODO: Move to RAFT utils https://github.com/rapidsai/raft/issues/1827
+// TODO: Move to RAFT utils https://github.com/NVIDIA/raft/issues/1827
 __device__ __forceinline__ uint bfe(uint lane_id, uint pos)
 {
   uint res;
@@ -200,6 +209,8 @@ __device__ __forceinline__ void warp_bitonic_sort(T* element_ptr, const int lane
 }
 
 constexpr int NUM_SAMPLES = 32;
+// Width of each row of the device-side kNN graph.
+constexpr int DEGREE_ON_DEVICE{32};
 // For now, the max. number of samples is 32, so the sample cache size is fixed
 // to 64 (32 * 2).
 constexpr int MAX_NUM_BI_SAMPLES        = 64;
@@ -337,25 +348,22 @@ RAFT_KERNEL add_rev_edges_kernel(const Index_t* graph,
     if (idx_in_rev_list >= num_samples) {
       atomicExch(&list_sizes[rev_list_id].y, num_samples);
     } else {
-      rev_graph[rev_list_id * num_samples + idx_in_rev_list] = list_id;
+      rev_graph[static_cast<size_t>(rev_list_id) * num_samples + idx_in_rev_list] = list_id;
     }
   }
 }
 
 template <typename Index_t, typename ID_t = InternalID_t<Index_t>>
-__device__ void insert_to_global_graph(ResultItem<Index_t> elem,
-                                       size_t list_id,
-                                       ID_t* graph,
-                                       DistData_t* dists,
-                                       int node_degree,
-                                       int* locks)
+__device__ void insert_to_global_graph(
+  ResultItem<Index_t> elem, size_t list_id, ID_t* graph, DistData_t* dists, int* locks)
 {
-  int tx                 = threadIdx.x;
-  int lane_id            = tx % raft::warp_size();
-  size_t global_idx_base = list_id * node_degree;
+  constexpr int node_degree = DEGREE_ON_DEVICE;
+  int tx                    = threadIdx.x;
+  int lane_id               = tx % raft::warp_size();
+  size_t global_idx_base    = list_id * node_degree;
   if (elem.id() == list_id) return;
 
-  const int num_segments = raft::ceildiv(node_degree, raft::warp_size());
+  constexpr int num_segments = raft::ceildiv(node_degree, raft::warp_size());
 
   int loop_flag = 0;
   do {
@@ -423,7 +431,9 @@ __device__ ResultItem<Index_t> get_min_item(const Index_t id,
                                             const int idx_in_list,
                                             const Index_t* neighbs,
                                             const DistData_t* distances,
-                                            const bool find_in_row = true)
+                                            const bool find_in_row = true,
+                                            const int stride       = SKEWED_MAX_NUM_BI_SAMPLES,
+                                            const int neighbs_size = MAX_NUM_BI_SAMPLES)
 {
   int lane_id = threadIdx.x % raft::warp_size();
 
@@ -434,16 +444,18 @@ __device__ ResultItem<Index_t> get_min_item(const Index_t id,
   idx[0]                                             = lane_id;
   idx[1]                                             = raft::warp_size() + lane_id;
 
-  if (neighbs[idx[0]] != id) {
-    dist[0] = find_in_row ? distances[idx_in_list * SKEWED_MAX_NUM_BI_SAMPLES + lane_id]
-                          : distances[idx_in_list + lane_id * SKEWED_MAX_NUM_BI_SAMPLES];
+  // neighbs_size defaults to the full width, so existing (dense/calculate_metric-based) callers
+  // that pre-fill `distances` out to MAX_NUM_BI_SAMPLES are unaffected. Callers that don't pre-fill
+  // (e.g. the BBQ SIMT kernel, which only ever writes real cells) pass the real list size instead,
+  // so out-of-range entries just never get read -- cheaper than a separate fill pass.
+  if (idx[0] < neighbs_size && neighbs[idx[0]] != id) {
+    dist[0] = find_in_row ? distances[idx_in_list * stride + lane_id]
+                          : distances[idx_in_list + lane_id * stride];
   }
 
-  if (neighbs[idx[1]] != id) {
-    dist[1] =
-      find_in_row
-        ? distances[idx_in_list * SKEWED_MAX_NUM_BI_SAMPLES + raft::warp_size() + lane_id]
-        : distances[idx_in_list + (raft::warp_size() + lane_id) * SKEWED_MAX_NUM_BI_SAMPLES];
+  if (idx[1] < neighbs_size && neighbs[idx[1]] != id) {
+    dist[1] = find_in_row ? distances[idx_in_list * stride + raft::warp_size() + lane_id]
+                          : distances[idx_in_list + (raft::warp_size() + lane_id) * stride];
   }
 
   if (dist[1] < dist[0]) {
@@ -452,7 +464,7 @@ __device__ ResultItem<Index_t> get_min_item(const Index_t id,
   }
   __syncwarp();
   for (int offset = raft::warp_size() >> 1; offset >= 1; offset >>= 1) {
-    float other_idx  = __shfl_down_sync(raft::warp_full_mask(), idx[0], offset);
+    int other_idx    = __shfl_down_sync(raft::warp_full_mask(), idx[0], offset);
     float other_dist = __shfl_down_sync(raft::warp_full_mask(), dist[0], offset);
     if (other_dist < dist[0]) {
       dist[0] = other_dist;
@@ -523,7 +535,7 @@ __device__ __forceinline__ void calculate_metric(float* s_distances,
 {
   // if we have a distance epilogue, distances need to be fully calculated instead of postprocessing
   // them.
-  bool can_postprocess_dist = std::is_same_v<DistEpilogue_t, raft::identity_op>;
+  constexpr bool can_postprocess_dist = std::is_same_v<DistEpilogue_t, raft::identity_op>;
 
   for (int i = threadIdx.x; i < MAX_NUM_BI_SAMPLES * SKEWED_MAX_NUM_BI_SAMPLES; i += blockDim.x) {
     int row_id = i / SKEWED_MAX_NUM_BI_SAMPLES;
@@ -540,18 +552,32 @@ __device__ __forceinline__ void calculate_metric(float* s_distances,
         s_distances[i] = 0.0;
         int n1         = row_neighbors[row_id];
         int n2         = col_neighbors[col_id];
-        // TODO: https://github.com/nvidia/cuvs/issues/1127
+        // TODO: https://github.com/NVIDIA/cuvs/issues/1127
         const uint8_t* data_n1 = reinterpret_cast<const uint8_t*>(data) + n1 * data_dim;
         const uint8_t* data_n2 = reinterpret_cast<const uint8_t*>(data) + n2 * data_dim;
         for (int d = 0; d < data_dim; d++) {
           s_distances[i] += __popc(static_cast<uint32_t>(data_n1[d] ^ data_n2[d]) & 0xff);
         }
+      } else if (metric == cuvs::distance::DistanceType::BitwiseJaccard) {
+        int n1 = row_neighbors[row_id];
+        int n2 = col_neighbors[col_id];
+        const uint8_t* data_n1 =
+          reinterpret_cast<const uint8_t*>(data) + static_cast<size_t>(n1) * data_dim;
+        const uint8_t* data_n2 =
+          reinterpret_cast<const uint8_t*>(data) + static_cast<size_t>(n2) * data_dim;
+        float differing = 0.0f;
+        float set_union = 0.0f;
+        for (int d = 0; d < data_dim; d++) {
+          differing += __popc(data_n1[d] ^ data_n2[d]);
+          set_union += __popc(data_n1[d] | data_n2[d]);
+        }
+        s_distances[i] = set_union > 0.0f ? differing / set_union : 0.0f;
       } else if (metric == cuvs::distance::DistanceType::L2Expanded ||
                  metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
         s_distances[i] =
-          l2_norms[row_neighbors[row_id]] + l2_norms[col_neighbors[col_id]] - 2.0 * s_distances[i];
+          l2_norms[row_neighbors[row_id]] + l2_norms[col_neighbors[col_id]] - 2.0f * s_distances[i];
         // for fp32 vs fp16 precision differences resulting in negative distances when distance
-        // should be 0 related issue: https://github.com/nvidia/cuvs/issues/991
+        // should be 0 related issue: https://github.com/NVIDIA/cuvs/issues/991
         s_distances[i] = s_distances[i] < 0.0f ? 0.0f : s_distances[i];
         if (!can_postprocess_dist && metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
           s_distances[i] = sqrtf(s_distances[i]);
@@ -583,6 +609,11 @@ struct DistAccumulator {
 // SIMT kernel: scalar element-wise distance computation.
 // Used for fp32 data (all metrics) and L1 distance computation for all dtypes (which cannot use
 // tensor cores).
+// --------------------------------------------------------------------------
+// Dense local-join kernels
+// Full-precision joins over the original vectors: SIMT and fp16 tensor core.
+// --------------------------------------------------------------------------
+
 template <typename Data_t,
           typename Index_t,
           typename ID_t = InternalID_t<Index_t>,
@@ -608,7 +639,6 @@ __launch_bounds__(BLOCK_SIZE)
                          const int data_dim,
                          ID_t* graph,
                          DistData_t* dists,
-                         int graph_width,
                          int* locks,
                          DistData_t* l2_norms,
                          cuvs::distance::DistanceType metric,
@@ -745,7 +775,7 @@ __launch_bounds__(BLOCK_SIZE)
     if (idx_in_list >= list_new_size) continue;
     auto min_elem = get_min_item(s_list[idx_in_list], idx_in_list, new_neighbors, s_distances);
     if (min_elem.id() < gridDim.x) {
-      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, graph_width, locks);
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
     }
   }
 
@@ -842,19 +872,12 @@ __launch_bounds__(BLOCK_SIZE)
     }
 
     if (min_elem.id() < gridDim.x) {
-      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, graph_width, locks);
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
     }
   }
 #endif
 }
 
-// launch_bounds here denote BLOCK_SIZE = 512 and MIN_BLOCKS_PER_SM = 4
-// Per
-// https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#features-and-technical-specifications,
-// MAX_RESIDENT_THREAD_PER_SM = BLOCK_SIZE * BLOCKS_PER_SM = 2048
-// For architectures 750 and 860 (890), the values for MAX_RESIDENT_THREAD_PER_SM
-// is 1024 and 1536 respectively, which means the bounds don't work anymore
-// Used for fp32 data downcast to fp16, and all types using non-L1 distance metric.
 template <typename Data_t,
           typename Index_t,
           typename ID_t = InternalID_t<Index_t>,
@@ -880,7 +903,6 @@ __launch_bounds__(BLOCK_SIZE)
                          const int data_dim,
                          ID_t* graph,
                          DistData_t* dists,
-                         int graph_width,
                          int* locks,
                          DistData_t* l2_norms,
                          cuvs::distance::DistanceType metric,
@@ -959,7 +981,12 @@ __launch_bounds__(BLOCK_SIZE)
   wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> a_frag;
   wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::col_major> b_frag;
   wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> c_frag;
-  if (metric != cuvs::distance::DistanceType::BitwiseHamming) {
+  // Lists are usually much shorter than MAX_NUM_BI_SAMPLES, so a warp whose whole 16x16 block
+  // starts past either extent only produces cells calculate_metric discards -- skip its MMA and
+  // its store. Staging is cooperative, so this must not skip the barriers.
+  const bool warp_active = warp_id_y * WMMA_M < list_new_size && warp_id_x * WMMA_N < list_new_size;
+  if (metric != cuvs::distance::DistanceType::BitwiseHamming &&
+      metric != cuvs::distance::DistanceType::BitwiseJaccard) {
     wmma::fill_fragment(c_frag, 0.0);
 
     for (int step = 0; step < raft::ceildiv(data_dim, TILE_COL_WIDTH); step++) {
@@ -982,21 +1009,23 @@ __launch_bounds__(BLOCK_SIZE)
       }
       __syncthreads();
 
-      for (int i = 0; i < TILE_COL_WIDTH / WMMA_K; i++) {
+      for (int i = 0; warp_active && i < TILE_COL_WIDTH / WMMA_K; i++) {
         wmma::load_matrix_sync(
           a_frag, s_nv[warp_id_y * WMMA_M] + i * WMMA_K, TILE_COL_WIDTH + APAD);
         wmma::load_matrix_sync(
           b_frag, s_nv[warp_id_x * WMMA_N] + i * WMMA_K, TILE_COL_WIDTH + BPAD);
         wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
-        __syncthreads();
       }
+      __syncthreads();
     }
 
-    wmma::store_matrix_sync(
-      s_distances + warp_id_y * WMMA_M * SKEWED_MAX_NUM_BI_SAMPLES + warp_id_x * WMMA_N,
-      c_frag,
-      SKEWED_MAX_NUM_BI_SAMPLES,
-      wmma::mem_row_major);
+    if (warp_active) {
+      wmma::store_matrix_sync(
+        s_distances + warp_id_y * WMMA_M * SKEWED_MAX_NUM_BI_SAMPLES + warp_id_x * WMMA_N,
+        c_frag,
+        SKEWED_MAX_NUM_BI_SAMPLES,
+        wmma::mem_row_major);
+    }
   }
   __syncthreads();
 
@@ -1017,7 +1046,7 @@ __launch_bounds__(BLOCK_SIZE)
     if (idx_in_list >= list_new_size) continue;
     auto min_elem = get_min_item(s_list[idx_in_list], idx_in_list, new_neighbors, s_distances);
     if (min_elem.id() < gridDim.x) {
-      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, graph_width, locks);
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
     }
   }
 
@@ -1025,7 +1054,12 @@ __launch_bounds__(BLOCK_SIZE)
 
   __syncthreads();
 
-  if (metric != cuvs::distance::DistanceType::BitwiseHamming) {
+  // Lists are usually much shorter than MAX_NUM_BI_SAMPLES, so a warp whose whole 16x16 block
+  // starts past either extent only produces cells calculate_metric discards
+  const bool warp_active_2 =
+    warp_id_y * WMMA_M < list_new_size && warp_id_x * WMMA_N < list_old_size;
+  if (metric != cuvs::distance::DistanceType::BitwiseHamming &&
+      metric != cuvs::distance::DistanceType::BitwiseJaccard) {
     wmma::fill_fragment(c_frag, 0.0);
     for (int step = 0; step < raft::ceildiv(data_dim, TILE_COL_WIDTH); step++) {
       int num_load_elems = (step == raft::ceildiv(data_dim, TILE_COL_WIDTH) - 1)
@@ -1061,21 +1095,23 @@ __launch_bounds__(BLOCK_SIZE)
       }
       __syncthreads();
 
-      for (int i = 0; i < TILE_COL_WIDTH / WMMA_K; i++) {
+      for (int i = 0; warp_active_2 && i < TILE_COL_WIDTH / WMMA_K; i++) {
         wmma::load_matrix_sync(
           a_frag, s_nv[warp_id_y * WMMA_M] + i * WMMA_K, TILE_COL_WIDTH + APAD);
         wmma::load_matrix_sync(
           b_frag, s_ov[warp_id_x * WMMA_N] + i * WMMA_K, TILE_COL_WIDTH + BPAD);
         wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
-        __syncthreads();
       }
+      __syncthreads();
     }
 
-    wmma::store_matrix_sync(
-      s_distances + warp_id_y * WMMA_M * SKEWED_MAX_NUM_BI_SAMPLES + warp_id_x * WMMA_N,
-      c_frag,
-      SKEWED_MAX_NUM_BI_SAMPLES,
-      wmma::mem_row_major);
+    if (warp_active_2) {
+      wmma::store_matrix_sync(
+        s_distances + warp_id_y * WMMA_M * SKEWED_MAX_NUM_BI_SAMPLES + warp_id_x * WMMA_N,
+        c_frag,
+        SKEWED_MAX_NUM_BI_SAMPLES,
+        wmma::mem_row_major);
+    }
     __syncthreads();
   }
 
@@ -1110,11 +1146,775 @@ __launch_bounds__(BLOCK_SIZE)
     }
 
     if (min_elem.id() < gridDim.x) {
-      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, graph_width, locks);
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
     }
   }
 #endif
 }
+// --------------------------------------------------------------------------
+// BBQ local-join kernels
+// Quantized-code joins: SIMT (popc / dp4a) and int4 tensor core (u4 wmma).
+// --------------------------------------------------------------------------
+
+// The code promotion, the dequant factors and the raw-dot-product-to-distance conversion live
+// next to the code inner products in bbq_distance.cuh, so the CAGRA graph sort ranks by the same
+// distance these kernels build the lists with.
+using cuvs::preprocessing::quantize::bbq::detail::bbq_calculate_metric;
+using cuvs::preprocessing::quantize::bbq::detail::bbq_dequant_factors;
+using cuvs::preprocessing::quantize::bbq::detail::get_dequant_factors;
+using cuvs::preprocessing::quantize::bbq::detail::packed_1b_to_4b;
+
+// Stages one K-tile of `count` neighbor rows into SMEM. Shared skeleton: one warp per row,
+// lanes strided along native uint32 words, last-tile zero-pad so compute reads a full tile.
+//
+// stage_tile_simt copies native codes in encoding layout (Planes > 1 gathers bit-sliced planes).
+// stage_promoted_tile expands packed_1b to u4 for int4 MMA (packed_4b is a plain copy).
+template <int Planes, int RowStride, typename Index_t>
+__device__ __forceinline__ void stage_tile_simt(uint8_t (*dst)[RowStride],
+                                                const bbq_encoding_view_t& encoding,
+                                                const Index_t* neighbors,
+                                                const int count,
+                                                const size_t base,
+                                                const int plane_extent,
+                                                const int num_load_u32,
+                                                const int plane_tile_u32,
+                                                const bool last_tile,
+                                                const int warp_id,
+                                                const int lane_id)
+{
+  constexpr int num_warps = BLOCK_SIZE / raft::warp_size();
+  for (int i = 0; i < MAX_NUM_BI_SAMPLES / num_warps; ++i) {
+    const int idx = i * num_warps + warp_id;
+    if (idx >= count) continue;
+    auto* s         = reinterpret_cast<uint32_t*>(dst[idx]);
+    const auto* src = reinterpret_cast<const uint32_t*>(&encoding.codes(neighbors[idx], base));
+    for (int w = lane_id; w < num_load_u32; w += raft::warp_size()) {
+#pragma unroll
+      for (int p = 0; p < Planes; ++p) {
+        s[p * plane_tile_u32 + w] = src[p * plane_extent + w];
+      }
+    }
+    if (last_tile) {
+      for (int w = num_load_u32 + lane_id; w < plane_tile_u32; w += raft::warp_size()) {
+#pragma unroll
+        for (int p = 0; p < Planes; ++p) {
+          s[p * plane_tile_u32 + w] = 0;
+        }
+      }
+    }
+  }
+}
+
+// `native_row_bytes` is the layout's own encoded row length. One native tile is
+// RowStride-independent: BBQ_ROW_BYTES / expansion native bytes promote to exactly BBQ_ROW_BYTES
+// promoted bytes, so a single n_tiles drives every operand regardless of how compact each one's
+// on-disk format is.
+template <bbq_code_layout Layout, int TileBytes, int RowStride, typename Index_t>
+__device__ __forceinline__ void stage_promoted_tile(uint8_t (*dst)[RowStride],
+                                                    const bbq_encoding_view_t& encoding,
+                                                    const Index_t* neighbors,
+                                                    const int count,
+                                                    const int step,
+                                                    const int native_row_bytes)
+{
+  static_assert(Layout == bbq_code_layout::packed_1b || Layout == bbq_code_layout::packed_4b,
+                "int4 MMA path supports packed_1b (1b), packed_4b (4b)");
+  // A u4 MMA fragment needs 4 bits per value, so a layout storing `bits` bits per value expands
+  // one native word into 4/bits promoted words. packed_4b is the identity case (a plain word
+  // copy), which is why the symmetric kernel needs no separate "no promotion" path -- and why a
+  // promoted query works exactly like a promoted document.
+  constexpr int expansion       = Layout == bbq_code_layout::packed_1b ? 4 : 1;
+  constexpr int native_tile     = TileBytes / expansion;
+  constexpr int native_tile_u32 = native_tile / 4;
+  // packed_4b's native tile is 32 u32s (one per thread). packed_1b's is 8, so a warp-per-row
+  // map would leave 24 lanes idle; instead give each row native_tile_u32 threads.
+  static_assert(BLOCK_SIZE % native_tile_u32 == 0);
+  constexpr int rows_per_pass = BLOCK_SIZE / native_tile_u32;
+  static_assert(MAX_NUM_BI_SAMPLES % rows_per_pass == 0);
+
+  const int base      = step * native_tile;
+  const int remaining = native_row_bytes - base;
+  const int num_load_u32 =
+    (remaining < native_tile ? (remaining > 0 ? remaining : 0) : native_tile) / 4;
+
+  for (int i = 0; i < MAX_NUM_BI_SAMPLES / rows_per_pass; ++i) {
+    const int idx = i * rows_per_pass + threadIdx.x / native_tile_u32;
+    const int w   = threadIdx.x % native_tile_u32;
+    if (idx >= count) continue;
+    auto* s         = reinterpret_cast<uint32_t*>(dst[idx]);
+    const auto* src = reinterpret_cast<const uint32_t*>(&encoding.codes(neighbors[idx], base));
+    if (w < num_load_u32) {
+      if constexpr (expansion == 4) {
+        reinterpret_cast<uint4*>(s)[w] = packed_1b_to_4b(src[w]);
+      } else {
+        s[w] = src[w];
+      }
+    } else {
+      if constexpr (expansion == 4) {
+        reinterpret_cast<uint4*>(s)[w] = uint4{0, 0, 0, 0};
+      } else {
+        s[w] = 0;
+      }
+    }
+  }
+}
+
+// Stages this block's new/old neighbour lists into shared memory and drops duplicates. Identical
+// in the SIMT and wmma BBQ kernels, so it lives here rather than twice. The caller keeps the
+// `if (!new_size) return;` early-out, which has to stay at kernel scope.
+template <typename Index_t>
+__device__ __forceinline__ void stage_neighbor_lists(Index_t* new_neighbors,
+                                                     Index_t* old_neighbors,
+                                                     int* s_unique_counter,
+                                                     const Index_t* graph_new,
+                                                     const Index_t* rev_graph_new,
+                                                     const Index_t* graph_old,
+                                                     const Index_t* rev_graph_old,
+                                                     const size_t list_id,
+                                                     const int width,
+                                                     const int2 new_size2,
+                                                     const int2 old_size2,
+                                                     int& new_size,
+                                                     int& old_size)
+{
+  const int tx = threadIdx.x;
+  if (tx < new_size2.x) {
+    new_neighbors[tx] = graph_new[list_id * width + tx];
+  } else if (tx < new_size) {
+    new_neighbors[tx] = rev_graph_new[list_id * width + tx - new_size2.x];
+  }
+  if (tx < old_size2.x) {
+    old_neighbors[tx] = graph_old[list_id * width + tx];
+  } else if (tx < old_size) {
+    old_neighbors[tx] = rev_graph_old[list_id * width + tx - old_size2.x];
+  }
+  __syncthreads();
+
+  remove_duplicates(
+    new_neighbors, new_size2.x, new_neighbors + new_size2.x, new_size2.y, s_unique_counter[0], 0);
+  remove_duplicates(
+    old_neighbors, old_size2.x, old_neighbors + old_size2.x, old_size2.y, s_unique_counter[1], 1);
+  __syncthreads();
+  new_size = new_size2.x + s_unique_counter[0];
+  old_size = old_size2.x + s_unique_counter[1];
+}
+
+template <bbq_code_layout DocumentLayout,
+          bbq_code_layout QueryLayout,
+          typename DataT,
+          typename Index_t,
+          typename ID_t = InternalID_t<Index_t>,
+          typename DistEpilogue_t>
+RAFT_KERNEL __launch_bounds__(BLOCK_SIZE)
+  local_join_kernel_bbq_simt(const Index_t* graph_new,
+                             const Index_t* rev_graph_new,
+                             const int2* sizes_new,
+                             const Index_t* graph_old,
+                             const Index_t* rev_graph_old,
+                             const int2* sizes_old,
+                             const int width,
+                             bbq_encoding_view_t dataset_document,
+                             bbq_encoding_view_t dataset_query,
+                             quantizer_view<const DataT> quantizer,
+                             ID_t* graph,
+                             DistData_t* dists,
+                             int* locks,
+                             cuvs::distance::DistanceType metric,
+                             DistEpilogue_t dist_epilogue)
+{
+  constexpr int document_planes =
+    cuvs::preprocessing::quantize::bbq::detail::get_code_planes(DocumentLayout);
+  constexpr int query_planes =
+    cuvs::preprocessing::quantize::bbq::detail::get_code_planes(QueryLayout);
+
+  // Both operands are tiled at the same per-plane tile so each step covers the same dimension
+  // range on both sides. QUERY_ROW_BYTES fixes the query row width; the document row width then
+  // follows as QUERY_ROW_BYTES / (query_planes / document_planes), i.e. query_plane_tile scaled
+  // by the document's own plane count. Worked out per supported pair:
+  //
+  //   pair     query_plane_tile   doc_row_bytes    doc_stride   query_stride
+  //   ------   ----------------   --------------   ----------   ------------
+  //   1 x 1    128                128 * 1 = 128    128          128
+  //   2t x 2t  64                 64  * 2 = 128    64           64
+  //   1 + 2t   64                 64  * 1 = 64     64           64
+  //   1 + 4t   32                 32  * 1 = 32     32           32
+  //   2t + 4t  32                 32  * 2 = 64     32           32
+  //
+
+  constexpr bool SelfJoin = (DocumentLayout == QueryLayout);
+
+  constexpr int QUERY_ROW_BYTES = 128;
+  constexpr int BBQ_PAD         = alignof(uint32_t);
+  // The document buffer is normally only the A operand (one row broadcast across a warp), so it
+  // needs no bank-conflict pad. Under SelfJoin it doubles as the B operand in phase 1 (32
+  // consecutive columns at one byte offset), so it needs the same skew the query buffer gets.
+  constexpr int DOC_PAD = SelfJoin ? BBQ_PAD : 0;
+  static_assert((QUERY_ROW_BYTES + BBQ_PAD) % alignof(uint32_t) == 0);
+
+  __shared__ int s_list[MAX_NUM_BI_SAMPLES * 2];
+  __shared__ __align__(alignof(uint32_t)) uint8_t
+    s_doc_vec[MAX_NUM_BI_SAMPLES][QUERY_ROW_BYTES / query_planes * document_planes + DOC_PAD];
+  __shared__ __align__(alignof(uint32_t))
+    uint8_t s_query_vec[MAX_NUM_BI_SAMPLES][QUERY_ROW_BYTES + BBQ_PAD];
+  // Holds the final (post-metric, post-epilogue) float distance per cell
+  __shared__ DistData_t s_distances[MAX_NUM_BI_SAMPLES * SKEWED_MAX_NUM_BI_SAMPLES];
+  __shared__ int s_unique_counter[2];
+  // Document-side (row axis) dequant factors, indexed by list position -- shared by both phases
+  // below since rows are always the `new_neighbors`/document side in both, so this is staged once
+  // and never restaged. At a given accumulation step, up to MAX_NUM_BI_SAMPLES threads share the
+  // same row (see the pair_idx assignment below), so caching avoids up to 64x redundant scattered
+  // global reads
+  __shared__ bbq_dequant_factors s_document_factors[MAX_NUM_BI_SAMPLES];
+
+  if (threadIdx.x == 0) {
+    s_unique_counter[0] = 0;
+    s_unique_counter[1] = 0;
+  }
+
+  Index_t* new_neighbors = s_list;
+  Index_t* old_neighbors = s_list + MAX_NUM_BI_SAMPLES;
+  const size_t list_id   = blockIdx.x;
+  const int2 new_size2   = sizes_new[list_id];
+  const int2 old_size2   = sizes_old[list_id];
+  int new_size           = new_size2.x + new_size2.y;
+  int old_size           = old_size2.x + old_size2.y;
+  const int tx           = threadIdx.x;
+
+  if (!new_size) return;
+  stage_neighbor_lists(new_neighbors,
+                       old_neighbors,
+                       s_unique_counter,
+                       graph_new,
+                       rev_graph_new,
+                       graph_old,
+                       rev_graph_old,
+                       list_id,
+                       width,
+                       new_size2,
+                       old_size2,
+                       new_size,
+                       old_size);
+
+  const int warp_id       = threadIdx.x / raft::warp_size();
+  const int lane_id       = threadIdx.x % raft::warp_size();
+  constexpr int num_warps = BLOCK_SIZE / raft::warp_size();
+
+  // Rows are always new_neighbors/document in both phases below, so this runs exactly once.
+  for (int i = tx; i < new_size; i += BLOCK_SIZE) {
+    s_document_factors[i] = get_dequant_factors(dataset_document, new_neighbors[i]);
+  }
+  __syncthreads();
+
+  // Each plane gets an equal slice of the row in shared memory, so the cached bytes always form a
+  // valid encoded chunk.
+  // Bytes per plane = encoded row length / plane count. Do NOT assume ceildiv(dim, 8): that is
+  // bytes-per-plane only for the bit-plane layouts (packed_1b, transposed_2b, transposed_4b),
+  // where it happens to equal encoded/planes for all three. The dense byte layouts
+  // (packed_7b/packed_8b) are `dim` bytes in one plane, and would read 1/8 of each row.
+  const int plane_bytes =
+    static_cast<int>(
+      cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_document)) /
+    document_planes;
+  assert(plane_bytes ==
+         static_cast<int>(
+           cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_query)) /
+           query_planes);
+  constexpr int query_plane_tile = QUERY_ROW_BYTES / query_planes;
+  constexpr int plane_tile       = query_plane_tile;
+  constexpr int doc_row_bytes    = query_plane_tile * document_planes;
+  static_assert(plane_tile % 4 == 0, "plane_tile must be 4-byte aligned for uint32 loads");
+  // Row strides too: rows are indexed as base + idx * stride and then read as uint32_t, so a
+  // stride that is not a multiple of 4 misaligns every odd row. Derived from QUERY_ROW_BYTES, so
+  // this is what catches an ill-chosen QUERY_ROW_BYTES rather than letting it fault at runtime.
+  static_assert((doc_row_bytes + DOC_PAD) % alignof(uint32_t) == 0,
+                "document row stride must be 4-byte aligned for uint32 loads");
+  static_assert(
+    doc_row_bytes % document_planes == 0 && doc_row_bytes / document_planes == query_plane_tile,
+    "document plane stride must match query plane stride");
+  // plane_bytes is the per-plane stride in bytes; plane_extent is the same in uint32 elements,
+  // computed once so call sites don't re-derive it. Alignment (plane_bytes % 4 == 0, i.e.
+  // dataset dim % 32 == 0) is enforced by the launcher.
+  const int plane_extent             = plane_bytes / 4;
+  constexpr int plane_tile_u32       = plane_tile / 4;
+  constexpr int query_plane_tile_u32 = query_plane_tile / 4;
+  const int n_tiles                  = raft::ceildiv(plane_bytes, plane_tile);
+
+  // One (row, col) cell per pair: pairs_per_thread = 64 * 64 / 512 = 8.
+  constexpr int num_pairs        = MAX_NUM_BI_SAMPLES * MAX_NUM_BI_SAMPLES;
+  constexpr int pairs_per_thread = (num_pairs + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+  // Every thread's column is invariant across its pairs_per_thread iterations, so fetch it once
+  // here and reuse the register copy in both phases' store loops below instead of a shared array.
+  const int my_col = tx % MAX_NUM_BI_SAMPLES;
+  bbq_dequant_factors my_col_factors{};
+  if (my_col < new_size) {
+    my_col_factors = get_dequant_factors(dataset_query, new_neighbors[my_col]);
+  }
+
+  uint32_t acc[pairs_per_thread] = {};
+  for (int step = 0; step < n_tiles; ++step) {
+    const bool last_tile   = (step == n_tiles - 1);
+    const int num_load     = last_tile ? plane_bytes - step * plane_tile : plane_tile;
+    const int num_load_u32 = num_load / 4;
+    const size_t base      = static_cast<size_t>(step) * plane_tile;
+    stage_tile_simt<document_planes, doc_row_bytes + DOC_PAD>(s_doc_vec,
+                                                              dataset_document,
+                                                              new_neighbors,
+                                                              new_size,
+                                                              base,
+                                                              plane_extent,
+                                                              num_load_u32,
+                                                              plane_tile_u32,
+                                                              last_tile,
+                                                              warp_id,
+                                                              lane_id);
+
+    // Query and document tiles cover the same dimension range per step (both tile at
+    // query_plane_tile), so load the query tile once and run the dot product directly -- no
+    // per-step query sub-tile loop. Under SelfJoin phase 1 is new x new on a single encoding,
+    // so the document buffer already holds exactly what the query buffer would: skip the load
+    // and point the B operand at s_doc_vec.
+    if constexpr (!SelfJoin) {
+      stage_tile_simt<query_planes, QUERY_ROW_BYTES + BBQ_PAD>(s_query_vec,
+                                                               dataset_query,
+                                                               new_neighbors,
+                                                               new_size,
+                                                               base,
+                                                               plane_extent,
+                                                               num_load_u32,
+                                                               query_plane_tile_u32,
+                                                               last_tile,
+                                                               warp_id,
+                                                               lane_id);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < pairs_per_thread; ++k) {
+      const int pair_idx = tx + k * BLOCK_SIZE;
+      if (pair_idx >= num_pairs) continue;
+      const int row = pair_idx / MAX_NUM_BI_SAMPLES;
+      const int col = pair_idx % MAX_NUM_BI_SAMPLES;
+      if (row >= new_size || col >= new_size) continue;
+      // Phase 1 B operand: s_doc_vec under SelfJoin (see the staging note above).
+      const uint8_t* row_b;
+      if constexpr (SelfJoin) {
+        row_b = s_doc_vec[col];
+      } else {
+        row_b = s_query_vec[col];
+      }
+      acc[k] += cuvs::preprocessing::quantize::bbq::detail::code_inner_product(
+        s_doc_vec[row], DocumentLayout, row_b, QueryLayout, doc_row_bytes);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int k = 0; k < pairs_per_thread; ++k) {
+    const int pair_idx = tx + k * BLOCK_SIZE;
+    if (pair_idx >= num_pairs) continue;
+    const int row = pair_idx / MAX_NUM_BI_SAMPLES;
+    const int col = pair_idx % MAX_NUM_BI_SAMPLES;
+    // Gating row keeps a stale new_neighbors[row] past the real list from reaching a
+    // dataset_document lookup (row_norm, for CosineExpanded); the min-search loops below only
+    // visit idx_in_list < new_size, so the cell is never read either way.
+    if (row >= new_size || col >= new_size) continue;
+    s_distances[row * SKEWED_MAX_NUM_BI_SAMPLES + col] =
+      bbq_calculate_metric(acc[k],
+                           s_document_factors[row],
+                           my_col_factors,
+                           dataset_document,
+                           dataset_query,
+                           quantizer,
+                           metric,
+                           dist_epilogue,
+                           new_neighbors[row],
+                           new_neighbors[col]);
+  }
+  __syncthreads();
+
+  for (int step = 0; step < raft::ceildiv(new_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= new_size) continue;
+    auto min_elem = get_min_item(s_list[idx_in_list],
+                                 idx_in_list,
+                                 new_neighbors,
+                                 s_distances,
+                                 true,
+                                 SKEWED_MAX_NUM_BI_SAMPLES,
+                                 new_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
+    }
+  }
+
+  if (!old_size) return;
+  __syncthreads();
+
+  // Phase 2's column list is old_neighbors, not new_neighbors -- refetch this thread's column
+  // factors (rows/s_document_factors stay valid unchanged, since rows are new_neighbors in both
+  // phases).
+  const int my_old_col = tx % MAX_NUM_BI_SAMPLES;
+  bbq_dequant_factors my_old_col_factors{};
+  if (my_old_col < old_size) {
+    my_old_col_factors = get_dequant_factors(dataset_query, old_neighbors[my_old_col]);
+  }
+
+  uint32_t acc_old[pairs_per_thread] = {};
+  for (int step = 0; step < n_tiles; ++step) {
+    const bool last_tile   = (step == n_tiles - 1);
+    const int num_load     = last_tile ? plane_bytes - step * plane_tile : plane_tile;
+    const int num_load_u32 = num_load / 4;
+    const size_t base      = static_cast<size_t>(step) * plane_tile;
+    if (n_tiles > 1) {
+      stage_tile_simt<document_planes, doc_row_bytes + DOC_PAD>(s_doc_vec,
+                                                                dataset_document,
+                                                                new_neighbors,
+                                                                new_size,
+                                                                base,
+                                                                plane_extent,
+                                                                num_load_u32,
+                                                                plane_tile_u32,
+                                                                last_tile,
+                                                                warp_id,
+                                                                lane_id);
+    }
+    stage_tile_simt<query_planes, QUERY_ROW_BYTES + BBQ_PAD>(s_query_vec,
+                                                             dataset_query,
+                                                             old_neighbors,
+                                                             old_size,
+                                                             base,
+                                                             plane_extent,
+                                                             num_load_u32,
+                                                             query_plane_tile_u32,
+                                                             last_tile,
+                                                             warp_id,
+                                                             lane_id);
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < pairs_per_thread; ++k) {
+      const int pair_idx = tx + k * BLOCK_SIZE;
+      if (pair_idx >= num_pairs) continue;
+      const int row = pair_idx / MAX_NUM_BI_SAMPLES;
+      const int col = pair_idx % MAX_NUM_BI_SAMPLES;
+      if (row >= new_size || col >= old_size) continue;
+      acc_old[k] += cuvs::preprocessing::quantize::bbq::detail::code_inner_product(
+        s_doc_vec[row], DocumentLayout, s_query_vec[col], QueryLayout, doc_row_bytes);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int k = 0; k < pairs_per_thread; ++k) {
+    const int pair_idx = tx + k * BLOCK_SIZE;
+    if (pair_idx >= num_pairs) continue;
+    const int row = pair_idx / MAX_NUM_BI_SAMPLES;
+    const int col = pair_idx % MAX_NUM_BI_SAMPLES;
+    if (row >= new_size || col >= old_size) continue;
+    s_distances[row * SKEWED_MAX_NUM_BI_SAMPLES + col] =
+      bbq_calculate_metric(acc_old[k],
+                           s_document_factors[row],
+                           my_old_col_factors,
+                           dataset_document,
+                           dataset_query,
+                           quantizer,
+                           metric,
+                           dist_epilogue,
+                           new_neighbors[row],
+                           old_neighbors[col]);
+  }
+  __syncthreads();
+
+  for (int step = 0; step < raft::ceildiv(new_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= new_size) continue;
+    auto min_elem = get_min_item(s_list[idx_in_list],
+                                 idx_in_list,
+                                 old_neighbors,
+                                 s_distances,
+                                 true,
+                                 SKEWED_MAX_NUM_BI_SAMPLES,
+                                 old_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
+    }
+  }
+
+  for (int step = 0; step < raft::ceildiv(old_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= old_size) continue;
+    const int list_idx = idx_in_list + MAX_NUM_BI_SAMPLES;
+    auto min_elem      = get_min_item(s_list[list_idx],
+                                 idx_in_list,
+                                 new_neighbors,
+                                 s_distances,
+                                 false,
+                                 SKEWED_MAX_NUM_BI_SAMPLES,
+                                 new_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[list_idx], graph, dists, locks);
+    }
+  }
+}
+
+// int4 tensor-core BBQ local join, covering both the symmetric (one encoding, self-join) and
+// asymmetric (a document and a query encoding) cases. Modeled on local_join_kernel_wmma: a
+// warp-level i4 MMA (see promoted_i4_warp_mma.cuh) replaces the popc/dp4a inner product; the
+// accumulator lives in registers across the whole K reduction and is stored to s_distances once per
+// phase, not accumulated into shared memory every step like the scalar kernel.
+template <bbq_code_layout DocumentLayout,
+          bbq_code_layout QueryLayout,
+          typename DataT,
+          typename Index_t,
+          typename ID_t = InternalID_t<Index_t>,
+          typename DistEpilogue_t>
+RAFT_KERNEL
+#ifdef __CUDA_ARCH__
+// Same minBlocksPerMultiprocessor = 4 arches as local_join_kernel_wmma
+#if (__CUDA_ARCH__) == 700 || (__CUDA_ARCH__) == 800 || (__CUDA_ARCH__) == 900 || \
+  (__CUDA_ARCH__) == 1000
+__launch_bounds__(BLOCK_SIZE, 4)
+#else
+__launch_bounds__(BLOCK_SIZE)
+#endif
+#endif
+  local_join_kernel_bbq_wmma(const Index_t* graph_new,
+                             const Index_t* rev_graph_new,
+                             const int2* sizes_new,
+                             const Index_t* graph_old,
+                             const Index_t* rev_graph_old,
+                             const int2* sizes_old,
+                             const int width,
+                             const bbq_encoding_view_t dataset_document,
+                             const bbq_encoding_view_t dataset_query,
+                             const quantizer_view<const DataT> quantizer,
+                             ID_t* graph,
+                             DistData_t* dists,
+                             int* locks,
+                             cuvs::distance::DistanceType metric,
+                             DistEpilogue_t dist_epilogue)
+{
+#if (__CUDA_ARCH__ >= 750)
+  // The warps form a square WARPS_PER_DIM x WARPS_PER_DIM grid, each owning a WARP_TILE x WARP_TILE
+  // block of the MAX_NUM_BI_SAMPLES x MAX_NUM_BI_SAMPLES output; warp_mma covers that block with
+  // whatever native MMA shape it uses. WARPS_PER_DIM isn't derived (no trivial constexpr integer
+  // sqrt), so the static_assert ties it to BLOCK_SIZE.
+  constexpr int WARPS_PER_DIM = 4;
+  static_assert(WARPS_PER_DIM * WARPS_PER_DIM == BLOCK_SIZE / raft::warp_size(),
+                "warp grid must be square and match num_warps = BLOCK_SIZE/32");
+  constexpr int WARP_TILE = MAX_NUM_BI_SAMPLES / WARPS_PER_DIM;
+  static_assert(MAX_NUM_BI_SAMPLES % WARPS_PER_DIM == 0, "warps must evenly tile the output");
+
+  constexpr int BBQ_ROW_BYTES = 128;
+  constexpr int MMA_PAD       = 16;
+  // Strides are in bytes, though the data is packed 4b.
+  constexpr int ROW_STRIDE = BBQ_ROW_BYTES + MMA_PAD;
+  using warp_mma           = i4_warp_mma_u8<WARP_TILE, ROW_STRIDE>;
+  static_assert(BBQ_ROW_BYTES % warp_mma::KSTEP_BYTES == 0, "a tile must be whole k-steps");
+
+  constexpr int MMA_STORE_STRIDE = SKEWED_MAX_NUM_BI_SAMPLES;
+
+  // s_row_vec is the A operand: always the `new` list, document encoding. s_col_vec is the B
+  // operand: the `new` list in phase 1 and the `old` list in phase 2, query encoding. Under
+  // SelfJoin, phase 1 leaves s_col_vec untouched and both fragments read s_row_vec.
+  __shared__ int s_list[MAX_NUM_BI_SAMPLES * 2];
+  __shared__ __align__(16) uint8_t s_row_vec[MAX_NUM_BI_SAMPLES][ROW_STRIDE];
+  // s_col_vec aliases s_distances's memory instead of its own array: their live ranges never
+  // overlap (col_vec fully consumed by the kk-loop before distances are stored; distances fully
+  // consumed by the min-search loop before the next phase re-stages col_vec).
+  __shared__ __align__(16) DistData_t s_distances[MAX_NUM_BI_SAMPLES * MMA_STORE_STRIDE];
+  static_assert(sizeof(s_distances) >= MAX_NUM_BI_SAMPLES * ROW_STRIDE,
+                "s_col_vec aliases s_distances's memory and must fit inside it");
+  auto(*s_col_vec)[ROW_STRIDE] = reinterpret_cast<uint8_t (*)[ROW_STRIDE]>(s_distances);
+  __shared__ int s_unique_counter[2];
+  // Document-side (row axis) dequant factors -- see the identical buffer and full rationale in
+  // local_join_kernel_bbq_simt. Staged once below, reused unchanged by both phases (rows are
+  // always new_neighbors/document in both).
+  __shared__ bbq_dequant_factors s_document_factors[MAX_NUM_BI_SAMPLES];
+
+  if (threadIdx.x == 0) {
+    s_unique_counter[0] = 0;
+    s_unique_counter[1] = 0;
+  }
+
+  Index_t* new_neighbors = s_list;
+  Index_t* old_neighbors = s_list + MAX_NUM_BI_SAMPLES;
+  const size_t list_id   = blockIdx.x;
+  const int2 new_size2   = sizes_new[list_id];
+  const int2 old_size2   = sizes_old[list_id];
+  int new_size           = new_size2.x + new_size2.y;
+  int old_size           = old_size2.x + old_size2.y;
+  const int tx           = threadIdx.x;
+
+  if (!new_size) return;
+  stage_neighbor_lists(new_neighbors,
+                       old_neighbors,
+                       s_unique_counter,
+                       graph_new,
+                       rev_graph_new,
+                       graph_old,
+                       rev_graph_old,
+                       list_id,
+                       width,
+                       new_size2,
+                       old_size2,
+                       new_size,
+                       old_size);
+
+  const int warp_id       = threadIdx.x / raft::warp_size();
+  const int lane_id       = threadIdx.x % raft::warp_size();
+  constexpr int num_warps = BLOCK_SIZE / raft::warp_size();
+  // n_tiles is driven by the *promoted* (4-bit-width) row length, which both operands share at a
+  // given dim; each side's own native row length only sets how many native bytes
+  // stage_promoted_tile reads per tile (dim % 32 == 0 guarantees no rounding either way).
+  const int doc_row_bytes = static_cast<int>(
+    cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_document));
+  const int query_row_bytes = static_cast<int>(
+    cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_query));
+  const int promoted_row_bytes = static_cast<int>((quantizer.dim() + 1) / 2);
+  const int n_tiles            = raft::ceildiv(promoted_row_bytes, BBQ_ROW_BYTES);
+
+  const int warp_id_y = warp_id / WARPS_PER_DIM;
+  const int warp_id_x = warp_id % WARPS_PER_DIM;
+
+  // One phase: accumulate s_row_vec (rows, `new` list) against col_buf over the whole K range,
+  // store the raw sums to s_distances, then convert them to final float distances in place.
+  // col_buf is s_row_vec itself when phase 1 is a self-join, otherwise s_col_vec.
+  // col_neighbors/col_size select which list the B operand stages.
+  // row_resident: the A operand is already staged from a previous phase, which is only true
+  // when the whole row fits one tile (n_tiles == 1) so nothing overwrote it.
+  auto run_phase = [&](const Index_t* col_neighbors, int col_size, bool row_resident) {
+    const bool alias_col = (DocumentLayout == QueryLayout) && (col_neighbors == new_neighbors);
+    const auto* col_buf  = alias_col ? s_row_vec : s_col_vec;
+    const int row0       = warp_id_y * WARP_TILE;
+    const int col0       = warp_id_x * WARP_TILE;
+    // Lists are usually much shorter than MAX_NUM_BI_SAMPLES, so a warp whose whole block starts
+    // past either extent only produces cells the metric pass discards -- skip its MMA and its
+    // store. Staging is cooperative, so this must not skip either __syncthreads() in the step loop.
+    const bool warp_active = row0 < new_size && col0 < col_size;
+    warp_mma mma;
+
+    for (int step = 0; step < n_tiles; ++step) {
+      if (!row_resident) {
+        stage_promoted_tile<DocumentLayout, BBQ_ROW_BYTES>(
+          s_row_vec, dataset_document, new_neighbors, new_size, step, doc_row_bytes);
+      }
+      if (!alias_col) {
+        stage_promoted_tile<QueryLayout, BBQ_ROW_BYTES>(
+          s_col_vec, dataset_query, col_neighbors, col_size, step, query_row_bytes);
+      }
+      __syncthreads();
+      if (warp_active) { mma.template accumulate<BBQ_ROW_BYTES>(s_row_vec, col_buf, row0, col0); }
+      __syncthreads();
+    }
+
+    // Storing first ends the accumulators' live range before the metric code runs, instead of
+    // carrying both at once, and spreads the metric over every thread rather than the active warps.
+    using raw_t    = typename warp_mma::raw_t;
+    auto* raw_view = reinterpret_cast<raw_t*>(s_distances);
+    if (warp_active) { mma.template store<MMA_STORE_STRIDE>(raw_view, row0, col0); }
+    __syncthreads();
+
+    // col = i % MAX_NUM_BI_SAMPLES is invariant across a thread's own iterations
+    // (BLOCK_SIZE is a multiple of MAX_NUM_BI_SAMPLES), so this thread's column factors are
+    // fetched once and reused below. In a self-join they are the staged document factors.
+    const int my_col = tx % MAX_NUM_BI_SAMPLES;
+    bbq_dequant_factors my_col_factors{};
+    if (my_col < col_size) {
+      my_col_factors = alias_col ? s_document_factors[my_col]
+                                 : get_dequant_factors(dataset_query, col_neighbors[my_col]);
+    }
+
+    // Cell (row, col) is read (as raw_t, via raw_view) and written (as the final float) at the
+    // same address by the same thread
+    constexpr int total_cells = MAX_NUM_BI_SAMPLES * MAX_NUM_BI_SAMPLES;
+    for (int i = tx; i < total_cells; i += BLOCK_SIZE) {
+      const int row = i / MAX_NUM_BI_SAMPLES;
+      const int col = i % MAX_NUM_BI_SAMPLES;
+      if (row >= new_size || col >= col_size) continue;
+      const int distance0    = row * MMA_STORE_STRIDE + col;
+      const Index_t doc_id   = new_neighbors[row];
+      const Index_t query_id = col_neighbors[col];
+      const auto raw         = static_cast<uint32_t>(raw_view[distance0]);
+      s_distances[distance0] = bbq_calculate_metric(raw,
+                                                    s_document_factors[row],
+                                                    my_col_factors,
+                                                    dataset_document,
+                                                    dataset_query,
+                                                    quantizer,
+                                                    metric,
+                                                    dist_epilogue,
+                                                    doc_id,
+                                                    query_id);
+    }
+    __syncthreads();
+  };
+
+  // Rows are always new_neighbors/document in both phases below, so this runs exactly once -- see
+  // the identical staging and rationale in local_join_kernel_bbq_simt.
+  for (int i = tx; i < new_size; i += BLOCK_SIZE) {
+    s_document_factors[i] = get_dequant_factors(dataset_document, new_neighbors[i]);
+  }
+  __syncthreads();
+
+  // ---- Phase 1: new x new ----
+  run_phase(new_neighbors, new_size, false);
+
+  for (int step = 0; step < raft::ceildiv(new_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= new_size) continue;
+    auto min_elem = get_min_item(s_list[idx_in_list],
+                                 idx_in_list,
+                                 new_neighbors,
+                                 s_distances,
+                                 true,
+                                 MMA_STORE_STRIDE,
+                                 new_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
+    }
+  }
+
+  if (!old_size) return;
+  __syncthreads();
+
+  // ---- Phase 2: new x old ----
+  run_phase(old_neighbors, old_size, n_tiles == 1);
+
+  for (int step = 0; step < raft::ceildiv(new_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= new_size) continue;
+    auto min_elem = get_min_item(s_list[idx_in_list],
+                                 idx_in_list,
+                                 old_neighbors,
+                                 s_distances,
+                                 true,
+                                 MMA_STORE_STRIDE,
+                                 old_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[idx_in_list], graph, dists, locks);
+    }
+  }
+
+  for (int step = 0; step < raft::ceildiv(old_size, num_warps); ++step) {
+    const int idx_in_list = step * num_warps + tx / raft::warp_size();
+    if (idx_in_list >= old_size) continue;
+    const int list_idx = idx_in_list + MAX_NUM_BI_SAMPLES;
+    auto min_elem      = get_min_item(
+      s_list[list_idx], idx_in_list, new_neighbors, s_distances, false, MMA_STORE_STRIDE, new_size);
+    if (min_elem.id() < gridDim.x) {
+      insert_to_global_graph(min_elem, s_list[list_idx], graph, dists, locks);
+    }
+  }
+#endif  // (__CUDA_ARCH__ >= 750)
+}
+
+// launch_bounds here denote BLOCK_SIZE = 512 and MIN_BLOCKS_PER_SM = 4
+// Per
+// https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#features-and-technical-specifications,
+// MAX_RESIDENT_THREAD_PER_SM = BLOCK_SIZE * BLOCKS_PER_SM = 2048
+// For architectures 750 and 860 (890), the values for MAX_RESIDENT_THREAD_PER_SM
+// is 1024 and 1536 respectively, which means the bounds don't work anymore
+// Used for fp32 data downcast to fp16, and all types using non-L1 distance metric.
 
 namespace {
 template <typename Index_t>
@@ -1146,6 +1946,75 @@ int insert_to_ordered_list(InternalID_t<Index_t>* list,
   dist_list[idx_insert] = dist;
   return idx_insert;
 };
+
+// Copies `h_graph` (stride `in_degree`) into `out` (stride `out_degree`), dropping self-edges and
+// repeated ids, then pads each short list with distinct random ids.
+//
+// The device-side lists can hold the same id twice: insert_to_global_graph only rejects an
+// incoming element when it compares equal to its immediate sorted neighbours, which misses a
+// second copy that arrived with a different distance.
+template <typename Index_t>
+void shrink_graph_removing_duplicates(Index_t* out,
+                                      const InternalID_t<Index_t>* h_graph,
+                                      const size_t nrow,
+                                      const size_t in_degree,
+                                      const size_t out_degree)
+{
+  // Copy the output graph while removing duplicates. Each thread keeps a bit-packed "seen"
+  // array, one bit per dataset row, to test and mark ids in O(1) as it scans a row's
+  // candidates. Only the ids actually placed for a row are ever set, and they're cleared again
+  // immediately after that row is done, so beyond the one-time zero-initialization when each
+  // thread starts, no reset across the full array is ever needed.
+  const size_t num_dedup_words = (nrow + 63) / 64;
+#pragma omp parallel
+  {
+    std::vector<uint64_t> seen_bits(num_dedup_words, 0);
+
+    auto test_and_set = [&](size_t idx) -> bool {
+      uint64_t mask = uint64_t{1} << (idx & 63);
+      if (seen_bits[idx >> 6] & mask) { return false; }
+      seen_bits[idx >> 6] |= mask;
+      return true;
+    };
+
+#pragma omp for
+    for (size_t i = 0; i < nrow; i++) {
+      auto* output_neighbor_list_ptr = out + i * out_degree;
+
+      size_t out_j = 0;
+      // Copy neighbor list while removing duplicates.
+      for (size_t in_j = 0; in_j < out_degree; in_j++) {
+        size_t idx = h_graph[i * in_degree + in_j].id();
+        // Unfilled slots carry a sentinel id; leave them to the random fill below.
+        if (idx >= nrow || idx == i || !test_and_set(idx)) { continue; }
+        output_neighbor_list_ptr[out_j] = static_cast<Index_t>(idx);
+        out_j++;
+      }
+
+      // Fill with random nodes if the length of the filled neighbor list is less than the degree.
+      for (size_t j = out_j; j < out_degree; j++) {
+        uint64_t rnd = static_cast<uint64_t>(i * out_degree + j + 1);
+        uint64_t idx = 0;
+        bool placed  = false;
+        for (size_t attempts = 0; !placed && attempts < out_degree; attempts++) {
+          rnd    = cuvs::neighbors::detail::device::xorshift64(rnd);
+          idx    = rnd % nrow;
+          placed = (idx != i) && test_and_set(idx);
+        }
+        output_neighbor_list_ptr[j] = static_cast<Index_t>(idx);
+      }
+
+      // Unset every bit this row touched so the array is back to all-zero for the next row this
+      // thread processes. Since seen_bits is all-zero on entry to this row and thread-local, the
+      // only bits set anywhere are ones this row's own entries set, so the whole word covering
+      // idx can be zeroed outright rather than masking off just its one bit.
+      for (size_t k = 0; k < out_degree; k++) {
+        size_t idx          = static_cast<size_t>(output_neighbor_list_ptr[k]);
+        seen_bits[idx >> 6] = 0;
+      }
+    }
+  }
+}
 
 }  // namespace
 
@@ -1300,9 +2169,10 @@ template <typename Index_t>
 void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors,
                                       const DistData_t* new_dists,
                                       const size_t width,
-                                      std::atomic<int64_t>& update_counter)
+                                      size_t& update_counter)
 {
-#pragma omp parallel for
+  size_t n_updates = 0;
+#pragma omp parallel for reduction(+ : n_updates)
   for (size_t i = 0; i < nrow; i++) {
     for (size_t j = 0; j < width; j++) {
       auto new_neighb_id = new_neighbors[i * width + j];
@@ -1314,9 +2184,10 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
       auto dist_list = h_dists.data_handle() + i * node_degree + seg_idx * segment_size;
       int insert_pos =
         insert_to_ordered_list(list, dist_list, segment_size, new_neighb_id, new_dist);
-      if (i % counter_interval == 0 && insert_pos != segment_size) { update_counter++; }
+      if (insert_pos != segment_size) { n_updates++; }
     }
   }
+  update_counter = n_updates;
 }
 
 template <typename Index_t>
@@ -1460,7 +2331,6 @@ void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_
                                                                ndim_,
                                                                graph_buffer_.data_handle(),
                                                                dists_buffer_.data_handle(),
-                                                               DEGREE_ON_DEVICE,
                                                                d_locks_.data_handle(),
                                                                l2_norms_.data_handle(),
                                                                build_config_.metric,
@@ -1477,7 +2347,6 @@ void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_
                                                                ndim_,
                                                                graph_buffer_.data_handle(),
                                                                dists_buffer_.data_handle(),
-                                                               DEGREE_ON_DEVICE,
                                                                d_locks_.data_handle(),
                                                                l2_norms_.data_handle(),
                                                                build_config_.metric,
@@ -1498,6 +2367,128 @@ void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_
 
 template <typename Data_t, typename Index_t>
 template <typename DistEpilogue_t>
+void GNND<Data_t, Index_t>::local_join(
+  cudaStream_t stream,
+  cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<Data_t>, int64_t> document,
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<Data_t>, int64_t>>
+    dataset_query,
+  DistEpilogue_t dist_epilogue)
+{
+  raft::matrix::fill(res, dists_buffer_.view(), std::numeric_limits<float>::max());
+
+  // Both kernels take the same (document, query) pair, so there is no symmetric/asymmetric split
+  // here: a symmetric build reads its one dataset on both operands, which is exactly what
+  // SelfJoin encodes.
+  const auto query     = dataset_query.value_or(document);
+  const auto quantizer = document.manifest_view();
+  const auto d_layout  = document.manifest_view().layout;
+  const auto q_layout  = query.manifest_view().layout;
+  const bool self_join = d_layout == q_layout;
+
+  // Asymmetric: a packed_4b query selects the tensor-core path, a transposed query the SIMT one.
+  // Only packed_1b promotes to the tensor-core path; transposed_2b is SIMT-only (it would need
+  // promoting from two bitplanes at once, which the int4 MMA staging doesn't support).
+  RAFT_EXPECTS(self_join || cuvs::preprocessing::quantize::bbq::detail::is_asymmetric_layout_pair(
+                              d_layout, q_layout),
+               "Unsupported BBQ layout pair for asymmetric local join. Supported: "
+               "packed_1b x packed_4b (tensor core); packed_1b x transposed_2b, "
+               "packed_1b x transposed_4b, transposed_2b x transposed_4b (SIMT).");
+
+  // stage_tile_simt / stage_promoted_tile cast code buffers to uint32_t*, so every plane stride
+  // must be 4-byte aligned.
+  for (const auto& dataset : {document, query}) {
+    const auto len =
+      cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset.data_view());
+    const int n_planes =
+      cuvs::preprocessing::quantize::bbq::detail::get_code_planes(dataset.manifest_view().layout);
+    RAFT_EXPECTS(len % (4u * static_cast<uint32_t>(n_planes)) == 0,
+                 "BBQ local join requires the encoded row length to be a multiple of 4*n_planes "
+                 "for 32-bit aligned plane loads, got %u with n_planes = %d",
+                 len,
+                 n_planes);
+  }
+  RAFT_EXPECTS(document.dim() % 32 == 0,
+               "BBQ local join requires dataset dim to be a multiple of 32, got %lld",
+               static_cast<long long>(document.dim()));
+
+  // One launch site for both kernels: they take identical arguments, and the query's layout picks
+  // the path -- packed_4b is the only layout the int4 tensor-core kernel is dispatched for.
+  auto launch = [&](auto document_layout, auto query_layout) {
+    constexpr auto D       = decltype(document_layout)::value;
+    constexpr auto Q       = decltype(query_layout)::value;
+    auto launch_local_join = [&](auto kernel) {
+      kernel<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
+                                               h_rev_graph_new_.data_handle(),
+                                               d_list_sizes_new_.data_handle(),
+                                               h_graph_old_.data_handle(),
+                                               h_rev_graph_old_.data_handle(),
+                                               d_list_sizes_old_.data_handle(),
+                                               NUM_SAMPLES,
+                                               document.data_view(),
+                                               query.data_view(),
+                                               quantizer,
+                                               graph_buffer_.data_handle(),
+                                               dists_buffer_.data_handle(),
+                                               d_locks_.data_handle(),
+                                               build_config_.metric,
+                                               dist_epilogue);
+    };
+    // Naming a kernel rather than launching it directly leaves the trailing template parameters
+    // nothing to deduce from, so they are spelled out here.
+    using kernel_data_t = std::remove_const_t<Data_t>;
+    using kernel_id_t   = InternalID_t<Index_t>;
+    if constexpr (Q == bbq_code_layout::packed_4b) {
+      launch_local_join(
+        local_join_kernel_bbq_wmma<D, Q, kernel_data_t, Index_t, kernel_id_t, DistEpilogue_t>);
+    } else {
+      launch_local_join(
+        local_join_kernel_bbq_simt<D, Q, kernel_data_t, Index_t, kernel_id_t, DistEpilogue_t>);
+    }
+  };
+  if (self_join) {
+    switch (d_layout) {
+      case bbq_code_layout::packed_1b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{});
+        break;
+      case bbq_code_layout::transposed_2b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
+        break;
+      case bbq_code_layout::packed_4b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
+        break;
+      case bbq_code_layout::packed_7b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{});
+        break;
+      case bbq_code_layout::packed_8b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{});
+        break;
+      default: RAFT_FAIL("Unsupported BBQ layout for symmetric local join on this branch.");
+    }
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::packed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_2b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
+  } else if (d_layout == bbq_code_layout::transposed_2b &&
+             q_layout == bbq_code_layout::transposed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
+  } else {
+    RAFT_FAIL("Unsupported BBQ layout pair for asymmetric local join.");
+  }
+}
+
+template <typename Data_t, typename Index_t>
+template <typename DistEpilogue_t>
 void GNND<Data_t, Index_t>::build(Data_t* data,
                                   const Index_t nrow,
                                   Index_t* output_graph,
@@ -1512,12 +2503,17 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
     RAFT_FAIL(
       "Data type needs to be int8 or uint8 for NN Descent to run with BitwiseHamming distance.");
   }
+  if (build_config_.metric == distance::DistanceType::BitwiseJaccard &&
+      !std::is_same_v<input_t, uint8_t>) {
+    RAFT_FAIL("Data type needs to be uint8 for NN Descent to run with BitwiseJaccard distance.");
+  }
 
-  cudaStream_t stream = raft::resource::get_cuda_stream(res);
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
   nrow_               = nrow;
   graph_.nrow         = nrow;
   graph_.bloom_filter.set_nrow(nrow);
   update_counter_ = 0;
+  num_iterations_ = 0;
   graph_.h_graph  = (InternalID_t<Index_t>*)output_graph;
 
   d_data_ptr_ = nullptr;
@@ -1614,6 +2610,7 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
   graph_.init_random_graph();
   graph_.sample_graph(true);
 
+  bool converged         = false;
   auto update_and_sample = [&](bool update_graph) {
     if (update_graph) {
       update_counter_ = 0;
@@ -1621,21 +2618,23 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
                           dists_host_buffer_.data_handle(),
                           DEGREE_ON_DEVICE,
                           update_counter_);
-      if (update_counter_ < build_config_.termination_threshold * nrow_ *
-                              build_config_.dataset_dim / counter_interval) {
-        update_counter_ = -1;
-      }
+      converged =
+        update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
     }
     graph_.sample_graph(false);
   };
 
+  // One persistent thread for all iterations so the OpenMP team is created only once.
+  host_worker worker;
+
   for (size_t it = 0; it < build_config_.max_iterations; it++) {
+    num_iterations_ = it + 1;
     raft::copy(res, d_list_sizes_new_.view(), graph_.h_list_sizes_new.view());
     raft::copy(res, h_graph_old_.view(), graph_.h_graph_old.view());
     raft::copy(res, d_list_sizes_old_.view(), graph_.h_list_sizes_old.view());
     raft::resource::sync_stream(res);
 
-    std::thread update_and_sample_thread(update_and_sample, it);
+    worker.submit([&update_and_sample, it] { update_and_sample(it); });
 
     RAFT_LOG_DEBUG("# GNND iteration: %lu / %lu", it + 1, build_config_.max_iterations);
 
@@ -1670,9 +2669,9 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
       THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700");
     }
 
-    update_and_sample_thread.join();
+    worker.wait();
 
-    if (update_counter_ == -1) { break; }
+    if (converged) { break; }
     raft::copy(res, graph_host_buffer_.view(), graph_buffer_.view());
     raft::copy(res, dists_host_buffer_.view(), dists_buffer_.view());
     raft::resource::sync_stream(res);
@@ -1727,49 +2726,8 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
 
   Index_t* graph_shrink_buffer = (Index_t*)graph_.h_dists.data_handle();
 
-  // Copy the output graph while removing duplicates.
-#pragma omp parallel for
-  for (size_t i = 0; i < (size_t)nrow_; i++) {
-    auto output_neighbor_list_ptr = graph_shrink_buffer + i * build_config_.node_degree;
-
-    size_t out_j = 0;
-
-    // Copy neighbor list while removing duplicates.
-    for (size_t in_j = 0; in_j < build_config_.node_degree; in_j++) {
-      size_t idx = graph_.h_graph[i * graph_.node_degree + in_j].id();
-
-      bool dup = false;
-      for (size_t exi_j = 0; exi_j < out_j; exi_j++) {
-        if (static_cast<decltype(idx)>(output_neighbor_list_ptr[exi_j]) == idx || i == idx) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        output_neighbor_list_ptr[out_j] = idx;
-        out_j++;
-      }
-    }
-
-    // Fill with random nodes if the length of the filled neighbor list is less than the degree.
-    for (size_t j = out_j; j < build_config_.node_degree; j++) {
-      uint64_t rnd = static_cast<uint64_t>(i * build_config_.node_degree + j + 1);
-      uint64_t idx;
-      bool dup = true;
-      for (size_t attempts = 0; dup && attempts < build_config_.node_degree; attempts++) {
-        rnd = cuvs::neighbors::detail::device::xorshift64(rnd);
-        idx = rnd % nrow_;
-        dup = false;
-        for (size_t exi_j = 0; exi_j < j; exi_j++) {
-          if (static_cast<decltype(idx)>(output_neighbor_list_ptr[exi_j]) == idx || i == idx) {
-            dup = true;
-            break;
-          }
-        }
-      }
-      output_neighbor_list_ptr[j] = static_cast<int>(idx);
-    }
-  }
+  shrink_graph_removing_duplicates(
+    graph_shrink_buffer, graph_.h_graph, nrow_, graph_.node_degree, build_config_.node_degree);
   graph_.h_graph = nullptr;
 
 #pragma omp parallel for
@@ -1779,6 +2737,239 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
         graph_shrink_buffer[i * build_config_.node_degree + j];
     }
   }
+}
+
+template <typename Data_t, typename Index_t>
+template <typename DistEpilogue_t>
+void GNND<Data_t, Index_t>::build(
+  cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<Data_t>, int64_t> document,
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<Data_t>, int64_t>>
+    query,
+  Index_t* output_graph,
+  bool return_distances,
+  DistData_t* output_distances,
+  DistEpilogue_t dist_epilogue)
+{
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  nrow_               = static_cast<size_t>(document.n_rows());
+  graph_.nrow         = nrow_;
+  graph_.bloom_filter.set_nrow(nrow_);
+  update_counter_ = 0;
+  num_iterations_ = 0;
+  graph_.h_graph  = reinterpret_cast<InternalID_t<Index_t>*>(output_graph);
+
+  graph_.clear();
+  graph_.init_random_graph();
+  graph_.sample_graph(true);
+
+  bool converged         = false;
+  auto update_and_sample = [&](bool update_graph) {
+    if (update_graph) {
+      update_counter_ = 0;
+      graph_.update_graph(graph_host_buffer_.data_handle(),
+                          dists_host_buffer_.data_handle(),
+                          DEGREE_ON_DEVICE,
+                          update_counter_);
+      converged =
+        update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
+    }
+    graph_.sample_graph(false);
+  };
+
+  // One persistent thread for all iterations so the OpenMP team is created only once.
+  host_worker worker;
+
+  for (size_t it = 0; it < build_config_.max_iterations; ++it) {
+    num_iterations_ = it + 1;
+    raft::copy(res, d_list_sizes_new_.view(), graph_.h_list_sizes_new.view());
+    raft::copy(res, h_graph_old_.view(), graph_.h_graph_old.view());
+    raft::copy(res, d_list_sizes_old_.view(), graph_.h_list_sizes_old.view());
+    raft::resource::sync_stream(res);
+
+    worker.submit([&update_and_sample, it] { update_and_sample(it); });
+    RAFT_LOG_DEBUG("# GNND iteration: %lu / %lu", it + 1, build_config_.max_iterations);
+
+    static_assert(DEGREE_ON_DEVICE * sizeof(*(dists_buffer_.data_handle())) >=
+                  NUM_SAMPLES * sizeof(*(graph_buffer_.data_handle())));
+    add_reverse_edges(graph_.h_graph_new.data_handle(),
+                      h_rev_graph_new_.data_handle(),
+                      reinterpret_cast<Index_t*>(dists_buffer_.data_handle()),
+                      d_list_sizes_new_.data_handle(),
+                      stream);
+    add_reverse_edges(h_graph_old_.data_handle(),
+                      h_rev_graph_old_.data_handle(),
+                      reinterpret_cast<Index_t*>(dists_buffer_.data_handle()),
+                      d_list_sizes_old_.data_handle(),
+                      stream);
+
+    local_join(stream, document, query, dist_epilogue);
+    worker.wait();
+    if (converged) { break; }
+    raft::copy(res, graph_host_buffer_.view(), graph_buffer_.view());
+    raft::copy(res, dists_host_buffer_.view(), dists_buffer_.view());
+    raft::resource::sync_stream(res);
+    graph_.sample_graph_new(graph_host_buffer_.data_handle(), DEGREE_ON_DEVICE);
+  }
+
+  graph_.update_graph(graph_host_buffer_.data_handle(),
+                      dists_host_buffer_.data_handle(),
+                      DEGREE_ON_DEVICE,
+                      update_counter_);
+  raft::resource::sync_stream(res);
+  graph_.sort_lists();
+
+  static_assert(sizeof(decltype(*(graph_.h_dists.data_handle()))) >= sizeof(Index_t));
+  if (return_distances) {
+    auto graph_h_dists = raft::make_host_matrix<DistData_t, int64_t, raft::row_major>(
+      nrow_, build_config_.output_graph_degree);
+#pragma omp parallel for
+    for (size_t i = 0; i < nrow_; ++i) {
+      for (size_t j = 0; j < build_config_.output_graph_degree; ++j) {
+        graph_h_dists(i, j) = graph_.h_dists(i, j);
+      }
+    }
+    raft::copy(
+      res,
+      raft::make_device_vector_view(output_distances, nrow_ * build_config_.output_graph_degree),
+      raft::make_host_vector_view(graph_h_dists.data_handle(),
+                                  nrow_ * build_config_.output_graph_degree));
+
+    auto output_dist_view = raft::make_device_matrix_view<DistData_t, int64_t, raft::row_major>(
+      output_distances, nrow_, build_config_.output_graph_degree);
+    const bool can_postprocess_dist = std::is_same_v<DistEpilogue_t, raft::identity_op>;
+    if (build_config_.metric == cuvs::distance::DistanceType::L2SqrtExpanded &&
+        can_postprocess_dist) {
+      raft::linalg::map(
+        res, output_dist_view, raft::sqrt_op{}, raft::make_const_mdspan(output_dist_view));
+    } else if (!cuvs::distance::is_min_close(build_config_.metric) && can_postprocess_dist) {
+      raft::linalg::map(res,
+                        output_dist_view,
+                        raft::mul_const_op<DistData_t>(-1),
+                        raft::make_const_mdspan(output_dist_view));
+    }
+    raft::resource::sync_stream(res);
+  }
+
+  auto* graph_shrink_buffer = reinterpret_cast<Index_t*>(graph_.h_dists.data_handle());
+
+  shrink_graph_removing_duplicates(
+    graph_shrink_buffer, graph_.h_graph, nrow_, graph_.node_degree, build_config_.node_degree);
+  graph_.h_graph = nullptr;
+
+#pragma omp parallel for
+  for (size_t i = 0; i < nrow_; ++i) {
+    for (size_t j = 0; j < build_config_.node_degree; ++j) {
+      output_graph[i * build_config_.node_degree + j] =
+        graph_shrink_buffer[i * build_config_.node_degree + j];
+    }
+  }
+}
+
+/**
+ * Builds the graph of the rows of @p document from the distances between their @p document codes
+ * and their @p query codes; a symmetric build passes no @p query.
+ */
+template <typename DataT, typename IdxT = uint32_t>
+void build_bbq(raft::resources const& res,
+               const index_params& params,
+               cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> document,
+               std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> query,
+               index<IdxT>& idx)
+{
+  RAFT_EXPECTS(document.n_rows() > 0, "BBQ dataset must not be empty.");
+  const auto document_layout = document.manifest_view().layout;
+  const auto query_layout    = query.value_or(document).manifest_view().layout;
+  cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "neighbors::nn_descent::detail::build-bbq(%zu, %zu, %zu, %zu, %zu)",
+    size_t(document.n_rows()),
+    size_t(document.dim()),
+    size_t(idx.graph().extent(1)),
+    size_t(idx.metric()),
+    size_t(cuvs::preprocessing::quantize::bbq::get_bit_width(document_layout)));
+  RAFT_EXPECTS(idx.metric() == cuvs::distance::DistanceType::L2Expanded ||
+                 idx.metric() == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                 idx.metric() == cuvs::distance::DistanceType::CosineExpanded ||
+                 idx.metric() == cuvs::distance::DistanceType::InnerProduct,
+               "BBQ NN-Descent supports L2Expanded, L2SqrtExpanded, CosineExpanded, and "
+               "InnerProduct.");
+  RAFT_EXPECTS(idx.metric() == document.manifest_view().metric,
+               "BBQ dataset metric does not match the NN-Descent metric.");
+  // packed_4b is the only layout dispatched to local_join_kernel_bbq_wmma, and the int4 MMA that
+  // kernel is built around only exists from sm_75 on.
+  if (document_layout == bbq_code_layout::packed_4b || query_layout == bbq_code_layout::packed_4b) {
+    auto kernel       = local_join_kernel_bbq_wmma<bbq_code_layout::packed_4b,
+                                                   bbq_code_layout::packed_4b,
+                                                   DataT,
+                                                   int,
+                                                   InternalID_t<int>,
+                                                   raft::identity_op>;
+    auto runtime_arch = raft::util::arch::kernel_virtual_arch(reinterpret_cast<void*>(kernel));
+    RAFT_EXPECTS(
+      raft::util::arch::SM_range(raft::util::arch::SM_75(), raft::util::arch::SM_future())
+        .contains(runtime_arch),
+      "The BBQ packed_4b layout requires int4 tensor cores (compute capability 7.5 or newer), but "
+      "the local join kernel resolves to %d.%d here. Use transposed_4b for 4-bit codes instead.",
+      runtime_arch.value() / 100,
+      (runtime_arch.value() / 10) % 10);
+  }
+
+  size_t extended_graph_degree;
+  size_t graph_degree;
+  auto build_config = get_build_config(res,
+                                       params,
+                                       document.n_rows(),
+                                       document.dim(),
+                                       idx.metric(),
+                                       extended_graph_degree,
+                                       graph_degree);
+  RAFT_EXPECTS(
+    static_cast<size_t>(idx.graph().extent(0)) == static_cast<size_t>(document.n_rows()) &&
+      static_cast<size_t>(idx.graph().extent(1)) == graph_degree,
+    "The output graph shape must match the dataset size and effective graph degree.");
+  if (idx.distances().has_value()) {
+    RAFT_EXPECTS(
+      static_cast<size_t>(idx.distances()->extent(0)) == static_cast<size_t>(document.n_rows()) &&
+        static_cast<size_t>(idx.distances()->extent(1)) == graph_degree,
+      "The output distances shape must match the output graph shape.");
+  }
+  auto int_graph =
+    raft::make_host_matrix<int, int64_t, raft::row_major>(document.n_rows(), extended_graph_degree);
+  GNND<const DataT, int> nnd(res, build_config);
+
+  if (idx.distances().has_value() || !params.return_distances) {
+    nnd.build(document,
+              query,
+              int_graph.data_handle(),
+              params.return_distances,
+              idx.distances()
+                .value_or(raft::make_device_matrix<float, int64_t>(res, 0, 0).view())
+                .data_handle());
+  } else {
+    RAFT_FAIL(
+      "Distance view not allocated. Using return_distances set to true requires "
+      "distance view to be allocated.");
+  }
+
+#pragma omp parallel for
+  for (size_t i = 0; i < static_cast<size_t>(document.n_rows()); ++i) {
+    for (size_t j = 0; j < graph_degree; ++j) {
+      idx.graph()(i, j) = int_graph(i, j);
+    }
+  }
+}
+
+template <typename DataT, typename IdxT = uint32_t>
+void build(raft::resources const& res,
+           const index_params& params,
+           cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
+           std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query,
+           index<IdxT>& idx)
+{
+  if (dataset_query.has_value()) {
+    cuvs::preprocessing::quantize::bbq::detail::check_asymmetric_pair<DataT>(
+      res, dataset, *dataset_query);
+  }
+  build_bbq<DataT, IdxT>(res, params, dataset, dataset_query, idx);
 }
 
 template <typename T,
@@ -1798,6 +2989,16 @@ void build(raft::resources const& res,
                                        idx.metric(),
                                        extended_graph_degree,
                                        graph_degree);
+  RAFT_EXPECTS(
+    static_cast<size_t>(idx.graph().extent(0)) == static_cast<size_t>(dataset.extent(0)) &&
+      static_cast<size_t>(idx.graph().extent(1)) == graph_degree,
+    "The output graph shape must match the dataset size and effective graph degree.");
+  if (idx.distances().has_value()) {
+    RAFT_EXPECTS(
+      static_cast<size_t>(idx.distances()->extent(0)) == static_cast<size_t>(dataset.extent(0)) &&
+        static_cast<size_t>(idx.distances()->extent(1)) == graph_degree,
+      "The output distances shape must match the output graph shape.");
+  }
 
   auto int_graph =
     raft::make_host_matrix<int, int64_t, raft::row_major>(dataset.extent(0), extended_graph_degree);
@@ -1839,6 +3040,24 @@ void build(raft::resources const& res,
   }
 }
 
+template <typename DataT, typename IdxT = uint32_t>
+index<IdxT> build(
+  raft::resources const& res,
+  const index_params& params,
+  cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query)
+{
+  auto effective_params = get_effective_index_params(params, dataset.n_rows());
+
+  index<IdxT> idx{res,
+                  static_cast<int64_t>(dataset.n_rows()),
+                  static_cast<int64_t>(effective_params.graph_degree),
+                  effective_params.return_distances,
+                  effective_params.metric};
+  detail::build<DataT, IdxT>(res, effective_params, dataset, dataset_query, idx);
+  return idx;
+}
+
 template <typename T,
           typename IdxT = uint32_t,
           typename Accessor =
@@ -1848,26 +3067,15 @@ index<IdxT> build(
   const index_params& params,
   raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset)
 {
-  size_t intermediate_degree = params.intermediate_graph_degree;
-  size_t graph_degree        = params.graph_degree;
-
-  if (intermediate_degree < graph_degree) {
-    RAFT_LOG_WARN(
-      "Graph degree (%lu) cannot be larger than intermediate graph degree (%lu), reducing "
-      "graph_degree.",
-      graph_degree,
-      intermediate_degree);
-    graph_degree = intermediate_degree;
-  }
+  auto effective_params =
+    get_effective_index_params(params, static_cast<size_t>(dataset.extent(0)));
 
   index<IdxT> idx{res,
                   dataset.extent(0),
-                  static_cast<int64_t>(graph_degree),
-                  params.return_distances,
-                  params.metric};
-
-  build(res, params, dataset, idx);
-
+                  static_cast<int64_t>(effective_params.graph_degree),
+                  effective_params.return_distances,
+                  effective_params.metric};
+  detail::build<T, IdxT>(res, effective_params, dataset, idx);
   return idx;
 }
 

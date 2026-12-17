@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "ivf_rabitq/gpu_index/ivf_gpu.cuh"
 #include "ivf_rabitq/gpu_index/searcher_gpu.cuh"
+#include <cuda/memory_resource>
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/neighbors/ivf_rabitq.hpp>
 
@@ -43,10 +44,10 @@ auto build(raft::resources const& handle,
   size_t available_workspace       = raft::resource::get_workspace_free_bytes(handle);
   constexpr size_t kTolerableRatio = 4;
 
-  rmm::device_async_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
+  cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
   // If the dataset is small enough to comfortably fit into device memory, put it there.
   // Otherwise, use the managed memory.
-  rmm::device_async_resource_ref big_memory_resource =
+  cuda::mr::device_resource_ref big_memory_resource =
     raft::resource::get_large_workspace_resource_ref(handle);
   if (dataset_bytes * kTolerableRatio < available_workspace) {
     big_memory_resource = device_memory;
@@ -192,7 +193,7 @@ void search(raft::resources const& handle,
             raft::device_matrix_view<IdxT, IdxT, raft::row_major> neighbors,
             raft::device_matrix_view<float, IdxT, raft::row_major> distances)
 {
-  auto stream = raft::resource::get_cuda_stream(handle).value();
+  auto stream = raft::resource::get_cuda_stream(handle).get();
 
   size_t NQ = queries.extent(0);
   size_t k  = neighbors.extent(1);
@@ -294,7 +295,7 @@ void deserialize(raft::resources const& handle,
                  const std::string& filename,
                  cuvs::neighbors::ivf_rabitq::index<IdxT>* index)
 {
-  index->rabitq_index().load_transposed(filename.c_str());
+  index->rabitq_index().load(filename.c_str());
 }
 
 }  // namespace detail

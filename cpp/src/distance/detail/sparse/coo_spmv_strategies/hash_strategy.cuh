@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,6 +12,7 @@
 #include <raft/util/cuda_dev_essentials.cuh>
 
 #include <cuco/static_map.cuh>
+#include <cuda/functional>
 #include <cuda/iterator>
 #include <thrust/copy.h>
 
@@ -38,7 +39,8 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
  public:
   static constexpr value_idx empty_key_sentinel = value_idx{-1};
   static constexpr value_t empty_value_sentinel = value_t{0};
-  using probing_scheme_type = cuco::linear_probing<1, cuco::murmurhash3_32<value_idx>>;
+  using probing_scheme_type =
+    cuco::linear_probing<1, cuda::hash<value_idx, cuda::hash_algorithm::murmurhash3_32>>;
   using storage_ref_type =
     cuco::bucket_storage_ref<cuco::pair<value_idx, value_t>, 1, cuco::extent<int>>;
   using map_type = cuco::static_map_ref<value_idx,
@@ -101,7 +103,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
                     this->config.a_nrows,
                     mask_indptr,
                     n_rows_divided,
-                    raft::resource::get_cuda_stream(this->config.handle));
+                    raft::resource::get_cuda_stream(this->config.handle).get());
 
     auto less_rows = std::get<0>(n_rows_divided);
     if (less_rows > 0) {
@@ -127,21 +129,23 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         more_rows + 1, raft::resource::get_cuda_stream(this->config.handle));
       rmm::device_uvector<value_idx> chunk_indices(
         0, raft::resource::get_cuda_stream(this->config.handle));
-      chunked_mask_row_it<value_idx>::init(this->config.a_indptr,
-                                           mask_indptr.data() + less_rows,
-                                           more_rows,
-                                           capacity_threshold * map_size,
-                                           n_chunks_per_row,
-                                           chunk_indices,
-                                           raft::resource::get_cuda_stream(this->config.handle));
+      chunked_mask_row_it<value_idx>::init(
+        this->config.a_indptr,
+        mask_indptr.data() + less_rows,
+        more_rows,
+        capacity_threshold * map_size,
+        n_chunks_per_row,
+        chunk_indices,
+        raft::resource::get_cuda_stream(this->config.handle).get());
 
-      chunked_mask_row_it<value_idx> more(this->config.a_indptr,
-                                          more_rows,
-                                          mask_indptr.data() + less_rows,
-                                          capacity_threshold * map_size,
-                                          n_chunks_per_row.data(),
-                                          chunk_indices.data(),
-                                          raft::resource::get_cuda_stream(this->config.handle));
+      chunked_mask_row_it<value_idx> more(
+        this->config.a_indptr,
+        more_rows,
+        mask_indptr.data() + less_rows,
+        capacity_threshold * map_size,
+        n_chunks_per_row.data(),
+        chunk_indices.data(),
+        raft::resource::get_cuda_stream(this->config.handle).get());
 
       auto n_more_blocks = more.total_row_blocks * n_blocks_per_row;
       this->_dispatch_base(*this,
@@ -175,7 +179,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
                     this->config.b_nrows,
                     mask_indptr,
                     n_rows_divided,
-                    raft::resource::get_cuda_stream(this->config.handle));
+                    raft::resource::get_cuda_stream(this->config.handle).get());
 
     auto less_rows = std::get<0>(n_rows_divided);
     if (less_rows > 0) {
@@ -201,21 +205,23 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         more_rows + 1, raft::resource::get_cuda_stream(this->config.handle));
       rmm::device_uvector<value_idx> chunk_indices(
         0, raft::resource::get_cuda_stream(this->config.handle));
-      chunked_mask_row_it<value_idx>::init(this->config.b_indptr,
-                                           mask_indptr.data() + less_rows,
-                                           more_rows,
-                                           capacity_threshold * map_size,
-                                           n_chunks_per_row,
-                                           chunk_indices,
-                                           raft::resource::get_cuda_stream(this->config.handle));
+      chunked_mask_row_it<value_idx>::init(
+        this->config.b_indptr,
+        mask_indptr.data() + less_rows,
+        more_rows,
+        capacity_threshold * map_size,
+        n_chunks_per_row,
+        chunk_indices,
+        raft::resource::get_cuda_stream(this->config.handle).get());
 
-      chunked_mask_row_it<value_idx> more(this->config.b_indptr,
-                                          more_rows,
-                                          mask_indptr.data() + less_rows,
-                                          capacity_threshold * map_size,
-                                          n_chunks_per_row.data(),
-                                          chunk_indices.data(),
-                                          raft::resource::get_cuda_stream(this->config.handle));
+      chunked_mask_row_it<value_idx> more(
+        this->config.b_indptr,
+        more_rows,
+        mask_indptr.data() + less_rows,
+        capacity_threshold * map_size,
+        n_chunks_per_row.data(),
+        chunk_indices.data(),
+        raft::resource::get_cuda_stream(this->config.handle).get());
 
       auto n_more_blocks = more.total_row_blocks * n_blocks_per_row;
       this->_dispatch_base_rev(*this,

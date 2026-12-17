@@ -80,6 +80,13 @@ template <typename DataTag>
 using query_type_tag_standard_hamming_t =
   query_type_tag_standard_t<DataTag, cuvs::distance::DistanceType::BitwiseHamming>;
 
+// Packed Jaccard search requires unsigned bytes.
+template <typename DataTag>
+using query_type_tag_standard_jaccard_t =
+  std::conditional_t<std::is_same_v<DataTag, cuvs::neighbors::detail::tag_u8>,
+                     cuvs::neighbors::detail::tag_u8,
+                     cuvs::neighbors::detail::tag_f>;
+
 using codebook_tag_pq_t       = cuvs::neighbors::cagra::detail::tag_codebook_half;
 using codebook_tag_standard_t = cuvs::neighbors::cagra::detail::tag_codebook_none;
 
@@ -103,6 +110,8 @@ struct sample_filter_jit_tag {
         return cuvs::neighbors::detail::tag_filter_none{};
       } else if constexpr (is_bloom_filter<U>::value) {
         return cuvs::neighbors::detail::tag_filter_bloom_filter{};
+      } else if constexpr (is_roaring_bitmap_filter<U>::value) {
+        return cuvs::neighbors::detail::tag_filter_roaring{};
       } else if constexpr (is_udf_filter<U>::value) {
         return cuvs::neighbors::detail::tag_filter_udf{};
       } else if constexpr (requires { std::declval<U>().filter; }) {
@@ -114,6 +123,8 @@ struct sample_filter_jit_tag {
           return cuvs::neighbors::detail::tag_filter_bitset{};
         } else if constexpr (is_bloom_filter<std::decay_t<InnerFilter>>::value) {
           return cuvs::neighbors::detail::tag_filter_bloom_filter{};
+        } else if constexpr (is_roaring_bitmap_filter<std::decay_t<InnerFilter>>::value) {
+          return cuvs::neighbors::detail::tag_filter_roaring{};
         } else if constexpr (is_udf_filter<std::decay_t<InnerFilter>>::value) {
           return cuvs::neighbors::detail::tag_filter_udf{};
         } else {

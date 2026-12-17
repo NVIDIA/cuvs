@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,6 +12,7 @@
 #include "ivf_pq_compute_similarity.cuh"
 #include "ivf_pq_fp_8bit.cuh"
 
+#include <cuda/memory_resource>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/selection/select_k.hpp>
@@ -38,7 +39,6 @@
 #include <raft/util/pow2_utils.cuh>
 #include <raft/util/vectorized.cuh>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
@@ -69,7 +69,7 @@ void select_clusters(raft::resources const& handle,
                      cuvs::distance::DistanceType metric,
                      const T* queries,              // [n_queries, dim]
                      const float* cluster_centers,  // [n_lists, dim_ext]
-                     rmm::device_async_resource_ref mr)
+                     cuda::mr::device_resource_ref mr)
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "ivf_pq::search::select_clusters(n_probes = %u, n_queries = %u, n_lists = %u, dim = %u)",
@@ -154,7 +154,7 @@ void select_clusters(raft::resources const& handle,
                      &beta,
                      qc_distances.data(),
                      n_lists,
-                     stream);
+                     stream.get());
 
   // Select neighbor clusters for each query.
   rmm::device_uvector<float> cluster_dists(size_t(n_queries) * size_t(n_probes), stream, mr);
@@ -179,7 +179,7 @@ void select_clusters(raft::resources const& handle,
                      cuvs::distance::DistanceType metric,
                      const T* queries,               // [n_queries, dim]
                      const int8_t* cluster_centers,  // [n_lists, dim_ext]
-                     rmm::device_async_resource_ref mr)
+                     cuda::mr::device_resource_ref mr)
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "ivf_pq::search::select_clusters(n_probes = %u, n_queries = %u, n_lists = %u, dim = %u)",
@@ -240,7 +240,7 @@ void select_clusters(raft::resources const& handle,
                      &beta,
                      qc_distances.data(),
                      n_lists,
-                     stream);
+                     stream.get());
 
   // Select neighbor clusters for each query.
   rmm::device_uvector<dist_type> cluster_dists(size_t(n_queries) * size_t(n_probes), stream, mr);
@@ -267,7 +267,7 @@ void select_clusters(raft::resources const& handle,
                      cuvs::distance::DistanceType metric,
                      const T* queries,             // [n_queries, dim]
                      const half* cluster_centers,  // [n_lists, dim_ext]
-                     rmm::device_async_resource_ref mr)
+                     cuda::mr::device_resource_ref mr)
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "ivf_pq::search::select_clusters(n_probes = %u, n_queries = %u, n_lists = %u, dim = %u)",
@@ -325,7 +325,7 @@ void select_clusters(raft::resources const& handle,
                      &beta,
                      qc_distances.data(),
                      n_lists,
-                     stream);
+                     stream.get());
 
   // Select neighbor clusters for each query.
   rmm::device_uvector<dist_type> cluster_dists(size_t(n_queries) * size_t(n_probes), stream, mr);
@@ -508,7 +508,7 @@ void ivfpq_search_worker(raft::resources const& handle,
                                     n_queries_probes,
                                     begin_bit,
                                     end_bit,
-                                    stream);
+                                    stream.get());
     rmm::device_buffer cub_workspace(cub_workspace_size, stream, mr);
     cub::DeviceRadixSort::SortPairs(cub_workspace.data(),
                                     cub_workspace_size,
@@ -519,7 +519,7 @@ void ivfpq_search_worker(raft::resources const& handle,
                                     n_queries_probes,
                                     begin_bit,
                                     end_bit,
-                                    stream);
+                                    stream.get());
   }
 
   // select and run the main search kernel
@@ -1014,7 +1014,7 @@ inline void search(raft::resources const& handle,
                            &beta,
                            rot_queries.data(),
                            index.rot_dim(),
-                           stream);
+                           stream.get());
       },
       gemm_queries);
     if (index.metric() == distance::DistanceType::CosineExpanded) {

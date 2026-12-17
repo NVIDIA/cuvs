@@ -13,33 +13,27 @@ public final class TieredIndexParams
 Configuration parameters for building a `TieredIndex`.
 Only CAGRA is currently supported as the underlying ANN algorithm.
 
-## Public Members
+## Public and Protected Members
 
-### product
+### L2
 
 ```java
-L2, /** Inner product (cosine similarity) distance metric */ INNER_PRODUCT } private final Metric metric
+L2
 ```
 
 L2 (Euclidean) distance metric
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndexParams.java:20`_
 
-### TieredIndexParams
+### INNER_PRODUCT
 
 ```java
-private TieredIndexParams(Builder builder)
+INNER_PRODUCT
 ```
 
-Private constructor used by the Builder.
+Inner product (cosine similarity) distance metric
 
-**Parameters**
-
-| Name | Description |
-| --- | --- |
-| `builder` | The Builder instance containing the configuration |
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndexParams.java:35`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/TieredIndexParams.java:22`_
 
 ### getMetric
 

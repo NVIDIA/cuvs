@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -29,6 +29,7 @@ namespace cuvs::neighbors::nn_descent {
  * - CosineExpanded
  * - InnerProduct
  * - BitwiseHamming (when T == int8, uint8)
+ * - BitwiseJaccard
  *
  * Usage example:
  * @code{.cpp}
@@ -68,6 +69,7 @@ auto build(raft::resources const& res,
  * - CosineExpanded
  * - InnerProduct
  * - BitwiseHamming (when T == int8, uint8)
+ * - BitwiseJaccard
  *
  * Usage example:
  * @code{.cpp}
@@ -111,6 +113,7 @@ void build(raft::resources const& res,
  * - CosineExpanded
  * - InnerProduct
  * - BitwiseHamming (when T == int8, uint8)
+ * - BitwiseJaccard
  *
  * Usage example:
  * @code{.cpp}
@@ -150,6 +153,7 @@ auto build(raft::resources const& res,
  * - CosineExpanded
  * - InnerProduct
  * - BitwiseHamming (when T == int8, uint8)
+ * - BitwiseJaccard
  *
  * Usage example:
  * @code{.cpp}
@@ -182,6 +186,26 @@ void build(raft::resources const& res,
            index<IdxT>& idx)
 {
   detail::build<T, IdxT>(res, params, dataset, idx);
+}
+
+template <typename DataT, typename IdxT = uint32_t>
+auto build(raft::resources const& res,
+           index_params const& params,
+           cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
+           std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query)
+  -> index<IdxT>
+{
+  return detail::build<DataT, IdxT>(res, params, dataset, dataset_query);
+}
+
+template <typename DataT, typename IdxT = uint32_t>
+void build(raft::resources const& res,
+           index_params const& params,
+           cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
+           std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query,
+           index<IdxT>& idx)
+{
+  detail::build<DataT, IdxT>(res, params, dataset, dataset_query, idx);
 }
 
 /** @} */  // end group nn-descent

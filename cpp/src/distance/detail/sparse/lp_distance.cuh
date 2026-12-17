@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -47,7 +47,7 @@ void unexpanded_lp_distances(value_t* out_dists,
                                     config_->b_nrows,
                                     coo_rows.data(),
                                     config_->b_nnz,
-                                    raft::resource::get_cuda_stream(config_->handle));
+                                    raft::resource::get_cuda_stream(config_->handle).get());
 
   balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(
     out_dists, *config_, coo_rows.data(), product_func, accum_func, write_func);
@@ -56,7 +56,7 @@ void unexpanded_lp_distances(value_t* out_dists,
                                     config_->a_nrows,
                                     coo_rows.data(),
                                     config_->a_nnz,
-                                    raft::resource::get_cuda_stream(config_->handle));
+                                    raft::resource::get_cuda_stream(config_->handle).get());
 
   balanced_coo_pairwise_generalized_spmv_rev<value_idx, value_t>(
     out_dists, *config_, coo_rows.data(), product_func, accum_func, write_func);
@@ -266,7 +266,7 @@ class jensen_shannon_unexpanded_distances_t : public distances_t<value_t> {
     raft::linalg::map(
       config_->handle,
       raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [=] __device__(value_t input) { return raft::sqrt(0.5 * input); },
+      [=] __device__(value_t input) { return raft::sqrt(value_t(0.5) * input); },
       raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
   }
 
@@ -292,7 +292,7 @@ class kl_divergence_unexpanded_distances_t : public distances_t<value_t> {
                                       config_->b_nrows,
                                       coo_rows.data(),
                                       config_->b_nnz,
-                                      raft::resource::get_cuda_stream(config_->handle));
+                                      raft::resource::get_cuda_stream(config_->handle).get());
 
     balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(
       out_dists,

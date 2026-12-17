@@ -6,8 +6,10 @@
 
 #include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cuda_fp16.h>
@@ -25,6 +27,7 @@ inline constexpr uint64_t kMaxSortDegree = 32 * 32;
                                          DataT const* dataset,         \
                                          uint32_t dataset_size,        \
                                          uint32_t dataset_dim,         \
+                                         uint32_t dataset_stride,      \
                                          uint32_t* knn_graph,          \
                                          uint32_t graph_degree)
 
@@ -34,6 +37,21 @@ CUVS_DECL_CAGRA_GRAPH_SORT(int8_t);
 CUVS_DECL_CAGRA_GRAPH_SORT(uint8_t);
 
 #undef CUVS_DECL_CAGRA_GRAPH_SORT
+
+#define CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(DataT)                          \
+  CUVS_EXPORT void sort_knn_graph_bbq(                                 \
+    raft::resources const& res,                                        \
+    cuvs::distance::DistanceType metric,                               \
+    cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> document, \
+    cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> query,    \
+    raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph)
+
+CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(float);
+CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(half);
+CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(int8_t);
+CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(uint8_t);
+
+#undef CUVS_DECL_CAGRA_GRAPH_SORT_BBQ
 
 /** Run the existing CAGRA optimizer through one compiled instantiation instead of rematerializing
  *  its reverse-graph, prune, merge, and MST kernels in every Fastener dtype TU. */

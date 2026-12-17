@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -24,7 +24,7 @@
 #include <raft/linalg/norm.cuh>     // raft::linalg::norm
 #include <raft/matrix/detail/select_warpsort.cuh>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <type_traits>
 
@@ -51,7 +51,7 @@ void search_impl(raft::resources const& handle,
                  bool select_min,
                  IdxT* neighbors,
                  AccT* distances,
-                 rmm::device_async_resource_ref search_mr,
+                 cuda::mr::device_resource_ref search_mr,
                  IvfSampleFilterT sample_filter)
 {
   auto stream = raft::resource::get_cuda_stream(handle);
@@ -159,7 +159,7 @@ void search_impl(raft::resources const& handle,
                      &beta,
                      distance_buffer_dev.data(),
                      index.n_lists(),
-                     stream);
+                     stream.get());
 
   if (effective_metric == cuvs::distance::DistanceType::CosineExpanded) {
     auto n_lists                      = index.n_lists();
@@ -171,7 +171,11 @@ void search_impl(raft::resources const& handle,
       [=] __device__(const uint32_t idx, const float dist) {
         const auto query   = idx / n_lists;
         const auto cluster = idx % n_lists;
-        return dist / (q_norm_ptr[query] * index_center_norm_ptr[cluster]);
+        // A list whose k-means cluster ended up empty has a zero center. Define the cosine
+        // distance to a zero-norm vector as 1 (similarity 0), as IVF-SQ does: a NaN here is never
+        // selected, and with fewer finite lists than n_probes the probes get padded with list 0.
+        const auto denom = q_norm_ptr[query] * index_center_norm_ptr[cluster];
+        return denom > 0.0f ? dist / denom : 0.0f;
       },
       raft::make_const_mdspan(distance_buffer_dev_view));
   }
@@ -269,6 +273,18 @@ void search_impl(raft::resources const& handle,
 
   RAFT_LOG_TRACE_VEC(distances_dev_ptr, 2 * k);
   if (indices_dev_ptr != nullptr) { RAFT_LOG_TRACE_VEC(indices_dev_ptr, 2 * k); }
+
+  // For CosineExpanded, `select_min` is true, so `select_k` below expects cosine distances.
+  // Without local top-k, the scan kernel writes cosine similarity and skips `post_process`.
+  // Converting each value to 1 - similarity also maps the -inf of filtered samples to +inf.
+  if (!manage_local_topk && effective_metric == cuvs::distance::DistanceType::CosineExpanded) {
+    auto distances_tmp_view = raft::make_device_vector_view<AccT, size_t>(distances_tmp_dev.data(),
+                                                                          distances_tmp_dev.size());
+    raft::linalg::map(handle,
+                      distances_tmp_view,
+                      raft::compose_op(raft::add_const_op<AccT>{1}, raft::mul_const_op<AccT>{-1}),
+                      raft::make_const_mdspan(distances_tmp_view));
+  }
 
   // Merge topk values from different blocks
   if (!manage_local_topk || grid_dim_x > 1) {

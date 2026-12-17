@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,6 +15,18 @@
 
 namespace cuvs::distance::kernels {
 
+/** base^exponent for an integer exponent, evaluated in math_t.
+ * Above 2^24 a float exponent is always even, so restore the sign an odd exponent gives a
+ * negative base.
+ */
+template <typename math_t, typename exp_t>
+__device__ __forceinline__ math_t pow_int_exponent(math_t base, exp_t exponent)
+{
+  math_t r = pow(base, static_cast<math_t>(exponent));
+  if ((exponent & 1) && signbit(base) && !signbit(r) && !isnan(r)) { r = -r; }
+  return r;
+}
+
 /** Epiloge function for polynomial kernel without padding.
  * Calculates output = (gain*in + offset)^exponent
  * @param inout device vector in column major format, size [len]
@@ -29,7 +41,7 @@ RAFT_KERNEL polynomial_kernel_nopad(
 {
   for (size_t tid = threadIdx.x + blockIdx.x * blockDim.x; tid < len;
        tid += blockDim.x * gridDim.x) {
-    inout[tid] = pow(gain * inout[tid] + offset, exponent);
+    inout[tid] = pow_int_exponent(gain * inout[tid] + offset, exponent);
   }
 }
 
@@ -51,7 +63,7 @@ RAFT_KERNEL polynomial_kernel(
        tidy += blockDim.y * gridDim.y)
     for (size_t tidx = threadIdx.x + blockIdx.x * blockDim.x; tidx < rows;
          tidx += blockDim.x * gridDim.x) {
-      inout[tidx + tidy * ld] = pow(gain * inout[tidx + tidy * ld] + offset, exponent);
+      inout[tidx + tidy * ld] = pow_int_exponent(gain * inout[tidx + tidy * ld] + offset, exponent);
     }
 }
 
@@ -118,7 +130,7 @@ RAFT_KERNEL rbf_kernel_expanded(
     for (size_t tidx = threadIdx.x + blockIdx.x * blockDim.x; tidx < rows;
          tidx += blockDim.x * gridDim.x) {
       inout[tidx + tidy * ld] =
-        exp(-1.0 * gain * (norm_x[tidx] + norm_y_val - inout[tidx + tidy * ld] * 2));
+        exp(-gain * (norm_x[tidx] + norm_y_val - inout[tidx + tidy * ld] * 2));
     }
   }
 }
@@ -182,7 +194,7 @@ void PolynomialKernel<math_t, exp_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using polynomial kernel.
@@ -214,7 +226,7 @@ void PolynomialKernel<math_t, exp_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using polynomial kernel.
@@ -246,7 +258,7 @@ void PolynomialKernel<math_t, exp_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate the Gram matrix using the legacy interface.
@@ -333,7 +345,7 @@ void TanhKernel<math_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using tanh kernel.
@@ -365,7 +377,7 @@ void TanhKernel<math_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using tanh kernel.
@@ -397,7 +409,7 @@ void TanhKernel<math_t>::evaluate(raft::resources const& handle,
               out.extent(0),
               out.extent(1),
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate the Gram matrix using the legacy interface.
@@ -519,7 +531,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
                                  math_t* norm_x1,
                                  math_t* norm_x2)
 {
-  cudaStream_t stream = raft::resource::get_cuda_stream(handle);
+  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   // lazy compute norms if not given
   rmm::device_uvector<math_t> tmp_norm_x1(0, stream);
   rmm::device_uvector<math_t> tmp_norm_x2(0, stream);
@@ -545,7 +557,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
               norm_x1,
               norm_x2,
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using RBF kernel.
@@ -569,7 +581,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
                                  math_t* norm_x1,
                                  math_t* norm_x2)
 {
-  cudaStream_t stream = raft::resource::get_cuda_stream(handle);
+  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
 
   // lazy compute norms if not given
   rmm::device_uvector<math_t> tmp_norm_x1(0, stream);
@@ -596,7 +608,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
               norm_x1,
               norm_x2,
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate kernel matrix using RBF kernel.
@@ -620,7 +632,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
                                  math_t* norm_x1,
                                  math_t* norm_x2)
 {
-  cudaStream_t stream = raft::resource::get_cuda_stream(handle);
+  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
 
   // lazy compute norms if not given
   rmm::device_uvector<math_t> tmp_norm_x1(0, stream);
@@ -647,7 +659,7 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
               norm_x1,
               norm_x2,
               is_row_major,
-              raft::resource::get_cuda_stream(handle));
+              raft::resource::get_cuda_stream(handle).get());
 }
 
 /** Evaluate the Gram matrix using the legacy interface.

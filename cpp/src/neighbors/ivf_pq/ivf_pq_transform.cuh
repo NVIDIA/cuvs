@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -11,6 +11,7 @@
 #include "ivf_pq_build.cuh"
 #include "ivf_pq_process_and_fill_codes.cuh"
 
+#include <cuda/memory_resource>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <raft/core/device_mdarray.hpp>
@@ -50,8 +51,8 @@ void transform_batch(raft::resources const& res,
                      raft::device_vector_view<uint32_t, IdxT> output_labels,
                      raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset)
 {
-  IdxT n_rows                       = dataset.extent(0);
-  rmm::device_async_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
+  IdxT n_rows                      = dataset.extent(0);
+  cuda::mr::device_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
 
   // Compute the labels for each vector
   cuvs::cluster::kmeans::balanced_params kmeans_params;
@@ -90,11 +91,12 @@ void transform_batch(raft::resources const& res,
     }
   }(index.pq_bits());
 
-  kernel<<<blocks, threads, 0, raft::resource::get_cuda_stream(res)>>>(dataset_residuals.view(),
-                                                                       output_labels,
-                                                                       output_dataset,
-                                                                       index.pq_centers(),
-                                                                       index.codebook_kind());
+  kernel<<<blocks, threads, 0, raft::resource::get_cuda_stream(res).get()>>>(
+    dataset_residuals.view(),
+    output_labels,
+    output_dataset,
+    index.pq_centers(),
+    index.codebook_kind());
 }
 
 template <typename T, typename IdxT>
@@ -115,11 +117,10 @@ void transform(raft::resources const& res,
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "ivf_pq::transform(n_rows = %u, dim = %u)", n_rows, dataset.extent(1));
 
-  rmm::device_async_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
+  cuda::mr::device_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
 
   // The cluster centers in the index are stored padded, which is not acceptable by
   // the kmeans_balanced::predict. Thus, we need the restructuring raft::copy.
-  auto stream           = raft::resource::get_cuda_stream(res);
   const auto n_clusters = index.n_lists();
 
   auto cluster_centers =
@@ -137,8 +138,8 @@ void transform(raft::resources const& res,
     }
   }
 
-  constexpr size_t max_batch_size              = 65536;
-  rmm::device_async_resource_ref device_memory = raft::resource::get_workspace_resource_ref(res);
+  constexpr size_t max_batch_size             = 65536;
+  cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(res);
 
   auto vec_batches = utils::make_batch_load_iterator<T>(res,
                                                         dataset.data_handle(),

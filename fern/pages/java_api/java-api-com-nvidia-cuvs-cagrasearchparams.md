@@ -13,12 +13,12 @@ public class CagraSearchParams
 CagraSearchParams encapsulates the logic for configuring and holding search
 parameters.
 
-## Public Members
+## Public and Protected Members
 
 ### SINGLE_CTA
 
 ```java
-SINGLE_CTA(0), /** * for small batch sizes */ MULTI_CTA(1), /** * MULTI_KERNEL */ MULTI_KERNEL(2), /** * AUTO */ AUTO(100)
+SINGLE_CTA(0)
 ```
 
 for large batch sizes
@@ -28,7 +28,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:35
 ### MULTI_CTA
 
 ```java
-MULTI_CTA(1), /** * MULTI_KERNEL */ MULTI_KERNEL(2), /** * AUTO */ AUTO(100)
+MULTI_CTA(1)
 ```
 
 for small batch sizes
@@ -38,7 +38,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:39
 ### MULTI_KERNEL
 
 ```java
-MULTI_KERNEL(2), /** * AUTO */ AUTO(100)
+MULTI_KERNEL(2)
 ```
 
 MULTI_KERNEL
@@ -58,7 +58,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:47
 ### HASH
 
 ```java
-HASH(0), /** * SMALL */ SMALL(1), /** * AUTO_HASH */ AUTO_HASH(100)
+HASH(0)
 ```
 
 HASH
@@ -68,7 +68,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:66
 ### SMALL
 
 ```java
-SMALL(1), /** * AUTO_HASH */ AUTO_HASH(100)
+SMALL(1)
 ```
 
 SMALL
@@ -84,34 +84,6 @@ AUTO_HASH(100)
 AUTO_HASH
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:74`_
-
-### CagraSearchParams
-
-```java
-private CagraSearchParams( int maxQueries, int iTopKSize, int maxIterations, SearchAlgo searchAlgo, int teamSize, int searchWidth, int minIterations, int threadBlockSize, HashMapMode hashmapMode, int hashmapMinBitlen, float hashmapMaxFillRate, int numRandomSamplings, long randXORMask)
-```
-
-Constructs an instance of CagraSearchParams with passed search parameters.
-
-**Parameters**
-
-| Name | Description |
-| --- | --- |
-| `maxQueries` | the maximum number of queries to search at the same time (batch size) |
-| `iTopKSize` | the number of intermediate search results retained during the search |
-| `maxIterations` | the upper limit of search iterations |
-| `searchAlgo` | the search implementation is configured |
-| `teamSize` | the number of threads used to calculate a single distance |
-| `searchWidth` | the number of graph nodes to select as the starting point for the search in each iteration |
-| `minIterations` | the lower limit of search iterations |
-| `threadBlockSize` | the thread block size |
-| `hashmapMode` | the hash map type configured |
-| `hashmapMinBitlen` | the lower limit of hash map bit length |
-| `hashmapMaxFillRate` | the upper limit of hash map fill rate |
-| `numRandomSamplings` | the number of iterations of initial random seed node selection |
-| `randXORMask` | the bit mask used for initial random seed node selection |
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:109`_
 
 ### getMaxQueries
 

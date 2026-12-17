@@ -17,28 +17,7 @@ Thread Safety: Each HnswQuery instance should use its own
 CuVSResources object that is not shared with other threads. Sharing CuVSResources
 between threads can lead to memory allocation errors or JVM crashes.
 
-## Public Members
-
-### HnswQuery
-
-```java
-private HnswQuery( HnswSearchParams hnswSearchParams, float[][] queryVectors, LongToIntFunction mapping, int topK, CuVSResources resources)
-```
-
-Constructs an instance of `HnswQuery` using queryVectors, mapping, and
-topK.
-
-**Parameters**
-
-| Name | Description |
-| --- | --- |
-| `hnswSearchParams` | the search parameters to use |
-| `queryVectors` | 2D float query vector array |
-| `mapping` | a function mapping ordinals (neighbor IDs) to custom user IDs |
-| `topK` | the top k results to return |
-| `resources` | CuVSResources instance to use for this query |
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswQuery.java:38`_
+## Public and Protected Members
 
 ### getHnswSearchParams
 

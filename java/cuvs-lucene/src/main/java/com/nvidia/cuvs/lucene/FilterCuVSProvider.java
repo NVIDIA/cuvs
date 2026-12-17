@@ -22,9 +22,11 @@ import com.nvidia.cuvs.HnswIndex;
 import com.nvidia.cuvs.HnswIndexParams;
 import com.nvidia.cuvs.MultiPartitionSearchResults;
 import com.nvidia.cuvs.TieredIndex;
+import com.nvidia.cuvs.VamanaIndex;
 import com.nvidia.cuvs.spi.CuVSProvider;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
+import java.util.BitSet;
 import java.util.List;
 import java.util.logging.Level;
 
@@ -59,6 +61,12 @@ class FilterCuVSProvider implements CuVSProvider {
   }
 
   @Override
+  public VamanaIndex.Builder newVamanaIndexBuilder(CuVSResources cuVSResources)
+      throws UnsupportedOperationException {
+    return delegate.newVamanaIndexBuilder(cuVSResources);
+  }
+
+  @Override
   public FilterBitsetHandle newFilterBitsetHandle(long[] combinedLongs) {
     return delegate.newFilterBitsetHandle(combinedLongs);
   }
@@ -81,8 +89,26 @@ class FilterCuVSProvider implements CuVSProvider {
   }
 
   @Override
-  public CagraIndex mergeCagraIndexes(CagraIndex[] arg0) throws Throwable {
-    return delegate.mergeCagraIndexes(arg0);
+  public CagraIndex mergeCagraIndexes(
+      CagraIndex[] indexes, long mergedDatasetHandleAddress, CagraIndexParams mergeParams)
+      throws Throwable {
+    return delegate.mergeCagraIndexes(indexes, mergedDatasetHandleAddress, mergeParams);
+  }
+
+  @Override
+  public CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable {
+    return delegate.concatenateCagraDatasets(indexes);
+  }
+
+  @Override
+  public CagraIndex.PaddedDataset concatenateAndFilterCagraDatasets(
+      CagraIndex[] indexes, BitSet filter) throws Throwable {
+    return delegate.concatenateAndFilterCagraDatasets(indexes, filter);
+  }
+
+  @Override
+  public boolean isCagraPaddedDataset(CuVSMatrix arg0) {
+    return delegate.isCagraPaddedDataset(arg0);
   }
 
   @Override

@@ -362,14 +362,14 @@ cudaStreamDestroy(stream);
 
 ```cpp
 #include <raft/core/device_resources.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cuda_runtime_api.h>
 
 cudaStream_t stream;
 cudaStreamCreate(&stream);
 
-raft::device_resources resources{rmm::cuda_stream_view{stream}};
+raft::device_resources resources{cuda::stream_ref{stream}};
 
 // cuVS C++ calls using resources are enqueued on stream.
 
@@ -492,11 +492,13 @@ The large workspace resource is the RAFT-side hook for what many applications tr
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/workspace_resource.hpp>
 
+#include <cuda/memory_resource>
+
 raft::device_resources resources;
 
 auto large_workspace = get_or_create_shared_large_workspace_resource();
 raft::resource::set_large_workspace_resource(
-    resources, raft::mr::device_resource{large_workspace});
+    resources, cuda::mr::any_device_resource{large_workspace});
 
 // Run algorithms that may need large temporary allocations.
 ```

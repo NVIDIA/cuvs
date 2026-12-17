@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -89,8 +89,8 @@ void compute_bin_distance(value_t* out,
 {
   rmm::device_uvector<value_t> Q_norms(m, stream);
   rmm::device_uvector<value_t> R_norms(n, stream);
-  RAFT_CUDA_TRY(cudaMemsetAsync(Q_norms.data(), 0, Q_norms.size() * sizeof(value_t)));
-  RAFT_CUDA_TRY(cudaMemsetAsync(R_norms.data(), 0, R_norms.size() * sizeof(value_t)));
+  RAFT_CUDA_TRY(cudaMemsetAsync(Q_norms.data(), 0, Q_norms.size() * sizeof(value_t), stream));
+  RAFT_CUDA_TRY(cudaMemsetAsync(R_norms.data(), 0, R_norms.size() * sizeof(value_t), stream));
 
   compute_binary_row_norm_kernel<<<raft::ceildiv(Q_nnz, tpb), tpb, 0, stream>>>(
     Q_norms.data(), Q_coo_rows, Q_data, Q_nnz);
@@ -127,7 +127,7 @@ class jaccard_expanded_distances_t : public distances_t<value_t> {
                                       config_->a_nrows,
                                       search_coo_rows.data(),
                                       config_->a_nnz,
-                                      raft::resource::get_cuda_stream(config_->handle));
+                                      raft::resource::get_cuda_stream(config_->handle).get());
 
     compute_bin_distance(out_dists,
                          search_coo_rows.data(),
@@ -138,7 +138,7 @@ class jaccard_expanded_distances_t : public distances_t<value_t> {
                          config_->b_nnz,
                          config_->a_nrows,
                          config_->b_nrows,
-                         raft::resource::get_cuda_stream(config_->handle),
+                         raft::resource::get_cuda_stream(config_->handle).get(),
                          [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
                            value_t q_r_union = q_norm + r_norm;
                            value_t denom     = q_r_union - dot;
@@ -186,7 +186,7 @@ class dice_expanded_distances_t : public distances_t<value_t> {
                                       config_->a_nrows,
                                       search_coo_rows.data(),
                                       config_->a_nnz,
-                                      raft::resource::get_cuda_stream(config_->handle));
+                                      raft::resource::get_cuda_stream(config_->handle).get());
 
     compute_bin_distance(out_dists,
                          search_coo_rows.data(),
@@ -197,7 +197,7 @@ class dice_expanded_distances_t : public distances_t<value_t> {
                          config_->b_nnz,
                          config_->a_nrows,
                          config_->b_nrows,
-                         raft::resource::get_cuda_stream(config_->handle),
+                         raft::resource::get_cuda_stream(config_->handle).get(),
                          [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
                            value_t q_r_union = q_norm + r_norm;
                            value_t dice      = (2 * dot) / q_r_union;

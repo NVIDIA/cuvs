@@ -93,7 +93,7 @@ class ProductQuantizationTest : public ::testing::TestWithParam<ProductQuantizat
  public:
   ProductQuantizationTest()
     : params_(::testing::TestWithParam<ProductQuantizationInputs<T>>::GetParam()),
-      stream(raft::resource::get_cuda_stream(handle)),
+      stream(raft::resource::get_cuda_stream(handle).get()),
       dataset_(raft::make_device_matrix<T, int64_t, raft::row_major>(
         handle, params_.n_samples, params_.n_features)),
       dataset_host_(
@@ -329,7 +329,7 @@ TEST(ProductQuantizationTestF, MakePqDatasetFromHost)
 
   EXPECT_EQ(pq.n_rows(), n_rows);
   EXPECT_EQ(pq.dim(), dim);
-  EXPECT_NE(pq.data.data_handle(), nullptr);
+  EXPECT_NE(pq.data_const_view().data_handle(), nullptr);
 }
 
 TEST(ProductQuantizationTestF, MakePqDatasetFromPaddedView)
@@ -351,9 +351,8 @@ TEST(ProductQuantizationTestF, MakePqDatasetFromPaddedView)
              host_rows.data_handle(),
              host_rows.size(),
              raft::resource::get_cuda_stream(handle));
-  cuvs::neighbors::device_padded_dataset_view<float, int64_t> padded(
-    raft::make_device_matrix_view<const float, int64_t>(device_rows.data_handle(), n_rows, stride),
-    dim);
+  auto padded = raft::make_device_strided_matrix_view<const float, int64_t, raft::row_major>(
+    device_rows.data_handle(), n_rows, dim, stride);
 
   cuvs::neighbors::pq_params params{
     .pq_bits = 4, .pq_dim = 4, .vq_n_centers = 1, .kmeans_n_iters = 2};
@@ -362,7 +361,7 @@ TEST(ProductQuantizationTestF, MakePqDatasetFromPaddedView)
 
   EXPECT_EQ(pq.n_rows(), n_rows);
   EXPECT_EQ(pq.dim(), dim);
-  EXPECT_NE(pq.data.data_handle(), nullptr);
+  EXPECT_NE(pq.data_const_view().data_handle(), nullptr);
 }
 
 // Define test cases with different parameters
