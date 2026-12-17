@@ -152,6 +152,9 @@ def predict(Params params, dataset, centroids, labels, soar_labels=None,
     soar_labels_ai = wrap_array(soar_labels)
     _check_input_array(soar_labels_ai, [labels_ai.dtype],
                        exp_rows=dataset_ai.shape[0])
+    _, read_only = soar_labels_ai.ai_["data"]
+    if read_only:
+        raise ValueError("soar_labels must be writable")
 
     cdef cydlpack.DLManagedTensor* dataset_dlpack = \
         cydlpack.dlpack_c(dataset_ai)
