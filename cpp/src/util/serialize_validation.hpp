@@ -103,4 +103,16 @@ inline bool is_valid_list_layout(cuvs::neighbors::ivf_pq::list_layout l)
   }
 }
 
+inline bool is_valid_pq_encode_backend(cuvs::neighbors::ivf_pq::pq_encode_backend b)
+{
+  using cuvs::neighbors::ivf_pq::pq_encode_backend;
+  switch (b) {
+    case pq_encode_backend::BASELINE:
+    case pq_encode_backend::SIMT:
+    case pq_encode_backend::TENSOR:
+    case pq_encode_backend::TENSOR3: return true;
+    default: return false;
+  }
+}
+
 }  // namespace cuvs::util
