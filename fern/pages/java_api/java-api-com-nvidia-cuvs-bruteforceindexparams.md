@@ -22,7 +22,21 @@ public int getNumWriterThreads()
 
 Gets the number of threads used to build the index.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:27`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:39`_
+
+### getMetric
+
+```java
+public CuvsDistanceType getMetric()
+```
+
+Gets the distance metric the index is built with.
+
+**Returns**
+
+the distance metric
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:49`_
 
 ### withNumWriterThreads
 
@@ -42,7 +56,41 @@ Sets the number of writer threads to use for indexing.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:44`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:78`_
+
+### withMetric
+
+```java
+public Builder withMetric(CuvsDistanceType metric)
+```
+
+Sets the distance metric to build the index with. The default is `CuvsDistanceType#L2Expanded`.
+
+The supported metrics are `CuvsDistanceType#L2Expanded`, `CuvsDistanceType#InnerProduct` and `CuvsDistanceType#CosineExpanded`.
+
+The index keeps its metric when it is serialized, and searches return distances in that
+metric: smaller is closer for `CuvsDistanceType#L2Expanded` and `CuvsDistanceType#CosineExpanded`, larger is closer for `CuvsDistanceType#InnerProduct`.
+
+Cosine distance is undefined for a zero vector, so `CuvsDistanceType#CosineExpanded` does not support zero vectors in the dataset or the
+queries; results involving them are unspecified.
+
+**Parameters**
+
+| Name | Description |
+| --- | --- |
+| `metric` | the distance metric |
+
+**Returns**
+
+an instance of Builder
+
+**Throws**
+
+| Type | Description |
+| --- | --- |
+| `IllegalArgumentException` | if `metric` is not one of the supported metrics |
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:104`_
 
 ### build
 
@@ -56,6 +104,6 @@ Builds an instance of `BruteForceIndexParams`.
 
 an instance of `BruteForceIndexParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:54`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:119`_
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:12`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:18`_
