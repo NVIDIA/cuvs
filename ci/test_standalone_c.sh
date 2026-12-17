@@ -46,7 +46,19 @@ rapids-logger "Installing CUDA toolkit"
 CTK_PACKAGE_SUFFIX="$(echo "${RAPIDS_CUDA_VERSION}" | cut -d. -f1,2 | tr '.' '-')"
 CUDA_MAJOR_MINOR="$(echo "${RAPIDS_CUDA_VERSION}" | cut -d. -f1,2)"
 if command -v dnf >/dev/null; then
+  rocky_repos=()
+  if [[ -f /etc/rocky-release ]]; then
+    # Use Rocky's official server for this install after intermittent repomd.xml errors.
+    # DNF expands $releasever and $basearch for the runner.
+    for repo in BaseOS AppStream extras; do
+      rocky_repos+=(
+        "--setopt=${repo,,}.mirrorlist="
+        "--setopt=${repo,,}.baseurl=https://dl.rockylinux.org/pub/rocky/\$releasever/${repo}/\$basearch/os/"
+      )
+    done
+  fi
   dnf install \
+    "${rocky_repos[@]}" \
     -y \
     --setopt=install_weak_deps=False \
     "cuda-nvrtc-${CTK_PACKAGE_SUFFIX}" \
