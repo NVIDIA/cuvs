@@ -9,7 +9,7 @@
 
 namespace cuvs::distance {
 
-#define CUVS_INSTANTIATE_KDE(T)                                                                   \
+#define CUVS_INST_KDE(T)                                                                          \
   void kde(raft::resources const& handle,                                                         \
            raft::device_matrix_view<const T, std::int64_t, raft::layout_c_contiguous> query,      \
            raft::device_matrix_view<const T, std::int64_t, raft::layout_c_contiguous> train,      \
@@ -25,9 +25,9 @@ namespace cuvs::distance {
       handle, query, train, weights, output, bandwidth, sum_weights, kernel, metric, metric_arg); \
   }
 
-CUVS_INSTANTIATE_KDE(float)
-CUVS_INSTANTIATE_KDE(double)
+CUVS_INST_KDE(float)
+CUVS_INST_KDE(double)
 
-#undef CUVS_INSTANTIATE_KDE
+#undef CUVS_INST_KDE
 
 }  // namespace cuvs::distance
