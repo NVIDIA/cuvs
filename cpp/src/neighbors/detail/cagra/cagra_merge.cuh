@@ -214,7 +214,7 @@ auto concatenate_datasets(raft::resources const& handle,
 /** Build a fresh CAGRA graph over a caller-populated, already-concatenated merged dataset. The
  *  caller owns `merged_dataset`; this only merges the graph and rebinds a view of it, mirroring
  *  the `extend()` contract. */
-template <class T, class IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <class T, class IdxT, cuvs::dataset_like DatasetViewT>
 cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT> merge_rebuild(
   raft::resources const& handle,
   const cagra::index_params& params,
@@ -432,7 +432,7 @@ auto preflight_fastener(
  *  dataset (Fastener never applies a row filter, so `merged_dataset` always holds the full,
  *  unfiltered concatenation of every input in `indices` order). The caller owns `merged_dataset`;
  *  this only merges the graph and rebinds a view of it. */
-template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <typename T, typename IdxT, cuvs::dataset_like DatasetViewT>
 auto merge_fastener(raft::resources const& handle,
                     cagra::index_params const& params,
                     cagra::merge_params const& merge_params,

@@ -767,7 +767,7 @@ struct udf_filter : public base_filter {
 /** @brief Concatenate `datasets` (in order) into a freshly allocated owning device dataset,
  * optionally retaining only the rows selected by `row_filter`. The `OutputDatasetT` template
  * parameter controls the layout of the result (default: `device_padded_dataset`, CAGRA-padded).
- * Pass `device_standard_dataset` to produce a standard (contiguous row-major) output. The input
+ * Pass `device_contiguous_dataset` to produce a standard (contiguous row-major) output. The input
  * view type and the chosen output type must share the same row stride. Convenience helper, for
  * example for the CAGRA `merge()` workflow.
  *
@@ -780,8 +780,8 @@ struct udf_filter : public base_filter {
  *         with the layout determined by `OutputDatasetT`.
  */
 template <typename T,
-          typename OutputDatasetT = cuvs::neighbors::device_padded_dataset<T, int64_t>,
-          cuvs::neighbors::ann_dataset_view DatasetViewT>
+          typename OutputDatasetT = cuvs::device_padded_dataset<T, int64_t>,
+          cuvs::dataset_like DatasetViewT>
 auto concatenate_datasets(raft::resources const& res,
                           std::vector<DatasetViewT> const& datasets,
                           cuvs::neighbors::filtering::base_filter const& row_filter =

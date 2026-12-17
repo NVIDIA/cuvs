@@ -958,12 +958,12 @@ void _merge(cuvsResources_t res,
       convert_opaque_indices_to_concrete_types<T, cuvs::device_padded_dataset_view<T, int64_t>>(
         indices, num_indices);
     merge_indices_for_layout<T, cuvs::device_padded_dataset_view<T, int64_t>>(
-      res_ptr, params_cpp, index_ptrs, filter, merge_params, merged_dataset, output_index);
+      res_ptr, params_cpp, index_ptrs, merge_params, merged_dataset, output_index);
   } else {
     auto index_ptrs =
       convert_opaque_indices_to_concrete_types<T, cuvs::device_contiguous_dataset_view<T, int64_t>>(
         indices, num_indices);
-    merge_indices_for_layout<T, cuvs::device_standard_dataset_view<T, int64_t>>(
+    merge_indices_for_layout<T, cuvs::device_contiguous_dataset_view<T, int64_t>>(
       res_ptr, params_cpp, index_ptrs, merge_params, merged_dataset, output_index);
   }
 }
@@ -993,7 +993,7 @@ static auto validate_datasets_for_concat(cuvsDataset_t* datasets,
 
 /** Bind a freshly built owning dataset to a new `cuvsDataset_t` handle. `layout` must match the
  *  concrete type of `OwnerT` (PADDED for `device_padded_dataset`, STANDARD for
- *  `device_standard_dataset`). */
+ *  `device_contiguous_dataset`). */
 template <typename OwnerT>
 static void bind_concatenated_dataset(
   std::unique_ptr<OwnerT> owner,
@@ -1118,7 +1118,7 @@ static void get_dataset_handle_from_index(cuvsCagraIndex_t index, cuvsDataset_t*
     *dataset_out     = out;
   } else {
     using IndexT = cuvs::neighbors::cagra::device_standard_index<T, uint32_t>;
-    using ViewT  = cuvs::device_standard_dataset_view<T, int64_t>;
+    using ViewT  = cuvs::device_contiguous_dataset_view<T, int64_t>;
     auto* idx        = reinterpret_cast<IndexT*>(box->index_ptr);
     auto* view_copy  = new ViewT(idx->dataset());
     auto* out        = new cuvsDataset{};
@@ -1337,16 +1337,20 @@ extern "C" cuvsError_t cuvsCagraIndexGetDatasetHandle(cuvsCagraIndex_t index,
                                                       cuvsDataset_t* dataset_out)
 {
   return cuvs::core::translate_exceptions([=] {
-    if (index->dtype.code == kDLFloat && index->dtype.bits == 32) {
-      get_graph_view<float, uint32_t>(index, graph);
-    } else if (index->dtype.code == kDLFloat && index->dtype.bits == 16) {
-      get_graph_view<half, uint32_t>(index, graph);
-    } else if (index->dtype.code == kDLInt && index->dtype.bits == 8) {
-      get_graph_view<int8_t, uint32_t>(index, graph);
-    } else if (index->dtype.code == kDLUInt && index->dtype.bits == 8) {
-      get_graph_view<uint8_t, uint32_t>(index, graph);
+    RAFT_EXPECTS(index != nullptr && index->addr != 0,
+                 "cuvsCagraIndexGetDatasetHandle: index must be built (non-null)");
+    RAFT_EXPECTS(dataset_out != nullptr, "dataset_out must not be null");
+    auto dtype = index->dtype;
+    if (dtype.code == kDLFloat && dtype.bits == 32) {
+      get_dataset_handle_from_index<float>(index, dataset_out);
+    } else if (dtype.code == kDLFloat && dtype.bits == 16) {
+      get_dataset_handle_from_index<half>(index, dataset_out);
+    } else if (dtype.code == kDLInt && dtype.bits == 8) {
+      get_dataset_handle_from_index<int8_t>(index, dataset_out);
+    } else if (dtype.code == kDLUInt && dtype.bits == 8) {
+      get_dataset_handle_from_index<uint8_t>(index, dataset_out);
     } else {
-      RAFT_FAIL("Unsupported index dtype: %d and bits: %d", index->dtype.code, index->dtype.bits);
+      RAFT_FAIL("Unsupported index data type: code=%d, bits=%d", dtype.code, dtype.bits);
     }
   });
 }

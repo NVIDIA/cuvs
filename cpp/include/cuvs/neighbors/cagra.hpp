@@ -3570,56 +3570,56 @@ struct merge_params {
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<float, uint32_t>*>& indices,
-           cuvs::neighbors::device_padded_dataset_view<float, int64_t> merged_dataset,
+           cuvs::device_padded_dataset_view<float, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<float, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<float, uint32_t>*>& indices,
-           cuvs::neighbors::device_standard_dataset_view<float, int64_t> merged_dataset,
+           cuvs::device_contiguous_dataset_view<float, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<float, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<half, uint32_t>*>& indices,
-           cuvs::neighbors::device_padded_dataset_view<half, int64_t> merged_dataset,
+           cuvs::device_padded_dataset_view<half, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<half, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<half, uint32_t>*>& indices,
-           cuvs::neighbors::device_standard_dataset_view<half, int64_t> merged_dataset,
+           cuvs::device_contiguous_dataset_view<half, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<half, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>*>& indices,
-           cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> merged_dataset,
+           cuvs::device_padded_dataset_view<int8_t, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>*>& indices,
-           cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> merged_dataset,
+           cuvs::device_contiguous_dataset_view<int8_t, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>*>& indices,
-           cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> merged_dataset,
+           cuvs::device_padded_dataset_view<uint8_t, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>*>& indices,
-           cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> merged_dataset,
+           cuvs::device_contiguous_dataset_view<uint8_t, int64_t> merged_dataset,
            const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>;
 

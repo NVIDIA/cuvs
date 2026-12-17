@@ -15,7 +15,7 @@ using index_t                     = @index_type@;
 using inst_device_padded_view_t   = cuvs::device_padded_dataset_view<data_t, int64_t>;
 using inst_device_padded_t        = cuvs::device_padded_dataset<data_t, int64_t>;
 using inst_device_standard_view_t = cuvs::device_contiguous_dataset_view<data_t, int64_t>;
-using inst_device_standard_t      = cuvs::device_standard_dataset<data_t, int64_t>;
+using inst_device_standard_t      = cuvs::device_contiguous_dataset<data_t, int64_t>;
 
 }  // namespace
 

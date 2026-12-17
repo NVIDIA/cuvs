@@ -686,10 +686,10 @@ namespace cuvs::neighbors {
 /** @brief Concatenate `datasets` (in order) into a freshly allocated owning device dataset,
  * optionally retaining only the rows selected by `row_filter`. `OutputDatasetT` controls the
  * layout of the result; it defaults to `device_padded_dataset` (CAGRA-padded). Pass
- * `device_standard_dataset` to produce a standard (contiguous) output. The input view type and
+ * `device_contiguous_dataset` to produce a standard (contiguous) output. The input view type and
  * the output dataset type must share the same row stride. Convenience helper for the CAGRA
  * `merge()` workflow. */
-template <typename T, typename OutputDatasetT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <typename T, typename OutputDatasetT, cuvs::dataset_like DatasetViewT>
 auto concatenate_datasets(raft::resources const& handle,
                           std::vector<DatasetViewT> const& datasets,
                           cuvs::neighbors::filtering::base_filter const& row_filter)
