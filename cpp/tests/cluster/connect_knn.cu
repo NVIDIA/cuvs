@@ -261,8 +261,7 @@ TEST(BuildLinkage, ConnectsComponentsThatHalveEachPass)
     mst_weight.data_handle(),
     raft::make_device_coordinate_structure_view(
       mst_src.data_handle(), mst_dst.data_handle(), m, m, static_cast<size_t>(n_edges)));
-  cuvs::cluster::agglomerative::helpers::linkage_graph_params::mutual_reachability_params params{
-    2};
+  cuvs::cluster::agglomerative::helpers::linkage_graph_params::mutual_reachability_params params{2};
 
   auto build = [&](auto X) {
     cuvs::cluster::agglomerative::helpers::build_linkage(
