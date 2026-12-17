@@ -63,6 +63,41 @@ Memory layout of the IVF-PQ list data.
 
 _Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:56`_
 
+## IvfAssignment
+
+```rust
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct IvfAssignment {
+    /* private fields */
+}
+```
+
+Approximate nearest-center assignment through an IVF-Flat index over the cluster centers.
+
+Each vector is scored against the centers of its `n_probes` nearest groups of centers only,
+instead of against all of them.
+
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:86`_
+
+## Assignment
+
+```rust
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Assignment {
+    /* variants omitted */
+}
+```
+
+How vectors are assigned to the clusters in `build`, `extend` and `transform`. The default
+(no setting) scans all the cluster centers.
+
+The approximate strategies need a dimension divisible by 4 and the L2, L2 (sqrt) or cosine
+metric (the build fails otherwise), and only pay off with many clusters; with few clusters the
+exhaustive scan is faster. A vector can land in a cluster that is not its nearest.
+
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:111`_
+
 ## LutDType
 
 ```rust
@@ -75,7 +110,7 @@ pub enum LutDType {
 
 Lookup-table dtype used during IVF-PQ search.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:84`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:119`_
 
 ## InternalDistanceDType
 
@@ -89,7 +124,7 @@ pub enum InternalDistanceDType {
 
 Accumulator dtype used for internal IVF-PQ distance computation.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:106`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:141`_
 
 ## IvfPqError
 
@@ -103,4 +138,4 @@ pub enum IvfPqError {
 
 Error type for IVF-PQ operations.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:125`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:160`_

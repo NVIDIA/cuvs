@@ -1,21 +1,22 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuvs/neighbors/ivf_pq.h>
 
-void run_ivf_pq(int64_t n_rows,
-                int64_t n_queries,
-                int64_t n_dim,
-                uint32_t n_neighbors,
-                float* index_data,
-                float* query_data,
-                float* distances_data,
-                int64_t* neighbors_data,
-                cuvsDistanceType metric,
-                size_t n_probes,
-                size_t n_lists)
+cuvsError_t run_ivf_pq(int64_t n_rows,
+                       int64_t n_queries,
+                       int64_t n_dim,
+                       uint32_t n_neighbors,
+                       float* index_data,
+                       float* query_data,
+                       float* distances_data,
+                       int64_t* neighbors_data,
+                       cuvsDistanceType metric,
+                       size_t n_probes,
+                       size_t n_lists,
+                       bool approximate_assignment)
 {
   // create cuvsResources_t
   cuvsResources_t res;
@@ -42,7 +43,14 @@ void run_ivf_pq(int64_t n_rows,
   cuvsIvfPqIndexParamsCreate(&build_params);
   build_params->metric  = metric;
   build_params->n_lists = n_lists;
-  cuvsIvfPqBuild(res, build_params, &dataset_tensor, index);
+  if (approximate_assignment) { build_params->assignment_kind = CUVS_IVF_PQ_ASSIGNMENT_IVF; }
+  cuvsError_t status = cuvsIvfPqBuild(res, build_params, &dataset_tensor, index);
+  if (status != CUVS_SUCCESS) {
+    cuvsIvfPqIndexParamsDestroy(build_params);
+    cuvsIvfPqIndexDestroy(index);
+    cuvsResourcesDestroy(res);
+    return status;
+  }
 
   // create queries DLTensor
   DLManagedTensor queries_tensor;
@@ -84,11 +92,13 @@ void run_ivf_pq(int64_t n_rows,
   cuvsIvfPqSearchParams_t search_params;
   cuvsIvfPqSearchParamsCreate(&search_params);
   search_params->n_probes = n_probes;
-  cuvsIvfPqSearch(res, search_params, index, &queries_tensor, &neighbors_tensor, &distances_tensor);
+  status =
+    cuvsIvfPqSearch(res, search_params, index, &queries_tensor, &neighbors_tensor, &distances_tensor);
 
   // de-allocate index and res
   cuvsIvfPqSearchParamsDestroy(search_params);
   cuvsIvfPqIndexParamsDestroy(build_params);
   cuvsIvfPqIndexDestroy(index);
   cuvsResourcesDestroy(res);
+  return status;
 }

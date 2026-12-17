@@ -15,7 +15,7 @@ use bon::bon;
 use crate::distance::DistanceType;
 use crate::error::check_cuvs;
 
-use super::{CodebookGen, InternalDistanceDType, IvfPqError, ListLayout, LutDType};
+use super::{Assignment, CodebookGen, InternalDistanceDType, IvfPqError, ListLayout, LutDType};
 
 /// Parameters for building an IVF-PQ index.
 pub struct IndexParams {
@@ -38,6 +38,7 @@ impl IndexParams {
         force_random_rotation: Option<bool>,
         max_train_points_per_pq_code: Option<u32>,
         add_data_on_build: Option<bool>,
+        assignment: Option<Assignment>,
     ) -> Result<Self, IvfPqError> {
         if let Some(0) = n_lists {
             return Err(IvfPqError::Validation("n_lists must be > 0".into()));
@@ -101,6 +102,16 @@ impl IndexParams {
             }
             if let Some(v) = add_data_on_build {
                 (*params.handle).add_data_on_build = v;
+            }
+            match assignment {
+                None => {}
+                Some(Assignment::Ivf(a)) => {
+                    (*params.handle).assignment_kind =
+                        ffi::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_IVF;
+                    (*params.handle).assignment_n_lists = a.n_lists;
+                    (*params.handle).assignment_n_probes = a.n_probes;
+                    (*params.handle).assignment_kmeans_n_iters = a.kmeans_n_iters;
+                }
             }
         }
         Ok(params)
@@ -201,6 +212,7 @@ impl Drop for SearchParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::neighbors::ivf_pq::IvfAssignment;
 
     #[test]
     fn index_params_with_values() {
@@ -208,6 +220,30 @@ mod tests {
         unsafe {
             assert_eq!((*params.handle).n_lists, 128);
             assert!(!(*params.handle).add_data_on_build);
+        }
+    }
+
+    #[test]
+    fn index_params_assignment() {
+        let params = IndexParams::builder().build().unwrap();
+        unsafe {
+            assert_eq!(
+                (*params.handle).assignment_kind,
+                ffi::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE
+            );
+        }
+        let params = IndexParams::builder()
+            .assignment(Assignment::Ivf(IvfAssignment { n_probes: 8, ..Default::default() }))
+            .build()
+            .unwrap();
+        unsafe {
+            assert_eq!(
+                (*params.handle).assignment_kind,
+                ffi::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_IVF
+            );
+            assert_eq!((*params.handle).assignment_n_lists, 0);
+            assert_eq!((*params.handle).assignment_n_probes, 8);
+            assert_eq!((*params.handle).assignment_kmeans_n_iters, 20);
         }
     }
 

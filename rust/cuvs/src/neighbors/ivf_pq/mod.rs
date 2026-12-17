@@ -78,6 +78,41 @@ impl From<ffi::cuvsIvfPqListLayout> for ListLayout {
     }
 }
 
+/// Approximate nearest-center assignment through an IVF-Flat index over the cluster centers.
+///
+/// Each vector is scored against the centers of its `n_probes` nearest groups of centers only,
+/// instead of against all of them.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct IvfAssignment {
+    /// The number of groups the cluster centers are split into. 0 selects the square root of the
+    /// number of clusters.
+    pub n_lists: u32,
+    /// The number of groups probed per vector. More probes are more accurate and slower. 0 selects
+    /// 16 (or `n_lists` if it is smaller).
+    pub n_probes: u32,
+    /// The number of k-means iterations that split the cluster centers into groups.
+    pub kmeans_n_iters: u32,
+}
+
+impl Default for IvfAssignment {
+    fn default() -> Self {
+        Self { n_lists: 0, n_probes: 0, kmeans_n_iters: 20 }
+    }
+}
+
+/// How vectors are assigned to the clusters in `build`, `extend` and `transform`. The default
+/// (no setting) scans all the cluster centers.
+///
+/// The approximate strategies need a dimension divisible by 4 and the L2, L2 (sqrt) or cosine
+/// metric (the build fails otherwise), and only pay off with many clusters; with few clusters the
+/// exhaustive scan is faster. A vector can land in a cluster that is not its nearest.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Assignment {
+    /// Approximate assignment through an IVF-Flat index over the cluster centers.
+    Ivf(IvfAssignment),
+}
+
 /// Lookup-table dtype used during IVF-PQ search.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 #[non_exhaustive]
