@@ -61,6 +61,8 @@ reduction
 #include <utility>
 #endif
 
+#include <raft/util/cuda_dev_essentials.cuh>
+
 #include <cutlass/aligned_buffer.h>
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
@@ -281,9 +283,6 @@ class EpilogueWithBroadcastCustom : public EpilogueBase<Shape_,
 
   /// Used for the broadcast
   struct BroadcastDetail {
-    /// Number of threads per warp
-    static int const kWarpSize = 32;
-
     static int const kElementsPerAccess = ThreadMap::kElementsPerAccess;
 
     /// Number of distinct scalar column indices handled by each thread
@@ -295,7 +294,7 @@ class EpilogueWithBroadcastCustom : public EpilogueBase<Shape_,
       ThreadMap::Iterations::kCount / ThreadMap::Iterations::kColumn;
 
     /// Number of threads per threadblock
-    static int const kThreadCount = kWarpSize * WarpCount::kCount;
+    static int const kThreadCount = raft::WarpSize * WarpCount::kCount;
 
     /// Number of distinct threads per row of output tile
     static int const kThreadsPerRow = (Shape::kN / kColumnsPerThread);

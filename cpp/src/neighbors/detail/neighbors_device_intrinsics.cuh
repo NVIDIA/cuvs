@@ -16,9 +16,6 @@
 
 namespace cuvs::neighbors::detail::device {
 
-// warpSize for compile time calculation
-constexpr unsigned warp_size = 32;
-
 // using LOAD_256BIT_T = ulonglong4;
 using LOAD_128BIT_T = uint4;
 using LOAD_64BIT_T  = uint64_t;

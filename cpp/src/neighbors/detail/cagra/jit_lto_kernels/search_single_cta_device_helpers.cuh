@@ -13,9 +13,10 @@
 #include "../utils.hpp"
 
 #include <raft/core/detail/macros.hpp>
-#include <raft/util/warp_primitives.cuh>
-
+#include <raft/util/cuda_dev_essentials.cuh>
+#include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
+#include <raft/util/warp_primitives.cuh>
 
 #include <cassert>
 #include <cstdint>
@@ -103,13 +104,12 @@ RAFT_DEVICE_INLINE_FUNCTION void pickup_next_parents(std::uint32_t* const termin
 {
   constexpr INDEX_T index_msb_1_mask = utils::gen_index_msb_1_mask<INDEX_T>::value;
 
-  for (std::uint32_t i = threadIdx.x; i < search_width; i += 32) {
+  for (std::uint32_t i = threadIdx.x; i < search_width; i += raft::WarpSize) {
     next_parent_indices[i] = utils::get_max_value<INDEX_T>();
   }
-  std::uint32_t itopk_max = internal_topk_size;
-  if (itopk_max % 32) { itopk_max += 32 - (itopk_max % 32); }
+  const auto itopk_max = raft::round_up_safe<std::uint32_t>(internal_topk_size, raft::WarpSize);
   std::uint32_t num_new_parents = 0;
-  for (std::uint32_t j = threadIdx.x; j < itopk_max; j += 32) {
+  for (std::uint32_t j = threadIdx.x; j < itopk_max; j += raft::WarpSize) {
     std::uint32_t jj = j;
     if (TOPK_BY_BITONIC_SORT) { jj = device::swizzling(j); }
     INDEX_T index;
@@ -120,7 +120,7 @@ RAFT_DEVICE_INLINE_FUNCTION void pickup_next_parents(std::uint32_t* const termin
         new_parent = 1;
       }
     }
-    const std::uint32_t ballot_mask = __ballot_sync(0xffffffff, new_parent);
+    const std::uint32_t ballot_mask = __ballot_sync(raft::warp_full_mask(), new_parent);
     if (new_parent) {
       const auto i = __popc(ballot_mask & ((1 << threadIdx.x) - 1)) + num_new_parents;
       if (i < search_width) {
@@ -173,8 +173,8 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
       }
     }
   } else {
-    assert(blockDim.x >= 64);
-    // Use two warps (64 threads)
+    assert(blockDim.x >= 2 * raft::WarpSize);
+    // Use two warps
     constexpr unsigned max_candidates_per_warp = (MAX_CANDIDATES + 1) / 2;
     static_assert(max_candidates_per_warp <= 128);
     constexpr unsigned N = (max_candidates_per_warp + (raft::warp_size() - 1)) / raft::warp_size();
@@ -345,8 +345,8 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
     }
   } else {
     static_assert(MAX_ITOPK == 512);
-    assert(blockDim.x >= 64);
-    // Use two warps (64 threads) or more
+    assert(blockDim.x >= 2 * raft::WarpSize);
+    // Use two warps or more
     constexpr unsigned max_itopk_per_warp = (MAX_ITOPK + 1) / 2;
     constexpr unsigned N = (max_itopk_per_warp + (raft::warp_size() - 1)) / raft::warp_size();
     float key[N];
@@ -560,7 +560,7 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
   static_assert(std::is_same_v<IdxT, uint32_t>);
   assert(max_itopk <= 512);
   assert(max_candidates <= 256);
-  assert(!MULTI_WARPS || blockDim.x >= 64);
+  assert(!MULTI_WARPS || blockDim.x >= 2 * raft::WarpSize);
 
   // use a non-template wrapper function to avoid pre-inlining the topk_by_bitonic_sort_and_full
   // function (vs post-inlining, this impacts register pressure)
@@ -620,22 +620,20 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
   }
 }
 
-// This function move the invalid index element to the end of the itopk list.
-// Require : array_length % 32 == 0 && The invalid entry is only one.
+// Move the single invalid entry to the end of a warp-aligned itopk list.
 template <class IdxT>
 RAFT_DEVICE_INLINE_FUNCTION void move_invalid_to_end_of_list(IdxT* const index_array,
                                                              float* const distance_array,
                                                              const std::uint32_t array_length)
 {
-  constexpr std::uint32_t warp_size     = 32;
   constexpr std::uint32_t invalid_index = utils::get_max_value<IdxT>();
-  const std::uint32_t lane_id           = threadIdx.x % warp_size;
+  const std::uint32_t lane_id           = threadIdx.x % raft::WarpSize;
 
-  if (threadIdx.x >= warp_size) { return; }
+  if (threadIdx.x >= raft::WarpSize) { return; }
 
   bool found_invalid = false;
-  if (array_length % warp_size == 0) {
-    for (std::uint32_t i = lane_id; i < array_length; i += warp_size) {
+  if (array_length % raft::WarpSize == 0) {
+    for (std::uint32_t i = lane_id; i < array_length; i += raft::WarpSize) {
       const auto index    = index_array[i];
       const auto distance = distance_array[i];
 
@@ -647,7 +645,7 @@ RAFT_DEVICE_INLINE_FUNCTION void move_invalid_to_end_of_list(IdxT* const index_a
         const auto I_found_invalid = (index == invalid_index);
         const auto who_has_invalid = raft::ballot(I_found_invalid);
         // if a value that is loaded by a smaller lane id thread, shift the array
-        if (who_has_invalid << (warp_size - lane_id)) {
+        if (who_has_invalid << (raft::WarpSize - lane_id)) {
           index_array[i - 1]    = index;
           distance_array[i - 1] = distance;
         }
