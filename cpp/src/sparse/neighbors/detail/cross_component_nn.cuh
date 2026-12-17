@@ -938,6 +938,9 @@ void cross_component_nn(
   raft::copy(h_colors.data(), colors.data(), n_rows, stream);
   raft::resource::sync_stream(handle, stream);
   value_idx n_components = *std::max_element(h_colors.begin(), h_colors.end()) + 1;
+  RAFT_EXPECTS(n_components > 1,
+               "cross_component_nn needs at least two components to connect, got %d.",
+               static_cast<int>(n_components));
 
   // Entries of the 1-nn: the row, its nearest neighbor in another component and their distance.
   std::vector<value_idx> entry_rows;
