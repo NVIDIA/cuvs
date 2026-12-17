@@ -46,6 +46,31 @@ enum class list_layout {
 | `FLAT` | `0` |
 | `INTERLEAVED` | `1` |
 
+<a id="neighbors-ivf-pq-pq-encode-backend"></a>
+### neighbors::ivf_pq::pq_encode_backend
+
+The kernel that PQ-encodes the rotated residuals in `ivf_pq::transform`.
+
+The alternatives to `BASELINE` need a PER_SUBSPACE codebook with `pq_bits == 8` and a GPU of compute capability 8.0 or newer. `SIMT` also needs `pq_len` in [1, 32]; `TENSOR` and `TENSOR3` need `pq_len` to be one of 8, 16, 24 or 32.
+
+```cpp
+enum class pq_encode_backend {
+  BASELINE = 0,
+  SIMT = 1,
+  TENSOR = 2,
+  TENSOR3 = 3
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `BASELINE` | `0` |
+| `SIMT` | `1` |
+| `TENSOR` | `2` |
+| `TENSOR3` | `3` |
+
 <a id="neighbors-ivf-pq-index-params-from-dataset"></a>
 ### neighbors::ivf_pq::index_params::from_dataset
 
@@ -415,6 +440,19 @@ list_layout codes_layout() const noexcept override;
 **Returns**
 
 [`list_layout`](/api-reference/cpp-api-neighbors-ivf-pq#neighbors-ivf-pq-list-layout)
+
+<a id="neighbors-ivf-pq-index-encode-backend"></a>
+### neighbors::ivf_pq::index::encode_backend
+
+The kernel that `transform` uses to PQ-encode the vectors (`index_params::encode_backend`).
+
+```cpp
+pq_encode_backend encode_backend() const noexcept;
+```
+
+**Returns**
+
+[`pq_encode_backend`](/api-reference/cpp-api-neighbors-ivf-pq#neighbors-ivf-pq-pq-encode-backend)
 
 <a id="neighbors-ivf-pq-index-n-lists"></a>
 ### neighbors::ivf_pq::index::n_lists
