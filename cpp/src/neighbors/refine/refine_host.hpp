@@ -399,8 +399,12 @@ template <typename DC, typename IdxT, typename DataT, typename DistanceT, typena
           distance = std::numeric_limits<DistanceT>::max();
         } else {
           const DataT* row = dataset.data_handle() + dim * id;
-          for (size_t k = 0; k < dim; k++) {
-            distance += DC::template eval<DistanceT>(query[k], row[k]);
+          if constexpr (std::is_same_v<DC, distance_comp_cosine>) {
+            distance = cosine_distance<DistanceT, DataT>(query, row, dim);
+          } else {
+            for (size_t k = 0; k < dim; k++) {
+              distance += DC::template eval<DistanceT>(query[k], row[k]);
+            }
           }
         }
         refined_pairs[i][j] = std::make_tuple(distance, id);
@@ -490,12 +494,9 @@ struct distance_comp_inner {
   }
 };
 
+// The cosine distance is not a sum of per-element terms, so there is no `eval`; use
+// `cosine_distance` instead.
 struct distance_comp_cosine {
-  template <typename DistanceT>
-  static inline auto eval(const DistanceT&, const DistanceT&) -> DistanceT
-  {
-    return DistanceT{0};
-  }
   template <typename DistanceT>
   static inline auto postprocess(const DistanceT& a) -> DistanceT
   {
