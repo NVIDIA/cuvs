@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dlpack/dlpack.h>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -20,6 +21,7 @@
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
+#include <raft/util/cudart_utils.hpp>
 
 #include "../core/exceptions.hpp"
 #include "../core/interop.hpp"
@@ -145,122 +147,59 @@ static void with_index_by_layout(sg_cagra_c_api_index_box* box,
 template <typename T>
 static void destroy_typed_addr(void* ptr);
 
-template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
-static void merge_indices_for_layout(
-  raft::resources* res_ptr,
-  cuvs::neighbors::cagra::index_params const& params_cpp,
-  std::vector<cuvs::neighbors::cagra::index<T, uint32_t, DatasetViewT>*>& index_ptrs,
-  cuvsFilter filter,
-  cuvs::neighbors::cagra::merge_params const& merge_params,
-  cuvsDataset_t merged_dataset,
-  cuvsCagraIndex_t output_index)
+template <typename OwnerT, typename ViewT, typename Fn>
+static void with_dataset_view(cuvsDataset_t dataset, Fn&& fn);
+
+/** Build a `cuvsFilter` into the matching `cuvs::neighbors::filtering` object and invoke `fn` with
+ *  it. `merged_row_count` is only used to size the bitset view for `BITSET`. */
+template <typename Fn>
+static void with_row_filter(cuvsFilter filter, int64_t merged_row_count, Fn&& fn)
 {
-  RAFT_EXPECTS(merged_dataset != nullptr, "cuvsCagraMerge: null merged dataset handle");
-  RAFT_EXPECTS(merged_dataset->addr == 0,
-               "cuvsCagraMerge: merged dataset handle must be empty");
-
-  constexpr auto output_layout =
-    cuvs::neighbors::is_padded_dataset_view_v<DatasetViewT> ? CUVS_DATASET_LAYOUT_PADDED
-                                                            : CUVS_DATASET_LAYOUT_STANDARD;
-
-  int64_t merged_row_count = 0;
-  for (auto* idx_ptr : index_ptrs) {
-    merged_row_count += static_cast<int64_t>(idx_ptr->size());
-  }
-
-  auto merge_into_dataset = [&](auto const& row_filter) {
-    auto const final_row_count =
-      cuvs::neighbors::cagra::detail::merged_dataset_size<T, uint32_t, DatasetViewT>(
-        *res_ptr, index_ptrs, row_filter);
-    auto const dim = static_cast<uint32_t>(index_ptrs.front()->dim());
-
-    try {
-      using owner_t = cuvs::neighbors::owning_dataset_for_view_t<DatasetViewT>;
-      auto owner    = std::make_unique<owner_t>(
-        cuvs::neighbors::detail::make_dense_array<owner_t>(*res_ptr, final_row_count, dim));
-      auto view     = std::as_const(*owner).view();
-      auto merged_idx =
-        cuvs::neighbors::cagra::merge(
-          *res_ptr, params_cpp, index_ptrs, view, merge_params, row_filter);
-      auto* holder =
-        new cuvs_cagra_c_api_index_lifetime_holder<T, DatasetViewT>{std::move(merged_idx)};
-      bind_index_lifetime_holder_to_C_index<T, DatasetViewT>(
-        output_index, output_index->dtype, holder);
-
-      merged_dataset->addr         = reinterpret_cast<uintptr_t>(owner.release());
-      merged_dataset->destroy_addr = &destroy_typed_addr<owner_t>;
-      merged_dataset->dtype        = output_index->dtype;
-      merged_dataset->mem_type     = CUVS_DATASET_MEM_TYPE_DEVICE;
-      merged_dataset->layout       = output_layout;
-      merged_dataset->is_owning    = true;
-      return;
-    } catch (std::bad_alloc const& failure) {
-      if (merge_params.algo == cuvs::neighbors::cagra::merge_algo::FASTENER) {
-        RAFT_FAIL("FASTENER cagra::merge could not allocate device memory: %s", failure.what());
-      }
-      // Filtered merge gathers rows with device-only primitives, matching the restriction on the
-      // legacy host fallback.
-      RAFT_EXPECTS(filter.type == NO_FILTER,
-                   "Filtered merge isn't available with the host-memory OOM fallback");
-      RAFT_LOG_DEBUG("cagra::merge: device allocation failed; using host memory for merged dataset");
-    }
-
-    using host_view_t = std::conditional_t<
-      cuvs::neighbors::is_padded_dataset_view_v<DatasetViewT>,
-      cuvs::neighbors::host_padded_dataset_view<T, int64_t>,
-      cuvs::neighbors::host_standard_dataset_view<T, int64_t>>;
-    using host_owner_t = cuvs::neighbors::owning_dataset_for_view_t<host_view_t>;
-
-    auto matrix = cuvs::neighbors::detail::make_dense_array<host_owner_t>(
-      *res_ptr, final_row_count, dim);
-    auto const stride = static_cast<int64_t>(matrix.mapping().stride(0));
-    std::fill_n(matrix.data_handle(), matrix.mapping().required_span_size(), T{});
-
-    std::size_t row_offset = 0;
-    auto stream            = raft::resource::get_cuda_stream(*res_ptr);
-    for (auto* index : index_ptrs) {
-      auto const& input = index->dataset();
-      raft::copy_matrix(matrix.data_handle() + row_offset * static_cast<std::size_t>(stride),
-                        static_cast<std::size_t>(stride),
-                        input.data_const_view().data_handle(),
-                        static_cast<std::size_t>(input.data_const_view().stride(0)),
-                        static_cast<std::size_t>(dim),
-                        static_cast<std::size_t>(input.n_rows()),
-                        stream);
-      row_offset += static_cast<std::size_t>(input.n_rows());
-    }
-    raft::resource::sync_stream(*res_ptr);
-
-    auto owner      = std::make_unique<host_owner_t>(std::move(matrix));
-    auto view       = std::as_const(*owner).view();
-    auto merged_idx = cuvs::neighbors::cagra::build(*res_ptr, params_cpp, view);
-    auto* holder =
-      new cuvs_cagra_c_api_index_lifetime_holder<T, host_view_t>{std::move(merged_idx)};
-    bind_index_lifetime_holder_to_C_index<T, host_view_t>(
-      output_index, output_index->dtype, holder);
-
-    merged_dataset->addr         = reinterpret_cast<uintptr_t>(owner.release());
-    merged_dataset->destroy_addr = &destroy_typed_addr<host_owner_t>;
-    merged_dataset->dtype        = output_index->dtype;
-    merged_dataset->mem_type     = CUVS_DATASET_MEM_TYPE_HOST;
-    merged_dataset->layout       = output_layout;
-    merged_dataset->is_owning    = true;
-  };
-
   if (filter.type == NO_FILTER) {
-    merge_into_dataset(cuvs::neighbors::filtering::none_sample_filter{});
+    fn(cuvs::neighbors::filtering::none_sample_filter{});
   } else if (filter.type == BITSET) {
     using filter_mdspan_type = raft::device_vector_view<std::uint32_t, int64_t, raft::row_major>;
     auto removed_indices_tensor = reinterpret_cast<DLManagedTensor*>(filter.addr);
     auto removed_indices = cuvs::core::from_dlpack<filter_mdspan_type>(removed_indices_tensor);
     cuvs::core::bitset_view<std::uint32_t, int64_t> removed_indices_bitset(
       removed_indices, merged_row_count);
-    auto bitset_filter_obj =
-      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>(removed_indices_bitset);
-    merge_into_dataset(bitset_filter_obj);
+    fn(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>(removed_indices_bitset));
   } else {
     RAFT_FAIL("Unsupported filter type: BITMAP");
   }
+}
+
+template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
+static void merge_indices_for_layout(
+  raft::resources* res_ptr,
+  cuvs::neighbors::cagra::index_params const& params_cpp,
+  std::vector<cuvs::neighbors::cagra::index<T, uint32_t, DatasetViewT>*>& index_ptrs,
+  cuvs::neighbors::cagra::merge_params const& merge_params,
+  cuvsDataset_t merged_dataset,
+  cuvsCagraIndex_t output_index)
+{
+  RAFT_EXPECTS(merged_dataset != nullptr, "cuvsCagraMerge: null merged dataset handle");
+  RAFT_EXPECTS(merged_dataset->addr != 0,
+               "cuvsCagraMerge: merged_dataset must already contain the caller-concatenated "
+               "dataset");
+
+  constexpr auto expected_layout =
+    cuvs::neighbors::is_padded_dataset_view_v<DatasetViewT> ? CUVS_DATASET_LAYOUT_PADDED
+                                                            : CUVS_DATASET_LAYOUT_STANDARD;
+  RAFT_EXPECTS(merged_dataset->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE &&
+                 merged_dataset->layout == expected_layout,
+               "cuvsCagraMerge: merged_dataset must be a device dataset matching the input "
+               "indices' layout");
+
+  using owner_t = cuvs::neighbors::owning_dataset_for_view_t<DatasetViewT>;
+  with_dataset_view<owner_t, DatasetViewT>(merged_dataset, [&](auto const& view) {
+    auto merged_idx =
+      cuvs::neighbors::cagra::merge(*res_ptr, params_cpp, index_ptrs, view, merge_params);
+    auto* holder =
+      new cuvs_cagra_c_api_index_lifetime_holder<T, DatasetViewT>{std::move(merged_idx)};
+    bind_index_lifetime_holder_to_C_index<T, DatasetViewT>(
+      output_index, output_index->dtype, holder);
+  });
 }
 
 template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
@@ -404,81 +343,107 @@ static void with_dataset_view(cuvsDataset_t dataset, Fn&& fn)
   }
 }
 
-template <typename T>
-void validate_bbq_layouts(cuvs::neighbors::device_bbq_dataset_view<T, int64_t> const& dataset)
+/** Dispatch fn over a dense (padded or standard) device cuvsDataset_t.
+ *  PQ and BBQ layouts are not yet supported and trigger RAFT_FAIL. */
+template <typename T, typename Fn>
+static void with_dataset_by_layout(cuvsDataset_t dataset, const char* caller, Fn&& fn)
 {
-  using layout_t = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
-  if (dataset.quantizers.size() == 1) {
-    auto layout = dataset.quantizers.front().layout;
-    RAFT_EXPECTS(layout == layout_t::packed_1b || layout == layout_t::transposed_2b ||
-                   layout == layout_t::packed_4b || layout == layout_t::packed_7b ||
-                   layout == layout_t::packed_8b,
+  if (dataset->layout == CUVS_DATASET_LAYOUT_PADDED) {
+    with_dataset_view<cuvs::neighbors::device_padded_dataset<T, int64_t>,
+                      cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(dataset, fn);
+  } else if (dataset->layout == CUVS_DATASET_LAYOUT_STANDARD) {
+    with_dataset_view<cuvs::neighbors::device_standard_dataset<T, int64_t>,
+                      cuvs::neighbors::device_standard_dataset_view<T, int64_t>>(dataset, fn);
+  } else {
+    RAFT_FAIL("%s: PQ and BBQ dataset layouts are not yet supported", caller);
+  }
+}
+
+template <typename T>
+struct bbq_dataset_view_pair_t {
+  cuvs::neighbors::device_bbq_dataset_view<T, int64_t> document;
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>> query;
+};
+
+template <typename T>
+void validate_bbq_layouts(bbq_dataset_view_pair_t<T> const& dataset)
+{
+  using layout_t      = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
+  const auto document = dataset.document.manifest_view().layout;
+  if (!dataset.query.has_value()) {
+    RAFT_EXPECTS(document == layout_t::packed_1b || document == layout_t::transposed_2b ||
+                   document == layout_t::packed_4b || document == layout_t::packed_7b ||
+                   document == layout_t::packed_8b,
                  "cuvsDatasetMakeBbqView: transposed_4b requires an asymmetric layout pair");
     return;
   }
 
-  const bool has_1b  = dataset.has_layout(layout_t::packed_1b);
-  const bool has_2bt = dataset.has_layout(layout_t::transposed_2b);
-  const bool has_4b  = dataset.has_layout(layout_t::packed_4b);
-  const bool has_4bt = dataset.has_layout(layout_t::transposed_4b);
-  RAFT_EXPECTS((has_1b && (has_4b || has_2bt || has_4bt)) || (has_2bt && has_4bt),
+  const auto query = dataset.query->manifest_view().layout;
+  RAFT_EXPECTS((document == layout_t::packed_1b &&
+                (query == layout_t::packed_4b || query == layout_t::transposed_2b ||
+                 query == layout_t::transposed_4b)) ||
+                 (document == layout_t::transposed_2b && query == layout_t::transposed_4b),
                "cuvsDatasetMakeBbqView: unsupported asymmetric BBQ layout pair");
 }
 
 template <typename T>
 auto get_cpp_bbq_quantizer_view(cuvsBbqQuantizer_t quantizer)
-  -> cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>
+  -> cuvs::neighbors::device_bbq_dataset_view<T, int64_t>
 {
-  using owner_t = cuvs::preprocessing::quantize::bbq::quantizer<T, int64_t>;
-  using view_t  = cuvs::preprocessing::quantize::bbq::quantizer_view<T, int64_t>;
-  RAFT_EXPECTS(quantizer != nullptr && quantizer->addr != 0,
-               "cuvsDatasetMakeBbqView: null quantizer storage");
-  if (quantizer->is_owning) {
-    return reinterpret_cast<owner_t*>(quantizer->addr)->view();
-  }
-  return *reinterpret_cast<view_t*>(quantizer->addr);
+  RAFT_EXPECTS(quantizer != nullptr, "cuvsDatasetMakeBbqView: quantizer is null");
+  RAFT_EXPECTS(quantizer->addr != 0, "cuvsDatasetMakeBbqView: null quantizer storage");
+  RAFT_EXPECTS(!quantizer->is_owning,
+               "cuvsDatasetMakeBbqView: a quantizer from cuvsBbqQuantizerBuild holds no encoded "
+               "rows; encode a dataset with cuvsBbqQuantizerTransform instead");
+  return *reinterpret_cast<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>*>(quantizer->addr);
 }
 
 template <typename T>
-auto make_bbq_dataset_view(cuvsBbqQuantizer_t* quantizers, std::size_t num_quantizers)
-  -> std::unique_ptr<cuvs::neighbors::device_bbq_dataset_view<T, int64_t>>
+auto make_bbq_dataset_view(raft::resources const& res,
+                           cuvsBbqQuantizer_t* quantizers,
+                           std::size_t num_quantizers)
+  -> std::unique_ptr<bbq_dataset_view_pair_t<T>>
 {
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto dataset         = std::make_unique<dataset_view_t>();
-  int64_t expected_rows{-1};
-  uint32_t expected_dim{};
-  cuvs::distance::DistanceType expected_metric{};
+  using dataset_view_t = bbq_dataset_view_pair_t<T>;
 
-  for (std::size_t i = 0; i < num_quantizers; ++i) {
-    RAFT_EXPECTS(quantizers[i] != nullptr,
-                 "cuvsDatasetMakeBbqView: quantizer %zu is null",
-                 i);
-    auto quantizer = get_cpp_bbq_quantizer_view<T>(quantizers[i]);
-    if (i == 0) {
-      expected_rows   = quantizer.n_rows();
-      expected_dim    = quantizer.dim();
-      expected_metric = quantizer.metric;
-    } else {
-      RAFT_EXPECTS(quantizer.n_rows() == expected_rows && quantizer.dim() == expected_dim,
-                   "cuvsDatasetMakeBbqView: all quantizers must have the same shape");
-      RAFT_EXPECTS(quantizer.metric == expected_metric,
-                   "cuvsDatasetMakeBbqView: all quantizers must use the same metric");
-    }
-    dataset->add_quantizer(quantizer);
-  }
+  auto first = get_cpp_bbq_quantizer_view<T>(quantizers[0]);
+  if (num_quantizers == 1) { return std::make_unique<dataset_view_t>(first, std::nullopt); }
 
-  return dataset;
+  auto second = get_cpp_bbq_quantizer_view<T>(quantizers[1]);
+  RAFT_EXPECTS(second.n_rows() == first.n_rows() && second.dim() == first.dim(),
+               "cuvsDatasetMakeBbqView: all quantizers must have the same shape");
+  RAFT_EXPECTS(second.manifest_view().metric == first.manifest_view().metric,
+               "cuvsDatasetMakeBbqView: all quantizers must use the same metric");
+  // Both sides of a distance share one centroid, so codes encoded against a different centroid
+  // would be compared in the wrong space.
+  float centroid_norms_sq[2];
+  const auto stream = raft::resource::get_cuda_stream(res);
+  raft::copy(&centroid_norms_sq[0], first.manifest_view().centroid_norm_sq.data_handle(), 1, stream);
+  raft::copy(
+    &centroid_norms_sq[1], second.manifest_view().centroid_norm_sq.data_handle(), 1, stream);
+  raft::resource::sync_stream(res);
+  RAFT_EXPECTS(centroid_norms_sq[0] == centroid_norms_sq[1],
+               "cuvsDatasetMakeBbqView: all quantizers must be encoded against the same centroid");
+
+  // The coarser encoding is read on the document side of a distance, whichever order the
+  // quantizers come in.
+  const bool first_is_document =
+    cuvs::preprocessing::quantize::bbq::get_bit_width(first.manifest_view().layout) <=
+    cuvs::preprocessing::quantize::bbq::get_bit_width(second.manifest_view().layout);
+  return std::make_unique<dataset_view_t>(first_is_document ? first : second,
+                                          first_is_document ? second : first);
 }
 
 template <typename T>
-void make_and_bind_bbq_dataset(cuvsBbqQuantizer_t* quantizers,
+void make_and_bind_bbq_dataset(raft::resources const& res,
+                               cuvsBbqQuantizer_t* quantizers,
                                std::size_t num_quantizers,
                                DLDataType dtype,
                                cuvsDataset_t* output)
 {
-  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
-  auto view            = make_bbq_dataset_view<T>(quantizers, num_quantizers);
-  validate_bbq_layouts(*view);
+  using dataset_view_t = bbq_dataset_view_pair_t<T>;
+  auto view            = make_bbq_dataset_view<T>(res, quantizers, num_quantizers);
+  validate_bbq_layouts<T>(*view);
 
   auto handle          = std::make_unique<cuvsDataset>();
   handle->addr         = reinterpret_cast<uintptr_t>(view.release());
@@ -1299,7 +1264,6 @@ void _merge(cuvsResources_t res,
             cuvsCagraIndexParams params,
             cuvsCagraIndex_t* indices,
             size_t num_indices,
-            cuvsFilter filter,
             const cuvs::neighbors::cagra::merge_params& merge_params,
             cuvsDataset_t merged_dataset,
             cuvsCagraIndex_t output_index)
@@ -1350,34 +1314,178 @@ void _merge(cuvsResources_t res,
       convert_opaque_indices_to_concrete_types<T, cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(
         indices, num_indices);
     merge_indices_for_layout<T, cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(
-      res_ptr, params_cpp, index_ptrs, filter, merge_params, merged_dataset, output_index);
+      res_ptr, params_cpp, index_ptrs, merge_params, merged_dataset, output_index);
   } else {
     auto index_ptrs =
       convert_opaque_indices_to_concrete_types<T, cuvs::neighbors::device_standard_dataset_view<T, int64_t>>(
         indices, num_indices);
     merge_indices_for_layout<T, cuvs::neighbors::device_standard_dataset_view<T, int64_t>>(
-      res_ptr, params_cpp, index_ptrs, filter, merge_params, merged_dataset, output_index);
+      res_ptr, params_cpp, index_ptrs, merge_params, merged_dataset, output_index);
+  }
+}
+
+/** Validate that every dataset handle in `datasets` is non-null, device-resident, and shares the
+ *  same layout, which must be padded or standard. Returns that shared layout. */
+static auto validate_datasets_for_concat(cuvsDataset_t* datasets,
+                                         size_t num_datasets,
+                                         const char* err_prefix)
+  -> cuvsDatasetLayout_t
+{
+  RAFT_EXPECTS(datasets != nullptr && num_datasets > 0,
+               "%s: datasets array cannot be null or empty", err_prefix);
+  auto layout = datasets[0]->layout;
+  RAFT_EXPECTS(layout == CUVS_DATASET_LAYOUT_PADDED || layout == CUVS_DATASET_LAYOUT_STANDARD,
+               "%s: only padded and standard device datasets are supported", err_prefix);
+  for (size_t i = 0; i < num_datasets; ++i) {
+    RAFT_EXPECTS(datasets[i] != nullptr && datasets[i]->addr != 0,
+                 "%s: null dataset handle", err_prefix);
+    RAFT_EXPECTS(datasets[i]->layout == layout,
+                 "%s: all datasets must share the same layout", err_prefix);
+    RAFT_EXPECTS(datasets[i]->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE,
+                 "%s: only device datasets are supported", err_prefix);
+  }
+  return layout;
+}
+
+/** Bind a freshly built owning dataset to a new `cuvsDataset_t` handle. `layout` must match the
+ *  concrete type of `OwnerT` (PADDED for `device_padded_dataset`, STANDARD for
+ *  `device_standard_dataset`). */
+template <typename OwnerT>
+static void bind_concatenated_dataset(
+  std::unique_ptr<OwnerT> owner,
+  DLDataType dtype,
+  cuvsDatasetLayout_t layout,
+  cuvsDataset_t* output)
+{
+  auto* out         = new cuvsDataset{};
+  out->addr         = reinterpret_cast<uintptr_t>(owner.release());
+  out->destroy_addr = &destroy_typed_addr<OwnerT>;
+  out->dtype        = dtype;
+  out->mem_type     = CUVS_DATASET_MEM_TYPE_DEVICE;
+  out->layout       = layout;
+  out->is_owning    = true;
+  *output           = out;
+}
+
+template <typename T>
+void _concatenate_datasets(cuvsResources_t res,
+                           cuvsDataset_t* datasets,
+                           size_t num_datasets,
+                           DLDataType dtype,
+                           cuvsFilter filter,
+                           cuvsDataset_t* merged_dataset)
+{
+  auto res_ptr = reinterpret_cast<raft::resources*>(res);
+  auto layout =
+    validate_datasets_for_concat(datasets, num_datasets, "cuvsConcatenateDatasets");
+
+  // Type-tag dispatch: the null pointer carries OutputDatasetT to the lambda at compile time.
+  auto compute = [&](auto const& dataset_views, cuvsDatasetLayout_t layout_enum,
+                     auto* output_type_tag) {
+    using OutputDatasetT = std::remove_pointer_t<decltype(output_type_tag)>;
+    if (filter.type == NO_FILTER) {
+      bind_concatenated_dataset(
+        cuvs::neighbors::concatenate_datasets<T, OutputDatasetT>(*res_ptr, dataset_views),
+        dtype,
+        layout_enum,
+        merged_dataset);
+    } else {
+      int64_t total_rows = 0;
+      for (auto const& v : dataset_views) { total_rows += static_cast<int64_t>(v.n_rows()); }
+      using filter_mdspan_type = raft::device_vector_view<std::uint32_t, int64_t, raft::row_major>;
+      auto removed_tensor      = reinterpret_cast<DLManagedTensor*>(filter.addr);
+      auto removed_indices     = cuvs::core::from_dlpack<filter_mdspan_type>(removed_tensor);
+      cuvs::core::bitset_view<std::uint32_t, int64_t> bitset_view_obj(removed_indices, total_rows);
+      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> row_filter(bitset_view_obj);
+      bind_concatenated_dataset(
+        cuvs::neighbors::concatenate_datasets<T, OutputDatasetT>(
+          *res_ptr, dataset_views, row_filter),
+        dtype,
+        layout_enum,
+        merged_dataset);
+    }
+  };
+
+  if (layout == CUVS_DATASET_LAYOUT_PADDED) {
+    using OwnerT  = cuvs::neighbors::device_padded_dataset<T, int64_t>;
+    using ViewT   = cuvs::neighbors::device_padded_dataset_view<T, int64_t>;
+    using OutputT = OwnerT;
+    std::vector<ViewT> views;
+    views.reserve(num_datasets);
+    for (size_t i = 0; i < num_datasets; ++i) {
+      with_dataset_view<OwnerT, ViewT>(datasets[i], [&](auto const& v) { views.push_back(v); });
+    }
+    compute(views, CUVS_DATASET_LAYOUT_PADDED, (OutputT*)nullptr);
+  } else {
+    using OwnerT  = cuvs::neighbors::device_standard_dataset<T, int64_t>;
+    using ViewT   = cuvs::neighbors::device_standard_dataset_view<T, int64_t>;
+    using OutputT = OwnerT;
+    std::vector<ViewT> views;
+    views.reserve(num_datasets);
+    for (size_t i = 0; i < num_datasets; ++i) {
+      with_dataset_view<OwnerT, ViewT>(datasets[i], [&](auto const& v) { views.push_back(v); });
+    }
+    compute(views, CUVS_DATASET_LAYOUT_STANDARD, (OutputT*)nullptr);
   }
 }
 
 template <typename T, typename IdxT>
-void get_dataset_view(cuvsCagraIndex_t index, DLManagedTensor* dataset)
+void get_dataset_dl_tensor_from_index(cuvsCagraIndex_t index, DLManagedTensor* dataset)
 {
   auto* box = reinterpret_cast<sg_cagra_c_api_index_box*>(index->addr);
   with_index_by_layout<T, IdxT, true>(
     box,
-    "cuvsCagraIndexGetDataset: null index handle",
-    "cuvsCagraIndexGetDataset: host indices are allowed",
+    "cuvsCagraIndexGetDatasetAsDLTensor: null index handle",
+    "cuvsCagraIndexGetDatasetAsDLTensor: host indices are allowed",
     [&](auto& idx) {
       using index_dataset_view_t = std::remove_cvref_t<decltype(idx.dataset())>;
       if constexpr (cuvs::neighbors::is_vpq_dataset_view_v<index_dataset_view_t> ||
                     cuvs::neighbors::is_bbq_dataset_view_v<index_dataset_view_t>) {
         RAFT_FAIL(
-          "cuvsCagraIndexGetDataset does not expose quantized datasets as dense DLPack tensors");
+          "cuvsCagraIndexGetDatasetAsDLTensor does not expose quantized datasets as dense DLPack "
+          "tensors");
       } else {
         cuvs::core::to_dlpack(cuvs::neighbors::dense_row_major_view(idx.dataset()), dataset);
       }
     });
+}
+
+template <typename T>
+static void get_dataset_handle_from_index(cuvsCagraIndex_t index, cuvsDataset_t* dataset_out)
+{
+  auto* box = reinterpret_cast<sg_cagra_c_api_index_box*>(index->addr);
+  RAFT_EXPECTS(box != nullptr, "cuvsCagraIndexGetDatasetHandle: null index handle");
+  bool is_padded = box->layout == sg_cagra_c_api_index_box::dataset_layout::device_padded;
+  RAFT_EXPECTS(is_padded || box->layout == sg_cagra_c_api_index_box::dataset_layout::device_standard,
+               "cuvsCagraIndexGetDatasetHandle: only padded and standard device layouts are "
+               "supported; host, VPQ, and BBQ indices are not supported");
+  if (is_padded) {
+    using IndexT = cuvs::neighbors::cagra::device_padded_index<T, uint32_t>;
+    using ViewT  = cuvs::neighbors::device_padded_dataset_view<T, int64_t>;
+    auto* idx        = reinterpret_cast<IndexT*>(box->index_ptr);
+    auto* view_copy  = new ViewT(idx->dataset());
+    auto* out        = new cuvsDataset{};
+    out->addr        = reinterpret_cast<uintptr_t>(view_copy);
+    out->destroy_addr = &destroy_typed_addr<ViewT>;
+    out->dtype       = index->dtype;
+    out->mem_type    = CUVS_DATASET_MEM_TYPE_DEVICE;
+    out->layout      = CUVS_DATASET_LAYOUT_PADDED;
+    out->is_owning   = false;
+    *dataset_out     = out;
+  } else {
+    using IndexT = cuvs::neighbors::cagra::device_standard_index<T, uint32_t>;
+    using ViewT  = cuvs::neighbors::device_standard_dataset_view<T, int64_t>;
+    auto* idx        = reinterpret_cast<IndexT*>(box->index_ptr);
+    auto* view_copy  = new ViewT(idx->dataset());
+    auto* out        = new cuvsDataset{};
+    out->addr        = reinterpret_cast<uintptr_t>(view_copy);
+    out->destroy_addr = &destroy_typed_addr<ViewT>;
+    out->dtype       = index->dtype;
+    out->mem_type    = CUVS_DATASET_MEM_TYPE_DEVICE;
+    out->layout      = CUVS_DATASET_LAYOUT_STANDARD;
+    out->is_owning   = false;
+    *dataset_out     = out;
+  }
 }
 
 template <typename T, typename IdxT>
@@ -1563,19 +1671,42 @@ extern "C" cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int6
   });
 }
 
-extern "C" cuvsError_t cuvsCagraIndexGetDataset(cuvsCagraIndex_t index, DLManagedTensor* dataset)
+extern "C" cuvsError_t cuvsCagraIndexGetDatasetAsDLTensor(cuvsCagraIndex_t index,
+                                                          DLManagedTensor* dataset)
 {
   return cuvs::core::translate_exceptions([=] {
     if (index->dtype.code == kDLFloat && index->dtype.bits == 32) {
-      get_dataset_view<float, uint32_t>(index, dataset);
+      get_dataset_dl_tensor_from_index<float, uint32_t>(index, dataset);
     } else if (index->dtype.code == kDLFloat && index->dtype.bits == 16) {
-      get_dataset_view<half, uint32_t>(index, dataset);
+      get_dataset_dl_tensor_from_index<half, uint32_t>(index, dataset);
     } else if (index->dtype.code == kDLInt && index->dtype.bits == 8) {
-      get_dataset_view<int8_t, uint32_t>(index, dataset);
+      get_dataset_dl_tensor_from_index<int8_t, uint32_t>(index, dataset);
     } else if (index->dtype.code == kDLUInt && index->dtype.bits == 8) {
-      get_dataset_view<uint8_t, uint32_t>(index, dataset);
+      get_dataset_dl_tensor_from_index<uint8_t, uint32_t>(index, dataset);
     } else {
       RAFT_FAIL("Unsupported index dtype: %d and bits: %d", index->dtype.code, index->dtype.bits);
+    }
+  });
+}
+
+extern "C" cuvsError_t cuvsCagraIndexGetDatasetHandle(cuvsCagraIndex_t index,
+                                                      cuvsDataset_t* dataset_out)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(index != nullptr && index->addr != 0,
+                 "cuvsCagraIndexGetDatasetHandle: index must be built (non-null)");
+    RAFT_EXPECTS(dataset_out != nullptr, "dataset_out must not be null");
+    auto dtype = index->dtype;
+    if (dtype.code == kDLFloat && dtype.bits == 32) {
+      get_dataset_handle_from_index<float>(index, dataset_out);
+    } else if (dtype.code == kDLFloat && dtype.bits == 16) {
+      get_dataset_handle_from_index<half>(index, dataset_out);
+    } else if (dtype.code == kDLInt && dtype.bits == 8) {
+      get_dataset_handle_from_index<int8_t>(index, dataset_out);
+    } else if (dtype.code == kDLUInt && dtype.bits == 8) {
+      get_dataset_handle_from_index<uint8_t>(index, dataset_out);
+    } else {
+      RAFT_FAIL("Unsupported index data type: code=%d, bits=%d", dtype.code, dtype.bits);
     }
   });
 }
@@ -1768,13 +1899,15 @@ extern "C" cuvsError_t cuvsDatasetMakeStandardView(cuvsResources_t res,
   });
 }
 
-extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t,
+extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t res,
                                               cuvsBbqQuantizer_t* quantizers,
                                               size_t num_quantizers,
                                               cuvsDataset_t* dataset)
 {
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(dataset != nullptr, "cuvsDatasetMakeBbqView: null output dataset");
+    RAFT_EXPECTS(res != 0, "cuvsDatasetMakeBbqView: null resources handle");
+    auto const& res_ref = *reinterpret_cast<raft::resources*>(res);
     *dataset = nullptr;
     RAFT_EXPECTS(quantizers != nullptr, "cuvsDatasetMakeBbqView: null quantizer array");
     RAFT_EXPECTS(num_quantizers == 1 || num_quantizers == 2,
@@ -1793,13 +1926,13 @@ extern "C" cuvsError_t cuvsDatasetMakeBbqView(cuvsResources_t,
                    "cuvsDatasetMakeBbqView: all quantizers must use the same dtype");
     }
     if (dtype.code == kDLFloat && dtype.bits == 32) {
-      make_and_bind_bbq_dataset<float>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<float>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLFloat && dtype.bits == 16) {
-      make_and_bind_bbq_dataset<half>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<half>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<int8_t>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<int8_t>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else if (dtype.code == kDLUInt && dtype.bits == 8) {
-      make_and_bind_bbq_dataset<uint8_t>(quantizers, num_quantizers, dtype, dataset);
+      make_and_bind_bbq_dataset<uint8_t>(res_ref, quantizers, num_quantizers, dtype, dataset);
     } else {
       RAFT_FAIL("cuvsDatasetMakeBbqView: unsupported centroid dtype: code=%d, bits=%d",
                 dtype.code,
@@ -1910,6 +2043,26 @@ static void build_index_from_dataset_view(raft::resources* res_ptr,
   wrap_CPP_index_in_lifetime_holder_and_bind_to_C_index<T, DatasetViewT>(index, index->dtype, raw);
 }
 
+/** Build from the one or two BBQ datasets a `CUVS_DATASET_LAYOUT_BBQ` handle refers to. */
+template <typename T>
+static void build_index_from_bbq_datasets(raft::resources* res_ptr,
+                                          cuvsCagraIndexParams_t params,
+                                          bbq_dataset_view_pair_t<T> const& datasets,
+                                          cuvsCagraIndex_t index)
+{
+  using dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
+  auto index_params    = cuvs::neighbors::cagra::index_params();
+  convert_c_index_params(*params,
+                         static_cast<int64_t>(datasets.document.n_rows()),
+                         static_cast<int64_t>(datasets.document.dim()),
+                         &index_params);
+  auto cpp_index =
+    cuvs::neighbors::cagra::build(*res_ptr, index_params, datasets.document, datasets.query);
+  auto* raw = new decltype(cpp_index)(std::move(cpp_index));
+  wrap_CPP_index_in_lifetime_holder_and_bind_to_C_index<T, dataset_view_t>(
+    index, index->dtype, raw);
+}
+
 /**
  * Build through the C++ overload matching the memory space and layout the caller's dataset view
  * handle was constructed with.
@@ -1924,9 +2077,13 @@ static void build_dispatch_on_mem_type_and_layout(raft::resources* res_ptr,
     RAFT_EXPECTS(dataset->mem_type == CUVS_DATASET_MEM_TYPE_DEVICE,
                  "cuvsCagraBuild: BBQ dataset must be device-resident");
     using owner_t = cuvs::neighbors::device_bbq_dataset<T, int64_t>;
-    using view_t  = cuvs::neighbors::device_bbq_dataset_view<T, int64_t>;
+    using view_t  = bbq_dataset_view_pair_t<T>;
     with_dataset_view<owner_t, view_t>(dataset, [&](auto const& view) {
-      build_index_from_dataset_view<T>(res_ptr, params, view, index);
+      if constexpr (std::is_same_v<std::decay_t<decltype(view)>, view_t>) {
+        build_index_from_bbq_datasets<T>(res_ptr, params, view, index);
+      } else {
+        build_index_from_dataset_view<T>(res_ptr, params, view, index);
+      }
     });
     return;
   }
@@ -2169,25 +2326,23 @@ extern "C" cuvsError_t cuvsCagraSearchMultiPartition(cuvsResources_t res,
 }
 
 extern "C" cuvsError_t cuvsCagraMerge(cuvsResources_t res,
-                                      cuvsCagraIndexParams_t params,
-                                      cuvsCagraIndex_t* indices,
-                                      size_t num_indices,
-                                      cuvsFilter filter,
-                                      cuvsDataset_t merged_dataset,
-                                      cuvsCagraIndex_t output_index)
+                                         cuvsCagraIndexParams_t params,
+                                         cuvsCagraIndex_t* indices,
+                                         size_t num_indices,
+                                         cuvsDataset_t merged_dataset,
+                                         cuvsCagraIndex_t output_index)
 {
   return cuvsCagraMergeWithParams(
-    res, params, nullptr, indices, num_indices, filter, merged_dataset, output_index);
+    res, params, nullptr, indices, num_indices, merged_dataset, output_index);
 }
 
 extern "C" cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
-                                                cuvsCagraIndexParams_t params,
-                                                cuvsCagraMergeParams_t merge_params,
-                                                cuvsCagraIndex_t* indices,
-                                                size_t num_indices,
-                                                cuvsFilter filter,
-                                                cuvsDataset_t merged_dataset,
-                                                cuvsCagraIndex_t output_index)
+                                                   cuvsCagraIndexParams_t params,
+                                                   cuvsCagraMergeParams_t merge_params,
+                                                   cuvsCagraIndex_t* indices,
+                                                   size_t num_indices,
+                                                   cuvsDataset_t merged_dataset,
+                                                   cuvsCagraIndex_t output_index)
 {
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(indices != nullptr && num_indices > 0, "indices array cannot be null or empty");
@@ -2219,25 +2374,70 @@ extern "C" cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
     }
     RAFT_EXPECTS(output_index != nullptr, "Output index pointer must not be null");
     RAFT_EXPECTS(merged_dataset != nullptr, "Merged dataset handle must not be null");
-    RAFT_EXPECTS(merged_dataset->addr == 0, "Merged dataset handle must be empty");
+    RAFT_EXPECTS(merged_dataset->addr != 0,
+                 "merged_dataset must already contain the caller-concatenated dataset");
+    RAFT_EXPECTS(merged_dataset->dtype.code == dtype.code &&
+                   merged_dataset->dtype.bits == dtype.bits,
+                 "cuvsCagraMerge: merged_dataset dtype (code=%d, bits=%d) does not match the "
+                 "input indices dtype (code=%d, bits=%d)",
+                 merged_dataset->dtype.code,
+                 (int)merged_dataset->dtype.bits,
+                 dtype.code,
+                 (int)dtype.bits);
     output_index->dtype = dtype;  // output index type matches inputs
     destroy_sg_cagra_c_api_box(output_index->addr);
     output_index->addr = 0;
     // Dispatch based on data type
     if (dtype.code == kDLFloat && dtype.bits == 32) {
       _merge<float>(
-        res, *params, indices, num_indices, filter, merge_params_cpp, merged_dataset, output_index);
+        res, *params, indices, num_indices, merge_params_cpp, merged_dataset, output_index);
     } else if (dtype.code == kDLFloat && dtype.bits == 16) {
       _merge<half>(
-        res, *params, indices, num_indices, filter, merge_params_cpp, merged_dataset, output_index);
+        res, *params, indices, num_indices, merge_params_cpp, merged_dataset, output_index);
     } else if (dtype.code == kDLInt && dtype.bits == 8) {
       _merge<int8_t>(
-        res, *params, indices, num_indices, filter, merge_params_cpp, merged_dataset, output_index);
+        res, *params, indices, num_indices, merge_params_cpp, merged_dataset, output_index);
     } else if (dtype.code == kDLUInt && dtype.bits == 8) {
       _merge<uint8_t>(
-        res, *params, indices, num_indices, filter, merge_params_cpp, merged_dataset, output_index);
+        res, *params, indices, num_indices, merge_params_cpp, merged_dataset, output_index);
     } else {
       RAFT_FAIL("Unsupported index data type: code=%d, bits=%d", dtype.code, dtype.bits);
+    }
+  });
+}
+
+extern "C" cuvsError_t cuvsConcatenateDatasets(cuvsResources_t res,
+                                                    cuvsDataset_t* datasets,
+                                                    size_t num_datasets,
+                                                    cuvsFilter filter,
+                                                    cuvsDataset_t* merged_dataset)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(datasets != nullptr && num_datasets > 0,
+                 "datasets array cannot be null or empty");
+    RAFT_EXPECTS(datasets[0] != nullptr && datasets[0]->addr != 0,
+                 "All input datasets must be non-null");
+    RAFT_EXPECTS(merged_dataset != nullptr, "merged_dataset output pointer must not be null");
+
+    RAFT_EXPECTS(filter.type == NO_FILTER || filter.type == BITSET,
+                 "cuvsConcatenateDatasets: only NO_FILTER and BITSET filters are supported");
+    auto dtype = datasets[0]->dtype;
+    for (size_t i = 1; i < num_datasets; ++i) {
+      RAFT_EXPECTS(datasets[i] != nullptr && datasets[i]->addr != 0,
+                   "All input datasets must be non-null");
+      RAFT_EXPECTS(datasets[i]->dtype.code == dtype.code && datasets[i]->dtype.bits == dtype.bits,
+                   "All input datasets must have the same data type");
+    }
+    if (dtype.code == kDLFloat && dtype.bits == 32) {
+      _concatenate_datasets<float>(res, datasets, num_datasets, dtype, filter, merged_dataset);
+    } else if (dtype.code == kDLFloat && dtype.bits == 16) {
+      _concatenate_datasets<half>(res, datasets, num_datasets, dtype, filter, merged_dataset);
+    } else if (dtype.code == kDLInt && dtype.bits == 8) {
+      _concatenate_datasets<int8_t>(res, datasets, num_datasets, dtype, filter, merged_dataset);
+    } else if (dtype.code == kDLUInt && dtype.bits == 8) {
+      _concatenate_datasets<uint8_t>(res, datasets, num_datasets, dtype, filter, merged_dataset);
+    } else {
+      RAFT_FAIL("Unsupported dataset data type: code=%d, bits=%d", dtype.code, dtype.bits);
     }
   });
 }
