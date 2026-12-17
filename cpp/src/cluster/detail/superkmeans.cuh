@@ -36,7 +36,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <type_traits>
 
@@ -70,10 +69,10 @@ void inertia(const raft::resources& handle,
 }
 
 template <typename T>
-void validate(const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
-              raft::device_matrix_view<const T, int64_t> X,
-              raft::device_matrix_view<const float, int64_t> centroids,
-              std::optional<raft::device_vector_view<uint32_t, int64_t>> labels)
+void validate_fit(const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
+                  raft::device_matrix_view<const T, int64_t> X,
+                  raft::device_matrix_view<const float, int64_t> centroids,
+                  std::optional<raft::device_vector_view<uint32_t, int64_t>> labels)
 {
   RAFT_EXPECTS(params.metric == cuvs::distance::DistanceType::L2Expanded,
                "SuperKMeans supports only the L2Expanded metric");
@@ -90,18 +89,6 @@ void validate(const cuvs::cluster::kmeans::experimental::superkmeans_params& par
                "SuperKMeans assignment requires int32 centroid and feature counts");
   RAFT_EXPECTS(n_rows <= std::numeric_limits<int64_t>::max() / dim,
                "The index type cannot represent all indices for the given dataset");
-}
-
-template <typename T>
-void validate_fit(const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
-                  raft::device_matrix_view<const T, int64_t> X,
-                  raft::device_matrix_view<const float, int64_t> centroids,
-                  std::optional<raft::device_vector_view<uint32_t, int64_t>> labels)
-{
-  validate(params, X, centroids, labels);
-
-  const auto dim        = X.extent(1);
-  const auto n_clusters = centroids.extent(0);
   RAFT_EXPECTS(n_clusters > 256, "SuperKMeans needs more than 256 clusters");
   RAFT_EXPECTS(dim > 1024, "SuperKMeans needs more than 1024 dimensions");
   RAFT_EXPECTS(X.extent(0) >= n_clusters, "SuperKMeans needs at least as many rows as clusters");
@@ -161,7 +148,7 @@ class full_assignment {
     for (int64_t offset = 0; offset < n_rows;) {
       const auto count = static_cast<int>(std::min(row_batch_size_, n_rows - offset));
       // cuTile can write a full 16-byte group at the end of a partial output.
-      const bool stage_labels = unaligned_labels_ || count % label_alignment != 0;
+      const bool stage_labels = count % label_alignment != 0;
       auto* output            = labels.data_handle() + offset;
       auto* batch_labels      = stage_labels ? label_scratch_.data_handle() : output;
       cuvs::distance::top_1_nn<T, int>(
@@ -192,13 +179,11 @@ class full_assignment {
   full_assignment(const raft::resources& handle,
                   raft::device_matrix_view<const T, int64_t> X,
                   int64_t n_clusters,
-                  int64_t row_batch_size,
-                  bool unaligned_labels = false)
+                  int64_t row_batch_size)
     : handle_(handle),
       X_(X),
       n_clusters_(n_clusters),
       row_batch_size_(row_batch_size),
-      unaligned_labels_(unaligned_labels),
       // TODO: Tile full assignment over centroids when the FP16 copy exceeds the workspace budget.
       half_centroids_(raft::make_device_mdarray<half, int64_t>(
         handle,
@@ -221,7 +206,7 @@ class full_assignment {
       label_scratch_(raft::make_device_mdarray<uint32_t, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
-        raft::make_extents<int64_t>(unaligned_labels || X.extent(0) % label_alignment != 0
+        raft::make_extents<int64_t>(X.extent(0) % label_alignment != 0
                                       ? raft::round_up_safe(row_batch_size, label_alignment)
                                       : 0)))
   {
@@ -229,23 +214,18 @@ class full_assignment {
 
   static int64_t select_batch_size(const raft::resources& handle,
                                    raft::device_matrix_view<const T, int64_t> X,
-                                   int64_t n_clusters,
-                                   bool unaligned_labels = false)
+                                   int64_t n_clusters)
   {
-    const auto dim                     = X.extent(1);
-    constexpr int64_t aligned_elements = pruned_nn::kAlignment / sizeof(T);
-    const auto row_alignment           = aligned_elements / std::gcd(aligned_elements, dim);
-    const auto batch_alignment         = std::lcm(row_alignment, label_alignment);
-    constexpr int64_t max_rows         = std::numeric_limits<int>::max();
+    constexpr int64_t max_rows = std::numeric_limits<int>::max();
     const auto max_batch_size =
-      X.extent(0) <= max_rows ? X.extent(0) : raft::round_down_safe(max_rows, batch_alignment);
+      X.extent(0) <= max_rows ? X.extent(0) : raft::round_down_safe(max_rows, label_alignment);
 
     const auto budget = assignment_workspace_budget(handle);
     const auto fits   = [&](int64_t candidate) {
       try {
         const auto stats =
           raft::util::dry_run_execute(handle, [&](const raft::resources& dry_handle) {
-            full_assignment scratch(dry_handle, X, n_clusters, candidate, unaligned_labels);
+            full_assignment scratch(dry_handle, X, n_clusters, candidate);
           });
         return stats.device_workspace <= budget;
       } catch (const rmm::bad_alloc&) {
@@ -256,24 +236,23 @@ class full_assignment {
     if (fits(max_batch_size)) { return max_batch_size; }
 
     int64_t lo = 0;
-    int64_t hi = (max_batch_size - 1) / batch_alignment;
+    int64_t hi = (max_batch_size - 1) / label_alignment;
     while (lo < hi) {
       const auto candidate = lo + (hi - lo + 1) / 2;
-      if (fits(candidate * batch_alignment)) {
+      if (fits(candidate * label_alignment)) {
         lo = candidate;
       } else {
         hi = candidate - 1;
       }
     }
     RAFT_EXPECTS(lo > 0, "Insufficient workspace for SuperKMeans full assignment");
-    return lo * batch_alignment;
+    return lo * label_alignment;
   }
 
  private:
   const raft::resources& handle_;
   raft::device_matrix_view<const T, int64_t> X_;
   int64_t n_clusters_, row_batch_size_;
-  bool unaligned_labels_;
   raft::device_matrix<half, int64_t> half_centroids_;
   raft::device_vector<float, int64_t> distances_, row_norms_, centroid_norms_;
   raft::device_vector<uint32_t, int64_t> label_scratch_;
@@ -287,16 +266,16 @@ void predict(const raft::resources& handle,
              raft::device_matrix_view<const float, int64_t> centroids,
              raft::device_vector_view<uint32_t, int64_t> labels)
 {
-  validate(params, X, centroids, labels);
-  if (X.extent(0) == 0) { return; }
-
-  const bool unaligned_labels = labels.data_handle() == nullptr ||
-                                !raft::is_aligned(labels.data_handle(), pruned_nn::kAlignment);
-  const auto n_clusters = centroids.extent(0);
-  const auto batch_size =
-    full_assignment<T>::select_batch_size(handle, X, n_clusters, unaligned_labels);
-  full_assignment<T> assignment(handle, X, n_clusters, batch_size, unaligned_labels);
-  assignment.assign(centroids, labels);
+  RAFT_EXPECTS(params.metric == cuvs::distance::DistanceType::L2Expanded,
+               "SuperKMeans supports only the L2Expanded metric");
+  cuvs::cluster::kmeans::balanced_params assign_params;
+  assign_params.metric = params.metric;
+  cuvs::cluster::kmeans_balanced::predict(handle,
+                                          assign_params,
+                                          X,
+                                          centroids,
+                                          labels,
+                                          cuvs::spatial::knn::detail::utils::mapping<float>{});
 }
 
 /**

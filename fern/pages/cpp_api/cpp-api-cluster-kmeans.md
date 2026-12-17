@@ -1332,6 +1332,8 @@ Pruning is approximate and can discard the true nearest centroid. The first filt
 
 Prediction uses full nearest-centroid assignment without pruning. Returned labels and optional inertia are computed with a full assignment against the final centroids.
 
+Serialize SuperKMeans training calls within a process because RAFT dry runs swap global memory resources.
+
 The following metrics are currently supported:
 
 - L2Expanded

@@ -2029,10 +2029,9 @@ namespace experimental {
  *
  * Prediction uses full nearest-centroid assignment without pruning. Returned labels and optional
  * inertia are computed with a full assignment against the final centroids.
- * Standalone `predict` requires cuTile 1-NN support for the input shape and 16-byte alignment
- * for the dataset and, with FP32 input, the centroids.
  *
- * Serialize SuperKMeans calls within a process because RAFT dry runs swap global memory resources.
+ * Serialize SuperKMeans training calls within a process because RAFT dry runs swap global memory
+ * resources.
  *
  * The following metrics are currently supported:
  *  - L2Expanded

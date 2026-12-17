@@ -388,7 +388,7 @@ INSTANTIATE_TEST_SUITE_P(DimensionTails,
 
 TEST(KmeansSuperKMeans, ShrinksBatchWithLimitedWorkspace)
 {
-  constexpr int64_t n_rows              = 64 * 1024;
+  constexpr int64_t n_rows              = 64 * 1024 + 1;
   constexpr std::size_t workspace_bytes = 32 * 1024 * 1024;
   raft::handle_t handle;
   // The FP16 row prefixes alone would consume the entire pool in a single batch.
@@ -416,47 +416,36 @@ TEST(KmeansSuperKMeans, ShrinksBatchWithLimitedWorkspace)
   }
   raft::resource::sync_stream(handle);
   EXPECT_EQ(inertia, 0.0f);
+}
 
-  // Make every row choose center 1, including the last partial batch.
-  constexpr int64_t predict_rows     = 2 * kRows + 1;
-  constexpr int64_t predict_clusters = 2;
-  auto centers = raft::make_device_matrix<float, int64_t>(handle, predict_clusters, kDim);
-  auto labels  = raft::make_device_vector<uint32_t, int64_t>(handle, predict_rows + 1);
+TEST(KmeansSuperKMeans, PredictAcceptsUnalignedInputs)
+{
+  constexpr int64_t n_rows     = 5;
+  constexpr int64_t n_clusters = 2;
+  raft::handle_t handle;
   auto stream  = raft::resource::get_cuda_stream(handle);
-  std::vector<float> h_centers(predict_clusters * kDim, 0.0f);
-  std::fill_n(h_centers.begin(), kDim, 1.0f);
-  raft::copy(centers.data_handle(), h_centers.data(), h_centers.size(), stream);
-  raft::resource::set_workspace_to_pool_resource(handle, 16 * 1024);
-  const auto check_predict = [&](auto rows) {
-    for (int64_t offset : {0, 1}) {
-      SCOPED_TRACE(offset);
-      for (int64_t count : {predict_rows, predict_rows - 5}) {
-        SCOPED_TRACE(count);
-        RAFT_CUDA_TRY(
-          cudaMemsetAsync(labels.data_handle(), 0, labels.size() * sizeof(uint32_t), stream.get()));
-        using T    = typename decltype(rows)::element_type;
-        auto input = raft::make_device_matrix_view<T, int64_t>(rows.data_handle(), count, kDim);
-        auto output =
-          raft::make_device_vector_view<uint32_t, int64_t>(labels.data_handle() + offset, count);
-        cuvs::cluster::kmeans::experimental::predict(
-          handle, params, input, raft::make_const_mdspan(centers.view()), output);
-        std::vector<uint32_t> h_labels(labels.size());
-        raft::copy(h_labels.data(), labels.data_handle(), h_labels.size(), stream);
-        raft::resource::sync_stream(handle);
-        const auto begin = h_labels.begin() + offset;
-        const auto end   = begin + count;
-        EXPECT_TRUE(std::all_of(begin, end, [](auto label) { return label == 1; }));
-        EXPECT_TRUE(std::all_of(h_labels.begin(), begin, [](auto label) { return label == 0; }));
-        EXPECT_TRUE(std::all_of(end, h_labels.end(), [](auto label) { return label == 0; }));
-      }
-    }
-  };
-  check_predict(
-    raft::make_device_matrix_view<const float, int64_t>(X.data_handle(), predict_rows, kDim));
-  auto X_half = raft::make_device_matrix<half, int64_t>(handle, predict_rows, kDim);
-  RAFT_CUDA_TRY(
-    cudaMemsetAsync(X_half.data_handle(), 0, X_half.size() * sizeof(half), stream.get()));
-  check_predict(raft::make_const_mdspan(X_half.view()));
+  auto rows    = raft::make_device_vector<float, int64_t>(handle, n_rows * kDim + 1);
+  auto centers = raft::make_device_vector<float, int64_t>(handle, n_clusters * kDim + 1);
+  auto labels  = raft::make_device_vector<uint32_t, int64_t>(handle, n_rows + 2);
+  const std::vector<float> h_rows(rows.size(), 0.0f);
+  std::vector<float> h_centers(centers.size(), 0.0f);
+  std::vector<uint32_t> h_labels(labels.size(), 0);
+  std::fill_n(h_centers.begin() + 1, kDim, 1.0f);
+  raft::copy(rows.data_handle(), h_rows.data(), rows.size(), stream);
+  raft::copy(centers.data_handle(), h_centers.data(), centers.size(), stream);
+  raft::copy(labels.data_handle(), h_labels.data(), labels.size(), stream);
+
+  auto X =
+    raft::make_device_matrix_view<const float, int64_t>(rows.data_handle() + 1, n_rows, kDim);
+  auto C = raft::make_device_matrix_view<const float, int64_t>(
+    centers.data_handle() + 1, n_clusters, kDim);
+  auto output = raft::make_device_vector_view<uint32_t, int64_t>(labels.data_handle() + 1, n_rows);
+  cuvs::cluster::kmeans::experimental::superkmeans_params params;
+  cuvs::cluster::kmeans::experimental::predict(handle, params, X, C, output);
+
+  raft::copy(h_labels.data(), labels.data_handle(), labels.size(), stream);
+  raft::resource::sync_stream(handle);
+  EXPECT_EQ(h_labels, (std::vector<uint32_t>{0, 1, 1, 1, 1, 1, 0}));
 }
 
 TEST(KmeansSuperKMeans, AlignmentRequirements)
