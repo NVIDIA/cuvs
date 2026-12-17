@@ -61,7 +61,7 @@ RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
 
   const auto lane_id = threadIdx.x % raft::WarpSize;
   for (uint32_t out_base = 0; out_base < output_dim; out_base += raft::WarpSize) {
-    // Outer Loop: each iteration produces maximum 32 output elements, until the warp covers whole vector
+    // Each warp produces up to 32 output elements per iteration.
     // Lane 0 - 3 share uint32 of bytes 0 - 3
     // Lane 4 - 7 share uint32 of bytes 4 - 7
     // ...
