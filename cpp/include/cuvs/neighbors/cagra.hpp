@@ -4599,8 +4599,7 @@ void distribute(
  *
  * Each row of the output contains the nearest neighbor indices for the corresponding dataset
  * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
- * The dataset is processed in chunks, allowing graphs larger than available device memory to be
- * built.
+ * The full dataset is copied to device memory and must fit alongside the search workspace.
  *
  * @param[in] res RAFT resources.
  * @param[in] dataset Row-major host dataset of float values, with shape [n_rows, dim].
@@ -4641,8 +4640,7 @@ void build_knn_graph(raft::resources const& res,
  *
  * Each row of the output contains the nearest neighbor indices for the corresponding dataset
  * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
- * The dataset is processed in chunks, allowing graphs larger than available device memory to be
- * built.
+ * The full dataset is copied to device memory and must fit alongside the search workspace.
  *
  * @param[in] res RAFT resources.
  * @param[in] dataset Row-major host dataset of half values, with shape [n_rows, dim].

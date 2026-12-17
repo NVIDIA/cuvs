@@ -1236,7 +1236,7 @@ raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
 graph_build_params::brute_force_params build_params);
 ```
 
-Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The dataset is processed in chunks, allowing graphs larger than available device memory to be built.
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The full dataset is copied to device memory and must fit alongside the search workspace.
 
 **Parameters**
 
@@ -1288,7 +1288,7 @@ raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
 graph_build_params::brute_force_params build_params);
 ```
 
-Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The dataset is processed in chunks, allowing graphs larger than available device memory to be built.
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The full dataset is copied to device memory and must fit alongside the search workspace.
 
 **Parameters**
 
