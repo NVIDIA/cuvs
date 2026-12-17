@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cuvs/cluster/agglomerative.hpp>
 #include <cuvs/distance/distance.hpp>
+#include <raft/core/device_coo_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/random/make_blobs.cuh>
@@ -19,6 +22,7 @@
 #include "../../src/neighbors/detail/reachability.cuh"
 #include "../../src/sparse/neighbors/cross_component_nn.cuh"
 #include "../neighbors/naive_knn.cuh"
+#include <raft/core/host_mdarray.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <rmm/device_uvector.hpp>
@@ -28,6 +32,7 @@
 #include <test_utils.h>
 
 #include <numeric>
+#include <optional>
 #include <vector>
 
 namespace cuvs {
@@ -221,5 +226,58 @@ typedef ConnectKNNTest<float> ConnectKNNTestF;
 TEST_P(ConnectKNNTestF, ConnectKNN) { this->basicTest(); }
 
 INSTANTIATE_TEST_CASE_P(ConnectKNNTests, ConnectKNNTestF, ::testing::ValuesIn(inputs));
+
+// Each join pass connects every component to its nearest other component, which can leave half
+// of them. Pairs of rows on the corners of a box whose sides grow with the dimension (1, 1.1,
+// ...) halve exactly on every pass: a component's nearest one differs from it only in the
+// lowest dimension that its rows do not span yet. With min_samples = 2, each row's neighbors are
+// itself and the other row of its pair, so 1024 pairs give 1024 components that need ten passes.
+TEST(BuildLinkage, ConnectsComponentsThatHalveEachPass)
+{
+  raft::handle_t handle;
+  auto stream = handle.get_stream();
+  int levels  = 10;
+  int64_t m = int64_t{2} << levels, n = levels + 1, n_edges = m - 1;
+
+  // The two rows of a pair differ by 0.5 in the last dimension.
+  auto X_h = raft::make_host_matrix<float, int64_t>(m, n);
+  for (int64_t r = 0; r < m; ++r) {
+    for (int j = 0; j < levels; ++j) {
+      X_h(r, j) = (((r / 2) >> j) & 1) * (1.0f + 0.1f * j);
+    }
+    X_h(r, levels) = 0.5f * (r & 1);
+  }
+  auto X_d = raft::make_device_matrix<float, int64_t>(handle, m, n);
+  raft::copy(X_d.data_handle(), X_h.data_handle(), m * n, stream);
+
+  auto mst_src    = raft::make_device_vector<int64_t, int64_t>(handle, n_edges);
+  auto mst_dst    = raft::make_device_vector<int64_t, int64_t>(handle, n_edges);
+  auto mst_weight = raft::make_device_vector<float, int64_t>(handle, n_edges);
+  auto dendrogram = raft::make_device_matrix<int64_t, int64_t>(handle, n_edges, 2);
+  auto distances  = raft::make_device_vector<float, int64_t>(handle, n_edges);
+  auto sizes      = raft::make_device_vector<int64_t, int64_t>(handle, n_edges);
+  auto core_dists = raft::make_device_vector<float, int64_t>(handle, m);
+  auto out_mst    = raft::make_device_coo_matrix_view<float, int64_t, int64_t, size_t>(
+    mst_weight.data_handle(),
+    raft::make_device_coordinate_structure_view(
+      mst_src.data_handle(), mst_dst.data_handle(), m, m, static_cast<size_t>(n_edges)));
+  cuvs::cluster::agglomerative::helpers::linkage_graph_params::mutual_reachability_params params{
+    2};
+
+  auto build = [&](auto X) {
+    cuvs::cluster::agglomerative::helpers::build_linkage(
+      handle,
+      X,
+      params,
+      cuvs::distance::DistanceType::L2SqrtExpanded,
+      out_mst,
+      dendrogram.view(),
+      distances.view(),
+      sizes.view(),
+      std::make_optional(core_dists.view()));
+  };
+  ASSERT_NO_THROW(build(raft::make_const_mdspan(X_h.view())));
+  ASSERT_NO_THROW(build(raft::make_const_mdspan(X_d.view())));
+}
 
 }  // end namespace cuvs
