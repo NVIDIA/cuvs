@@ -73,7 +73,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   uint32_t* const num_executed_iterations, /* stats */
   const IndexT graph_size,
   const uint32_t query_id_offset,  // Offset to add to query_id when calling filter
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   using DATA_T     = DataT;
   using INDEX_T    = IndexT;
@@ -412,7 +412,7 @@ __device__ void search_kernel_jit(
   uint32_t* const num_executed_iterations, /* stats */
   const IndexT graph_size,
   const uint32_t query_id_offset,  // Offset to add to query_id when calling filter
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   search_core<DataT, IndexT, DistanceT, SourceIndexT>(result_indices_ptr,
                                                       result_distances_ptr,
