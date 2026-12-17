@@ -23,6 +23,7 @@
 #include <raft/matrix/argmin.cuh>
 #include <raft/util/cuda_utils.cuh>
 
+#include <cmath>
 #include <optional>
 
 namespace cuvs::cluster::soar::detail {
@@ -226,6 +227,7 @@ void predict(raft::resources const& handle,
   int64_t dim        = dataset.extent(1);
   int64_t n_clusters = centroids.extent(0);
 
+  RAFT_EXPECTS(std::isfinite(params.lambda), "SOAR lambda must be finite.");
   RAFT_EXPECTS(centroids.extent(1) == dim,
                "Number of features in the dataset (%zd) and in the centroids (%zd) must match.",
                dim,
