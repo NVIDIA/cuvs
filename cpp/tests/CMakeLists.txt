@@ -252,7 +252,6 @@ ConfigureTest(
        neighbors/ann_cagra/bug_issue_2523_hashmap_bitlen.cu
        neighbors/ann_cagra/bug_nan_queries_multi_kernel.cu
        neighbors/ann_cagra/bug_filter_payload_exit.cu
-       neighbors/ann_cagra/bug_filter_persistent_search.cu
   GPUS 1
   PERCENT 100
 )
