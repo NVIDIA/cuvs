@@ -165,6 +165,7 @@ def test_cli_dry_run(dataset_dir, gpu_present):
     assert result.exit_code == 0, result.output
     assert "cuvs_kmeans,test" in result.output
     assert "cuvs_kmeans_balanced,test" in result.output
+    assert "cuvs_superkmeans,test" not in result.output
     assert not (dataset_dir / "blobs" / "result").exists()
 
 
@@ -217,13 +218,15 @@ def test_cli_fake_executable(dataset_dir, gpu_present):
     assert csv_file.exists()
 
 
-def _cluster_args(dataset_dir, executable_dir):
-    return [
+def _cluster_args(dataset_dir, executable_dir=None):
+    args = [
         "--dataset=blobs",
         f"--dataset-path={dataset_dir}",
         f"--dataset-configuration={dataset_dir / 'datasets.yaml'}",
-        f"--executable-dir={executable_dir}",
     ]
+    if executable_dir:
+        args.append(f"--executable-dir={executable_dir}")
+    return args
 
 
 def test_cli_rejects_missing_executable(dataset_dir, gpu_present, monkeypatch):
@@ -282,6 +285,34 @@ def test_cli_algorithm_dtype(dataset_dir, gpu_present):
         result = CliRunner().invoke(main, args + [flag])
         assert result.exit_code != 0
         assert "cuvs_kmeans requires float32" in result.output
+
+
+@pytest.mark.parametrize(
+    "extension,dtype", [("fbin", "float"), ("f16bin", "half")]
+)
+def test_cli_selects_superkmeans(dataset_dir, gpu_present, extension, dtype):
+    config = dataset_dir / "datasets.yaml"
+    config.write_text(f"- name: blobs\n  base_file: blobs/base.{extension}\n")
+    args = _cluster_args(dataset_dir, _fake_executable(dataset_dir))
+    result = CliRunner().invoke(
+        main,
+        args + ["--algorithms=cuvs_superkmeans", "--groups=test", "--dry-run"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Benchmark command for cuvs_superkmeans,test:" in result.output
+    assert "Benchmark command for cuvs_kmeans" not in result.output
+    assert f'"dtype": "{dtype}"' in result.output
+    assert '"n_clusters": 320' in result.output
+    assert '"n_iters": 2' in result.output
+
+
+def test_cli_rejects_integer_superkmeans(dataset_dir, gpu_present):
+    config = dataset_dir / "datasets.yaml"
+    config.write_text("- name: blobs\n  base_file: blobs/base.u8bin\n")
+    args = _cluster_args(dataset_dir, _fake_executable(dataset_dir))
+    result = CliRunner().invoke(main, args + ["--algorithms=cuvs_superkmeans"])
+    assert result.exit_code != 0
+    assert "cuvs_superkmeans requires float32 or float16" in result.output
 
 
 @pytest.mark.parametrize("exit_code,case_error", [(1, False), (0, True)])
@@ -343,3 +374,58 @@ def test_cli_end_to_end(dataset_dir):
         assert not rows[0].get("error_message")
         assert float(rows[0]["inertia"]) > 0
         assert float(rows[0]["time"]) > 0
+
+
+@pytest.mark.parametrize(
+    "algo,dtype",
+    [
+        ("cuvs_kmeans_balanced", np.float16),
+        ("cuvs_superkmeans", np.float16),
+        ("cuvs_superkmeans", np.float32),
+    ],
+)
+def test_cluster_inertia_end_to_end(dataset_dir, algo, dtype):
+    data = np.random.default_rng(0).standard_normal(
+        (3400, 1280), dtype=np.float32
+    )
+    extension = "f16bin" if dtype == np.float16 else "fbin"
+    base_file = f"blobs/vectors.{extension}"
+    (dataset_dir / "datasets.yaml").write_text(
+        f"- name: blobs\n  base_file: {base_file}\n"
+    )
+    with (dataset_dir / base_file).open("wb") as f:
+        np.array(data.shape, dtype=np.uint32).tofile(f)
+        data.astype(dtype, copy=False).tofile(f)
+    args = _cluster_args(dataset_dir, os.environ.get("CUVS_CLUSTER_BENCH_DIR"))
+    if algo == "cuvs_kmeans_balanced":
+        config = dataset_dir / "balanced.yaml"
+        config.write_text(
+            "name: cuvs_kmeans_balanced\ngroups:\n  test:\n    fit:\n"
+            "      n_clusters: [1]\n      n_iters: [2]\n      ratio: [2]\n"
+        )
+        args.append(f"--configuration={config}")
+    result = CliRunner().invoke(
+        main, args + [f"--algorithms={algo}", "--groups=test"]
+    )
+    if (
+        algo == "cuvs_superkmeans"
+        and "SuperKMeans pruning kernel is unavailable" in result.output
+    ):
+        pytest.skip(
+            "SuperKMeans pruning kernel is unavailable on this build or device"
+        )
+    assert result.exit_code == 0, result.output
+    with (dataset_dir / f"blobs/result/cluster/{algo},test.csv").open() as f:
+        (row,) = csv.DictReader(f)
+    if algo == "cuvs_superkmeans":
+        assert int(float(row["n_iter"])) == 2
+    inertia = float(row["inertia"])
+    assert inertia > 0
+    if algo == "cuvs_kmeans_balanced":
+        assert float(row["n_rows"]) == data.shape[0] / 2
+        # The sampled centroid is close to the full-data mean. Scoring just
+        # the training sample or dropping the final batch misses this cost.
+        quantized = data.astype(dtype).astype(np.float32)
+        full_data_cost = np.square(quantized - quantized.mean(axis=0)).sum()
+        assert inertia == pytest.approx(full_data_cost, rel=0.005)
+    assert float(row["time"]) > 0

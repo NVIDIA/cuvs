@@ -35,7 +35,8 @@ from .run_cluster import run_cluster_benchmark
 @click.option(
     "--algorithms",
     default=None,
-    help="Comma separated list of algorithms to run (default: all)",
+    help="Comma separated list of algorithms. cuvs_superkmeans must be selected "
+    "explicitly and requires a supported GPU and more than 1024 dimensions.",
 )
 @click.option(
     "--groups",

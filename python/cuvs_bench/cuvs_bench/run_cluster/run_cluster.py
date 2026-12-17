@@ -43,6 +43,8 @@ _CPP_DTYPES = {
     "int8": "int8",
 }
 _FLOAT32_ONLY_ALGO = "cuvs_kmeans"
+_SUPERKMEANS_ALGO = "cuvs_superkmeans"
+_SUPERKMEANS_DTYPES = {"float32", "float16"}
 _CONFIG_FINGERPRINT = "cluster_config_fingerprint"
 
 
@@ -130,17 +132,21 @@ def run_cluster_benchmark(
         loader.load_yaml_file(dataset_configuration or DATASET_CONFIG_PATH),
     )
     dtype = _dataset_dtype(dataset_conf)
-    if dtype != "float32":
-        requested = (algorithms or "").split(",")
-        requested.extend(
-            selection.partition(".")[0]
-            for selection in (algo_groups or "").split(",")
+    requested = set((algorithms or "").split(","))
+    requested.update(
+        selection.partition(".")[0]
+        for selection in (algo_groups or "").split(",")
+    )
+    if dtype != "float32" and _FLOAT32_ONLY_ALGO in requested:
+        raise ValueError(
+            f"{_FLOAT32_ONLY_ALGO} requires float32, but dataset "
+            f"'{dataset}' uses {dtype}."
         )
-        if _FLOAT32_ONLY_ALGO in requested:
-            raise ValueError(
-                f"{_FLOAT32_ONLY_ALGO} requires float32, but dataset "
-                f"'{dataset}' uses {dtype}."
-            )
+    if dtype not in _SUPERKMEANS_DTYPES and _SUPERKMEANS_ALGO in requested:
+        raise ValueError(
+            f"{_SUPERKMEANS_ALGO} requires float32 or float16, but dataset "
+            f"'{dataset}' uses {dtype}."
+        )
     algo_groups_found = loader._discover_algo_groups(
         dataset_conf,
         dataset,
@@ -154,7 +160,9 @@ def run_cluster_benchmark(
     algo_groups_found = [
         entry
         for entry in algo_groups_found
-        if dtype == "float32" or entry[0] != _FLOAT32_ONLY_ALGO
+        if (dtype == "float32" or entry[0] != _FLOAT32_ONLY_ALGO)
+        # SuperKMeans needs a pruning kernel and does not run on low-dimensional datasets.
+        and (entry[0] != _SUPERKMEANS_ALGO or _SUPERKMEANS_ALGO in requested)
     ]
     if not algo_groups_found:
         raise ValueError(

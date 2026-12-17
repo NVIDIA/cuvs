@@ -96,4 +96,39 @@ class cuvs_kmeans_balanced : public algo<T> {
   std::optional<raft::device_matrix<float, int64_t>> centroids_;
 };
 
+template <typename T>
+class cuvs_superkmeans : public algo<T> {
+ public:
+  using param_type = cuvs::cluster::kmeans::experimental::superkmeans_params;
+
+  cuvs_superkmeans(const raft::resources& res, const param_type& param, int64_t n_clusters)
+    : res_(res), param_(param), n_clusters_(n_clusters)
+  {
+  }
+
+  void fit(raft::device_matrix_view<const T, int64_t> X) override
+  {
+    if (!centroids_.has_value() || centroids_->extent(1) != X.extent(1)) {
+      centroids_.emplace(raft::make_device_matrix<float, int64_t>(res_, n_clusters_, X.extent(1)));
+    }
+    cuvs::cluster::kmeans::experimental::fit(res_, param_, X, centroids_->view());
+  }
+
+  [[nodiscard]] auto centroids() const -> raft::device_matrix_view<const float, int64_t> override
+  {
+    return raft::make_const_mdspan(centroids_->view());
+  }
+
+  [[nodiscard]] auto metrics() const -> std::vector<std::tuple<std::string, double>> override
+  {
+    return {{"n_iter", static_cast<double>(param_.n_iters)}};
+  }
+
+ private:
+  const raft::resources& res_;
+  param_type param_;
+  int64_t n_clusters_;
+  std::optional<raft::device_matrix<float, int64_t>> centroids_;
+};
+
 }  // namespace cuvs::bench::cluster

@@ -9,6 +9,8 @@
 #include <cuvs/distance/distance.hpp>
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -75,6 +77,22 @@ inline void parse_param(const nlohmann::json& conf, cuvs::cluster::kmeans::balan
                                "', should be either 'size_sorted' or 'random'");
     }
   }
+}
+
+inline void parse_param(const nlohmann::json& conf,
+                        cuvs::cluster::kmeans::experimental::superkmeans_params& param)
+{
+  if (conf.contains("metric") && parse_metric(conf.at("metric")) != param.metric) {
+    throw std::invalid_argument("cuvs_superkmeans requires the euclidean metric");
+  }
+  if (conf.contains("n_iters")) {
+    const auto n_iters = conf.at("n_iters").get<int64_t>();
+    if (n_iters <= 0 || n_iters > std::numeric_limits<uint32_t>::max()) {
+      throw std::invalid_argument("cuvs_superkmeans n_iters must be a positive uint32 value");
+    }
+    param.n_iters = static_cast<uint32_t>(n_iters);
+  }
+  if (conf.contains("seed")) { param.rng_state.seed = conf.at("seed"); }
 }
 
 }  // namespace cuvs::bench::cluster

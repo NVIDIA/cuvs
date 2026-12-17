@@ -19,6 +19,7 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/nvtx.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/linalg/map.cuh>
 #include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng_state.hpp>
 #include <rmm/mr/per_device_resource.hpp>
@@ -62,6 +63,39 @@ class algo {
 template <typename T>
 auto create_algo(const std::string& name, const nlohmann::json& param, const raft::resources& res)
   -> std::unique_ptr<algo<T>>;
+
+inline auto compute_inertia(const raft::resources& res,
+                            raft::device_matrix_view<const float, int64_t> X,
+                            raft::device_matrix_view<const float, int64_t> centroids) -> double
+{
+  float cost = 0;
+  cuvs::cluster::kmeans::cluster_cost(res, X, centroids, raft::make_host_scalar_view(&cost));
+  return cost;
+}
+
+inline auto compute_inertia(const raft::resources& res,
+                            raft::device_matrix_view<const half, int64_t> X,
+                            raft::device_matrix_view<const float, int64_t> centroids) -> double
+{
+  // cluster_cost accepts FP32 rows. Reuse a bounded buffer for the conversion.
+  constexpr int64_t max_float_elements = (16 * 1024 * 1024) / sizeof(float);
+  const auto n_rows                    = X.extent(0);
+  const auto dim                       = X.extent(1);
+  const auto batch_rows = std::min(n_rows, std::max<int64_t>(1, max_float_elements / dim));
+  auto float_storage    = raft::make_device_matrix<float, int64_t>(res, batch_rows, dim);
+  double total          = 0;
+  for (int64_t start = 0; start < n_rows; start += batch_rows) {
+    const auto rows = std::min(batch_rows, n_rows - start);
+    auto input =
+      raft::make_device_matrix_view<const half, int64_t>(X.data_handle() + start * dim, rows, dim);
+    auto converted =
+      raft::make_device_matrix_view<float, int64_t>(float_storage.data_handle(), rows, dim);
+    raft::linalg::map(
+      res, converted, [] __device__(half value) { return __half2float(value); }, input);
+    total += compute_inertia(res, raft::make_const_mdspan(converted), centroids);
+  }
+  return total;
+}
 
 template <typename T>
 void bench_fit(::benchmark::State& state,
@@ -117,11 +151,12 @@ void bench_fit(::benchmark::State& state,
   }
   // Inertia is a quality measure, not part of the work being timed: compute it after the timed
   // loop, over the full dataset so that subsampled fits are judged on the data they summarize.
-  if constexpr (std::is_same_v<T, float>) {
-    float inertia = 0;
-    cuvs::cluster::kmeans::cluster_cost(
-      *res, X, a->centroids(), raft::make_host_scalar_view(&inertia));
-    state.counters.insert({{"inertia", inertia}});
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    try {
+      state.counters.insert({{"inertia", compute_inertia(*res, X, a->centroids())}});
+    } catch (const std::exception& e) {
+      return state.SkipWithError("Failed to compute inertia: " + std::string(e.what()));
+    }
   }
   state.counters.insert({{"n_rows", static_cast<double>(X_fit.extent(0))},
                          {"dim", static_cast<double>(X_fit.extent(1))}});
