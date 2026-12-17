@@ -341,16 +341,20 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:312`_
 ### merge
 
 ```java
-static CagraIndex merge(CagraIndex[] indexes) throws Throwable
+static CagraIndex merge(CagraIndex[] indexes, PaddedDataset mergedDataset) throws Throwable
 ```
 
 Merges multiple CAGRA indexes into a single index using default merge parameters.
+
+The caller is responsible for concatenating every input index's dataset (in `indexes` order) into a single caller-owned padded dataset before calling this. This mirrors
+the caller-owned-buffer contract used by `updateDataset(PaddedDataset)`. Keep `mergedDataset` alive for as long as the returned index remains in use.
 
 **Parameters**
 
 | Name | Description |
 | --- | --- |
 | `indexes` | Array of CAGRA indexes to merge |
+| `mergedDataset` | Caller-owned padded dataset holding the concatenation of every input index's rows, in `indexes` order |
 
 **Returns**
 
@@ -362,12 +366,12 @@ A new merged CAGRA index
 | --- | --- |
 | `Throwable` | if an error occurs during the merge operation |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:324`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:331`_
 
 ### merge
 
 ```java
-static CagraIndex merge(CagraIndex[] indexes, CagraIndexParams mergeParams) throws Throwable
+static CagraIndex merge(CagraIndex[] indexes, PaddedDataset mergedDataset, CagraIndexParams mergeParams) throws Throwable
 ```
 
 Merges multiple CAGRA indexes into a single index with the specified merge parameters.
@@ -377,6 +381,7 @@ Merges multiple CAGRA indexes into a single index with the specified merge param
 | Name | Description |
 | --- | --- |
 | `indexes` | Array of CAGRA indexes to merge |
+| `mergedDataset` | Caller-owned padded dataset holding the concatenation of every input index's rows, in `indexes` order |
 | `mergeParams` | Parameters to control the merge operation, or null to use defaults |
 
 **Returns**
@@ -389,30 +394,24 @@ A new merged CAGRA index
 | --- | --- |
 | `Throwable` | if an error occurs during the merge operation |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:336`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:345`_
 
 ### merge
 
 ```java
-static CagraIndex merge(CagraIndex[] indexes, CagraIndexParams mergeParams, BitSet rowFilter) throws Throwable
+static CagraIndex merge(CagraIndex[] indexes, PaddedDatasetView mergedDataset) throws Throwable
 ```
 
-Merges multiple CAGRA indexes into a single index, keeping only the rows selected by
-`rowFilter`.
-
-The merge concatenates the input datasets in the order the indexes are given, so bit
-`i` of the filter refers to row `i` of that concatenation: bits `0` to
-`indexes[0].size() - 1` address the first index, the bits that follow address the second,
-and so on. A set bit keeps the row; a clear bit drops it. The rows that survive keep
-their relative order and are packed together, so the merged index has one row per set bit.
+Merges multiple CAGRA indexes into a single index using default merge parameters, from a
+caller-owned padded dataset view over a buffer that is already padded to CAGRA's required
+row stride.
 
 **Parameters**
 
 | Name | Description |
 | --- | --- |
 | `indexes` | Array of CAGRA indexes to merge |
-| `mergeParams` | Parameters to control the merge operation, or null to use defaults |
-| `rowFilter` | The rows to keep, or null to keep all of them. A BitSet shorter than the total row count is valid: the rows beyond its logical length are treated as clear (dropped). A bit set at a position at or beyond the total row count throws `IllegalArgumentException`. |
+| `mergedDataset` | Caller-owned padded dataset view holding the concatenation of every input index's rows, in `indexes` order |
 
 **Returns**
 
@@ -422,10 +421,105 @@ A new merged CAGRA index
 
 | Type | Description |
 | --- | --- |
-| `IllegalArgumentException` | if `rowFilter` has a bit set beyond the last row, or if it is non-null but keeps no rows at all |
 | `Throwable` | if an error occurs during the merge operation |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:360`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:368`_
+
+### merge
+
+```java
+static CagraIndex merge(CagraIndex[] indexes, PaddedDatasetView mergedDataset, CagraIndexParams mergeParams) throws Throwable
+```
+
+Merges multiple CAGRA indexes into a single index with the specified merge parameters, from a
+caller-owned padded dataset view over a buffer that is already padded to CAGRA's required
+row stride.
+
+**Parameters**
+
+| Name | Description |
+| --- | --- |
+| `indexes` | Array of CAGRA indexes to merge |
+| `mergedDataset` | Caller-owned padded dataset view holding the concatenation of every input index's rows, in `indexes` order |
+| `mergeParams` | Parameters to control the merge operation, or null to use defaults |
+
+**Returns**
+
+A new merged CAGRA index
+
+**Throws**
+
+| Type | Description |
+| --- | --- |
+| `Throwable` | if an error occurs during the merge operation |
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:384`_
+
+### concatenateDatasets
+
+```java
+static PaddedDataset concatenateDatasets(CagraIndex[] indexes) throws Throwable
+```
+
+Concatenates every input index's dataset (unfiltered, in `indexes` order) into a
+freshly allocated, owning padded dataset, for use as `mergedDataset` in
+`merge(CagraIndex[], PaddedDataset)`.
+
+This is an optional convenience for building the unfiltered `mergedDataset`; callers
+that already have their own concatenated buffer are not required to use it. Keep the returned
+dataset alive for as long as any index built from it remains in use.
+
+**Parameters**
+
+| Name | Description |
+| --- | --- |
+| `indexes` | Array of CAGRA indexes to concatenate, in the order they will be passed to `merge(CagraIndex[], PaddedDataset)` |
+
+**Returns**
+
+A newly allocated owning padded dataset containing every index's rows, concatenated in `indexes` order
+
+**Throws**
+
+| Type | Description |
+| --- | --- |
+| `Throwable` | if an error occurs |
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:411`_
+
+### concatenateAndFilterDatasets
+
+```java
+static PaddedDataset concatenateAndFilterDatasets(CagraIndex[] indexes, BitSet filter) throws Throwable
+```
+
+Concatenates every input index's dataset (in `indexes` order), retaining only the rows
+selected by `filter`, into a freshly allocated, owning padded dataset, for use as
+`mergedDataset` in
+`merge(CagraIndex[], PaddedDataset, CagraIndexParams)`.
+
+This is an optional convenience for building the filtered `mergedDataset`; callers
+that already have their own filtered, concatenated buffer are not required to use it. Keep
+the returned dataset alive for as long as any index built from it remains in use.
+
+**Parameters**
+
+| Name | Description |
+| --- | --- |
+| `indexes` | Array of CAGRA indexes to concatenate, in the order they will be passed to `merge(CagraIndex[], PaddedDataset, CagraIndexParams)` |
+| `filter` | Bitset selecting which rows (over the concatenation of every index's rows, in `indexes` order) survive into the output; a set bit keeps the row |
+
+**Returns**
+
+A newly allocated owning padded dataset containing every index's surviving rows, concatenated in `indexes` order
+
+**Throws**
+
+| Type | Description |
+| --- | --- |
+| `Throwable` | if an error occurs |
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:434`_
 
 ### isPaddedDataset
 
@@ -451,7 +545,7 @@ copy it into padded storage it already occupies, and one that is not has to go t
 
 true when the rows are already padded the way CAGRA requires
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:388`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:466`_
 
 ## CagraIndex.DatasetView
 
@@ -661,7 +755,7 @@ The `from*` methods are `default` methods that throw
 `UnsupportedOperationException`, so that implementations written before they existed
 still compile; the built-in provider implements all of them.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:416`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:494`_
 
 ### fromDataset
 
@@ -685,7 +779,7 @@ owns it.
 
 a builder for the optional inputs
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:428`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:506`_
 
 ### fromDataset
 
@@ -707,7 +801,7 @@ owns, so changes made to the array before then reach the index.
 
 a builder for the optional inputs
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:440`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:518`_
 
 ### fromBbq
 
@@ -734,7 +828,7 @@ must stay open for as long as the index is in use. Unless a dense dataset is att
 
 a builder for the optional inputs
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:457`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:535`_
 
 ### fromBbq
 
@@ -768,7 +862,7 @@ a builder for the optional inputs
 | --- | --- |
 | `IllegalArgumentException` | if both quantizers use the same layout |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:476`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:554`_
 
 ### fromGraph
 
@@ -804,7 +898,7 @@ a builder for the optional inputs
 | --- | --- |
 | `IllegalArgumentException` | if `dataset` is not in device memory |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:497`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:575`_
 
 ### fromSerialized
 
@@ -827,7 +921,7 @@ closing it is left to the caller. The index owns the loaded dataset unless
 
 a builder for the optional inputs
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:511`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:589`_
 
 ### from
 
@@ -850,7 +944,7 @@ needed. Unlike `fromSerialized(InputStream)`, `build()` closes it.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:524`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:602`_
 
 ### from
 
@@ -876,7 +970,7 @@ serialized index. Keep `outDataset` alive while the built index is in use. Unlik
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:539`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:617`_
 
 ### from
 
@@ -889,7 +983,7 @@ previously built graph.
 
 **Deprecated:** Use `fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`, which takes the metric directly.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:549`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:627`_
 
 ### withDataset
 
@@ -911,7 +1005,7 @@ Sets the dataset vectors for building the `CagraIndex`.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:559`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:637`_
 
 ### withDataset
 
@@ -938,7 +1032,7 @@ with the caller.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:576`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:654`_
 
 ### withBbqDataset
 
@@ -958,7 +1052,7 @@ closed with it.
 
 **Deprecated:** Use `fromBbq(BbqQuantizer)` or `fromBbq(BbqQuantizer, BbqQuantizer)`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:593`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:671`_
 
 ### withIndexParams
 
@@ -981,7 +1075,7 @@ Builder.
 
 An instance of this Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:607`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:685`_
 
 ### build
 
@@ -1002,7 +1096,7 @@ because the loaded index has its own.
 
 an instance of CagraIndex
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:622`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:700`_
 
 ## CagraIndex.FromDatasetBuilder
 
@@ -1013,7 +1107,7 @@ public static interface FromDatasetBuilder
 Builds a `CagraIndex` from dense vectors. Returned by
 `Builder.fromDataset(CuVSMatrix)` and `Builder.fromDataset(float[][])`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:634`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:712`_
 
 ### withIndexParams
 
@@ -1040,7 +1134,7 @@ this builder
 | --- | --- |
 | `IllegalStateException` | if called more than once |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:644`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:722`_
 
 ### build
 
@@ -1064,7 +1158,7 @@ the new index
 | `IllegalArgumentException` | if the array given to `Builder.fromDataset(float[][])` is empty or its rows differ in length |
 | `Throwable` | if the build fails |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:658`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:736`_
 
 ## CagraIndex.FromBbqBuilder
 
@@ -1075,7 +1169,7 @@ public static interface FromBbqBuilder
 Builds a `CagraIndex` from BBQ-encoded vectors. Returned by
 `Builder.fromBbq(BbqQuantizer)` and `Builder.fromBbq(BbqQuantizer, BbqQuantizer)`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:665`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:743`_
 
 ### withDenseDataset
 
@@ -1103,7 +1197,7 @@ this builder
 | --- | --- |
 | `IllegalStateException` | if called more than once |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:676`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:754`_
 
 ### withIndexParams
 
@@ -1134,7 +1228,7 @@ this builder
 | `IllegalArgumentException` | if the parameters ask for another graph build algorithm, or for a metric other than the quantizers' |
 | `IllegalStateException` | if called more than once |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:691`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:769`_
 
 ### build
 
@@ -1157,7 +1251,7 @@ the new index
 | `IllegalStateException` | if `build()` was already called, whether or not it succeeded |
 | `Throwable` | if the build fails |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:703`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:781`_
 
 ## CagraIndex.FromGraphBuilder
 
@@ -1168,7 +1262,7 @@ public static interface FromGraphBuilder
 Creates a `CagraIndex` around a graph built earlier. Returned by
 `Builder.fromGraph(CagraIndexParams.CuvsDistanceType, CuVSMatrix, CuVSMatrix)`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:710`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:788`_
 
 ### build
 
@@ -1191,7 +1285,7 @@ the new index
 | `IllegalStateException` | if `build()` was already called, whether or not it succeeded |
 | `Throwable` | if the index can't be created |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:722`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:800`_
 
 ## CagraIndex.FromSerializedBuilder
 
@@ -1201,7 +1295,7 @@ public static interface FromSerializedBuilder
 
 Loads a serialized `CagraIndex`. Returned by `Builder.fromSerialized(InputStream)`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:728`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:806`_
 
 ### withOutputDataset
 
@@ -1230,7 +1324,7 @@ this builder
 | --- | --- |
 | `IllegalStateException` | if called more than once |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:740`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:818`_
 
 ### build
 
@@ -1253,4 +1347,4 @@ the loaded index
 | `IllegalStateException` | if `build()` was already called, whether or not it succeeded |
 | `Throwable` | if the index can't be loaded |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:752`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraIndex.java:830`_
