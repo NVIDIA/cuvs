@@ -7,6 +7,10 @@
 
 list(APPEND CMAKE_MODULE_PATH "${CUVS_SOURCE_DIR}")
 
+if(BUILD_CPU_ONLY)
+  message(FATAL_ERROR "The clustering benchmarks require a CUDA build")
+endif()
+
 find_package(Threads REQUIRED)
 
 # ##################################################################################################
@@ -50,7 +54,7 @@ function(ConfigureClusterBench)
                POSITION_INDEPENDENT_CODE ON
                INTERFACE_POSITION_INDEPENDENT_CODE ON
                BUILD_RPATH "\$ORIGIN"
-               INSTALL_RPATH "\$ORIGIN"
+               INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../${lib_dir}"
   )
 
   target_compile_options(
@@ -76,4 +80,9 @@ if(NOT TARGET CUVS_CLUSTER_BENCH_ALL)
   add_custom_target(CUVS_CLUSTER_BENCH_ALL)
 endif()
 
-ConfigureClusterBench(NAME CUVS_KMEANS PATH src/cuvs/cuvs_benchmark.cu LINKS cuvs)
+if(TARGET cuvs)
+  set(cluster_cuvs_target cuvs)
+else()
+  set(cluster_cuvs_target cuvs_static)
+endif()
+ConfigureClusterBench(NAME CUVS_KMEANS PATH src/cuvs/cuvs_benchmark.cu LINKS ${cluster_cuvs_target})

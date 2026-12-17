@@ -87,19 +87,22 @@ def main(
     force,
     dry_run,
 ):
-    run_cluster_benchmark(
-        dataset=dataset,
-        dataset_path=dataset_path,
-        dataset_configuration=dataset_configuration,
-        algorithm_configuration=configuration,
-        algorithms=algorithms,
-        groups=groups,
-        algo_groups=algo_groups,
-        subset_size=subset_size,
-        executable_dir=executable_dir,
-        force=force,
-        dry_run=dry_run,
-    )
+    try:
+        run_cluster_benchmark(
+            dataset=dataset,
+            dataset_path=dataset_path,
+            dataset_configuration=dataset_configuration,
+            algorithm_configuration=configuration,
+            algorithms=algorithms,
+            groups=groups,
+            algo_groups=algo_groups,
+            subset_size=subset_size,
+            executable_dir=executable_dir,
+            force=force,
+            dry_run=dry_run,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
 
 
 if __name__ == "__main__":

@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 import yaml
 from click.testing import CliRunner
-
 from cuvs_bench.orchestrator.config_loaders import CppGBenchConfigLoader
 from cuvs_bench.run.data_export import convert_json_to_csv_build
 from cuvs_bench.run_cluster.__main__ import main
@@ -46,7 +45,7 @@ def dataset_dir(tmp_path):
     return tmp_path
 
 
-def _fake_executable(directory, exit_code=0):
+def _fake_executable(directory, exit_code=0, case_error=False):
     """A stand-in for the C++ binary that writes canned gbench output."""
     path = os.path.join(directory, EXECUTABLE)
     script = f"""#!{sys.executable}
@@ -59,6 +58,8 @@ benchmarks = [
       "inertia": 42.0, **c["param"]}}
     for c in conf["clustering"]
 ]
+if {case_error!r}:
+    benchmarks[0].update(error_occurred=True, error_message="fit failed")
 json.dump({{"context": {{"dataset": conf["dataset"]["name"]}},
            "benchmarks": benchmarks}}, open(args["--benchmark_out"], "w"))
 sys.exit({exit_code})
@@ -188,32 +189,130 @@ def test_cli_fake_executable(dataset_dir, gpu_present):
     ]
     assert rows[0]["inertia"] == "42.0"
 
-    # Existing results are kept unless --force is given.
+    # Matching results are reused. A new subset or grid triggers a rerun.
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0
+    assert "matches the configuration" in result.output
+    subset_args = args + ["--subset-size=64"]
+    assert CliRunner().invoke(main, subset_args).exit_code == 0
+    assert csv_file.exists()
+    config = dataset_dir / "kmeans.yaml"
+    config.write_text(
+        "name: cuvs_kmeans\ngroups:\n  test:\n    fit:\n      n_clusters: [8]\n"
+    )
+    grid_args = subset_args + [f"--configuration={config}"]
+    assert CliRunner().invoke(main, grid_args).exit_code == 0
+    with csv_file.open() as f:
+        assert next(csv.DictReader(f))["n_clusters"] == "8"
+
+    # Legacy JSON without a fingerprint is refreshed, and --force still works.
+    out_json = csv_file.with_suffix(".json")
+    legacy_result = json.loads(out_json.read_text())
+    legacy_result["context"] = {}
+    out_json.write_text(json.dumps(legacy_result))
+    assert CliRunner().invoke(main, grid_args).exit_code == 0
+    assert json.loads(out_json.read_text())["context"]
     os.remove(csv_file)
-    assert CliRunner().invoke(main, args).exit_code == 0
-    assert not csv_file.exists()
-    assert CliRunner().invoke(main, args + ["--force"]).exit_code == 0
+    assert CliRunner().invoke(main, grid_args + ["--force"]).exit_code == 0
     assert csv_file.exists()
 
 
-def test_cli_executable_failure(dataset_dir, gpu_present):
-    result = CliRunner().invoke(
-        main,
-        [
-            "--dataset=blobs",
-            f"--dataset-path={dataset_dir}",
-            f"--dataset-configuration={dataset_dir / 'datasets.yaml'}",
-            "--algorithms=cuvs_kmeans",
-            "--groups=test",
-            f"--executable-dir={_fake_executable(dataset_dir, exit_code=1)}",
-        ],
+def _cluster_args(dataset_dir, executable_dir):
+    return [
+        "--dataset=blobs",
+        f"--dataset-path={dataset_dir}",
+        f"--dataset-configuration={dataset_dir / 'datasets.yaml'}",
+        f"--executable-dir={executable_dir}",
+    ]
+
+
+def test_cli_rejects_missing_executable(dataset_dir, gpu_present, monkeypatch):
+    monkeypatch.setattr(
+        CppGBenchConfigLoader, "get_build_path", lambda *args: None
     )
+    result = CliRunner().invoke(main, _cluster_args(dataset_dir, dataset_dir))
     assert result.exit_code != 0
-    assert "cuvs_kmeans,test" in str(result.exception)
-    # The partial output is removed so that the next run retries it.
-    assert not (
+    assert "No runnable clustering benchmarks selected" in result.output
+
+
+def test_cli_rejects_empty_selection(dataset_dir, gpu_present):
+    args = _cluster_args(dataset_dir, _fake_executable(dataset_dir))
+    result = CliRunner().invoke(main, args + ["--groups=missing"])
+    assert result.exit_code != 0
+    assert "No runnable clustering benchmarks selected" in result.output
+
+
+def test_cli_cache_tracks_executable(dataset_dir, gpu_present):
+    args = _cluster_args(dataset_dir, _fake_executable(dataset_dir))
+    args += ["--algorithms=cuvs_kmeans", "--groups=test"]
+    assert CliRunner().invoke(main, args).exit_code == 0
+
+    alternate = dataset_dir / "other_build"
+    alternate.mkdir()
+    _fake_executable(alternate)
+    result = CliRunner().invoke(main, args + [f"--executable-dir={alternate}"])
+    assert result.exit_code == 0, result.output
+    assert "matches the configuration" not in result.output
+
+    _fake_executable(alternate, exit_code=1)
+    result = CliRunner().invoke(main, args + [f"--executable-dir={alternate}"])
+    assert result.exit_code != 0
+    assert "exit code 1" in result.output
+
+
+def test_cli_algorithm_dtype(dataset_dir, gpu_present):
+    (dataset_dir / "blobs" / "base.fbin").rename(
+        dataset_dir / "blobs" / "base.f16bin"
+    )
+    config = dataset_dir / "datasets.yaml"
+    config.write_text("- name: blobs\n  base_file: blobs/base.f16bin\n")
+    args = [
+        "--dataset=blobs",
+        f"--dataset-path={dataset_dir}",
+        f"--dataset-configuration={config}",
+        "--groups=test",
+        f"--executable-dir={_fake_executable(dataset_dir)}",
+        "--dry-run",
+    ]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert "cuvs_kmeans_balanced,test" in result.output
+    assert "cuvs_kmeans,test" not in result.output
+    for flag in ("--algorithms=cuvs_kmeans", "--algo-groups=cuvs_kmeans.test"):
+        result = CliRunner().invoke(main, args + [flag])
+        assert result.exit_code != 0
+        assert "cuvs_kmeans requires float32" in result.output
+
+
+@pytest.mark.parametrize("exit_code,case_error", [(1, False), (0, True)])
+def test_cli_executable_failure(
+    dataset_dir, gpu_present, exit_code, case_error
+):
+    executable_dir = _fake_executable(dataset_dir, exit_code, case_error)
+    args = [
+        "--dataset=blobs",
+        f"--dataset-path={dataset_dir}",
+        f"--dataset-configuration={dataset_dir / 'datasets.yaml'}",
+        "--algorithms=cuvs_kmeans",
+        "--groups=test",
+        f"--executable-dir={executable_dir}",
+    ]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code != 0
+    assert "cuvs_kmeans,test" in result.output
+    assert ("fit failed" if case_error else "exit code 1") in result.output
+    out_json = (
         dataset_dir / "blobs" / "result" / "cluster" / "cuvs_kmeans,test.json"
-    ).exists()
+    )
+    assert not out_json.exists()
+    assert not out_json.with_suffix(".csv").exists()
+
+    _fake_executable(dataset_dir)
+    assert CliRunner().invoke(main, args).exit_code == 0
+    previous = out_json.read_bytes()
+    _fake_executable(dataset_dir, exit_code, case_error)
+    assert CliRunner().invoke(main, args + ["--force"]).exit_code != 0
+    assert out_json.read_bytes() == previous
 
 
 def test_cli_end_to_end(dataset_dir):

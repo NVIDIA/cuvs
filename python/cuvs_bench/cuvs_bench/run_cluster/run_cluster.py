@@ -11,11 +11,12 @@ named parameter groups whose ``fit`` lists are expanded into all combinations.
 Datasets are taken from the same ``datasets.yaml`` as the ANN benchmark.
 """
 
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
-from typing import Dict, List, Optional
+from pathlib import Path
 
 import numpy as np
 
@@ -41,9 +42,15 @@ _CPP_DTYPES = {
     "uint8": "uint8",
     "int8": "int8",
 }
+_FLOAT32_ONLY_ALGO = "cuvs_kmeans"
+_CONFIG_FINGERPRINT = "cluster_config_fingerprint"
 
 
-def cluster_name(algo: str, group: str, params: Dict) -> str:
+def _dataset_dtype(dataset_conf: dict) -> str:
+    return np.dtype(dtype_from_filename(dataset_conf["base_file"])).name
+
+
+def cluster_name(algo: str, group: str, params: dict) -> str:
     """Benchmark case name, following the ANN index naming convention."""
     name = algo if group == "base" else f"{algo}_{group}"
     for key, val in params.items():
@@ -56,11 +63,11 @@ def prepare_conf(
     algo: str,
     group: str,
     group_conf: dict,
-    subset_size: Optional[int] = None,
+    subset_size: int | None = None,
 ) -> dict:
     """Build the JSON configuration consumed by a ``*_CLUSTER_BENCH`` binary."""
     base_file = dataset_conf["base_file"]
-    dtype = np.dtype(dtype_from_filename(base_file)).name
+    dtype = _dataset_dtype(dataset_conf)
     if dtype not in _CPP_DTYPES:
         raise ValueError(
             f"Dataset '{dataset_conf['name']}' ({base_file}) has data type "
@@ -86,32 +93,54 @@ def prepare_conf(
     return {"dataset": dataset, "clustering": clustering}
 
 
+def _matches_config(output: Path, fingerprint: str) -> bool:
+    if not output.with_suffix(".csv").is_file():
+        return False
+    try:
+        result = json.loads(output.read_text())
+        return result["context"][_CONFIG_FINGERPRINT] == fingerprint
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return False
+
+
 def run_cluster_benchmark(
     dataset: str,
     dataset_path: str,
-    dataset_configuration: Optional[str] = None,
-    algorithm_configuration: Optional[str] = None,
-    algorithms: Optional[str] = None,
-    groups: Optional[str] = "base",
-    algo_groups: Optional[str] = None,
-    subset_size: Optional[int] = None,
-    executable_dir: Optional[str] = None,
+    dataset_configuration: str | None = None,
+    algorithm_configuration: str | None = None,
+    algorithms: str | None = None,
+    groups: str | None = "base",
+    algo_groups: str | None = None,
+    subset_size: int | None = None,
+    executable_dir: str | None = None,
     force: bool = False,
     dry_run: bool = False,
     config_path: str = CONFIG_PATH,
-) -> List[str]:
+) -> list[str]:
     """
     Run every selected (algorithm, group) and return the paths of the CSVs.
 
     Results are written to ``<dataset_path>/<dataset>/result/cluster/`` as
     ``<algo>,<group>.json`` (Google Benchmark output) and ``.csv``.
-    Raises ``RuntimeError`` if any benchmark executable fails.
+    Raises ``RuntimeError`` if a benchmark executable or case fails.
     """
     loader = CppGBenchConfigLoader(config_path, executable_subdir="cluster")
     dataset_conf = loader.get_dataset_configuration(
         dataset,
         loader.load_yaml_file(dataset_configuration or DATASET_CONFIG_PATH),
     )
+    dtype = _dataset_dtype(dataset_conf)
+    if dtype != "float32":
+        requested = (algorithms or "").split(",")
+        requested.extend(
+            selection.partition(".")[0]
+            for selection in (algo_groups or "").split(",")
+        )
+        if _FLOAT32_ONLY_ALGO in requested:
+            raise ValueError(
+                f"{_FLOAT32_ONLY_ALGO} requires float32, but dataset "
+                f"'{dataset}' uses {dtype}."
+            )
     algo_groups_found = loader._discover_algo_groups(
         dataset_conf,
         dataset,
@@ -122,15 +151,22 @@ def run_cluster_benchmark(
         algo_groups=algo_groups,
         executable_dir=executable_dir,
     )
+    algo_groups_found = [
+        entry
+        for entry in algo_groups_found
+        if dtype == "float32" or entry[0] != _FLOAT32_ONLY_ALGO
+    ]
+    if not algo_groups_found:
+        raise ValueError(
+            f"No runnable clustering benchmarks selected for '{dataset}'."
+        )
 
-    result_dir = os.path.join(dataset_path, dataset, "result", "cluster")
+    result_dir = Path(dataset_path) / dataset / "result" / "cluster"
     out_files, failures = [], []
     for algo, group, group_conf, meta in algo_groups_found:
-        out_json = os.path.join(result_dir, f"{meta['file_name'][0]}.json")
-        if os.path.exists(out_json) and not force:
-            print(f"-- {out_json} exists, skipping (use --force).")
-            continue
         conf = prepare_conf(dataset_conf, algo, group, group_conf, subset_size)
+        out_json = result_dir / f"{meta['file_name'][0]}.json"
+        out_csv = out_json.with_suffix(".csv")
         with tempfile.NamedTemporaryFile(
             "w", suffix=".json", delete=False
         ) as f:
@@ -141,24 +177,56 @@ def run_cluster_benchmark(
             f"--data_prefix={dataset_path}",
             "--benchmark_counters_tabular=true",
             "--benchmark_out_format=json",
-            f"--benchmark_out={out_json}",
-            conf_file,
         ]
         try:
             if dry_run:
+                preview = cmd + [f"--benchmark_out={out_json}", conf_file]
                 print(
-                    f"Benchmark command for {algo},{group}:\n{' '.join(cmd)}\n"
+                    f"Benchmark command for {algo},{group}:\n{' '.join(preview)}\n"
                     f"with configuration:\n{json.dumps(conf, indent=2)}"
                 )
                 continue
-            os.makedirs(result_dir, exist_ok=True)
-            subprocess.run(cmd, check=True)
-            out_files.append(out_json.removesuffix(".json") + ".csv")
+            executable = Path(meta["executable_path"]).resolve()
+            with executable.open("rb") as binary:
+                digest = hashlib.file_digest(binary, "sha256").hexdigest()
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    [conf, str(executable), digest], sort_keys=True
+                ).encode()
+            ).hexdigest()
+            if not force and _matches_config(out_json, fingerprint):
+                print(
+                    f"-- {out_json} matches the configuration, skipping (use --force)."
+                )
+                continue
+            result_dir.mkdir(parents=True, exist_ok=True)
+            # Keep the last successful output until its replacement is complete.
+            with tempfile.TemporaryDirectory(dir=result_dir) as tmp_dir:
+                pending = Path(tmp_dir) / out_json.name
+                subprocess.run(
+                    cmd + [f"--benchmark_out={pending}", conf_file], check=True
+                )
+                result = json.loads(pending.read_text())
+                cases = result["benchmarks"]
+                if not cases:
+                    raise ValueError("benchmark produced no cases")
+                errors = [
+                    f"{case['name']}: {case.get('error_message', 'failed')}"
+                    for case in cases
+                    if case.get("error_occurred")
+                ]
+                if errors:
+                    raise ValueError("; ".join(errors))
+                result.setdefault("context", {})[_CONFIG_FINGERPRINT] = (
+                    fingerprint
+                )
+                pending.write_text(json.dumps(result, indent=2) + "\n")
+                pending.replace(out_json)
+            out_files.append(str(out_csv))
         except subprocess.CalledProcessError as e:
             failures.append(f"{algo},{group} (exit code {e.returncode})")
-            # A partial output would be skipped as done on the next run.
-            if os.path.exists(out_json):
-                os.remove(out_json)
+        except (OSError, KeyError, ValueError) as e:
+            failures.append(f"{algo},{group} ({e})")
         finally:
             os.remove(conf_file)
 
