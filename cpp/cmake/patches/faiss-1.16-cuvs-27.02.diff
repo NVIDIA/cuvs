@@ -4,12 +4,12 @@ index fb6cf16..4dc6afb 100644
 +++ b/faiss/gpu/Dataset.cu
 @@ -156,7 +156,7 @@ struct TypedDatasetStorage : DatasetStorage {
      explicit TypedDatasetStorage(Storage value) : value_(std::move(value)) {}
- 
+
      const void* getData() const override {
 -        return value_.view().data_handle();
 +        return value_.data_const_view().data_handle();
      }
- 
+
      Storage value_;
 @@ -173,15 +173,15 @@ std::unique_ptr<DatasetStorage> makeOwnedStorage(
      const auto dim = static_cast<int64_t>(source.getDim());
@@ -29,7 +29,7 @@ index fb6cf16..4dc6afb 100644
 +    using Owner = cuvs::device_padded_dataset<T, int64_t>;
      return std::make_unique<TypedDatasetStorage<Owner>>(std::move(*owner));
  }
- 
+
 @@ -316,7 +316,7 @@ Dataset Dataset::makeDevicePadded(
      FAISS_THROW_IF_NOT_MSG(
              src.layout != Layout::BBQ,
@@ -47,7 +47,7 @@ index fb6cf16..4dc6afb 100644
 +            cuvs::padded_row_width(
                      impl.dim, elementSize(impl.numericType));
  }
- 
+
 diff --git a/faiss/gpu/impl/BinaryCuvsCagra.cu b/faiss/gpu/impl/BinaryCuvsCagra.cu
 index 826837c..3947719 100644
 --- a/faiss/gpu/impl/BinaryCuvsCagra.cu
