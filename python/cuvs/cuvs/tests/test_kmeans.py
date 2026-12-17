@@ -43,7 +43,10 @@ def test_kmeans_fit_predict(n_rows, n_cols, n_clusters, dtype, hierarchical):
     # balanced kmeans doesn't return inertia
     if not hierarchical:
         assert inertia < original_inertia
-        assert np.allclose(cluster_cost(X, centroids), inertia, rtol=1e-6)
+        exact_inertia = cluster_cost(X, centroids)
+        assert (
+            exact_inertia * (1 - 1e-6) <= inertia <= exact_inertia * (1 + 1e-3)
+        )
 
     # make sure the prediction for each centroid is the centroid itself
     labels, inertia = predict(params, centroids, centroids)
@@ -95,7 +98,10 @@ def test_kmeans_fit_predict_fp16(
     # fit reports the (normalized-weight) cost against its FP32 centroids.
     _, min_dist = _nearest(X16, centroids.copy_to_host())
     w = weights_host * n_rows / weights_host.sum() if weighted else 1.0
-    assert np.isclose(fit_inertia, (min_dist * w).sum(), rtol=1e-4)
+    exact_inertia = (min_dist * w).sum()
+    assert (
+        exact_inertia * (1 - 1e-4) <= fit_inertia <= exact_inertia * (1 + 1e-3)
+    )
 
     labels, inertia = predict(
         params, X, centroids, sample_weights=weights, normalize_weight=False

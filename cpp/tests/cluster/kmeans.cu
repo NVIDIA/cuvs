@@ -908,7 +908,7 @@ TEST(KmeansAutoPadDryRun, PaddedCopy)
   params.n_clusters        = 40;
   params.auto_pad_features = true;
 
-  // Unaligned K <= 128 pads (to 20 / 64); aligned K = 32 does not.
+  // Unaligned K <= 128 pads (to 20 / 64) when cuTile runs the 1-NN; aligned K = 32 never does.
   for (int n_features : {17, 61, 32}) {
     SCOPED_TRACE(n_features);
     auto X = raft::make_device_matrix<float, int>(handle, n_samples, n_features);
@@ -928,7 +928,22 @@ TEST(KmeansAutoPadDryRun, PaddedCopy)
     ASSERT_EQ(decisions.size(), 2u);
     EXPECT_EQ(decisions[0], decisions[1]);  // the dry run decides like the real run
 
-    const int expected = n_features % 4 == 0 ? 0 : (n_features + 3) / 4 * 4;
+    // Padding only helps cuTile, which may be unavailable (e.g. CUDA 12 builds).
+    const int padded = raft::round_up_safe(n_features, 4);
+    const auto plan  = cuvs::cluster::kmeans::detail::probe_kmeans_top_1_nn(
+      handle,
+      X.data_handle(),
+      X.data_handle(),
+      n_samples,
+      params.n_clusters,
+      padded,
+      params.metric,
+      params.batch_samples,
+      params.batch_centroids,
+      cuvs::distance::detail::Top1nnBackend::Auto);
+    const bool cutile =
+      plan.available && plan.backend == cuvs::distance::detail::Top1nnBackend::Cutile;
+    const int expected = n_features % 4 == 0 || !cutile ? 0 : padded;
     EXPECT_EQ(decisions[1], expected);
     if (expected > 0) {
       EXPECT_GE(raft::util::dry_run_execute(handle, pad_x).device_large_workspace,

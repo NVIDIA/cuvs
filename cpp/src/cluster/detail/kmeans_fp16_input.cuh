@@ -173,10 +173,14 @@ class fp16_kmeans_input {
                raft::device_vector_view<float, IndexT> counts,
                raft::device_scalar_view<float> cost,
                rmm::device_uvector<char>& reduction_workspace,
-               raft::device_scalar_view<float> batch_cost)
+               raft::device_scalar_view<float> batch_cost,
+               std::optional<raft::device_vector_view<IndexT, IndexT>> labels = std::nullopt)
   {
     const auto stream = raft::resource::get_cuda_stream(handle);
     const IndexT rows = input.extent(0), clusters = centroids.extent(0), d = input.extent(1);
+    if (labels.has_value()) {
+      RAFT_EXPECTS(labels->extent(0) == rows, "labels must have one entry per input row");
+    }
     const auto result =
       assign(handle, input, input_norms, metric, batch_samples, batch_centroids, output, workspace);
     if (!result.has_value()) {
@@ -188,6 +192,11 @@ class fp16_kmeans_input {
         const auto batch  = promote(handle,
                                    raft::make_device_matrix_view<const half, IndexT>(
                                      input.data_handle() + std::size_t(offset) * d, size, d));
+        std::optional<raft::device_vector_view<IndexT, IndexT>> batch_labels = std::nullopt;
+        if (labels.has_value()) {
+          batch_labels =
+            raft::make_device_vector_view<IndexT, IndexT>(labels->data_handle() + offset, size);
+        }
         process_batch<float, IndexT>(
           handle,
           batch,
@@ -208,15 +217,24 @@ class fp16_kmeans_input {
           reduction_workspace,
           batch_cost,
           distance::detail::Top1nnBackend::Auto,
-          nullptr);
+          nullptr,
+          batch_labels);
         offset += size;
       }
       return;
     }
-    result->visit_indices([&](auto labels) {
-      compute_centroid_adjustments(
-        handle, input, weights, labels, clusters, sums, counts, reduction_workspace, false);
+    result->visit_indices([&](auto assigned_labels) {
+      compute_centroid_adjustments(handle,
+                                   input,
+                                   weights,
+                                   assigned_labels,
+                                   clusters,
+                                   sums,
+                                   counts,
+                                   reduction_workspace,
+                                   false);
     });
+    if (labels.has_value()) { copyClusterLabels(handle, *result, labels->data_handle()); }
     weightAndComputeClusterCost(handle, *result, weights, metric, workspace, batch_cost);
     raft::linalg::add(
       cost.data_handle(), cost.data_handle(), batch_cost.data_handle(), 1, stream.get());

@@ -803,6 +803,7 @@ __device__ void check_convergence(raft::device_scalar_view<const DataT> clusteri
  * @param[inout]  weight_per_cluster   Running weight counts [n_clusters] (added into)
  * @param[inout]  clustering_cost      Running cost scalar (device) (added into)
  * @param[out]    batch_cost           Reusable scratch scalar for this batch's cost
+ * @param[out]    labels               Optional: nearest centroid of each sample [batch_size]
  */
 template <typename DataT, typename IndexT>
 void process_batch(
@@ -824,8 +825,13 @@ void process_batch(
   rmm::device_uvector<char>& batch_workspace,
   raft::device_scalar_view<DataT> batch_cost,
   cuvs::distance::detail::Top1nnBackend backend = cuvs::distance::detail::Top1nnBackend::Auto,
-  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index = nullptr)
+  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index  = nullptr,
+  std::optional<raft::device_vector_view<IndexT, IndexT>> labels = std::nullopt)
 {
+  if (labels.has_value()) {
+    RAFT_EXPECTS(labels->extent(0) == batch_data.extent(0),
+                 "labels must have one entry per batch row");
+  }
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
 
   const auto result = minClusterAndDistanceCompute<DataT, IndexT>(handle,
@@ -842,11 +848,11 @@ void process_batch(
                                                                   backend,
                                                                   ann_index);
 
-  auto update_centroids = [&](auto labels) {
+  auto update_centroids = [&](auto assigned_labels) {
     compute_centroid_adjustments(handle,
                                  batch_data,
                                  batch_weights,
-                                 labels,
+                                 assigned_labels,
                                  static_cast<IndexT>(centroid_sums.extent(0)),
                                  centroid_sums,
                                  weight_per_cluster,
@@ -854,6 +860,7 @@ void process_batch(
                                  /*reset_sums=*/false);
   };
   result.visit_indices(update_centroids);
+  if (labels.has_value()) { copyClusterLabels(handle, result, labels->data_handle()); }
   weightAndComputeClusterCost(handle, result, batch_weights, metric, workspace, batch_cost);
   raft::linalg::add(clustering_cost.data_handle(),
                     clustering_cost.data_handle(),

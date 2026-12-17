@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../../core/nvtx.hpp"
+#include "../../distance/detail/refine_distance.cuh"
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "kmeans_ann_assignment_core.cuh"
 #include "kmeans_batch_loader.cuh"
@@ -102,6 +103,32 @@ void cluster_cost(
     raft::linalg::map(
       handle, distances, raft::mul_op{}, raft::make_const_mdspan(distances), sample_weight.value());
   }
+  computeClusterCost(handle, distances, workspace, cost, raft::identity_op{}, raft::add_op{});
+}
+
+template <typename InputT, typename DataT, typename IndexT>
+void cluster_cost_from_labels(
+  raft::resources const& handle,
+  raft::device_matrix_view<const InputT, IndexT> X,
+  raft::device_matrix_view<const DataT, IndexT> centroids,
+  const IndexT* labels,
+  raft::device_scalar_view<DataT> cost,
+  raft::device_vector_view<DataT, IndexT> distances,
+  rmm::device_uvector<char>& workspace,
+  std::optional<raft::device_vector_view<const DataT, IndexT>> sample_weight = std::nullopt)
+{
+  const IndexT n_samples = X.extent(0);
+  distances = raft::make_device_vector_view<DataT, IndexT>(distances.data_handle(), n_samples);
+  cuvs::distance::detail::refine_distance(
+    handle,
+    X.data_handle(),
+    centroids.data_handle(),
+    labels,
+    distances.data_handle(),
+    n_samples,
+    X.extent(1),
+    /*sqrt=*/false,
+    sample_weight.has_value() ? sample_weight->data_handle() : nullptr);
   computeClusterCost(handle, distances, workspace, cost, raft::identity_op{}, raft::add_op{});
 }
 
@@ -983,6 +1010,11 @@ void kmeans_fit(
   const auto assignment_backend = use_ann ? cuvs::distance::detail::Top1nnBackend::Cagra
                                           : cuvs::distance::detail::Top1nnBackend::Auto;
 
+  // Last Lloyd iteration's assignment, reused by the final inertia pass when it has settled
+  // (needs at least two iterations to judge that).
+  const bool record_labels = !use_ann && pams.max_iter >= 2;
+  auto fit_labels = raft::make_device_vector<IndexT, IndexT>(handle, record_labels ? n_samples : 0);
+
   auto batch_mr = raft::resource::get_large_workspace_resource_ref(handle);
   auto [batch_copy_stream, enable_prefetch] =
     cuvs::spatial::knn::detail::utils::get_prefetch_stream(handle);
@@ -1142,9 +1174,10 @@ void kmeans_fit(
     auto sqrdNormError    = raft::make_device_scalar<DataT>(handle, DataT{0});
 
     auto d_prior_cost = raft::make_device_scalar<DataT>(handle, DataT{0});
-    auto d_prev_cost  = raft::make_device_scalar<DataT>(handle, DataT{0});  // one iteration back
-    auto d_done_flag  = raft::make_device_scalar<int>(handle, 0);
-    auto h_done_flag  = raft::make_pinned_scalar<int>(handle, 0);
+    // Relative cost change of the last iteration: |cost(i) - cost(i-1)| / |cost(i)|.
+    auto d_last_cost_change = raft::make_device_scalar<DataT>(handle, DataT{0});
+    auto d_done_flag        = raft::make_device_scalar<int>(handle, 0);
+    auto h_done_flag        = raft::make_pinned_scalar<int>(handle, 0);
 
     for (n_current_iter = 1; n_current_iter <= iter_params.max_iter; ++n_current_iter) {
       if (n_current_iter > 1) {
@@ -1228,6 +1261,11 @@ void kmeans_fit(
           }
         }
 
+        std::optional<raft::device_vector_view<IndexT, IndexT>> batch_labels = std::nullopt;
+        if (record_labels) {
+          batch_labels = raft::make_device_vector_view<IndexT, IndexT>(
+            fit_labels.data_handle() + static_cast<IndexT>(data_batch.offset()), cur_batch_size);
+        }
         if constexpr (native_fp16) {
           fp16_input->process(handle,
                               batch_data_view,
@@ -1244,7 +1282,8 @@ void kmeans_fit(
                               weight_per_cluster.view(),
                               clustering_cost.view(),
                               batch_workspace,
-                              batch_cost.view());
+                              batch_cost.view(),
+                              batch_labels);
         } else {
           process_batch<DataT, IndexT>(handle,
                                        batch_data_view,
@@ -1264,7 +1303,8 @@ void kmeans_fit(
                                        batch_workspace,
                                        batch_cost.view(),
                                        assignment_backend,
-                                       use_ann ? &ann_index : nullptr);
+                                       use_ann ? &ann_index : nullptr,
+                                       batch_labels);
         }
 
         // The slot is reusable only after every batch consumer above has been submitted. With two
@@ -1290,18 +1330,20 @@ void kmeans_fit(
 
       auto d_cost_view  = raft::make_device_scalar_view<const DataT>(clustering_cost.data_handle());
       auto d_prior_view = d_prior_cost.view();
-      auto d_prev_view  = d_prev_cost.view();
-      auto d_norm_view  = raft::make_device_scalar_view<const DataT>(sqrdNormError.data_handle());
-      auto d_done_view  = d_done_flag.view();
-      DataT tol         = iter_params.tol;
-      int iter          = n_current_iter;
+      auto d_change_view = d_last_cost_change.view();
+      auto d_norm_view   = raft::make_device_scalar_view<const DataT>(sqrdNormError.data_handle());
+      auto d_done_view   = d_done_flag.view();
+      DataT tol          = iter_params.tol;
+      int iter           = n_current_iter;
 
       raft::linalg::map_offset(
         handle,
         raft::make_device_vector_view<int, int>(d_done_flag.data_handle(), 1),
         [=] __device__(int) {
-          // Keep the previous iteration's cost before check_convergence replaces it.
-          *d_prev_view.data_handle() = *d_prior_view.data_handle();
+          // Before check_convergence replaces the prior cost with the current one.
+          const DataT cur_cost = *d_cost_view.data_handle();
+          *d_change_view.data_handle() =
+            raft::abs(cur_cost - *d_prior_view.data_handle()) / raft::abs(cur_cost);
           check_convergence(d_cost_view, d_prior_view, d_norm_view, tol, iter, d_done_view);
           return *d_done_view.data_handle();
         });
@@ -1313,40 +1355,61 @@ void kmeans_fit(
       // centroid finalization and convergence before it can consume it.
     }
 
-    // Inertia: reuse the last iteration's cost, which is one centroid update stale, when the cost
-    // changed by less than 0.1% over the last iteration; the skipped update is then
-    // expected to change it even less.
-    constexpr DataT kReuseCostTol = DataT{1e-3};
+    // Reuse labels from the last iteration if the inertia has stabilized within 0.1%
+    constexpr DataT kReuseCostTol = DataT{1e-3};  // 0.1%
     const IndexT n_done = std::min(n_current_iter, static_cast<IndexT>(iter_params.max_iter));
-    bool reuse_cost     = false;
-    if (!use_ann && n_done >= 2) {
-      DataT last_cost, prev_cost;
-      raft::copy(&last_cost, clustering_cost.data_handle(), 1, stream);
-      raft::copy(&prev_cost, d_prev_cost.data_handle(), 1, stream);
+    bool reuse_labels   = false;
+    if (record_labels && n_done >= 2) {
+      DataT last_cost_change;
+      raft::copy(&last_cost_change, d_last_cost_change.data_handle(), 1, stream);
       raft::resource::sync_stream(handle);
-      reuse_cost = std::abs(prev_cost - last_cost) <= kReuseCostTol * std::abs(last_cost);
-      if (reuse_cost) { iter_inertia = last_cost; }
+      reuse_labels = last_cost_change <= kReuseCostTol;
     }
-    if (!reuse_cost) {
-      auto centroids_const = raft::make_device_matrix_view<const DataT, IndexT>(
-        cur_centroids_ptr, n_clusters, n_features);
+    auto centroids_const =
+      raft::make_device_matrix_view<const DataT, IndexT>(cur_centroids_ptr, n_clusters, n_features);
 
-      iter_inertia = DataT{0};
-      raft::matrix::fill(handle, clustering_cost.view(), DataT{0});
-      data_batches.start();
-      if (weight_batches.has_value()) { weight_batches->start(); }
-      for (std::size_t batch_pos = 0; batch_pos < data_batches.num_batches(); ++batch_pos) {
-        const auto data_batch = data_batches.acquire(batch_pos);
-        std::optional<kmeans_batch<DataT>> weight_batch;
-        if (weight_batches.has_value()) {
-          weight_batch.emplace(weight_batches->acquire(batch_pos));
-        }
+    auto add_batch_cost = [&]() {
+      raft::linalg::add(clustering_cost.data_handle(),
+                        clustering_cost.data_handle(),
+                        batch_cost.data_handle(),
+                        1,
+                        stream);
+    };
 
-        IndexT cur_batch_size = static_cast<IndexT>(data_batch.size());
-        const DataT* wt_data  = weight_batch.has_value() ? weight_batch->data() : nullptr;
+    iter_inertia = DataT{0};
+    raft::matrix::fill(handle, clustering_cost.view(), DataT{0});
+    data_batches.start();
+    if (weight_batches.has_value()) { weight_batches->start(); }
+    for (std::size_t batch_pos = 0; batch_pos < data_batches.num_batches(); ++batch_pos) {
+      const auto data_batch = data_batches.acquire(batch_pos);
+      std::optional<kmeans_batch<DataT>> weight_batch;
+      if (weight_batches.has_value()) { weight_batch.emplace(weight_batches->acquire(batch_pos)); }
 
-        auto batch_data_view = raft::make_device_matrix_view<const InputT, IndexT>(
-          data_batch.data(), cur_batch_size, n_features);
+      IndexT cur_batch_size = static_cast<IndexT>(data_batch.size());
+      const DataT* wt_data  = weight_batch.has_value() ? weight_batch->data() : nullptr;
+
+      const IndexT batch_offset = static_cast<IndexT>(data_batch.offset());
+      auto batch_data_view      = raft::make_device_matrix_view<const InputT, IndexT>(
+        data_batch.data(), cur_batch_size, n_features);
+      std::optional<raft::device_vector_view<const DataT, IndexT>> batch_sw = std::nullopt;
+      if (weight_ptr != nullptr) {
+        batch_sw = cur_batch_weights(batch_offset, wt_data, cur_batch_size);
+      }
+      const bool prefetch_next =
+        batch_pos + 1 < data_batches.num_batches() || seed_iter + 1 < n_init;
+
+      if (reuse_labels) {
+        if (prefetch_next) { prefetch_batch((batch_pos + 1) % data_batches.num_batches()); }
+        cluster_cost_from_labels(handle,
+                                 batch_data_view,
+                                 centroids_const,
+                                 fit_labels.data_handle() + batch_offset,
+                                 batch_cost.view(),
+                                 minClusterDistance.view(),
+                                 ws,
+                                 batch_sw);
+        add_batch_cost();
+      } else {
         const bool batch_uses_tf32 =
           data_on_device ? device_uses_tf32
                          : assignment_uses_tf32(
@@ -1367,15 +1430,8 @@ void kmeans_fit(
               Tf32NormBatch.data_handle() + l2_norm_offset, cur_batch_size);
           }
         }
-        std::optional<raft::device_vector_view<const DataT, IndexT>> batch_sw = std::nullopt;
-        if (weight_ptr != nullptr) {
-          batch_sw =
-            cur_batch_weights(static_cast<IndexT>(data_batch.offset()), wt_data, cur_batch_size);
-        }
 
-        if (batch_pos + 1 < data_batches.num_batches() || seed_iter + 1 < n_init) {
-          prefetch_batch((batch_pos + 1) % data_batches.num_batches());
-        }
+        if (prefetch_next) { prefetch_batch((batch_pos + 1) % data_batches.num_batches()); }
 
         if constexpr (native_fp16) {
           // Final inertia uses the authoritative FP32 centroids, not their FP16 shadow.
@@ -1407,11 +1463,7 @@ void kmeans_fit(
                          iter_params.batch_samples,
                          iter_params.batch_centroids,
                          weights);
-            raft::linalg::add(clustering_cost.data_handle(),
-                              clustering_cost.data_handle(),
-                              batch_cost.data_handle(),
-                              1,
-                              stream);
+            add_batch_cost();
             offset += rows;
           }
         } else {
@@ -1427,27 +1479,23 @@ void kmeans_fit(
                                                       iter_params.batch_centroids,
                                                       batch_sw,
                                                       tf32_const_view);
-          raft::linalg::add(clustering_cost.data_handle(),
-                            clustering_cost.data_handle(),
-                            batch_cost.data_handle(),
-                            1,
-                            stream);
-        }
-
-        const bool needs_future_batch =
-          batch_pos + recycle_offset < data_batches.num_batches() || seed_iter + 1 < n_init;
-        if (needs_future_batch) {
-          const auto next_batch_pos = (batch_pos + recycle_offset) % data_batches.num_batches();
-          data_batches.recycle(data_batch, next_batch_pos);
-          if (weight_batch.has_value()) { weight_batches->recycle(*weight_batch, next_batch_pos); }
-        } else {
-          data_batches.release(data_batch);
-          if (weight_batch.has_value()) { weight_batches->release(*weight_batch); }
+          add_batch_cost();
         }
       }
-      raft::copy(&iter_inertia, clustering_cost.data_handle(), 1, stream);
-      raft::resource::sync_stream(handle);
+
+      const bool needs_future_batch =
+        batch_pos + recycle_offset < data_batches.num_batches() || seed_iter + 1 < n_init;
+      if (needs_future_batch) {
+        const auto next_batch_pos = (batch_pos + recycle_offset) % data_batches.num_batches();
+        data_batches.recycle(data_batch, next_batch_pos);
+        if (weight_batch.has_value()) { weight_batches->recycle(*weight_batch, next_batch_pos); }
+      } else {
+        data_batches.release(data_batch);
+        if (weight_batch.has_value()) { weight_batches->release(*weight_batch); }
+      }
     }
+    raft::copy(&iter_inertia, clustering_cost.data_handle(), 1, stream);
+    raft::resource::sync_stream(handle);
 
     if (iter_inertia < inertia[0]) {
       inertia[0] = iter_inertia;
