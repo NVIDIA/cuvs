@@ -4,6 +4,7 @@
 #
 # cython: language_level=3
 
+import operator
 import warnings
 from collections import namedtuple
 
@@ -104,6 +105,10 @@ cdef class KMeansParams:
         Whether to use hierarchical (balanced) kmeans or not
     hierarchical_n_iters : int
         For hierarchical k-means , defines the number of training iterations
+    n_mesoclusters : int, default=0
+        Number of coarse clusters for hierarchical k-means. Requires
+        ``hierarchical=True``. Use 0 for ``round(sqrt(n_clusters))``, or
+        specify a value from 1 to ``n_clusters``.
     """
 
     def __cinit__(self):
@@ -125,7 +130,8 @@ cdef class KMeansParams:
                  init_size=None,
                  device_buffer_samples=None,
                  hierarchical=None,
-                 hierarchical_n_iters=None):
+                 hierarchical_n_iters=None,
+                 n_mesoclusters=None):
         if metric is not None:
             self.params.metric = <cuvsDistanceType>DISTANCE_TYPES[metric]
         if n_clusters is not None:
@@ -156,6 +162,13 @@ cdef class KMeansParams:
                 raise ValueError("Setting hierarchical_n_iters requires"
                                  " `hierarchical` to be also set to True")
             self.params.hierarchical_n_iters = hierarchical_n_iters
+        if n_mesoclusters is not None:
+            if not self.params.hierarchical:
+                raise ValueError("Setting n_mesoclusters requires hierarchical=True")
+            n_mesoclusters = operator.index(n_mesoclusters)
+            if not 0 <= n_mesoclusters <= self.params.n_clusters:
+                raise ValueError("n_mesoclusters must be between 0 and n_clusters")
+            self.params.n_mesoclusters = n_mesoclusters
 
     @property
     def metric(self):
@@ -208,6 +221,10 @@ cdef class KMeansParams:
     @property
     def hierarchical_n_iters(self):
         return self.params.hierarchical_n_iters
+
+    @property
+    def n_mesoclusters(self):
+        return self.params.n_mesoclusters
 
 
 FitOutput = namedtuple("FitOutput", "centroids inertia n_iter")

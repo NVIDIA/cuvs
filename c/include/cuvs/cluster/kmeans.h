@@ -126,6 +126,12 @@ struct cuvsKMeansParams {
    * or n_samples for device data.
    */
   int64_t init_size;
+
+  /**
+   * Number of mesoclusters for hierarchical k-means, at most n_clusters.
+   * The default (0) uses round(sqrt(n_clusters)).
+   */
+  uint32_t n_mesoclusters;
 };
 
 typedef struct cuvsKMeansParams* cuvsKMeansParams_t;
