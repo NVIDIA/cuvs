@@ -40,6 +40,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #ifdef __cpp_lib_bitops
 #include <bit>
 #endif
@@ -1338,6 +1339,30 @@ struct udf_filter : public base_filter {
  * };
  */
 }  // namespace filtering
+
+/** @brief Concatenate `datasets` (in order) into a freshly allocated owning device dataset,
+ * optionally retaining only the rows selected by `row_filter`. The `OutputDatasetT` template
+ * parameter controls the layout of the result (default: `device_padded_dataset`, CAGRA-padded).
+ * Pass `device_standard_dataset` to produce a standard (contiguous row-major) output. The input
+ * view type and the chosen output type must share the same row stride. Convenience helper, for
+ * example for the CAGRA `merge()` workflow.
+ *
+ * @param[in] res RAFT resources.
+ * @param[in] datasets Dataset views to concatenate, in the order they will appear in the merged
+ *                     index.
+ * @param[in] row_filter Row filter. Pass `none_sample_filter{}` (the default) to concatenate all
+ *                       rows. Pass a `bitset_filter` to retain only the surviving rows.
+ * @return An owning device dataset containing the concatenated (and optionally filtered) rows,
+ *         with the layout determined by `OutputDatasetT`.
+ */
+template <typename T,
+          typename OutputDatasetT = cuvs::neighbors::device_padded_dataset<T, int64_t>,
+          cuvs::neighbors::ann_dataset_view DatasetViewT>
+auto concatenate_datasets(raft::resources const& res,
+                          std::vector<DatasetViewT> const& datasets,
+                          cuvs::neighbors::filtering::base_filter const& row_filter =
+                            cuvs::neighbors::filtering::none_sample_filter{})
+  -> std::unique_ptr<OutputDatasetT>;
 
 namespace ivf {
 
