@@ -40,9 +40,8 @@ template void detail::GNND<const data_t, int>::build<raft::identity_op>(
   float* output_distances,
   raft::identity_op dist_epilogue);
 template void detail::GNND<const data_t, int>::build<raft::identity_op>(
-  cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<data_t>, int64_t> document,
-  std::optional<cuvs::neighbors::device_bbq_dataset_view<std::remove_const_t<data_t>, int64_t>>
-    query,
+  cuvs::device_bbq_dataset_view<std::remove_const_t<data_t>, int64_t> document,
+  std::optional<cuvs::device_bbq_dataset_view<std::remove_const_t<data_t>, int64_t>> query,
   int* output_graph,
   bool return_distances,
   float* output_distances,

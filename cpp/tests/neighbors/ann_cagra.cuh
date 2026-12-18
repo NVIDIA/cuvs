@@ -68,11 +68,11 @@ void cagra_build_into_index(
   raft::resources const& res,
   cagra::index_params const& params,
   std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host_dataset,
-  cuvs::neighbors::device_padded_dataset_view<DataT, int64_t> const& padded,
+  cuvs::device_padded_dataset_view<DataT, int64_t> const& padded,
   cagra::device_padded_index<DataT>& index)
 {
   if (ace_host_dataset.has_value()) {
-    auto host_view = cuvs::neighbors::make_host_standard_dataset_view(*ace_host_dataset);
+    auto host_view = cuvs::make_host_contiguous_dataset_view(*ace_host_dataset);
     auto host_idx  = cagra::build(res, params, host_view);
     // In-memory ACE returns graph-only; attach device padded storage for search.
     index = cagra::update_dataset(res, std::move(host_idx), padded);
@@ -397,7 +397,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -510,7 +510,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
         }
 
         cagra::device_padded_index<DataT, IdxT> index(handle_);
-        std::unique_ptr<cuvs::neighbors::device_padded_dataset<DataT, int64_t>> loaded_dataset;
+        std::unique_ptr<cuvs::device_padded_dataset<DataT, int64_t>> loaded_dataset;
         cagra::deserialize(handle_, index_file.filename, &index, &loaded_dataset);
 
         if (!ps.include_serialized_dataset) {
@@ -623,7 +623,7 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -845,7 +845,7 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -1241,7 +1241,7 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -1389,7 +1389,7 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         indices.push_back(&index0);
         indices.push_back(&index1);
 
-        std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> dataset_views;
+        std::vector<cuvs::device_padded_dataset_view<DataT, int64_t>> dataset_views;
         for (auto* idx : indices) {
           dataset_views.push_back(idx->dataset());
         }
@@ -1502,7 +1502,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // `dim` that is not already row-aligned for `DataT` reaches it with a padded stride.
     if (ps.build_algo == graph_build_algo::GPIPNN &&
         (ps.n_rows <= ps.graph_degree || ps.dim % 2 != 0 ||
-         cuvs::neighbors::cagra_required_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
+         cuvs::padded_row_width<DataT>(static_cast<uint32_t>(ps.dim)) !=
            static_cast<uint32_t>(ps.dim) ||
          (ps.metric != cuvs::distance::DistanceType::L2Expanded &&
           ps.metric != cuvs::distance::DistanceType::CosineExpanded)))
@@ -1659,7 +1659,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
           // The merged index holds only a view, so merged_dataset must outlive it.
           // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
           // and index1's own device dataset storage, in indices_to_merge order.
-          std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
+          std::vector<cuvs::device_padded_dataset_view<DataT, int64_t>> ds_views;
           for (auto* idx : indices_to_merge) {
             ds_views.push_back(idx->dataset());
           }

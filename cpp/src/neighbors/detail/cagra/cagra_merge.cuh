@@ -41,7 +41,7 @@ namespace cuvs::neighbors::cagra::detail {
 
 /** Validate a vector of dataset views for concatenation: every view must be non-empty and share
  *  the same dimension and row stride. Returns that shared (dim, stride). */
-template <cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <cuvs::dataset_like DatasetViewT>
 auto validate_datasets_for_concat(std::vector<DatasetViewT> const& datasets, char const* caller)
   -> std::pair<uint32_t, int64_t>
 {
@@ -67,7 +67,7 @@ auto validate_datasets_for_concat(std::vector<DatasetViewT> const& datasets, cha
 /** Copy every input dataset view into `dst` (row stride `dst_stride`, in `datasets` order),
  *  starting at row 0. `dst` must already be zeroed/allocated for `total_rows * dst_stride`
  *  elements. */
-template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <typename T, cuvs::dataset_like DatasetViewT>
 void copy_datasets_into(raft::resources const& handle,
                         std::vector<DatasetViewT> const& datasets,
                         T* dst,
@@ -98,8 +98,8 @@ void copy_datasets_into(raft::resources const& handle,
  *  only surviving rows are gathered (peak device memory is the output buffer sized to the
  *  surviving row count — no unfiltered-sized staging buffer is allocated). */
 template <typename T,
-          typename OutputDatasetT = cuvs::neighbors::device_padded_dataset<T, int64_t>,
-          cuvs::neighbors::ann_dataset_view DatasetViewT>
+          typename OutputDatasetT = cuvs::device_padded_dataset<T, int64_t>,
+          cuvs::dataset_like DatasetViewT>
 auto concatenate_datasets(raft::resources const& handle,
                           std::vector<DatasetViewT> const& datasets,
                           cuvs::neighbors::filtering::base_filter const& row_filter =
@@ -114,8 +114,7 @@ auto concatenate_datasets(raft::resources const& handle,
     for (auto const& v : datasets) {
       total_rows += static_cast<int64_t>(v.n_rows());
     }
-    auto out_array =
-      cuvs::neighbors::detail::make_dense_array<OutputDatasetT>(handle, total_rows, dim);
+    auto out_array = cuvs::make_dense_array<OutputDatasetT>(handle, total_rows, dim);
     RAFT_CUDA_TRY(cudaMemsetAsync(
       out_array.data_handle(),
       0,
@@ -166,8 +165,7 @@ auto concatenate_datasets(raft::resources const& handle,
     offsets.push_back(count_before(b));
   }
 
-  auto out_array =
-    cuvs::neighbors::detail::make_dense_array<OutputDatasetT>(handle, final_rows, dim);
+  auto out_array = cuvs::make_dense_array<OutputDatasetT>(handle, final_rows, dim);
   RAFT_CUDA_TRY(
     cudaMemsetAsync(out_array.data_handle(),
                     0,
@@ -216,7 +214,7 @@ auto concatenate_datasets(raft::resources const& handle,
 /** Build a fresh CAGRA graph over a caller-populated, already-concatenated merged dataset. The
  *  caller owns `merged_dataset`; this only merges the graph and rebinds a view of it, mirroring
  *  the `extend()` contract. */
-template <class T, class IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <class T, class IdxT, cuvs::dataset_like DatasetViewT>
 cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT> merge_rebuild(
   raft::resources const& handle,
   const cagra::index_params& params,
@@ -280,7 +278,7 @@ struct fastener_preflight_result {
 };
 
 /** Validate every input and option without mutating anything. */
-template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <typename T, typename IdxT, cuvs::dataset_like DatasetViewT>
 auto preflight_fastener(
   raft::resources const& handle,
   cagra::index_params const& params,
@@ -434,7 +432,7 @@ auto preflight_fastener(
  *  dataset (Fastener never applies a row filter, so `merged_dataset` always holds the full,
  *  unfiltered concatenation of every input in `indices` order). The caller owns `merged_dataset`;
  *  this only merges the graph and rebinds a view of it. */
-template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <typename T, typename IdxT, cuvs::dataset_like DatasetViewT>
 auto merge_fastener(raft::resources const& handle,
                     cagra::index_params const& params,
                     cagra::merge_params const& merge_params,
@@ -512,7 +510,7 @@ auto merge_fastener(raft::resources const& handle,
   return merged_index;
 }
 
-template <class T, class IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+template <class T, class IdxT, cuvs::dataset_like DatasetViewT>
 auto merge(raft::resources const& handle,
            cagra::index_params const& params,
            std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*>& indices,

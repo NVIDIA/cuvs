@@ -27,7 +27,7 @@ namespace cuvs::preprocessing::quantize::bbq::detail {
 
 /** The read-only view of a BBQ dataset, as the algorithms take it. */
 template <typename DataT>
-using bbq_dataset_view_t = cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>;
+using bbq_dataset_view_t = cuvs::device_bbq_dataset_view<DataT, int64_t>;
 /** The read-only encoded rows of a BBQ dataset, as the kernels read them. */
 using bbq_encoding_view_t = typename bbq_dataset_view_t<float>::data_view_type;
 

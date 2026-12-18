@@ -191,8 +191,8 @@ void build(raft::resources const& res,
 template <typename DataT, typename IdxT = uint32_t>
 auto build(raft::resources const& res,
            index_params const& params,
-           cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
-           std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query)
+           cuvs::device_bbq_dataset_view<DataT, int64_t> dataset,
+           std::optional<cuvs::device_bbq_dataset_view<DataT, int64_t>> dataset_query)
   -> index<IdxT>
 {
   return detail::build<DataT, IdxT>(res, params, dataset, dataset_query);
@@ -201,8 +201,8 @@ auto build(raft::resources const& res,
 template <typename DataT, typename IdxT = uint32_t>
 void build(raft::resources const& res,
            index_params const& params,
-           cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,
-           std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query,
+           cuvs::device_bbq_dataset_view<DataT, int64_t> dataset,
+           std::optional<cuvs::device_bbq_dataset_view<DataT, int64_t>> dataset_query,
            index<IdxT>& idx)
 {
   detail::build<DataT, IdxT>(res, params, dataset, dataset_query, idx);
