@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -244,7 +245,7 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
   void testHnswAceBuild()
   {
     size_t queries_size = ps.n_queries * ps.k;
-    std::vector<uint64_t> indexes_hnsw(queries_size);
+    std::vector<IdxT> indexes_hnsw(queries_size);
     std::vector<IdxT> indexes_naive(queries_size);
     std::vector<DistanceT> distances_hnsw(queries_size);
     std::vector<DistanceT> distances_naive(queries_size);
@@ -325,6 +326,35 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
       search_params.ef          = std::max(ps.ef_construction, ps.k * 2);
       search_params.num_threads = 1;
 
+      auto check_search = [&](const hnsw::index<DataT>& index, const char* phase) {
+        SCOPED_TRACE(phase);
+        hnsw::search(handle_,
+                     search_params,
+                     index,
+                     queries_host.view(),
+                     indexes_hnsw_host.view(),
+                     distances_hnsw_host.view());
+        ASSERT_EQ(indexes_hnsw_host.size(), queries_size);
+        ASSERT_EQ(distances_hnsw_host.size(), queries_size);
+        for (size_t i = 0; i < queries_size; ++i) {
+          auto label = indexes_hnsw_host.data_handle()[i];
+          ASSERT_LT(label, static_cast<uint64_t>(ps.n_rows));
+          indexes_hnsw[i]   = static_cast<IdxT>(label);
+          distances_hnsw[i] = distances_hnsw_host.data_handle()[i];
+          ASSERT_TRUE(std::isfinite(distances_hnsw[i]));
+        }
+        EXPECT_TRUE(cuvs::neighbors::eval_neighbours(indexes_naive,
+                                                     indexes_hnsw,
+                                                     distances_naive,
+                                                     distances_hnsw,
+                                                     ps.n_queries,
+                                                     ps.k,
+                                                     0.003,
+                                                     ps.min_recall));
+      };
+      check_search(*hnsw_index, "first");
+      check_search(*hnsw_index, "repeated");
+
       tmp_index_file index_file;
       hnsw::serialize(handle_, index_file.filename, *hnsw_index);
 
@@ -333,37 +363,7 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
         handle_, hnsw_params, index_file.filename, ps.dim, ps.metric, &deserialized_index);
       ASSERT_NE(deserialized_index, nullptr);
 
-      // Reset search results
-      for (size_t i = 0; i < queries_size; i++) {
-        indexes_hnsw[i]   = 0;
-        distances_hnsw[i] = 0;
-      }
-      hnsw::search(handle_,
-                   search_params,
-                   *deserialized_index,
-                   queries_host.view(),
-                   indexes_hnsw_host.view(),
-                   distances_hnsw_host.view());
-      for (size_t i = 0; i < queries_size; i++) {
-        indexes_hnsw[i]   = indexes_hnsw_host.data_handle()[i];
-        distances_hnsw[i] = distances_hnsw_host.data_handle()[i];
-      }
-
-      // Convert indexes for comparison
-      std::vector<IdxT> indexes_hnsw_converted(queries_size);
-      for (size_t i = 0; i < queries_size; i++) {
-        indexes_hnsw_converted[i] = static_cast<IdxT>(indexes_hnsw[i]);
-      }
-
-      EXPECT_TRUE(cuvs::neighbors::eval_neighbours(indexes_naive,
-                                                   indexes_hnsw_converted,
-                                                   distances_naive,
-                                                   distances_hnsw,
-                                                   ps.n_queries,
-                                                   ps.k,
-                                                   0.003,
-                                                   ps.min_recall))
-        << "HNSW ACE build and search failed recall check";
+      check_search(*deserialized_index, "reloaded");
       // Clean up deserialized index
       delete deserialized_index;
     }

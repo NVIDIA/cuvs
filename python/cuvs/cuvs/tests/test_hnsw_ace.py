@@ -30,7 +30,7 @@ def run_hnsw_ace_build_search_test(
 ):
     """
     Test HNSW index build using ACE via hnsw.build().
-    ACE writes hnsw_index.bin; search uses the deserialized index.
+    ACE writes hnsw_index.bin; search both the returned and reloaded indexes.
     """
     dataset = generate_data((n_rows, n_cols), dtype)
     queries = generate_data((n_queries, n_cols), dtype)
@@ -75,21 +75,9 @@ def run_hnsw_ace_build_search_test(
         ):
             assert not os.path.exists(os.path.join(temp_dir, cagra_artifact))
 
-        deserialized_index = hnsw.load(
-            index_params,
-            hnsw_file,
-            n_cols,
-            dtype,
-            metric=metric,
-        )
-
         search_params = hnsw.SearchParams(
             ef=max(ef_construction, k * 2), num_threads=1
         )
-        out_dist, out_idx = hnsw.search(
-            search_params, deserialized_index, queries, k
-        )
-
         # Calculate reference values with sklearn
         skl_metric = {
             "sqeuclidean": "sqeuclidean",
@@ -102,10 +90,31 @@ def run_hnsw_ace_build_search_test(
         nn_skl.fit(dataset)
         skl_idx = nn_skl.kneighbors(queries, return_distance=False)
 
-        recall = calc_recall(out_idx, skl_idx)
-        assert recall >= expected_recall, (
-            f"Recall {recall:.3f} is below expected {expected_recall}"
+        def check_search(index):
+            dist, idx = hnsw.search(search_params, index, queries, k)
+            assert dist.shape == idx.shape == (n_queries, k)
+            assert np.isfinite(dist).all()
+            assert ((idx >= 0) & (idx < n_rows)).all()
+            recall = calc_recall(idx, skl_idx)
+            assert recall >= expected_recall, (
+                f"Recall {recall:.3f} is below expected {expected_recall}"
+            )
+            return dist
+
+        first = check_search(hnsw_index)
+        repeated = check_search(hnsw_index)
+        deserialized_index = hnsw.load(
+            index_params,
+            hnsw_file,
+            n_cols,
+            dtype,
+            metric=metric,
         )
+
+        loaded = check_search(deserialized_index)
+        if hierarchy != "none":
+            np.testing.assert_allclose(first, repeated)
+            np.testing.assert_allclose(first, loaded)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int8, np.uint8])
@@ -139,7 +148,7 @@ def test_hnsw_ace_ef_construction(ef_construction):
 
 
 @pytest.mark.parametrize("hierarchy", ["none", "gpu"])
-def test_hnsw_ace_hierarchy(hierarchy):
+def test_hnsw_ace_returned_index_hierarchy(hierarchy):
     """Test HNSW ACE with different hierarchy modes (disk mode only)."""
     run_hnsw_ace_build_search_test(
         use_disk=True,
