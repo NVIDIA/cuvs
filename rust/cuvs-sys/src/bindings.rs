@@ -506,6 +506,14 @@ pub enum cuvsIvfPqListLayout {
     CUVS_IVF_PQ_LIST_LAYOUT_FLAT = 0,
     CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED = 1,
 }
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum cuvsIvfPqEncodeBackend {
+    CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE = 0,
+    CUVS_IVF_PQ_ENCODE_BACKEND_SIMT = 1,
+    CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR = 2,
+    CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3 = 3,
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cuvsIvfPqIndexParams {
@@ -522,10 +530,11 @@ pub struct cuvsIvfPqIndexParams {
     pub conservative_memory_allocation: bool,
     pub max_train_points_per_pq_code: u32,
     pub codes_layout: cuvsIvfPqListLayout,
+    pub encode_backend: cuvsIvfPqEncodeBackend,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of cuvsIvfPqIndexParams"][::std::mem::size_of::<cuvsIvfPqIndexParams>() - 56usize];
+    ["Size of cuvsIvfPqIndexParams"][::std::mem::size_of::<cuvsIvfPqIndexParams>() - 64usize];
     ["Alignment of cuvsIvfPqIndexParams"][::std::mem::align_of::<cuvsIvfPqIndexParams>() - 8usize];
     ["Offset of field: cuvsIvfPqIndexParams::metric"]
         [::std::mem::offset_of!(cuvsIvfPqIndexParams, metric) - 0usize];
@@ -553,6 +562,8 @@ const _: () = {
         [::std::mem::offset_of!(cuvsIvfPqIndexParams, max_train_points_per_pq_code) - 48usize];
     ["Offset of field: cuvsIvfPqIndexParams::codes_layout"]
         [::std::mem::offset_of!(cuvsIvfPqIndexParams, codes_layout) - 52usize];
+    ["Offset of field: cuvsIvfPqIndexParams::encode_backend"]
+        [::std::mem::offset_of!(cuvsIvfPqIndexParams, encode_backend) - 56usize];
 };
 pub type cuvsIvfPqIndexParams_t = *mut cuvsIvfPqIndexParams;
 unsafe extern "C" {

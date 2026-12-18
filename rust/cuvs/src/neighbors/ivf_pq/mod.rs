@@ -78,6 +78,50 @@ impl From<ffi::cuvsIvfPqListLayout> for ListLayout {
     }
 }
 
+/// The kernel that PQ-encodes the vectors in `transform`.
+///
+/// The alternatives to `Baseline` need a per-subspace codebook, `pq_bits == 8` and a GPU of
+/// compute capability 8.0 or newer. `Simt` also needs `pq_len` in [1, 32]; `Tensor` and
+/// `Tensor3` need `pq_len` to be one of 8, 16, 24 or 32. `build` fails if the index cannot use
+/// the requested backend.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeBackend {
+    /// The default: one sub-warp per vector, CUDA cores.
+    Baseline,
+    /// CUDA cores with the codebook of a subspace staged in shared memory. The codes are those of
+    /// `Baseline`, except for exact distance ties.
+    Simt,
+    /// TF32 tensor cores, one pass. Fastest, but about 0.05% of the codes differ from `Baseline`,
+    /// because the distances are computed with TF32 precision.
+    Tensor,
+    /// TF32 tensor cores with a three-pass split: close to FP32 accuracy, a bit slower than
+    /// `Tensor`.
+    Tensor3,
+}
+
+impl From<EncodeBackend> for ffi::cuvsIvfPqEncodeBackend {
+    fn from(v: EncodeBackend) -> Self {
+        match v {
+            EncodeBackend::Baseline => Self::CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE,
+            EncodeBackend::Simt => Self::CUVS_IVF_PQ_ENCODE_BACKEND_SIMT,
+            EncodeBackend::Tensor => Self::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR,
+            EncodeBackend::Tensor3 => Self::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3,
+        }
+    }
+}
+
+impl From<ffi::cuvsIvfPqEncodeBackend> for EncodeBackend {
+    fn from(v: ffi::cuvsIvfPqEncodeBackend) -> Self {
+        match v {
+            ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE => Self::Baseline,
+            ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_SIMT => Self::Simt,
+            ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR => Self::Tensor,
+            ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3 => Self::Tensor3,
+        }
+    }
+}
+
 /// Lookup-table dtype used during IVF-PQ search.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 #[non_exhaustive]

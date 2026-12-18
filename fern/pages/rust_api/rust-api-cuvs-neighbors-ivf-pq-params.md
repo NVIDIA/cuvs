@@ -46,6 +46,7 @@ codes_layout: Option<ListLayout>,
 force_random_rotation: Option<bool>,
 max_train_points_per_pq_code: Option<u32>,
 add_data_on_build: Option<bool>,
+encode_backend: Option<EncodeBackend>,
 ) -> Result<Self, IvfPqError>
 ```
 
@@ -67,7 +68,7 @@ Parameters for searching an IVF-PQ index.
 
 | Name | Source |
 | --- | --- |
-| `new` | `rust/cuvs/src/neighbors/ivf_pq/params.rs:143` |
+| `new` | `rust/cuvs/src/neighbors/ivf_pq/params.rs:147` |
 
 ### new
 
@@ -80,6 +81,6 @@ internal_distance_dtype: Option<InternalDistanceDType>,
 ) -> Result<Self, IvfPqError>
 ```
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/params.rs:143`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/params.rs:147`_
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/params.rs:136`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/params.rs:140`_

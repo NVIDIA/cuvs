@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -37,6 +37,31 @@ enum cuvsIvfPqCodebookGen {
 enum cuvsIvfPqListLayout {
   CUVS_IVF_PQ_LIST_LAYOUT_FLAT        = 0,
   CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED = 1,
+};
+
+/**
+ * @brief A type for specifying the kernel that PQ-encodes vectors in `cuvsIvfPqTransform`
+ *
+ * The alternatives to `CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE` need the
+ * `CUVS_IVF_PQ_CODEBOOK_GEN_PER_SUBSPACE` codebook kind, `pq_bits == 8` and a GPU of compute
+ * capability 8.0 or newer. `CUVS_IVF_PQ_ENCODE_BACKEND_SIMT` also needs `pq_len` in [1, 32];
+ * the tensor core backends need `pq_len` to be one of 8, 16, 24 or 32.
+ */
+enum cuvsIvfPqEncodeBackend {
+  /** The default: one sub-warp per vector, CUDA cores. */
+  CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE = 0,
+  /**
+   * CUDA cores with the codebook of a subspace staged in shared memory. The codes are those of
+   * the baseline, except for exact distance ties.
+   */
+  CUVS_IVF_PQ_ENCODE_BACKEND_SIMT = 1,
+  /**
+   * TF32 tensor cores, one pass. Fastest, but about 0.05% of the codes differ from the baseline,
+   * because the distances are computed with TF32 precision.
+   */
+  CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR = 2,
+  /** TF32 tensor cores with a three-pass split: close to FP32 accuracy, a bit slower. */
+  CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3 = 3,
 };
 
 /**
@@ -133,6 +158,14 @@ struct cuvsIvfPqIndexParams {
    *   This is the default and recommended for search workloads.
    */
   enum cuvsIvfPqListLayout codes_layout;
+  /**
+   * The kernel that PQ-encodes the vectors in `cuvsIvfPqTransform`. The index keeps the setting.
+   *
+   * The default is the existing kernel. The alternatives are faster, see `cuvsIvfPqEncodeBackend`
+   * for what they require; `cuvsIvfPqBuild` fails if the index cannot use the requested one.
+   * `cuvsIvfPqExtend` and the encoding that `cuvsIvfPqBuild` does always use the existing kernel.
+   */
+  enum cuvsIvfPqEncodeBackend encode_backend;
 };
 
 typedef struct cuvsIvfPqIndexParams* cuvsIvfPqIndexParams_t;

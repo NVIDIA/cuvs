@@ -15,7 +15,7 @@ use bon::bon;
 use crate::distance::DistanceType;
 use crate::error::check_cuvs;
 
-use super::{CodebookGen, InternalDistanceDType, IvfPqError, ListLayout, LutDType};
+use super::{CodebookGen, EncodeBackend, InternalDistanceDType, IvfPqError, ListLayout, LutDType};
 
 /// Parameters for building an IVF-PQ index.
 pub struct IndexParams {
@@ -38,6 +38,7 @@ impl IndexParams {
         force_random_rotation: Option<bool>,
         max_train_points_per_pq_code: Option<u32>,
         add_data_on_build: Option<bool>,
+        encode_backend: Option<EncodeBackend>,
     ) -> Result<Self, IvfPqError> {
         if let Some(0) = n_lists {
             return Err(IvfPqError::Validation("n_lists must be > 0".into()));
@@ -101,6 +102,9 @@ impl IndexParams {
             }
             if let Some(v) = add_data_on_build {
                 (*params.handle).add_data_on_build = v;
+            }
+            if let Some(v) = encode_backend {
+                (*params.handle).encode_backend = v.into();
             }
         }
         Ok(params)
@@ -208,6 +212,24 @@ mod tests {
         unsafe {
             assert_eq!((*params.handle).n_lists, 128);
             assert!(!(*params.handle).add_data_on_build);
+        }
+    }
+
+    #[test]
+    fn index_params_encode_backend() {
+        let params = IndexParams::builder().build().unwrap();
+        unsafe {
+            assert_eq!(
+                (*params.handle).encode_backend,
+                ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE
+            );
+        }
+        let params = IndexParams::builder().encode_backend(EncodeBackend::Tensor).build().unwrap();
+        unsafe {
+            assert_eq!(
+                (*params.handle).encode_backend,
+                ffi::cuvsIvfPqEncodeBackend::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR
+            );
         }
     }
 

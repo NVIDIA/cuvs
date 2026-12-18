@@ -46,6 +46,31 @@ enum cuvsIvfPqListLayout {
 | `CUVS_IVF_PQ_LIST_LAYOUT_FLAT` | `0` |
 | `CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED` | `1` |
 
+<a id="cuvsivfpqencodebackend"></a>
+### cuvsIvfPqEncodeBackend
+
+A type for specifying the kernel that PQ-encodes vectors in `cuvsIvfPqTransform`
+
+The alternatives to `CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE` need the `CUVS_IVF_PQ_CODEBOOK_GEN_PER_SUBSPACE` codebook kind, `pq_bits == 8` and a GPU of compute capability 8.0 or newer. `CUVS_IVF_PQ_ENCODE_BACKEND_SIMT` also needs `pq_len` in [1, 32]; the tensor core backends need `pq_len` to be one of 8, 16, 24 or 32.
+
+```c
+enum cuvsIvfPqEncodeBackend {
+  CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE = 0,
+  CUVS_IVF_PQ_ENCODE_BACKEND_SIMT = 1,
+  CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR = 2,
+  CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3 = 3
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE` | `0` |
+| `CUVS_IVF_PQ_ENCODE_BACKEND_SIMT` | `1` |
+| `CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR` | `2` |
+| `CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3` | `3` |
+
 <a id="cuvsivfpqindexparams"></a>
 ### cuvsIvfPqIndexParams
 
@@ -66,6 +91,7 @@ struct cuvsIvfPqIndexParams {
   bool conservative_memory_allocation;
   uint32_t max_train_points_per_pq_code;
   enum cuvsIvfPqListLayout codes_layout;
+  enum cuvsIvfPqEncodeBackend encode_backend;
 };
 ```
 
@@ -86,6 +112,7 @@ struct cuvsIvfPqIndexParams {
 | `conservative_memory_allocation` | `bool` | By default, the algorithm allocates more space than necessary for individual clusters (`list_data`). This allows to amortize the cost of memory allocation and reduce the number of data copies during repeated calls to `extend` (extending the database).<br /><br />The alternative is the conservative allocation behavior; when enabled, the algorithm always allocates the minimum amount of memory required to store the given number of records. Set this flag to `true` if you prefer to use as little GPU memory for the database as possible. |
 | `max_train_points_per_pq_code` | `uint32_t` | The max number of data points to use per PQ code during PQ codebook training. Using more data points per PQ code may increase the quality of PQ codebook but may also increase the build time. The parameter is applied to both PQ codebook generation methods, i.e., PER_SUBSPACE and PER_CLUSTER. In both cases, we will use `pq_book_size * max_train_points_per_pq_code` training points to train each codebook. |
 | `codes_layout` | [`enum cuvsIvfPqListLayout`](/api-reference/c-api-neighbors-ivf-pq#cuvsivfpqlistlayout) | Memory layout of the IVF-PQ list data.<br /><br />- CUVS_IVF_PQ_LIST_LAYOUT_FLAT: Codes are stored contiguously, one vector's codes after another.<br />- CUVS_IVF_PQ_LIST_LAYOUT_INTERLEAVED: Codes are interleaved for optimized search performance. This is the default and recommended for search workloads. |
+| `encode_backend` | [`enum cuvsIvfPqEncodeBackend`](/api-reference/c-api-neighbors-ivf-pq#cuvsivfpqencodebackend) | The kernel that PQ-encodes the vectors in `cuvsIvfPqTransform`. The index keeps the setting.<br /><br />The default is the existing kernel. The alternatives are faster, see `cuvsIvfPqEncodeBackend` for what they require; `cuvsIvfPqBuild` fails if the index cannot use the requested one. `cuvsIvfPqExtend` and the encoding that `cuvsIvfPqBuild` does always use the existing kernel. |
 
 <a id="cuvsivfpqindexparamscreate"></a>
 ### cuvsIvfPqIndexParamsCreate
