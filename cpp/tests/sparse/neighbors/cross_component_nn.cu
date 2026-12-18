@@ -520,9 +520,9 @@ const std::vector<ConnectComponentsMutualReachabilityInputs<float, int>> mr_fix_
     2, 1, 0, 0, 0, 0, 1, 1, 0, 2, 2, 2, 2, 1, 1, 0, 2, 1, 2, 2, 1, 0, 0, 0, 1,
     1, 1, 2, 0, 0, 0, 2, 2, 1, 2, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 2, 1,
     0, 1, 0, 1, 1, 2, 1, 2, 0, 2, 2, 2, 1, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 0, 2},
-   {50, 54, 57, 63, 82, 87},
-   {57, 63, 50, 54, 87, 82},
-   {6.0764, 11.1843, 6.0764, 11.1843, 6.89004, 6.89004}},
+   {50, 54, 63, 85},
+   {85, 63, 54, 50},
+   {6.06714, 11.18436, 11.18436, 6.06714}},
   {1000,
    2,
    {-6.59634,  -7.13901,  -6.13753,  -6.58082, 5.19821,    2.04918,     -2.96856,  8.16444,
@@ -919,9 +919,9 @@ const std::vector<ConnectComponentsMutualReachabilityInputs<float, int>> mr_fix_
     3, 3, 0, 3, 3, 0, 2, 0, 0, 2, 3, 3, 0, 3, 2, 2, 2, 2, 2, 3, 3, 2, 2, 3, 3, 2, 3, 0, 3, 3, 0, 3,
     2, 2, 0, 2, 0, 3, 0, 3, 0, 2, 3, 0, 2, 3, 2, 0, 2, 0, 3, 0, 2, 3, 3, 2, 0, 3, 3, 3, 2, 2, 3, 3,
     2, 2, 2, 0, 3, 2, 2, 0},
-   {271, 271, 329, 343, 387, 426, 426, 601},
-   {426, 601, 426, 387, 343, 271, 329, 271},
-   {3.70991, 4.43491, 3.76334, 9.43944, 9.43944, 3.70991, 3.76334, 4.43491}}};
+   {55, 271, 343, 387, 426, 453},
+   {453, 426, 387, 343, 271, 55},
+   {11.96643, 3.70991, 9.43943, 9.43943, 3.70991, 11.96643}}};
 
 typedef ConnectComponentsEdgesTest<int, float> ConnectComponentsEdgesTestF_Int;
 TEST_P(ConnectComponentsEdgesTestF_Int, Result) { EXPECT_TRUE(true); }
@@ -929,6 +929,39 @@ TEST_P(ConnectComponentsEdgesTestF_Int, Result) { EXPECT_TRUE(true); }
 INSTANTIATE_TEST_CASE_P(ConnectComponentsEdgesTest,
                         ConnectComponentsEdgesTestF_Int,
                         ::testing::ValuesIn(mr_fix_conn_inputsf2));
+
+// Each (source component, destination component) pair must be joined by its cheapest edge.
+TEST(ConnectComponentsEdgesMinEdge, KeepsCheapestEdgePerComponentPair)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  // Points on a line in three components: {0, 1}, {10} and {20, 21}.
+  std::vector<float> h_data{0.f, 1.f, 10.f, 20.f, 21.f};
+  std::vector<int> h_colors{0, 0, 1, 2, 2};
+
+  rmm::device_uvector<float> data(h_data.size(), stream);
+  rmm::device_uvector<int> colors(h_colors.size(), stream);
+  raft::copy(data.data(), h_data.data(), h_data.size(), stream);
+  raft::copy(colors.data(), h_colors.data(), h_colors.size(), stream);
+
+  // 1 <-> 2 has length 9 and 2 <-> 3 has length 10.
+  std::vector<int> expected_rows{1, 2, 2, 3};
+  std::vector<int> expected_cols{2, 1, 3, 2};
+  std::vector<float> expected_vals{9.f, 9.f, 10.f, 10.f};
+
+  raft::sparse::COO<float, int> out_edges(stream.get());
+  cuvs::sparse::neighbors::FixConnectivitiesRedOp<int, float> red_op(5);
+
+  cuvs::sparse::neighbors::cross_component_nn<int, float>(
+    handle, out_edges, data.data(), colors.data(), 5, 1, red_op, 5, 1);
+
+  ASSERT_EQ(out_edges.nnz, static_cast<int>(expected_rows.size()));
+  ASSERT_TRUE(devArrMatch(out_edges.rows(), expected_rows.data(), out_edges.nnz, Compare<int>()));
+  ASSERT_TRUE(devArrMatch(out_edges.cols(), expected_cols.data(), out_edges.nnz, Compare<int>()));
+  ASSERT_TRUE(
+    devArrMatch(out_edges.vals(), expected_vals.data(), out_edges.nnz, CompareApprox<float>(1e-4)));
+}
 
 };  // namespace sparse
 };  // end namespace cuvs
