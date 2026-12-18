@@ -5,6 +5,10 @@
 
 #include "../ann_hnsw_ace.cuh"
 
+#include <hnswlib/hnswlib.h>
+
+#include <vector>
+
 namespace cuvs::neighbors::hnsw {
 
 TEST(CagraAceWorkspace, FailurePreservesCallerDirectory)
@@ -25,6 +29,46 @@ TEST(FileIo, ExclusiveNumpyCreateFailureRemovesPartialFile)
 TEST(HnswAceWorkspace, ExistingIndexIsNotTruncated)
 {
   test_hnsw_ace_build_does_not_truncate_existing_index<float>();
+}
+
+TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
+{
+  raft::resources res;
+  test_detail::ace_workspace_directory workspace;
+  auto dataset = test_detail::make_workspace_test_dataset<float>();
+  for (size_t i = 0; i < dataset.size(); ++i) {
+    dataset.data_handle()[i] = static_cast<float>(i % 251);
+  }
+  index_params params;
+  params.M = 8;
+  graph_build_params::ace_params ace;
+  ace.use_disk              = true;
+  ace.build_dir             = workspace.path().string();
+  params.graph_build_params = ace;
+  auto index                = hnsw::build(res, params, raft::make_const_mdspan(dataset.view()));
+  const auto original       = index->file_path();
+  ASSERT_FALSE(original.empty());
+  const auto saved = (workspace.path() / "extended.bin").string();
+
+  auto added = raft::make_host_matrix<float, int64_t>(1, dataset.extent(1));
+  std::fill_n(added.data_handle(), added.size(), -1.0f);
+  auto empty =
+    raft::make_host_matrix_view<const float, int64_t>(added.data_handle(), 0, dataset.extent(1));
+  hnsw::extend(res, extend_params{1}, empty, *index);
+  hnsw::serialize(res, saved, *index);
+  EXPECT_EQ(index->get_index(), nullptr);
+  EXPECT_EQ(std::filesystem::file_size(saved), std::filesystem::file_size(original));
+
+  hnsw::extend(res, extend_params{1}, raft::make_const_mdspan(added.view()), *index);
+  EXPECT_EQ(index->file_path(), original);
+  hnsw::serialize(res, saved, *index);
+  hnswlib::L2Space<float, float> space(dataset.extent(1));
+  hnswlib::HierarchicalNSW<float> reloaded(&space, saved);
+  ASSERT_EQ(reloaded.getCurrentElementCount(), dataset.extent(0) + 1);
+  EXPECT_EQ(reloaded.getDataByLabel<float>(dataset.extent(0)),
+            std::vector<float>(dataset.extent(1), -1.0f));
+  hnswlib::HierarchicalNSW<float> unchanged(&space, original);
+  EXPECT_EQ(unchanged.getCurrentElementCount(), dataset.extent(0));
 }
 
 typedef AnnHnswAceTest<float, float, uint32_t> AnnHnswAceTest_float;

@@ -264,6 +264,7 @@ struct index_impl : index<T> {
   void set_index(std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>&& index)
   {
     appr_alg_ = std::move(index);
+    mark_modified();
   }
 
   /**
@@ -277,15 +278,15 @@ struct index_impl : index<T> {
   /**
   @brief Set file descriptor for disk-backed index
    */
-  void set_file_descriptor(cuvs::util::file_descriptor&& fd) { hnsw_fd_.emplace(std::move(fd)); }
-
-  /**
-  @brief Get file descriptor
-   */
-  auto file_descriptor() const -> const std::optional<cuvs::util::file_descriptor>&
+  void set_file_descriptor(cuvs::util::file_descriptor&& fd)
   {
-    return hnsw_fd_;
+    hnsw_fd_.emplace(std::move(fd));
+    file_is_current_ = true;
   }
+
+  // Loading for search leaves the backing file current. Extension changes only the in-memory graph.
+  [[nodiscard]] bool can_copy_file() const noexcept { return file_is_current_; }
+  void mark_modified() noexcept { file_is_current_ = false; }
 
   /**
   @brief Get file path for disk-backed index
@@ -337,6 +338,7 @@ struct index_impl : index<T> {
   mutable std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>> appr_alg_;
   std::unique_ptr<hnswlib::SpaceInterface<typename hnsw_dist_t<T>::type>> space_;
   std::optional<cuvs::util::file_descriptor> hnsw_fd_;
+  bool file_is_current_ = false;
 };
 
 template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
@@ -2442,6 +2444,8 @@ void extend(raft::resources const& res,
             raft::host_matrix_view<const T, int64_t, raft::row_major> additional_dataset,
             index<T>& idx)
 {
+  if (additional_dataset.extent(0) == 0) { return; }
+
   // If the index is disk-backed, load it into memory first
   auto* idx_impl = dynamic_cast<index_impl<T>*>(&idx);
   if (idx_impl) { idx_impl->ensure_loaded(); }
@@ -2454,6 +2458,7 @@ void extend(raft::resources const& res,
     params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
 
   hnswlib_index->resizeIndex(current_element_count + new_element_count);
+  if (idx_impl) { idx_impl->mark_modified(); }
 #pragma omp parallel for num_threads(num_threads)
   for (int64_t i = 0; i < additional_dataset.extent(0); i++) {
     hnswlib_index->addPoint(
@@ -2532,9 +2537,8 @@ void serialize(raft::resources const& res, const std::string& filename, const in
 {
   auto* idx_impl = dynamic_cast<const index_impl<T>*>(&idx);
 
-  // Check if this is a disk-based index (created from disk-backed CAGRA)
-  if (idx_impl && idx_impl->file_descriptor().has_value()) {
-    // For disk-based indexes, copy the existing file to the new location
+  // An extended index must be serialized from memory even if it still has a backing file.
+  if (idx_impl && idx_impl->can_copy_file()) {
     std::string source_path = idx_impl->file_path();
     RAFT_EXPECTS(!source_path.empty(), "Disk-based index has invalid file path");
     RAFT_EXPECTS(std::filesystem::exists(source_path),
