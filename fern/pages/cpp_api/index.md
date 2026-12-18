@@ -60,6 +60,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [PCA](/api-reference/cpp-api-preprocessing-pca)
 - [PQ](/api-reference/cpp-api-preprocessing-quantize-pq)
 - [Rabitq](/api-reference/cpp-api-preprocessing-quantize-rabitq)
+- [Rotate](/api-reference/cpp-api-preprocessing-rotate)
 - [Scalar](/api-reference/cpp-api-preprocessing-quantize-scalar)
 - [Spectral Embedding](/api-reference/cpp-api-preprocessing-spectral-embedding)
 
