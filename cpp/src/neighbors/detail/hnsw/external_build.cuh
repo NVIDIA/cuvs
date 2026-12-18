@@ -1014,15 +1014,10 @@ std::unique_ptr<index<T>> build_external(
         RAFT_EXPECTS(resident.vectors.extent(0) > 1,
                      "External HNSW partition is too small for graph construction");
 
-        cagra::index_params partition_params =
-          cagra::index_params::from_hnsw_params(resident.vectors.view().extents(),
-                                                params.M,
-                                                ace_ef_construction,
-                                                cagra::hnsw_heuristic_type::SAME_GRAPH_FOOTPRINT,
-                                                params.metric);
-        partition_params.metric                    = params.metric;
-        partition_params.graph_degree              = graph_degree;
-        partition_params.intermediate_graph_degree = intermediate_graph_degree;
+        auto partition_params = cagra::index_params::from_dataset(
+          resident.vectors.view().extents(), graph_degree, params.metric, ace_ef_construction / 16);
+        RAFT_EXPECTS(partition_params.intermediate_graph_degree == intermediate_graph_degree,
+                     "External HNSW partition intermediate degree differs from the planned degree");
         RAFT_EXPECTS(
           resident.vectors.extent(0) >
             static_cast<int64_t>(partition_params.intermediate_graph_degree),
