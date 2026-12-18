@@ -63,6 +63,25 @@ Memory layout of the IVF-PQ list data.
 
 _Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:56`_
 
+## EncodeBackend
+
+```rust
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeBackend {
+    /* variants omitted */
+}
+```
+
+The kernel that PQ-encodes the vectors in `transform`.
+
+The alternatives to `Baseline` need a per-subspace codebook, `pq_bits == 8` and a GPU of
+compute capability 8.0 or newer. `Simt` also needs `pq_len` in [1, 32]; `Tensor` and
+`Tensor3` need `pq_len` to be one of 8, 16, 24 or 32. `build` fails if the index cannot use
+the requested backend.
+
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:89`_
+
 ## LutDType
 
 ```rust
@@ -75,7 +94,7 @@ pub enum LutDType {
 
 Lookup-table dtype used during IVF-PQ search.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:84`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:128`_
 
 ## InternalDistanceDType
 
@@ -89,7 +108,7 @@ pub enum InternalDistanceDType {
 
 Accumulator dtype used for internal IVF-PQ distance computation.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:106`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:150`_
 
 ## IvfPqError
 
@@ -103,4 +122,4 @@ pub enum IvfPqError {
 
 Error type for IVF-PQ operations.
 
-_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:125`_
+_Source: `rust/cuvs/src/neighbors/ivf_pq/mod.rs:169`_
