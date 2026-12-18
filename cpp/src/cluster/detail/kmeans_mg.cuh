@@ -568,7 +568,6 @@ void mnmg_fit(
           assignment_output,
           L2NormBatch_const,
           Tf32NormBatch_const,
-          L2NormBuf_OR_DistBuf,
           workspace,
           centroid_sums.view(),
           weight_per_cluster.view(),

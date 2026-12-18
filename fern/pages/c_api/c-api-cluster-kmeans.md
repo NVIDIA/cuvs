@@ -62,8 +62,8 @@ struct cuvsKMeansParams {
 | `tol` | `double` | Relative tolerance with regards to inertia to declare convergence. |
 | `n_init` | `int` | Number of instance k-means algorithm will be run with different seeds. |
 | `oversampling_factor` | `double` | Oversampling factor for use in the k-means\|\| algorithm |
-| `batch_samples` | `int` | batch_samples and batch_centroids are used to tile 1NN computation which is useful to optimize/control the memory footprint<br />Default tile is [batch_samples x n_clusters] i.e. when batch_centroids is 0 then don't tile the centroids |
-| `batch_centroids` | `int` | if 0 then batch_centroids = n_clusters |
+| `batch_samples` | `int` | batch_samples and batch_centroids tile the unfused nearest-centroid kernel, bounding its distance tile to [min(batch_samples, 8192) x min(batch_centroids, 8192)]. Device-resident data is split into batches automatically: the fewest batches whose rows fit a 4 GiB budget each, each a multiple of 512 x (number of SMs) rows. FP16 rows that need an FP32 copy are converted in smaller chunks that fit in L2. |
+| `batch_centroids` | `int` | If 0 then batch_centroids = n_clusters (still capped at 8192 by the unfused kernel). |
 | `hierarchical` | `bool` | Whether to use hierarchical (balanced) kmeans or not |
 | `hierarchical_n_iters` | `int` | For hierarchical k-means , defines the number of training iterations |
 | `device_buffer_samples` | `int64_t` | Number of samples to process per GPU batch for the batched (host-data) API.<br />Default: 0, which uses n_samples (process all at once). For a single host input matrix, this creates one full-dataset input buffer on the GPU, even when a stream pool is configured. Set a positive value less than n_samples to stream that matrix in smaller batches. Multiple batches use one input buffer without a stream pool and two when an auxiliary stream enables transfer/compute overlap. No stream pool is configured by default, so transfers and compute are serialized. Call cuvsResourcesSetStreamPool(res, 1) to enable overlap for multiple batches. Each input buffer uses about device_buffer_samples * n_features * sizeof(value_type) bytes (substitute n_samples when device_buffer_samples is 0), excluding algorithm workspaces and optional sample-weight buffers. |
@@ -147,6 +147,8 @@ int* n_iter);
 Initial centroids are chosen with k-means++ algorithm. Empty clusters are reinitialized by choosing new centroids with k-means++ algorithm.
 
 X may reside on either host (CPU) or device (GPU) memory. When X is on the host the data is buffered to the GPU in batches controlled by params-&gt;device_buffer_samples. Multiple batches use one input buffer by default. For transfer/compute overlap, call cuvsResourcesSetStreamPool(res, 1); this enables double-buffering. Without it the result is unchanged, but transfers and compute are serialized. Pinned host memory (for example, from cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered mmap-backed input degrades throughput rapidly.
+
+Currently supported X dtypes are float32, float64 and float16. float16 is supported only for device memory so far.
 
 A memory pool is optional but recommended, especially for repeated fits:
 

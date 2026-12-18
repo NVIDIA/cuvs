@@ -81,15 +81,16 @@ struct cuvsKMeansParams {
   double oversampling_factor;
 
   /**
-   * batch_samples and batch_centroids are used to tile 1NN computation which is
-   * useful to optimize/control the memory footprint
-   * Default tile is [batch_samples x n_clusters] i.e. when batch_centroids is 0
-   * then don't tile the centroids
+   * batch_samples and batch_centroids tile the unfused nearest-centroid kernel, bounding its
+   * distance tile to [min(batch_samples, 8192) x min(batch_centroids, 8192)]. Device-resident
+   * data is split into batches automatically: the fewest batches whose rows fit a 4 GiB budget
+   * each, each a multiple of 512 x (number of SMs) rows. FP16 rows that need an FP32 copy are
+   * converted in smaller chunks that fit in L2.
    */
   int batch_samples;
 
   /**
-   * if 0 then batch_centroids = n_clusters
+   * If 0 then batch_centroids = n_clusters (still capped at 8192 by the unfused kernel).
    */
   int batch_centroids;
 
@@ -176,6 +177,9 @@ typedef enum { CUVS_KMEANS_TYPE_KMEANS = 0, CUVS_KMEANS_TYPE_KMEANS_BALANCED = 1
  *   compute are serialized. Pinned host memory (for example, from
  *   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered
  *   mmap-backed input degrades throughput rapidly.
+ *
+ *   Currently supported X dtypes are float32, float64 and float16. float16 is
+ *   supported only for device memory so far.
  *
  *   A memory pool is optional but recommended, especially for repeated fits:
  * @code{.c}
