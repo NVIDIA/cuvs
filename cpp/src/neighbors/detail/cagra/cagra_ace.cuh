@@ -1763,12 +1763,7 @@ auto build_ace(raft::resources const& res, const index_params& params, DatasetVi
     // Bridge the assembled graph across partitions.
     if constexpr (std::is_same_v<IdxT, uint32_t>) {
       if (!use_disk_mode && !params.guarantee_connectivity) {
-        graph::bridge_components(res,
-                                 params.metric,
-                                 dataset_view.data_handle(),
-                                 false,
-                                 dataset_view.extent(1),
-                                 search_graph.view());
+        graph::bridge_components(res, params.metric, dataset_view, search_graph.view());
       }
     }
 

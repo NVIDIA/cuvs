@@ -503,12 +503,8 @@ auto merge_fastener(raft::resources const& handle,
 
     merged_graph = raft::make_device_matrix<uint32_t, int64_t>(handle, 0, 0);
     if (!params.guarantee_connectivity) {
-      cagra::detail::graph::bridge_components(handle,
-                                              params.metric,
-                                              dataset_view.data_handle(),
-                                              true,
-                                              dataset_view.extent(1),
-                                              optimized_graph.view());
+      cagra::detail::graph::bridge_components(
+        handle, params.metric, dataset_view, optimized_graph.view());
     }
   }
 

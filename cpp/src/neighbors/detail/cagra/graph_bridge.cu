@@ -965,25 +965,20 @@ void bridge_graph(
 
 }  // namespace
 
-#define CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(DataT)                                                \
-  void bridge_components(raft::resources const& res,                                         \
-                         cuvs::distance::DistanceType metric,                                \
-                         DataT const* dataset,                                               \
-                         bool dataset_on_device,                                             \
-                         int64_t dataset_stride,                                             \
-                         raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph)   \
-  {                                                                                          \
-    bridge_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);            \
-  }                                                                                          \
-  void bridge_components(raft::resources const& res,                                         \
-                         cuvs::distance::DistanceType metric,                                \
-                         DataT const* dataset,                                               \
-                         bool dataset_on_device,                                             \
-                         int64_t dataset_stride,                                             \
-                         raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph) \
-  {                                                                                          \
-    bridge_graph(res, metric, dataset, dataset_on_device, dataset_stride, graph);            \
+#define CUVS_DEFINE_CAGRA_GRAPH_BRIDGE_FUNC(DataT, DatasetView, GraphView)                         \
+  void bridge_components(raft::resources const& res,                                               \
+                         cuvs::distance::DistanceType metric,                                      \
+                         raft::DatasetView<const DataT, int64_t, raft::row_major> dataset,         \
+                         raft::GraphView<uint32_t, int64_t, raft::row_major> graph)                \
+  {                                                                                                \
+    constexpr bool dataset_on_device = decltype(dataset)::accessor_type::is_device_accessible;     \
+    bridge_graph(res, metric, dataset.data_handle(), dataset_on_device, dataset.extent(1), graph); \
   }
+
+#define CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(DataT)                                        \
+  CUVS_DEFINE_CAGRA_GRAPH_BRIDGE_FUNC(DataT, device_matrix_view, device_matrix_view) \
+  CUVS_DEFINE_CAGRA_GRAPH_BRIDGE_FUNC(DataT, device_matrix_view, host_matrix_view)   \
+  CUVS_DEFINE_CAGRA_GRAPH_BRIDGE_FUNC(DataT, host_matrix_view, host_matrix_view)
 
 CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(float)
 CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(half)
@@ -991,5 +986,6 @@ CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(int8_t)
 CUVS_DEFINE_CAGRA_GRAPH_BRIDGE(uint8_t)
 
 #undef CUVS_DEFINE_CAGRA_GRAPH_BRIDGE
+#undef CUVS_DEFINE_CAGRA_GRAPH_BRIDGE_FUNC
 
 }  // namespace cuvs::neighbors::cagra::detail::graph

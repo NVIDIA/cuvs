@@ -248,19 +248,18 @@ class cagra_bridge_test : public ::testing::Test {
     raft::random::RngState rng(2955);
     raft::random::uniform(res, rng, data.data_handle(), n * kDim, -1.f, 1.f);
     const auto metric = cuvs::distance::DistanceType::L2Expanded;
+    auto dataset      = raft::make_const_mdspan(data.view());
     if (device_graph) {
       auto d_graph = raft::make_device_matrix<uint32_t, int64_t>(res, n, kDegree);
       raft::update_device(d_graph.data_handle(), graph.data(), graph.size(), stream);
-      detail::graph::bridge_components(res, metric, data.data_handle(), true, kDim, d_graph.view());
+      detail::graph::bridge_components(res, metric, dataset, d_graph.view());
       raft::update_host(graph.data(), d_graph.data_handle(), graph.size(), stream);
       raft::resource::sync_stream(res);
     } else {
       detail::graph::bridge_components(
         res,
         metric,
-        data.data_handle(),
-        true,
-        kDim,
+        dataset,
         raft::make_host_matrix_view<uint32_t, int64_t>(graph.data(), n, kDegree));
     }
 

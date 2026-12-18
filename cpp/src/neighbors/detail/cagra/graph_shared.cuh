@@ -53,21 +53,17 @@ CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(uint8_t);
 
 #undef CUVS_DECL_CAGRA_GRAPH_SORT_BBQ
 
-#define CUVS_DECL_CAGRA_GRAPH_BRIDGE(DataT)                            \
-  CUVS_EXPORT void bridge_components(                                  \
-    raft::resources const& res,                                        \
-    cuvs::distance::DistanceType metric,                               \
-    DataT const* dataset,                                              \
-    bool dataset_on_device,                                            \
-    int64_t dataset_stride,                                            \
-    raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph); \
-  CUVS_EXPORT void bridge_components(                                  \
-    raft::resources const& res,                                        \
-    cuvs::distance::DistanceType metric,                               \
-    DataT const* dataset,                                              \
-    bool dataset_on_device,                                            \
-    int64_t dataset_stride,                                            \
-    raft::device_matrix_view<uint32_t, int64_t, raft::row_major> graph)
+#define CUVS_DECL_CAGRA_GRAPH_BRIDGE_FUNC(DataT, DatasetView, GraphView) \
+  CUVS_EXPORT void bridge_components(                                    \
+    raft::resources const& res,                                          \
+    cuvs::distance::DistanceType metric,                                 \
+    raft::DatasetView<const DataT, int64_t, raft::row_major> dataset,    \
+    raft::GraphView<uint32_t, int64_t, raft::row_major> graph)
+
+#define CUVS_DECL_CAGRA_GRAPH_BRIDGE(DataT)                                         \
+  CUVS_DECL_CAGRA_GRAPH_BRIDGE_FUNC(DataT, device_matrix_view, device_matrix_view); \
+  CUVS_DECL_CAGRA_GRAPH_BRIDGE_FUNC(DataT, device_matrix_view, host_matrix_view);   \
+  CUVS_DECL_CAGRA_GRAPH_BRIDGE_FUNC(DataT, host_matrix_view, host_matrix_view)
 
 CUVS_DECL_CAGRA_GRAPH_BRIDGE(float);
 CUVS_DECL_CAGRA_GRAPH_BRIDGE(half);
@@ -75,6 +71,7 @@ CUVS_DECL_CAGRA_GRAPH_BRIDGE(int8_t);
 CUVS_DECL_CAGRA_GRAPH_BRIDGE(uint8_t);
 
 #undef CUVS_DECL_CAGRA_GRAPH_BRIDGE
+#undef CUVS_DECL_CAGRA_GRAPH_BRIDGE_FUNC
 
 /** Run the existing CAGRA optimizer through one compiled instantiation instead of rematerializing
  *  its reverse-graph, prune, merge, and MST kernels in every Fastener dtype TU. */

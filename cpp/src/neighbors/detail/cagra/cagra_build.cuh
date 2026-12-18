@@ -983,12 +983,7 @@ auto iterative_build_graph(raft::resources const& res,
   if (!params.guarantee_connectivity) {
     constexpr bool is_vpq = cuvs::neighbors::is_device_vpq_f16_dataset_view_v<DatasetViewT>;
     if constexpr (std::is_same_v<IdxT, uint32_t> && !is_vpq) {
-      graph::bridge_components(res,
-                               params.metric,
-                               dev_dataset.data_handle(),
-                               true,
-                               dev_dataset.extent(1),
-                               dev_graph.view());
+      graph::bridge_components(res, params.metric, dev_dataset, dev_graph.view());
     } else {
       helpers::warn_bridging_unsupported(num_components,
                                          is_vpq ? "VPQ datasets" : "64-bit indices");
@@ -1244,13 +1239,7 @@ auto build_cagra_host_graph_from_knn_params(raft::resources const& res,
   knn_graph.reset();
   if constexpr (std::is_same_v<IdxT, uint32_t>) {
     if (bridge && num_components > 1) {
-      using dataset_mdspan = std::remove_cvref_t<KnnGraphDatasetMdspan>;
-      graph::bridge_components(res,
-                               params.metric,
-                               knn_graph_dataset.data_handle(),
-                               dataset_mdspan::accessor_type::is_device_accessible,
-                               knn_graph_dataset.extent(1),
-                               cagra_graph.view());
+      graph::bridge_components(res, params.metric, knn_graph_dataset, cagra_graph.view());
     }
   } else if (!params.guarantee_connectivity) {
     helpers::warn_bridging_unsupported(num_components, "64-bit indices");
