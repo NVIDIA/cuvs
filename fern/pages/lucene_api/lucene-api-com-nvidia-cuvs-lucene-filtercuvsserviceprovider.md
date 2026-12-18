@@ -12,6 +12,8 @@ public class FilterCuVSServiceProvider extends CuVSServiceProvider
 
 A provider that creates instances of FilterCuVSProvider.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterCuVSServiceProvider.java:15`_
+
 ## Public and Protected Members
 
 ### get
@@ -22,6 +24,4 @@ A provider that creates instances of FilterCuVSProvider.
 
 Initialize and return an CuVSProvider provided by this provider.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterCuVSServiceProvider.java:19`_
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterCuVSServiceProvider.java:15`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/FilterCuVSServiceProvider.java:21`_

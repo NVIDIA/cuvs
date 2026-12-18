@@ -17,14 +17,14 @@ import java.util.function.Supplier;
 public class AcceleratedHNSWParams {
 
   public static enum Strategy {
-    /*
+    /**
      * This strategy delegates the derivation of the CAGRA build parameters (graph degrees, build
      * algorithm and its parameters) to cuVS, based on HNSW-equivalent maxConn and beamWidth.
      *
      * This is the default and the recommended strategy.
      */
     HEURISTIC,
-    /*
+    /**
      * This is an option when the end-user would want to use custom parameter values.
      * This strategy should only be used under expert guidance.
      */
@@ -304,7 +304,7 @@ public class AcceleratedHNSWParams {
   }
 
   /**
-   * Builder class for creating an instance of {@link GPUSearchParams}
+   * Builder class for creating an instance of {@link AcceleratedHNSWParams}
    */
   public static class Builder {
 

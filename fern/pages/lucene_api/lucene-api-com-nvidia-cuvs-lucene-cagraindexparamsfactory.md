@@ -15,12 +15,14 @@ classes based on the chosen strategy.
 
 For the `HEURISTIC` strategy the build heuristics are delegated to cuVS.
 
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:17`_
+
 ## Public and Protected Members
 
 ### create
 
 ```java
-public static CagraIndexParams create( GPUSearchParams gpuSearchParams, long rows, long dimension)
+public static CagraIndexParams create(GPUSearchParams gpuSearchParams, long rows, long dimension)
 ```
 
 Creates an instance of `CagraIndexParams` for the GPU-native CAGRA index based on the
@@ -38,12 +40,12 @@ chosen strategy in the `GPUSearchParams`.
 
 an instance of `CagraIndexParams`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:29`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:30`_
 
 ### create
 
 ```java
-public static CagraIndexParams create( AcceleratedHNSWParams acceleratedHNSWParams, long rows, long dimension)
+public static CagraIndexParams create(AcceleratedHNSWParams acceleratedHNSWParams, long rows, long dimension)
 ```
 
 Creates an instance of `CagraIndexParams` for the accelerated-HNSW index based on the
@@ -61,6 +63,4 @@ chosen strategy in the `AcceleratedHNSWParams`.
 
 an instance of `CagraIndexParams`
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:74`_
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:17`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/CagraIndexParamsFactory.java:75`_

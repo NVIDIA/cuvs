@@ -12,21 +12,9 @@ public interface CuVSResources extends AutoCloseable
 
 Used for allocating resources for cuVS
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:16`_
+
 ## Public and Protected Members
-
-### handle
-
-```java
-long handle()
-```
-
-Gets the opaque CuVSResources handle, to be used whenever we need to pass a cuvsResources_t parameter
-
-**Returns**
-
-the CuVSResources handle
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:26`_
 
 ### access
 
@@ -40,7 +28,7 @@ concurrently the same native resources. Calling this method from multiple thread
 returned `ScopedAccess` object must be closed before calling `access()` again from a
 different thread.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:39`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:40`_
 
 ### deviceId
 
@@ -52,7 +40,7 @@ Get the logical id of the device associated with this resources object.
 Information about the device id is immutable, so it is safe to expose it without getting `ScopedAccess`
 to the enclosing resources.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:46`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:47`_
 
 ### close
 
@@ -62,7 +50,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:46`_
 
 Closes this CuVSResources object and releases any resources associated with it.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:51`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:53`_
 
 ### tempDirectory
 
@@ -73,7 +61,7 @@ Path tempDirectory()
 The temporary directory to use for intermediate operations.
 Defaults to `java.io.tmpdir`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:58`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:59`_
 
 ### setWorkspacePool
 
@@ -105,7 +93,7 @@ object; calling it again replaces the pool.
 | --- | --- |
 | `IllegalArgumentException` | if `initialSizeBytes` is not greater than 0 |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:78`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:79`_
 
 ### create
 
@@ -117,7 +105,7 @@ Creates a new resources.
 Equivalent to
 `create(CuVSProvider.tempDirectory())`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:87`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:88`_
 
 ### create
 
@@ -140,12 +128,12 @@ Creates a new resources.
 | `UnsupportedOperationException` | if the provider does not cuvs |
 | `LibraryException` | if the native library cannot be loaded |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:98`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:99`_
 
 ### create
 
 ```java
-static CuVSResources create( Path tempDirectory, Path memoryTrackingCsvPath, Duration memoryTrackingSampleInterval) throws Throwable
+static CuVSResources create(Path tempDirectory, Path memoryTrackingCsvPath, Duration memoryTrackingSampleInterval) throws Throwable
 ```
 
 Creates a new resources whose memory allocations are tracked and written as
@@ -155,7 +143,7 @@ The returned handle wraps all reachable memory resources (host, pinned,
 managed, device, workspace, large_workspace) with allocation-tracking
 adaptors and replaces the global host and device memory resources for the
 lifetime of the handle. It is otherwise indistinguishable from a handle
-created by `#create(Path)` and can be used wherever a
+created by `create(Path)` and can be used wherever a
 `CuVSResources` is accepted. The CSV reporter is stopped and the
 global memory resources are restored when the handle is closed.
 
@@ -174,6 +162,38 @@ global memory resources are restored when the handle is closed.
 | `UnsupportedOperationException` | if the provider does not support cuvs |
 | `LibraryException` | if the native library cannot be loaded |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:123`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:124`_
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:16`_
+## CuVSResources.ScopedAccess
+
+```java
+public static interface ScopedAccess extends AutoCloseable
+```
+
+Provide scoped access to the native resources object.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:21`_
+
+### handle
+
+```java
+long handle()
+```
+
+Gets the opaque CuVSResources handle, to be used whenever we need to pass a cuvsResources_t parameter
+
+**Returns**
+
+the CuVSResources handle
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:27`_
+
+### close
+
+```java
+@Override void close()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSResources.java:30`_
