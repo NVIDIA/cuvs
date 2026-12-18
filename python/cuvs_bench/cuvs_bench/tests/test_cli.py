@@ -240,7 +240,9 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
+                "flops",
                 "k",
                 "n_queries",
                 "nprobe",
@@ -259,7 +261,9 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
+                "flops",
                 "k",
                 "n_queries",
                 "nprobe",
@@ -278,7 +282,9 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
+                "flops",
                 "k",
                 "n_queries",
                 "nprobe",
@@ -354,6 +360,7 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
                 "k",
                 "n_queries",
@@ -377,6 +384,7 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
                 "k",
                 "n_queries",
@@ -400,6 +408,7 @@ def test_run_command_creates_results(temp_datasets_dir: Path):
             "header": common_search_header
             + [
                 "GPU",
+                "bytes_per_second",
                 "end_to_end",
                 "k",
                 "n_queries",
