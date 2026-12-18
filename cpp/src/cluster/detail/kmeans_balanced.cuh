@@ -1550,7 +1550,12 @@ void build_hierarchical(const raft::resources& handle,
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "build_hierarchical(%zu, %u)", static_cast<size_t>(n_rows), n_clusters);
 
-  IdxT n_mesoclusters = std::min(n_clusters, static_cast<IdxT>(std::sqrt(n_clusters) + 0.5));
+  RAFT_EXPECTS(params.n_mesoclusters <= static_cast<uint64_t>(n_clusters),
+               "n_mesoclusters cannot exceed the number of fine clusters");
+  const IdxT n_mesoclusters =
+    params.n_mesoclusters == 0
+      ? std::min(n_clusters, static_cast<IdxT>(std::sqrt(n_clusters) + 0.5))
+      : static_cast<IdxT>(params.n_mesoclusters);
   RAFT_LOG_DEBUG("build_hierarchical: n_mesoclusters: %u", n_mesoclusters);
 
   cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);

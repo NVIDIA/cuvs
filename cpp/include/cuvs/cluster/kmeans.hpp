@@ -300,6 +300,12 @@ struct balanced_params : base_params {
    *   - CosineExpanded is not supported.
    */
   bool is_packed_binary = false;
+
+  /**
+   * Number of mesoclusters (coarse clusters), at most n_clusters.
+   * The default (0) uses round(sqrt(n_clusters)).
+   */
+  uint32_t n_mesoclusters = 0;
 };
 
 /**

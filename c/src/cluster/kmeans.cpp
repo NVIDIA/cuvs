@@ -35,9 +35,10 @@ cuvs::cluster::kmeans::params convert_params(const cuvsKMeansParams& params)
 
 cuvs::cluster::kmeans::balanced_params convert_balanced_params(const cuvsKMeansParams& params)
 {
-  auto kmeans_params    = cuvs::cluster::kmeans::balanced_params();
-  kmeans_params.metric  = static_cast<cuvs::distance::DistanceType>(params.metric);
-  kmeans_params.n_iters = params.hierarchical_n_iters;
+  auto kmeans_params           = cuvs::cluster::kmeans::balanced_params();
+  kmeans_params.metric         = static_cast<cuvs::distance::DistanceType>(params.metric);
+  kmeans_params.n_iters        = params.hierarchical_n_iters;
+  kmeans_params.n_mesoclusters = params.n_mesoclusters;
   return kmeans_params;
 }
 
@@ -240,7 +241,8 @@ extern "C" cuvsError_t cuvsKMeansParamsCreate(cuvsKMeansParams_t* params)
       .hierarchical         = false,
       .hierarchical_n_iters = static_cast<int>(cpp_balanced_params.n_iters),
       .device_buffer_samples = cpp_params.device_buffer_samples,
-      .init_size            = cpp_params.init_size};
+      .init_size            = cpp_params.init_size,
+      .n_mesoclusters       = cpp_balanced_params.n_mesoclusters};
   });
 }
 
