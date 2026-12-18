@@ -55,8 +55,9 @@ cdef class AceParams:
         available memory, the value will be automatically increased to fit
         memory constraints and a warning will be issued.
     build_dir : string, default = "/tmp/hnsw_ace_build" (optional)
-        Directory to store ACE build artifacts (KNN graph, optimized graph).
-        Used when `use_disk` is true or when the graph does not fit in memory.
+        Directory for hnsw_index.bin and private staging when disk storage
+        is requested or the graph and index do not fit in memory. Existing
+        indexes are preserved. Use separate directories for disk builds.
     use_disk : bool, default = False (optional)
         Whether to use disk-based storage for ACE build. When true, enables
         disk-based operations for memory-efficient graph construction.

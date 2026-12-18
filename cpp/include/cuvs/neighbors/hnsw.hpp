@@ -102,12 +102,10 @@ struct index_params : cuvs::neighbors::index_params {
    * ace.build_dir = "/tmp/hnsw_ace_build";
    * @endcode
    *
-   * When ACE writes to disk, `build_dir` may already exist, but ACE's named CAGRA
-   * artifacts and the selected HNSW output (`hnsw_index.bin` or `hnsw_index.cuvs`) must not already
-   * exist. Simultaneous builds must use different directories. The HNSW output is published only
-   * after it is fully serialized; however, the complete build is not transactional: if
-   * HNSW conversion fails after CAGRA succeeds, the completed CAGRA artifacts
-   * remain in the directory.
+   * With use_disk=false, ACE builds in memory when the graph and index fit.
+   * Direct disk builds publish hnsw_index.bin in build_dir and remove private staging.
+   * GRAPH_ONLY uses disk-backed CAGRA artifacts and publishes hnsw_index.cuvs.
+   * Existing output files are preserved. Use separate directories for concurrent disk builds.
    */
   std::variant<std::monostate, graph_build_params::ace_params> graph_build_params;
 };

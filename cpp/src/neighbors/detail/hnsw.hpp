@@ -7,6 +7,7 @@
 
 #include "../../core/nvtx.hpp"
 #include "../../core/omp_wrapper.hpp"
+#include "cagra/ace_memory.hpp"
 #include "hnsw_layered_format.hpp"
 
 #include <cuvs/neighbors/brute_force.hpp>
@@ -2885,15 +2886,46 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
   const bool ace_partitioned_build_possible =
     dataset.extent(0) > static_cast<int64_t>(cagra_params.intermediate_graph_degree);
 
-  if (cagra_ace_selected && ace_partitioned_build_possible &&
-      params.output_format == HnswOutputFormat::HNSWLIB) {
-    RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
-                 "ACE HNSW construction does not support a CPU hierarchy");
-    auto ace_params =
-      std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)
-        ? std::get<graph_build_params::ace_params>(params.graph_build_params)
-        : graph_build_params::ace_params{};
+  const bool partitioned = cagra_ace_selected && ace_partitioned_build_possible &&
+                           params.output_format == HnswOutputFormat::HNSWLIB;
+  auto ace_params   = cagra_ace_explicitly_selected
+                        ? std::get<graph_build_params::ace_params>(params.graph_build_params)
+                        : graph_build_params::ace_params{};
+  bool use_external = cagra_ace_selected_for_memory || ace_params.use_disk;
+  if (partitioned && !use_external) {
+    // Match CAGRA-ACE's storage decision, then allow for the host graph and HNSW
+    // index coexisting during in-memory conversion.
+    const auto partitions =
+      cagra::detail::ace_initial_partition_count(ace_params.npartitions, dataset.extent(0));
+    cagra::detail::ace_memory_requirements memory{};
+    use_external =
+      cagra::detail::ace_check_use_disk_mode<T, uint32_t>(res,
+                                                          false,
+                                                          ace_params.build_dir,
+                                                          dataset.extent(0),
+                                                          dataset.extent(1),
+                                                          partitions,
+                                                          cagra_params.intermediate_graph_degree,
+                                                          cagra_params.graph_degree,
+                                                          ace_params.max_host_memory_gb,
+                                                          ace_params.max_gpu_memory_gb,
+                                                          cagra_params.guarantee_connectivity,
+                                                          memory);
+    if (!use_external) {
+      auto required = estimate_hnsw_host_memory<T>(dataset.extent(0),
+                                                   dataset.extent(1),
+                                                   cagra_params.graph_degree,
+                                                   params.metric,
+                                                   params.hierarchy,
+                                                   params.ef_construction);
+      use_external  = memory.cagra_graph_size >= memory.available_host_memory ||
+                     required >= memory.available_host_memory - memory.cagra_graph_size;
+    }
+  }
 
+  if (partitioned && use_external) {
+    RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
+                 "Disk ACE HNSW construction does not support a CPU hierarchy");
     auto [available_host, available_device] = get_available_memory();
     if (ace_params.max_host_memory_gb > 0) {
       available_host = std::min(available_host,
@@ -2957,11 +2989,8 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
                                        params.ef_construction);
   }
 
-  // Layered output is assembled from the disk-backed CAGRA artifacts introduced on main. The
-  // direct external path above emits a complete hnswlib file, so preserve that path for HNSWLIB
-  // output and route GRAPH_ONLY through the CAGRA ACE builder.
-  if (params.output_format == HnswOutputFormat::GRAPH_ONLY) {
-    const auto& ace_params = std::get<graph_build_params::ace_params>(params.graph_build_params);
+  // In-memory ACE and layered output both use the CAGRA-ACE builder.
+  if (partitioned || params.output_format == HnswOutputFormat::GRAPH_ONLY) {
     cuvs::neighbors::cagra::graph_build_params::ace_params cagra_ace_params;
     cagra_ace_params.npartitions        = ace_params.npartitions;
     cagra_ace_params.ef_construction    = params.ef_construction;

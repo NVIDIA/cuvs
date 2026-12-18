@@ -302,9 +302,9 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
         hnsw::build(handle_, hnsw_params, raft::make_const_mdspan(database_host.view()));
 
       ASSERT_NE(hnsw_index, nullptr);
-      EXPECT_EQ(hnsw_index->file_path(),
-                (std::filesystem::path(temp_dir) / "hnsw_index.bin").string());
-      EXPECT_TRUE(std::filesystem::exists(hnsw_index->file_path()));
+      auto index_path = std::filesystem::path(temp_dir) / "hnsw_index.bin";
+      EXPECT_EQ(hnsw_index->file_path(), ps.use_disk ? index_path.string() : "");
+      EXPECT_EQ(std::filesystem::exists(index_path), ps.use_disk);
       EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(temp_dir) / "cagra_graph.npy"));
       EXPECT_FALSE(
         std::filesystem::exists(std::filesystem::path(temp_dir) / "reordered_dataset.npy"));

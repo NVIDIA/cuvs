@@ -30,7 +30,7 @@ def run_hnsw_ace_build_search_test(
 ):
     """
     Test HNSW index build using ACE via hnsw.build().
-    ACE writes hnsw_index.bin; search both the returned and reloaded indexes.
+    Search both the returned and reloaded indexes.
     """
     dataset = generate_data((n_rows, n_cols), dtype)
     queries = generate_data((n_queries, n_cols), dtype)
@@ -66,7 +66,7 @@ def run_hnsw_ace_build_search_test(
 
         assert hnsw_index.trained
         hnsw_file = os.path.join(temp_dir, "hnsw_index.bin")
-        assert os.path.exists(hnsw_file)
+        assert os.path.exists(hnsw_file) == use_disk
         for cagra_artifact in (
             "cagra_graph.npy",
             "reordered_dataset.npy",
@@ -103,6 +103,9 @@ def run_hnsw_ace_build_search_test(
 
         first = check_search(hnsw_index)
         repeated = check_search(hnsw_index)
+        if not use_disk:
+            hnsw_file = os.path.join(temp_dir, "saved_index.bin")
+            hnsw.save(hnsw_file, hnsw_index)
         deserialized_index = hnsw.load(
             index_params,
             hnsw_file,
@@ -154,6 +157,43 @@ def test_hnsw_ace_returned_index_hierarchy(hierarchy):
         use_disk=True,
         hierarchy=hierarchy,
     )
+
+
+@pytest.mark.parametrize("hierarchy", ["cpu", "gpu"])
+def test_hnsw_ace_repeated_in_memory(tmp_path, hierarchy):
+    data = generate_data((5000, 64), np.float32)
+    params = hnsw.IndexParams(
+        hierarchy=hierarchy,
+        M=32,
+        ace_params=hnsw.AceParams(
+            npartitions=2, build_dir=str(tmp_path), use_disk=False
+        ),
+    )
+    indexes = [hnsw.build(params, data) for _ in range(2)]
+    for index in indexes:
+        distances, labels = hnsw.search(
+            hnsw.SearchParams(ef=100), index, data[:10], 10
+        )
+        assert np.isfinite(distances).all()
+        assert np.mean(labels[:, 0] == np.arange(10)) >= 0.9
+    assert not list(tmp_path.iterdir())
+
+
+def test_hnsw_ace_repeated_disk_build_preserves_index(tmp_path):
+    data = generate_data((5000, 64), np.float32)
+    params = hnsw.IndexParams(
+        hierarchy="gpu",
+        ace_params=hnsw.AceParams(
+            npartitions=2, build_dir=str(tmp_path), use_disk=True
+        ),
+    )
+    index = hnsw.build(params, data)
+    assert index.trained
+    path = tmp_path / "hnsw_index.bin"
+    original = path.read_bytes()
+    with pytest.raises(CuvsException, match="refusing to overwrite"):
+        hnsw.build(params, data)
+    assert path.read_bytes() == original
 
 
 def test_hnsw_ace_disk_serialize_deserialize():
@@ -264,7 +304,8 @@ def test_hnsw_ace_tiny_memory_limit_fails_before_staging():
         )
 
 
-def test_hnsw_ace_memmap_below_dataset_host_cap():
+@pytest.mark.parametrize("use_disk", [False, True])
+def test_hnsw_ace_memmap_below_dataset_host_cap(use_disk):
     """Build from a read-only memmap larger than the configured host cap."""
     n_rows = 20_000
     n_cols = 256
@@ -294,7 +335,7 @@ def test_hnsw_ace_memmap_below_dataset_host_cap():
         ace_params = hnsw.AceParams(
             npartitions=32,
             build_dir=temp_dir,
-            use_disk=True,
+            use_disk=use_disk,
             max_host_memory_gb=18 / 1024,
         )
         index_params = hnsw.IndexParams(
