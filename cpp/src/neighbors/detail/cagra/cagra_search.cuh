@@ -58,7 +58,9 @@ void search_main_core(
   raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
   raft::device_matrix_view<DistanceT, int64_t, raft::row_major> distances,
   uint32_t query_logical_dim,
-  CagraSampleFilterT sample_filter = CagraSampleFilterT())
+  CagraSampleFilterT sample_filter = CagraSampleFilterT(),
+  const IndexT* seeds              = nullptr,  // [n_queries, num_seeds] entry points, or null
+  uint32_t num_seeds               = 0)
 {
   static_assert(std::is_same_v<IndexT, uint32_t>,
                 "Only uint32_t is supported as the graph element type (internal index type)");
@@ -89,6 +91,7 @@ void search_main_core(
       res, params, dataset_desc, query_logical_dim, graph.extent(0), graph.extent(1), topk);
 
   plan->check(topk);
+  if (seeds != nullptr) { plan->num_seeds = num_seeds; }
 
   RAFT_LOG_DEBUG("Cagra search");
   const uint32_t max_queries = plan->max_queries;
@@ -129,7 +132,8 @@ void search_main_core(
       _query_ptr = packed_queries.data();
     }
     const auto* _seed_ptr =
-      plan->num_seeds > 0
+      seeds != nullptr ? seeds + (static_cast<size_t>(num_seeds) * qid)
+      : plan->num_seeds > 0
         ? reinterpret_cast<const IndexT*>(plan->dev_seed.data()) + (plan->num_seeds * qid)
         : nullptr;
     uint32_t* _num_executed_iterations = nullptr;
@@ -178,7 +182,9 @@ void search_main(raft::resources const& res,
                  raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
                  raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
                  raft::device_matrix_view<DistanceT, int64_t, raft::row_major> distances,
-                 CagraSampleFilterT sample_filter = CagraSampleFilterT())
+                 CagraSampleFilterT sample_filter = CagraSampleFilterT(),
+                 const uint32_t* seeds            = nullptr,
+                 uint32_t num_seeds               = 0)
 {
   RAFT_EXPECTS(!index.dataset_fd().has_value(),
                "Cannot search a CAGRA index that is stored on disk. "
@@ -227,7 +233,9 @@ void search_main(raft::resources const& res,
       neighbors,
       distances,
       query_logical_dim,
-      sample_filter);
+      sample_filter,
+      seeds,
+      num_seeds);
   };
 
   if constexpr (cuvs::neighbors::is_empty_dataset_view_v<DatasetViewT>) {

@@ -6,6 +6,7 @@
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <neighbors/cagra.cuh>
+#include <neighbors/detail/cagra/cagra_search_seeds.hpp>
 
 namespace {
 
@@ -57,6 +58,56 @@ template CUVS_EXPORT __attribute__((externally_visible)) void
 index<data_t, uint32_t, inst_bbq_view_t>::compute_dataset_norms_(raft::resources const& res);
 template CUVS_EXPORT __attribute__((externally_visible)) void
 index<data_t, uint32_t, inst_empty_view_t>::compute_dataset_norms_(raft::resources const& res);
+
+namespace detail {
+
+template <typename T>
+void search_with_seeds(raft::resources const& res,
+                       search_params const& params,
+                       const device_padded_index<T, uint32_t>& index,
+                       raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+                       raft::device_matrix_view<uint32_t, int64_t, raft::row_major> neighbors,
+                       raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+                       raft::device_matrix_view<const uint32_t, int64_t, raft::row_major> seeds)
+{
+  RAFT_EXPECTS(seeds.extent(0) == queries.extent(0),
+               "Number of rows in seeds must equal the number of queries.");
+  RAFT_EXPECTS(
+    queries.extent(0) == neighbors.extent(0) && queries.extent(0) == distances.extent(0),
+    "Number of rows in output neighbors and distances matrices must equal the number of queries.");
+  RAFT_EXPECTS(neighbors.extent(1) == distances.extent(1),
+               "Number of columns in output neighbors and distances matrices must equal k");
+  RAFT_EXPECTS(queries.extent(1) == index.dim(),
+               "Number of query dimensions should equal number of dimensions in the index.");
+  search_params params_copy = params;
+  if (params.filtering_rate < 0.0) { params_copy.filtering_rate = 0.0; }
+  search_main<T,
+              uint32_t,
+              cuvs::neighbors::filtering::none_sample_filter,
+              uint32_t,
+              float,
+              cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(
+    res,
+    params_copy,
+    index,
+    queries,
+    neighbors,
+    distances,
+    cuvs::neighbors::filtering::none_sample_filter{},
+    seeds.data_handle(),
+    static_cast<uint32_t>(seeds.extent(1)));
+}
+
+template void search_with_seeds<data_t>(
+  raft::resources const&,
+  search_params const&,
+  const device_padded_index<data_t, uint32_t>&,
+  raft::device_matrix_view<const data_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<float, int64_t, raft::row_major>,
+  raft::device_matrix_view<const uint32_t, int64_t, raft::row_major>);
+
+}  // namespace detail
 
 #define CUVS_INST_CAGRA_SEARCH_MULTI_PARTITION(T, IdxT, OutputIdxT)                              \
   void search(                                                                                   \
