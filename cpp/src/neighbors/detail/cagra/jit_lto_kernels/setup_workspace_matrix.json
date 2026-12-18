@@ -1,5 +1,6 @@
 [
   {
+    "tune": "sm70",
     "_data": [
       {
         "data_type": "float",
@@ -90,6 +91,7 @@
     ]
   },
   {
+    "tune": "sm70",
     "_data": [
       {
         "data_type": "float",
@@ -168,6 +170,7 @@
     ]
   },
   {
+    "tune": "sm70",
     "_data": [
       {
         "data_type": "float",
