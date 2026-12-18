@@ -265,7 +265,7 @@ Search benchmarks report:
 | Iterations | Total number of batches, equal to `total_queries / n_queries`. |
 | GPU | GPU latency for a single batch. In throughput mode, this is averaged across threads. |
 | Latency | Batch latency from wall-clock time. In throughput mode, this is averaged across threads. |
-| Recall | Fraction of returned neighbors that match ground truth. Present only when ground truth is configured. |
+| Recall | Fraction of ground-truth top-`k` neighbors found in the returned top `k`. Present only when ground truth is configured. |
 | items_per_second | Total throughput, or queries per second, approximately `total_queries / end_to_end`. |
 | k | Number of neighbors requested per query. |
 | end_to_end | Total time to run all batches across all iterations. |
@@ -273,6 +273,8 @@ Search benchmarks report:
 | total_queries | Total query count, equal to `iterations * n_queries`. |
 
 `Time` and `end_to_end` are measured differently, so `end_to_end = Time * Iterations` is only approximate. Output tables may also include the hyper-parameters for each benchmarked configuration. Recall can fluctuate when fewer queries are processed than the benchmark contains, because processed query count depends on iteration count.
+
+With filtering, the benchmark ranks only eligible neighbors from the ground-truth file. If the file contains fewer than `k` eligible neighbors for a query, recall uses only those available neighbors; this can overestimate recall if additional eligible neighbors were omitted from the file.
 
 ## Summary
 
