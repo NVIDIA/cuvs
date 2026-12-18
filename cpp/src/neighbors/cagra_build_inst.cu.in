@@ -117,4 +117,25 @@ CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_bbq_view_t, inst_vpq_view_t
 
 #undef CUVS_INST_CAGRA_UPDATE_DATASET
 
+void update_dataset(raft::resources const& res,
+                    device_standard_index<data_t, index_t>& idx,
+                    inst_device_standard_view_t const& dataset)
+{
+  idx = device_standard_index<data_t, index_t>(res, std::move(idx), dataset);
+}
+
+void update_dataset(raft::resources const& res,
+                    device_padded_index<data_t, index_t>& idx,
+                    inst_device_padded_view_t const& dataset)
+{
+  idx = device_padded_index<data_t, index_t>(res, std::move(idx), dataset);
+}
+
+void update_dataset(raft::resources const& res,
+                    device_pq_index<data_t, index_t>& idx,
+                    inst_vpq_view_t const& dataset)
+{
+  idx = device_pq_index<data_t, index_t>(res, std::move(idx), dataset);
+}
+
 }  // namespace cuvs::neighbors::cagra
