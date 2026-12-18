@@ -80,7 +80,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   const std::uint32_t query_id,
   const std::uint32_t query_id_offset,  // Offset to add to query_id when calling filter
   const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dataset_desc,
-  cagra_sample_filter<SourceIndexT> filter_payload,
+  const cagra_sample_filter<SourceIndexT>& filter_payload,
   const IndexT graph_size = 0)  // Original number of bits
 {
   using LOAD_T = device::LOAD_128BIT_T;
@@ -487,7 +487,7 @@ __device__ void search_kernel_jit(
   const std::uint32_t query_id_offset,  // Offset to add to query_id when calling filter
   const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dataset_desc,
   const IndexT graph_size,
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   const auto query_id = blockIdx.y;
   search_core<TOPK_BY_BITONIC_SORT,
@@ -556,7 +556,7 @@ __device__ void search_single_cta_p_impl(
   const std::uint32_t query_id_offset,  // Offset to add to query_id when calling filter
   const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dataset_desc,
   const IndexT graph_size,
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   using job_desc_type = job_desc_t<job_desc_traits<DataT, IndexT, DistanceT>>;
   __shared__ typename job_desc_type::input_t job_descriptor;
