@@ -34,6 +34,14 @@ using fused_1nn_cutile_norm_t = float;
 template <typename DataT>
 using fused_1nn_cutile_distance_t = float;
 
+/**
+ * Rows per SM that fill whole waves of the fused 1-NN kernel. Its grid covers rows only, and every
+ * shipped tile config holds 64, 128 or 256 rows per CTA at occupancy 1 or 2: all divide 512.
+ */
+inline constexpr int64_t fused_1nn_cutile_wave_rows_per_sm = 512;
+// Launches that start at a multiple of it keep the 16-byte alignment cuTile requires.
+static_assert(fused_1nn_cutile_wave_rows_per_sm % 16 == 0);
+
 template <typename DataT>
 inline constexpr int64_t fused_1nn_cutile_max_batch_m = [] {
   constexpr int64_t max_i32         = std::numeric_limits<int>::max();

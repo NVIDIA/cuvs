@@ -81,11 +81,14 @@ cdef class KMeansParams:
     oversampling_factor : double
         Oversampling factor for use in the k-means|| algorithm
     batch_samples : int
-        Number of samples to process in each batch for tiled 1NN computation.
-        Useful to optimize/control memory footprint. Default tile is
-        [batch_samples x n_clusters].
+        Row tile of the unfused nearest-centroid kernel (capped at 8192).
+        Device data is split into batches automatically: the fewest batches
+        whose rows fit a 4 GiB budget each, each a multiple of
+        512 x (number of SMs) rows. FP16 rows that need an FP32 copy are
+        converted in smaller chunks that fit in L2.
     batch_centroids : int
-        Number of centroids to process in each batch. If 0, uses n_clusters.
+        Number of centroids to process in each batch. If 0, uses n_clusters
+        (still capped at 8192 by the unfused kernel).
     init_size : int
         Number of samples to draw for KMeansPlusPlus initialization with
         host (out-of-core) data. When set to 0, uses the heuristic

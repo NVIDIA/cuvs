@@ -101,11 +101,10 @@ auto make_bitwise_expanded_iterator(const uint8_t* packed_data)
 template <typename MathT>
 struct predict_core_workspace {
   predict_core_workspace(cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
-    : norms_or_distances(0, stream, mr), workspace(0, stream, mr), output(0, stream, mr)
+    : workspace(0, stream, mr), output(0, stream, mr)
   {
   }
 
-  rmm::device_uvector<MathT> norms_or_distances;
   rmm::device_uvector<char> workspace;
   rmm::device_uvector<char> output;
 };
@@ -163,7 +162,6 @@ inline std::enable_if_t<std::is_floating_point_v<MathT>> predict_core(
         centroids_view,
         scratch.output,
         X_norm_view,
-        scratch.norms_or_distances,
         params.metric,
         0,  // default top_1_nn row tuning
         0,  // default top_1_nn candidate tuning
@@ -292,63 +290,54 @@ inline void predict_bitwise_hamming(const raft::resources& handle,
 }
 
 /**
- * @brief Suggest a minibatch size for kmeans prediction.
- *
- * This function is used as a heuristic to split the work over a large dataset
- * to reduce the size of temporary memory allocations.
- *
- * @tparam MathT type of the centroids and mapped data
- * @tparam IdxT  index type
- *
- * @param[in] n_clusters number of clusters in kmeans clustering
- * @param[in] n_rows Number of samples in the dataset
- * @param[in] dim Number of features in the dataset
- * @param[in] metric Distance metric
- * @param[in] needs_conversion Whether the data needs to be converted to MathT
- * @return A suggested minibatch size and the expected memory cost per-row (in bytes)
+ * GPU memory one balanced k-means minibatch may occupy: the shared k-means cap, and at most 80% of
+ * the free workspace, which holds the minibatch buffers.
  */
-template <typename MathT, typename IdxT>
-auto calc_minibatch_size(const raft::resources& handle,
-                         IdxT n_clusters,
-                         IdxT n_rows,
-                         IdxT dim,
-                         cuvs::distance::DistanceType metric,
-                         bool needs_conversion) -> std::tuple<IdxT, size_t>
+inline std::size_t minibatch_memory_cap(const raft::resources& handle)
 {
-  n_clusters = std::max<IdxT>(1, n_clusters);
+  return std::min(kmeans_batch_memory_cap,
+                  raft::resource::get_workspace_free_bytes(handle) / std::size_t{10} * 8);
+}
 
-  // Estimate memory needs per row (i.e element of the batch).
-  size_t mem_per_row = 0;
-  switch (metric) {
-    case distance::DistanceType::L2Expanded:
-    case distance::DistanceType::L2SqrtExpanded:
-    case distance::DistanceType::CosineExpanded: {
-      const cuvs::distance::detail::Top1nnTuning tuning{};
-      const auto candidates =
-        std::min<std::size_t>(tuning.unfused.candidate_tile, static_cast<std::size_t>(n_clusters));
-      mem_per_row += sizeof(MathT) * candidates;
-      mem_per_row += sizeof(raft::KeyValuePair<IdxT, MathT>);
-    } break;
-    // Other metrics require storing a distance matrix.
-    default: {
-      mem_per_row += sizeof(MathT) * n_clusters;
+/**
+ * @brief Rows per predict minibatch, by the shared k-means batching rule (see batch_rows).
+ *
+ * A row costs its MathT copy (the input itself when T is MathT, or its converted copy), its norm
+ * and nearest center, plus all `n_clusters` distances for metrics that the 1-NN primitive does not
+ * assign. FP16 rows that the native kernel assigns are used as they are; other FP16 rows are
+ * converted in chunks whose FP32 copy stays in L2 (see promoted_batch_rows).
+ *
+ * @tparam T element type of the dataset
+ * @tparam MathT type of the centroids and mapped data
+ * @tparam IdxT index type
+ */
+template <typename T, typename MathT, typename IdxT>
+IdxT calc_minibatch_size(const raft::resources& handle,
+                         const cuvs::cluster::kmeans::balanced_params& params,
+                         const T* dataset,
+                         IdxT n_rows,
+                         IdxT n_clusters,
+                         IdxT dim)
+{
+  const IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
+  const bool is_1nn          = params.metric == cuvs::distance::DistanceType::L2Expanded ||
+                      params.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                      params.metric == cuvs::distance::DistanceType::CosineExpanded;
+  const std::size_t norm_and_nearest = sizeof(MathT) + sizeof(raft::KeyValuePair<IdxT, MathT>);
+  std::size_t row_bytes =
+    sizeof(MathT) * transformed_dim + norm_and_nearest + (is_1nn ? 0 : sizeof(MathT) * n_clusters);
+  bool promoted_half = false;
+  if constexpr (std::is_same_v<T, half> && std::is_same_v<MathT, float>) {
+    if (is_1nn && fp16_assigns_natively(handle, dataset, n_rows, n_clusters, dim, params.metric)) {
+      row_bytes = sizeof(T) * dim + norm_and_nearest;
+    } else {
+      promoted_half = true;
     }
   }
-
-  // If we need to convert to MathT, space required for the converted batch.
-  if (needs_conversion) { mem_per_row += sizeof(MathT) * size_t(dim); }
-
-  // Include row norms in the workspace estimate. Cap large contiguous allocations at
-  // 80% of free workspace or 512 MiB, preserving upstream's pool-friendly allocation policy.
-  mem_per_row += sizeof(MathT);
-  const auto free_ws_size = raft::resource::get_workspace_free_bytes(handle);
-  const auto available_ws_size =
-    std::min<size_t>((free_ws_size / size_t{10}) * size_t{8}, size_t{1} << 29);
-  size_t minibatch_size = std::max<size_t>(1, available_ws_size / mem_per_row);
-  // Always make progress, including when fewer than 64 rows fit the budget.
-  if (minibatch_size >= 64) { minibatch_size = (minibatch_size / 64) * 64; }
-  IdxT batch_size = static_cast<IdxT>(std::min<size_t>(minibatch_size, size_t(n_rows)));
-  return std::make_tuple(batch_size, mem_per_row);
+  const IdxT rows =
+    batch_rows(handle, n_rows, transformed_dim, row_bytes, 0, minibatch_memory_cap(handle));
+  return promoted_half ? std::min(rows, promoted_batch_rows(handle, n_rows, transformed_dim))
+                       : rows;
 }
 
 /**
@@ -707,8 +696,8 @@ void predict(const raft::resources& handle,
     "predict(%zu, %u)", static_cast<size_t>(n_rows), n_clusters);
   IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
   if (n_rows == 0) { return; }
-  auto [max_minibatch_size, _mem_per_row] = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
+  const IdxT max_minibatch_size =
+    calc_minibatch_size<T, MathT>(handle, params, dataset, n_rows, n_clusters, dim);
   constexpr bool native_half = predict_workspace<T, MathT>::kNativeHalf;
   // Packed binary rows decode to +/-1, so every row norm is the decoded dimension: filled once.
   const bool packed_norms = dataset_norm == nullptr && params.is_packed_binary &&
@@ -1646,8 +1635,6 @@ void build_hierarchical(const raft::resources& handle,
   RAFT_LOG_DEBUG("build_hierarchical: n_mesoclusters: %u", n_mesoclusters);
 
   cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
-  auto [max_minibatch_size, mem_per_row]      = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
   predict_workspace<T, MathT> predict_ws(stream, device_memory);
 
   // Precompute the L2 norm of the dataset if relevant and not yet computed.
@@ -1658,6 +1645,9 @@ void build_hierarchical(const raft::resources& handle,
        params.metric == cuvs::distance::DistanceType::CosineExpanded) &&
       !params.is_packed_binary) {
     dataset_norm_buf.resize(n_rows, stream);
+    // Rows per minibatch (see batch_rows): compute_norm converts a minibatch to MathT.
+    const IdxT max_minibatch_size =
+      batch_rows(handle, n_rows, dim, sizeof(MathT) * dim, 0, minibatch_memory_cap(handle));
     for (IdxT offset = 0; offset < n_rows; offset += max_minibatch_size) {
       IdxT minibatch_size = std::min<IdxT>(max_minibatch_size, n_rows - offset);
       if (params.metric == cuvs::distance::DistanceType::CosineExpanded)

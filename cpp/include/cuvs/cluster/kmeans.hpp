@@ -140,18 +140,23 @@ struct params : base_params {
   double oversampling_factor = 2.0;
 
   /**
-   * batch_samples and batch_centroids are used to tile 1NN computation which is
-   * useful to optimize/control the memory footprint
-   * Default tile is [batch_samples x n_clusters] i.e. when batch_centroids is 0
-   * then don't tile the centroids
+   * batch_samples and batch_centroids tile the unfused nearest-centroid kernel, which bounds its
+   * distance tile to [min(batch_samples, 8192) x min(batch_centroids, 8192)]. When batch_centroids
+   * is 0, the centroids are not tiled beyond 8192. `transform` also processes batch_samples rows
+   * at a time.
    *
-   * NB: These parameters are unrelated to device_buffer_samples, which specifies the number of
-   * training vectors that get buffered on device when the training vectors are passed in on host.
+   * Device-resident data is split into batches automatically: the fewest batches whose rows fit a
+   * 4 GiB budget each, each a multiple of 512 × (number of SMs) rows so that the fused kernels run
+   * whole waves. FP16 rows that need an FP32 copy are converted in smaller chunks that fit in L2.
+   * Host data is copied to the GPU whole unless device_buffer_samples is set.
+   *
+   * NB: These parameters are unrelated to device_buffer_samples, which sets the batch size when
+   * the training vectors are passed in on host.
    */
   int batch_samples = 1 << 15;
 
   /**
-   * if 0 then batch_centroids = n_clusters
+   * If 0 then batch_centroids = n_clusters (still capped at 8192 by the unfused kernel).
    */
   int batch_centroids = 0;
 

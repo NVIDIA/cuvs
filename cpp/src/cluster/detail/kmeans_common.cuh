@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "../../distance/detail/fused_distance_nn/cutile/fused_1nn_tile.hpp"
 #include "../../distance/distance.cuh"
 #include "../../distance/top_1_nn.cuh"
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
@@ -33,6 +35,7 @@
 #include <raft/random/permute.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -52,6 +55,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <optional>
 #include <random>
 #include <type_traits>
@@ -238,6 +242,165 @@ IndexT getCentroidsBatchSize(int batch_centroids, IndexT n_local_clusters)
   auto minVal = std::min(static_cast<IndexT>(batch_centroids), n_local_clusters);
   return (minVal == 0) ? n_local_clusters : minVal;
 }
+
+/**
+ * @name Rows per k-means batch
+ *
+ * Every k-means path that splits device-resident rows into batches sizes them with batch_rows():
+ *  1. A user-set size (> 0) is used as is.
+ *  2. Otherwise a batch occupies at most kmeans_batch_memory_cap bytes: a row costs its input
+ *     (s * d bytes), or its converted copy when a path converts it. The 1-NN workspace does not
+ *     grow with the batch (the unfused backend's distance tile holds at most 8192 rows), so it is
+ *     not counted. FP32 copies of FP16 rows are made in smaller chunks (promoted_batch_rows).
+ *  3. The largest batch is rounded down to whole waves of the fused 1-NN kernel, 512 rows per SM.
+ *     When not even one wave fits the cap, it uses a 64-row step (or whatever fits, below 64).
+ *  4. The rows are split into the fewest batches of at most that size, as equal as the step
+ *     allows: each batch but the last is a whole number of steps.
+ * @{
+ */
+
+/** GPU memory one k-means batch may occupy. */
+inline constexpr std::size_t kmeans_batch_memory_cap = std::size_t{4} << 30;
+
+/** Row step when not even one wave-aligned step fits the memory cap. */
+inline constexpr std::int64_t kmeans_min_batch_row_step = 64;
+
+/**
+ * Rows per batch for `n_rows` rows of `n_cols` elements each, by the rule above.
+ *
+ * @param n_rows        rows to split into batches
+ * @param n_cols        elements per row; a batch holds at most INT_MAX elements, so 32-bit
+ *                      indexing within a batch is safe
+ * @param bytes_per_row GPU bytes one row of the batch costs
+ * @param row_step      whole-wave step: 512 rows per SM
+ * @param user_rows     user-set rows per batch, or <= 0 to size automatically
+ * @param memory_cap    GPU memory one batch may occupy
+ * @return rows per batch, in [1, n_rows] (0 when there are no rows)
+ */
+inline std::int64_t batch_rows(std::int64_t n_rows,
+                               std::int64_t n_cols,
+                               std::size_t bytes_per_row,
+                               std::int64_t row_step,
+                               std::int64_t user_rows = 0,
+                               std::size_t memory_cap = kmeans_batch_memory_cap)
+{
+  if (n_rows <= 0) { return 0; }
+  const std::int64_t max_rows =
+    std::max<std::int64_t>(1, std::numeric_limits<int>::max() / std::max<std::int64_t>(n_cols, 1));
+  if (user_rows > 0) { return std::min({user_rows, n_rows, max_rows}); }
+
+  const auto fitting_rows = std::min<std::int64_t>(
+    static_cast<std::int64_t>(memory_cap / std::max<std::size_t>(bytes_per_row, 1)), max_rows);
+  // Round down to whole steps; with less than one row step, use a finer one, but always progress.
+  std::int64_t step = row_step;
+  if (fitting_rows < step) {
+    step = std::clamp<std::int64_t>(fitting_rows, 1, kmeans_min_batch_row_step);
+  }
+  const auto max_batch = std::max<std::int64_t>(fitting_rows / step, 1) * step;
+  if (n_rows <= max_batch) { return n_rows; }
+
+  // Equal batches: rounding up to a step never exceeds max_batch, a multiple of the step.
+  const auto n_batches = raft::div_rounding_up_safe(n_rows, max_batch);
+  return raft::round_up_safe(raft::div_rounding_up_safe(n_rows, n_batches), step);
+}
+
+/** batch_rows() on this device: row steps of 512 rows per SM. */
+template <typename IndexT>
+IndexT batch_rows(raft::resources const& handle,
+                  IndexT n_rows,
+                  IndexT n_cols,
+                  std::size_t bytes_per_row,
+                  std::int64_t user_rows = 0,
+                  std::size_t memory_cap = kmeans_batch_memory_cap)
+{
+  const std::int64_t row_step = cuvs::distance::detail::fused_1nn_cutile_wave_rows_per_sm *
+                                raft::resource::get_device_properties(handle).multiProcessorCount;
+  return static_cast<IndexT>(
+    batch_rows(n_rows, n_cols, bytes_per_row, row_step, user_rows, memory_cap));
+}
+
+/** Rows per FP32 copy when not even one row step of it fits in L2. */
+inline constexpr std::int64_t kmeans_promoted_fallback_rows = 32768;
+
+/**
+ * Rows per chunk of an FP32 copy of FP16 rows. The copy is read straight back, so it should stay
+ * in L2: the most whole row steps whose FP32 copy fits in half of `l2_bytes` (the 1-NN kernel's
+ * centroids and outputs share L2; on B200 half beat full L2 by up to 11%), else one step if it fits
+ * in all of `l2_bytes`, else kmeans_promoted_fallback_rows. A chunk holds at most INT_MAX elements.
+ *
+ * @param n_rows   rows to promote
+ * @param n_cols   elements per row
+ * @param row_step whole-wave step: 512 rows per SM
+ * @param l2_bytes L2 cache size
+ * @return rows per chunk, in [1, n_rows] (0 when there are no rows)
+ */
+inline std::int64_t promoted_batch_rows(std::int64_t n_rows,
+                                        std::int64_t n_cols,
+                                        std::int64_t row_step,
+                                        std::size_t l2_bytes)
+{
+  if (n_rows <= 0) { return 0; }
+  n_cols                        = std::max<std::int64_t>(n_cols, 1);
+  const auto fitting_rows       = static_cast<std::int64_t>(l2_bytes / (sizeof(float) * n_cols));
+  const std::int64_t half_steps = fitting_rows / 2 / row_step;
+  const std::int64_t chunk_rows = half_steps > 0             ? half_steps * row_step
+                                  : fitting_rows >= row_step ? row_step
+                                                             : kmeans_promoted_fallback_rows;
+  const std::int64_t max_rows = std::max<std::int64_t>(1, std::numeric_limits<int>::max() / n_cols);
+  return std::min({chunk_rows, max_rows, n_rows});
+}
+
+/**
+ * Whether IndexT can index every element of a rows x cols buffer. k-means initialization indexes
+ * whole buffers of the input's size, so callers whose indices are narrower run it with int64
+ * extents (with_int64_extents()) when this fails.
+ */
+template <typename IndexT>
+bool fits_index(std::int64_t rows, std::int64_t cols)
+{
+  return rows <= static_cast<std::int64_t>(std::numeric_limits<IndexT>::max()) /
+                   std::max<std::int64_t>(cols, 1);
+}
+
+/** The same matrix with int64 extents. */
+template <typename T, typename IndexT>
+auto with_int64_extents(raft::device_matrix_view<T, IndexT> m)
+{
+  return raft::make_device_matrix_view<T, std::int64_t>(m.data_handle(), m.extent(0), m.extent(1));
+}
+
+/** promoted_batch_rows() on this device. */
+template <typename IndexT>
+IndexT promoted_batch_rows(raft::resources const& handle, IndexT n_rows, IndexT n_cols)
+{
+  const auto& props = raft::resource::get_device_properties(handle);
+  const std::int64_t row_step =
+    cuvs::distance::detail::fused_1nn_cutile_wave_rows_per_sm * props.multiProcessorCount;
+  return static_cast<IndexT>(
+    promoted_batch_rows(n_rows, n_cols, row_step, static_cast<std::size_t>(props.l2CacheSize)));
+}
+
+/** Whether top_1_nn assigns FP16 rows of this shape natively, without promoting them to FP32. */
+template <typename IndexT>
+bool fp16_assigns_natively(raft::resources const& handle,
+                           const half* x,
+                           IndexT n_rows,
+                           IndexT n_clusters,
+                           IndexT n_features,
+                           cuvs::distance::DistanceType metric)
+{
+  // `x` also stands for the FP16 centroid copy: only the shape and the alignment matter.
+  return cuvs::distance::probe_top_1_nn(handle,
+                                        x,
+                                        x,
+                                        n_rows,
+                                        n_clusters,
+                                        n_features,
+                                        cuvs::distance::detail::Top1nnTuning{},
+                                        metric)
+    .available;
+}
+/** @} */
 
 template <typename DataT, typename IndexT>
 cuvs::distance::detail::Top1nnPlan<IndexT> probe_kmeans_top_1_nn(
@@ -505,7 +668,6 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
   raft::device_matrix_view<const DataT, IndexT> centroids,
   rmm::device_uvector<char>& output_storage,
   raft::device_vector_view<const DataT, IndexT> L2NormX,  // if empty, compute here
-  rmm::device_uvector<DataT>& L2NormBuf_OR_DistBuf,
   cuvs::distance::DistanceType metric,
   int batch_samples,
   int batch_centroids,
@@ -524,7 +686,6 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
     raft::device_matrix_view<const DataT, IndexT>,                \
     rmm::device_uvector<char>&,                                   \
     raft::device_vector_view<const DataT, IndexT>,                \
-    rmm::device_uvector<DataT>&,                                  \
     cuvs::distance::DistanceType,                                 \
     int,                                                          \
     int,                                                          \
@@ -596,16 +757,12 @@ void countSamplesInCluster(raft::resources const& handle,
 
   rmm::device_uvector<char> output_storage(0, stream);
 
-  // temporary buffer to store distance matrix, destructor releases the resource
-  rmm::device_uvector<DataT> L2NormBuf_OR_DistBuf(0, stream);
-
   const auto result = cuvs::cluster::kmeans::detail::minClusterAndDistanceCompute(
     handle,
     X,
     (raft::device_matrix_view<const DataT, IndexT>)centroids,
     output_storage,
     L2NormX,
-    L2NormBuf_OR_DistBuf,
     params.metric,
     params.batch_samples,
     params.batch_centroids,
@@ -797,7 +954,6 @@ __device__ void check_convergence(raft::device_scalar_view<const DataT> clusteri
  *                                      minClusterAndDistanceCompute
  * @param[inout]  output_storage       Reusable backend-native assignment output storage
  * @param[in]     L2NormBatch          Precomputed data norms [batch_size]
- * @param[inout]  L2NormBuf_OR_DistBuf Resizable scratch
  * @param[inout]  workspace            Resizable scratch
  * @param[inout]  centroid_sums        Running weighted sums [n_clusters x n_features] (added into)
  * @param[inout]  weight_per_cluster   Running weight counts [n_clusters] (added into)
@@ -816,7 +972,6 @@ void process_batch(
   rmm::device_uvector<char>& output_storage,
   raft::device_vector_view<const DataT, IndexT> L2NormBatch,
   std::optional<raft::device_vector_view<const DataT, IndexT>> Tf32NormBatch,
-  rmm::device_uvector<DataT>& L2NormBuf_OR_DistBuf,
   rmm::device_uvector<char>& workspace,
   raft::device_matrix_view<DataT, IndexT> centroid_sums,
   raft::device_vector_view<DataT, IndexT> weight_per_cluster,
@@ -833,7 +988,6 @@ void process_batch(
                                                                   centroids,
                                                                   output_storage,
                                                                   L2NormBatch,
-                                                                  L2NormBuf_OR_DistBuf,
                                                                   metric,
                                                                   batch_samples_param,
                                                                   batch_centroids_param,

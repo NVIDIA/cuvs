@@ -37,6 +37,27 @@ void expect_fp16_range(raft::resources const& handle,
                static_cast<std::size_t>(outside));
 }
 
+/**
+ * Rows per chunk of FP16 rows: batch_rows() of the rows themselves when the native FP16 kernel
+ * assigns them in place, else promoted_batch_rows() for their FP32 copy. Accurate distances always
+ * use the FP32 copy.
+ */
+template <typename IndexT>
+IndexT fp16_chunk_rows(raft::resources const& handle,
+                       const half* x,
+                       IndexT n_rows,
+                       IndexT n_clusters,
+                       IndexT n_features,
+                       cuvs::distance::DistanceType metric,
+                       bool accurate_distances = false)
+{
+  if (!accurate_distances &&
+      fp16_assigns_natively(handle, x, n_rows, n_clusters, n_features, metric)) {
+    return batch_rows(handle, n_rows, n_features, sizeof(half) * n_features);
+  }
+  return promoted_batch_rows(handle, n_rows, n_features);
+}
+
 template <typename IndexT>
 class fp16_kmeans_input {
  public:
@@ -167,7 +188,6 @@ class fp16_kmeans_input {
                int batch_centroids,
                rmm::device_uvector<char>& output,
                raft::device_vector_view<const float, IndexT> input_norms,
-               rmm::device_uvector<float>& distance_buffer,
                rmm::device_uvector<char>& workspace,
                raft::device_matrix_view<float, IndexT> sums,
                raft::device_vector_view<float, IndexT> counts,
@@ -175,22 +195,22 @@ class fp16_kmeans_input {
                rmm::device_uvector<char>& reduction_workspace,
                raft::device_scalar_view<float> batch_cost)
   {
-    const auto stream = raft::resource::get_cuda_stream(handle);
-    const IndexT rows = input.extent(0), clusters = centroids.extent(0), d = input.extent(1);
+    const auto stream     = raft::resource::get_cuda_stream(handle);
+    const IndexT clusters = centroids.extent(0);
     const auto result =
       assign(handle, input, input_norms, metric, batch_samples, batch_centroids, output, workspace);
     if (!result.has_value()) {
-      // CUDA 12 / cuTile-unavailable devices retain the existing FP32 AUTO path.
-      // Promote only a reusable caller-level batch, never the complete dataset.
-      const IndexT tile = getDataBatchSize(batch_samples > 0 ? batch_samples : 32768, rows);
+      // No native FP16 backend (CUDA 12, cuTile unavailable): take the FP32 path on FP32 copies,
+      // promoted in chunks that stay in L2.
+      const IndexT rows = input.extent(0), d = input.extent(1);
+      const IndexT tile = promoted_batch_rows(handle, rows, d);
       for (IndexT offset = 0; offset < rows;) {
         const IndexT size = std::min(tile, rows - offset);
-        const auto batch  = promote(handle,
-                                   raft::make_device_matrix_view<const half, IndexT>(
-                                     input.data_handle() + std::size_t(offset) * d, size, d));
         process_batch<float, IndexT>(
           handle,
-          batch,
+          promote(handle,
+                  raft::make_device_matrix_view<const half, IndexT>(
+                    input.data_handle() + static_cast<std::size_t>(offset) * d, size, d)),
           raft::make_device_vector_view<const float, IndexT>(weights.data_handle() + offset, size),
           centroids,
           metric,
@@ -200,7 +220,6 @@ class fp16_kmeans_input {
           raft::make_device_vector_view<const float, IndexT>(input_norms.data_handle() + offset,
                                                              size),
           std::nullopt,
-          distance_buffer,
           workspace,
           sums,
           counts,

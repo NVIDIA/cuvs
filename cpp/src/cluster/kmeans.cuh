@@ -348,40 +348,63 @@ void cluster_cost(raft::resources const& handle,
                static_cast<std::size_t>(n_features),
                static_cast<std::size_t>(centroids.extent(1)));
 
-  rmm::device_uvector<char> workspace(n_samples * sizeof(IndexT), stream);
-
-  auto x_norms = raft::make_device_vector<MathT>(handle, n_samples);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, x_norms.view());
-
-  auto min_cluster_distance = raft::make_device_vector<MathT>(handle, n_samples);
-  rmm::device_uvector<MathT> l2_norm_or_distance_buffer(0, stream);
-
   auto metric = cuvs::distance::DistanceType::L2Expanded;
 
-  cuvs::cluster::kmeans::min_cluster_distance<DataT, IndexT>(
-    handle,
-    X,
-    raft::make_device_matrix_view<MathT, IndexT>(
-      const_cast<MathT*>(centroids.data_handle()), n_clusters, n_features),
-    min_cluster_distance.view(),
-    x_norms.view(),
-    l2_norm_or_distance_buffer,
-    metric,
-    n_samples,
-    n_clusters,
-    workspace,
-    /*accurate_distances=*/true);
+  // Rows per chunk (see detail::batch_rows): the rows are read in place. FP16 rows are promoted
+  // inside min_cluster_distance, in smaller chunks that stay in L2.
+  const IndexT batch_size =
+    detail::batch_rows(handle, n_samples, n_features, sizeof(DataT) * n_features);
 
-  if (sample_weight.has_value()) {
-    raft::linalg::map(handle,
-                      min_cluster_distance.view(),
-                      raft::mul_op{},
-                      raft::make_const_mdspan(min_cluster_distance.view()),
-                      sample_weight.value());
+  // Scratch buffers, reused by every chunk.
+  rmm::device_uvector<char> workspace(0, stream);
+  auto x_norms              = raft::make_device_vector<MathT, IndexT>(handle, batch_size);
+  auto min_cluster_distance = raft::make_device_vector<MathT, IndexT>(handle, batch_size);
+  rmm::device_uvector<MathT> l2_norm_or_distance_buffer(0, stream);
+  auto chunk_cost = raft::make_device_scalar<MathT>(handle, MathT{0});
+  auto total_cost = raft::make_device_scalar<MathT>(handle, MathT{0});
+
+  for (IndexT offset = 0; offset < n_samples;) {
+    const IndexT rows = std::min(batch_size, n_samples - offset);
+    const auto chunk  = raft::make_device_matrix_view<const DataT, IndexT>(
+      X.data_handle() + static_cast<std::size_t>(offset) * n_features, rows, n_features);
+    auto chunk_norms = raft::make_device_vector_view<MathT, IndexT>(x_norms.data_handle(), rows);
+    auto chunk_distance =
+      raft::make_device_vector_view<MathT, IndexT>(min_cluster_distance.data_handle(), rows);
+    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, chunk, chunk_norms);
+
+    cuvs::cluster::kmeans::min_cluster_distance<DataT, IndexT>(
+      handle,
+      chunk,
+      raft::make_device_matrix_view<MathT, IndexT>(
+        const_cast<MathT*>(centroids.data_handle()), n_clusters, n_features),
+      chunk_distance,
+      chunk_norms,
+      l2_norm_or_distance_buffer,
+      metric,
+      0,
+      0,
+      workspace,
+      /*accurate_distances=*/true);
+
+    if (sample_weight.has_value()) {
+      raft::linalg::map(handle,
+                        chunk_distance,
+                        raft::mul_op{},
+                        raft::make_const_mdspan(chunk_distance),
+                        raft::make_device_vector_view<const MathT, IndexT>(
+                          sample_weight->data_handle() + offset, rows));
+    }
+
+    cuvs::cluster::kmeans::cluster_cost(
+      handle, chunk_distance, workspace, chunk_cost.view(), raft::add_op{});
+    raft::linalg::add(total_cost.data_handle(),
+                      total_cost.data_handle(),
+                      chunk_cost.data_handle(),
+                      1,
+                      stream.get());
+    offset += rows;  // Not += batch_size: offset must not step past n_samples (int overflow).
   }
-
-  cuvs::cluster::kmeans::cluster_cost(
-    handle, min_cluster_distance.view(), workspace, cost, raft::add_op{});
+  raft::copy(cost.data_handle(), total_cost.data_handle(), 1, stream);
 }
 
 /**
