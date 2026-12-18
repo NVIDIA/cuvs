@@ -23,22 +23,6 @@ namespace cuvs::cluster::kmeans::detail {
 
 namespace {
 
-void* reserve_aligned_workspace(rmm::device_uvector<char>& workspace,
-                                std::size_t prefix_bytes,
-                                std::size_t workspace_bytes,
-                                std::size_t alignment,
-                                cuda::stream_ref stream)
-{
-  RAFT_EXPECTS(alignment > 0, "top_1_nn workspace alignment must be positive");
-  const auto required_bytes =
-    prefix_bytes + (workspace_bytes == 0 ? std::size_t{0} : workspace_bytes + alignment - 1);
-  if (workspace.size() < required_bytes) { workspace.resize(required_bytes, stream); }
-  if (workspace_bytes == 0) { return nullptr; }
-  const auto candidate = reinterpret_cast<std::uintptr_t>(workspace.data() + prefix_bytes);
-  const auto aligned   = (candidate + alignment - 1) / alignment * alignment;
-  return reinterpret_cast<void*>(aligned);
-}
-
 /**
  * TF32-rounded (and with `Fp32`, also FP32) squared norms of each row in one pass over the input.
  *
@@ -159,7 +143,7 @@ MinClusterAndDistanceResult<DataT, IndexT> make_native_result(
   cuda::stream_ref stream)
 {
   auto* storage =
-    reserve_aligned_workspace(output_storage, 0, plan.output_bytes, plan.output_alignment, stream);
+    reserve_aligned_workspace(output_storage, plan.output_bytes, plan.output_alignment, stream);
   return cuvs::distance::bind_top_1_nn_result_view<DataT>(plan, size, storage, plan.output_bytes);
 }
 }  // namespace
@@ -213,7 +197,8 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
   std::optional<raft::device_vector_view<const DataT, IndexT>> Tf32NormX,
   cuvs::distance::detail::Top1nnBackend backend,
   const cuvs::distance::detail::top_1_nn_cagra_index* ann_index,
-  bool need_compute_distance)
+  bool need_compute_distance,
+  const min_cluster_1nn_layout* workspace_layout)
 {
   auto stream       = raft::resource::get_cuda_stream(handle);
   auto n_samples    = X.extent(0);
@@ -252,29 +237,19 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
                  "FP32 norms must be empty or have one element per input row");
     const auto norm_policy          = plan.norm_policy;
     const bool take_sqrt            = metric == cuvs::distance::DistanceType::CosineExpanded;
-    const bool need_compute_x_norms = norm_policy == Top1nnNormPolicy::Tf32 ? !Tf32NormX.has_value()
-                                      : norm_policy == Top1nnNormPolicy::Native
-                                        ? L2NormX.extent(0) == 0
-                                        : false;
-    const bool need_y_norms         = norm_policy != Top1nnNormPolicy::None;
-    const auto alignment            = std::max<std::size_t>(
-      {std::size_t{256}, plan.output_alignment, plan.workspace_alignment, plan.norm_alignment});
-    const auto workspace_offset = raft::round_up_safe(plan.output_bytes, alignment);
-    const auto x_norm_offset =
-      raft::round_up_safe(workspace_offset + plan.workspace_bytes, alignment);
-    const auto y_norm_offset = raft::round_up_safe(
-      x_norm_offset +
-        (need_compute_x_norms ? sizeof(DataT) * static_cast<std::size_t>(n_samples) : 0),
-      alignment);
-    const auto storage_bytes =
-      y_norm_offset + (need_y_norms ? sizeof(DataT) * static_cast<std::size_t>(n_clusters) : 0);
-    auto* storage = static_cast<char*>(
-      reserve_aligned_workspace(output_storage, 0, storage_bytes, alignment, stream));
-    void* backend_workspace = plan.workspace_bytes == 0 ? nullptr : storage + workspace_offset;
+    const auto layout               = workspace_layout ? *workspace_layout
+                                                       : make_min_cluster_1nn_layout<DataT>(
+                                             plan, L2NormX.extent(0) != 0, Tf32NormX.has_value());
+    const bool need_compute_x_norms = layout.compute_x_norms;
+    auto* storage                   = static_cast<char*>(
+      reserve_aligned_workspace(output_storage, layout.storage_bytes, layout.alignment, stream));
+    void* backend_workspace =
+      plan.workspace_bytes == 0 ? nullptr : storage + layout.workspace_offset;
 
-    auto* computed_x_norm = reinterpret_cast<DataT*>(storage + x_norm_offset);
+    auto* computed_x_norm = reinterpret_cast<DataT*>(storage + layout.x_norm_offset);
     const DataT* x_norm   = need_compute_x_norms ? computed_x_norm : L2NormX.data_handle();
-    DataT* y_norm = need_y_norms ? reinterpret_cast<DataT*>(storage + y_norm_offset) : nullptr;
+    DataT* y_norm =
+      layout.need_y_norms ? reinterpret_cast<DataT*>(storage + layout.y_norm_offset) : nullptr;
     switch (norm_policy) {
       case Top1nnNormPolicy::Tf32:
         if constexpr (std::is_same_v<DataT, float>) {
@@ -428,7 +403,8 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
     std::optional<raft::device_vector_view<const DataT, IndexT>>,                                  \
     cuvs::distance::detail::Top1nnBackend,                                                         \
     const cuvs::distance::detail::top_1_nn_cagra_index*,                                           \
-    bool);
+    bool,                                                                                          \
+    const min_cluster_1nn_layout*);
 
 INSTANTIATE_MIN_CLUSTER_AND_DISTANCE(float, int64_t)
 INSTANTIATE_MIN_CLUSTER_AND_DISTANCE(double, int64_t)
@@ -531,8 +507,8 @@ void minClusterDistanceCompute(
       y_norm = L2NormBuf_OR_DistBuf.data();
     }
 
-    auto* backend_workspace = reserve_aligned_workspace(
-      workspace, 0, plan.workspace_bytes, plan.workspace_alignment, stream);
+    auto* backend_workspace =
+      reserve_aligned_workspace(workspace, plan.workspace_bytes, plan.workspace_alignment, stream);
 
     auto launch = [&](auto output) {
       cuvs::distance::top_1_nn<DataT, IndexT>(handle,

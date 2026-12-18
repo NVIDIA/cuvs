@@ -29,12 +29,14 @@
 #include <raft/matrix/argmin.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/matrix/init.cuh>
+#include <raft/mr/dry_run_resource.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/device_atomics.cuh>
 #include <raft/util/integer_utils.hpp>
 
 #include <cuda/memory_resource>
+#include <cuda/semaphore>
 #include <rmm/device_scalar.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
@@ -97,14 +99,24 @@ auto make_bitwise_expanded_iterator(const uint8_t* packed_data)
   return thrust::make_transform_iterator(counting_iter, decoder);
 }
 
-/** Buffers for predict_core, reused across calls so each minibatch does not reallocate them. */
+/** Buffers reused across batches on the floating-point assignment path. */
 template <typename MathT>
 struct predict_core_workspace {
-  predict_core_workspace(cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
-    : norms_or_distances(0, stream, mr), workspace(0, stream, mr), output(0, stream, mr)
+  predict_core_workspace(std::size_t converted_elements,
+                         std::size_t packed_norm_elements,
+                         std::size_t distance_elements,
+                         cuda::stream_ref stream,
+                         cuda::mr::device_resource_ref mr)
+    : converted(converted_elements, stream, mr),
+      packed_norms(packed_norm_elements, stream, mr),
+      norms_or_distances(distance_elements, stream, mr),
+      workspace(0, stream, mr),
+      output(0, stream, mr)
   {
   }
 
+  rmm::device_uvector<MathT> converted;
+  rmm::device_uvector<MathT> packed_norms;
   rmm::device_uvector<MathT> norms_or_distances;
   rmm::device_uvector<char> workspace;
   rmm::device_uvector<char> output;
@@ -129,8 +141,9 @@ struct predict_core_workspace {
  * @param[in] dataset_norm Pointer to the precomputed norm (for L2 metrics only) [n_rows]
  * @param[in] n_rows Number samples in the `dataset`
  * @param[out] labels Output predictions [n_rows]
- * @param[inout] mr (optional) Memory resource to use for temporary allocations
  * @param[inout] scratch Buffers reused across calls
+ * @param[in] backend 1-NN backend selected for the assignment
+ * @param[in] workspace_layout Layout retained from batch sizing, when available
  */
 template <typename MathT, typename IdxT, typename LabelT>
 inline std::enable_if_t<std::is_floating_point_v<MathT>> predict_core(
@@ -143,8 +156,9 @@ inline std::enable_if_t<std::is_floating_point_v<MathT>> predict_core(
   const MathT* dataset_norm,
   IdxT n_rows,
   LabelT* labels,
-  cuda::mr::device_resource_ref mr,
-  predict_core_workspace<MathT>& scratch)
+  predict_core_workspace<MathT>& scratch,
+  cuvs::distance::detail::Top1nnBackend backend,
+  const min_cluster_1nn_layout* workspace_layout)
 {
   auto stream = raft::resource::get_cuda_stream(handle);
   switch (params.metric) {
@@ -169,17 +183,15 @@ inline std::enable_if_t<std::is_floating_point_v<MathT>> predict_core(
         0,  // default top_1_nn candidate tuning
         scratch.workspace,
         std::nullopt,
-        cuvs::distance::detail::Top1nnBackend::Auto,
+        backend,
         nullptr,
-        /*need_compute_distance=*/false);
+        /*need_compute_distance=*/false,
+        workspace_layout);
 
       cuvs::cluster::kmeans::detail::copyClusterLabels(handle, result, labels);
       break;
     }
     case cuvs::distance::DistanceType::InnerProduct: {
-      // TODO: pass buffer
-      rmm::device_uvector<MathT> distances(n_rows * n_clusters, stream, mr);
-
       MathT alpha = -1.0;
       MathT beta  = 0.0;
 
@@ -195,12 +207,12 @@ inline std::enable_if_t<std::is_floating_point_v<MathT>> predict_core(
                          dataset,
                          dim,
                          &beta,
-                         distances.data(),
+                         scratch.norms_or_distances.data(),
                          n_clusters,
                          stream.get());
 
       auto distances_const_view = raft::make_device_matrix_view<const MathT, IdxT, raft::row_major>(
-        distances.data(), n_rows, n_clusters);
+        scratch.norms_or_distances.data(), n_rows, n_clusters);
       auto labels_view = raft::make_device_vector_view<LabelT, IdxT>(labels, n_rows);
       raft::matrix::argmin(handle, distances_const_view, labels_view);
       break;
@@ -289,66 +301,6 @@ inline void predict_bitwise_hamming(const raft::resources& handle,
                           dataset.extent(0),
                           labels.data_handle(),
                           raft::resource::get_workspace_resource_ref(handle));
-}
-
-/**
- * @brief Suggest a minibatch size for kmeans prediction.
- *
- * This function is used as a heuristic to split the work over a large dataset
- * to reduce the size of temporary memory allocations.
- *
- * @tparam MathT type of the centroids and mapped data
- * @tparam IdxT  index type
- *
- * @param[in] n_clusters number of clusters in kmeans clustering
- * @param[in] n_rows Number of samples in the dataset
- * @param[in] dim Number of features in the dataset
- * @param[in] metric Distance metric
- * @param[in] needs_conversion Whether the data needs to be converted to MathT
- * @return A suggested minibatch size and the expected memory cost per-row (in bytes)
- */
-template <typename MathT, typename IdxT>
-auto calc_minibatch_size(const raft::resources& handle,
-                         IdxT n_clusters,
-                         IdxT n_rows,
-                         IdxT dim,
-                         cuvs::distance::DistanceType metric,
-                         bool needs_conversion) -> std::tuple<IdxT, size_t>
-{
-  n_clusters = std::max<IdxT>(1, n_clusters);
-
-  // Estimate memory needs per row (i.e element of the batch).
-  size_t mem_per_row = 0;
-  switch (metric) {
-    case distance::DistanceType::L2Expanded:
-    case distance::DistanceType::L2SqrtExpanded:
-    case distance::DistanceType::CosineExpanded: {
-      const cuvs::distance::detail::Top1nnTuning tuning{};
-      const auto candidates =
-        std::min<std::size_t>(tuning.unfused.candidate_tile, static_cast<std::size_t>(n_clusters));
-      mem_per_row += sizeof(MathT) * candidates;
-      mem_per_row += sizeof(raft::KeyValuePair<IdxT, MathT>);
-    } break;
-    // Other metrics require storing a distance matrix.
-    default: {
-      mem_per_row += sizeof(MathT) * n_clusters;
-    }
-  }
-
-  // If we need to convert to MathT, space required for the converted batch.
-  if (needs_conversion) { mem_per_row += sizeof(MathT) * size_t(dim); }
-
-  // Include row norms in the workspace estimate. Cap large contiguous allocations at
-  // 80% of free workspace or 512 MiB, preserving upstream's pool-friendly allocation policy.
-  mem_per_row += sizeof(MathT);
-  const auto free_ws_size = raft::resource::get_workspace_free_bytes(handle);
-  const auto available_ws_size =
-    std::min<size_t>((free_ws_size / size_t{10}) * size_t{8}, size_t{1} << 29);
-  size_t minibatch_size = std::max<size_t>(1, available_ws_size / mem_per_row);
-  // Always make progress, including when fewer than 64 rows fit the budget.
-  if (minibatch_size >= 64) { minibatch_size = (minibatch_size / 64) * 64; }
-  IdxT batch_size = static_cast<IdxT>(std::min<size_t>(minibatch_size, size_t(n_rows)));
-  return std::make_tuple(batch_size, mem_per_row);
 }
 
 /**
@@ -544,29 +496,39 @@ void compute_norm(const raft::resources& handle,
 }
 
 struct predict_core_half_workspace {
+  static constexpr std::size_t output_row_alignment = 16 / sizeof(int);
+
   predict_core_half_workspace(std::size_t centers_size,
                               std::size_t n_clusters,
-                              std::size_t max_minibatch_size,
                               cuda::stream_ref stream,
                               cuda::mr::device_resource_ref mr)
     : centers(centers_size, stream, mr),
       centers_norm(n_clusters, stream, mr),
-      distances(max_minibatch_size, stream, mr),
-      indices(max_minibatch_size, stream, mr),
-      workspace(0, stream, mr)
+      distances(0, stream, mr),
+      indices(0, stream, mr),
+      row_norms(0, stream, mr)
   {
+  }
+
+  void resize_rows(std::size_t rows, cuda::stream_ref stream)
+  {
+    // cuTile may write a full 16-byte group at the end of a partial output.
+    const auto padded_rows = raft::round_up_safe(rows, output_row_alignment);
+    distances.resize(padded_rows, stream);
+    indices.resize(padded_rows, stream);
+    row_norms.resize(rows, stream);
   }
 
   rmm::device_uvector<half> centers;
   rmm::device_uvector<float> centers_norm;
   rmm::device_uvector<float> distances;
   rmm::device_uvector<int> indices;
-  rmm::device_uvector<char> workspace;
+  rmm::device_uvector<float> row_norms;
   bool centers_ready{};
 };
 
-template <typename IdxT, typename LabelT, typename MappingOpT>
-bool predict_core_half(const raft::resources& handle,
+template <typename IdxT, typename LabelT>
+void predict_core_half(const raft::resources& handle,
                        const cuvs::cluster::kmeans::balanced_params& params,
                        const float* centers,
                        IdxT n_clusters,
@@ -574,19 +536,8 @@ bool predict_core_half(const raft::resources& handle,
                        const half* dataset,
                        IdxT n_rows,
                        LabelT* labels,
-                       MappingOpT mapping_op,
-                       float* dataset_norm,
-                       predict_core_half_workspace& scratch,
-                       std::optional<cuda::mr::device_resource_ref> mr)
+                       predict_core_half_workspace& scratch)
 {
-  const bool native_metric = params.metric == cuvs::distance::DistanceType::L2Expanded ||
-                             params.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-                             params.metric == cuvs::distance::DistanceType::CosineExpanded;
-  const bool dimensions_fit = n_rows <= static_cast<IdxT>(std::numeric_limits<int>::max()) &&
-                              n_clusters <= static_cast<IdxT>(std::numeric_limits<int>::max()) &&
-                              dim <= static_cast<IdxT>(std::numeric_limits<int>::max());
-  if (!native_metric || !dimensions_fit) { return false; }
-
   using NativeIdxT           = int;
   const auto native_rows     = static_cast<NativeIdxT>(n_rows);
   const auto native_clusters = static_cast<NativeIdxT>(n_clusters);
@@ -599,8 +550,8 @@ bool predict_core_half(const raft::resources& handle,
                                                    native_clusters,
                                                    native_dim,
                                                    tuning,
-                                                   params.metric);
-  if (!plan.available) { return false; }
+                                                   params.metric,
+                                                   cuvs::distance::detail::Top1nnBackend::Cutile);
 
   auto stream = raft::resource::get_cuda_stream(handle);
   if (!scratch.centers_ready) {
@@ -626,17 +577,21 @@ bool predict_core_half(const raft::resources& handle,
     scratch.centers_ready = true;
   }
 
+  auto* dataset_norm = scratch.row_norms.data();
   if (params.metric == cuvs::distance::DistanceType::CosineExpanded) {
-    compute_norm(handle, dataset_norm, dataset, dim, n_rows, mapping_op, raft::sqrt_op{}, mr);
+    compute_norm(
+      handle, dataset_norm, dataset, dim, n_rows, raft::cast_op<float>{}, raft::sqrt_op{});
   } else {
-    compute_norm(handle, dataset_norm, dataset, dim, n_rows, mapping_op, raft::identity_op{}, mr);
+    compute_norm(
+      handle, dataset_norm, dataset, dim, n_rows, raft::cast_op<float>{}, raft::identity_op{});
   }
-  if (scratch.workspace.size() < plan.workspace_bytes) {
-    scratch.workspace.resize(plan.workspace_bytes, stream);
-  }
-  constexpr bool labels_are_native =
-    std::is_same_v<LabelT, int> || std::is_same_v<LabelT, uint32_t>;
-  auto* native_labels = labels_are_native ? reinterpret_cast<int*>(labels) : scratch.indices.data();
+  const bool write_labels_directly =
+    (std::is_same_v<LabelT, int> || std::is_same_v<LabelT, uint32_t>) &&
+    raft::is_aligned(labels, plan.output_alignment) &&
+    n_rows % predict_core_half_workspace::output_row_alignment == 0;
+  auto* native_labels =
+    write_labels_directly ? reinterpret_cast<int*>(labels) : scratch.indices.data();
+  // The int32 cuTile path writes its results directly into the output buffers.
   cuvs::distance::top_1_nn<half, NativeIdxT>(
     handle,
     cuvs::distance::Top1nnOutput<NativeIdxT, float>{native_labels, scratch.distances.data()},
@@ -648,23 +603,156 @@ bool predict_core_half(const raft::resources& handle,
     native_clusters,
     native_dim,
     tuning,
-    scratch.workspace.data(),
-    scratch.workspace.size(),
+    nullptr,
+    0,
     params.metric != cuvs::distance::DistanceType::L2Expanded,
     true,
     true,
     params.metric,
     0.0f,
     plan);
-  if constexpr (!labels_are_native) {
+  if (!write_labels_directly) {
     raft::linalg::map(
       handle,
       raft::make_device_vector_view<const int, NativeIdxT>(scratch.indices.data(), native_rows),
       raft::make_device_vector_view<LabelT, NativeIdxT>(labels, native_rows),
       raft::cast_op<LabelT>{});
   }
-  return true;
 }
+
+/** Sizes and allocates scratch for balanced assignment. */
+template <typename T, typename MathT, typename IdxT>
+struct predict_batch_sizing {
+  using Top1nnBackend = cuvs::distance::detail::Top1nnBackend;
+
+  struct batch_plan {
+    IdxT rows{};
+    std::optional<min_cluster_1nn_layout> layout;
+  };
+
+  const raft::resources& handle;
+  raft::device_matrix_view<const T, IdxT> dataset;
+  raft::device_matrix_view<const MathT, IdxT> centers;
+  cuvs::distance::DistanceType metric;
+  cuda::stream_ref stream;
+  cuda::mr::device_resource_ref workspace_resource;
+  bool has_x_norms;
+  bool packed_norms;
+
+  predict_core_workspace<MathT> make_workspace(IdxT rows, cuda::mr::device_resource_ref mr) const
+  {
+    const auto count = static_cast<std::size_t>(rows);
+    return {std::is_same_v<T, MathT> ? 0 : count * centers.extent(1),
+            packed_norms ? count : 0,
+            metric == cuvs::distance::DistanceType::InnerProduct ? count * centers.extent(0) : 0,
+            stream,
+            mr};
+  }
+
+  batch_plan select_batch(Top1nnBackend backend, bool use_native_half) const
+  {
+    // The fixed native FP16 centroid buffers are already reserved in the real workspace.
+    const auto free_bytes = raft::resource::get_workspace_free_bytes(handle);
+    const auto budget     = std::min<std::size_t>((free_bytes / 10) * 8, std::size_t{1} << 29);
+    const bool use_cutlass =
+      backend == Top1nnBackend::Cutlass && raft::resource::get_device_properties(handle).major >= 8;
+    const auto n_rows = dataset.extent(0);
+    auto max_rows =
+      use_native_half ? std::min<IdxT>(n_rows, std::numeric_limits<int>::max()) : n_rows;
+    if (use_cutlass) {
+      // The legacy CUTLASS scheduler counts tiles in an int. Its tile shapes have at
+      // least 32 rows and 64 columns, so bound the batch using those minimum dimensions.
+      const auto tile_columns = raft::ceildiv(static_cast<int64_t>(centers.extent(0)), int64_t{64});
+      const auto row_limit    = 32 * (std::numeric_limits<int>::max() / tile_columns);
+      max_rows                = static_cast<IdxT>(std::min<int64_t>(max_rows, row_limit));
+    }
+    if (max_rows == n_rows) {
+      auto full = probe_batch(backend, use_native_half, use_cutlass, n_rows, budget);
+      if (full.rows > 0) { return full; }
+    }
+
+    const auto step = aligned_row_step(backend, use_native_half);
+    IdxT lo         = 0;
+    IdxT hi         = std::min(max_rows, n_rows - 1) / step;
+    batch_plan best;
+    while (lo < hi) {
+      const auto blocks = lo + (hi - lo + 1) / 2;
+      auto candidate    = probe_batch(backend, use_native_half, use_cutlass, blocks * step, budget);
+      if (candidate.rows > 0) {
+        lo   = blocks;
+        best = candidate;
+      } else {
+        hi = blocks - 1;
+      }
+    }
+    if (best.rows == 0) {
+      // Let the smallest valid batch use the workspace headroom when needed.
+      best = probe_batch(backend, use_native_half, use_cutlass, std::min(n_rows, step), free_bytes);
+    }
+    return best;
+  }
+
+ private:
+  IdxT aligned_row_step(Top1nnBackend backend, bool use_native_half) const
+  {
+    // Only cuTile reading the input directly needs an aligned row step. A converted batch
+    // starts at the same workspace pointer on every call.
+    if (backend == Top1nnBackend::Cutile && (use_native_half || std::is_same_v<T, MathT>)) {
+      constexpr std::size_t alignment = 16;
+      const auto row_bytes            = static_cast<std::size_t>(dataset.extent(1)) * sizeof(T);
+      return static_cast<IdxT>(alignment / std::gcd(alignment, row_bytes));
+    }
+    return 1;
+  }
+
+  batch_plan probe_batch(Top1nnBackend backend,
+                         bool use_native_half,
+                         bool use_cutlass,
+                         IdxT rows,
+                         std::size_t limit) const
+  {
+    const bool inner_product = metric == cuvs::distance::DistanceType::InnerProduct;
+    if (inner_product &&
+        static_cast<std::size_t>(rows) > limit / sizeof(MathT) / centers.extent(0)) {
+      return {};
+    }
+    try {
+      std::optional<min_cluster_1nn_layout> layout;
+      raft::mr::dry_run_resource dry_resource{workspace_resource};
+      const cuda::mr::device_resource_ref dry_mr{dry_resource};
+      auto scratch = make_workspace(use_native_half ? 0 : rows, dry_mr);
+      if (use_native_half) {
+        predict_core_half_workspace half_scratch(0, 0, stream, dry_mr);
+        half_scratch.resize_rows(rows, stream);
+      } else if (!inner_product) {
+        RAFT_EXPECTS(
+          cuvs::distance::detail::is_top_1_nn_metric_supported(Top1nnBackend::Unfused, metric),
+          "The chosen distance metric is not supported (%d)",
+          int(metric));
+        const MathT* batch_dataset = scratch.converted.data();
+        if constexpr (std::is_same_v<T, MathT>) { batch_dataset = dataset.data_handle(); }
+        const auto plan = cuvs::distance::probe_top_1_nn(handle,
+                                                         batch_dataset,
+                                                         centers.data_handle(),
+                                                         rows,
+                                                         centers.extent(0),
+                                                         centers.extent(1),
+                                                         {},
+                                                         metric,
+                                                         backend);
+        layout          = make_min_cluster_1nn_layout<MathT>(plan, has_x_norms, false);
+        reserve_aligned_workspace(scratch.output, layout->storage_bytes, layout->alignment, stream);
+        // CUTLASS allocates one semaphore per row outside the 1-NN workspace.
+        rmm::device_uvector<cuda::binary_semaphore<cuda::thread_scope_device>> semaphores(
+          use_cutlass ? rows : 0, stream, dry_mr);
+      }
+      if (dry_resource.get_counter()->get_peak_bytes() <= limit) { return {rows, layout}; }
+    } catch (const rmm::bad_alloc&) {
+      return {};
+    }
+    return {};
+  }
+};
 
 /**
  * @brief Predict labels for the dataset.
@@ -706,86 +794,143 @@ void predict(const raft::resources& handle,
   auto mem_res         = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
   IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
   if (n_rows == 0) { return; }
-  auto [max_minibatch_size, _mem_per_row] = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
-  rmm::device_uvector<MathT> cur_dataset(
-    std::is_same_v<T, MathT> ? 0 : max_minibatch_size * transformed_dim, stream, mem_res);
+  using cuvs::distance::detail::Top1nnBackend;
   constexpr bool native_half = std::is_same_v<T, half> && std::is_same_v<MathT, float>;
-  // Packed binary rows decode to +/-1, so every row norm is the decoded dimension: filled once.
-  const bool packed_norms = dataset_norm == nullptr && params.is_packed_binary &&
-                            (params.metric == cuvs::distance::DistanceType::L2Expanded ||
-                             params.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-                             params.metric == cuvs::distance::DistanceType::CosineExpanded);
-  rmm::device_uvector<MathT> cur_dataset_norm(
-    packed_norms || native_half ? max_minibatch_size : 0, stream, mem_res);
-  if (packed_norms) {
-    raft::matrix::fill(
-      handle,
-      raft::make_device_matrix_view<MathT, IdxT>(cur_dataset_norm.data(), max_minibatch_size, 1),
-      static_cast<MathT>(transformed_dim));
-  }
-  const auto native_centers_size =
-    native_half ? static_cast<std::size_t>(n_clusters) * static_cast<std::size_t>(dim) : 0;
-  std::optional<predict_core_half_workspace> native_half_scratch;
-  if constexpr (native_half) {
-    native_half_scratch.emplace(
-      native_centers_size, n_clusters, max_minibatch_size, stream, mem_res);
-  }
-  auto cur_dataset_ptr = cur_dataset.data();
+  const bool use_top_1_nn =
+    cuvs::distance::detail::is_top_1_nn_metric_supported(Top1nnBackend::Unfused, params.metric);
+  // Packed binary rows decode to +/-1, so every row norm is the decoded dimension.
+  const bool packed_norms = dataset_norm == nullptr && params.is_packed_binary && use_top_1_nn;
+  const predict_batch_sizing<T, MathT, IdxT> batch_sizing{
+    handle,
+    raft::make_device_matrix_view<const T, IdxT>(dataset, n_rows, dim),
+    raft::make_device_matrix_view<const MathT, IdxT>(centers, n_clusters, transformed_dim),
+    params.metric,
+    stream,
+    mem_res,
+    dataset_norm != nullptr || packed_norms,
+    packed_norms};
 
-  // Buffers reused by every minibatch, instead of allocated per predict_core call.
-  predict_core_workspace<MathT> core_scratch(stream, mem_res);
-  for (IdxT offset = 0; offset < n_rows; offset += max_minibatch_size) {
-    IdxT minibatch_size = std::min<IdxT>(max_minibatch_size, n_rows - offset);
+  // Backend selection for the full assignment.
+  std::optional<predict_core_half_workspace> native_half_scratch;
+  typename predict_batch_sizing<T, MathT, IdxT>::batch_plan batch;
+  if constexpr (native_half) {
+    if (use_top_1_nn) {
+      bool native_available;
+      {
+        rmm::device_uvector<half> center_probe(1, stream, mem_res);
+        const auto plan  = cuvs::distance::probe_top_1_nn(handle,
+                                                         dataset,
+                                                         center_probe.data(),
+                                                         static_cast<int64_t>(n_rows),
+                                                         static_cast<int64_t>(n_clusters),
+                                                         static_cast<int64_t>(dim),
+                                                          {},
+                                                         params.metric);
+        native_available = plan.available && plan.backend == Top1nnBackend::Cutile;
+      }
+      if (native_available) {
+        try {
+          native_half_scratch.emplace(
+            static_cast<std::size_t>(n_clusters) * dim, n_clusters, stream, mem_res);
+          batch = batch_sizing.select_batch(Top1nnBackend::Cutile, true);
+        } catch (const rmm::bad_alloc&) {
+          // Use the FP32 assignment path when native-half scratch cannot fit.
+        }
+        if (batch.rows == 0) { native_half_scratch.reset(); }
+      }
+    }
+  }
+  auto backend = Top1nnBackend::Unfused;
+  if (!native_half_scratch) {
+    if (use_top_1_nn) {
+      rmm::device_uvector<MathT> input_probe(std::is_same_v<T, MathT> ? 0 : 1, stream, mem_res);
+      const MathT* assignment_dataset = input_probe.data();
+      if constexpr (std::is_same_v<T, MathT>) { assignment_dataset = dataset; }
+      const auto plan = cuvs::distance::probe_top_1_nn(handle,
+                                                       assignment_dataset,
+                                                       centers,
+                                                       n_rows,
+                                                       n_clusters,
+                                                       transformed_dim,
+                                                       {},
+                                                       params.metric);
+      RAFT_EXPECTS(plan.available,
+                   "No top_1_nn backend is available for balanced k-means assignment");
+      backend = plan.backend;
+    }
+    batch = batch_sizing.select_batch(backend, false);
+    if (batch.rows == 0 && backend == Top1nnBackend::Cutile) {
+      backend = cuvs::distance::detail::legacy_top_1_nn_backend(
+        raft::resource::get_device_properties(handle).major, n_rows, n_clusters, params.metric);
+      batch = batch_sizing.select_batch(backend, false);
+    }
+  }
+  const auto max_minibatch_size = batch.rows;
+  RAFT_EXPECTS(max_minibatch_size > 0, "Insufficient workspace for a balanced k-means batch");
+
+  if (native_half_scratch) { native_half_scratch->resize_rows(max_minibatch_size, stream); }
+  auto core_scratch =
+    batch_sizing.make_workspace(native_half_scratch ? 0 : max_minibatch_size, mem_res);
+  if (packed_norms) {
+    raft::matrix::fill(handle,
+                       raft::make_device_matrix_view<MathT, IdxT>(
+                         core_scratch.packed_norms.data(), max_minibatch_size, 1),
+                       static_cast<MathT>(transformed_dim));
+  }
+
+  for (IdxT offset = 0, minibatch_size = 0; offset < n_rows; offset += minibatch_size) {
+    minibatch_size = std::min(max_minibatch_size, n_rows - offset);
 
     if constexpr (native_half) {
-      if (predict_core_half(handle,
-                            params,
-                            centers,
-                            n_clusters,
-                            dim,
-                            dataset + static_cast<std::size_t>(offset) * dim,
-                            minibatch_size,
-                            labels + offset,
-                            mapping_op,
-                            cur_dataset_norm.data(),
-                            *native_half_scratch,
-                            mr)) {
+      if (native_half_scratch) {
+        predict_core_half(handle,
+                          params,
+                          centers,
+                          n_clusters,
+                          dim,
+                          dataset + static_cast<std::size_t>(offset) * dim,
+                          minibatch_size,
+                          labels + offset,
+                          *native_half_scratch);
         continue;
       }
     }
+    auto* converted            = core_scratch.converted.data();
+    const MathT* batch_dataset = converted;
     if constexpr (std::is_same_v<T, MathT>) {
-      cur_dataset_ptr = const_cast<MathT*>(dataset + offset * dim);
+      batch_dataset = dataset + offset * dim;
     } else if (params.is_packed_binary) {
       if constexpr (std::is_same_v<T, uint8_t>) {
-        raft::linalg::map_offset(handle,
-                                 raft::make_device_matrix_view<MathT, IdxT>(
-                                   cur_dataset_ptr, minibatch_size, transformed_dim),
-                                 cuvs::spatial::knn::detail::utils::bitwise_decode_op<MathT, IdxT>(
-                                   dataset + offset * dim));
+        raft::linalg::map_offset(
+          handle,
+          raft::make_device_matrix_view<MathT, IdxT>(converted, minibatch_size, transformed_dim),
+          cuvs::spatial::knn::detail::utils::bitwise_decode_op<MathT, IdxT>(dataset +
+                                                                            offset * dim));
       }
     } else {
       raft::linalg::map(
         handle,
         raft::make_device_vector_view<const T, IdxT>(dataset + offset * dim, minibatch_size * dim),
-        raft::make_device_vector_view<MathT, IdxT>(cur_dataset_ptr, minibatch_size * dim),
+        raft::make_device_vector_view<MathT, IdxT>(converted, minibatch_size * dim),
         mapping_op);
     }
 
     const MathT* dataset_norm_ptr = dataset_norm != nullptr ? dataset_norm + offset
-                                    : packed_norms          ? cur_dataset_norm.data()
+                                    : packed_norms          ? core_scratch.packed_norms.data()
                                                             : nullptr;
+    // The full-batch offsets also leave enough space for every section of the tail batch.
     predict_core(handle,
                  params,
                  centers,
                  n_clusters,
                  transformed_dim,
-                 cur_dataset_ptr,
+                 batch_dataset,
                  dataset_norm_ptr,
                  minibatch_size,
                  labels + offset,
-                 mem_res,
-                 core_scratch);
+                 core_scratch,
+                 backend,
+                 batch.layout ? &*batch.layout : nullptr);
   }
 }
 
@@ -1554,8 +1699,6 @@ void build_hierarchical(const raft::resources& handle,
   RAFT_LOG_DEBUG("build_hierarchical: n_mesoclusters: %u", n_mesoclusters);
 
   cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
-  auto [max_minibatch_size, mem_per_row]      = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
 
   // Precompute the L2 norm of the dataset if relevant and not yet computed.
   rmm::device_uvector<MathT> dataset_norm_buf(0, stream, device_memory);
@@ -1565,8 +1708,23 @@ void build_hierarchical(const raft::resources& handle,
        params.metric == cuvs::distance::DistanceType::CosineExpanded) &&
       !params.is_packed_binary) {
     dataset_norm_buf.resize(n_rows, stream);
-    for (IdxT offset = 0; offset < n_rows; offset += max_minibatch_size) {
-      IdxT minibatch_size = std::min<IdxT>(max_minibatch_size, n_rows - offset);
+    // RAFT's row norm can launch one block per row.
+    const auto max_grid_rows = raft::resource::get_device_properties(handle).maxGridSize[0];
+    auto norm_batch_size     = std::min<IdxT>(n_rows, max_grid_rows);
+    // FP16-to-FP32 norms read the half rows directly. Only inputs that need a materialized
+    // conversion require row batches, sized against the workspace left after reserving the norms.
+    constexpr bool needs_norm_conversion =
+      !std::is_same_v<T, MathT> && !(std::is_same_v<T, half> && std::is_same_v<MathT, float>);
+    if constexpr (needs_norm_conversion) {
+      const auto free_bytes   = raft::resource::get_workspace_free_bytes(handle);
+      const auto budget       = std::min<std::size_t>((free_bytes / 10) * 8, std::size_t{1} << 29);
+      const auto row_bytes    = static_cast<std::size_t>(dim) * sizeof(MathT);
+      const auto fitting_rows = std::max<std::size_t>(1, budget / row_bytes);
+      norm_batch_size =
+        static_cast<IdxT>(std::min(static_cast<std::size_t>(norm_batch_size), fitting_rows));
+    }
+    for (IdxT offset = 0; offset < n_rows;) {
+      const auto minibatch_size = std::min(norm_batch_size, n_rows - offset);
       if (params.metric == cuvs::distance::DistanceType::CosineExpanded)
         compute_norm(handle,
                      dataset_norm_buf.data() + offset,
@@ -1585,6 +1743,7 @@ void build_hierarchical(const raft::resources& handle,
                      mapping_op,
                      raft::identity_op{},
                      device_memory);
+      offset += minibatch_size;
     }
     dataset_norm = dataset_norm_buf.data();
   } else if (params.is_packed_binary &&
