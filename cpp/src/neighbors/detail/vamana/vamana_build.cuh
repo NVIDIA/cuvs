@@ -637,7 +637,7 @@ index<T, IdxT> build(
     pq_params.pq_bits       = raft::log2(pq_codebook_size);
     pq_params.pq_dim        = pq_dim;
     pq_params.use_subspaces = true;
-    pq_params.train_coarse  = false;
+    pq_params.use_coarse    = false;
 
     // transform pq_encoding_table (dimensions: pq_codebook_size x dim_per_subspace * pq_dim ) to
     // pq_codebook (dimensions: pq_codebook_size * pq_dim, dim_per_subspace)

@@ -41,7 +41,7 @@ struct params {
   params(uint32_t pq_bits,
          uint32_t pq_dim,
          bool use_subspaces,
-         bool train_coarse,
+         bool use_coarse,
          uint32_t vq_n_centers,
          uint32_t kmeans_n_iters,
          cuvs::cluster::kmeans::kmeans_type pq_kmeans_type =
@@ -51,7 +51,7 @@ struct params {
     : pq_bits(pq_bits),
       pq_dim(pq_dim),
       use_subspaces(use_subspaces),
-      train_coarse(train_coarse),
+      use_coarse(use_coarse),
       vq_n_centers(vq_n_centers),
       kmeans_params(
         pq_kmeans_type == cuvs::cluster::kmeans::kmeans_type::KMeansBalanced
@@ -66,7 +66,7 @@ struct params {
   params(uint32_t pq_bits,
          uint32_t pq_dim,
          bool use_subspaces,
-         bool train_coarse,
+         bool use_coarse,
          uint32_t vq_n_centers,
          kmeans_params_variant kmeans_params,
          uint32_t max_train_points_per_pq_code    = 256,
@@ -74,7 +74,7 @@ struct params {
     : pq_bits(pq_bits),
       pq_dim(pq_dim),
       use_subspaces(use_subspaces),
-      train_coarse(train_coarse),
+      use_coarse(use_coarse),
       vq_n_centers(vq_n_centers),
       kmeans_params(kmeans_params),
       max_train_points_per_pq_code(max_train_points_per_pq_code),
@@ -110,7 +110,7 @@ struct params {
    * Whether to use Vector Quantization (KMeans) before product quantization (PQ).
    * When true, VQ is used and PQ is trained on the residuals.
    */
-  bool train_coarse = false;
+  bool use_coarse = false;
   /**
    * Vector Quantization (VQ) codebook size - number of "coarse cluster centers".
    * When zero, an optimal value is selected using a heuristic. (sqrt(n_rows))
@@ -141,7 +141,7 @@ struct params {
 
 /**
  * @brief Defines and stores the codebooks produced by training (PQ, and a VQ codebook when
- * `train_coarse` was set)
+ * `use_coarse` was set)
  *
  * @tparam T data element type
  *
@@ -150,7 +150,7 @@ template <typename T>
 struct quantizer {
   /** Parameters used to build this quantizer. */
   params params_quantizer;
-  /** Codebooks produced during training: the PQ codebook, and a VQ codebook if `train_coarse`. */
+  /** Codebooks produced during training: the PQ codebook, and a VQ codebook if `use_coarse`. */
   cuvs::neighbors::device_pq_dataset<T, int64_t> pq_codebooks;
 };
 

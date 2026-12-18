@@ -180,7 +180,7 @@ quantizer<MathT> build(
   fill_missing_params_heuristics(filled_params, n_rows, dim);
   auto pq_params    = to_neighbors_pq_params(filled_params);
   auto vq_code_book = raft::make_device_matrix<MathT, uint32_t, raft::row_major>(res, 0, 0);
-  if (filled_params.train_coarse) {
+  if (filled_params.use_coarse) {
     vq_code_book = cuvs::neighbors::detail::train_vq<MathT>(res, pq_params, dataset);
   }
   auto empty_codes  = raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, 0, 0);
