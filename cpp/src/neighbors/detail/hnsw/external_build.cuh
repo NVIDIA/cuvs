@@ -550,7 +550,8 @@ inline uint32_t external_owner_id(const std::vector<uint32_t>& prefixes,
   uint64_t owner_begin = prefixes[owner_partition];
   uint64_t owner_end   = prefixes[owner_next];
   uint64_t global      = checked_file_add(owner_begin, owner_ordinal, "external HNSW owner ID");
-  RAFT_EXPECTS(global < owner_end, "Invalid external HNSW spill owner ordinal");
+  RAFT_EXPECTS(owner_end <= prefixes.back() && global < owner_end,
+               "Invalid external HNSW spill owner ordinal");
   return static_cast<uint32_t>(global);
 }
 
@@ -565,6 +566,22 @@ resident_partition<T> read_resident_partition(
   uint64_t reader_buffer_bytes,
   external_io_counters& io)
 {
+  const uint64_t next = static_cast<uint64_t>(partition) + 1;
+  RAFT_EXPECTS(next < prefixes.size() && prefixes.front() == 0 &&
+                 prefixes[partition] <= prefixes[next] && prefixes[next] <= prefixes.back(),
+               "Invalid external HNSW partition interval");
+  const auto dimension = core_state.header.dimension;
+  RAFT_EXPECTS(dimension > 0 && dimension == spill_state.header.dimension,
+               "Invalid external HNSW stage dimensions");
+  const auto vector_bytes = checked_file_mul(dimension, sizeof(T), "stage vector bytes");
+  RAFT_EXPECTS(expected_record_size ==
+                 checked_file_add(2 * sizeof(uint32_t), vector_bytes, "stage record bytes"),
+               "Invalid external HNSW stage record size");
+  const auto core_rows  = core_state.header.committed_records;
+  const auto spill_rows = spill_state.header.committed_records;
+  RAFT_EXPECTS(core_rows == prefixes[next] - prefixes[partition],
+               "External HNSW core count differs from partition interval");
+
   cuvs::util::file_descriptor core_fd(core_state.path.string(), O_RDONLY);
   cuvs::util::file_descriptor spill_fd(spill_state.path.string(), O_RDONLY);
   auto core_header  = read_stage_header(core_fd.get());
@@ -573,7 +590,7 @@ resident_partition<T> read_resident_partition(
                         stage_kind::core,
                         element_kind_for<T>(),
                         sizeof(T),
-                        core_header.dimension,
+                        dimension,
                         partition,
                         0,
                         expected_record_size,
@@ -582,23 +599,22 @@ resident_partition<T> read_resident_partition(
                         stage_kind::spill,
                         element_kind_for<T>(),
                         sizeof(T),
-                        spill_header.dimension,
+                        dimension,
                         partition,
                         0,
                         expected_record_size,
                         fingerprint);
-  RAFT_EXPECTS(core_header.dimension == spill_header.dimension,
-               "External HNSW core/spill dimension mismatch");
+  RAFT_EXPECTS(
+    core_header.committed_records == core_rows && spill_header.committed_records == spill_rows,
+    "External HNSW committed count differs from staged partition");
   validate_stage_file_size(core_fd.get(), core_header);
   validate_stage_file_size(spill_fd.get(), spill_header);
 
-  uint64_t total_rows = checked_file_add(
-    core_header.committed_records, spill_header.committed_records, "resident partition rows");
-  resident_partition<T> resident{
-    raft::make_host_matrix<T, int64_t>(total_rows, core_header.dimension),
-    std::vector<uint32_t>(total_rows),
-    std::vector<uint32_t>(core_header.committed_records),
-    core_header.committed_records};
+  uint64_t total_rows = checked_file_add(core_rows, spill_rows, "resident partition rows");
+  resident_partition<T> resident{raft::make_host_matrix<T, int64_t>(total_rows, dimension),
+                                 std::vector<uint32_t>(total_rows),
+                                 std::vector<uint32_t>(core_rows),
+                                 core_rows};
 
   auto read_file = [&](const cuvs::util::file_descriptor& fd,
                        const stage_header& header,
@@ -615,13 +631,14 @@ resident_partition<T> read_resident_partition(
       std::memcpy(&second, record + sizeof(first), sizeof(second));
       std::memcpy(&resident.vectors(destination_base + row, 0),
                   record + 2 * sizeof(uint32_t),
-                  static_cast<size_t>(header.dimension) * sizeof(T));
+                  static_cast<size_t>(vector_bytes));
       if (spill) {
         resident.local_to_global[destination_base + row] =
           external_owner_id(prefixes, first, second);
       } else {
         uint64_t global = static_cast<uint64_t>(prefixes[partition]) + row;
-        RAFT_EXPECTS(global < prefixes.back(), "Invalid external HNSW core prefix");
+        RAFT_EXPECTS(global < prefixes[next], "Invalid external HNSW core prefix");
+        RAFT_EXPECTS(first < prefixes.back(), "Invalid external HNSW core label");
         resident.local_to_global[destination_base + row] = static_cast<uint32_t>(global);
         resident.core_labels[row]                        = first;
       }

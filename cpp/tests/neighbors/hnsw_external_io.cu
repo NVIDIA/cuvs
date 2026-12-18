@@ -456,6 +456,122 @@ TEST(HnswExternalStage, BufferedReaderReusesFileAcrossRefills)
   EXPECT_EQ(reader.read_requests(), 3);
 }
 
+struct trusted_stages {
+  temporary_directory directory;
+  external_workspace workspace{directory.path(), 31};
+  stage_buffer_pool<float> pool{workspace, 4, 2, 4096, 1024, 31};
+  std::vector<uint32_t> prefixes{0, 1, 2};
+  uint64_t record_size = pool.record_size();
+  uint64_t fingerprint = 31;
+  std::array<float, 4> first{1, 2, 3, 4};
+  std::array<float, 4> second{5, 6, 7, 8};
+
+  explicit trusted_stages(bool empty_core = false)
+  {
+    if (empty_core) {
+      prefixes = {0, 0, 1};
+    } else {
+      pool.append_core(0, 0, first.data());
+      pool.append_spill(1, 0, 0, first.data());
+    }
+    pool.append_core(1, empty_core ? 0 : 1, second.data());
+    pool.append_spill(0, 1, 0, second.data());
+    pool.finalize();
+  }
+
+  auto read(uint32_t partition = 0)
+  {
+    external_io_counters io;
+    return read_resident_partition<float>(pool.core(partition),
+                                          pool.spill(partition),
+                                          partition,
+                                          prefixes,
+                                          record_size,
+                                          fingerprint,
+                                          1024,
+                                          io);
+  }
+
+  void expect_rejection(uint32_t partition = 0)
+  {
+    EXPECT_THROW(read(partition), raft::logic_error);
+    EXPECT_FALSE(std::filesystem::exists(workspace.final_path()));
+  }
+};
+
+TEST(HnswExternalStage, ReadsTrustedPartition)
+{
+  trusted_stages stages;
+  auto resident = stages.read();
+  EXPECT_EQ(resident.core_rows, 1);
+  EXPECT_EQ(resident.core_labels, (std::vector<uint32_t>{0}));
+  EXPECT_EQ(resident.local_to_global, (std::vector<uint32_t>{0, 1}));
+  for (size_t col = 0; col < 4; ++col) {
+    EXPECT_EQ(resident.vectors(0, col), stages.first[col]);
+    EXPECT_EQ(resident.vectors(1, col), stages.second[col]);
+  }
+  trusted_stages empty(true);
+  auto spill_only = empty.read();
+  EXPECT_EQ(spill_only.core_rows, 0);
+  EXPECT_TRUE(spill_only.core_labels.empty());
+  EXPECT_EQ(spill_only.local_to_global, (std::vector<uint32_t>{0}));
+}
+
+TEST(HnswExternalStage, RejectsMismatchedMetadata)
+{
+  {
+    trusted_stages stages;
+    for (auto state : {&stages.pool.core(0), &stages.pool.spill(0)}) {
+      cuvs::util::file_descriptor fd(state->path.string(), O_RDWR);
+      auto header = state->header;
+      --header.dimension;
+      write_stage_header(fd.get(), header);
+    }
+    stages.expect_rejection();
+  }
+  for (bool spill : {false, true}) {
+    trusted_stages stages;
+    const auto& state = spill ? stages.pool.spill(0) : stages.pool.core(0);
+    {
+      cuvs::util::file_descriptor fd(state.path.string(), O_RDWR);
+      auto header              = state.header;
+      header.committed_records = 0;
+      write_stage_header(fd.get(), header);
+      ASSERT_EQ(::ftruncate(fd.get(), static_cast<off_t>(expected_file_size(header))), 0);
+    }
+    stages.expect_rejection();
+  }
+  trusted_stages wrong_size;
+  ++wrong_size.record_size;
+  wrong_size.expect_rejection();
+  trusted_stages wrong_fingerprint;
+  ++wrong_fingerprint.fingerprint;
+  wrong_fingerprint.expect_rejection();
+}
+
+TEST(HnswExternalStage, RejectsInvalidRowMetadata)
+{
+  trusted_stages intervals;
+  intervals.prefixes = {0};
+  intervals.expect_rejection();
+  intervals.prefixes = {0, 2, 1};
+  intervals.expect_rejection(1);
+  intervals.prefixes = {0, 0, 2};
+  intervals.expect_rejection();
+
+  for (bool spill : {false, true}) {
+    trusted_stages stages;
+    const auto& state = spill ? stages.pool.spill(0) : stages.pool.core(0);
+    {
+      cuvs::util::file_descriptor fd(state.path.string(), O_RDWR);
+      uint32_t invalid = spill ? 1 : 2;
+      pwrite_all(
+        fd.get(), &invalid, sizeof(invalid), stage_data_offset + (spill ? sizeof(uint32_t) : 0));
+    }
+    stages.expect_rejection();
+  }
+}
+
 TEST(HnswExternalGraph, OwnerTranslationIsPartitionLocal)
 {
   std::vector<uint32_t> prefixes{0, 3, 7, 10};
