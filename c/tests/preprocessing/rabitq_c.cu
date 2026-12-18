@@ -3,25 +3,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gtest/gtest.h>
-
-#include <raft/core/device_mdspan.hpp>
-#include <raft/core/device_resources.hpp>
-#include <raft/core/host_mdspan.hpp>
-#include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
-#include <raft/util/cudart_utils.hpp>
-#include <rmm/device_uvector.hpp>
-
 #include "../../src/core/interop.hpp"
-#include <cuvs/preprocessing/quantize/rabitq.h>
-
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cuvs/preprocessing/quantize/rabitq.h>
+#include <cuvs/preprocessing/quantize/rabitq.hpp>
+#include <gtest/gtest.h>
+#include <limits>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/device_resources.hpp>
+#include <raft/core/host_mdspan.hpp>
+#include <raft/core/operators.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/matrix/linewise_op.cuh>
+#include <raft/random/rng.cuh>
+#include <raft/util/cudart_utils.hpp>
+#include <rmm/device_uvector.hpp>
+#include <utility>
 #include <vector>
 
 namespace {
+namespace rq = cuvs::preprocessing::quantize::rabitq;
 
 template <typename T>
 DLManagedTensor make_row_major_tensor(T* data, int64_t rows, int64_t cols)
@@ -439,3 +442,111 @@ void run_rabitq_c_smoke(enum cuvsRabitqRotatorKind kind)
 TEST(RabitqC, QuantizerTransformFhtKac) { run_rabitq_c_smoke(CUVS_RABITQ_ROTATOR_KIND_FHT_KAC); }
 
 TEST(RabitqC, QuantizerTransformMatmul) { run_rabitq_c_smoke(CUVS_RABITQ_ROTATOR_KIND_MATMUL); }
+
+namespace {
+template <typename CodeT>
+void check_execution(uint32_t bits)
+{
+  raft::device_resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto c_res  = reinterpret_cast<cuvsResources_t>(&res);
+  constexpr int64_t rows = 5, dim = 33, padded = 64;
+  auto input    = raft::make_device_matrix<float, int64_t>(res, rows, dim);
+  auto centroid = raft::make_device_vector<float, int64_t>(res, dim);
+  raft::random::RngState rng(42);
+  raft::random::uniform(res, rng, input.data_handle(), input.size(), -1.0f, 1.0f);
+  raft::random::uniform(res, rng, centroid.data_handle(), dim, -0.5f, 0.5f);
+  for (auto kind : {rq::rotator_kind::matmul, rq::rotator_kind::fht_kac}) {
+    for (auto rule : {rq::delta_kind::reconstruction, rq::delta_kind::unbiased, rq::delta_kind::plain}) {
+      rq::params p;
+      p.ex_bits = bits;
+      p.rotator = kind;
+      p.delta_mode = rule;
+      p.use_fast = false;
+      auto expected = rq::quantize<CodeT>(res, p, raft::make_const_mdspan(input.view()),
+        rq::factor_mode::distance_and_reconstruction,
+        std::make_optional(raft::make_const_mdspan(centroid.view())));
+      auto data = expected.data_const_view();
+      auto state = expected.const_manifest_view();
+      cuvsRabitqQuantizerParams params{bits, static_cast<cuvsRabitqRotatorKind>(kind),
+        p.seed, static_cast<cuvsRabitqDeltaKind>(rule), false, p.coarse_samples, p.fine_samples};
+      cuvsRabitqRotator_t rotator = nullptr;
+      cuvsRabitqEncoder_t encoder = nullptr;
+      ASSERT_EQ(cuvsRabitqRotatorCreate(&rotator), CUVS_SUCCESS);
+      ASSERT_EQ(cuvsRabitqEncoderCreate(&encoder), CUVS_SUCCESS);
+      // Exercise the separate factories before replacing the rotation with exact saved state.
+      ASSERT_EQ(cuvsRabitqRotatorMake(c_res, &params, dim, rotator), CUVS_SUCCESS);
+      ASSERT_EQ(cuvsRabitqEncoderMake(c_res, &params, dim, encoder), CUVS_SUCCESS);
+      DLManagedTensor saved{};
+      if (kind == rq::rotator_kind::matmul)
+        cuvs::core::to_dlpack(state.rotator.rotation_matrix, &saved);
+      else
+        cuvs::core::to_dlpack(state.rotator.flip_bits, &saved);
+      ASSERT_EQ(cuvsRabitqRotatorMakeFromState(c_res, params.rotator, &saved, rotator), CUVS_SUCCESS);
+      auto codes = raft::make_device_matrix<CodeT, int64_t>(res, rows, padded);
+      auto factors = raft::make_device_matrix<float, int64_t>(res, rows, 3);
+      auto delta = raft::make_device_vector<float, int64_t>(res, rows);
+      auto vl = raft::make_device_vector<float, int64_t>(res, rows);
+      auto residuals = raft::make_device_matrix<float, int64_t>(res, rows, padded);
+      auto rotated_c = raft::make_device_vector<float, int64_t>(res, padded);
+      auto in_t = make_row_major_tensor(input.data_handle(), rows, dim);
+      auto c_t = make_vector_tensor(centroid.data_handle(), dim);
+      auto codes_t = make_row_major_tensor(codes.data_handle(), rows, padded);
+      auto factors_t = make_row_major_tensor(factors.data_handle(), rows, 3);
+      auto delta_t = make_vector_tensor(delta.data_handle(), rows);
+      auto vl_t = make_vector_tensor(vl.data_handle(), rows);
+      auto residuals_t = make_row_major_tensor(residuals.data_handle(), rows, padded);
+      auto rotated_c_t = make_vector_tensor(rotated_c.data_handle(), padded);
+      auto c_matrix_t = make_row_major_tensor(centroid.data_handle(), 1, dim);
+      auto rotated_c_matrix_t = make_row_major_tensor(rotated_c.data_handle(), 1, padded);
+      auto poison = [&]() {
+        RAFT_CUDA_TRY(cudaMemsetAsync(codes.data_handle(), 0xff, codes.size() * sizeof(CodeT), stream.get()));
+        RAFT_CUDA_TRY(cudaMemsetAsync(factors.data_handle(), 0xff, factors.size() * sizeof(float), stream.get()));
+        RAFT_CUDA_TRY(cudaMemsetAsync(delta.data_handle(), 0xff, rows * sizeof(float), stream.get()));
+        RAFT_CUDA_TRY(cudaMemsetAsync(vl.data_handle(), 0xff, rows * sizeof(float), stream.get()));
+      };
+      auto check = [&](bool distance) {
+        res.sync_stream();
+        EXPECT_EQ(to_host(res, codes.data_handle(), codes.size()),
+                  to_host(res, data.codes.data_handle(), data.codes.size()));
+        if (distance) {
+          EXPECT_EQ(to_host(res, factors.data_handle(), factors.size()),
+                    to_host(res, data.factors->data_handle(), data.factors->size()));
+        } else {
+          EXPECT_EQ(to_host(res, delta.data_handle(), rows), to_host(res, data.delta->data_handle(), rows));
+          EXPECT_EQ(to_host(res, vl.data_handle(), rows), to_host(res, data.vl->data_handle(), rows));
+        }
+      };
+      poison();
+      ASSERT_EQ(cuvsRabitqTransform(c_res, encoder, rotator, &in_t, &c_t, &codes_t, &delta_t, &vl_t), CUVS_SUCCESS);
+      check(false);
+      poison();
+      ASSERT_EQ(cuvsRabitqTransformFull(c_res, encoder, rotator, &in_t, &c_t, &codes_t, &factors_t), CUVS_SUCCESS);
+      check(true);
+      ASSERT_EQ(cuvsRabitqRotate(c_res, rotator, &in_t, &residuals_t), CUVS_SUCCESS);
+      ASSERT_EQ(cuvsRabitqRotate(c_res, rotator, &c_matrix_t, &rotated_c_matrix_t), CUVS_SUCCESS);
+      raft::matrix::linewise_op<raft::Apply::ALONG_ROWS>(res,
+        raft::make_const_mdspan(residuals.view()), residuals.view(), raft::sub_op{},
+        raft::make_const_mdspan(rotated_c.view()));
+      poison();
+      ASSERT_EQ(cuvsRabitqTransformResiduals(c_res, encoder, &residuals_t, &codes_t, &delta_t, &vl_t), CUVS_SUCCESS);
+      check(false);
+      poison();
+      ASSERT_EQ(cuvsRabitqTransformResidualsFull(c_res, encoder, &residuals_t, &rotated_c_t, &codes_t, &factors_t), CUVS_SUCCESS);
+      check(true);
+      // The encoder validates caller-owned output extents before launching kernels.
+      auto width = codes_t.dl_tensor.shape[1];
+      codes_t.dl_tensor.shape[1] = padded - 1;
+      EXPECT_NE(cuvsRabitqTransformResiduals(c_res, encoder, &residuals_t, &codes_t, &delta_t, &vl_t), CUVS_SUCCESS);
+      codes_t.dl_tensor.shape[1] = width;
+      for (auto tensor : {&saved, &in_t, &c_t, &codes_t, &factors_t, &delta_t, &vl_t,
+                           &residuals_t, &rotated_c_t, &c_matrix_t, &rotated_c_matrix_t}) free_tensor(*tensor);
+      EXPECT_EQ(cuvsRabitqRotatorDestroy(rotator), CUVS_SUCCESS);
+      EXPECT_EQ(cuvsRabitqEncoderDestroy(encoder), CUVS_SUCCESS);
+    }
+  }
+}
+}  // namespace
+
+TEST(RabitqC, Uint8Execution) { check_execution<uint8_t>(3); }
+TEST(RabitqC, Uint16Execution) { check_execution<uint16_t>(8); }
