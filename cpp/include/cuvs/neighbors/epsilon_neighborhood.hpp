@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,9 @@
 #include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdspan.hpp>
-#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resources.hpp>
+
+#include <cstdint>
 
 namespace CUVS_EXPORT cuvs {
 namespace neighbors {
@@ -43,10 +45,6 @@ namespace epsilon_neighborhood {
  *                                eps, cuvs::distance::DistanceType::L2Unexpanded);
  * @endcode
  *
- * @tparam value_t   IO and math type
- * @tparam idx_t    Index type
- * @tparam matrix_idx_t matrix indexing type
- *
  * @param[in]  handle raft handle to manage library resources
  * @param[in]  x      first matrix [row-major] [on device] [dim = m x k]
  * @param[in]  y      second matrix [row-major] [on device] [dim = n x k]
@@ -58,13 +56,45 @@ namespace epsilon_neighborhood {
  *                    squared when using L2Unexpanded metric)
  * @param[in]  metric distance metric to use. Currently only L2Unexpanded is supported.
  */
-template <typename value_t, typename idx_t, typename matrix_idx_t>
 void compute(raft::resources const& handle,
-             raft::device_matrix_view<const value_t, matrix_idx_t, raft::row_major> x,
-             raft::device_matrix_view<const value_t, matrix_idx_t, raft::row_major> y,
-             raft::device_matrix_view<bool, matrix_idx_t, raft::row_major> adj,
-             raft::device_vector_view<idx_t, matrix_idx_t> vd,
-             value_t eps,
+             raft::device_matrix_view<const float, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const float, int64_t, raft::row_major> y,
+             raft::device_matrix_view<bool, int64_t, raft::row_major> adj,
+             raft::device_vector_view<int64_t, int64_t> vd,
+             float eps,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
+
+/**
+ * @brief Computes epsilon neighborhood for the given distance metric and ball size.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const float, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const float, int64_t, raft::row_major> y,
+             raft::device_matrix_view<bool, int64_t, raft::row_major> adj,
+             raft::device_vector_view<int, int64_t> vd,
+             float eps,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
+
+/**
+ * @brief Computes epsilon neighborhood for the given distance metric and ball size.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const double, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const double, int64_t, raft::row_major> y,
+             raft::device_matrix_view<bool, int64_t, raft::row_major> adj,
+             raft::device_vector_view<int, int64_t> vd,
+             double eps,
+             cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
+
+/**
+ * @brief Computes epsilon neighborhood for the given distance metric and ball size.
+ */
+void compute(raft::resources const& handle,
+             raft::device_matrix_view<const double, int64_t, raft::row_major> x,
+             raft::device_matrix_view<const double, int64_t, raft::row_major> y,
+             raft::device_matrix_view<bool, int64_t, raft::row_major> adj,
+             raft::device_vector_view<int64_t, int64_t> vd,
+             double eps,
              cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
 
 /** @} */  // end group epsilon_neighborhood_cpp_l2
