@@ -116,7 +116,11 @@ struct index_impl : index<T> {
   /**
   @brief Set file descriptor for disk-backed index
    */
-  void set_file_descriptor(cuvs::util::file_descriptor&& fd) { hnsw_fd_.emplace(std::move(fd)); }
+  void set_file_descriptor(cuvs::util::file_descriptor&& fd, std::string published_path = {})
+  {
+    hnsw_fd_.emplace(std::move(fd));
+    published_path_ = std::move(published_path);
+  }
 
   /**
   @brief Get file descriptor
@@ -131,7 +135,9 @@ struct index_impl : index<T> {
    */
   std::string file_path() const override
   {
-    if (hnsw_fd_.has_value() && hnsw_fd_->is_valid()) { return hnsw_fd_->get_path(); }
+    if (hnsw_fd_.has_value() && hnsw_fd_->is_valid()) {
+      return published_path_.empty() ? hnsw_fd_->get_path() : published_path_;
+    }
     return "";
   }
 
@@ -148,7 +154,7 @@ struct index_impl : index<T> {
       RAFT_FAIL("Cannot load HNSW index: no file descriptor available and index not in memory");
     }
 
-    std::string filepath = hnsw_fd_->get_path();
+    std::string filepath = file_path();
     RAFT_EXPECTS(!filepath.empty(), "Cannot load HNSW index: file path is empty");
     RAFT_EXPECTS(std::filesystem::exists(filepath),
                  "Cannot load HNSW index: file does not exist: %s",
@@ -176,6 +182,7 @@ struct index_impl : index<T> {
   mutable std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>> appr_alg_;
   std::unique_ptr<hnswlib::SpaceInterface<typename hnsw_dist_t<T>::type>> space_;
   std::optional<cuvs::util::file_descriptor> hnsw_fd_;
+  std::string published_path_;
 };
 
 }  // namespace cuvs::neighbors::hnsw::detail

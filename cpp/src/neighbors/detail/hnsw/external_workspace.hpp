@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -187,8 +188,25 @@ class external_workspace {
     owned_files_.erase(owned);
   }
 
-  void publish(cuvs::util::file_descriptor& partial_fd)
+  [[nodiscard]] bool published() const noexcept { return published_; }
+
+  cuvs::util::file_descriptor prepare_reader(const cuvs::util::file_descriptor& output) const
   {
+    cuvs::util::file_descriptor reader(partial_path_.string(), O_RDONLY);
+    struct stat expected{}, actual{};
+    RAFT_EXPECTS(::fstat(output.get(), &expected) == 0 && ::fstat(reader.get(), &actual) == 0 &&
+                   expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino,
+                 "Cannot verify external HNSW output descriptor");
+    return reader;
+  }
+
+  void publish(cuvs::util::file_descriptor& partial_fd, int (*sync_directory)(int) = ::fsync)
+  {
+#ifdef O_DIRECTORY
+    cuvs::util::file_descriptor directory(build_dir_.string(), O_RDONLY | O_DIRECTORY);
+#else
+    cuvs::util::file_descriptor directory(build_dir_.string(), O_RDONLY);
+#endif
     RAFT_EXPECTS(
       ::fsync(partial_fd.get()) == 0, "failed to sync external HNSW output: %s", strerror(errno));
     partial_fd.close();
@@ -201,11 +219,15 @@ class external_workspace {
       }
       RAFT_FAIL("failed to publish external HNSW index: %s", strerror(errno));
     }
-    if (::unlink(partial_path_.c_str()) == 0) {
-      auto partial = std::find(owned_files_.begin(), owned_files_.end(), partial_path_);
-      if (partial != owned_files_.end()) { owned_files_.erase(partial); }
+    published_ = true;
+    // The destructor retries private cleanup if unlink fails. Never roll back the public link.
+    ::unlink(partial_path_.c_str());
+    if (sync_directory(directory.get()) != 0 && errno != EINVAL) {
+      const auto error = errno;
+      RAFT_FAIL("External HNSW index published at %s, durability unconfirmed: %s",
+                final_path_.c_str(),
+                strerror(error));
     }
-    sync_directory(build_dir_);
   }
 
  private:
@@ -224,20 +246,6 @@ class external_workspace {
       }
     }
     return out;
-  }
-
-  static void sync_directory(const std::filesystem::path& path)
-  {
-#ifdef O_DIRECTORY
-    int descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY);
-#else
-    int descriptor = ::open(path.c_str(), O_RDONLY);
-#endif
-    RAFT_EXPECTS(descriptor >= 0, "failed to open directory for sync: %s", strerror(errno));
-    int result = ::fsync(descriptor);
-    int saved  = errno;
-    ::close(descriptor);
-    RAFT_EXPECTS(result == 0 || saved == EINVAL, "failed to sync directory: %s", strerror(saved));
   }
 
   // Drops private staging files and the invocation directory. Does not remove a published
@@ -261,6 +269,7 @@ class external_workspace {
   std::filesystem::path partial_path_;
   std::filesystem::path final_path_;
   uint64_t fingerprint_;
+  bool published_ = false;
   cuvs::util::file_descriptor manifest_fd_;
   std::vector<std::filesystem::path> owned_files_;
 };

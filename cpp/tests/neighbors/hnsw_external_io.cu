@@ -618,6 +618,83 @@ TEST(HnswExternalWorkspace, PreservesCallerFilesAndPublishesAtomically)
   EXPECT_THROW(external_workspace(directory.path(), 19), raft::logic_error);
 }
 
+TEST(HnswExternalWorkspace, ConcurrentPublishHasOneWinner)
+{
+  temporary_directory directory;
+  std::ofstream(directory.path() / "sentinel") << "caller";
+  {
+    external_workspace first(directory.path(), 1);
+    external_workspace second(directory.path(), 2);
+    auto winner = first.create_partial(3);
+    auto loser  = second.create_partial(3);
+    pwrite_all(winner.get(), "one", 3, 0);
+    pwrite_all(loser.get(), "two", 3, 0);
+    first.publish(winner);
+    EXPECT_THROW(second.publish(loser), raft::logic_error);
+    EXPECT_TRUE(first.published());
+    EXPECT_FALSE(second.published());
+  }
+  std::string bytes;
+  std::ifstream(directory.path() / "hnsw_index.bin") >> bytes;
+  EXPECT_EQ(bytes, "one");
+  std::ifstream(directory.path() / "sentinel") >> bytes;
+  EXPECT_EQ(bytes, "caller");
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory.path()),
+                          std::filesystem::directory_iterator{}),
+            2);
+}
+
+TEST(HnswExternalWorkspace, PreparationFailureLeavesNoIndex)
+{
+  temporary_directory directory;
+  {
+    external_workspace workspace(directory.path(), 1);
+    auto output = workspace.create_partial(4);
+    EXPECT_THROW(workspace.prepare_reader(cuvs::util::file_descriptor{}), raft::logic_error);
+    EXPECT_FALSE(std::filesystem::exists(workspace.final_path()));
+  }
+  external_workspace retry(directory.path(), 2);
+  auto output = retry.create_partial(4);
+  auto reader = retry.prepare_reader(output);
+  retry.publish(output);
+  EXPECT_TRUE(reader.is_valid());
+  EXPECT_TRUE(std::filesystem::exists(retry.final_path()));
+}
+
+TEST(HnswExternalWorkspace, SyncFailureReportsPublishedIndex)
+{
+  temporary_directory directory;
+  std::ofstream(directory.path() / "sentinel") << "caller";
+  {
+    external_workspace workspace(directory.path(), 1);
+    auto output = workspace.create_partial(4);
+    pwrite_all(output.get(), "done", 4, 0);
+    try {
+      workspace.publish(output, [](int) {
+        errno = EIO;
+        return -1;
+      });
+      FAIL() << "Directory sync failure was ignored";
+    } catch (const raft::logic_error& error) {
+      std::string message(error.what());
+      EXPECT_NE(message.find("index published"), std::string::npos);
+      EXPECT_NE(message.find(workspace.final_path().string()), std::string::npos);
+      EXPECT_NE(message.find("durability unconfirmed"), std::string::npos);
+      EXPECT_NE(message.find(strerror(EIO)), std::string::npos);
+      EXPECT_TRUE(workspace.published());
+    }
+  }
+  std::string bytes;
+  std::ifstream(directory.path() / "hnsw_index.bin") >> bytes;
+  EXPECT_EQ(bytes, "done");
+  std::ifstream(directory.path() / "sentinel") >> bytes;
+  EXPECT_EQ(bytes, "caller");
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory.path()),
+                          std::filesystem::directory_iterator{}),
+            2);
+  EXPECT_THROW(external_workspace(directory.path(), 2), raft::logic_error);
+}
+
 TEST(HnswExternalHierarchy, DeterministicNestedDistribution)
 {
   constexpr uint32_t rows = 1'000'000;

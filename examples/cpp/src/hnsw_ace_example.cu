@@ -49,8 +49,9 @@ void hnsw_build_search_ace(raft::device_resources const& dev_resources,
   ace_params.npartitions = 4;
   // Directory for the final HNSW index and private partition staging. Use fast disk with room
   // for the index plus the staging high-water mark. ACE writes hnsw_index.bin here and does not
-  // write a full CAGRA graph or dataset mapping. Failed builds remove the private staging
-  // directory and do not leave hnsw_index.bin.
+  // write a full CAGRA graph or dataset mapping. Private staging is removed on failure.
+  // If directory sync fails after publication, durability is unconfirmed. Inspect the published
+  // index before retrying. ACE will refuse to overwrite it.
   ace_params.build_dir           = "/tmp/hnsw_ace_build";
   ace_params.use_disk            = true;
   hnsw_params.graph_build_params = ace_params;

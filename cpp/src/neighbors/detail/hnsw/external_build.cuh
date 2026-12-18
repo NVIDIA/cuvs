@@ -1229,46 +1229,50 @@ std::unique_ptr<index<T>> build_external(
 
     auto publication_start = std::chrono::steady_clock::now();
     workspace.update_manifest("publishing", total_core, total_spill, exact_output);
+    hnsw_index->set_file_descriptor(workspace.prepare_reader(output_fd),
+                                    workspace.final_path().string());
     workspace.publish(output_fd);
 
-    hnsw_index->set_file_descriptor(
-      cuvs::util::file_descriptor(workspace.final_path().string(), O_RDONLY));
-    auto build_end = std::chrono::steady_clock::now();
-    publication_ms = elapsed_milliseconds(publication_start, build_end);
-    auto elapsed   = elapsed_milliseconds(build_start, build_end);
-    RAFT_LOG_INFO(
-      "External HNSW build complete in %ld ms: preflight %ld ms, centroid training %ld ms, "
-      "assignment/staging %ld ms, partition processing %ld ms (loads %ld ms cumulative, CAGRA "
-      "builds %ld ms, base serialization %ld ms), hierarchy %ld ms, publication %ld ms. Logical "
-      "I/O: sample %.3f GiB, source %.3f GiB, "
-      "stage write/read %.3f/%.3f GiB, sidecar write/read %.3f/%.3f GiB, output %.3f GiB; "
-      "KvikIO requests stage write/read %zu/%zu, output %zu",
-      elapsed,
-      preflight_ms,
-      centroid_training_ms,
-      assignment_stage_ms,
-      partition_build_ms,
-      partition_load_ms,
-      cagra_build_ms,
-      base_serialization_ms,
-      hierarchy_ms,
-      publication_ms,
-      io.sample_read_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.source_read_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.stage_write_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.stage_read_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.sidecar_write_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.sidecar_read_bytes / static_cast<double>(uint64_t{1} << 30),
-      io.output_write_bytes / static_cast<double>(uint64_t{1} << 30),
-      static_cast<size_t>(io.stage_write_requests),
-      static_cast<size_t>(io.stage_read_requests),
-      static_cast<size_t>(io.output_write_requests));
+    try {
+      auto build_end = std::chrono::steady_clock::now();
+      publication_ms = elapsed_milliseconds(publication_start, build_end);
+      auto elapsed   = elapsed_milliseconds(build_start, build_end);
+      RAFT_LOG_INFO(
+        "External HNSW build complete in %ld ms: preflight %ld ms, centroid training %ld ms, "
+        "assignment/staging %ld ms, partition processing %ld ms (loads %ld ms cumulative, CAGRA "
+        "builds %ld ms, base serialization %ld ms), hierarchy %ld ms, publication %ld ms. Logical "
+        "I/O: sample %.3f GiB, source %.3f GiB, "
+        "stage write/read %.3f/%.3f GiB, sidecar write/read %.3f/%.3f GiB, output %.3f GiB; "
+        "KvikIO requests stage write/read %zu/%zu, output %zu",
+        elapsed,
+        preflight_ms,
+        centroid_training_ms,
+        assignment_stage_ms,
+        partition_build_ms,
+        partition_load_ms,
+        cagra_build_ms,
+        base_serialization_ms,
+        hierarchy_ms,
+        publication_ms,
+        io.sample_read_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.source_read_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.stage_write_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.stage_read_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.sidecar_write_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.sidecar_read_bytes / static_cast<double>(uint64_t{1} << 30),
+        io.output_write_bytes / static_cast<double>(uint64_t{1} << 30),
+        static_cast<size_t>(io.stage_write_requests),
+        static_cast<size_t>(io.stage_read_requests),
+        static_cast<size_t>(io.output_write_requests));
+    } catch (...) {
+      // A logging failure cannot invalidate the completed publication.
+    }
     return hnsw_index;
   } catch (const std::exception& error) {
-    workspace.mark_failed("failed", error.what());
+    if (!workspace.published()) { workspace.mark_failed("failed", error.what()); }
     throw;
   } catch (...) {
-    workspace.mark_failed("failed", "unknown exception");
+    if (!workspace.published()) { workspace.mark_failed("failed", "unknown exception"); }
     throw;
   }
 }
