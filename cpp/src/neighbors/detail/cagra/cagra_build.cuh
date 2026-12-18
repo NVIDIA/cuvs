@@ -980,7 +980,7 @@ auto iterative_build_graph(raft::resources const& res,
   dev_knn_graph =
     raft::make_device_mdarray<IdxT, int64_t>(res, large_mr, raft::make_extents<int64_t>(0, 0));
 
-  if (!params.guarantee_connectivity) {
+  if (!params.guarantee_connectivity && num_components > 1) {
     constexpr bool is_vpq = cuvs::neighbors::is_device_vpq_f16_dataset_view_v<DatasetViewT>;
     if constexpr (std::is_same_v<IdxT, uint32_t> && !is_vpq) {
       graph::bridge_components(res, params.metric, dev_dataset, dev_graph.view());

@@ -498,11 +498,15 @@ auto merge_fastener(raft::resources const& handle,
     raft::make_device_matrix<uint32_t, int64_t>(handle, preflight.rows, params.graph_degree);
   {
     raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> scope("cagra::merge/optimize");
-    cagra::detail::graph::optimize_device_graph(
-      handle, merged_graph.view(), optimized_graph.view(), params.guarantee_connectivity);
+    uint64_t num_components = 0;
+    cagra::detail::graph::optimize_device_graph(handle,
+                                                merged_graph.view(),
+                                                optimized_graph.view(),
+                                                params.guarantee_connectivity,
+                                                &num_components);
 
     merged_graph = raft::make_device_matrix<uint32_t, int64_t>(handle, 0, 0);
-    if (!params.guarantee_connectivity) {
+    if (!params.guarantee_connectivity && num_components > 1) {
       cagra::detail::graph::bridge_components(
         handle, params.metric, dataset_view, optimized_graph.view());
     }

@@ -179,10 +179,10 @@ __global__ void kern_gather_rows(const T* data,
 }
 
 /**
- * HNSW neighbor selection over a list of candidates, one block per sample row q. Candidates are
- * visited nearest first; c is rejected if an accepted k has dist(c, k) < dist(q, c). If no
- * accepted link leaves q's component, the nearest candidate of another component takes the last
- * slot.
+ * HNSW neighbor selection over a list of candidates, one warp per sample row q and kPruneWarps
+ * rows per block. Candidates are visited nearest first; c is rejected if an accepted k has
+ * dist(c, k) < dist(q, c). If no accepted link leaves q's component, the nearest candidate of
+ * another component takes the last slot.
  */
 template <bool InnerProduct>
 __global__ void kern_prune(const float* __restrict__ vectors,  // [num_samples, dim]
@@ -190,115 +190,86 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [num_samples, 
                            uint64_t num_samples,
                            const uint32_t* __restrict__ labels,     // [num_samples]
                            const int64_t* __restrict__ candidates,  // [rows, num_candidates]
+                           const float* __restrict__ cand_dists,    // [rows, num_candidates]
                            uint32_t num_candidates,
                            uint64_t row_offset,
+                           uint64_t rows,
                            uint32_t num_links,
                            uint32_t* __restrict__ links,    // [num_samples, num_links]
                            float* __restrict__ link_dists)  // [num_samples, num_links]
 {
-  extern __shared__ float prune_smem[];
-  __shared__ uint32_t kept_id[kMaxLinks];
-  __shared__ float kept_dist[kMaxLinks];
-  __shared__ int64_t cand_id[kPruneWarps];
-  __shared__ float cand_dist[kPruneWarps];
-  __shared__ int cand_ok[kPruneWarps];
-  __shared__ uint32_t n_kept;
+  extern __shared__ float warp_cand_smem[];  // kPruneWarps * dim, one candidate per warp
+  __shared__ uint32_t warp_kept_cand[kPruneWarps][kMaxLinks];
+  __shared__ float warp_kept_dists[kPruneWarps][kMaxLinks];
 
   const uint32_t warp = threadIdx.x / raft::WarpSize;
   const uint32_t lane = threadIdx.x % raft::WarpSize;
-  const uint64_t q    = row_offset + blockIdx.x;
-  float* q_vec        = prune_smem;
-  float* cand_vec     = q_vec + dim;
-  float* my_vec       = cand_vec + warp * dim;
+  const uint64_t row  = uint64_t(blockIdx.x) * kPruneWarps + warp;
+  if (row >= rows) { return; }
 
-  for (uint32_t j = threadIdx.x; j < dim; j += blockDim.x) {
-    q_vec[j] = vectors[q * dim + j];
-  }
-  if (threadIdx.x == 0) { n_kept = 0; }
-  __syncthreads();
+  const uint64_t q              = row_offset + row;
+  const int64_t* row_candidates = candidates + row * num_candidates;
+  const float* row_dists        = cand_dists + row * num_candidates;
+  float* cand_ptr               = warp_cand_smem + warp * dim;
+  uint32_t* kept_cand_ptr       = warp_kept_cand[warp];
+  float* kept_dist_ptr          = warp_kept_dists[warp];
 
-  const int64_t* row_candidates = candidates + uint64_t(blockIdx.x) * num_candidates;
-  for (uint32_t base = 0; base < num_candidates; base += kPruneWarps) {
-    const uint32_t kept_now = n_kept;
-    if (kept_now >= num_links) { break; }
-    const uint32_t idx = base + warp;
-    const int64_t c    = idx < num_candidates ? row_candidates[idx] : int64_t{-1};
-    bool ok            = uint64_t(c) < num_samples && uint64_t(c) != q;
-    float d_qc         = 0.f;
-    if (ok) {
-      const float* src = vectors + uint64_t(c) * dim;
-      for (uint32_t j = lane; j < dim; j += raft::WarpSize) {
-        my_vec[j] = src[j];
-      }
-      __syncwarp();
-      d_qc = warp_distance<InnerProduct>(my_vec, q_vec, dim, lane);
-      for (uint32_t t = 0; t < kept_now; t++) {
-        if (warp_distance<InnerProduct>(my_vec, vectors + uint64_t(kept_id[t]) * dim, dim, lane) <
-            d_qc) {
-          ok = false;
-          break;
-        }
-      }
-    }
-    if (lane == 0) {
-      cand_id[warp]   = c;
-      cand_dist[warp] = d_qc;
-      cand_ok[warp]   = ok;
-    }
-    __syncthreads();
+  auto dist_to_q = [&](uint32_t i) { return InnerProduct ? -row_dists[i] : row_dists[i]; };
 
-    // Accept the chunk's survivors in candidate order, testing the later ones against each.
-    for (uint32_t w = 0; w < kPruneWarps; w++) {
-      if (!cand_ok[w]) { continue; }
-      const uint32_t slot = n_kept;
-      if (slot >= num_links) { break; }
-      if (warp > w && cand_ok[warp]) {
-        const bool rejected =
-          warp_distance<InnerProduct>(my_vec, cand_vec + w * dim, dim, lane) < cand_dist[warp];
-        if (rejected && lane == 0) { cand_ok[warp] = 0; }
-      }
-      if (threadIdx.x == 0) {
-        kept_id[slot]   = static_cast<uint32_t>(cand_id[w]);
-        kept_dist[slot] = cand_dist[w];
-      }
-      __syncthreads();
-      if (threadIdx.x == 0) { n_kept = slot + 1; }
-      __syncthreads();
+  uint32_t n_kept = 0;
+  for (uint32_t i = 0; i < num_candidates && n_kept < num_links; i++) {
+    const int64_t c = row_candidates[i];
+    if (uint64_t(c) >= num_samples || uint64_t(c) == q) { continue; }
+    const float d_qc = dist_to_q(i);
+
+    for (uint32_t j = lane; j < dim; j += raft::WarpSize) {
+      cand_ptr[j] = vectors[uint64_t(c) * dim + j];
     }
-    __syncthreads();
+    __syncwarp();
+
+    bool covered = false;
+    for (uint32_t t = 0; t < n_kept && !covered; t++) {
+      covered = warp_distance<InnerProduct>(
+                  cand_ptr, vectors + uint64_t(kept_cand_ptr[t]) * dim, dim, lane) < d_qc;
+    }
+    if (!covered) {
+      if (lane == 0) {
+        kept_cand_ptr[n_kept] = static_cast<uint32_t>(c);
+        kept_dist_ptr[n_kept] = d_qc;
+      }
+      n_kept++;
+    }
+    __syncwarp();
   }
 
-  if (warp == 0) {
-    const uint32_t own = labels[q];
-    bool foreign       = false;
-    for (uint32_t t = lane; t < n_kept; t += raft::WarpSize) {
-      foreign |= labels[kept_id[t]] != own;
-    }
-    if (!__any_sync(0xffffffffu, foreign)) {
-      for (uint32_t base = 0; base < num_candidates; base += raft::WarpSize) {
-        const uint32_t idx = base + lane;
-        const int64_t c    = idx < num_candidates ? row_candidates[idx] : int64_t{-1};
-        const unsigned hit =
-          __ballot_sync(0xffffffffu, uint64_t(c) < num_samples && labels[c] != own);
-        if (hit == 0) { continue; }
-        const int64_t f = __shfl_sync(0xffffffffu, c, __ffs(hit) - 1);
-        const float d = warp_distance<InnerProduct>(vectors + uint64_t(f) * dim, q_vec, dim, lane);
-        if (lane == 0) {
-          const uint32_t slot = min(n_kept, num_links - 1);
-          kept_id[slot]       = static_cast<uint32_t>(f);
-          kept_dist[slot]     = d;
-          n_kept              = slot + 1;
-        }
-        break;
+  // If no link leaves q's component, the nearest foreign candidate takes the last slot.
+  const uint32_t own_component = labels[q];
+  bool has_foreign_link        = false;
+  for (uint32_t t = lane; t < n_kept; t += raft::WarpSize) {
+    has_foreign_link |= labels[kept_cand_ptr[t]] != own_component;
+  }
+  if (!__any_sync(0xffffffffu, has_foreign_link)) {
+    for (uint32_t i = 0; i < num_candidates; i += raft::WarpSize) {
+      const uint32_t idx = i + lane;
+      const int64_t c    = idx < num_candidates ? row_candidates[idx] : int64_t{-1};
+      const unsigned foreign_lanes_bitmask =
+        __ballot_sync(0xffffffffu, uint64_t(c) < num_samples && labels[c] != own_component);
+      if (foreign_lanes_bitmask == 0) { continue; }
+      const uint32_t bridge_idx  = i + __ffs(foreign_lanes_bitmask) - 1;
+      const uint32_t bridge_slot = min(n_kept, num_links - 1);
+      if (lane == 0) {
+        kept_cand_ptr[bridge_slot] = static_cast<uint32_t>(row_candidates[bridge_idx]);
+        kept_dist_ptr[bridge_slot] = dist_to_q(bridge_idx);
       }
+      n_kept = bridge_slot + 1;
+      break;
     }
   }
-  __syncthreads();
+  __syncwarp();
 
-  const uint32_t total = n_kept;
-  for (uint32_t t = threadIdx.x; t < num_links; t += blockDim.x) {
-    links[q * num_links + t]      = t < total ? kept_id[t] : kNoLink;
-    link_dists[q * num_links + t] = t < total ? kept_dist[t] : INFINITY;
+  for (uint32_t t = lane; t < num_links; t += raft::WarpSize) {
+    links[q * num_links + t]      = t < n_kept ? kept_cand_ptr[t] : kNoLink;
+    link_dists[q * num_links + t] = t < n_kept ? kept_dist_ptr[t] : INFINITY;
   }
 }
 
@@ -484,10 +455,18 @@ void label_components(raft::resources const& res,
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
-/** Component sizes in ascending order; `sizes` gets the size of each root's component. */
+/** The weakly connected components of a graph. */
+struct component_stats {
+  uint64_t count   = 0;
+  uint32_t largest = 0;
+  uint32_t median  = 0;
+  std::vector<uint32_t> sizes;  // component sizes
+};
+
+/** Counts the components and their sizes; `sizes` gets the size of each root's component. */
 auto component_sizes(raft::resources const& res,
                      raft::device_vector_view<uint32_t, int64_t> labels,
-                     raft::device_vector_view<uint32_t, int64_t> sizes) -> std::vector<uint32_t>
+                     raft::device_vector_view<uint32_t, int64_t> sizes) -> component_stats
 {
   const uint64_t n = labels.extent(0);
   auto stream      = raft::resource::get_cuda_stream(res);
@@ -500,14 +479,25 @@ auto component_sizes(raft::resources const& res,
   kern_component_stats<uint32_t>
     <<<num_blocks, num_threads, 0, stream.get()>>>(labels, sizes, d_stats.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  const uint32_t* first = sizes.data_handle();
-  const uint64_t count  = thrust::count_if(policy, first, first + n, is_nonzero{});
-  auto d_out            = raft::make_device_vector<uint32_t, int64_t>(res, count);
-  thrust::copy_if(policy, first, first + n, d_out.data_handle(), is_nonzero{});
-  thrust::sort(policy, d_out.data_handle(), d_out.data_handle() + count);
-  std::vector<uint32_t> out(count);
-  raft::copy(out.data(), d_out.data_handle(), count, stream);
+
+  uint32_t stats[2];
+  raft::copy(stats, d_stats.data_handle(), 2, stream);
   raft::resource::sync_stream(res);
+  component_stats out{.count = stats[0], .largest = stats[1]};
+  if (out.count <= 1) { return out; }
+
+  // Copy all component sizes (unsorted) to the host
+  const uint32_t* first = sizes.data_handle();
+  auto d_nonzero_sizes  = raft::make_device_vector<uint32_t, int64_t>(res, out.count);
+  thrust::copy_if(policy, first, first + n, d_nonzero_sizes.data_handle(), is_nonzero{});
+  out.sizes.resize(out.count);
+  raft::copy(out.sizes.data(), d_nonzero_sizes.data_handle(), out.count, stream);
+  raft::resource::sync_stream(res);
+
+  // Calculate median of component sizes on the host (without sorting)
+  auto mid = out.sizes.begin() + out.sizes.size() / 2;
+  std::nth_element(out.sizes.begin(), mid, out.sizes.end());
+  out.median = *mid;
   return out;
 }
 
@@ -524,9 +514,9 @@ auto expected_samples(uint64_t ratio, uint64_t size, uint64_t cap) -> uint64_t
 }
 
 /** Candidates per sample node: enough to reach beyond the query's own component. */
-auto candidate_count(std::vector<uint32_t> const& sizes, uint64_t ratio, uint64_t cap) -> uint64_t
+auto candidate_count(uint64_t median_size, uint64_t ratio, uint64_t cap) -> uint64_t
 {
-  const uint64_t median = expected_samples(ratio, sizes[sizes.size() / 2], cap);
+  const uint64_t median = expected_samples(ratio, median_size, cap);
   return std::clamp<uint64_t>(
     raft::round_up_safe<uint64_t>(kCandidateCoverage * median, 32), kMinCandidates, kMaxCandidates);
 }
@@ -535,12 +525,12 @@ auto candidate_count(std::vector<uint32_t> const& sizes, uint64_t ratio, uint64_
  * Picks the sampling ratio and the number of candidates per node for one bridging pass.
  * The ratio doubles until the expected sample is at most kMaxSample.
  */
-auto plan_sample(std::vector<uint32_t> const& sizes, uint64_t ratio) -> sample_plan
+auto plan_sample(component_stats const& components, uint64_t ratio) -> sample_plan
 {
   const uint64_t cap = kMaxCandidates / kCandidateCoverage;
   auto total_samples = [&](uint64_t r) {
     uint64_t total = 0;
-    for (auto size : sizes) {
+    for (auto size : components.sizes) {
       total += expected_samples(r, size, cap);
     }
     return total;
@@ -549,11 +539,11 @@ auto plan_sample(std::vector<uint32_t> const& sizes, uint64_t ratio) -> sample_p
   sample_plan plan;
   plan.ratio        = ratio;
   plan.num_expected = total_samples(plan.ratio);
-  while (plan.num_expected > kMaxSample && plan.ratio < sizes.back()) {
+  while (plan.num_expected > kMaxSample && plan.ratio < components.largest) {
     plan.ratio *= 2;
     plan.num_expected = total_samples(plan.ratio);
   }
-  plan.num_candidates = candidate_count(sizes, plan.ratio, cap);
+  plan.num_candidates = candidate_count(components.median, plan.ratio, cap);
   return plan;
 }
 
@@ -660,8 +650,8 @@ auto select_links(raft::resources const& res,
   const uint64_t num_samples = sample.h_ids.size();
   const uint32_t dim         = in.dim;
   auto stream                = raft::resource::get_cuda_stream(res);
-  sample_links out{raft::make_device_matrix<uint32_t, int64_t>(res, num_samples, num_links),
-                   raft::make_device_matrix<float, int64_t>(res, num_samples, num_links)};
+  sample_links out{.ids = raft::make_device_matrix<uint32_t, int64_t>(res, num_samples, num_links),
+                   .dists = raft::make_device_matrix<float, int64_t>(res, num_samples, num_links)};
 
   auto prune_kernel = in.ip ? &kern_prune<true> : &kern_prune<false>;
   RAFT_CUDA_TRY(cudaFuncSetAttribute(
@@ -688,19 +678,20 @@ auto select_links(raft::resources const& res,
       d_cand_dists.data_handle(), rows, num_candidates);
     cuvs::neighbors::brute_force::search(
       res, cuvs::neighbors::brute_force::search_params{}, bf_index, queries, ids, dists);
-    prune_kernel<<<static_cast<uint32_t>(rows),
-                   kPruneWarps * raft::WarpSize,
-                   prune_smem,
-                   stream.get()>>>(d_sample_vectors.data_handle(),
-                                   dim,
-                                   num_samples,
-                                   sample.labels.data_handle(),
-                                   d_cand_ids.data_handle(),
-                                   static_cast<uint32_t>(num_candidates),
-                                   lo,
-                                   num_links,
-                                   out.ids.data_handle(),
-                                   out.dists.data_handle());
+    const uint32_t num_blocks = raft::ceildiv<uint64_t>(rows, kPruneWarps);
+    prune_kernel<<<num_blocks, kPruneWarps * raft::WarpSize, prune_smem, stream.get()>>>(
+      d_sample_vectors.data_handle(),
+      dim,
+      num_samples,
+      sample.labels.data_handle(),
+      d_cand_ids.data_handle(),
+      d_cand_dists.data_handle(),
+      static_cast<uint32_t>(num_candidates),
+      lo,
+      rows,
+      num_links,
+      out.ids.data_handle(),
+      out.dists.data_handle());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
   return out;
@@ -884,36 +875,37 @@ void bridge_graph(
   const uint32_t num_links =
     std::clamp<uint32_t>(degree / helpers::kBridgeDegreePerLink, 1, kMaxLinks);
   const bridge_input<T> in{dataset, dataset_on_device, dim, ip, cosine};
-  std::vector<uint32_t> sizes;
+  component_stats components;
   try {
     auto d_labels    = raft::make_device_vector<uint32_t, int64_t>(res, n);
     auto d_in_degree = raft::make_device_vector<uint32_t, int64_t>(res, n);
     auto d_sizes     = raft::make_device_vector<uint32_t, int64_t>(res, n);
     auto relabel     = [&]() {
       label_components(res, graph.data_handle(), n, degree, d_labels.view(), d_in_degree.view());
-      sizes = component_sizes(res, d_labels.view(), d_sizes.view());
+      components = component_sizes(res, d_labels.view(), d_sizes.view());
     };
     relabel();
-    if (sizes.size() <= 1) { return; }
+    if (components.count <= 1) { return; }
 
     int device     = 0;
     int smem_optin = 0;
     RAFT_CUDA_TRY(cudaGetDevice(&device));
     RAFT_CUDA_TRY(
       cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    const size_t prune_smem   = size_t(1 + kPruneWarps) * dim * sizeof(float);
+    const size_t prune_smem   = size_t(kPruneWarps) * dim * sizeof(float);
+    const size_t prune_static = kPruneWarps * kMaxLinks * (sizeof(uint32_t) + sizeof(float));
     const size_t project_smem = kProjectWarps * project_smem_per_warp(degree);
-    if (prune_smem + 4096 > size_t(smem_optin) || project_smem > size_t(smem_optin)) {
+    if (prune_smem + prune_static > size_t(smem_optin) || project_smem > size_t(smem_optin)) {
       RAFT_LOG_WARN("CAGRA graph bridging does not support dim %u with degree %lu", dim, degree);
       return;
     }
 
-    for (int pass = 0; pass < kMaxPasses && sizes.size() > 1; pass++) {
+    for (int pass = 0; pass < kMaxPasses && components.count > 1; pass++) {
       raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pass_scope(
         "cagra::graph::bridge_components/pass(%d)", pass + 1);
       const auto start        = std::chrono::steady_clock::now();
-      const uint64_t prev_wcc = sizes.size();
-      const auto plan         = plan_sample(sizes, num_links);
+      const uint64_t prev_wcc = components.count;
+      const auto plan         = plan_sample(components, num_links);
       if (plan.num_expected > kMaxSample) { break; }
       auto sample                = draw_sample(res,
                                 d_labels.view(),
@@ -939,7 +931,7 @@ void bridge_graph(
         "%.0f ms",
         pass + 1,
         prev_wcc,
-        sizes.size(),
+        components.count,
         num_samples,
         n,
         num_candidates - 1,
@@ -947,18 +939,18 @@ void bridge_graph(
         counts.edges_replaced,
         counts.rows_changed,
         ms);
-      if (sizes.size() >= prev_wcc) { break; }
+      if (components.count >= prev_wcc) { break; }
     }
   } catch (std::bad_alloc const& e) {
     RAFT_LOG_WARN("CAGRA graph bridging stopped early, out of memory: %s", e.what());
   }
 
-  if (sizes.size() > 1) {
+  if (components.count > 1) {
     RAFT_LOG_WARN(
       "CAGRA graph still has %lu weakly connected components after bridging, the largest has %u "
       "of %lu nodes",
-      sizes.size(),
-      sizes.back(),
+      components.count,
+      components.largest,
       n);
   }
 }

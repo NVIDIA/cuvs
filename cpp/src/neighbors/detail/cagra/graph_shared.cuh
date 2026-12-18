@@ -79,6 +79,7 @@ CUVS_EXPORT void optimize_device_graph(
   raft::resources const& res,
   raft::device_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
   raft::device_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
-  bool guarantee_connectivity);
+  bool guarantee_connectivity,
+  uint64_t* num_components = nullptr);
 
 }  // namespace cuvs::neighbors::cagra::detail::graph
