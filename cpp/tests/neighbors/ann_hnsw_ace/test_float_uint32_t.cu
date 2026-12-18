@@ -5,6 +5,15 @@
 
 #include "../ann_hnsw_ace.cuh"
 
+#include <hnswlib/hnswlib.h>
+
+#include <filesystem>
+#include <ios>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
 namespace cuvs::neighbors::hnsw {
 
 TEST(CagraAceWorkspace, FailurePreservesCallerDirectory)
@@ -25,6 +34,76 @@ TEST(FileIo, ExclusiveNumpyCreateFailureRemovesPartialFile)
 TEST(HnswAceWorkspace, ExistingIndexIsNotTruncated)
 {
   test_hnsw_ace_build_does_not_truncate_existing_index<float>();
+}
+
+TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
+{
+  raft::resources res;
+  test_detail::ace_workspace_directory workspace;
+  auto dataset = test_detail::make_workspace_test_dataset<float>();
+  for (size_t i = 0; i < dataset.size(); ++i) {
+    dataset.data_handle()[i] = static_cast<float>(i % 251);
+  }
+  index_params params;
+  params.M = 8;
+  graph_build_params::ace_params ace;
+  ace.use_disk              = true;
+  ace.build_dir             = workspace.path().string();
+  params.graph_build_params = ace;
+  auto index                = hnsw::build(res, params, raft::make_const_mdspan(dataset.view()));
+  const auto original       = index->file_path();
+  ASSERT_FALSE(original.empty());
+  const auto saved = (workspace.path() / "extended.bin").string();
+
+  auto added = raft::make_host_matrix<float, int64_t>(1, dataset.extent(1));
+  std::fill_n(added.data_handle(), added.size(), -1.0f);
+  auto empty =
+    raft::make_host_matrix_view<const float, int64_t>(added.data_handle(), 0, dataset.extent(1));
+  hnsw::extend(res, extend_params{1}, empty, *index);
+  hnsw::serialize(res, saved, *index);
+  EXPECT_EQ(index->get_index(), nullptr);
+  EXPECT_EQ(std::filesystem::file_size(saved), std::filesystem::file_size(original));
+
+  hnsw::extend(res, extend_params{1}, raft::make_const_mdspan(added.view()), *index);
+  EXPECT_EQ(index->file_path(), original);
+
+  const auto missing = workspace.path() / "missing" / "index.bin";
+  EXPECT_THROW(hnsw::serialize(res, missing.string(), *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, "/dev/null", *index), raft::logic_error);
+
+  const auto hard_link = workspace.path() / "hard-link.bin";
+  const auto symlink   = workspace.path() / "symlink.bin";
+  std::filesystem::create_hard_link(original, hard_link);
+  std::filesystem::create_symlink(original, symlink);
+  EXPECT_THROW(hnsw::serialize(res, original, *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
+
+  // Saving a fresh index must not require room for a suffix on the requested filename.
+  const auto name_max = ::pathconf(workspace.path().c_str(), _PC_NAME_MAX);
+  ASSERT_GT(name_max, 0);
+  const auto fresh = workspace.path() / std::string(name_max, 'x');
+  hnsw::serialize(res, fresh.string(), *index);
+  using perms = std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(fresh).permissions() & (perms::group_all | perms::others_all),
+            perms::none);
+  // Overwriting an existing file must update the original inode.
+  const auto saved_link = workspace.path() / "saved-link.bin";
+  std::filesystem::create_hard_link(saved, saved_link);
+  hnsw::serialize(res, saved, *index);
+  EXPECT_TRUE(std::filesystem::equivalent(saved, saved_link));
+  EXPECT_EQ(std::filesystem::file_size(fresh), std::filesystem::file_size(saved));
+  hnswlib::L2Space<float, float> space(dataset.extent(1));
+  hnswlib::HierarchicalNSW<float> reloaded(&space, saved);
+  ASSERT_EQ(reloaded.getCurrentElementCount(), dataset.extent(0) + 1);
+  EXPECT_EQ(reloaded.getDataByLabel<float>(dataset.extent(0)),
+            std::vector<float>(dataset.extent(1), -1.0f));
+#ifdef __linux__
+  // Exercise the patched writer directly since disk-backed saves reject devices before writing.
+  EXPECT_THROW(reloaded.saveIndex("/dev/full"), std::ios_base::failure);
+#endif
+  hnswlib::HierarchicalNSW<float> unchanged(&space, original);
+  EXPECT_EQ(unchanged.getCurrentElementCount(), dataset.extent(0));
 }
 
 typedef AnnHnswAceTest<float, float, uint32_t> AnnHnswAceTest_float;
