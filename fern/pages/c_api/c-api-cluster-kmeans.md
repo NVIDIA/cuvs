@@ -148,6 +148,8 @@ Initial centroids are chosen with k-means++ algorithm. Empty clusters are reinit
 
 X may reside on either host (CPU) or device (GPU) memory. When X is on the host the data is buffered to the GPU in batches controlled by params-&gt;device_buffer_samples. Multiple batches use one input buffer by default. For transfer/compute overlap, call cuvsResourcesSetStreamPool(res, 1); this enables double-buffering. Without it the result is unchanged, but transfers and compute are serialized. Pinned host memory (for example, from cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered mmap-backed input degrades throughput rapidly.
 
+Supported X dtypes are float32, float64 and float16. float16 X must be on device; its centroids and sample_weight are float32 (centroid updates, norms and inertia are computed in FP32). float16 does not support ANN assignment.
+
 A memory pool is optional but recommended, especially for repeated fits:
 
 **Parameters**
@@ -181,6 +183,8 @@ DLManagedTensor* labels,
 bool normalize_weight,
 double* inertia);
 ```
+
+X may be float32, float64 or float16 and must be on device. For float16 X, centroids and sample_weight are float32, as produced by cuvsKMeansFit.
 
 **Parameters**
 
