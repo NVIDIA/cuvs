@@ -6,6 +6,7 @@
 
 #include "external_format.hpp"
 
+#include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/util/file_io.hpp>
 
 #include <hnswlib/hnswalg.h>
@@ -19,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace cuvs::neighbors::hnsw::detail::external {
@@ -34,7 +36,7 @@ inline uint64_t splitmix64(uint64_t value)
   return value ^ (value >> 31);
 }
 
-inline uint32_t level_for_internal_id(uint32_t id, uint64_t seed, size_t M)
+inline uint32_t level_for_internal_id(hnswlib::tableint id, uint64_t seed, size_t M)
 {
   if (M < 2) { throw std::invalid_argument("HNSW M must be at least two"); }
   constexpr uint64_t mantissa_mask = (UINT64_C(1) << 53) - 1;
@@ -51,8 +53,8 @@ inline uint32_t level_for_internal_id(uint32_t id, uint64_t seed, size_t M)
 }
 
 struct hierarchy_summary {
-  uint32_t max_level   = 0;
-  uint32_t entry_point = 0;
+  uint32_t max_level            = 0;
+  hnswlib::tableint entry_point = 0;
   std::vector<uint64_t> active_by_level;
   uint64_t total_active_occurrences = 0;
 };
@@ -61,16 +63,16 @@ inline hierarchy_summary summarize_hierarchy(uint64_t rows,
                                              size_t M,
                                              uint64_t seed = hnsw_level_seed)
 {
-  if (rows == 0 || rows > std::numeric_limits<uint32_t>::max()) {
+  if (rows == 0 || rows > std::numeric_limits<hnswlib::tableint>::max()) {
     throw std::invalid_argument("invalid row count for HNSW hierarchy");
   }
   hierarchy_summary summary;
   for (uint64_t row = 0; row < rows; ++row) {
-    auto level = level_for_internal_id(static_cast<uint32_t>(row), seed, M);
+    auto level = level_for_internal_id(static_cast<hnswlib::tableint>(row), seed, M);
     if (level > summary.max_level ||
-        (level == summary.max_level && static_cast<uint32_t>(row) > summary.entry_point)) {
+        (level == summary.max_level && static_cast<hnswlib::tableint>(row) > summary.entry_point)) {
       summary.max_level   = level;
-      summary.entry_point = static_cast<uint32_t>(row);
+      summary.entry_point = static_cast<hnswlib::tableint>(row);
     }
     if (summary.active_by_level.size() < level) { summary.active_by_level.resize(level, 0); }
     for (uint32_t current = 0; current < level; ++current) {
@@ -82,22 +84,22 @@ inline hierarchy_summary summarize_hierarchy(uint64_t rows,
 }
 
 struct hnsw_serialize_layout {
-  size_t offset_level0         = 0;
-  size_t rows                  = 0;
-  size_t size_data_per_element = 0;
-  size_t label_offset          = 0;
-  size_t offset_data           = 0;
-  int max_level                = 0;
-  uint32_t entry_point         = 0;
-  size_t maxM                  = 0;
-  size_t maxM0                 = 0;
-  size_t M                     = 0;
-  double mult                  = 0;
-  size_t ef_construction       = 0;
-  size_t dimension             = 0;
-  size_t element_size          = 0;
-  size_t graph_degree          = 0;
-  size_t upper_block_size      = 0;
+  size_t offset_level0          = 0;
+  size_t rows                   = 0;
+  size_t size_data_per_element  = 0;
+  size_t label_offset           = 0;
+  size_t offset_data            = 0;
+  int max_level                 = 0;
+  hnswlib::tableint entry_point = 0;
+  size_t maxM                   = 0;
+  size_t maxM0                  = 0;
+  size_t M                      = 0;
+  double mult                   = 0;
+  size_t ef_construction        = 0;
+  size_t dimension              = 0;
+  size_t element_size           = 0;
+  size_t graph_degree           = 0;
+  size_t upper_block_size       = 0;
 
   [[nodiscard]] uint64_t base_section_size() const
   {
@@ -153,21 +155,23 @@ hnsw_serialize_layout make_hnsw_serialize_layout(hnswlib::SpaceInterface<DistT>*
                                                  bool hierarchy,
                                                  const hierarchy_summary& summary)
 {
-  if (rows == 0 || rows > std::numeric_limits<uint32_t>::max()) {
+  if (rows == 0 || rows > std::numeric_limits<hnswlib::tableint>::max()) {
     throw std::invalid_argument("invalid HNSW row count");
   }
   auto algorithm = std::make_unique<hnswlib::HierarchicalNSW<DistT>>(
     space, 1, (graph_degree + 1) / 2, ef_construction);
   auto layout = hnsw_serialize_layout_from_algorithm<T>(*algorithm, rows, dimension, graph_degree);
   layout.max_level   = hierarchy ? static_cast<int>(summary.max_level) : 1;
-  layout.entry_point = hierarchy ? summary.entry_point : static_cast<uint32_t>(rows / 2);
+  layout.entry_point = hierarchy ? summary.entry_point : static_cast<hnswlib::tableint>(rows / 2);
 
-  const size_t expected_base =
-    sizeof(uint32_t) + layout.maxM0 * sizeof(uint32_t) + dimension * sizeof(T) + sizeof(size_t);
+  const size_t expected_base = sizeof(hnswlib::linklistsizeint) +
+                               layout.maxM0 * sizeof(hnswlib::tableint) + dimension * sizeof(T) +
+                               sizeof(hnswlib::labeltype);
   RAFT_EXPECTS(layout.size_data_per_element == expected_base, "Unexpected hnswlib base row layout");
   RAFT_EXPECTS(layout.maxM0 >= graph_degree && layout.maxM0 - graph_degree <= 1,
                "Unexpected hnswlib base degree");
-  RAFT_EXPECTS(layout.upper_block_size == sizeof(uint32_t) + layout.M * sizeof(uint32_t),
+  RAFT_EXPECTS(layout.upper_block_size ==
+                 sizeof(hnswlib::linklistsizeint) + layout.M * sizeof(hnswlib::tableint),
                "Unexpected hnswlib upper row layout");
   return layout;
 }
@@ -263,27 +267,38 @@ inline void write_hnsw_header(sequential_file_writer& writer, const hnsw_seriali
                static_cast<size_t>(writer.position()));
 }
 
-template <typename T, typename Writer>
-void write_hnsw_base_row(Writer& writer,
-                         const hnsw_serialize_layout& layout,
-                         const uint32_t* neighbors,
-                         const T* vector,
-                         uint32_t external_label)
+template <typename Writer, typename IdxT>
+void write_hnsw_links(Writer& writer,
+                      const IdxT* neighbors,
+                      hnswlib::linklistsizeint count,
+                      size_t stored_degree,
+                      size_t capacity)
 {
-  // Variable-degree graphs pad unused slots with CAGRA's uint32_t invalid-neighbor sentinel.
-  uint32_t count = 0;
-  while (count < layout.graph_degree && neighbors[count] != std::numeric_limits<uint32_t>::max()) {
-    ++count;
-  }
+  static_assert(std::is_same_v<IdxT, hnswlib::tableint>,
+                "CAGRA neighbor IDs must match hnswlib's internal index type");
   writer.write(reinterpret_cast<const char*>(&count), sizeof(count));
-  writer.write(reinterpret_cast<const char*>(neighbors), layout.graph_degree * sizeof(uint32_t));
-  uint32_t zero = 0;
-  for (size_t index = layout.graph_degree; index < layout.maxM0; ++index) {
+  writer.write(reinterpret_cast<const char*>(neighbors), stored_degree * sizeof(IdxT));
+  const IdxT zero = 0;
+  for (size_t index = stored_degree; index < capacity; ++index) {
     writer.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
   }
+}
+
+template <typename T, typename Writer, typename IdxT>
+void write_hnsw_base_row(Writer& writer,
+                         const hnsw_serialize_layout& layout,
+                         const IdxT* neighbors,
+                         const T* vector,
+                         hnswlib::labeltype external_label)
+{
+  // Preserve the graph's sentinel padding but count only valid neighbors.
+  hnswlib::linklistsizeint count = 0;
+  while (count < layout.graph_degree && neighbors[count] != cagra::kInvalidNeighbor<IdxT>) {
+    ++count;
+  }
+  write_hnsw_links(writer, neighbors, count, layout.graph_degree, layout.maxM0);
   writer.write(reinterpret_cast<const char*>(vector), layout.dimension * sizeof(T));
-  size_t label = external_label;
-  writer.write(reinterpret_cast<const char*>(&label), sizeof(label));
+  writer.write(reinterpret_cast<const char*>(&external_label), sizeof(external_label));
 }
 
 template <typename Writer>
@@ -299,19 +314,14 @@ void write_hnsw_upper_node_header(Writer& writer,
   writer.write(reinterpret_cast<const char*>(&link_list_size), sizeof(link_list_size));
 }
 
-template <typename Writer>
+template <typename Writer, typename IdxT>
 void write_hnsw_upper_block(Writer& writer,
                             const hnsw_serialize_layout& layout,
-                            const uint32_t* neighbors,
-                            uint32_t count)
+                            const IdxT* neighbors,
+                            hnswlib::linklistsizeint count)
 {
   RAFT_EXPECTS(count <= layout.M, "HNSW upper neighbor count exceeds M");
-  writer.write(reinterpret_cast<const char*>(&count), sizeof(count));
-  writer.write(reinterpret_cast<const char*>(neighbors), count * sizeof(uint32_t));
-  uint32_t zero = 0;
-  for (size_t index = count; index < layout.M; ++index) {
-    writer.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
-  }
+  write_hnsw_links(writer, neighbors, count, count, layout.M);
 }
 
 }  // namespace cuvs::neighbors::hnsw::detail::external

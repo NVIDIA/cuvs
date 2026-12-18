@@ -128,14 +128,15 @@ struct ace_external_plan {
   uint64_t stage_bytes                  = 0;
 };
 
+template <typename IdxT>
 inline uint64_t external_metadata_bytes(uint64_t partitions, uint64_t levels, uint64_t file_bytes)
 {
   const auto files = external_checked_mul(
     2, external_checked_add(partitions, levels, "stage and upper files"), "file count");
-  const auto owners = external_checked_mul(
-    partitions, sizeof(uint64_t) + sizeof(uint32_t), "owner counts and prefixes");
+  const auto owners =
+    external_checked_mul(partitions, sizeof(uint64_t) + sizeof(IdxT), "owner counts and prefixes");
   return external_checked_add(external_checked_mul(files, file_bytes, "stage file metadata"),
-                              external_checked_add(owners, sizeof(uint32_t), "prefix end"),
+                              external_checked_add(owners, sizeof(IdxT), "prefix end"),
                               "external metadata");
 }
 
@@ -147,12 +148,13 @@ inline uint64_t external_partition_host_bytes(const ace_external_plan& plan, uin
     "partition host peak");
 }
 
+template <typename IdxT>
 inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& in)
 {
   RAFT_EXPECTS(in.rows > 0 && in.dim > 0 && in.element_size > 0,
                "external HNSW plan requires a non-empty dataset");
-  RAFT_EXPECTS(in.rows <= std::numeric_limits<uint32_t>::max(),
-               "external HNSW build supports at most UINT32_MAX rows");
+  RAFT_EXPECTS(in.rows <= std::numeric_limits<IdxT>::max(),
+               "external HNSW row count exceeds the graph index range");
   RAFT_EXPECTS(in.requested_partitions <= in.rows,
                "ACE: number of partitions cannot exceed dataset size");
   RAFT_EXPECTS(in.dim <= std::numeric_limits<uint32_t>::max(),
@@ -174,11 +176,10 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
   constexpr uint64_t minimum_buffer    = uint64_t{64} << 10;
   const uint64_t minimum_output_buffer = std::max<uint64_t>(
     minimum_buffer,
-    external_checked_mul(in.graph_degree, sizeof(uint32_t), "minimum graph output buffer"));
+    external_checked_mul(in.graph_degree, sizeof(IdxT), "minimum graph output buffer"));
   const uint64_t two_output_buffers =
     external_checked_mul(2, minimum_output_buffer, "minimum output buffers");
-  const auto stage_record =
-    external_checked_add(vector_bytes, 2 * sizeof(uint32_t), "stage record");
+  const auto stage_record = external_checked_add(vector_bytes, 2 * sizeof(IdxT), "stage record");
   const auto minimum_preferred_buffer = std::max(minimum_buffer, stage_record);
   // level_for_internal_id samples 53 bits. Bound the writer count without scanning the dataset.
   uint64_t levels = 0;
@@ -188,7 +189,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     }
   }
   const auto link_record = external_checked_add(
-    sizeof(uint32_t), external_checked_mul(in.M, sizeof(uint32_t), "upper links"), "upper record");
+    sizeof(IdxT), external_checked_mul(in.M, sizeof(IdxT), "upper links"), "upper record");
   const auto minimum_writers = external_checked_mul(levels, 2 * 4096, "upper writer buffers");
   const auto minimum_readers =
     levels ? std::max(stage_record,
@@ -223,20 +224,20 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     sample_cap = std::min(sample_cap, device_budget / 4);
   }
   const uint64_t graph_row =
-    external_checked_mul(in.graph_degree, sizeof(uint32_t), "partition graph row");
-  out.host_reader_per_occurrence = external_checked_add(
-    vector_bytes,
-    external_checked_mul(2, sizeof(uint32_t), "reader mapping and core label row"),
-    "host bytes per prefetched partition occurrence");
+    external_checked_mul(in.graph_degree, sizeof(IdxT), "partition graph row");
+  out.host_reader_per_occurrence =
+    external_checked_add(vector_bytes,
+                         external_checked_mul(2, sizeof(IdxT), "reader mapping and core label row"),
+                         "host bytes per prefetched partition occurrence");
   const auto host_row = external_checked_add(
     out.host_reader_per_occurrence,
     external_checked_add(graph_row, in.hierarchy ? sizeof(uint8_t) : 0, "graph and level"),
     "resident partition row");
   const auto device_row = external_checked_add(
-    external_checked_add(vector_bytes, sizeof(uint32_t), "device vectors and mapping"),
+    external_checked_add(vector_bytes, sizeof(IdxT), "device vectors and mapping"),
     external_checked_mul(
       external_checked_add(in.intermediate_degree, in.graph_degree, "combined graph degree"),
-      sizeof(uint32_t),
+      sizeof(IdxT),
       "device graph rows"),
     "device partition row");
 
@@ -248,7 +249,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
                "promoted row")
            : 0;
   auto update_peaks = [&] {
-    out.metadata_bytes = external_metadata_bytes(out.partitions, levels, in.stage_file_bytes);
+    out.metadata_bytes = external_metadata_bytes<IdxT>(out.partitions, levels, in.stage_file_bytes);
     if (levels) {
       out.metadata_bytes = external_checked_add(
         out.metadata_bytes, std::max(stage_record, link_record), "upper record scratch");
@@ -271,7 +272,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     // graph, batch and debug arrays, plus the optional quadratic MST scratch.
     auto graph_bytes = external_checked_mul(
       out.max_occurrences,
-      external_checked_mul(in.intermediate_degree, sizeof(uint32_t), "optimizer row"),
+      external_checked_mul(in.intermediate_degree, sizeof(IdxT), "optimizer row"),
       "optimizer graph");
     auto mst   = in.guarantee_connectivity
                    ? external_checked_mul(in.graph_degree, graph_row, "MST scratch")
@@ -283,7 +284,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
       cagra::helpers::optimize_workspace_size(out.max_occurrences,
                                               in.graph_degree,
                                               in.intermediate_degree,
-                                              sizeof(uint32_t),
+                                              sizeof(IdxT),
                                               in.guarantee_connectivity);
     RAFT_EXPECTS(host >= host_fixed && device >= device_fixed,
                  "invalid optimizer workspace estimate");

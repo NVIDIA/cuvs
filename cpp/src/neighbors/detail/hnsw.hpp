@@ -1320,8 +1320,6 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
 
       const IdxT* graph_row = &graph_buffer(batch_idx, 0);
       const T* data_row     = &dataset_buffer(batch_idx, 0);
-      static_assert(std::is_same_v<IdxT, uint32_t>,
-                    "hnswlib serialization requires uint32_t neighbor IDs");
       external::write_hnsw_base_row<T>(
         os, serialize_layout, graph_row, data_row, label_buffer(batch_idx));
 
@@ -1384,7 +1382,7 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   bytes_written = 0;
   start_clock   = std::chrono::system_clock::now();
 
-  std::vector<uint32_t> converted_neighbors(appr_algo->M_);
+  std::vector<IdxT> converted_neighbors(appr_algo->M_);
   for (int64_t i = 0; i < n_rows; i++) {
     size_t cur_level = create_hierarchy ? levels(i) : 0;
     external::write_hnsw_upper_node_header(os, serialize_layout, cur_level);
@@ -2775,7 +2773,7 @@ void deserialize(raft::resources const& res,
 }
 
 // Both explicit ACE and the fallback from ordinary CAGRA can still fit in memory.
-template <typename T>
+template <typename T, typename IdxT>
 std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
   raft::resources const& res,
   const index_params& params,
@@ -2792,18 +2790,18 @@ std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
 
   const auto partitions = cagra::detail::ace_initial_partition_count(ace.npartitions, rows);
   cagra::detail::ace_memory_requirements memory{};
-  if (!cagra::detail::ace_check_use_disk_mode<T, uint32_t>(res,
-                                                           ace.use_disk,
-                                                           ace.build_dir,
-                                                           rows,
-                                                           dim,
-                                                           partitions,
-                                                           cagra_params.intermediate_graph_degree,
-                                                           cagra_params.graph_degree,
-                                                           ace.max_host_memory_gb,
-                                                           ace.max_gpu_memory_gb,
-                                                           cagra_params.guarantee_connectivity,
-                                                           memory)) {
+  if (!cagra::detail::ace_check_use_disk_mode<T, IdxT>(res,
+                                                       ace.use_disk,
+                                                       ace.build_dir,
+                                                       rows,
+                                                       dim,
+                                                       partitions,
+                                                       cagra_params.intermediate_graph_degree,
+                                                       cagra_params.graph_degree,
+                                                       ace.max_host_memory_gb,
+                                                       ace.max_gpu_memory_gb,
+                                                       cagra_params.guarantee_connectivity,
+                                                       memory)) {
     // During conversion both the CAGRA graph and the HNSW index must fit.
     const auto required = estimate_hnsw_host_memory<T>(rows,
                                                        dim,
@@ -2820,7 +2818,7 @@ std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
   RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
                "Disk ACE HNSW construction does not support a CPU hierarchy");
   cagra::detail::ace_external_plan_input input;
-  input.stage_file_bytes       = external::stage_file_bytes<T>(ace.build_dir.size());
+  input.stage_file_bytes       = external::stage_file_bytes<T, IdxT>(ace.build_dir.size());
   input.rows                   = rows;
   input.dim                    = dim;
   input.element_size           = sizeof(T);
@@ -2832,7 +2830,7 @@ std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
   input.available_device_bytes = memory.available_gpu_memory;
   input.guarantee_connectivity = cagra_params.guarantee_connectivity;
   input.hierarchy              = params.hierarchy == HnswHierarchy::GPU;
-  return cagra::detail::make_ace_external_plan(input);
+  return cagra::detail::make_ace_external_plan<IdxT>(input);
 }
 
 /**
@@ -2891,9 +2889,12 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
     }
   }
   if (use_ace) {
+    using CagraIndexT   = decltype(cagra::build(
+      res, cagra_params, cuvs::neighbors::make_host_standard_dataset_view(dataset)));
+    using IdxT          = typename CagraIndexT::index_type;
     auto ace            = configured_ace ? *configured_ace : graph_build_params::ace_params{};
     ace.ef_construction = params.ef_construction;
-    if (auto plan = plan_external_hnsw<T>(
+    if (auto plan = plan_external_hnsw<T, IdxT>(
           res, params, cagra_params, ace, dataset.extent(0), dataset.extent(1))) {
       RAFT_LOG_INFO(
         "hnsw::build - using ACE partitioned HNSW build with %zu partitions, planned host/device "
@@ -2904,7 +2905,8 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
       if (!configured_ace) {
         ace.build_dir = external::create_automatic_build_directory(ace.build_dir);
       }
-      return external::build_external<T>(res, params, dataset, *plan, ace.build_dir, cagra_params);
+      return external::build_external<T, IdxT>(
+        res, params, dataset, *plan, ace.build_dir, cagra_params);
     }
     cagra_params.graph_build_params = std::move(ace);
   }

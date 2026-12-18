@@ -32,6 +32,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -74,7 +75,7 @@ TEST(HnswExternalPlan, BigannStageSize)
   input.available_device_bytes = uint64_t{2} << 40;
   input.hierarchy              = true;
 
-  auto plan = cagra::detail::make_ace_external_plan(input);
+  auto plan = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_EQ(plan.stage_bytes, 272'000'000'000ULL);
 }
 
@@ -105,7 +106,7 @@ TEST(HnswExternalRouting, AceFallbackCanStayInMemory)
   graph_build_params::ace_params ace;
   ace.max_host_memory_gb = 0.5;
   auto plan              = [&](int64_t rows) {
-    return plan_external_hnsw<float>(res, params, cagra_params, ace, rows, 128);
+    return plan_external_hnsw<float, uint32_t>(res, params, cagra_params, ace, rows, 128);
   };
 
   // Falling back to ACE does not require the disk-only writer or exclude CPU hierarchies.
@@ -130,7 +131,7 @@ TEST(HnswExternalPlan, OverflowAndHardCap)
   input.intermediate_degree    = 96;
   input.available_host_bytes   = uint64_t{1} << 30;
   input.available_device_bytes = uint64_t{1} << 30;
-  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan<uint32_t>(input), raft::logic_error);
 
   EXPECT_THROW(cagra::detail::external_checked_mul(
                  std::numeric_limits<uint64_t>::max(), uint64_t{2}, "test overflow"),
@@ -140,7 +141,7 @@ TEST(HnswExternalPlan, OverflowAndHardCap)
   input.dim                    = 128;
   input.available_host_bytes   = 1;
   input.available_device_bytes = 1;
-  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan<uint32_t>(input), raft::logic_error);
 }
 
 TEST(HnswExternalPlan, PartitionsIncreaseMonotonically)
@@ -154,10 +155,10 @@ TEST(HnswExternalPlan, PartitionsIncreaseMonotonically)
   input.intermediate_degree    = 72;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{8} << 30;
-  auto roomy                   = cagra::detail::make_ace_external_plan(input);
+  auto roomy                   = cagra::detail::make_ace_external_plan<uint32_t>(input);
   input.available_host_bytes   = uint64_t{2} << 30;
   input.available_device_bytes = uint64_t{2} << 30;
-  auto tight                   = cagra::detail::make_ace_external_plan(input);
+  auto tight                   = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_GE(tight.partitions, roomy.partitions);
   EXPECT_EQ(roomy.queue_depth, 2);
   EXPECT_LE(tight.queue_depth, roomy.queue_depth);
@@ -167,14 +168,14 @@ TEST(HnswExternalPlan, PartitionsIncreaseMonotonically)
   input.requested_partitions   = input.rows;
   input.available_host_bytes   = uint64_t{64} << 30;
   input.available_device_bytes = uint64_t{64} << 30;
-  auto clamped                 = cagra::detail::make_ace_external_plan(input);
+  auto clamped                 = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_LE(clamped.partitions,
             cagra::detail::external_maximum_partitions(input.rows, input.intermediate_degree));
   EXPECT_GT(cagra::detail::external_div_rounding_up(2 * input.rows, clamped.partitions),
             input.intermediate_degree);
 
   input.requested_partitions = input.rows + 1;
-  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan<uint32_t>(input), raft::logic_error);
 }
 
 TEST(HnswExternalPlan, OutputBufferFitsRemainingDeviceMemory)
@@ -188,7 +189,7 @@ TEST(HnswExternalPlan, OutputBufferFitsRemainingDeviceMemory)
   input.intermediate_degree    = 72;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{432} << 20;
-  auto plan                    = cagra::detail::make_ace_external_plan(input);
+  auto plan                    = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_LT(plan.hnsw_output_buffer_bytes, uint64_t{64} << 20);
   EXPECT_LE(plan.host_peak_bytes, plan.host_budget_bytes);
   EXPECT_LE(plan.device_peak_bytes, plan.device_budget_bytes);
@@ -208,6 +209,22 @@ cagra::detail::ace_external_plan_input workspace_input()
   return input;
 }
 
+TEST(HnswExternalPlan, UsesGraphIndexWidth)
+{
+  auto input                   = workspace_input();
+  input.available_device_bytes = uint64_t{8} << 30;
+  const auto plan              = cagra::detail::make_ace_external_plan<uint64_t>(input);
+  const auto record_bytes      = input.dim * input.element_size + 2 * sizeof(uint64_t);
+  EXPECT_EQ(plan.stage_bytes, 2 * input.rows * record_bytes);
+  EXPECT_EQ(plan.host_reader_per_occurrence, record_bytes);
+  const auto workspace = cagra::helpers::optimize_workspace_size(plan.max_occurrences,
+                                                                 input.graph_degree,
+                                                                 input.intermediate_degree,
+                                                                 sizeof(uint64_t),
+                                                                 input.guarantee_connectivity);
+  EXPECT_EQ(plan.device_fixed_bytes, std::get<3>(workspace));
+}
+
 TEST(HnswExternalPlan, RejectsOversizedStageMetadata)
 {
   auto input                   = workspace_input();
@@ -220,11 +237,12 @@ TEST(HnswExternalPlan, RejectsOversizedStageMetadata)
   input.requested_partitions   = 20'000;
   input.available_host_bytes   = uint64_t{4} << 20;
   input.available_device_bytes = uint64_t{8} << 30;
-  input.stage_file_bytes       = stage_file_bytes<int8_t>(32);
+  input.stage_file_bytes       = stage_file_bytes<int8_t, uint32_t>(32);
   ASSERT_GT(2 * input.requested_partitions * sizeof(stage_header), input.available_host_bytes);
-  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
-  EXPECT_THROW(cagra::detail::external_metadata_bytes(UINT64_MAX, 0, input.stage_file_bytes),
-               raft::logic_error);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan<uint32_t>(input), raft::logic_error);
+  EXPECT_THROW(
+    cagra::detail::external_metadata_bytes<uint32_t>(UINT64_MAX, 0, input.stage_file_bytes),
+    raft::logic_error);
 }
 
 TEST(HnswExternalPlan, BoundsLiveHierarchyBuffers)
@@ -234,13 +252,13 @@ TEST(HnswExternalPlan, BoundsLiveHierarchyBuffers)
   input.requested_partitions   = 4;
   input.available_host_bytes   = uint64_t{128} << 20;
   input.available_device_bytes = uint64_t{8} << 30;
-  input.stage_file_bytes       = stage_file_bytes<float>(32);
+  input.stage_file_bytes       = stage_file_bytes<float, uint32_t>(32);
   for (bool hierarchy : {false, true}) {
     input.hierarchy = hierarchy;
     auto summary    = hierarchy ? summarize_hierarchy(input.rows, input.M) : hierarchy_summary{};
     for (auto depth : {1u, 2u}) {
       input.requested_queue_depth = depth;
-      const auto plan             = cagra::detail::make_ace_external_plan(input);
+      const auto plan             = cagra::detail::make_ace_external_plan<uint32_t>(input);
       ASSERT_EQ(plan.queue_depth, depth);
       const auto capacity = level_writer_capacity(summary, plan);
       uint64_t writers    = 0;
@@ -276,16 +294,16 @@ TEST(HnswExternalPlan, RecomputesWorkspacePerCandidate)
 {
   auto input                 = workspace_input();
   input.requested_partitions = 128;
-  auto requested             = cagra::detail::make_ace_external_plan(input);
+  auto requested             = cagra::detail::make_ace_external_plan<uint32_t>(input);
   ASSERT_EQ(requested.partitions, 128);
   input.requested_partitions = 0;
-  auto automatic             = cagra::detail::make_ace_external_plan(input);
+  auto automatic             = cagra::detail::make_ace_external_plan<uint32_t>(input);
   ASSERT_EQ(automatic.partitions, requested.partitions);
   EXPECT_EQ(automatic.host_peak_bytes, requested.host_peak_bytes);
   EXPECT_EQ(automatic.device_peak_bytes, requested.device_peak_bytes);
   EXPECT_LE(automatic.device_peak_bytes, automatic.device_budget_bytes);
   input.available_device_bytes = uint64_t{1} << 20;
-  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan<uint32_t>(input), raft::logic_error);
 }
 
 TEST(HnswExternalPlan, WorkspaceBatchBoundary)
@@ -296,7 +314,7 @@ TEST(HnswExternalPlan, WorkspaceBatchBoundary)
     input.rows                   = rows;
     input.requested_partitions   = 2;
     input.guarantee_connectivity = rows % 2;
-    auto plan                    = cagra::detail::make_ace_external_plan(input);
+    auto plan                    = cagra::detail::make_ace_external_plan<uint32_t>(input);
     ASSERT_EQ(plan.max_occurrences, 3 * rows);
     auto [host, device, host_fixed, device_fixed] =
       cagra::helpers::optimize_workspace_size(plan.max_occurrences,
@@ -327,12 +345,12 @@ TEST(HnswExternalPlan, ReservesMinimumBuffersBeforeChoosingPartitions)
   input.intermediate_degree    = 72;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{8} << 30;
-  auto roomy                   = cagra::detail::make_ace_external_plan(input);
+  auto roomy                   = cagra::detail::make_ace_external_plan<uint32_t>(input);
   const uint64_t partition_bytes =
     roomy.max_occurrences * roomy.device_per_occurrence + roomy.device_fixed_bytes;
   // Leave less than the minimum graph chunk after two partitions' skew allowance.
   input.available_device_bytes = partition_bytes * 5 / 4;
-  auto tight                   = cagra::detail::make_ace_external_plan(input);
+  auto tight                   = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_GT(tight.partitions, roomy.partitions);
   EXPECT_LE(tight.device_peak_bytes, tight.device_budget_bytes);
 
@@ -340,7 +358,7 @@ TEST(HnswExternalPlan, ReservesMinimumBuffersBeforeChoosingPartitions)
   const uint64_t host_partition_bytes =
     roomy.max_occurrences * roomy.host_per_occurrence + roomy.host_fixed_bytes;
   input.available_host_bytes = host_partition_bytes * 5 / 4;
-  auto host_tight            = cagra::detail::make_ace_external_plan(input);
+  auto host_tight            = cagra::detail::make_ace_external_plan<uint32_t>(input);
   EXPECT_GT(host_tight.partitions, roomy.partitions);
   EXPECT_LE(host_tight.host_peak_bytes, host_tight.host_budget_bytes);
 }
@@ -431,7 +449,7 @@ TEST(HnswExternalStage, RoundRobinAssignmentsRemainBuffered)
   external_workspace workspace(directory.path(), 23);
   constexpr uint32_t partitions = 16;
   constexpr uint32_t dimension  = 4;
-  stage_buffer_pool<float> stages(
+  stage_buffer_pool<float, uint32_t> stages(
     workspace, dimension, partitions, uint64_t{64} << 10, uint64_t{64} << 10, 23);
   std::array<float, dimension> vector{};
   for (uint32_t row = 0; row < 100; ++row) {
@@ -449,7 +467,7 @@ TEST(HnswExternalStage, BufferedReaderReusesFileAcrossRefills)
   temporary_directory directory;
   external_workspace workspace(directory.path(), 29);
   constexpr uint32_t dimension = 4;
-  stage_buffer_pool<float> stages(
+  stage_buffer_pool<float, uint32_t> stages(
     workspace, dimension, 1, uint64_t{64} << 10, uint64_t{64} << 10, 29);
   std::array<float, dimension> vector{};
   for (uint32_t row = 0; row < 3; ++row) {
@@ -474,7 +492,7 @@ TEST(HnswExternalStage, BufferedReaderReusesFileAcrossRefills)
 struct trusted_stages {
   temporary_directory directory;
   external_workspace workspace{directory.path(), 31};
-  stage_buffer_pool<float> pool{workspace, 4, 2, 4096, 1024, 31};
+  stage_buffer_pool<float, uint32_t> pool{workspace, 4, 2, 4096, 1024, 31};
   std::vector<uint32_t> prefixes{0, 1, 2};
   uint64_t record_size = pool.record_size();
   uint64_t fingerprint = 31;
@@ -513,6 +531,26 @@ struct trusted_stages {
     EXPECT_FALSE(std::filesystem::exists(workspace.final_path()));
   }
 };
+
+TEST(HnswExternalStage, PreservesWideIdsBeforeSerialization)
+{
+  temporary_directory directory;
+  external_workspace workspace(directory.path(), 31);
+  stage_buffer_pool<float, uint64_t> stages(workspace, 1, 2, 4096, 1024, 31);
+  constexpr uint64_t id = uint64_t{1} << 32;
+  const float value     = 42;
+  stages.append_core(1, id, &value);
+  stages.append_spill(1, 0, id, &value);
+  stages.finalize();
+
+  // Simulate a large first partition without allocating its rows.
+  const std::vector<uint64_t> prefixes{0, id + 1, id + 2};
+  external_io_counters io;
+  auto resident = read_resident_partition<float>(
+    stages.core(1), stages.spill(1), 1, prefixes, stages.record_size(), 31, 1024, io);
+  EXPECT_EQ(resident.core_labels, (std::vector<uint64_t>{id}));
+  EXPECT_EQ(resident.local_to_global, (std::vector<uint64_t>{id + 1, id}));
+}
 
 TEST(HnswExternalStage, ReadsTrustedPartition)
 {
@@ -874,6 +912,23 @@ TEST(HnswExternalLayout, VariableDegreePreservesRowLayout)
     std::memcpy(&label, bytes.data() + bytes.size() - sizeof(label), sizeof(label));
     EXPECT_EQ(label, 42);
   }
+}
+
+TEST(HnswExternalLayout, UpperLinksUseHnswlibIdsAndZeroPadding)
+{
+  hnsw_serialize_layout layout;
+  layout.M = 3;
+  std::array<hnswlib::tableint, 2> neighbors{7, 9};
+  std::ostringstream writer;
+  write_hnsw_upper_block(writer, layout, neighbors.data(), neighbors.size());
+  const auto bytes = writer.str();
+  hnswlib::linklistsizeint count;
+  std::array<hnswlib::tableint, 3> links;
+  ASSERT_EQ(bytes.size(), sizeof(count) + sizeof(links));
+  std::memcpy(&count, bytes.data(), sizeof(count));
+  std::memcpy(links.data(), bytes.data() + sizeof(count), sizeof(links));
+  EXPECT_EQ(count, neighbors.size());
+  EXPECT_EQ(links, (std::array<hnswlib::tableint, 3>{7, 9, 0}));
 }
 
 TEST(HnswExternalLayout, WritesLoadableNoneHierarchy)

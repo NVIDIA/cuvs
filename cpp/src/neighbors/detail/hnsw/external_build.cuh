@@ -97,7 +97,7 @@ uint64_t external_parameter_fingerprint(uint64_t rows,
   return fnv1a64(fields.data(), sizeof(fields));
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 class stage_buffer_pool {
  public:
   struct file_state {
@@ -120,7 +120,7 @@ class stage_buffer_pool {
     : workspace_(workspace),
       dimension_(dimension),
       partitions_(partitions),
-      record_size_(checked_file_add(2 * sizeof(uint32_t),
+      record_size_(checked_file_add(2 * sizeof(IdxT),
                                     checked_file_mul(dimension, sizeof(T), "stage vector row"),
                                     "stage record")),
       growth_extent_bytes_(
@@ -153,14 +153,14 @@ class stage_buffer_pool {
     }
   }
 
-  void append_core(uint32_t partition, uint32_t original_label, const T* vector)
+  void append_core(uint32_t partition, IdxT original_label, const T* vector)
   {
     append(file_index(partition, false), original_label, 0, vector);
   }
 
   void append_spill(uint32_t partition,
                     uint32_t owner_partition,
-                    uint32_t owner_ordinal,
+                    IdxT owner_ordinal,
                     const T* vector)
   {
     append(file_index(partition, true), owner_partition, owner_ordinal, vector);
@@ -253,7 +253,7 @@ class stage_buffer_pool {
     resident_buffer_bytes_ += state.buffer.size();
   }
 
-  void append(size_t index, uint32_t first, uint32_t second, const T* vector)
+  void append(size_t index, IdxT first, IdxT second, const T* vector)
   {
     ensure_buffer(index);
     auto& state = files_[index];
@@ -262,7 +262,7 @@ class stage_buffer_pool {
     std::memcpy(destination, &first, sizeof(first));
     std::memcpy(destination + sizeof(first), &second, sizeof(second));
     std::memcpy(
-      destination + 2 * sizeof(uint32_t), vector, static_cast<size_t>(dimension_) * sizeof(T));
+      destination + 2 * sizeof(IdxT), vector, static_cast<size_t>(dimension_) * sizeof(T));
     state.used += static_cast<size_t>(record_size_);
     ++state.appended_records;
     state.access = ++clock_;
@@ -327,14 +327,14 @@ class stage_buffer_pool {
   uint64_t clock_                 = 0;
 };
 
-template <typename T>
+template <typename T, typename IdxT>
 uint64_t stage_file_bytes(uint64_t build_dir_length)
 {
   // Allow for private directories and filenames, both copies of the path, and
   // spare capacity when the workspace's vector of owned paths grows.
   const auto path_bytes = checked_file_add(build_dir_length, 256, "stage path");
   return checked_file_add(
-    sizeof(typename stage_buffer_pool<T>::file_state) + 2 * sizeof(std::filesystem::path),
+    sizeof(typename stage_buffer_pool<T, IdxT>::file_state) + 2 * sizeof(std::filesystem::path),
     checked_file_mul(4, path_bytes, "stage paths"),
     "stage file metadata");
 }
@@ -452,12 +452,12 @@ raft::device_matrix<float, int64_t> train_external_centroids(
   return centroids;
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 void assign_and_stage(raft::resources const& res,
                       raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
                       const cagra::detail::ace_external_plan& plan,
                       raft::device_matrix_view<const float, int64_t, raft::row_major> centroids,
-                      stage_buffer_pool<T>& stages,
+                      stage_buffer_pool<T, IdxT>& stages,
                       external_io_counters& io)
 {
   const uint64_t rows       = dataset.extent(0);
@@ -511,11 +511,11 @@ void assign_and_stage(raft::resources const& res,
                      core_partition != spill_partition,
                    "Invalid external HNSW top-two partition assignment");
       uint64_t ordinal = core_counts[core_partition]++;
-      RAFT_EXPECTS(ordinal <= std::numeric_limits<uint32_t>::max(),
-                   "External HNSW core ordinal exceeds uint32_t");
+      RAFT_EXPECTS(ordinal <= std::numeric_limits<IdxT>::max(),
+                   "External HNSW core ordinal exceeds the graph index range");
       auto* vector = dataset.data_handle() + (base + local) * dim;
-      stages.append_core(core_partition, static_cast<uint32_t>(base + local), vector);
-      stages.append_spill(spill_partition, core_partition, static_cast<uint32_t>(ordinal), vector);
+      stages.append_core(core_partition, static_cast<IdxT>(base + local), vector);
+      stages.append_spill(spill_partition, core_partition, static_cast<IdxT>(ordinal), vector);
     }
   }
   io.source_read_bytes =
@@ -524,34 +524,35 @@ void assign_and_stage(raft::resources const& res,
   io.stage_write_requests = stages.write_requests();
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 struct resident_partition {
   raft::host_matrix<T, int64_t> vectors;
-  std::vector<uint32_t> local_to_global;
-  std::vector<uint32_t> core_labels;
+  std::vector<IdxT> local_to_global;
+  std::vector<IdxT> core_labels;
   uint64_t core_rows = 0;
 };
 
-inline uint32_t external_owner_id(const std::vector<uint32_t>& prefixes,
-                                  uint32_t owner_partition,
-                                  uint32_t owner_ordinal)
+template <typename IdxT>
+inline IdxT external_owner_id(const std::vector<IdxT>& prefixes,
+                              uint64_t owner_partition,
+                              uint64_t owner_ordinal)
 {
-  uint64_t owner_next = static_cast<uint64_t>(owner_partition) + 1;
+  uint64_t owner_next = checked_file_add(owner_partition, 1, "external HNSW owner partition");
   RAFT_EXPECTS(owner_next < prefixes.size(), "Invalid external HNSW spill owner partition");
   uint64_t owner_begin = prefixes[owner_partition];
   uint64_t owner_end   = prefixes[owner_next];
   uint64_t global      = checked_file_add(owner_begin, owner_ordinal, "external HNSW owner ID");
   RAFT_EXPECTS(owner_end <= prefixes.back() && global < owner_end,
                "Invalid external HNSW spill owner ordinal");
-  return static_cast<uint32_t>(global);
+  return static_cast<IdxT>(global);
 }
 
-template <typename T>
-resident_partition<T> read_resident_partition(
-  const typename stage_buffer_pool<T>::file_state& core_state,
-  const typename stage_buffer_pool<T>::file_state& spill_state,
+template <typename T, typename IdxT>
+resident_partition<T, IdxT> read_resident_partition(
+  const typename stage_buffer_pool<T, IdxT>::file_state& core_state,
+  const typename stage_buffer_pool<T, IdxT>::file_state& spill_state,
   uint32_t partition,
-  const std::vector<uint32_t>& prefixes,
+  const std::vector<IdxT>& prefixes,
   uint64_t expected_record_size,
   uint64_t fingerprint,
   uint64_t reader_buffer_bytes,
@@ -565,9 +566,9 @@ resident_partition<T> read_resident_partition(
   RAFT_EXPECTS(dimension > 0 && dimension == spill_state.header.dimension,
                "Invalid external HNSW stage dimensions");
   const auto vector_bytes = checked_file_mul(dimension, sizeof(T), "stage vector bytes");
-  RAFT_EXPECTS(expected_record_size ==
-                 checked_file_add(2 * sizeof(uint32_t), vector_bytes, "stage record bytes"),
-               "Invalid external HNSW stage record size");
+  RAFT_EXPECTS(
+    expected_record_size == checked_file_add(2 * sizeof(IdxT), vector_bytes, "stage record bytes"),
+    "Invalid external HNSW stage record size");
   const auto core_rows  = core_state.header.committed_records;
   const auto spill_rows = spill_state.header.committed_records;
   RAFT_EXPECTS(core_rows == prefixes[next] - prefixes[partition],
@@ -602,10 +603,10 @@ resident_partition<T> read_resident_partition(
   validate_stage_file_size(spill_fd.get(), spill_header);
 
   uint64_t total_rows = checked_file_add(core_rows, spill_rows, "resident partition rows");
-  resident_partition<T> resident{raft::make_host_matrix<T, int64_t>(total_rows, dimension),
-                                 std::vector<uint32_t>(total_rows),
-                                 std::vector<uint32_t>(core_rows),
-                                 core_rows};
+  resident_partition<T, IdxT> resident{raft::make_host_matrix<T, int64_t>(total_rows, dimension),
+                                       std::vector<IdxT>(total_rows),
+                                       std::vector<IdxT>(core_rows),
+                                       core_rows};
 
   auto read_file = [&](const cuvs::util::file_descriptor& fd,
                        const stage_header& header,
@@ -616,12 +617,12 @@ resident_partition<T> read_resident_partition(
     const std::byte* record = nullptr;
     uint64_t row            = 0;
     while (reader.next(record)) {
-      uint32_t first;
-      uint32_t second;
+      IdxT first;
+      IdxT second;
       std::memcpy(&first, record, sizeof(first));
       std::memcpy(&second, record + sizeof(first), sizeof(second));
       std::memcpy(&resident.vectors(destination_base + row, 0),
-                  record + 2 * sizeof(uint32_t),
+                  record + 2 * sizeof(IdxT),
                   static_cast<size_t>(vector_bytes));
       if (spill) {
         resident.local_to_global[destination_base + row] =
@@ -630,7 +631,7 @@ resident_partition<T> read_resident_partition(
         uint64_t global = static_cast<uint64_t>(prefixes[partition]) + row;
         RAFT_EXPECTS(global < prefixes[next], "Invalid external HNSW core prefix");
         RAFT_EXPECTS(first < prefixes.back(), "Invalid external HNSW core label");
-        resident.local_to_global[destination_base + row] = static_cast<uint32_t>(global);
+        resident.local_to_global[destination_base + row] = static_cast<IdxT>(global);
         resident.core_labels[row]                        = first;
       }
       ++row;
@@ -694,10 +695,10 @@ class level_file {
   uint64_t count_ = 0;
 };
 
-template <typename T>
+template <typename T, typename IdxT>
 void write_level_graph(raft::resources const& res,
                        raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
-                       const std::vector<uint32_t>& ids,
+                       const std::vector<IdxT>& ids,
                        size_t core_rows,
                        size_t M,
                        cuvs::distance::DistanceType metric,
@@ -705,9 +706,9 @@ void write_level_graph(raft::resources const& res,
 {
   if (core_rows == 0) { return; }
   const auto degree = hnsw_upper_layer_degree(ids.size(), M);
-  auto neighbors    = raft::make_host_matrix<uint32_t, int64_t>(ids.size(), degree);
+  auto neighbors    = raft::make_host_matrix<IdxT, int64_t>(ids.size(), degree);
   if (degree > 0) { all_neighbors_graph(res, dataset, neighbors.view(), metric); }
-  std::vector<uint32_t> record(1 + M, std::numeric_limits<uint32_t>::max());
+  std::vector<IdxT> record(1 + M, cagra::kInvalidNeighbor<IdxT>);
   for (size_t row = 0; row < core_rows; ++row) {
     record[0] = ids[row];
     for (size_t neighbor = 0; neighbor < degree; ++neighbor) {
@@ -719,9 +720,9 @@ void write_level_graph(raft::resources const& res,
   }
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 void write_partitioned_level(raft::resources const& res,
-                             const resident_partition<T>& resident,
+                             const resident_partition<T, IdxT>& resident,
                              const std::vector<uint8_t>& hierarchy_levels,
                              uint32_t level,
                              const hnsw_serialize_layout& layout,
@@ -742,7 +743,7 @@ void write_partitioned_level(raft::resources const& res,
   const uint64_t count = promoted_rows.size();
   auto promoted_vectors =
     raft::make_host_matrix<T, int64_t>(count, static_cast<int64_t>(layout.dimension));
-  std::vector<uint32_t> promoted_ids(count);
+  std::vector<IdxT> promoted_ids(count);
   for (uint64_t promoted = 0; promoted < count; ++promoted) {
     uint64_t source = promoted_rows[promoted];
     std::copy(&resident.vectors(source, 0),
@@ -760,16 +761,16 @@ void write_partitioned_level(raft::resources const& res,
                     sidecar);
 }
 
-template <typename T>
-void append_global_level_vectors(const resident_partition<T>& resident,
+template <typename T, typename IdxT>
+void append_global_level_vectors(const resident_partition<T, IdxT>& resident,
                                  const std::vector<uint8_t>& hierarchy_levels,
                                  uint32_t level,
                                  const hnsw_serialize_layout& layout,
                                  level_file<T>& vectors)
 {
-  std::vector<std::byte> record(sizeof(uint32_t) + layout.dimension * sizeof(T));
+  std::vector<std::byte> record(sizeof(IdxT) + layout.dimension * sizeof(T));
   for (uint64_t core = 0; core < resident.core_rows; ++core) {
-    uint32_t id = resident.local_to_global[core];
+    IdxT id = resident.local_to_global[core];
     if (hierarchy_levels[core] < level) { continue; }
     std::memcpy(record.data(), &id, sizeof(id));
     std::memcpy(
@@ -778,7 +779,7 @@ void append_global_level_vectors(const resident_partition<T>& resident,
   }
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 void build_global_level(raft::resources const& res,
                         level_file<T>& vectors,
                         level_file<T>& sidecar,
@@ -791,12 +792,12 @@ void build_global_level(raft::resources const& res,
   const auto& header = vectors.header();
   buffered_stage_reader reader(vectors.descriptor(), header, reader_buffer_bytes);
   auto dataset = raft::make_host_matrix<T, int64_t>(header.committed_records, layout.dimension);
-  std::vector<uint32_t> ids(header.committed_records);
+  std::vector<IdxT> ids(header.committed_records);
   const std::byte* record = nullptr;
   uint64_t row            = 0;
   while (reader.next(record)) {
-    std::memcpy(&ids[row], record, sizeof(uint32_t));
-    std::memcpy(&dataset(row, 0), record + sizeof(uint32_t), layout.dimension * sizeof(T));
+    std::memcpy(&ids[row], record, sizeof(IdxT));
+    std::memcpy(&dataset(row, 0), record + sizeof(IdxT), layout.dimension * sizeof(T));
     ++row;
   }
   io.sidecar_read_bytes += reader.bytes_read();
@@ -806,7 +807,7 @@ void build_global_level(raft::resources const& res,
     res, raft::make_const_mdspan(dataset.view()), ids, row, layout.M, metric, sidecar);
 }
 
-template <typename T>
+template <typename T, typename IdxT>
 std::unique_ptr<index<T>> build_external(
   raft::resources const& res,
   const index_params& params,
@@ -859,7 +860,7 @@ std::unique_ptr<index<T>> build_external(
   auto output_fd             = workspace.create_partial(exact_output);
   auto free_space            = std::filesystem::space(workspace.invocation_dir());
   uint64_t stage_record_size = checked_file_add(
-    2 * sizeof(uint32_t), checked_file_mul(dim, sizeof(T), "stage vector"), "stage record");
+    2 * sizeof(IdxT), checked_file_mul(dim, sizeof(T), "stage vector"), "stage record");
   uint64_t stage_growth_extent =
     std::clamp<uint64_t>(checked_file_mul(stage_record_size, 1024, "stage growth extent"),
                          uint64_t{64} << 10,
@@ -870,11 +871,9 @@ std::unique_ptr<index<T>> build_external(
     "stage extent overhead");
   uint64_t required_sidecar_space = 0;
   for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-    const uint64_t active = hierarchy.active_by_level[level - 1];
-    const uint64_t link_record =
-      checked_file_add(sizeof(uint32_t),
-                       checked_file_mul(layout.M, sizeof(uint32_t), "upper links"),
-                       "upper link record");
+    const uint64_t active      = hierarchy.active_by_level[level - 1];
+    const uint64_t link_record = checked_file_add(
+      sizeof(IdxT), checked_file_mul(layout.M, sizeof(IdxT), "upper links"), "upper link record");
     required_sidecar_space =
       checked_file_add(required_sidecar_space,
                        checked_file_add(stage_data_offset,
@@ -883,7 +882,7 @@ std::unique_ptr<index<T>> build_external(
                        "upper sidecar high-water space");
     if (active <= plan.global_upper_level_max_rows) {
       const uint64_t vector_record = checked_file_add(
-        sizeof(uint32_t), checked_file_mul(dim, sizeof(T), "upper vector"), "upper vector record");
+        sizeof(IdxT), checked_file_mul(dim, sizeof(T), "upper vector"), "upper vector record");
       required_sidecar_space = checked_file_add(
         required_sidecar_space,
         checked_file_add(stage_data_offset,
@@ -903,12 +902,12 @@ std::unique_ptr<index<T>> build_external(
                static_cast<size_t>(free_space.available));
   preflight_ms = elapsed_ms_since(preflight_start);
 
-  stage_buffer_pool<T> stages(workspace,
-                              static_cast<uint32_t>(dim),
-                              static_cast<uint32_t>(plan.partitions),
-                              plan.staging_buffer_bytes,
-                              plan.preferred_buffer_bytes,
-                              fingerprint);
+  stage_buffer_pool<T, IdxT> stages(workspace,
+                                    static_cast<uint32_t>(dim),
+                                    static_cast<uint32_t>(plan.partitions),
+                                    plan.staging_buffer_bytes,
+                                    plan.preferred_buffer_bytes,
+                                    fingerprint);
   auto centroid_start   = std::chrono::steady_clock::now();
   auto assignment_start = centroid_start;
   {
@@ -923,7 +922,7 @@ std::unique_ptr<index<T>> build_external(
   io.stage_write_requests = stages.write_requests();
   assignment_stage_ms     = elapsed_ms_since(assignment_start);
 
-  std::vector<uint32_t> prefixes(plan.partitions + 1, 0);
+  std::vector<IdxT> prefixes(plan.partitions + 1, 0);
   uint64_t total_core  = 0;
   uint64_t total_spill = 0;
   for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
@@ -952,9 +951,9 @@ std::unique_ptr<index<T>> build_external(
                  static_cast<size_t>(plan.device_budget_bytes));
     total_core += core;
     total_spill += spill;
-    RAFT_EXPECTS(total_core <= std::numeric_limits<uint32_t>::max(),
-                 "External HNSW core prefix exceeds uint32_t");
-    prefixes[partition + 1] = static_cast<uint32_t>(total_core);
+    RAFT_EXPECTS(total_core <= std::numeric_limits<IdxT>::max(),
+                 "External HNSW core prefix exceeds the graph index range");
+    prefixes[partition + 1] = static_cast<IdxT>(total_core);
   }
   RAFT_EXPECTS(total_core == rows && total_spill == rows,
                "External HNSW staging counts do not match the dataset");
@@ -969,35 +968,33 @@ std::unique_ptr<index<T>> build_external(
   for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
     std::ostringstream sidecar_name;
     sidecar_name << "upper." << level << ".links";
-    sidecars[level - 1] =
-      std::make_unique<level_file<T>>(workspace,
-                                      sidecar_name.str(),
-                                      stage_kind::upper_links,
-                                      0,
-                                      level,
-                                      sizeof(uint32_t) + layout.M * sizeof(uint32_t),
-                                      fingerprint,
-                                      level_buffer_size);
+    sidecars[level - 1] = std::make_unique<level_file<T>>(workspace,
+                                                          sidecar_name.str(),
+                                                          stage_kind::upper_links,
+                                                          0,
+                                                          level,
+                                                          sizeof(IdxT) + layout.M * sizeof(IdxT),
+                                                          fingerprint,
+                                                          level_buffer_size);
     global_level[level - 1] =
       hierarchy.active_by_level[level - 1] <= plan.global_upper_level_max_rows;
     if (global_level[level - 1]) {
       std::ostringstream vectors_name;
       vectors_name << "upper." << level << ".vectors";
-      global_vectors[level - 1] =
-        std::make_unique<level_file<T>>(workspace,
-                                        vectors_name.str(),
-                                        stage_kind::upper_vectors,
-                                        static_cast<uint32_t>(dim),
-                                        level,
-                                        sizeof(uint32_t) + dim * sizeof(T),
-                                        fingerprint,
-                                        level_buffer_size);
+      global_vectors[level - 1] = std::make_unique<level_file<T>>(workspace,
+                                                                  vectors_name.str(),
+                                                                  stage_kind::upper_vectors,
+                                                                  static_cast<uint32_t>(dim),
+                                                                  level,
+                                                                  sizeof(IdxT) + dim * sizeof(T),
+                                                                  fingerprint,
+                                                                  level_buffer_size);
     }
   }
 
   auto partition_start = std::chrono::steady_clock::now();
   struct load_result {
-    resident_partition<T> resident;
+    resident_partition<T, IdxT> resident;
     external_io_counters io;
     int64_t elapsed_ms;
   };
@@ -1069,30 +1066,29 @@ std::unique_ptr<index<T>> build_external(
       const uint64_t actual_graph_degree = partition_index.graph().extent(1);
       RAFT_EXPECTS(actual_graph_degree == layout.graph_degree,
                    "External HNSW partition graph degree changed unexpectedly");
-      const uint64_t graph_chunk_rows =
-        std::max<uint64_t>(1,
-                           plan.hnsw_output_buffer_bytes /
-                             std::max<uint64_t>(1, actual_graph_degree * sizeof(uint32_t)));
+      const uint64_t graph_chunk_rows = std::max<uint64_t>(
+        1,
+        plan.hnsw_output_buffer_bytes / std::max<uint64_t>(1, actual_graph_degree * sizeof(IdxT)));
       auto graph_chunk =
-        raft::make_host_matrix<uint32_t, int64_t>(graph_chunk_rows, actual_graph_degree);
+        raft::make_host_matrix<IdxT, int64_t>(graph_chunk_rows, actual_graph_degree);
       auto device_graph_chunk =
-        raft::make_device_matrix<uint32_t, int64_t>(res, graph_chunk_rows, actual_graph_degree);
+        raft::make_device_matrix<IdxT, int64_t>(res, graph_chunk_rows, actual_graph_degree);
       auto device_error = raft::make_device_vector<uint32_t, int64_t>(res, 1);
       auto device_mapping =
-        raft::make_device_vector<uint32_t, int64_t>(res, resident.local_to_global.size());
+        raft::make_device_vector<IdxT, int64_t>(res, resident.local_to_global.size());
       raft::copy(res,
                  device_mapping.view(),
-                 raft::make_host_vector_view<const uint32_t, int64_t>(
-                   resident.local_to_global.data(), resident.local_to_global.size()));
+                 raft::make_host_vector_view<const IdxT, int64_t>(resident.local_to_global.data(),
+                                                                  resident.local_to_global.size()));
       for (uint64_t base = 0; base < resident.core_rows; base += graph_chunk_rows) {
         uint64_t count = std::min<uint64_t>(graph_chunk_rows, resident.core_rows - base);
-        auto host_view = raft::make_host_matrix_view<uint32_t, int64_t>(
+        auto host_view = raft::make_host_matrix_view<IdxT, int64_t>(
           graph_chunk.data_handle(), count, actual_graph_degree);
-        auto source_view = raft::make_device_matrix_view<const uint32_t, int64_t>(
+        auto source_view = raft::make_device_matrix_view<const IdxT, int64_t>(
           partition_index.graph().data_handle() + base * actual_graph_degree,
           count,
           actual_graph_degree);
-        auto translated_view = raft::make_device_matrix_view<uint32_t, int64_t>(
+        auto translated_view = raft::make_device_matrix_view<IdxT, int64_t>(
           device_graph_chunk.data_handle(), count, actual_graph_degree);
         raft::copy(res, translated_view, source_view);
         translate_graph_ids(res,
@@ -1151,13 +1147,13 @@ std::unique_ptr<index<T>> build_external(
   auto hierarchy_start = std::chrono::steady_clock::now();
   for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
     if (global_level[level - 1]) {
-      build_global_level(res,
-                         *global_vectors[level - 1],
-                         *sidecars[level - 1],
-                         layout,
-                         params.metric,
-                         plan.level_reader_bytes,
-                         io);
+      build_global_level<T, IdxT>(res,
+                                  *global_vectors[level - 1],
+                                  *sidecars[level - 1],
+                                  layout,
+                                  params.metric,
+                                  plan.level_reader_bytes,
+                                  io);
       io.sidecar_write_bytes += checked_file_mul(global_vectors[level - 1]->count(),
                                                  global_vectors[level - 1]->header().record_size,
                                                  "upper vector bytes");
@@ -1184,12 +1180,11 @@ std::unique_ptr<index<T>> build_external(
     sidecar_readers.push_back(std::make_unique<buffered_stage_reader>(
       sidecars[level - 1]->descriptor(), sidecars[level - 1]->header(), sidecar_reader_buffer));
   }
-  std::vector<uint32_t> upper_record(hierarchy.max_level ? 1 + layout.M : 0);
+  std::vector<IdxT> upper_record(hierarchy.max_level ? 1 + layout.M : 0);
   for (uint64_t row = 0; row < rows; ++row) {
-    uint32_t level =
-      params.hierarchy == HnswHierarchy::GPU
-        ? level_for_internal_id(static_cast<uint32_t>(row), hnsw_level_seed, layout.M)
-        : 0;
+    uint32_t level = params.hierarchy == HnswHierarchy::GPU
+                       ? level_for_internal_id(static_cast<IdxT>(row), hnsw_level_seed, layout.M)
+                       : 0;
     write_hnsw_upper_node_header(output, layout, level);
     for (uint32_t current = 1; current <= level; ++current) {
       const std::byte* record = nullptr;
@@ -1198,8 +1193,8 @@ std::unique_ptr<index<T>> build_external(
       std::memcpy(upper_record.data(), record, sidecars[current - 1]->header().record_size);
       RAFT_EXPECTS(upper_record[0] == row, "External HNSW upper sidecar is not in base-ID order");
       uint32_t count = 0;
-      while (count < layout.M && upper_record[count + 1] != std::numeric_limits<uint32_t>::max()) {
-        uint32_t neighbor = upper_record[count + 1];
+      while (count < layout.M && upper_record[count + 1] != cagra::kInvalidNeighbor<IdxT>) {
+        IdxT neighbor = upper_record[count + 1];
         RAFT_EXPECTS(neighbor < rows, "External HNSW upper neighbor is out of range");
         RAFT_EXPECTS(level_for_internal_id(neighbor, hnsw_level_seed, layout.M) >= current,
                      "External HNSW upper neighbor is not active at this level");
