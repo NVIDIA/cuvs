@@ -1,22 +1,23 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuvs/neighbors/brute_force.h>
 #include <stdint.h>
 
-void run_brute_force(int64_t n_rows,
-                     int64_t n_queries,
-                     int64_t n_dim,
-                     uint32_t n_neighbors,
-                     float* index_data,
-                     float* query_data,
-                     uint32_t* prefilter_data,
-                     enum cuvsFilterType prefilter_type,
-                     float* distances_data,
-                     int64_t* neighbors_data,
-                     cuvsDistanceType metric)
+cuvsError_t run_brute_force(int64_t n_rows,
+                            int64_t n_queries,
+                            int64_t n_dim,
+                            uint32_t n_neighbors,
+                            float* index_data,
+                            float* query_data,
+                            uint32_t* prefilter_data,
+                            int64_t prefilter_words,
+                            enum cuvsFilterType prefilter_type,
+                            float* distances_data,
+                            int64_t* neighbors_data,
+                            cuvsDistanceType metric)
 {
   // create cuvsResources_t
   cuvsResources_t res;
@@ -79,7 +80,7 @@ void run_brute_force(int64_t n_rows,
 
   cuvsFilter prefilter;
 
-  DLManagedTensor prefilter_tensor;
+  DLManagedTensor prefilter_tensor = {0};
   if (prefilter_data == NULL || prefilter_type == NO_FILTER) {
     prefilter.type = NO_FILTER;
     prefilter.addr = (uintptr_t)NULL;
@@ -91,10 +92,7 @@ void run_brute_force(int64_t n_rows,
     prefilter_tensor.dl_tensor.dtype.bits         = 32;
     prefilter_tensor.dl_tensor.dtype.lanes        = 1;
 
-    int64_t prefilter_bits_num = (prefilter_type == BITMAP) ? n_queries * n_rows : n_rows;
-    int64_t prefilter_shape[1] = {(prefilter_bits_num + 31) / 32};
-
-    prefilter_tensor.dl_tensor.shape   = prefilter_shape;
+    prefilter_tensor.dl_tensor.shape   = &prefilter_words;
     prefilter_tensor.dl_tensor.strides = NULL;
 
     prefilter.type = prefilter_type;
@@ -102,10 +100,11 @@ void run_brute_force(int64_t n_rows,
   }
 
   // search index
-  cuvsBruteForceSearch(
+  cuvsError_t status = cuvsBruteForceSearch(
     res, index, &queries_tensor, &neighbors_tensor, &distances_tensor, prefilter);
 
   // de-allocate index and res
   cuvsBruteForceIndexDestroy(index);
   cuvsResourcesDestroy(res);
+  return status;
 }
