@@ -2938,12 +2938,13 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
         static_cast<size_t>(ace_params.max_gpu_memory_gb * static_cast<double>(uint64_t{1} << 30)));
     }
     cagra::detail::ace_external_plan_input external_input;
-    external_input.rows                   = dataset.extent(0);
-    external_input.dim                    = dataset.extent(1);
-    external_input.element_size           = sizeof(T);
-    external_input.M                      = params.M;
-    external_input.intermediate_degree    = cagra_params.intermediate_graph_degree;
-    external_input.graph_degree           = cagra_params.graph_degree;
+    external_input.stage_file_bytes    = external::stage_file_bytes<T>(ace_params.build_dir.size());
+    external_input.rows                = dataset.extent(0);
+    external_input.dim                 = dataset.extent(1);
+    external_input.element_size        = sizeof(T);
+    external_input.M                   = params.M;
+    external_input.intermediate_degree = cagra_params.intermediate_graph_degree;
+    external_input.graph_degree        = cagra_params.graph_degree;
     external_input.requested_partitions   = ace_params.npartitions;
     external_input.available_host_bytes   = available_host;
     external_input.available_device_bytes = available_device;

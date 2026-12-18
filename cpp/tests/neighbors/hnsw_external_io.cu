@@ -192,6 +192,70 @@ cagra::detail::ace_external_plan_input workspace_input()
   return input;
 }
 
+TEST(HnswExternalPlan, RejectsOversizedStageMetadata)
+{
+  auto input                   = workspace_input();
+  input.rows                   = 20'000'000;
+  input.dim                    = 8;
+  input.element_size           = sizeof(int8_t);
+  input.M                      = 16;
+  input.graph_degree           = 32;
+  input.intermediate_degree    = 48;
+  input.requested_partitions   = 20'000;
+  input.available_host_bytes   = uint64_t{4} << 20;
+  input.available_device_bytes = uint64_t{8} << 30;
+  input.stage_file_bytes       = stage_file_bytes<int8_t>(32);
+  ASSERT_GT(2 * input.requested_partitions * sizeof(stage_header), input.available_host_bytes);
+  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+  EXPECT_THROW(cagra::detail::external_metadata_bytes(UINT64_MAX, 0, input.stage_file_bytes),
+               raft::logic_error);
+}
+
+TEST(HnswExternalPlan, BoundsLiveHierarchyBuffers)
+{
+  auto input                   = workspace_input();
+  input.rows                   = 5000;
+  input.requested_partitions   = 4;
+  input.available_host_bytes   = uint64_t{128} << 20;
+  input.available_device_bytes = uint64_t{8} << 30;
+  input.stage_file_bytes       = stage_file_bytes<float>(32);
+  for (bool hierarchy : {false, true}) {
+    input.hierarchy = hierarchy;
+    auto summary    = hierarchy ? summarize_hierarchy(input.rows, input.M) : hierarchy_summary{};
+    for (auto depth : {1u, 2u}) {
+      input.requested_queue_depth = depth;
+      const auto plan             = cagra::detail::make_ace_external_plan(input);
+      ASSERT_EQ(plan.queue_depth, depth);
+      const auto capacity = level_writer_capacity(summary, plan);
+      uint64_t writers    = 0;
+      for (auto count : summary.active_by_level) {
+        writers += capacity;
+        if (count <= plan.global_upper_level_max_rows) { writers += capacity; }
+      }
+      EXPECT_LE(writers, plan.level_writer_bytes);
+      const auto metadata =
+        2 * plan.partitions * input.stage_file_bytes + (plan.partitions + 1) * sizeof(uint32_t);
+      const auto active   = plan.host_fixed_bytes + plan.max_occurrences * plan.host_per_occurrence;
+      const auto queued   = (depth - 1) * plan.max_occurrences * plan.host_reader_per_occurrence;
+      const auto resident = metadata + writers + active + queued + plan.preferred_buffer_bytes +
+                            2 * plan.hnsw_output_buffer_bytes;
+      EXPECT_LE(resident, plan.partition_host_peak_bytes);
+      if (hierarchy) {
+        ASSERT_GT(summary.max_level, 0);
+        const auto record = (input.M + 1) * sizeof(uint32_t);
+        const auto readers =
+          (plan.level_reader_bytes / summary.max_level / record) * record * summary.max_level;
+        EXPECT_LE(metadata + writers + readers + plan.hnsw_output_buffer_bytes,
+                  plan.hierarchy_host_peak_bytes);
+      } else {
+        EXPECT_EQ(
+          plan.level_writer_bytes + plan.level_reader_bytes + plan.hierarchy_host_peak_bytes, 0);
+      }
+      EXPECT_LE(plan.host_peak_bytes, plan.host_budget_bytes);
+    }
+  }
+}
+
 TEST(HnswExternalPlan, RecomputesWorkspacePerCandidate)
 {
   auto input                 = workspace_input();

@@ -336,6 +336,32 @@ class stage_buffer_pool {
   uint64_t clock_                 = 0;
 };
 
+template <typename T>
+uint64_t stage_file_bytes(uint64_t build_dir_length)
+{
+  // Allow for private directories and filenames, both copies of the path, and
+  // spare capacity when the workspace's vector of owned paths grows.
+  const auto path_bytes = checked_file_add(build_dir_length, 256, "stage path");
+  return checked_file_add(
+    sizeof(typename stage_buffer_pool<T>::file_state) + 2 * sizeof(std::filesystem::path),
+    checked_file_mul(4, path_bytes, "stage paths"),
+    "stage file metadata");
+}
+
+inline size_t level_writer_capacity(const hierarchy_summary& hierarchy,
+                                    const cagra::detail::ace_external_plan& plan)
+{
+  auto writers =
+    hierarchy.max_level +
+    std::count_if(hierarchy.active_by_level.begin(),
+                  hierarchy.active_by_level.end(),
+                  [&](uint64_t active) { return active <= plan.global_upper_level_max_rows; });
+  if (!writers) { return 0; }
+  const auto capacity = plan.level_writer_bytes / writers;
+  RAFT_EXPECTS(capacity >= 4096, "Insufficient upper writer capacity");
+  return static_cast<size_t>(capacity);
+}
+
 class buffered_stage_reader {
  public:
   buffered_stage_reader(const cuvs::util::file_descriptor& fd,
@@ -670,7 +696,7 @@ void write_partitioned_level(raft::resources const& res,
                              level_file<T>& sidecar)
 {
   std::vector<uint64_t> promoted_rows;
-  promoted_rows.reserve(resident.local_to_global.size() / std::max<size_t>(2, layout.M));
+  promoted_rows.reserve(resident.local_to_global.size());
   for (uint64_t row = 0; row < resident.local_to_global.size(); ++row) {
     if (hierarchy_levels[row] >= level) { promoted_rows.push_back(row); }
   }
@@ -902,17 +928,16 @@ std::unique_ptr<index<T>> build_external(
       uint64_t spill = stages.spill(partition).header.committed_records;
       uint64_t actual_occurrences =
         checked_file_add(core, spill, "external HNSW actual partition rows");
-      uint64_t required_host = checked_file_add(
-        plan.host_fixed_bytes,
-        checked_file_mul(
-          actual_occurrences, plan.host_per_occurrence, "external HNSW actual host partition"),
-        "external HNSW required host bytes");
+      uint64_t required_host =
+        cagra::detail::external_partition_host_bytes(plan, actual_occurrences);
       uint64_t required_device = checked_file_add(
         plan.device_fixed_bytes,
         checked_file_mul(
           actual_occurrences, plan.device_per_occurrence, "external HNSW actual device partition"),
         "external HNSW required device bytes");
-      RAFT_EXPECTS(core + spill <= plan.max_occurrences,
+      RAFT_EXPECTS(actual_occurrences <= plan.max_occurrences &&
+                     required_host <= plan.host_budget_bytes &&
+                     required_device <= plan.device_budget_bytes,
                    "External HNSW partition %u has %zu rows; planned maximum is %zu. Estimated "
                    "required/available host bytes are %zu/%zu and device bytes are %zu/%zu. "
                    "Increase partitions or memory budget.",
@@ -939,11 +964,7 @@ std::unique_ptr<index<T>> build_external(
     std::vector<std::unique_ptr<level_file<T>>> sidecars(hierarchy.max_level);
     std::vector<std::unique_ptr<level_file<T>>> global_vectors(hierarchy.max_level);
     std::vector<bool> global_level(hierarchy.max_level, false);
-    size_t level_buffer_size = static_cast<size_t>(std::max<uint64_t>(
-      uint64_t{4} << 10,
-      std::min<uint64_t>(
-        plan.preferred_buffer_bytes,
-        plan.staging_buffer_bytes / std::max<uint64_t>(1, 2 * hierarchy.max_level))));
+    const auto level_buffer_size = level_writer_capacity(hierarchy, plan);
     for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
       std::ostringstream sidecar_name;
       sidecar_name << "upper." << level << ".links";
@@ -1139,7 +1160,7 @@ std::unique_ptr<index<T>> build_external(
                            *sidecars[level - 1],
                            layout,
                            params.metric,
-                           plan.preferred_buffer_bytes,
+                           plan.level_reader_bytes,
                            io);
         io.sidecar_write_bytes += checked_file_mul(global_vectors[level - 1]->count(),
                                                    global_vectors[level - 1]->header().record_size,
@@ -1159,15 +1180,15 @@ std::unique_ptr<index<T>> build_external(
 
     std::vector<std::unique_ptr<buffered_stage_reader>> sidecar_readers;
     sidecar_readers.reserve(hierarchy.max_level);
-    size_t sidecar_reader_buffer = static_cast<size_t>(std::max<uint64_t>(
-      uint64_t{4} << 10,
-      std::min<uint64_t>(uint64_t{8} << 20,
-                         plan.staging_buffer_bytes / std::max<uint64_t>(1, hierarchy.max_level))));
+    const auto sidecar_reader_buffer =
+      plan.level_reader_bytes / std::max<uint32_t>(1, hierarchy.max_level);
+    RAFT_EXPECTS(!hierarchy.max_level || sidecar_reader_buffer >= layout.upper_block_size,
+                 "Insufficient upper reader capacity");
     for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
       sidecar_readers.push_back(std::make_unique<buffered_stage_reader>(
         sidecars[level - 1]->descriptor(), sidecars[level - 1]->header(), sidecar_reader_buffer));
     }
-    std::vector<uint32_t> upper_record(1 + layout.M);
+    std::vector<uint32_t> upper_record(hierarchy.max_level ? 1 + layout.M : 0);
     for (uint64_t row = 0; row < rows; ++row) {
       uint32_t level =
         params.hierarchy == HnswHierarchy::GPU

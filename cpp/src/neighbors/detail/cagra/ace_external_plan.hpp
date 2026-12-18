@@ -80,6 +80,7 @@ inline std::vector<external_row_range> make_external_sample_ranges(uint64_t rows
 }
 
 struct ace_external_plan_input {
+  uint64_t stage_file_bytes       = 1024;  // Overridden with concrete file and path sizes by HNSW.
   uint64_t rows                   = 0;
   uint64_t dim                    = 0;
   uint64_t element_size           = 0;
@@ -126,6 +127,9 @@ struct ace_external_plan {
   uint64_t max_occurrences              = 0;
   uint64_t assignment_chunk_rows        = 0;
   uint64_t centroid_sample_rows         = 0;
+  uint64_t metadata_bytes               = 0;
+  uint64_t level_writer_bytes           = 0;
+  uint64_t level_reader_bytes           = 0;
   uint64_t staging_buffer_bytes         = 0;
   uint64_t preferred_buffer_bytes       = 0;
   uint64_t hnsw_output_buffer_bytes     = 0;
@@ -150,6 +154,25 @@ struct ace_external_plan {
   uint64_t device_per_occurrence        = 0;
   ace_external_byte_ledger bytes;
 };
+
+inline uint64_t external_metadata_bytes(uint64_t partitions, uint64_t levels, uint64_t file_bytes)
+{
+  const auto files = external_checked_mul(
+    2, external_checked_add(partitions, levels, "stage and upper files"), "file count");
+  const auto owners = external_checked_mul(
+    partitions, sizeof(uint64_t) + sizeof(uint32_t), "owner counts and prefixes");
+  return external_checked_add(external_checked_mul(files, file_bytes, "stage file metadata"),
+                              external_checked_add(owners, sizeof(uint32_t), "prefix end"),
+                              "external metadata");
+}
+
+inline uint64_t external_partition_host_bytes(const ace_external_plan& plan, uint64_t rows)
+{
+  return external_checked_add(
+    external_checked_add(plan.metadata_bytes, plan.host_fixed_bytes, "partition fixed bytes"),
+    external_checked_mul(rows, plan.host_per_occurrence, "partition host rows"),
+    "partition host peak");
+}
 
 inline ace_external_byte_ledger make_external_byte_ledger(const ace_external_plan_input& in,
                                                           uint64_t centroid_sample_rows)
@@ -227,8 +250,34 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     external_checked_mul(in.graph_degree, in.index_size, "minimum graph output buffer"));
   const uint64_t two_output_buffers =
     external_checked_mul(2, minimum_output_buffer, "minimum output buffers");
-  const uint64_t minimum_host_headroom = std::max(2 * one_mib, two_output_buffers);
-  RAFT_EXPECTS(host_budget >= minimum_host_headroom && device_budget >= minimum_output_buffer,
+  const auto stage_record =
+    external_checked_add(vector_bytes, 2 * sizeof(uint32_t), "stage record");
+  const auto minimum_preferred_buffer = std::max(minimum_buffer, stage_record);
+  // level_for_internal_id samples 53 bits. Bound the writer count without scanning the dataset.
+  uint64_t levels = 0;
+  if (in.hierarchy) {
+    for (uint64_t threshold = (uint64_t{1} << 53) + 1; threshold >= in.M; threshold /= in.M) {
+      ++levels;
+    }
+  }
+  const auto link_record = external_checked_add(
+    sizeof(uint32_t), external_checked_mul(in.M, in.index_size, "upper links"), "upper record");
+  const auto minimum_writers = external_checked_mul(levels, 2 * 4096, "upper writer buffers");
+  const auto minimum_readers =
+    levels ? std::max(stage_record,
+                      external_checked_mul(
+                        levels, std::max<uint64_t>(4096, link_record), "upper reader buffers"))
+           : 0;
+  const auto minimum_io =
+    external_checked_add(two_output_buffers, minimum_preferred_buffer, "output and stage reader");
+  const auto minimum_host_headroom = std::max(
+    2 * one_mib,
+    external_checked_add(minimum_io,
+                         external_checked_add(minimum_readers, minimum_writers, "upper buffers"),
+                         "host buffers"));
+  const auto minimum_device_headroom =
+    external_checked_add(minimum_output_buffer, sizeof(uint32_t), "graph and error flag");
+  RAFT_EXPECTS(host_budget >= minimum_host_headroom && device_budget >= minimum_device_headroom,
                "external HNSW memory cap is too small for bounded I/O buffers");
 
   ace_external_plan out;
@@ -264,7 +313,23 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
       "device graph rows"),
     "device partition row");
 
+  // A promoted row may retain a source ordinal, a vector, an ID and M neighbors.
+  const auto promoted_row =
+    levels ? external_checked_add(
+               external_checked_add(vector_bytes, sizeof(uint64_t), "promoted vector and ordinal"),
+               link_record,
+               "promoted row")
+           : 0;
   auto update_peaks = [&] {
+    out.metadata_bytes = external_metadata_bytes(out.partitions, levels, in.stage_file_bytes);
+    if (levels) {
+      out.metadata_bytes = external_checked_add(
+        out.metadata_bytes, std::max(stage_record, link_record), "upper record scratch");
+    }
+    RAFT_EXPECTS(out.metadata_bytes <= host_budget - minimum_host_headroom,
+                 "external HNSW metadata requires %zu bytes, %zu available after minimum buffers",
+                 static_cast<size_t>(out.metadata_bytes),
+                 static_cast<size_t>(host_budget - minimum_host_headroom));
     uint64_t requested_sample = std::max<uint64_t>(
       external_checked_mul(100, out.partitions, "minimum centroid samples"), in.rows / 100);
     uint64_t sample_rows = std::min(requested_sample, in.rows);
@@ -291,28 +356,24 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
       external_checked_mul(16, graph_bytes, "optimizer arrays"), mst, "optimizer workspace");
     RAFT_EXPECTS(bound <= std::numeric_limits<size_t>::max(), "optimizer workspace exceeds size_t");
     const auto [host, device, host_fixed, device_fixed] =
-      helpers::optimize_workspace_size(out.max_occurrences,
-                                       in.graph_degree,
-                                       in.intermediate_degree,
-                                       in.index_size,
-                                       in.guarantee_connectivity);
+      cagra::helpers::optimize_workspace_size(out.max_occurrences,
+                                              in.graph_degree,
+                                              in.intermediate_degree,
+                                              in.index_size,
+                                              in.guarantee_connectivity);
     RAFT_EXPECTS(host >= host_fixed && device >= device_fixed,
                  "invalid optimizer workspace estimate");
-    out.host_fixed_bytes   = host_fixed;
-    out.device_fixed_bytes = device_fixed;
-    out.host_per_occurrence =
-      external_checked_add(host_row,
-                           external_div_rounding_up(host - host_fixed, out.max_occurrences),
-                           "host optimization row");
+    out.host_fixed_bytes    = host_fixed;
+    out.device_fixed_bytes  = device_fixed;
+    out.host_per_occurrence = external_checked_add(
+      external_checked_add(host_row, promoted_row, "partition and promoted rows"),
+      external_div_rounding_up(host - host_fixed, out.max_occurrences),
+      "host optimization row");
     out.device_per_occurrence =
       external_checked_add(device_row,
                            external_div_rounding_up(device - device_fixed, out.max_occurrences),
                            "device optimization row");
-    out.host_peak_bytes = external_checked_add(
-      out.host_fixed_bytes,
-      external_checked_mul(
-        out.max_occurrences, out.host_per_occurrence, "external host partition peak"),
-      "external host peak");
+    out.host_peak_bytes   = external_partition_host_bytes(out, out.max_occurrences);
     out.device_peak_bytes = external_checked_add(
       out.device_fixed_bytes,
       external_checked_mul(
@@ -323,7 +384,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
 
   // Reserve I/O storage while selecting partitions, including the translated graph on device.
   while ((out.host_peak_bytes > host_budget - minimum_host_headroom ||
-          out.device_peak_bytes > device_budget - minimum_output_buffer) &&
+          out.device_peak_bytes > device_budget - minimum_device_headroom) &&
          out.partitions < maximum_partitions) {
     uint64_t next =
       std::min<uint64_t>(maximum_partitions,
@@ -334,7 +395,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
   }
   RAFT_EXPECTS(out.host_peak_bytes <= host_budget - minimum_host_headroom,
                "external HNSW host cap is below the minimum planned partition peak");
-  RAFT_EXPECTS(out.device_peak_bytes <= device_budget - minimum_output_buffer,
+  RAFT_EXPECTS(out.device_peak_bytes <= device_budget - minimum_device_headroom,
                "external HNSW device cap is below the minimum planned partition peak");
 
   uint64_t host_headroom = host_budget - out.host_peak_bytes;
@@ -348,26 +409,25 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     out.queue_depth = 2;
     host_headroom -= second_partition_host_bytes;
   }
-  uint64_t minimum_stage_buffer = std::max<uint64_t>(
-    one_mib, external_checked_add(vector_bytes, 2 * sizeof(uint32_t), "minimum stage buffer"));
-  uint64_t minimum_preferred_buffer = std::max<uint64_t>(
-    minimum_buffer,
-    external_checked_add(vector_bytes, 2 * sizeof(uint32_t), "minimum preferred buffer"));
-  RAFT_EXPECTS(minimum_stage_buffer <= host_budget,
-               "external HNSW host cap is too small for one stage record");
+  const auto available_host = host_budget - out.metadata_bytes;
   out.staging_buffer_bytes =
-    std::max(minimum_stage_buffer, std::min<uint64_t>(host_budget / 4, 256 * one_mib));
-  out.preferred_buffer_bytes =
-    std::max(minimum_preferred_buffer, std::min<uint64_t>(host_headroom / 8, 64 * one_mib));
-  uint64_t concurrent_reader_buffer = out.queue_depth > 1 ? out.preferred_buffer_bytes : 0;
-  RAFT_EXPECTS(two_output_buffers <= host_headroom &&
-                 concurrent_reader_buffer <= host_headroom - two_output_buffers,
-               "external HNSW host cap is too small for bounded I/O buffers");
+    std::max(std::max(one_mib, stage_record), std::min(available_host / 4, 256 * one_mib));
+  if (levels) {
+    // All link and vector writers remain live while reading global vectors and sidecars.
+    const auto extra       = std::min((host_headroom - minimum_host_headroom) / 8, 64 * one_mib);
+    out.level_writer_bytes = external_checked_add(minimum_writers, extra, "upper writer capacity");
+    out.level_reader_bytes = external_checked_add(minimum_readers, extra, "upper reader capacity");
+    host_headroom -= out.level_writer_bytes + out.level_reader_bytes;
+  }
+  out.preferred_buffer_bytes = std::max(
+    minimum_preferred_buffer,
+    std::min<uint64_t>({host_headroom / 8, 64 * one_mib, host_headroom - two_output_buffers}));
+  // A single stage reader can be live even at depth one, while loading the first partition.
+  const auto concurrent_reader_buffer = out.preferred_buffer_bytes;
   out.hnsw_output_buffer_bytes =
-    std::max(minimum_output_buffer,
-             std::min<uint64_t>({(host_headroom - concurrent_reader_buffer) / 2,
-                                 64 * one_mib,
-                                 device_budget - out.device_peak_bytes}));
+    std::min<uint64_t>({(host_headroom - concurrent_reader_buffer) / 2,
+                        64 * one_mib,
+                        device_budget - out.device_peak_bytes - sizeof(uint32_t)});
 
   uint64_t centroid_bytes = external_checked_mul(
     out.partitions, external_checked_mul(in.dim, sizeof(float), "centroid row"), "centroid bytes");
@@ -382,9 +442,9 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
       2 * sizeof(float) + 2 * sizeof(uint32_t),
       "assignment device output row"),
     "assignment device row");
-  RAFT_EXPECTS(out.staging_buffer_bytes < host_budget && centroid_bytes < device_budget,
+  RAFT_EXPECTS(out.staging_buffer_bytes < available_host && centroid_bytes < device_budget,
                "external HNSW memory cap is too small for assignment buffers");
-  uint64_t assignment_host_rows   = (host_budget - out.staging_buffer_bytes) / assignment_host_row;
+  uint64_t assignment_host_rows = (available_host - out.staging_buffer_bytes) / assignment_host_row;
   uint64_t assignment_device_rows = (device_budget - centroid_bytes) / assignment_device_row;
   out.assignment_chunk_rows =
     std::min<uint64_t>({uint64_t{32} * 1024, assignment_host_rows, assignment_device_rows});
@@ -395,11 +455,12 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     external_checked_mul(out.centroid_sample_rows,
                          external_checked_mul(in.dim, sizeof(float), "centroid sample row"),
                          "centroid sample bytes");
-  out.centroid_host_peak_bytes = sample_float_bytes;
+  out.centroid_host_peak_bytes =
+    external_checked_add(sample_float_bytes, out.metadata_bytes, "centroid host peak");
   out.centroid_device_peak_bytes =
     external_checked_add(sample_float_bytes, centroid_bytes, "centroid training device peak");
   out.assignment_host_peak_bytes = external_checked_add(
-    out.staging_buffer_bytes,
+    external_checked_add(out.staging_buffer_bytes, out.metadata_bytes, "assignment state"),
     external_checked_mul(out.assignment_chunk_rows, assignment_host_row, "assignment host chunk"),
     "assignment host peak");
   out.assignment_device_peak_bytes = external_checked_add(
@@ -412,26 +473,30 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     external_checked_add(
       out.queue_depth > 1 ? second_partition_host_bytes : 0,
       external_checked_add(
-        concurrent_reader_buffer,
+        external_checked_add(
+          concurrent_reader_buffer, out.level_writer_bytes, "stage reader and level writers"),
         external_checked_mul(2, out.hnsw_output_buffer_bytes, "external output and graph buffers"),
         "external partition buffers"),
       "external queued partition buffers"),
     "external partition host peak");
   out.partition_device_peak_bytes = external_checked_add(
-    out.device_peak_bytes, out.hnsw_output_buffer_bytes, "external translated graph chunk");
-
-  out.global_upper_level_max_rows = std::max<uint64_t>(
-    1,
-    std::min(host_budget / 4 / std::max<uint64_t>(1, out.host_per_occurrence),
-             device_budget / 4 / std::max<uint64_t>(1, out.device_per_occurrence)));
-  out.hierarchy_host_peak_bytes = external_checked_add(
-    external_checked_mul(
-      out.global_upper_level_max_rows, out.host_per_occurrence, "external hierarchy host rows"),
-    external_checked_add(
-      out.preferred_buffer_bytes, out.hnsw_output_buffer_bytes, "external hierarchy host buffers"),
-    "external hierarchy host peak");
-  out.hierarchy_device_peak_bytes = external_checked_mul(
-    out.global_upper_level_max_rows, out.device_per_occurrence, "external hierarchy device peak");
+    out.device_peak_bytes,
+    external_checked_add(out.hnsw_output_buffer_bytes, sizeof(uint32_t), "graph and error flag"),
+    "external translated graph chunk");
+  if (levels) {
+    out.global_upper_level_max_rows = std::min({out.max_occurrences,
+                                                host_budget / 4 / out.host_per_occurrence,
+                                                device_budget / 4 / out.device_per_occurrence});
+    out.hierarchy_host_peak_bytes   = external_checked_add(
+      external_partition_host_bytes(out, out.global_upper_level_max_rows),
+      external_checked_add(
+        external_checked_add(out.level_writer_bytes, out.level_reader_bytes, "level buffers"),
+        out.hnsw_output_buffer_bytes,
+        "upper output"),
+      "hierarchy host peak");
+    out.hierarchy_device_peak_bytes = external_checked_mul(
+      out.global_upper_level_max_rows, out.device_per_occurrence, "hierarchy device peak");
+  }
   out.host_peak_bytes   = std::max({out.centroid_host_peak_bytes,
                                     out.assignment_host_peak_bytes,
                                     out.partition_host_peak_bytes,
