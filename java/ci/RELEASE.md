@@ -1,7 +1,7 @@
 # Java and Lucene Maven releases
 
-Release tags build both modules using the existing CUDA matrix. The release
-gather job downloads each module's artifacts from the same workflow run, keeps
+Release tags and nightly builds build both modules using the existing CUDA
+matrix. The gather job downloads each module's artifacts from the same workflow run, keeps
 the CUDA builds in separate directories, and creates one Maven repository tree
 per coordinate:
 
@@ -22,8 +22,10 @@ separate directories. Flattened POMs supply standalone coordinates and resolved
 Java dependencies. POM-only artifacts require no JARs. Test jars and other Maven
 target directory contents are excluded.
 
-Every input POM must match the release tag after normalizing a zero-padded patch
-number. Lucene's POM must depend on the same Java version. Conflicting native
+Every input POM must match the version being published: the release tag's, after
+normalizing a zero-padded patch number, or for a nightly the `-SNAPSHOT` of the
+source's `VERSION` file (`assemble_maven_repo.py --snapshot`). Lucene's POM must
+depend on the same Java version. Conflicting native
 classifiers, missing required artifacts, invalid JARs, and unexpected build
 directories fail gathering before publication. Every CUDA build must contain the
 complete Lucene reactor; the relocation must point to a coordinate in this
@@ -33,8 +35,76 @@ Both modules use the shared Maven publisher with automatic publication enabled.
 Lucene waits for the Java publisher's `PUBLISHED` output, so its dependency is
 released first. Javadoc JARs remain part of the Maven publications. Website
 documentation for Java and Lucene is part of the existing cuVS Fern docs.
-Branch and nightly builds keep their existing build behavior; these newly added
-publication jobs run on release tags.
+The publication jobs run on release tags and on nightly builds (see Snapshots
+below); branch and pull-request builds never publish.
+
+## Snapshots
+
+Nightly builds publish the same set of coordinates, as `YY.MM.P-SNAPSHOT`, to
+the Sonatype snapshot repository
+(`https://central.sonatype.com/repository/maven-snapshots`). The shared
+publisher picks that destination itself for any build that is not a release
+tag, and it accepts only versions ending in `-SNAPSHOT`.
+
+The checked-in POMs carry the plain release version, so
+`java/ci/use_snapshot_version.sh` appends `-SNAPSHOT` to every
+`CUVS_JAVA#VERSION_UPDATE_MARKER` section and to the `VERSION=` lines of
+`java/build.sh` and `java/cuvs-lucene/build.sh` in the checkout. Only the job
+that builds cuvs-java decides: `ci/build_java.sh` stamps in GitHub Actions on
+anything but a release build (a release tag, or `build_type: release-candidate`,
+the rule `rapids-is-release-build` applies). Pull-request builds are stamped too,
+so they cover the snapshot build even though they do not publish. Run locally,
+the script changes nothing unless given `--force`.
+
+The jobs that consume that cuvs-java artifact (`ci/build_lucene.sh`,
+`ci/test_java.sh`, `ci/test_lucene.sh`) run the script with `--match` and the
+artifact's `pom.xml`, and stamp exactly when it is a `-SNAPSHOT`. They must not
+decide for themselves: a test job downloads the artifacts of the newest
+`build.yaml` run for its branch and commit, whatever that run's build type, and
+a CI job reproduced locally has no `GITHUB_ACTIONS`. A new script that builds or
+tests the Java modules against a downloaded cuvs-java artifact must do the same;
+scripts that run Maven only for formatting (`ci/checks/run_spotless.sh`) need not.
+
+A snapshot upload reports no `deployment-state`, so Lucene publication waits only
+for the Java publisher job to succeed. Snapshot runs upload their Maven trees as
+`<module>_maven_repo_snapshot_<run id>`: the shared publisher's concurrency group
+is keyed on the artifact name, and GitHub keeps only one pending job per group, so
+with a shared name a nightly could displace a release publication, or another
+branch's nightly, waiting in the queue.
+
+Only nightlies of `main` and `release/*` publish; a manual dispatch of another ref
+builds but does not publish. A dispatch also chooses the commit it builds
+(`sha`), and the publisher signs what it gets with the release GPG key, so the
+gather job refuses a snapshot whose `sha` is not already on the dispatched
+branch. That check comes from the branch's own workflow file and runs before
+anything from the checkout. Release tags are checked against the tagged commit
+by the shared publisher. Known limitations, all accepted for snapshots:
+
+- Snapshots are published when the build succeeds, before `test.yaml` runs the
+  Java and Lucene test suites, as the nightly conda packages are.
+- Between cutting `release/YY.MM` and the version bump on `main`, both branches
+  carry the same `VERSION`, so both nightlies publish `YY.MM.0-SNAPSHOT` and the
+  last one to finish wins.
+- The snapshot publisher deploys coordinates one at a time, cuvs-java first. A
+  nightly that is cancelled or fails after that (a Sonatype error on one Lucene
+  coordinate, say) leaves a newer cuvs-java next to older Lucene modules, which
+  depend on the floating `-SNAPSHOT` of cuvs-java, until the next nightly
+  publishes successfully. Pin a dated snapshot build if that matters.
+
+The Sonatype namespaces must have
+snapshot publishing enabled in the Central Publisher Portal. To consume them,
+add the snapshot repository to the build:
+
+```xml
+<repositories>
+  <repository>
+    <id>central-snapshots</id>
+    <url>https://central.sonatype.com/repository/maven-snapshots</url>
+    <releases><enabled>false</enabled></releases>
+    <snapshots><enabled>true</enabled></snapshots>
+  </repository>
+</repositories>
+```
 
 ## Configuration and rollout
 

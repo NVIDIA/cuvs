@@ -58,6 +58,10 @@ rapids-logger "Downloading artifacts from previous jobs"
 CUVS_JAVA_DIR=$(rapids-download-from-github "${CUVS_JAVA_ARTIFACT}")
 CUVS_LUCENE_DIR=$(rapids-download-from-github "${CUVS_LUCENE_ARTIFACT}")
 
+# Stamp the checkout -SNAPSHOT exactly when the cuvs-java artifact is one (it may come from a run
+# of another build type), so this job's POMs agree with the artifacts it consumes.
+java/ci/use_snapshot_version.sh --match "${CUVS_JAVA_DIR}/pom.xml"
+
 rapids-logger "Generate Java testing dependencies"
 
 ENV_YAML_DIR="$(mktemp -d)"
