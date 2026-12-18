@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -42,5 +42,23 @@ void cluster_cost(const raft::resources& handle,
                   std::optional<raft::device_vector_view<const double, int64_t>> sample_weight)
 {
   cuvs::cluster::kmeans::cluster_cost<double, int64_t>(handle, X, centroids, cost, sample_weight);
+}
+
+void cluster_cost(const raft::resources& handle,
+                  raft::device_matrix_view<const half, int> X,
+                  raft::device_matrix_view<const float, int> centroids,
+                  raft::host_scalar_view<float> cost,
+                  std::optional<raft::device_vector_view<const float, int>> sample_weight)
+{
+  cuvs::cluster::kmeans::cluster_cost<half, int>(handle, X, centroids, cost, sample_weight);
+}
+
+void cluster_cost(const raft::resources& handle,
+                  raft::device_matrix_view<const half, int64_t> X,
+                  raft::device_matrix_view<const float, int64_t> centroids,
+                  raft::host_scalar_view<float> cost,
+                  std::optional<raft::device_vector_view<const float, int64_t>> sample_weight)
+{
+  cuvs::cluster::kmeans::cluster_cost<half, int64_t>(handle, X, centroids, cost, sample_weight);
 }
 }  // namespace cuvs::cluster::kmeans
