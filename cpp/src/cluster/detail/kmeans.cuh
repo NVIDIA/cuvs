@@ -173,7 +173,8 @@ void kmeansPlusPlus(
   auto costPerCandidate   = raft::make_device_vector<DataT, IndexT>(handle, n_trials);
   auto minClusterDistance = raft::make_device_vector<DataT, IndexT>(handle, n_samples);
   auto distBuffer         = raft::make_device_matrix<DataT, IndexT>(handle, n_trials, n_samples);
-  // w_x * d^2(x, C), only needed with sample_weight
+  auto normalizedWeight =
+    raft::make_device_vector<DataT, IndexT>(handle, sample_weight.has_value() ? n_samples : 0);
   auto weightedMinClusterDistance =
     raft::make_device_vector<DataT, IndexT>(handle, sample_weight.has_value() ? n_samples : 0);
 
@@ -183,12 +184,12 @@ void kmeansPlusPlus(
 
   // Device and matrix views
   raft::device_vector_view<IndexT, IndexT> indices_view(indices.data_handle(), n_trials);
-  auto const_weights_view = raft::make_const_mdspan(minClusterDistance.view());
-  auto sampling_weights_view = sample_weight.has_value()
-                                 ? raft::make_const_mdspan(weightedMinClusterDistance.view())
-                                 : const_weights_view;
-  const DataT* sample_weight_ptr =
-    sample_weight.has_value() ? sample_weight->data_handle() : nullptr;
+  auto const_weights_view           = raft::make_const_mdspan(minClusterDistance.view());
+  auto const_normalized_weight_view = raft::make_const_mdspan(normalizedWeight.view());
+  auto sampling_weights_view        = sample_weight.has_value()
+                                        ? raft::make_const_mdspan(weightedMinClusterDistance.view())
+                                        : const_weights_view;
+  const DataT* weight_ptr = sample_weight.has_value() ? normalizedWeight.data_handle() : nullptr;
   auto const_indices_view =
     raft::make_device_vector_view<const IndexT, IndexT>(indices.data_handle(), n_trials);
   auto const_X_view =
@@ -242,13 +243,26 @@ void kmeansPlusPlus(
   std::mt19937 gen(params.rng_state.seed);
   std::uniform_int_distribution<> dis(0, n_samples - 1);
 
+  if (sample_weight.has_value()) {
+    auto d_wt_sum = raft::make_device_scalar<DataT>(handle, DataT{0});
+    weightSum(handle, *sample_weight, d_wt_sum.view(), true);
+    const DataT* d_wt_sum_ptr = d_wt_sum.data_handle();
+    raft::linalg::map(
+      handle,
+      normalizedWeight.view(),
+      [n_samples, d_wt_sum_ptr] __device__(DataT w) {
+        return w / *d_wt_sum_ptr * static_cast<DataT>(n_samples);
+      },
+      *sample_weight);
+  }
+
   // <<< Step-1 >>>: C <-- sample a point uniformly (or proportionally to sample_weight) from X
   IndexT initialCentroidIdx = 0;
   if (sample_weight.has_value()) {
     raft::random::discrete(handle,
                            rng,
                            raft::make_device_vector_view<IndexT, IndexT>(indices.data_handle(), 1),
-                           *sample_weight);
+                           const_normalized_weight_view);
     raft::copy(handle,
                raft::make_host_scalar_view(&initialCentroidIdx),
                raft::make_device_scalar_view(indices.data_handle()));
@@ -296,7 +310,7 @@ void kmeansPlusPlus(
                         weightedMinClusterDistance.view(),
                         raft::mul_op{},
                         const_weights_view,
-                        *sample_weight);
+                        const_normalized_weight_view);
     }
     raft::random::discrete(handle, rng, indices_view, sampling_weights_view);
     raft::matrix::gather(handle, const_X_view, const_indices_view, candidates_view);
@@ -329,8 +343,8 @@ void kmeansPlusPlus(
                                                    minDistBuf.extent(0)),
       static_cast<DataT>(0),
       false,
-      [sample_weight_ptr] __device__(DataT d, IndexT j) {
-        return sample_weight_ptr == nullptr ? d : d * sample_weight_ptr[j];
+      [weight_ptr] __device__(DataT d, IndexT j) {
+        return weight_ptr == nullptr ? d : d * weight_ptr[j];
       });
 
     // Greedy Choice - Choose the candidate that has minimum cluster cost

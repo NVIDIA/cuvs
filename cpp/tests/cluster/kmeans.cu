@@ -116,6 +116,62 @@ TYPED_TEST(KmeansTransformTest, DistancesAndBatching)
 }
 
 template <typename T>
+class KmeansScalableSeedingTest : public ::testing::Test {};
+
+TYPED_TEST_SUITE(KmeansScalableSeedingTest, KmeansTransformTypes);
+
+// k-means|| weights each candidate by the number of samples closest to it, so the single seed must
+// be the dense point: neither one of the outliers nor an average of the candidates.
+TYPED_TEST(KmeansScalableSeedingTest, PicksDenseCandidate)
+{
+  using T                  = TypeParam;
+  constexpr int n_dense    = 10000;
+  constexpr int n_outliers = 4;
+  constexpr int n_samples  = n_dense + n_outliers;
+  constexpr int n_features = 2;
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  // n_dense copies of the origin, then outliers at (100, 100), (200, 100), ...
+  std::vector<T> h_X(n_samples * n_features, T{0});
+  for (int i = 0; i < n_outliers; ++i) {
+    h_X[(n_dense + i) * n_features]     = T(100 * (i + 1));
+    h_X[(n_dense + i) * n_features + 1] = T{100};
+  }
+  auto X        = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
+  auto centroid = raft::make_device_matrix<T, int>(handle, 1, n_features);
+  raft::update_device(X.data_handle(), h_X.data(), h_X.size(), stream);
+
+  for (uint64_t seed : {0, 1, 2}) {
+    SCOPED_TRACE(::testing::Message() << "seed=" << seed);
+    cluster::kmeans::params params;
+    params.n_clusters = 1;
+    params.init       = cluster::kmeans::params::KMeansPlusPlus;
+    // Large enough to sample every outlier as a candidate
+    params.oversampling_factor = 100;
+    // Without Lloyd iterations, fit returns the seeds
+    params.max_iter       = 0;
+    params.rng_state.seed = seed;
+
+    T inertia  = 0;
+    int n_iter = 0;
+    cluster::kmeans::fit(handle,
+                         params,
+                         raft::make_const_mdspan(X.view()),
+                         std::optional<raft::device_vector_view<const T, int>>{std::nullopt},
+                         centroid.view(),
+                         raft::make_host_scalar_view(&inertia),
+                         raft::make_host_scalar_view(&n_iter));
+
+    std::vector<T> h_centroid(n_features);
+    raft::update_host(h_centroid.data(), centroid.data_handle(), n_features, stream);
+    raft::resource::sync_stream(handle);
+    EXPECT_EQ(h_centroid[0], T{0});
+    EXPECT_EQ(h_centroid[1], T{0});
+  }
+}
+
+template <typename T>
 struct KmeansInputs {
   int n_row;
   int n_col;
