@@ -122,10 +122,9 @@ void run_fp16_fit(const Fp16FitCase& test)
     }
   }
 
-  auto d_input   = to_device(handle, input, rows, d);
-  auto d_input32 = to_device(handle, promoted, rows, d);
-  auto d_weights = to_device(handle, weights, rows, IndexT{1});
-  // Holds the initial centroids, and the fitted centroids once fit returns.
+  auto d_input     = to_device(handle, input, rows, d);
+  auto d_input32   = to_device(handle, promoted, rows, d);
+  auto d_weights   = to_device(handle, weights, rows, IndexT{1});
   auto d_centroids = to_device(handle, initial, clusters, d);
   std::optional<raft::device_vector_view<const float, IndexT>> sample_weight;
   if (test.weighted) {
@@ -159,9 +158,11 @@ void run_fp16_fit(const Fp16FitCase& test)
   EXPECT_GE(iterations, 1);
   EXPECT_LE(iterations, p.max_iter);
 
+  // verify inertia
   const auto ref = host_reference(promoted, weights, fitted, rows, d, clusters);
   EXPECT_NEAR(inertia, ref.cost, std::max(1.e-4, ref.cost * 2.e-5));
-  // Weighted means are not FP16 values: one such centroid shows the centroids stay FP32.
+
+  // verify centroids
   bool has_non_fp16_value = false;
   for (IndexT c = 0; c < clusters; ++c) {
     for (IndexT j = 0; j < d; ++j) {
@@ -186,7 +187,7 @@ void run_fp16_fit(const Fp16FitCase& test)
     return result;
   };
   auto d_labels   = raft::make_device_vector<int, IndexT>(handle, rows);
-  auto d_labels32 = raft::make_device_vector<IndexT, IndexT>(handle, rows);  // not checked
+  auto d_labels32 = raft::make_device_vector<IndexT, IndexT>(handle, rows);
   const float fp16_inertia =
     predict_inertia(raft::make_const_mdspan(d_input.view()), d_labels.view());
   const float fp32_inertia =
@@ -196,15 +197,15 @@ void run_fp16_fit(const Fp16FitCase& test)
   raft::resource::sync_stream(handle);
   EXPECT_EQ(labels, ref.labels);
 
-  // FP16 predict inertia must match one of, depending on the backend that ran:
-  // - the true cost against the FP32 centroids (native FP16 kernel; 0.5% covers its FP16 rounding);
-  // - FP32 predict on the promoted input (no native kernel: FP16 runs that path, maybe in TF32).
+  // FP16 predict inertia must match one of, depending on the backend:
+  // - Native FP16: matches the true cost (3% covers the FP32 rounding of fast, expanded L2);
+  // - Non-native FP32: matches the FP32 predict on the promoted input
   struct Expected {
     const char* name;
     double value;
     double rel_tol;
   };
-  const Expected expected[] = {{"FP32-centroid cost", ref.cost, 5.e-3},
+  const Expected expected[] = {{"FP32-centroid cost", ref.cost, 3.e-2},
                                {"FP32 predict inertia", fp32_inertia, 1.e-3}};
   const bool matches  = std::any_of(std::begin(expected), std::end(expected), [&](const auto& e) {
     return std::abs(fp16_inertia - e.value) <= e.value * e.rel_tol;
@@ -324,6 +325,35 @@ TEST(KMeansFp16, RejectsCentroidsOutsideFp16Range)
   EXPECT_THROW(cluster_cost(handle, x, c, raft::make_host_scalar_view(&inertia)),
                raft::logic_error);
 }
+
+// cluster_cost must measure against the FP32 centroids even when the native FP16 kernel exists
+template <typename IndexT>
+void expect_cost_uses_fp32_centroids()
+{
+  raft::resources handle;
+  constexpr IndexT rows = 100, d = 32, clusters = 8;
+  std::vector<half> input(rows * d);
+  // 2049: FP32, FP16 will round it to 2048 or 2050.
+  const std::vector<float> centers(clusters * d, 2049.f);
+  for (IndexT i = 0; i < rows; ++i) {
+    // rows 0–49 are all 2048 (2049 - 1) and rows 50–99 are all 2050 (2049 + 1)
+    std::fill_n(input.begin() + i * d, d, half(i < rows / 2 ? 2048.f : 2050.f));
+  }
+  const auto x = to_device(handle, input, rows, d);
+  const auto c = to_device(handle, centers, clusters, d);
+
+  float cost = 0;
+  cluster_cost(handle,
+               raft::make_const_mdspan(x.view()),
+               raft::make_const_mdspan(c.view()),
+               raft::make_host_scalar_view(&cost));
+  // Expect centroids not rounded to FP16. So cost = rows * d * 1, not rows/2 * d * 2^2.
+  EXPECT_FLOAT_EQ(cost, rows * d * 1);
+}
+
+TEST(KMeansFp16, ClusterCostUsesFp32CentroidsInt32) { expect_cost_uses_fp32_centroids<int>(); }
+
+TEST(KMeansFp16, ClusterCostUsesFp32CentroidsInt64) { expect_cost_uses_fp32_centroids<int64_t>(); }
 
 TEST(KMeansFp16, PredictRejectsMismatchedCentroids)
 {
