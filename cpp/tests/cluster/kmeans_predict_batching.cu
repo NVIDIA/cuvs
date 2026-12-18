@@ -272,6 +272,9 @@ TEST(KMeansPromotedBatchRows, FitsTheFp32CopyInL2)
   EXPECT_EQ(detail::promoted_batch_rows(10'000'000, 64, h100_row_step, l2), h100_row_step);
   // d = 128: no step fits in half of L2, but one fits in all of it (102,400 rows).
   EXPECT_EQ(detail::promoted_batch_rows(10'000'000, 128, h100_row_step, l2), h100_row_step);
+  // An FP16 copy has half the bytes: d = 64 then fits as many rows as an FP32 copy of d = 32.
+  EXPECT_EQ(detail::promoted_batch_rows(10'000'000, 64, h100_row_step, l2, sizeof(half)),
+            3 * h100_row_step);
   // Fewer rows than one chunk: all of them.
   EXPECT_EQ(detail::promoted_batch_rows(1000, 128, h100_row_step, l2), 1000);
   EXPECT_EQ(detail::promoted_batch_rows(0, 128, h100_row_step, l2), 0);

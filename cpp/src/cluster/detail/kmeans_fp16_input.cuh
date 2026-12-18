@@ -52,7 +52,7 @@ IndexT fp16_chunk_rows(raft::resources const& handle,
                        bool accurate_distances = false)
 {
   if (!accurate_distances &&
-      fp16_assigns_natively(handle, x, n_rows, n_clusters, n_features, metric)) {
+      top_1_nn_available(handle, x, n_rows, n_clusters, n_features, metric)) {
     return batch_rows(handle, n_rows, n_features, sizeof(half) * n_features);
   }
   return promoted_batch_rows(handle, n_rows, n_features);

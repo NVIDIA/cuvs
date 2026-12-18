@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <limits>
@@ -319,29 +320,32 @@ IndexT batch_rows(raft::resources const& handle,
     batch_rows(n_rows, n_cols, bytes_per_row, row_step, user_rows, memory_cap));
 }
 
-/** Rows per FP32 copy when not even one row step of it fits in L2. */
+/** Rows per converted copy when not even one row step of it fits in L2. */
 inline constexpr std::int64_t kmeans_promoted_fallback_rows = 32768;
 
 /**
- * Rows per chunk of an FP32 copy of FP16 rows. The copy is read straight back, so it should stay
- * in L2: the most whole row steps whose FP32 copy fits in half of `l2_bytes` (the 1-NN kernel's
- * centroids and outputs share L2; on B200 half beat full L2 by up to 11%), else one step if it fits
- * in all of `l2_bytes`, else kmeans_promoted_fallback_rows. A chunk holds at most INT_MAX elements.
+ * Rows per chunk of a converted copy of the input rows (FP16 or 8-bit rows to FP32, or 8-bit rows
+ * to FP16). The copy is read straight back, so it should stay in L2: the most whole row steps whose
+ * copy fits in half of `l2_bytes` (the 1-NN kernel's centroids and outputs share L2; on B200 half
+ * beat full L2 by up to 11%), else one step if it fits in all of `l2_bytes`, else
+ * kmeans_promoted_fallback_rows. A chunk holds at most INT_MAX elements.
  *
- * @param n_rows   rows to promote
- * @param n_cols   elements per row
- * @param row_step whole-wave step: 512 rows per SM
- * @param l2_bytes L2 cache size
+ * @param n_rows     rows to convert
+ * @param n_cols     elements per row
+ * @param row_step   whole-wave step: 512 rows per SM
+ * @param l2_bytes   L2 cache size
+ * @param elem_bytes bytes per element of the copy
  * @return rows per chunk, in [1, n_rows] (0 when there are no rows)
  */
 inline std::int64_t promoted_batch_rows(std::int64_t n_rows,
                                         std::int64_t n_cols,
                                         std::int64_t row_step,
-                                        std::size_t l2_bytes)
+                                        std::size_t l2_bytes,
+                                        std::size_t elem_bytes = sizeof(float))
 {
   if (n_rows <= 0) { return 0; }
   n_cols                        = std::max<std::int64_t>(n_cols, 1);
-  const auto fitting_rows       = static_cast<std::int64_t>(l2_bytes / (sizeof(float) * n_cols));
+  const auto fitting_rows       = static_cast<std::int64_t>(l2_bytes / (elem_bytes * n_cols));
   const std::int64_t half_steps = fitting_rows / 2 / row_step;
   const std::int64_t chunk_rows = half_steps > 0             ? half_steps * row_step
                                   : fitting_rows >= row_step ? row_step
@@ -371,25 +375,34 @@ auto with_int64_extents(raft::device_matrix_view<T, IndexT> m)
 
 /** promoted_batch_rows() on this device. */
 template <typename IndexT>
-IndexT promoted_batch_rows(raft::resources const& handle, IndexT n_rows, IndexT n_cols)
+IndexT promoted_batch_rows(raft::resources const& handle,
+                           IndexT n_rows,
+                           IndexT n_cols,
+                           std::size_t elem_bytes = sizeof(float))
 {
   const auto& props = raft::resource::get_device_properties(handle);
   const std::int64_t row_step =
     cuvs::distance::detail::fused_1nn_cutile_wave_rows_per_sm * props.multiProcessorCount;
-  return static_cast<IndexT>(
-    promoted_batch_rows(n_rows, n_cols, row_step, static_cast<std::size_t>(props.l2CacheSize)));
+  return static_cast<IndexT>(promoted_batch_rows(
+    n_rows, n_cols, row_step, static_cast<std::size_t>(props.l2CacheSize), elem_bytes));
 }
 
-/** Whether top_1_nn assigns FP16 rows of this shape natively, without promoting them to FP32. */
-template <typename IndexT>
-bool fp16_assigns_natively(raft::resources const& handle,
-                           const half* x,
-                           IndexT n_rows,
-                           IndexT n_clusters,
-                           IndexT n_features,
-                           cuvs::distance::DistanceType metric)
+/**
+ * Whether top_1_nn assigns rows of this type and shape with its default backends, for FP16 rows
+ * without promoting them to FP32. The probe reads no data, only addresses: `x` also stands for the
+ * centroids, and a null `x` (rows still to be converted into an aligned buffer) for any 16-byte
+ * aligned address.
+ */
+template <typename DataT, typename IndexT>
+bool top_1_nn_available(raft::resources const& handle,
+                        const DataT* x,
+                        IndexT n_rows,
+                        IndexT n_clusters,
+                        IndexT n_features,
+                        cuvs::distance::DistanceType metric)
 {
-  // `x` also stands for the FP16 centroid copy: only the shape and the alignment matter.
+  alignas(16) static constexpr std::byte aligned_address[16]{};
+  if (x == nullptr) { x = reinterpret_cast<const DataT*>(aligned_address); }
   return cuvs::distance::probe_top_1_nn(handle,
                                         x,
                                         x,
