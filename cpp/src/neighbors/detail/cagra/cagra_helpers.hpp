@@ -15,13 +15,17 @@ constexpr static size_t kOptimizeBatchSize = 256 * 1024;
 /** The query chunk size (search batch size) of the iterative CAGRA graph build. */
 constexpr static size_t kIterativeBuildChunkSize = 8192;
 
-/** The largest node sample of the bridging pass. */
+/** Target upper bound on the total sample size. */
 constexpr static size_t kBridgeMaxSample = size_t{1} << 17;
 
-/** Graph edges per bridging link: a sampled node gets graph_degree / kBridgeDegreePerLink links. */
+/**
+ * Graph edges per bridging link: a sampled node gets max(1, graph_degree / kBridgeDegreePerLink)
+ * links, capped at kMaxLinks; this is also the initial sampling ratio. Too many links weaken the
+ * local neighborhoods of the CAGRA graph, too few reduce the connectivity between the components.
+ */
 constexpr static size_t kBridgeDegreePerLink = 4;
 
-/** The device memory of one batch of candidate lists in a graph bridging pass. */
+/** Device memory of one batch of candidate lists, so they never exist for all samples at once. */
 constexpr static size_t kBridgeCandidateBatchBytes = size_t{256} << 20;
 
 /** Upper bound of the device memory of bridging a disconnected graph after optimize. */

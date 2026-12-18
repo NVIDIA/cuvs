@@ -44,15 +44,30 @@ namespace {
 
 constexpr uint32_t kNoLink       = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t kPruneWarps   = 4;
-constexpr uint32_t kMaxLinks     = 256;
 constexpr uint32_t kProjectWarps = 4;
 constexpr uint64_t kMaxSample    = helpers::kBridgeMaxSample;
-// Candidates per node: kCandidateCoverage times the median number of samples per component.
+
+/** Limits the number of selected links per sample */
+constexpr uint32_t kMaxLinks = 256;
+
+/** Candidate list length in samples of a median-sized component, to reach other components. */
 constexpr uint64_t kCandidateCoverage = 8;
-constexpr uint64_t kMinCandidates     = 128;
-constexpr uint64_t kMaxCandidates     = 1024;
-constexpr int kMaxPasses              = 3;
-// Share of a full row that bridges may replace.
+
+/**
+ * Bounds of the candidate list length per sampled node.
+ * The ratio kMaxCandidates / kCandidateCoverage (= 128) also defines
+ * the approximate per-component sampling cap.
+ */
+constexpr uint64_t kMinCandidates = 128;
+constexpr uint64_t kMaxCandidates = 1024;
+
+/**
+ * Maximum number of bridging passes. Higher values can increase the chance of full connectivity,
+ * but can also increase the build time.
+ */
+constexpr int kMaxPasses = 3;
+
+/** Maximum share of a row's existing edges that bridge links may replace in one pass. */
 constexpr double kMaxRowShare = 0.5;
 
 struct is_nonzero {
@@ -840,11 +855,24 @@ auto write_links(
 }
 
 /**
- * Connects the weak components of a CAGRA graph. Each pass samples every component, finds a
- * candidate list per sampled node among the samples, prunes it HNSW-style to num_links = degree /
- * kBridgeDegreePerLink links (with at least one leaving the component), and writes the links both
- * ways into the graph. A device-accessible graph is changed in place; a host graph has its sampled
- * rows staged through the device. Out of device memory, it stops early and leaves a valid graph.
+ * CAGRA bridging: Improvement of CAGRA graph connectivity through distance-based bridging of weakly
+ * connected components.
+ *
+ * Motivation: On datasets with well-separated clusters, the intermediate kNN graph
+ * may consist of multiple weakly connected components (WCCs).
+ * CAGRA optimization cannot recover connectivity between disconnected components.
+ * This can significantly reduce search recall, especially when the search
+ * starts from a limited number of entry points, as in HNSW base-layer search
+ * on a graph constructed by CAGRA (see cuVS issue #2955).
+ *
+ * This bridging pass intends to improve connectivity after CAGRA optimize.
+ * The bridging pass is only applied if WCC>1, and does not guarantee connectivity.
+ *
+ * Algorithm: Each pass labels the WCCs with union-find and samples nodes from each WCC.
+ * A brute-force search among the samples finds candidate links. The HNSW heuristic selects
+ * diverse links, with at least one link leaving the WCC if possible. The links are inserted
+ * in both directions into free or replaceable slots of the graph.
+ * The algorithm is repeated while the number of WCCs decreases, at most kMaxPasses times.
  */
 template <typename T, typename Accessor>
 void bridge_graph(
