@@ -7,6 +7,7 @@
 
 #include "../../core/nvtx.hpp"
 #include "../../core/omp_wrapper.hpp"
+#include "cagra/ace_memory.hpp"
 #include "hnsw_layered_format.hpp"
 
 #include <cuvs/neighbors/brute_force.hpp>
@@ -56,6 +57,32 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+namespace cuvs::neighbors::hnsw::detail {
+
+inline auto hnsw_upper_layer_degree(size_t row_count, size_t M) -> size_t
+{
+  return row_count > M ? M : row_count > 0 ? row_count - 1 : 0;
+}
+
+inline auto elapsed_ms_since(std::chrono::steady_clock::time_point start) -> int64_t
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                               start)
+    .count();
+}
+
+template <typename T>
+void all_neighbors_graph(raft::resources const& res,
+                         raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
+                         raft::host_matrix_view<uint32_t, int64_t, raft::row_major> neighbors,
+                         cuvs::distance::DistanceType metric);
+
+}  // namespace cuvs::neighbors::hnsw::detail
+
+#include "hnsw/external_build.cuh"
+#include "hnsw/index_impl.hpp"
+#include "hnsw/serialize_layout.hpp"
 
 namespace cuvs::neighbors::hnsw::detail {
 
@@ -158,36 +185,6 @@ inline constexpr bool is_device_cagra_hnsw_export_index_v =
   std::is_same_v<CagraIndexT, cuvs::neighbors::cagra::device_padded_index<T, uint32_t>> ||
   std::is_same_v<CagraIndexT, cuvs::neighbors::cagra::device_standard_index<T, uint32_t>>;
 
-// This is needed as hnswlib hardcodes the distance type to float
-// or int32_t in certain places. However, we can solve uint8 or int8
-// natively with the patch cuVS applies. We could potentially remove
-// all the hardcodes and propagate templates throughout hnswlib, but
-// as of now it's not needed.
-template <typename T>
-struct hnsw_dist_t {
-  using type = void;
-};
-
-template <>
-struct hnsw_dist_t<float> {
-  using type = float;
-};
-
-template <>
-struct hnsw_dist_t<half> {
-  using type = float;
-};
-
-template <>
-struct hnsw_dist_t<uint8_t> {
-  using type = int;
-};
-
-template <>
-struct hnsw_dist_t<int8_t> {
-  using type = int;
-};
-
 // Map the dataset element type to a cudaDataType_t. This is a host-only helper that
 // intentionally avoids pulling CUDA/device dependencies.
 template <typename T>
@@ -212,132 +209,6 @@ inline cudaDataType_t to_cuda_data_type<uint8_t>()
 {
   return CUDA_R_8U;
 }
-
-template <typename T>
-struct index_impl : index<T> {
- public:
-  /**
-   * @brief load a base-layer-only hnswlib index originally saved from a built CAGRA index
-   *
-   * @param[in] filepath path to the index
-   * @param[in] dim dimensions of the training dataset
-   * @param[in] metric distance metric to search. Supported metrics ("L2Expanded", "InnerProduct")
-   * @param[in] hierarchy hierarchy used for upper HNSW layers
-   * @param[in] output_format output artifact format
-   */
-  index_impl(int dim,
-             cuvs::distance::DistanceType metric,
-             HnswHierarchy hierarchy,
-             HnswOutputFormat output_format = HnswOutputFormat::HNSWLIB)
-    : index<T>{dim, metric, hierarchy, output_format}
-  {
-    if (metric == cuvs::distance::DistanceType::InnerProduct) {
-      space_ = std::make_unique<hnswlib::InnerProductSpace<T, typename hnsw_dist_t<T>::type>>(dim);
-    } else if (metric == cuvs::distance::DistanceType::L2Expanded) {
-      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
-        space_ = std::make_unique<hnswlib::L2Space<T, typename hnsw_dist_t<T>::type>>(dim);
-      } else if constexpr (std::is_same_v<T, std::int8_t> or std::is_same_v<T, std::uint8_t>) {
-        space_ = std::make_unique<hnswlib::L2SpaceI<T>>(dim);
-      }
-    }
-
-    RAFT_EXPECTS(space_ != nullptr, "Unsupported metric type was used");
-  }
-
-  /**
-  @brief Get hnswlib index
-  */
-  auto get_index() const -> void const* override { return appr_alg_.get(); }
-
-  /**
-  @brief Set ef for search
-  */
-  void set_ef(int ef) const override
-  {
-    ensure_loaded();
-    appr_alg_->ef_ = ef;
-  }
-
-  /**
-  @brief Set index
-   */
-  void set_index(std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>&& index)
-  {
-    appr_alg_ = std::move(index);
-  }
-
-  /**
-  @brief Get space
-   */
-  auto get_space() const -> hnswlib::SpaceInterface<typename hnsw_dist_t<T>::type>*
-  {
-    return space_.get();
-  }
-
-  /**
-  @brief Set file descriptor for disk-backed index
-   */
-  void set_file_descriptor(cuvs::util::file_descriptor&& fd) { hnsw_fd_.emplace(std::move(fd)); }
-
-  /**
-  @brief Get file descriptor
-   */
-  auto file_descriptor() const -> const std::optional<cuvs::util::file_descriptor>&
-  {
-    return hnsw_fd_;
-  }
-
-  /**
-  @brief Get file path for disk-backed index
-   */
-  std::string file_path() const override
-  {
-    if (hnsw_fd_.has_value() && hnsw_fd_->is_valid()) { return hnsw_fd_->get_path(); }
-    return "";
-  }
-
-  /**
-  @brief Ensure the index is loaded into memory.
-         If the index is disk-backed and not yet loaded, this will load it from the file.
-   */
-  void ensure_loaded() const
-  {
-    if (appr_alg_ != nullptr) { return; }  // Already loaded
-
-    // Check if we have a file descriptor to load from
-    if (!hnsw_fd_.has_value() || !hnsw_fd_->is_valid()) {
-      RAFT_FAIL("Cannot load HNSW index: no file descriptor available and index not in memory");
-    }
-
-    std::string filepath = hnsw_fd_->get_path();
-    RAFT_EXPECTS(!filepath.empty(), "Cannot load HNSW index: file path is empty");
-    RAFT_EXPECTS(std::filesystem::exists(filepath),
-                 "Cannot load HNSW index: file does not exist: %s",
-                 filepath.c_str());
-
-    RAFT_LOG_INFO("Loading HNSW index from disk: %s", filepath.c_str());
-
-    try {
-      RAFT_EXPECTS(this->output_format() != HnswOutputFormat::GRAPH_ONLY,
-                   "Layered HNSW indexes must be loaded with the two-filename hnsw::deserialize "
-                   "overload so a local dataset can be provided.");
-      appr_alg_ = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-        space_.get(), filepath);
-      if (this->hierarchy() == HnswHierarchy::NONE) { appr_alg_->base_layer_only = true; }
-    } catch (const std::bad_alloc& e) {
-      RAFT_FAIL(
-        "Failed to load HNSW index from '%s': insufficient host memory. "
-        "The index is too large to fit in available RAM. "
-        "Consider using a machine with more memory or reducing the dataset size.",
-        filepath.c_str());
-    }
-  }
-
- private:
-  mutable std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>> appr_alg_;
-  std::unique_ptr<hnswlib::SpaceInterface<typename hnsw_dist_t<T>::type>> space_;
-  std::optional<cuvs::util::file_descriptor> hnsw_fd_;
-};
 
 template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
 std::enable_if_t<hierarchy == HnswHierarchy::NONE && is_cagra_hnsw_export_index_v<T, CagraIndexT>,
@@ -551,18 +422,6 @@ struct hnsw_level_plan {
     return hist.empty() ? 0 : n_rows - hist[0];
   }
 };
-
-inline auto hnsw_upper_layer_degree(size_t row_count, size_t M) -> size_t
-{
-  return row_count > M ? M : row_count > 0 ? row_count - 1 : 0;
-}
-
-inline auto elapsed_ms_since(std::chrono::steady_clock::time_point start) -> int64_t
-{
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
-                                                               start)
-    .count();
-}
 
 inline auto elapsed_ms(std::chrono::steady_clock::duration elapsed) -> double
 {
@@ -1387,8 +1246,7 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   // initialize dummy HNSW index to retrieve constants
   auto hnsw_index = std::make_unique<index_impl<T>>(dim, metric, params.hierarchy);
 
-  int odd_graph_degree = graph_degree_int % 2;
-  auto appr_algo       = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+  auto appr_algo = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
     hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
 
   bool create_hierarchy = params.hierarchy != HnswHierarchy::NONE;
@@ -1408,6 +1266,8 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   appr_algo->enterpoint_node_ = create_hierarchy ? row_ids_by_level(row_ids_by_level.size() - 1)
                                                  : static_cast<size_t>(n_rows / 2);
   appr_algo->maxlevel_        = create_hierarchy ? hierarchy.max_level() : 1;
+  auto serialize_layout =
+    external::hnsw_serialize_layout_from_algorithm<T>(*appr_algo, n_rows, dim, graph_degree_int);
 
   // write header information
   RAFT_LOG_DEBUG("Writing HNSW header: offsetLevel0=%zu, n_rows=%zu, size_data_per_element=%zu",
@@ -1421,33 +1281,7 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
                  appr_algo->maxM0_,
                  appr_algo->M_);
 
-  // offset_level_0
-  os.write(reinterpret_cast<char*>(&appr_algo->offsetLevel0_), sizeof(std::size_t));
-  // 8 max_element - override with n_rows
-  size_t num_elements = (size_t)n_rows;
-  os.write(reinterpret_cast<char*>(&num_elements), sizeof(std::size_t));
-  // 16 curr_element_count - override with n_rows
-  os.write(reinterpret_cast<char*>(&num_elements), sizeof(std::size_t));
-  // 24 size_data_per_element
-  os.write(reinterpret_cast<char*>(&appr_algo->size_data_per_element_), sizeof(std::size_t));
-  // 32 label_offset
-  os.write(reinterpret_cast<char*>(&appr_algo->label_offset_), sizeof(std::size_t));
-  // 40 offset_data
-  os.write(reinterpret_cast<char*>(&appr_algo->offsetData_), sizeof(std::size_t));
-  // 48 maxlevel
-  os.write(reinterpret_cast<char*>(&appr_algo->maxlevel_), sizeof(int));
-  // 52 enterpoint_node
-  os.write(reinterpret_cast<char*>(&appr_algo->enterpoint_node_), sizeof(int));
-  // 56 maxM
-  os.write(reinterpret_cast<char*>(&appr_algo->maxM_), sizeof(std::size_t));
-  // 64 maxM0
-  os.write(reinterpret_cast<char*>(&appr_algo->maxM0_), sizeof(std::size_t));
-  // 72 M
-  os.write(reinterpret_cast<char*>(&appr_algo->M_), sizeof(std::size_t));
-  // 80 mult
-  os.write(reinterpret_cast<char*>(&appr_algo->mult_), sizeof(double));
-  // 88 ef_construction
-  os.write(reinterpret_cast<char*>(&appr_algo->ef_construction_), sizeof(std::size_t));
+  external::write_hnsw_header_fields(os, serialize_layout);
 
   // host queries
   auto host_query_set =
@@ -1464,7 +1298,6 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   RAFT_LOG_INFO("Writing base level");
   size_t bytes_written = 0;
   float GiB            = 1 << 30;
-  IdxT zero            = 0;
   RAFT_EXPECTS(appr_algo->size_data_per_element_ ==
                  dim * sizeof(T) + appr_algo->maxM0_ * sizeof(IdxT) + sizeof(int) + sizeof(size_t),
                "Size data per element mismatch");
@@ -1485,37 +1318,15 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
     for (int64_t batch_idx = 0; batch_idx < current_batch_size; batch_idx++) {
       const int64_t i = batch_start + batch_idx;
 
-      // Variable-degree graphs pad unused neighbor slots with kInvalidNeighbor; the per-node
-      // hnswlib link-list size is the number of valid neighbors before the first sentinel.
       const IdxT* graph_row = &graph_buffer(batch_idx, 0);
-      int actual_degree_int = graph_degree_int;
-      for (int gj = 0; gj < graph_degree_int; gj++) {
-        if (graph_row[gj] == cuvs::neighbors::cagra::kInvalidNeighbor<IdxT>) {
-          actual_degree_int = gj;
-          break;
-        }
-      }
-      os.write(reinterpret_cast<char*>(&actual_degree_int), sizeof(int));
-      os.write(reinterpret_cast<const char*>(graph_row), sizeof(IdxT) * graph_degree_int);
-
-      if (odd_graph_degree) {
-        RAFT_EXPECTS(odd_graph_degree == static_cast<int>(appr_algo->maxM0_) - graph_degree_int,
-                     "Odd graph degree mismatch");
-        os.write(reinterpret_cast<char*>(&zero), sizeof(IdxT));
-      }
-
-      const T* data_row = &dataset_buffer(batch_idx, 0);
-      os.write(reinterpret_cast<const char*>(data_row), sizeof(T) * dim);
+      const T* data_row     = &dataset_buffer(batch_idx, 0);
+      external::write_hnsw_base_row<T>(
+        os, serialize_layout, graph_row, data_row, label_buffer(batch_idx));
 
       if (create_hierarchy && levels(i) > 0) {
         // position in query: position_by_row_id[i]-hist[0]
         std::copy(data_row, data_row + dim, &host_query_set(position_by_row_id(i) - hist[0], 0));
       }
-
-      // assign original label
-      auto label = static_cast<size_t>(label_buffer(batch_idx));
-      os.write(reinterpret_cast<char*>(&label), sizeof(std::size_t));
-
       bytes_written += appr_algo->size_data_per_element_;
 
       const auto end_clock = std::chrono::system_clock::now();
@@ -1571,11 +1382,12 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   bytes_written = 0;
   start_clock   = std::chrono::system_clock::now();
 
+  std::vector<IdxT> converted_neighbors(appr_algo->M_);
   for (int64_t i = 0; i < n_rows; i++) {
     size_t cur_level = create_hierarchy ? levels(i) : 0;
+    external::write_hnsw_upper_node_header(os, serialize_layout, cur_level);
     unsigned int linkListSize =
       create_hierarchy && cur_level > 0 ? appr_algo->size_links_per_element_ * cur_level : 0;
-    os.write(reinterpret_cast<char*>(&linkListSize), sizeof(int));
     bytes_written += sizeof(int);
     if (linkListSize) {
       for (size_t pt_level = 1; pt_level <= cur_level; pt_level++) {
@@ -1584,15 +1396,11 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
 
         IdxT* neighbors     = &neighbor_view(my_row, 0);
         unsigned int extent = neighbor_view.extent(1);
-        os.write(reinterpret_cast<char*>(&extent), sizeof(int));
         for (unsigned int j = 0; j < extent; j++) {
-          const IdxT converted = row_ids_by_level(neighbors[j] + offsets[pt_level - 1]);
-          os.write(reinterpret_cast<const char*>(&converted), sizeof(IdxT));
+          converted_neighbors[j] = row_ids_by_level(neighbors[j] + offsets[pt_level - 1]);
         }
+        external::write_hnsw_upper_block(os, serialize_layout, converted_neighbors.data(), extent);
         auto remainder = appr_algo->M_ - neighbor_view.extent(1);
-        for (size_t j = 0; j < remainder; j++) {
-          os.write(reinterpret_cast<char*>(&zero), sizeof(IdxT));
-        }
         bytes_written += (neighbor_view.extent(1) + remainder) * sizeof(IdxT) + sizeof(int);
         RAFT_EXPECTS(appr_algo->size_links_per_element_ ==
                        (neighbor_view.extent(1) + remainder) * sizeof(IdxT) + sizeof(int),
@@ -2222,35 +2030,46 @@ from_cagra(raft::resources const& res,
   return hnsw_index;
 }
 
-inline std::pair<size_t, size_t> get_available_memory(
-  std::optional<double> max_host_memory_gb = std::nullopt,
-  std::optional<double> max_gpu_memory_gb  = std::nullopt)
+template <typename T>
+size_t estimate_hnsw_host_memory(int64_t n_rows,
+                                 int64_t dim,
+                                 int graph_degree,
+                                 cuvs::distance::DistanceType metric,
+                                 HnswHierarchy hierarchy,
+                                 int ef_construction)
 {
-  size_t available_host_memory = cuvs::util::get_free_host_memory();
-  if (max_host_memory_gb.has_value() && max_host_memory_gb.value() > 0) {
-    const auto configured_host_memory =
-      static_cast<size_t>(max_host_memory_gb.value() * (1ULL << 30));
-    if (available_host_memory < configured_host_memory) {
-      RAFT_LOG_WARN(
-        "ACE: Actual host memory (%.2f GiB) is less than configured limit (%.2f GiB). Using "
-        "actual host memory.",
-        static_cast<double>(available_host_memory) / (1ULL << 30),
-        max_host_memory_gb.value());
-    } else {
-      available_host_memory = configured_host_memory;
-      RAFT_LOG_INFO("ACE: Using overridden host memory limit: %.2f GiB",
-                    max_host_memory_gb.value());
-    }
+  RAFT_EXPECTS(n_rows > 0 && dim > 0 && graph_degree > 0,
+               "HNSW host-memory estimate requires a positive shape and graph degree");
+
+  auto dummy_index = std::make_unique<index_impl<T>>(dim, metric, hierarchy);
+  auto dummy_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    dummy_index->get_space(), 1, (graph_degree + 1) / 2, ef_construction);
+
+  size_t per_element = dummy_algo->size_data_per_element_;
+  per_element += sizeof(void*) + sizeof(int) + sizeof(std::mutex);
+  per_element += 56;  // unordered_map node + bucket slot (upper bound)
+  if (hierarchy != HnswHierarchy::NONE) {
+    int m_used = std::max(2, (graph_degree + 1) / 2);
+    size_t size_links_per_element =
+      static_cast<size_t>(m_used) * sizeof(uint32_t) + sizeof(uint32_t);
+    per_element +=
+      static_cast<size_t>(size_links_per_element / std::log(static_cast<double>(m_used)));
   }
-  // Note: We use total device memory rather than free memory because RMM pools
-  // and other allocators may report artificially low free memory. The assumption
-  // is that the full device memory will be available for the build operation.
-  size_t available_device_memory = rmm::available_device_memory().second;
-  if (max_gpu_memory_gb.has_value() && max_gpu_memory_gb.value() > 0) {
-    available_device_memory = static_cast<size_t>(max_gpu_memory_gb.value() * (1ULL << 30));
-    RAFT_LOG_INFO("ACE: Using overridden GPU memory limit: %.2f GiB", max_gpu_memory_gb.value());
+
+  const size_t rows = static_cast<size_t>(n_rows);
+  if (rows > std::numeric_limits<size_t>::max() / per_element) {
+    return std::numeric_limits<size_t>::max();
   }
-  return std::make_pair(available_host_memory, available_device_memory);
+  return rows * per_element;
+}
+
+inline std::pair<size_t, size_t> get_available_memory(
+  std::optional<double> max_host_memory_gb = std::nullopt)
+{
+  // Use total device memory because RMM pools can make free memory appear artificially low.
+  return {cagra::detail::ace_resolve_available_memory(
+            cuvs::util::get_free_host_memory(), max_host_memory_gb, "host"),
+          rmm::available_device_memory().second};
 }
 
 inline void validate_output_format(const index_params& params)
@@ -2340,33 +2159,14 @@ std::unique_ptr<index<T>> from_cagra(
     int64_t dim          = dataset.has_value() ? dataset->extent(1) : cagra_index.dim();
     int graph_degree_int = static_cast<int>(cagra_index.graph().extent(1));
 
-    // Instantiate a size-1 dummy to read the exact per-element host footprint.
-    auto dummy_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric(), params.hierarchy);
-    auto dummy_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-      dummy_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
-
-    // The contiguous level-0 array (size_data_per_element_ = level-0 links + vector + label)
-    // dominates, but hnswlib allocates several additional per-element structures that are NOT
-    // part of it. These fixed-size costs (locks, hash map) don't shrink with the vector, so a
-    // flat percentage under-counts for low-dim/8-bit/small-M and hierarchical indexes. Model
-    // them explicitly instead:
-    //   - linkLists_   : char* per element
-    //   - element_levels_ : int per element
-    //   - link_list_locks_ : std::mutex per element (kept for the index lifetime)
-    //   - label_lookup_ : unordered_map<labeltype,tableint> node + bucket slot (~56 B upper bound)
-    //   - upper-level link lists (hierarchy != NONE only): expected
-    //     size_links_per_element / ln(M) bytes per element
-    size_t per_element = dummy_algo->size_data_per_element_;
-    per_element += sizeof(void*) + sizeof(int) + sizeof(std::mutex);
-    per_element += 56;  // unordered_map node + bucket slot (upper bound)
-    if (params.hierarchy != HnswHierarchy::NONE) {
-      int m_used = std::max(2, (graph_degree_int + 1) / 2);
-      size_t size_links_per_element =
-        static_cast<size_t>(m_used) * sizeof(uint32_t) + sizeof(uint32_t);
-      per_element +=
-        static_cast<size_t>(size_links_per_element / std::log(static_cast<double>(m_used)));
-    }
-    size_t required_host = static_cast<size_t>(n_rows) * per_element;
+    // Account for the contiguous level-0 storage plus hnswlib's per-element pointers, levels,
+    // locks, label map, and expected upper-level links.
+    size_t required_host = estimate_hnsw_host_memory<T>(n_rows,
+                                                        dim,
+                                                        graph_degree_int,
+                                                        cagra_index.metric(),
+                                                        params.hierarchy,
+                                                        params.ef_construction);
 
     // Honor an explicit host-memory limit from ACE params (if configured), mirroring
     // hnsw::build. This also makes the spill branch deterministically testable.
@@ -2972,14 +2772,74 @@ void deserialize(raft::resources const& res,
   *idx            = hnsw_index.release();
 }
 
+// Both explicit ACE and the fallback from ordinary CAGRA can still fit in memory.
+template <typename T, typename IdxT>
+std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
+  raft::resources const& res,
+  const index_params& params,
+  const cagra::index_params& cagra_params,
+  const graph_build_params::ace_params& ace,
+  int64_t rows,
+  int64_t dim)
+{
+  // The fused writer requires the full requested graph degree.
+  if (params.output_format != HnswOutputFormat::HNSWLIB ||
+      rows <= static_cast<int64_t>(cagra_params.intermediate_graph_degree)) {
+    return std::nullopt;
+  }
+
+  const auto partitions = cagra::detail::ace_initial_partition_count(ace.npartitions, rows);
+  cagra::detail::ace_memory_requirements memory{};
+  if (!cagra::detail::ace_check_use_disk_mode<T, IdxT>(res,
+                                                       ace.use_disk,
+                                                       ace.build_dir,
+                                                       rows,
+                                                       dim,
+                                                       partitions,
+                                                       cagra_params.intermediate_graph_degree,
+                                                       cagra_params.graph_degree,
+                                                       ace.max_host_memory_gb,
+                                                       ace.max_gpu_memory_gb,
+                                                       cagra_params.guarantee_connectivity,
+                                                       memory)) {
+    // During conversion both the CAGRA graph and the HNSW index must fit.
+    const auto required = estimate_hnsw_host_memory<T>(rows,
+                                                       dim,
+                                                       cagra_params.graph_degree,
+                                                       params.metric,
+                                                       params.hierarchy,
+                                                       params.ef_construction);
+    if (memory.cagra_graph_size < memory.available_host_memory &&
+        required < memory.available_host_memory - memory.cagra_graph_size) {
+      return std::nullopt;
+    }
+  }
+
+  RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
+               "Disk ACE HNSW construction does not support a CPU hierarchy");
+  cagra::detail::ace_external_plan_input input;
+  input.stage_file_bytes       = external::stage_file_bytes<T, IdxT>(ace.build_dir.size());
+  input.rows                   = rows;
+  input.dim                    = dim;
+  input.element_size           = sizeof(T);
+  input.M                      = params.M;
+  input.intermediate_degree    = cagra_params.intermediate_graph_degree;
+  input.graph_degree           = cagra_params.graph_degree;
+  input.requested_partitions   = ace.npartitions;
+  input.available_host_bytes   = memory.available_host_memory;
+  input.available_device_bytes = memory.available_gpu_memory;
+  input.guarantee_connectivity = cagra_params.guarantee_connectivity;
+  input.hierarchy              = params.hierarchy == HnswHierarchy::GPU;
+  return cagra::detail::make_ace_external_plan<IdxT>(input);
+}
+
 /**
  * @brief Build an HNSW index on the GPU using CAGRA graph building algorithm
  *
  * This function builds an HNSW index
  * 1. Converting HNSW parameters to CAGRA parameters
  * 2. Inspect memory requirements (fall back to ACE algorithm if memory constrained)
- * 3. Building a CAGRA index with the chosen algorithm in (2)
- * 4. Converting the CAGRA index to HNSW format (in-memory or disk-backed)
+ * 3. Building with ACE (direct partitioned HNSW) or in-memory CAGRA, then converting as needed
  */
 template <typename T>
 std::unique_ptr<index<T>> build(raft::resources const& res,
@@ -2988,17 +2848,17 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
 {
   common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::build<ACE>");
   validate_output_format(params);
+  RAFT_EXPECTS(params.M <= static_cast<size_t>(std::numeric_limits<int>::max() / 3),
+               "HNSW M is too large for CAGRA graph-degree parameters");
 
-  // GRAPH_ONLY materializes the layered index from disk-backed ACE artifacts, so it
-  // requires a GPU hierarchy and ACE disk mode with a build directory. Validate up front; this
-  // also forces the CAGRA build below onto the ACE disk path (use_ace becomes true because ACE
-  // params are set).
+  const auto* configured_ace =
+    std::get_if<graph_build_params::ace_params>(&params.graph_build_params);
   if (params.output_format == HnswOutputFormat::GRAPH_ONLY) {
-    RAFT_EXPECTS(std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params),
-                 "GRAPH_ONLY requires ACE parameters to be configured");
-    const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
-    RAFT_EXPECTS(ace.use_disk, "GRAPH_ONLY requires ACE disk mode (ace_params.use_disk = true)");
-    RAFT_EXPECTS(!ace.build_dir.empty(), "GRAPH_ONLY requires ace_params.build_dir to be set");
+    RAFT_EXPECTS(configured_ace != nullptr, "GRAPH_ONLY requires ACE parameters to be configured");
+    RAFT_EXPECTS(configured_ace->use_disk,
+                 "GRAPH_ONLY requires ACE disk mode (ace_params.use_disk = true)");
+    RAFT_EXPECTS(!configured_ace->build_dir.empty(),
+                 "GRAPH_ONLY requires ace_params.build_dir to be set");
   }
 
   cuvs::neighbors::cagra::index_params cagra_params =
@@ -3009,12 +2869,8 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
                                           params.metric);
   cagra_params.metric = params.metric;
 
-  // If the user explicitly configured ACE, honor it. Otherwise (default params) apply a
-  // heuristic that falls back to ACE only when an in-memory CAGRA build would not fit in
-  // the available host/device memory.
-  bool use_ace = std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params);
-
-  if (std::holds_alternative<std::monostate>(params.graph_build_params)) {
+  bool use_ace = configured_ace != nullptr;
+  if (!use_ace) {
     auto [required_host, required_dev] = cuvs::neighbors::cagra::helpers::cagra_build_mem_usage(
       res, dataset.extents(), to_cuda_data_type<T>(), cagra_params);
     auto [available_host, available_dev] = get_available_memory();
@@ -3029,25 +2885,30 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
       RAFT_LOG_INFO("We have sufficient memory to proceed with in memory build");
     } else {
       use_ace = true;
-      RAFT_LOG_INFO(
-        "Not enough host or device memory. Falling back to ACE build with optional disk spilling");
+      RAFT_LOG_INFO("Not enough host or device memory. Falling back to ACE partitioned HNSW build");
     }
   }
   if (use_ace) {
-    auto ace_params =
-      std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)
-        ? std::get<graph_build_params::ace_params>(params.graph_build_params)
-        : graph_build_params::ace_params{};
-
-    // Configure ACE parameters for CAGRA
-    cuvs::neighbors::cagra::graph_build_params::ace_params cagra_ace_params;
-    cagra_ace_params.npartitions        = ace_params.npartitions;
-    cagra_ace_params.ef_construction    = params.ef_construction;
-    cagra_ace_params.build_dir          = ace_params.build_dir;
-    cagra_ace_params.use_disk           = ace_params.use_disk;
-    cagra_ace_params.max_host_memory_gb = ace_params.max_host_memory_gb;
-    cagra_ace_params.max_gpu_memory_gb  = ace_params.max_gpu_memory_gb;
-    cagra_params.graph_build_params     = cagra_ace_params;
+    using CagraIndexT   = decltype(cagra::build(
+      res, cagra_params, cuvs::neighbors::make_host_standard_dataset_view(dataset)));
+    using IdxT          = typename CagraIndexT::index_type;
+    auto ace            = configured_ace ? *configured_ace : graph_build_params::ace_params{};
+    ace.ef_construction = params.ef_construction;
+    if (auto plan = plan_external_hnsw<T, IdxT>(
+          res, params, cagra_params, ace, dataset.extent(0), dataset.extent(1))) {
+      RAFT_LOG_INFO(
+        "hnsw::build - using ACE partitioned HNSW build with %zu partitions, planned host/device "
+        "peaks %.3f/%.3f GiB",
+        static_cast<size_t>(plan->partitions),
+        cagra::detail::to_gib(plan->host_peak_bytes),
+        cagra::detail::to_gib(plan->device_peak_bytes));
+      if (!configured_ace) {
+        ace.build_dir = external::create_automatic_build_directory(ace.build_dir);
+      }
+      return external::build_external<T, IdxT>(
+        res, params, dataset, *plan, ace.build_dir, cagra_params);
+    }
+    cagra_params.graph_build_params = std::move(ace);
   }
 
   // Public HNSW API uses host_matrix_view; CAGRA build expects a dataset view.
