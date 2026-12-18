@@ -7,6 +7,8 @@
 
 #include <hnswlib/hnswlib.h>
 
+#include <filesystem>
+#include <ios>
 #include <vector>
 
 namespace cuvs::neighbors::hnsw {
@@ -61,6 +63,23 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
 
   hnsw::extend(res, extend_params{1}, raft::make_const_mdspan(added.view()), *index);
   EXPECT_EQ(index->file_path(), original);
+
+  const auto missing = workspace.path() / "missing" / "index.bin";
+  EXPECT_THROW(hnsw::serialize(res, missing.string(), *index), std::ios_base::failure);
+#ifdef __linux__
+  // /dev/full opens successfully but fails writes with ENOSPC.
+  EXPECT_THROW(hnsw::serialize(res, "/dev/full", *index), std::ios_base::failure);
+#endif
+
+  const auto hard_link = workspace.path() / "hard-link.bin";
+  const auto symlink   = workspace.path() / "symlink.bin";
+  std::filesystem::create_hard_link(original, hard_link);
+  std::filesystem::create_symlink(original, symlink);
+  EXPECT_THROW(hnsw::serialize(res, original, *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
+
+  // The extended graph remains available for a retry at a different destination.
   hnsw::serialize(res, saved, *index);
   hnswlib::L2Space<float, float> space(dataset.extent(1));
   hnswlib::HierarchicalNSW<float> reloaded(&space, saved);

@@ -51,6 +51,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -287,6 +288,22 @@ struct index_impl : index<T> {
   // Loading for search leaves the backing file current. Extension changes only the in-memory graph.
   [[nodiscard]] bool can_copy_file() const noexcept { return file_is_current_; }
   void mark_modified() noexcept { file_is_current_ = false; }
+
+  // Compare the open backing file even if it has been renamed since the index was built.
+  [[nodiscard]] bool is_backing_file(const std::string& filename) const
+  {
+    if (!hnsw_fd_) { return false; }
+    struct stat destination{};
+    if (::stat(filename.c_str(), &destination) != 0) {
+      RAFT_EXPECTS(
+        errno == ENOENT, "Cannot stat HNSW destination %s: %s", filename.c_str(), strerror(errno));
+      return false;
+    }
+    struct stat source{};
+    RAFT_EXPECTS(
+      ::fstat(hnsw_fd_->get(), &source) == 0, "Cannot stat HNSW backing file: %s", strerror(errno));
+    return source.st_dev == destination.st_dev && source.st_ino == destination.st_ino;
+  }
 
   /**
   @brief Get file path for disk-backed index
@@ -2560,6 +2577,10 @@ void serialize(raft::resources const& res, const std::string& filename, const in
     return;
   }
 
+  // saveIndex truncates its destination. Preserve the backing file and any aliases.
+  RAFT_EXPECTS(!idx_impl || !idx_impl->is_backing_file(filename),
+               "Cannot overwrite the HNSW backing file: %s",
+               filename.c_str());
   auto* hnswlib_index = reinterpret_cast<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>*>(
     const_cast<void*>(idx.get_index()));
   hnswlib_index->saveIndex(filename);
