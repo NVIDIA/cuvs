@@ -171,20 +171,69 @@ TEST(HnswExternalPlan, OutputBufferFitsRemainingDeviceMemory)
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{432} << 20;
   input.force_disk             = true;
-  const uint64_t initial_rows  = 3 * input.rows;  // Initial two-partition skew estimate.
-  auto [host, device, host_fixed, device_fixed] = cagra::helpers::optimize_workspace_size(
-    initial_rows, input.graph_degree, input.intermediate_degree, input.index_size, false);
-  input.optimize_host_fixed   = host_fixed;
-  input.optimize_device_fixed = device_fixed;
-  input.optimize_host_per_row =
-    cagra::detail::external_div_rounding_up(host - host_fixed, initial_rows);
-  input.optimize_device_per_row =
-    cagra::detail::external_div_rounding_up(device - device_fixed, initial_rows);
-
-  auto plan = cagra::detail::make_ace_external_plan(input);
+  auto plan                    = cagra::detail::make_ace_external_plan(input);
   EXPECT_LT(plan.hnsw_output_buffer_bytes, uint64_t{64} << 20);
   EXPECT_LE(plan.host_peak_bytes, plan.host_budget_bytes);
   EXPECT_LE(plan.device_peak_bytes, plan.device_budget_bytes);
+}
+
+cagra::detail::ace_external_plan_input workspace_input()
+{
+  cagra::detail::ace_external_plan_input input;
+  input.rows                   = 1'000'000;
+  input.dim                    = 128;
+  input.element_size           = sizeof(float);
+  input.M                      = 32;
+  input.graph_degree           = 64;
+  input.intermediate_degree    = 96;
+  input.available_host_bytes   = uint64_t{8} << 30;
+  input.available_device_bytes = uint64_t{128} << 20;
+  input.force_disk             = true;
+  return input;
+}
+
+TEST(HnswExternalPlan, RecomputesWorkspacePerCandidate)
+{
+  auto input                 = workspace_input();
+  input.requested_partitions = 128;
+  auto requested             = cagra::detail::make_ace_external_plan(input);
+  ASSERT_EQ(requested.partitions, 128);
+  input.requested_partitions = 0;
+  auto automatic             = cagra::detail::make_ace_external_plan(input);
+  ASSERT_EQ(automatic.partitions, requested.partitions);
+  EXPECT_EQ(automatic.host_peak_bytes, requested.host_peak_bytes);
+  EXPECT_EQ(automatic.device_peak_bytes, requested.device_peak_bytes);
+  EXPECT_LE(automatic.device_peak_bytes, automatic.device_budget_bytes);
+  input.available_device_bytes = uint64_t{1} << 20;
+  EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
+}
+
+TEST(HnswExternalPlan, WorkspaceBatchBoundary)
+{
+  auto input                   = workspace_input();
+  input.available_device_bytes = uint64_t{8} << 30;
+  for (auto rows : {87'381u, 87'382u}) {
+    input.rows                   = rows;
+    input.requested_partitions   = 2;
+    input.guarantee_connectivity = rows % 2;
+    auto plan                    = cagra::detail::make_ace_external_plan(input);
+    ASSERT_EQ(plan.max_occurrences, 3 * rows);
+    auto [host, device, host_fixed, device_fixed] =
+      cagra::helpers::optimize_workspace_size(plan.max_occurrences,
+                                              input.graph_degree,
+                                              input.intermediate_degree,
+                                              input.index_size,
+                                              input.guarantee_connectivity);
+    EXPECT_EQ(plan.host_fixed_bytes, host_fixed);
+    EXPECT_EQ(plan.device_fixed_bytes, device_fixed);
+    auto host_row = input.dim * input.element_size + (input.graph_degree + 2) * input.index_size +
+                    sizeof(uint8_t);
+    auto device_row = input.dim * input.element_size +
+                      (input.graph_degree + input.intermediate_degree + 1) * input.index_size;
+    EXPECT_GE((plan.host_per_occurrence - host_row) * plan.max_occurrences, host - host_fixed);
+    EXPECT_GE((plan.device_per_occurrence - device_row) * plan.max_occurrences,
+              device - device_fixed);
+  }
 }
 
 TEST(HnswExternalPlan, ReservesMinimumBuffersBeforeChoosingPartitions)

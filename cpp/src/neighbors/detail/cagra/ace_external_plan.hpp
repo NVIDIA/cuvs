@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <cuvs/neighbors/cagra.hpp>
+
 #include <raft/core/error.hpp>
 
 #include <algorithm>
@@ -78,23 +80,20 @@ inline std::vector<external_row_range> make_external_sample_ranges(uint64_t rows
 }
 
 struct ace_external_plan_input {
-  uint64_t rows                    = 0;
-  uint64_t dim                     = 0;
-  uint64_t element_size            = 0;
-  uint64_t index_size              = sizeof(uint32_t);
-  uint64_t M                       = 0;
-  uint64_t intermediate_degree     = 0;
-  uint64_t graph_degree            = 0;
-  uint64_t requested_partitions    = 0;
-  uint64_t available_host_bytes    = 0;
-  uint64_t available_device_bytes  = 0;
-  uint64_t optimize_host_fixed     = 0;
-  uint64_t optimize_device_fixed   = 0;
-  uint64_t optimize_host_per_row   = 0;
-  uint64_t optimize_device_per_row = 0;
-  bool force_disk                  = false;
-  bool hierarchy                   = true;
-  uint32_t requested_queue_depth   = 2;
+  uint64_t rows                   = 0;
+  uint64_t dim                    = 0;
+  uint64_t element_size           = 0;
+  uint64_t index_size             = sizeof(uint32_t);
+  uint64_t M                      = 0;
+  uint64_t intermediate_degree    = 0;
+  uint64_t graph_degree           = 0;
+  uint64_t requested_partitions   = 0;
+  uint64_t available_host_bytes   = 0;
+  uint64_t available_device_bytes = 0;
+  bool guarantee_connectivity     = false;
+  bool force_disk                 = false;
+  bool hierarchy                  = true;
+  uint32_t requested_queue_depth  = 2;
 };
 
 struct ace_external_byte_ledger {
@@ -247,34 +246,23 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
   if (device_budget != std::numeric_limits<uint64_t>::max()) {
     sample_cap = std::min(sample_cap, device_budget / 4);
   }
-  // Core plus spill, with 3x imbalance: six occurrences per row / partition count.
-  out.host_per_occurrence = external_checked_add(
-    external_checked_add(
-      vector_bytes,
-      external_checked_mul(in.graph_degree, in.index_size, "poststage graph row"),
-      "resident partition row"),
-    external_checked_add(
-      in.optimize_host_per_row,
-      external_checked_add(external_checked_mul(2, in.index_size, "resident partition mappings"),
-                           in.hierarchy ? sizeof(uint8_t) : 0,
-                           "resident partition mappings and hierarchy level"),
-      "host optimization and resident partition metadata row"),
-    "host bytes per partition occurrence");
+  const uint64_t graph_row =
+    external_checked_mul(in.graph_degree, in.index_size, "partition graph row");
   out.host_reader_per_occurrence = external_checked_add(
     vector_bytes,
     external_checked_mul(2, in.index_size, "reader mapping and core label row"),
     "host bytes per prefetched partition occurrence");
-  out.device_per_occurrence = external_checked_add(
-    external_checked_add(
-      vector_bytes,
-      external_checked_mul(
-        external_checked_add(in.intermediate_degree, in.graph_degree, "combined graph degree"),
-        in.index_size,
-        "device graph rows"),
-      "device partition row"),
-    external_checked_add(
-      in.index_size, in.optimize_device_per_row, "device mapping and optimize row"),
-    "device bytes per partition occurrence");
+  const auto host_row = external_checked_add(
+    out.host_reader_per_occurrence,
+    external_checked_add(graph_row, in.hierarchy ? sizeof(uint8_t) : 0, "graph and level"),
+    "resident partition row");
+  const auto device_row = external_checked_add(
+    external_checked_add(vector_bytes, in.index_size, "device vectors and mapping"),
+    external_checked_mul(
+      external_checked_add(in.intermediate_degree, in.graph_degree, "combined graph degree"),
+      in.index_size,
+      "device graph rows"),
+    "device partition row");
 
   auto update_peaks = [&] {
     uint64_t requested_sample = std::max<uint64_t>(
@@ -284,13 +272,42 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     RAFT_EXPECTS(sample_rows >= out.partitions,
                  "host/device cap is too small for one centroid sample per partition");
     out.centroid_sample_rows = sample_rows;
-    out.host_fixed_bytes     = in.optimize_host_fixed;
-    out.device_fixed_bytes   = in.optimize_device_fixed;
-
+    // Core plus spill with 3x imbalance. The optimizer's batch size depends on this candidate.
     out.target_occurrences = external_div_rounding_up(
       external_checked_mul(2, in.rows, "target partition occurrences"), out.partitions);
     out.max_occurrences = external_div_rounding_up(
       external_checked_mul(in.rows, 6, "skewed partition rows"), out.partitions);
+    // Guard size_t arithmetic in the optimizer with an upper bound covering all
+    // graph, batch and debug arrays, plus the optional quadratic MST scratch.
+    RAFT_EXPECTS(in.index_size == sizeof(uint32_t), "external HNSW requires uint32_t indices");
+    auto graph_bytes = external_checked_mul(
+      out.max_occurrences,
+      external_checked_mul(in.intermediate_degree, in.index_size, "optimizer row"),
+      "optimizer graph");
+    auto mst   = in.guarantee_connectivity
+                   ? external_checked_mul(in.graph_degree, graph_row, "MST scratch")
+                   : 0;
+    auto bound = external_checked_add(
+      external_checked_mul(16, graph_bytes, "optimizer arrays"), mst, "optimizer workspace");
+    RAFT_EXPECTS(bound <= std::numeric_limits<size_t>::max(), "optimizer workspace exceeds size_t");
+    const auto [host, device, host_fixed, device_fixed] =
+      helpers::optimize_workspace_size(out.max_occurrences,
+                                       in.graph_degree,
+                                       in.intermediate_degree,
+                                       in.index_size,
+                                       in.guarantee_connectivity);
+    RAFT_EXPECTS(host >= host_fixed && device >= device_fixed,
+                 "invalid optimizer workspace estimate");
+    out.host_fixed_bytes   = host_fixed;
+    out.device_fixed_bytes = device_fixed;
+    out.host_per_occurrence =
+      external_checked_add(host_row,
+                           external_div_rounding_up(host - host_fixed, out.max_occurrences),
+                           "host optimization row");
+    out.device_per_occurrence =
+      external_checked_add(device_row,
+                           external_div_rounding_up(device - device_fixed, out.max_occurrences),
+                           "device optimization row");
     out.host_peak_bytes = external_checked_add(
       out.host_fixed_bytes,
       external_checked_mul(

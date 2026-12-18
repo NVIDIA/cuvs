@@ -2947,29 +2947,10 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
     external_input.requested_partitions   = ace_params.npartitions;
     external_input.available_host_bytes   = available_host;
     external_input.available_device_bytes = available_device;
-    uint64_t initial_partitions =
-      std::min<uint64_t>(cagra::detail::external_maximum_partitions(
-                           dataset.extent(0), cagra_params.intermediate_graph_degree),
-                         std::max<uint64_t>(2, ace_params.npartitions));
-    uint64_t initial_max_occurrences = cagra::detail::external_checked_mul(
-      6,
-      cagra::detail::external_div_rounding_up(dataset.extent(0), initial_partitions),
-      "initial CAGRA-ACE partition occurrence count");
-    auto [optimize_host, optimize_device, optimize_host_fixed, optimize_device_fixed] =
-      cagra::helpers::optimize_workspace_size(initial_max_occurrences,
-                                              cagra_params.graph_degree,
-                                              cagra_params.intermediate_graph_degree,
-                                              sizeof(uint32_t),
-                                              cagra_params.guarantee_connectivity);
-    external_input.optimize_host_fixed   = optimize_host_fixed;
-    external_input.optimize_device_fixed = optimize_device_fixed;
-    external_input.optimize_host_per_row = cagra::detail::external_div_rounding_up(
-      optimize_host - optimize_host_fixed, initial_max_occurrences);
-    external_input.optimize_device_per_row = cagra::detail::external_div_rounding_up(
-      optimize_device - optimize_device_fixed, initial_max_occurrences);
-    external_input.force_disk = true;
-    external_input.hierarchy  = params.hierarchy == HnswHierarchy::GPU;
-    auto external_plan        = cagra::detail::make_ace_external_plan(external_input);
+    external_input.guarantee_connectivity = cagra_params.guarantee_connectivity;
+    external_input.force_disk             = true;
+    external_input.hierarchy              = params.hierarchy == HnswHierarchy::GPU;
+    auto external_plan                    = cagra::detail::make_ace_external_plan(external_input);
     RAFT_LOG_INFO(
       "hnsw::build - using ACE partitioned HNSW build with %zu partitions, planned host/device "
       "peaks %.3f/%.3f GiB",
