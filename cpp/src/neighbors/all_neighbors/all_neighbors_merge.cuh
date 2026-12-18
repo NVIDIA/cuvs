@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cub/block/block_merge_sort.cuh>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -190,55 +191,40 @@ void merge_subgraphs(raft::resources const& res,
                      IdxT* batch_neighbors_d,
                      bool select_min)
 {
+  if (num_data_in_cluster == 0) { return; }
+
   size_t num_elems     = k * 2;
   size_t sharedMemSize = num_elems * (sizeof(float) + sizeof(IdxT) + sizeof(int16_t));
+  cudaStream_t stream  = raft::resource::get_cuda_stream(res).get();
+
+  auto launch = [&](auto kernel, int block_size) {
+    cudaFuncAttributes attr{};
+    RAFT_CUDA_TRY(cudaFuncGetAttributes(&attr, kernel));
+    if (sharedMemSize > static_cast<size_t>(attr.maxDynamicSharedSizeBytes)) {
+      RAFT_CUDA_TRY(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sharedMemSize)));
+    }
+    kernel<<<num_data_in_cluster, block_size, sharedMemSize, stream>>>(inverted_indices_d,
+                                                                       k,
+                                                                       num_data_in_cluster,
+                                                                       global_distances,
+                                                                       batch_distances_d,
+                                                                       global_neighbors,
+                                                                       batch_neighbors_d,
+                                                                       select_min);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  };
 
 #pragma omp critical  // for omp-using multi-gpu purposes
   {
     if (num_elems <= 128) {
-      merge_subgraphs_kernel<IdxT, 32, 4, SweepAll>
-        <<<num_data_in_cluster, 32, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
-          inverted_indices_d,
-          k,
-          num_data_in_cluster,
-          global_distances,
-          batch_distances_d,
-          global_neighbors,
-          batch_neighbors_d,
-          select_min);
+      launch(merge_subgraphs_kernel<IdxT, 32, 4, SweepAll>, 32);
     } else if (num_elems <= 512) {
-      merge_subgraphs_kernel<IdxT, 128, 4, SweepAll>
-        <<<num_data_in_cluster, 128, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
-          inverted_indices_d,
-          k,
-          num_data_in_cluster,
-          global_distances,
-          batch_distances_d,
-          global_neighbors,
-          batch_neighbors_d,
-          select_min);
+      launch(merge_subgraphs_kernel<IdxT, 128, 4, SweepAll>, 128);
     } else if (num_elems <= 1024) {
-      merge_subgraphs_kernel<IdxT, 128, 8, SweepAll>
-        <<<num_data_in_cluster, 128, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
-          inverted_indices_d,
-          k,
-          num_data_in_cluster,
-          global_distances,
-          batch_distances_d,
-          global_neighbors,
-          batch_neighbors_d,
-          select_min);
+      launch(merge_subgraphs_kernel<IdxT, 128, 8, SweepAll>, 128);
     } else if (num_elems <= 2048) {
-      merge_subgraphs_kernel<IdxT, 256, 8, SweepAll>
-        <<<num_data_in_cluster, 256, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
-          inverted_indices_d,
-          k,
-          num_data_in_cluster,
-          global_distances,
-          batch_distances_d,
-          global_neighbors,
-          batch_neighbors_d,
-          select_min);
+      launch(merge_subgraphs_kernel<IdxT, 256, 8, SweepAll>, 256);
     } else {
       // this is as far as we can get due to the shared mem usage of cub::BlockMergeSort
       RAFT_FAIL("The degree of knn is too large (%lu). It must be smaller than 1024", k);
