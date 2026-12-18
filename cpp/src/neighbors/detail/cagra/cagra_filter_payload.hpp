@@ -13,7 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <memory>
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail {
@@ -80,17 +80,24 @@ template <typename FilterT>
   return ::cuvs::neighbors::detail::bloom_filter_factory::make(*bloom_filter_obj);
 }
 
-/// Host: copy a bitset or bloom filter payload into @ref cagra_sample_filter::inline_data.
-template <typename SourceIndexT, typename PayloadT>
-void set_inline_cagra_filter_payload(cagra_sample_filter<SourceIndexT>& out,
-                                     PayloadT const& payload)
+/// Host: make a bitset payload the active member of @ref cagra_sample_filter::inline_data.
+template <typename SourceIndexT>
+void set_inline_cagra_filter_payload(
+  cagra_sample_filter<SourceIndexT>& out,
+  ::cuvs::neighbors::detail::bitset_filter_data_t<SourceIndexT> const& payload)
 {
-  static_assert(std::is_trivially_copyable_v<PayloadT>);
-  static_assert(sizeof(PayloadT) <= cagra_sample_filter<SourceIndexT>::inline_capacity,
-                "Filter payload must fit in cagra_sample_filter::inline_data");
-  static_assert(alignof(PayloadT) <= cagra_sample_filter<SourceIndexT>::inline_alignment,
-                "Filter payload alignment must not exceed cagra_sample_filter::inline_alignment");
-  std::memcpy(out.inline_data, &payload, sizeof(PayloadT));
+  std::construct_at(&out.inline_data.bitset, payload);
+  out.filter_data     = nullptr;
+  out.has_inline_data = true;
+}
+
+/// Host: make a bloom filter payload the active member of @ref cagra_sample_filter::inline_data.
+template <typename SourceIndexT>
+void set_inline_cagra_filter_payload(
+  cagra_sample_filter<SourceIndexT>& out,
+  ::cuvs::neighbors::detail::bloom_filter_data_t<std::uint32_t> const& payload)
+{
+  std::construct_at(&out.inline_data.bloom, payload);
   out.filter_data     = nullptr;
   out.has_inline_data = true;
 }

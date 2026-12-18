@@ -4,18 +4,26 @@
  */
 #pragma once
 
+#include "../../sample_filter_data.cuh"
+
 #include <cstdint>
 
 namespace cuvs::neighbors::cagra::detail {
 
+/// Bitset or bloom filter payload of @ref cagra_sample_filter; the active member matches the filter
+/// type.
+template <typename SourceIndexT>
+union cagra_inline_filter_data {
+  /// Starts with @ref bitset active; @ref bloom has no default constructor.
+  __host__ __device__ constexpr cagra_inline_filter_data() : bitset{} {}
+
+  ::cuvs::neighbors::detail::bitset_filter_data_t<SourceIndexT> bitset;
+  ::cuvs::neighbors::detail::bloom_filter_data_t<std::uint32_t> bloom;
+};
+
 /// Device payload for linked CAGRA sample filters plus query offset for wrapped filters.
 template <typename SourceIndexT>
 struct cagra_sample_filter {
-  /// Largest payload @ref inline_data can hold.
-  static constexpr std::uint32_t inline_capacity = 32;
-  /// Largest payload alignment @ref inline_data supports.
-  static constexpr std::uint32_t inline_alignment = 16;
-
   /// Caller-owned device data of a UDF or roaring bitmap filter; unused when @ref has_inline_data.
   void* filter_data{nullptr};
   std::uint32_t query_id_offset{0};
@@ -23,7 +31,7 @@ struct cagra_sample_filter {
   bool has_inline_data{false};
   /// Payload of a bitset or bloom filter, copied in on the host and passed to the kernels by value
   /// so that search allocates no device memory and holds no stream past the call.
-  alignas(inline_alignment) std::uint64_t inline_data[inline_capacity / sizeof(std::uint64_t)]{};
+  cagra_inline_filter_data<SourceIndexT> inline_data;
 
   /// Payload pointer for the linked sample_filter; points into this object when inline.
   ///
@@ -32,7 +40,8 @@ struct cagra_sample_filter {
   /// struct to local memory.
   __device__ __forceinline__ void* sample_filter_data() const
   {
-    return has_inline_data ? const_cast<void*>(static_cast<void const*>(inline_data)) : filter_data;
+    return has_inline_data ? const_cast<void*>(static_cast<void const*>(&inline_data))
+                           : filter_data;
   }
 };
 
