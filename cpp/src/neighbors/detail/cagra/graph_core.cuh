@@ -879,11 +879,8 @@ __global__ void kern_union_edges(GraphView graph_batch,  // [batch_size, degree]
   uf_unite(parent.data_handle(), static_cast<IdxT>(src), static_cast<IdxT>(dst));
 }
 
-// Writes the number of components to stats[0] and the size of the largest one to stats[1]. Lanes
-// with the same root share one atomic, as most nodes belong to the largest component. Every
-// root's last atomicAdd yields its final size and all earlier ones yield less, so the atomicMax
-// over the post-add counts is the largest size. Requires blockDim.x to be a multiple of the warp
-// size.
+// Writes the number of components to stats[0] and the size of the largest one to stats[1]; `sizes`
+// is scratch. Requires blockDim.x to be a multiple of the warp size.
 template <typename IdxT>
 __global__ void kern_component_stats(raft::device_vector_view<IdxT, int64_t> parent,
                                      raft::device_vector_view<uint32_t, int64_t> sizes,
@@ -892,7 +889,6 @@ __global__ void kern_component_stats(raft::device_vector_view<IdxT, int64_t> par
   const uint64_t n       = parent.extent(0);
   const uint64_t i       = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   const uint32_t lane_id = threadIdx.x % 32;
-  // Out-of-range lanes must still reach the full-mask match; roots are < n, so n matches none.
   const IdxT root =
     i < n ? uf_find(parent.data_handle(), static_cast<IdxT>(i)) : static_cast<IdxT>(n);
   const uint32_t group     = __match_any_sync(0xffffffffu, root);
@@ -904,12 +900,12 @@ __global__ void kern_component_stats(raft::device_vector_view<IdxT, int64_t> par
   }
 }
 
-// Logs the weakly connected components of a graph given its union-find forest. `sizes` is
-// scratch memory of the same length.
+// Logs and returns the number of weakly connected components of a graph given its union-find
+// forest. `sizes` is scratch memory of the same length.
 template <typename IdxT>
-void log_connected_components(raft::resources const& res,
+auto log_connected_components(raft::resources const& res,
                               raft::device_vector_view<IdxT, int64_t> parent,
-                              raft::device_vector_view<uint32_t, int64_t> sizes)
+                              raft::device_vector_view<uint32_t, int64_t> sizes) -> uint64_t
 {
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> block_scope(
     "cagra::graph::optimize/connected_components");
@@ -938,6 +934,7 @@ void log_connected_components(raft::resources const& res,
   } else {
     RAFT_LOG_DEBUG("CAGRA graph is weakly connected (%lu nodes)", graph_size);
   }
+  return num_components;
 }
 
 template <typename IdxT, typename AccessorOutputGraph, bool VariableDegree>
@@ -1859,7 +1856,8 @@ void optimize(
   raft::mdspan<IdxT, raft::matrix_extent<int64_t>, raft::row_major, AccessorOutputGraph> new_graph,
   const bool guarantee_connectivity           = true,
   const bool use_gpu_for_mst_optimization     = true,
-  const double variable_graph_degree_fraction = 1.0)
+  const double variable_graph_degree_fraction = 1.0,
+  uint64_t* num_components                    = nullptr)
 {
   // TODO(achirkin): come up with a reasonable API to initialize a non-empty stream pool.
   // raft::resource::set_cuda_stream_pool below modifies the resource, so it cannot be const.
@@ -1994,7 +1992,9 @@ void optimize(
   }
 
   // d_rev_graph_count is no longer needed after the merge and serves as scratch here.
-  log_connected_components<IdxT>(res, d_uf_parent.view(), d_rev_graph_count.view());
+  const uint64_t wcc =
+    log_connected_components<IdxT>(res, d_uf_parent.view(), d_rev_graph_count.view());
+  if (num_components != nullptr) { *num_components = wcc; }
 
   raft::resource::sync_stream(res);
 

@@ -520,7 +520,8 @@ void optimize(
   raft::mdspan<IdxT, raft::matrix_extent<int64_t>, raft::row_major, g_accessor> knn_graph,
   raft::mdspan<IdxT, raft::matrix_extent<int64_t>, raft::row_major, n_accessor> new_graph,
   const bool guarantee_connectivity           = false,
-  const double variable_graph_degree_fraction = 1.0)
+  const double variable_graph_degree_fraction = 1.0,
+  uint64_t* num_components                    = nullptr)
 {
   using internal_IdxT = typename std::make_unsigned<IdxT>::type;
 
@@ -546,7 +547,8 @@ void optimize(
                                  new_graph_internal,
                                  guarantee_connectivity,
                                  true,
-                                 variable_graph_degree_fraction);
+                                 variable_graph_degree_fraction,
+                                 num_components);
 }
 
 template <typename T, typename MathT>
@@ -612,6 +614,7 @@ void reconstruct_vpq_queries(raft::resources const& res,
 
 // Runs CAGRA search for `knn_graph.extent(0)` queries against `idx` in chunks of `max_chunk_size`,
 // stacks the results into `knn_graph`, and optimizes them into a newly allocated output graph.
+// `num_components` receives the number of weakly connected components of the output graph.
 //
 // `knn_graph` is allocated by the caller. VPQ builds additionally provide a reconstruction
 // buffer and the compressed query rows. The previous-iteration
@@ -639,6 +642,7 @@ auto search_and_optimize(
   size_t next_graph_degree,
   uint64_t max_chunk_size,
   bool guarantee_connectivity,
+  uint64_t& num_components,
   double variable_graph_degree_fraction                                              = 1.0,
   std::optional<raft::device_matrix_view<T, int64_t>> reconstructed_batch_queries    = std::nullopt,
   std::optional<cuvs::neighbors::device_vpq_dataset_view<half, int64_t>> vpq_queries = std::nullopt)
@@ -724,7 +728,8 @@ auto search_and_optimize(
                         output_graph.view(),
                         guarantee_connectivity,
                         true,
-                        variable_graph_degree_fraction);
+                        variable_graph_degree_fraction,
+                        &num_components);
   return output_graph;
 }
 
@@ -855,8 +860,9 @@ auto iterative_build_graph(raft::resources const& res,
              initial_graph.extent(0) * initial_graph.extent(1),
              stream);
 
-  bool flag_last       = false;
-  auto curr_graph_size = initial_graph_size;
+  bool flag_last          = false;
+  auto curr_graph_size    = initial_graph_size;
+  uint64_t num_components = 0;
 
   auto knn_prefix = [&](int64_t rows, int64_t degree) {
     return raft::make_device_matrix_view<IdxT, int64_t>(dev_knn_graph.data_handle(), rows, degree);
@@ -927,6 +933,7 @@ auto iterative_build_graph(raft::resources const& res,
                                       next_graph_degree,
                                       max_chunk_size,
                                       flag_last && params.guarantee_connectivity,
+                                      num_components,
                                       flag_last ? params.variable_graph_degree_fraction : 1.0,
                                       std::optional{reconstructed_batch_queries->view()},
                                       std::optional{vpq_dataset});
@@ -955,6 +962,7 @@ auto iterative_build_graph(raft::resources const& res,
                                       next_graph_degree,
                                       max_chunk_size,
                                       flag_last && params.guarantee_connectivity,
+                                      num_components,
                                       flag_last ? params.variable_graph_degree_fraction : 1.0);
     }
 
@@ -969,6 +977,18 @@ auto iterative_build_graph(raft::resources const& res,
     curr_graph_size      = next_graph_size;
   }
 
+  dev_knn_graph =
+    raft::make_device_mdarray<IdxT, int64_t>(res, large_mr, raft::make_extents<int64_t>(0, 0));
+
+  if (!params.guarantee_connectivity && num_components > 1) {
+    constexpr bool is_vpq = cuvs::neighbors::is_device_vpq_f16_dataset_view_v<DatasetViewT>;
+    if constexpr (std::is_same_v<IdxT, uint32_t> && !is_vpq) {
+      graph::bridge_components(res, params.metric, dev_dataset, dev_graph.view());
+    } else {
+      helpers::warn_bridging_unsupported(num_components,
+                                         is_vpq ? "VPQ datasets" : "64-bit indices");
+    }
+  }
   return dev_graph;
 }
 
@@ -1207,13 +1227,23 @@ auto build_cagra_host_graph_from_knn_params(raft::resources const& res,
   auto cagra_graph = raft::make_host_matrix<IdxT, int64_t>(n_rows, graph_degree);
 
   RAFT_LOG_TRACE("optimizing graph");
+  const bool bridge       = std::is_same_v<IdxT, uint32_t> && !params.guarantee_connectivity;
+  uint64_t num_components = 0;
   optimize<IdxT>(res,
                  knn_graph->view(),
                  cagra_graph.view(),
                  params.guarantee_connectivity,
-                 params.variable_graph_degree_fraction);
+                 params.variable_graph_degree_fraction,
+                 &num_components);
 
   knn_graph.reset();
+  if constexpr (std::is_same_v<IdxT, uint32_t>) {
+    if (bridge && num_components > 1) {
+      graph::bridge_components(res, params.metric, knn_graph_dataset, cagra_graph.view());
+    }
+  } else if (!params.guarantee_connectivity) {
+    helpers::warn_bridging_unsupported(num_components, "64-bit indices");
+  }
   return cagra_graph;
 }
 
@@ -1418,12 +1448,17 @@ auto build_from_bbq_dataset(raft::resources const& res,
 
     auto optimized = raft::make_host_matrix<IdxT, int64_t>(n_rows, graph_degree);
     RAFT_LOG_TRACE("optimizing graph");
+    uint64_t num_components = 0;
     optimize<IdxT>(res,
                    knn_graph->view(),
                    optimized.view(),
                    params.guarantee_connectivity,
-                   params.variable_graph_degree_fraction);
+                   params.variable_graph_degree_fraction,
+                   &num_components);
     knn_graph.reset();
+    if (!params.guarantee_connectivity) {
+      helpers::warn_bridging_unsupported(num_components, "BBQ-quantized datasets");
+    }
     return optimized;
   }();
 
