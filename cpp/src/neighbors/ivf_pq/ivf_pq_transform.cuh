@@ -9,6 +9,7 @@
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
 #include "ivf_pq_build.cuh"
+#include "ivf_pq_encode_codes.hpp"
 #include "ivf_pq_process_and_fill_codes.cuh"
 
 #include <cuda/memory_resource>
@@ -74,6 +75,32 @@ void transform_batch(raft::resources const& res,
                                   output_labels.data_handle(),
                                   mr,
                                   index.metric());
+
+  if (index.encode_backend() != pq_encode_backend::BASELINE) {
+    // The index was checked to support the backend when it was made or loaded
+    auto stream = raft::resource::get_cuda_stream(res).get();
+    if (index.encode_backend() == pq_encode_backend::SIMT) {
+      ivf_pq_encode_simt(stream,
+                         dataset_residuals.data_handle(),
+                         n_rows,
+                         index.pq_dim(),
+                         index.pq_len(),
+                         index.pq_centers().data_handle(),
+                         output_dataset.data_handle(),
+                         static_cast<uint32_t>(output_dataset.extent(1)));
+    } else {
+      ivf_pq_encode_tensor(stream,
+                           dataset_residuals.data_handle(),
+                           n_rows,
+                           index.pq_dim(),
+                           index.pq_len(),
+                           index.pq_centers().data_handle(),
+                           output_dataset.data_handle(),
+                           static_cast<uint32_t>(output_dataset.extent(1)),
+                           index.encode_backend() == pq_encode_backend::TENSOR3 ? 3 : 1);
+    }
+    return;
+  }
 
   // Launch kernel to transform the code output
   constexpr uint32_t kBlockSize  = 256;

@@ -11,6 +11,7 @@
 #include "../ivf_pq_impl.hpp"
 #include "ivf_pq_codepacking.cuh"
 #include "ivf_pq_contiguous_list_data.cuh"
+#include "ivf_pq_encode_backend.hpp"
 #include "ivf_pq_list_data.hpp"
 #include "ivf_pq_process_and_fill_codes.cuh"
 #include <cuda/memory_resource>
@@ -979,6 +980,7 @@ auto clone(const raft::resources& res, const index<IdxT>& source) -> index<IdxT>
 
   // Wrap in index and recompute internal state
   index<IdxT> target(std::move(impl));
+  encode_backend_access::set(target, source.encode_backend());
   ivf::detail::recompute_internal_state(res, target);
 
   return target;
@@ -1266,6 +1268,10 @@ auto build(raft::resources const& handle,
     params.conservative_memory_allocation,
     params.codes_layout);
 
+  // Fail before the training if the index cannot use the requested PQ-encode backend
+  check_encode_backend_supported(
+    params.encode_backend, params.codebook_kind, params.pq_bits, impl->pq_len());
+
   auto stream = raft::resource::get_cuda_stream(handle);
   utils::memzero(
     impl->accum_sorted_sizes().data_handle(), impl->accum_sorted_sizes().size(), stream);
@@ -1391,6 +1397,7 @@ auto build(raft::resources const& handle,
     }
   }
   index<IdxT> idx(std::move(impl));
+  encode_backend_access::set(idx, params.encode_backend);
 
   // add the data if necessary
   if (params.add_data_on_build) {
@@ -1475,6 +1482,7 @@ auto build(raft::resources const& handle,
                                                 index_params.codes_layout);
 
   index<IdxT> view_index(std::move(impl));
+  encode_backend_access::set(view_index, index_params.encode_backend);
 
   utils::memzero(
     view_index.accum_sorted_sizes().data_handle(), view_index.accum_sorted_sizes().size(), stream);
@@ -1640,7 +1648,9 @@ auto build(
   raft::copy(handle, impl->pq_centers(), pq_centers);
 
   // Wrap the impl in an index and return
-  return index<IdxT>(std::move(impl));
+  index<IdxT> result(std::move(impl));
+  encode_backend_access::set(result, index_params.encode_backend);
+  return result;
 }
 
 template <typename IdxT>

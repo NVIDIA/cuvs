@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -42,6 +42,31 @@ enum class list_layout {  // NOLINT
   FLAT = 0,  // NOLINT
   /** Interleaved layout: codes from multiple vectors interleaved for coalesced memory access. */
   INTERLEAVED = 1,  // NOLINT
+};
+
+/**
+ * The kernel that PQ-encodes the rotated residuals in `ivf_pq::transform`.
+ *
+ * The alternatives to `BASELINE` need a PER_SUBSPACE codebook with `pq_bits == 8` and a GPU of
+ * compute capability 8.0 or newer. `SIMT` also needs `pq_len` in [1, 32]; `TENSOR` and `TENSOR3`
+ * need `pq_len` to be one of 8, 16, 24 or 32.
+ */
+enum class pq_encode_backend {  // NOLINT
+  /** The default: one sub-warp per vector, CUDA cores. */
+  BASELINE = 0,  // NOLINT
+  /**
+   * CUDA cores with the codebook of a subspace staged in shared memory. The codes are those of
+   * `BASELINE`, except for exact distance ties.
+   */
+  SIMT = 1,  // NOLINT
+  /**
+   * TF32 tensor cores, one pass. Fastest, but about 0.05% of the codes differ from `BASELINE`,
+   * because the distances are computed with TF32 precision.
+   */
+  TENSOR = 2,  // NOLINT
+  /** TF32 tensor cores with a three-pass split: close to FP32 accuracy, a bit slower than `TENSOR`.
+   */
+  TENSOR3 = 3,  // NOLINT
 };
 
 struct index_params : cuvs::neighbors::index_params {
@@ -130,6 +155,16 @@ struct index_params : cuvs::neighbors::index_params {
    * points to train each codebook.
    */
   uint32_t max_train_points_per_pq_code = 256;
+
+  /**
+   * The kernel that PQ-encodes the vectors in `ivf_pq::transform`. The index keeps the setting and
+   * serializes it.
+   *
+   * The default is the existing kernel. The alternatives are faster, see `pq_encode_backend` for
+   * what they require; `build` throws if the index cannot use the requested one. `extend` and the
+   * encoding that `build` does always use the existing kernel.
+   */
+  pq_encode_backend encode_backend = pq_encode_backend::BASELINE;
 
   /**
    * Creates index_params based on shape of the input dataset.
@@ -427,6 +462,10 @@ class index_iface {
  * @defgroup ivf_pq_cpp_index IVF-PQ index
  * @{
  */
+namespace detail {
+struct encode_backend_access;
+}  // namespace detail
+
 /**
  * @brief IVF-PQ index.
  *
@@ -566,6 +605,9 @@ class index : public index_iface<IdxT>, cuvs::neighbors::index {
   /** Memory layout of PQ codes in IVF lists. */
   list_layout codes_layout() const noexcept override;
 
+  /** The kernel that `transform` uses to PQ-encode the vectors (`index_params::encode_backend`). */
+  pq_encode_backend encode_backend() const noexcept;
+
   /** Number of clusters/inverted lists (first level quantization). */
   uint32_t n_lists() const noexcept;
 
@@ -672,6 +714,9 @@ class index : public index_iface<IdxT>, cuvs::neighbors::index {
 
  private:
   std::unique_ptr<index_iface<IdxT>> impl_;
+  pq_encode_backend encode_backend_ = pq_encode_backend::BASELINE;
+
+  friend struct detail::encode_backend_access;
 };
 /**
  * @}
