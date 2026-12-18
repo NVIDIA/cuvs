@@ -65,11 +65,8 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   EXPECT_EQ(index->file_path(), original);
 
   const auto missing = workspace.path() / "missing" / "index.bin";
-  EXPECT_THROW(hnsw::serialize(res, missing.string(), *index), std::ios_base::failure);
-#ifdef __linux__
-  // /dev/full opens successfully but fails writes with ENOSPC.
-  EXPECT_THROW(hnsw::serialize(res, "/dev/full", *index), std::ios_base::failure);
-#endif
+  EXPECT_THROW(hnsw::serialize(res, missing.string(), *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, "/dev/null", *index), raft::logic_error);
 
   const auto hard_link = workspace.path() / "hard-link.bin";
   const auto symlink   = workspace.path() / "symlink.bin";
@@ -79,13 +76,23 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
   EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
 
-  // The extended graph remains available for a retry at a different destination.
+  // Exercise both a new private save and an overwrite of the earlier copy.
+  const auto fresh = workspace.path() / "fresh.bin";
+  hnsw::serialize(res, fresh.string(), *index);
+  using perms = std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(fresh).permissions() & (perms::group_all | perms::others_all),
+            perms::none);
   hnsw::serialize(res, saved, *index);
+  EXPECT_EQ(std::filesystem::file_size(fresh), std::filesystem::file_size(saved));
   hnswlib::L2Space<float, float> space(dataset.extent(1));
   hnswlib::HierarchicalNSW<float> reloaded(&space, saved);
   ASSERT_EQ(reloaded.getCurrentElementCount(), dataset.extent(0) + 1);
   EXPECT_EQ(reloaded.getDataByLabel<float>(dataset.extent(0)),
             std::vector<float>(dataset.extent(1), -1.0f));
+#ifdef __linux__
+  // Exercise the patched writer directly since disk-backed saves reject devices before opening.
+  EXPECT_THROW(reloaded.saveIndex("/dev/full"), std::ios_base::failure);
+#endif
   hnswlib::HierarchicalNSW<float> unchanged(&space, original);
   EXPECT_EQ(unchanged.getCurrentElementCount(), dataset.extent(0));
 }

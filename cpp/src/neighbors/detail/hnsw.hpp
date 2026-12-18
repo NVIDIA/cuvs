@@ -289,20 +289,28 @@ struct index_impl : index<T> {
   [[nodiscard]] bool can_copy_file() const noexcept { return file_is_current_; }
   void mark_modified() noexcept { file_is_current_ = false; }
 
-  // Compare the open backing file even if it has been renamed since the index was built.
-  [[nodiscard]] bool is_backing_file(const std::string& filename) const
+  // A new disk-backed save needs a private file. Only overwrite a distinct regular file.
+  [[nodiscard]] bool needs_private_output(const std::string& filename) const
   {
     if (!hnsw_fd_) { return false; }
     struct stat destination{};
     if (::stat(filename.c_str(), &destination) != 0) {
       RAFT_EXPECTS(
         errno == ENOENT, "Cannot stat HNSW destination %s: %s", filename.c_str(), strerror(errno));
-      return false;
+      return true;
     }
+    RAFT_EXPECTS(S_ISREG(destination.st_mode),
+                 "HNSW destination must be a regular file: %s",
+                 filename.c_str());
+
+    // Compare the open backing file even if it has been renamed since the index was built.
     struct stat source{};
     RAFT_EXPECTS(
       ::fstat(hnsw_fd_->get(), &source) == 0, "Cannot stat HNSW backing file: %s", strerror(errno));
-    return source.st_dev == destination.st_dev && source.st_ino == destination.st_ino;
+    RAFT_EXPECTS(source.st_dev != destination.st_dev || source.st_ino != destination.st_ino,
+                 "Cannot overwrite the HNSW backing file: %s",
+                 filename.c_str());
+    return false;
   }
 
   /**
@@ -2577,12 +2585,15 @@ void serialize(raft::resources const& res, const std::string& filename, const in
     return;
   }
 
-  // saveIndex truncates its destination. Preserve the backing file and any aliases.
-  RAFT_EXPECTS(!idx_impl || !idx_impl->is_backing_file(filename),
-               "Cannot overwrite the HNSW backing file: %s",
-               filename.c_str());
   auto* hnswlib_index = reinterpret_cast<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>*>(
     const_cast<void*>(idx.get_index()));
+  if (idx_impl && idx_impl->needs_private_output(filename)) {
+    // Match the disk build's owner-only permissions from the first byte written.
+    exclusive_hnsw_temp_file output(filename);
+    hnswlib_index->saveIndex(output.temporary_path());
+    output.publish();
+    return;
+  }
   hnswlib_index->saveIndex(filename);
 }
 
