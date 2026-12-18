@@ -83,7 +83,7 @@ constexpr bool is_valid_serialized_dataset_kind(std::uint32_t raw)
  */
 template <typename DatasetViewT>
 inline constexpr bool is_graph_only_dataset_view_v =
-  cuvs::neighbors::is_vpq_dataset_view_v<DatasetViewT> ||
+  cuvs::neighbors::is_pq_dataset_view_v<DatasetViewT> ||
   cuvs::neighbors::is_bbq_dataset_view_v<DatasetViewT>;
 
 inline constexpr char const* kGraphOnlyDatasetMessage =

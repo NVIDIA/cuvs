@@ -20,7 +20,7 @@ using inst_device_padded_view_t   = cuvs::neighbors::device_padded_dataset_view<
 using inst_device_standard_view_t = cuvs::neighbors::device_standard_dataset_view<data_t, int64_t>;
 using inst_host_padded_view_t     = cuvs::neighbors::host_padded_dataset_view<data_t, int64_t>;
 using inst_host_standard_view_t   = cuvs::neighbors::host_standard_dataset_view<data_t, int64_t>;
-using inst_vpq_view_t             = cuvs::neighbors::device_vpq_dataset_view<half, int64_t>;
+using inst_pq_view_t              = cuvs::neighbors::device_pq_dataset_view<half, int64_t>;
 using inst_bbq_view_t             = cuvs::neighbors::device_bbq_dataset_view<data_t, int64_t>;
 }  // namespace
 
@@ -57,8 +57,8 @@ CUVS_INST_CAGRA_BUILD(inst_device_standard_view_t);
 CUVS_INST_CAGRA_BUILD(inst_host_padded_view_t);
 CUVS_INST_CAGRA_BUILD(inst_host_standard_view_t);
 
-#if @emit_vpq_build@
-CUVS_INST_CAGRA_BUILD(inst_vpq_view_t);
+#if @emit_pq_build@
+CUVS_INST_CAGRA_BUILD(inst_pq_view_t);
 #endif
 
 #undef CUVS_INST_CAGRA_BUILD
@@ -106,14 +106,14 @@ CUVS_INST_CAGRA_UPDATE_DATASET(data_t,
                                index_t,
                                inst_device_padded_view_t,
                                inst_device_padded_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_host_standard_view_t, inst_vpq_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_host_padded_view_t, inst_vpq_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_device_standard_view_t, inst_vpq_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_device_padded_view_t, inst_vpq_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_vpq_view_t, inst_device_padded_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_vpq_view_t, inst_vpq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_host_standard_view_t, inst_pq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_host_padded_view_t, inst_pq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_device_standard_view_t, inst_pq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_device_padded_view_t, inst_pq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_pq_view_t, inst_device_padded_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_pq_view_t, inst_pq_view_t);
 CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_bbq_view_t, inst_device_padded_view_t);
-CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_bbq_view_t, inst_vpq_view_t);
+CUVS_INST_CAGRA_UPDATE_DATASET(data_t, index_t, inst_bbq_view_t, inst_pq_view_t);
 
 #undef CUVS_INST_CAGRA_UPDATE_DATASET
 

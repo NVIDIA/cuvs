@@ -21,7 +21,7 @@
 namespace CUVS_EXPORT cuvs {
 
 /**
- * VQ+PQ compound dataset specification, mirroring the VPQ dataset of cuvs/neighbors/common.hpp:
+ * VQ+PQ compound dataset specification, mirroring the PQ dataset of cuvs/neighbors/common.hpp:
  * the two codebooks form the manifest, while the data slot keeps the encoded rows - the VQ label
  * in the row prefix, followed by the packed PQ codes.
  *
@@ -30,7 +30,7 @@ namespace CUVS_EXPORT cuvs {
  * element type, hence the two parameters.
  */
 template <typename MathT, typename BookPolicy, typename CodePolicy>
-struct vpq_spec {
+struct pq_spec {
   // The encoded rows are stored like the rows of any other dense dataset; only how a row is read
   // and where the dimension comes from are specific to the compression.
   template <typename IdxT>
@@ -80,11 +80,11 @@ struct vpq_spec {
     using code_type  = uint8_t;
     // NOTE: re-exported rather than declared here, so that they do not belong to one instantiation
     // of `apply`; qualified lookup into `apply` does not reach the enclosing spec on its own.
-    using math_type                = vpq_spec::math_type;
-    using book_type                = vpq_spec::book_type;
-    using manifest_type            = vpq_spec::manifest_type;
-    using manifest_view_type       = vpq_spec::manifest_view_type;
-    using const_manifest_view_type = vpq_spec::const_manifest_view_type;
+    using math_type                = pq_spec::math_type;
+    using book_type                = pq_spec::book_type;
+    using manifest_type            = pq_spec::manifest_type;
+    using manifest_view_type       = pq_spec::manifest_view_type;
+    using const_manifest_view_type = pq_spec::const_manifest_view_type;
 
     // NOTE: the data accessors are inherited; only `get_dim` differs from a dense dataset. Like the
     // inherited ones, it reads the manifest in either form: the codebooks an owning dataset
@@ -118,19 +118,18 @@ struct vpq_spec {
 };
 
 template <typename T, typename IdxT, typename MathT, typename BookPolicy, typename CodePolicy>
-using vpq_dataset = dataset<T, IdxT, vpq_spec<MathT, BookPolicy, CodePolicy>>;
+using pq_dataset = dataset<T, IdxT, pq_spec<MathT, BookPolicy, CodePolicy>>;
 template <typename T, typename IdxT, typename MathT>
-using device_vpq_dataset =
-  vpq_dataset<T,
-              IdxT,
-              MathT,
-              raft::device_accessor<raft::device_container_policy<MathT>>,
-              raft::device_accessor<raft::device_container_policy<uint8_t>>>;
-template <typename T, typename IdxT, typename MathT>
-using host_vpq_dataset = vpq_dataset<T,
+using device_pq_dataset = pq_dataset<T,
                                      IdxT,
                                      MathT,
-                                     raft::host_accessor<raft::host_container_policy<MathT>>,
-                                     raft::host_accessor<raft::host_container_policy<uint8_t>>>;
+                                     raft::device_accessor<raft::device_container_policy<MathT>>,
+                                     raft::device_accessor<raft::device_container_policy<uint8_t>>>;
+template <typename T, typename IdxT, typename MathT>
+using host_pq_dataset = pq_dataset<T,
+                                   IdxT,
+                                   MathT,
+                                   raft::host_accessor<raft::host_container_policy<MathT>>,
+                                   raft::host_accessor<raft::host_container_policy<uint8_t>>>;
 
 }  // namespace CUVS_EXPORT cuvs

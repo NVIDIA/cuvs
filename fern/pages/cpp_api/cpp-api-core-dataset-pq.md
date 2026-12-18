@@ -1,17 +1,17 @@
 ---
-slug: api-reference/cpp-api-core-dataset-vpq
+slug: api-reference/cpp-api-core-dataset-pq
 ---
 
-# Vpq
+# PQ
 
-_Source header: `cuvs/core/dataset/vpq.hpp`_
+_Source header: `cuvs/core/dataset/pq.hpp`_
 
 ## Types
 
-<a id="vpq-spec"></a>
-### vpq_spec
+<a id="pq-spec"></a>
+### pq_spec
 
-VQ+PQ compound dataset specification, mirroring the VPQ dataset of cuvs/neighbors/common.hpp:
+VQ+PQ compound dataset specification, mirroring the PQ dataset of cuvs/neighbors/common.hpp:
 
 the two codebooks form the manifest, while the data slot keeps the encoded rows - the VQ label in the row prefix, followed by the packed PQ codes.
 
@@ -19,5 +19,5 @@ the two codebooks form the manifest, while the data slot keeps the encoded rows 
 
 ```cpp
 template <typename MathT, typename BookPolicy, typename CodePolicy>
-struct vpq_spec;
+struct pq_spec;
 ```

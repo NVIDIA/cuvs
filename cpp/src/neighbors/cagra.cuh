@@ -36,7 +36,7 @@ template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetVi
 void index<T, IdxT, DatasetViewT>::compute_dataset_norms_(raft::resources const& res)
 {
   // raft::linalg::reduce wants row-major with leading dim = row pitch in elements.
-  // Skip norm precomputation for VPQ/empty/non-dense views; CosineExpanded with VPQ is handled
+  // Skip norm precomputation for PQ/empty/non-dense views; CosineExpanded with PQ is handled
   // (or rejected) on the search path.
   namespace nb    = cuvs::neighbors;
   bool skip_norms = false;
@@ -45,7 +45,7 @@ void index<T, IdxT, DatasetViewT>::compute_dataset_norms_(raft::resources const&
   if constexpr (nb::is_padded_dataset_view_v<DatasetViewT> ||
                 nb::is_standard_dataset_view_v<DatasetViewT>) {
     rm_dataset = nb::dense_row_major_view(dataset_);
-  } else if constexpr (nb::is_vpq_dataset_view_v<DatasetViewT> ||
+  } else if constexpr (nb::is_pq_dataset_view_v<DatasetViewT> ||
                        nb::is_bbq_dataset_view_v<DatasetViewT>) {
     skip_norms = true;
   }
@@ -285,7 +285,7 @@ void optimize(
 }
 
 /**
- * @brief Build the index from a `dataset_view` (device padded/standard, device VPQ, or host
+ * @brief Build the index from a `dataset_view` (device padded/standard, device PQ, or host
  * padded/standard).
  *
  * When `index_params.attach_dataset_on_build = true` (the default), a dense `dataset` view is
@@ -311,7 +311,7 @@ auto build(raft::resources const& res, const index_params& params, DatasetViewT 
   if constexpr (cuvs::neighbors::is_device_bbq_dataset_view_v<DatasetViewT>) {
     return cuvs::neighbors::cagra::detail::build_from_bbq_dataset<T, IdxT, DatasetViewT>(
       res, params, dataset);
-  } else if constexpr (cuvs::neighbors::is_device_vpq_dataset_view_v<DatasetViewT>) {
+  } else if constexpr (cuvs::neighbors::is_device_pq_dataset_view_v<DatasetViewT>) {
     auto effective_params = params;
     if (std::holds_alternative<std::monostate>(effective_params.graph_build_params)) {
       effective_params.graph_build_params = graph_build_params::iterative_search_params{};
@@ -319,16 +319,16 @@ auto build(raft::resources const& res, const index_params& params, DatasetViewT 
 
     RAFT_EXPECTS(std::holds_alternative<graph_build_params::iterative_search_params>(
                    effective_params.graph_build_params),
-                 "cagra::build: a VPQ dataset requires iterative_search_params graph construction");
+                 "cagra::build: a PQ dataset requires iterative_search_params graph construction");
     RAFT_EXPECTS(effective_params.metric == cuvs::distance::DistanceType::L2Expanded,
-                 "cagra::build: a VPQ dataset supports only L2Expanded distance");
-    RAFT_EXPECTS(dataset.n_rows() > 0, "cagra::build: VPQ dataset must not be empty");
+                 "cagra::build: a PQ dataset supports only L2Expanded distance");
+    RAFT_EXPECTS(dataset.n_rows() > 0, "cagra::build: PQ dataset must not be empty");
     RAFT_EXPECTS(dataset.manifest_view().pq_bits() == 8,
-                 "cagra::build: VPQ dataset requires pq_bits == 8, got %u",
+                 "cagra::build: PQ dataset requires pq_bits == 8, got %u",
                  dataset.manifest_view().pq_bits());
     auto const pq_len = dataset.manifest_view().pq_len();
     RAFT_EXPECTS(pq_len == 2 || pq_len == 4 || pq_len == 8,
-                 "cagra::build: VPQ dataset requires pq_len in {2, 4, 8}, got %u",
+                 "cagra::build: PQ dataset requires pq_len in {2, 4, 8}, got %u",
                  pq_len);
 
     detail::check_graph_degree<T, IdxT>(effective_params.intermediate_graph_degree,

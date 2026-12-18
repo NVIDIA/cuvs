@@ -6,7 +6,7 @@
 #pragma once
 
 #include "../../../core/nvtx.hpp"
-#include "../../../neighbors/detail/vpq_dataset.cuh"
+#include "../../../neighbors/detail/pq_dataset.cuh"
 #include "pq_codepacking.cuh"  // pq_bits-bitfield
 
 #include <cuvs/cluster/kmeans.hpp>
@@ -55,12 +55,12 @@ inline cuvs::distance::DistanceType get_kmeans_metric(
                     params.kmeans_params);
 }
 
-inline auto to_vpq_params(const cuvs::preprocessing::quantize::pq::params& params)
-  -> cuvs::neighbors::vpq_params
+inline auto to_neighbors_pq_params(const cuvs::preprocessing::quantize::pq::params& params)
+  -> cuvs::neighbors::pq_params
 {
   auto kmeans_type = is_balanced_kmeans(params) ? cuvs::cluster::kmeans::kmeans_type::KMeansBalanced
                                                 : cuvs::cluster::kmeans::kmeans_type::KMeans;
-  return cuvs::neighbors::vpq_params{
+  return cuvs::neighbors::pq_params{
     .pq_bits                         = params.pq_bits,
     .pq_dim                          = params.pq_dim,
     .vq_n_centers                    = params.vq_n_centers,
@@ -178,10 +178,10 @@ quantizer<MathT> build(
     params.kmeans_params);
   auto filled_params = params;
   fill_missing_params_heuristics(filled_params, n_rows, dim);
-  auto vpq_params   = to_vpq_params(filled_params);
+  auto pq_params    = to_neighbors_pq_params(filled_params);
   auto vq_code_book = raft::make_device_matrix<MathT, uint32_t, raft::row_major>(res, 0, 0);
-  if (filled_params.use_vq) {
-    vq_code_book = cuvs::neighbors::detail::train_vq<MathT>(res, vpq_params, dataset);
+  if (filled_params.use_coarse) {
+    vq_code_book = cuvs::neighbors::detail::train_vq<MathT>(res, pq_params, dataset);
   }
   auto empty_codes  = raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, 0, 0);
   auto pq_code_book = raft::make_device_matrix<MathT, uint32_t, raft::row_major>(res, 0, 0);
@@ -193,7 +193,7 @@ quantizer<MathT> build(
       res, filled_params, dataset, raft::make_const_mdspan(vq_code_book.view()));
   }
   return {filled_params,
-          cuvs::neighbors::device_vpq_dataset<MathT, int64_t>{
+          cuvs::neighbors::device_pq_dataset<MathT, int64_t>{
             std::move(empty_codes), {std::move(vq_code_book), std::move(pq_code_book)}}};
 }
 
@@ -217,25 +217,25 @@ void transform(
   RAFT_EXPECTS(quantizer.params_quantizer.pq_bits >= 4 && quantizer.params_quantizer.pq_bits <= 16,
                "PQ bits must be within [4, 16]");
   // Encode dataset
-  auto vq_centers     = quantizer.vpq_codebooks.const_manifest_view().vq_code_book;
+  auto vq_centers     = quantizer.pq_codebooks.const_manifest_view().vq_code_book;
   auto vq_labels_view = raft::make_device_vector_view<uint32_t, int64_t>(nullptr, 0);
   if (vq_labels.has_value()) { vq_labels_view = vq_labels.value(); }
 
   if (quantizer.params_quantizer.use_subspaces) {
     cuvs::neighbors::detail::process_and_fill_codes_subspaces<T, int64_t>(
       res,
-      to_vpq_params(quantizer.params_quantizer),
+      to_neighbors_pq_params(quantizer.params_quantizer),
       dataset,
-      quantizer.vpq_codebooks.const_manifest_view().pq_code_book,
+      quantizer.pq_codebooks.const_manifest_view().pq_code_book,
       vq_centers,
       vq_labels_view,
       pq_codes_out);
   } else {
     cuvs::neighbors::detail::process_and_fill_codes<T, int64_t>(
       res,
-      to_vpq_params(quantizer.params_quantizer),
+      to_neighbors_pq_params(quantizer.params_quantizer),
       dataset,
-      quantizer.vpq_codebooks.const_manifest_view().pq_code_book,
+      quantizer.pq_codebooks.const_manifest_view().pq_code_book,
       vq_centers,
       vq_labels_view,
       pq_codes_out);
@@ -359,15 +359,15 @@ void inverse_transform(
   reconstruct_vectors<T, T, idx_t, label_t>(res,
                                             quant.params_quantizer,
                                             codes,
-                                            quant.vpq_codebooks.const_manifest_view().pq_code_book,
-                                            quant.vpq_codebooks.const_manifest_view().vq_code_book,
+                                            quant.pq_codebooks.const_manifest_view().pq_code_book,
+                                            quant.pq_codebooks.const_manifest_view().vq_code_book,
                                             vq_labels,
                                             out,
                                             quant.params_quantizer.use_subspaces);
 }
 
-inline auto make_pq_params_from_vpq(const cuvs::neighbors::vpq_params& in_params,
-                                    const uint64_t n_rows)
+inline auto to_quantize_pq_params(const cuvs::neighbors::pq_params& in_params,
+                                  const uint64_t n_rows)
   -> cuvs::preprocessing::quantize::pq::params
 {
   const uint32_t pq_n_centers              = 1 << in_params.pq_bits;
@@ -392,15 +392,15 @@ inline auto make_pq_params_from_vpq(const cuvs::neighbors::vpq_params& in_params
 
 // The codebooks are trained in `MathT` and stored in `StoreMathT`.
 template <typename DatasetT, typename MathT, typename IdxT, typename StoreMathT = MathT>
-auto vpq_build(const raft::resources& res,
-               const cuvs::neighbors::vpq_params& params,
-               const DatasetT& dataset) -> cuvs::neighbors::device_vpq_dataset<StoreMathT, IdxT>
+auto pq_build(const raft::resources& res,
+              const cuvs::neighbors::pq_params& params,
+              const DatasetT& dataset) -> cuvs::neighbors::device_pq_dataset<StoreMathT, IdxT>
 {
   using label_t = uint32_t;
   // Use a heuristic to impute missing parameters.
   auto ps = cuvs::neighbors::detail::fill_missing_params_heuristics(params, dataset);
 
-  auto pq_params = make_pq_params_from_vpq(ps, dataset.extent(0));
+  auto pq_params = to_quantize_pq_params(ps, dataset.extent(0));
   // Train codes
   auto vq_code_book = cuvs::neighbors::detail::train_vq<MathT>(res, ps, dataset);
   auto pq_code_book = cuvs::neighbors::detail::train_pq<MathT>(
@@ -435,15 +435,15 @@ auto vpq_build(const raft::resources& res,
       return stored;
     }
   };
-  return cuvs::neighbors::device_vpq_dataset<StoreMathT, IdxT>{
+  return cuvs::neighbors::device_pq_dataset<StoreMathT, IdxT>{
     std::move(codes), {stored_books(vq_code_book), stored_books(pq_code_book)}};
 }
 
 template <typename DatasetT>
-auto vpq_build_half(const raft::resources& res,
-                    const cuvs::neighbors::vpq_params& params,
-                    const DatasetT& dataset) -> cuvs::neighbors::device_vpq_dataset<half, int64_t>
+auto pq_build_half(const raft::resources& res,
+                   const cuvs::neighbors::pq_params& params,
+                   const DatasetT& dataset) -> cuvs::neighbors::device_pq_dataset<half, int64_t>
 {
-  return vpq_build<decltype(dataset), float, int64_t, half>(res, params, dataset);
+  return pq_build<decltype(dataset), float, int64_t, half>(res, params, dataset);
 }
 }  // namespace cuvs::preprocessing::quantize::pq::detail

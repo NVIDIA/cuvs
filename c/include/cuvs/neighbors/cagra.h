@@ -629,7 +629,7 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexGetDatasetAsDLTensor(cuvsCagraIndex_t inde
  * The handle's lifetime is bounded by the index's lifetime — do not use it after
  * `cuvsCagraIndexDestroy`. Destroy the handle with `cuvsDatasetDestroy` when no longer needed.
  *
- * Only padded and standard device layouts are supported; VPQ, BBQ, and host-backed indices return
+ * Only padded and standard device layouts are supported; PQ, BBQ, and host-backed indices return
  * an error.
  *
  * @param[in] index Built CAGRA index
@@ -737,8 +737,8 @@ CUVS_EXPORT cuvsError_t cuvsCagraUpdateDataset(cuvsResources_t res,
  * @endcode
  *
  * A `CUVS_DATASET_LAYOUT_PQ` dataset created by `cuvsDatasetMakePQ` builds an iterative CAGRA-Q
- * index. VPQ input requires `L2Expanded` and `ITERATIVE_CAGRA_SEARCH` (or `AUTO_SELECT`), and the
- * VPQ dataset must outlive the index because the index stores a non-owning view.
+ * index. PQ input requires `L2Expanded` and `ITERATIVE_CAGRA_SEARCH` (or `AUTO_SELECT`), and the
+ * PQ dataset must outlive the index because the index stores a non-owning view.
  * A `CUVS_DATASET_LAYOUT_BBQ` dataset builds a graph-only index; attach a searchable dataset with
  * `cuvsCagraUpdateDataset` before search.
  *
