@@ -102,9 +102,8 @@ void validate_fit(const cuvs::cluster::kmeans::experimental::superkmeans_params&
                "SuperKMeans pruning kernel is unavailable on this build or device");
 }
 
-inline std::size_t assignment_workspace_budget(const raft::resources& handle)
+inline std::size_t assignment_workspace_budget(std::size_t free_bytes)
 {
-  const auto free_bytes = raft::resource::get_workspace_free_bytes(handle);
   return std::min<std::size_t>((free_bytes / 10) * 8, std::size_t{1} << 29);
 }
 
@@ -184,7 +183,6 @@ class full_assignment {
       X_(X),
       n_clusters_(n_clusters),
       row_batch_size_(row_batch_size),
-      // TODO: Tile full assignment over centroids when the FP16 copy exceeds the workspace budget.
       half_centroids_(raft::make_device_mdarray<half, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
@@ -220,7 +218,15 @@ class full_assignment {
     const auto max_batch_size =
       X.extent(0) <= max_rows ? X.extent(0) : raft::round_down_safe(max_rows, label_alignment);
 
-    const auto budget = assignment_workspace_budget(handle);
+    // Reserve the fixed centroid copy before sizing row batches. The dry run still accounts
+    // for both allocations against the workspace resource's actual limit.
+    const auto centroid_bytes =
+      std::is_same_v<T, half> ? static_cast<std::size_t>(n_clusters) * X.extent(1) * sizeof(half)
+                              : 0;
+    const auto free_bytes = raft::resource::get_workspace_free_bytes(handle);
+    RAFT_EXPECTS(centroid_bytes < free_bytes,
+                 "Insufficient workspace for SuperKMeans full assignment");
+    const auto budget = centroid_bytes + assignment_workspace_budget(free_bytes - centroid_bytes);
     const auto fits   = [&](int64_t candidate) {
       try {
         const auto stats =
@@ -386,8 +392,9 @@ class pruned_assignment {
     const auto aligned_batch_size = raft::round_down_safe(initial_batch_size, rows_per_group);
     const auto batch_size =
       std::min(n_rows, aligned_batch_size > 0 ? aligned_batch_size : initial_batch_size);
-    const auto budget = assignment_workspace_budget(handle);
-    const auto fits   = [&](int64_t candidate_size) {
+    const auto budget =
+      assignment_workspace_budget(raft::resource::get_workspace_free_bytes(handle));
+    const auto fits = [&](int64_t candidate_size) {
       try {
         const auto stats =
           raft::util::dry_run_execute(handle, [&](const raft::resources& dry_handle) {

@@ -418,6 +418,38 @@ TEST(KmeansSuperKMeans, ShrinksBatchWithLimitedWorkspace)
   EXPECT_EQ(inertia, 0.0f);
 }
 
+TEST(KmeansSuperKMeans, HalfCentroidCopyOutsideRowBatchBudget)
+{
+  constexpr int64_t n_rows      = kClusters + 3;
+  constexpr auto centroid_bytes = n_rows * kDim * sizeof(half);
+  raft::handle_t handle;
+  // The pool fits the copy and row scratch, but the copy alone exceeds the old batch budget.
+  raft::resource::set_workspace_to_pool_resource(handle, 3 * centroid_bytes + 64 * 1024);
+  auto X         = raft::make_device_matrix<half, int64_t>(handle, n_rows, kDim);
+  auto centroids = raft::make_device_matrix<float, int64_t>(handle, n_rows, kDim);
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    X.data_handle(), 0, X.size() * sizeof(half), raft::resource::get_cuda_stream(handle).get()));
+
+  cuvs::cluster::kmeans::experimental::superkmeans_params params;
+  params.n_iters = 1;
+  float inertia  = -1;
+  try {
+    cuvs::cluster::kmeans::experimental::fit(handle,
+                                             params,
+                                             raft::make_const_mdspan(X.view()),
+                                             centroids.view(),
+                                             raft::make_host_scalar_view(&inertia));
+  } catch (const raft::logic_error& e) {
+    if (std::string{e.what()}.find("SuperKMeans pruning kernel is unavailable") !=
+        std::string::npos) {
+      GTEST_SKIP() << e.what();
+    }
+    throw;
+  }
+  raft::resource::sync_stream(handle);
+  EXPECT_EQ(inertia, 0.0f);
+}
+
 TEST(KmeansSuperKMeans, PredictAcceptsUnalignedInputs)
 {
   constexpr int64_t n_rows     = 5;
