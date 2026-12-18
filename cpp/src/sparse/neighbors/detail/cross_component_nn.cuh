@@ -96,23 +96,28 @@ struct FixConnectivitiesRedOp {
   void gather(const raft::resources& handle, value_idx* map) {}
 
   void scatter(const raft::resources& handle, value_idx* map) {}
+
+  void set_row_offset(value_idx offset) {}
 };
 
 template <typename value_idx, typename value_t>
 struct MutualReachabilityFixConnectivitiesRedOp {
   value_t* core_dists;
   value_idx m;
+  /** Global index of the first row of the batch being reduced; `rit` is relative to it. */
+  value_idx row_offset;
 
-  DI MutualReachabilityFixConnectivitiesRedOp() : m(0), core_dists(nullptr) {}
+  DI MutualReachabilityFixConnectivitiesRedOp() : core_dists(nullptr), m(0), row_offset(0) {}
 
   MutualReachabilityFixConnectivitiesRedOp(value_t* core_dists, value_idx m)
-    : core_dists(core_dists), m(m) {};
+    : core_dists(core_dists), m(m), row_offset(0) {};
 
   typedef typename raft::KeyValuePair<value_idx, value_t> KVP;
   DI void operator()(value_idx rit, KVP* out, const KVP& other) const
   {
-    if (rit < m && other.value < std::numeric_limits<value_t>::max()) {
-      value_t core_dist_rit   = core_dists[rit];
+    value_idx row = row_offset + rit;
+    if (row < m && other.value < std::numeric_limits<value_t>::max()) {
+      value_t core_dist_rit   = core_dists[row];
       value_t core_dist_other = max(core_dist_rit, max(core_dists[other.key], other.value));
 
       value_t core_dist_out;
@@ -130,8 +135,9 @@ struct MutualReachabilityFixConnectivitiesRedOp {
 
   DI KVP operator()(value_idx rit, const KVP& a, const KVP& b) const
   {
-    if (rit < m && a.key > -1) {
-      value_t core_dist_rit = core_dists[rit];
+    value_idx row = row_offset + rit;
+    if (row < m && a.key > -1) {
+      value_t core_dist_rit = core_dists[row];
       value_t core_dist_a   = max(core_dist_rit, max(core_dists[a.key], a.value));
 
       value_t core_dist_b;
@@ -171,6 +177,8 @@ struct MutualReachabilityFixConnectivitiesRedOp {
     raft::copy_async(
       core_dists, tmp_core_dists.data_handle(), m, raft::resource::get_cuda_stream(handle));
   }
+
+  void set_row_offset(value_idx offset) { row_offset = offset; }
 
   void scatter(const raft::resources& handle, value_idx* map)
   {
@@ -337,7 +345,6 @@ void perform_1nn(raft::resources const& handle,
 
   bool apply_sqrt      = true;
   bool init_out_buffer = true;
-  ParamT params{reduction_op, reduction_op, apply_sqrt, init_out_buffer};
 
   auto X_full_view = raft::make_device_matrix_view<const value_t, value_idx>(X, n_rows, n_cols);
 
@@ -372,6 +379,11 @@ void perform_1nn(raft::resources const& handle,
     auto kvp_view =
       raft::make_device_vector_view<raft::KeyValuePair<value_idx, value_t>, value_idx>(
         kvp + batch_offset, rows_per_batch);
+
+    // The kernel numbers rows from the start of the batch.
+    auto batch_reduction_op = reduction_op;
+    batch_reduction_op.set_row_offset(static_cast<value_idx>(batch_offset));
+    ParamT params{batch_reduction_op, batch_reduction_op, apply_sqrt, init_out_buffer};
 
     cuvs::distance::masked_l2_nn<value_t, OutT, value_idx, red_op, red_op>(handle,
                                                                            params,

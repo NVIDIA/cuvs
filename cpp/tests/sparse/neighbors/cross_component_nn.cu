@@ -930,5 +930,45 @@ INSTANTIATE_TEST_CASE_P(ConnectComponentsEdgesTest,
                         ConnectComponentsEdgesTestF_Int,
                         ::testing::ValuesIn(mr_fix_conn_inputsf2));
 
+// The mutual reachability reduction looks up the core distance of the query row, so it must use
+// the row's index in the whole dataset even when the rows are processed in batches.
+TEST(ConnectComponentsEdgesRowBatch, UsesCoreDistanceOfGlobalRow)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  // Four points on a line, two per component. Only point 0 has a large core distance.
+  std::vector<float> h_data{0.f, 1.f, 10.f, 11.f};
+  std::vector<float> h_core_dists{100.f, 1.f, 1.f, 1.f};
+  std::vector<int> h_colors{0, 0, 1, 1};
+
+  rmm::device_uvector<float> data(h_data.size(), stream);
+  rmm::device_uvector<float> core_dists(h_core_dists.size(), stream);
+  raft::copy(data.data(), h_data.data(), h_data.size(), stream);
+  raft::copy(core_dists.data(), h_core_dists.data(), h_core_dists.size(), stream);
+
+  auto connect = [&](int row_batch_size, raft::sparse::COO<float, int>& out_edges) {
+    rmm::device_uvector<int> colors(h_colors.size(), stream);
+    raft::copy(colors.data(), h_colors.data(), h_colors.size(), stream);
+    cuvs::sparse::neighbors::MutualReachabilityFixConnectivitiesRedOp<int, float> red_op(
+      core_dists.data(), 4);
+    cuvs::sparse::neighbors::cross_component_nn<int, float>(
+      handle, out_edges, data.data(), colors.data(), 4, 1, red_op, row_batch_size, 1);
+  };
+
+  // All rows in one batch is the reference: there the batch-local and global row indices agree.
+  raft::sparse::COO<float, int> unbatched(stream.get());
+  raft::sparse::COO<float, int> batched(stream.get());
+  connect(4, unbatched);
+  connect(2, batched);
+
+  ASSERT_GT(unbatched.nnz, 0);
+  ASSERT_EQ(batched.nnz, unbatched.nnz);
+  ASSERT_TRUE(devArrMatch(batched.rows(), unbatched.rows(), batched.nnz, Compare<int>()));
+  ASSERT_TRUE(devArrMatch(batched.cols(), unbatched.cols(), batched.nnz, Compare<int>()));
+  ASSERT_TRUE(
+    devArrMatch(batched.vals(), unbatched.vals(), batched.nnz, CompareApprox<float>(1e-4)));
+}
+
 };  // namespace sparse
 };  // end namespace cuvs
