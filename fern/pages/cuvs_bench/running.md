@@ -75,6 +75,55 @@ cuVS Bench includes single-node multi-GPU versions of IVF-Flat, IVF-PQ, and CAGR
 | IVF-PQ | `cuvs_mg_ivf_pq` |
 | CAGRA | `cuvs_mg_cagra` |
 
+## K-means benchmarks
+
+Use `cuvs_bench.run_cluster` to measure GPU fit time for Lloyd K-means (`cuvs_kmeans`) and balanced hierarchical K-means (`cuvs_kmeans_balanced`). Both accept `float32` vectors (`.fbin`). Balanced K-means also accepts `float16`, `int8`, and `uint8` vectors. A clustering dataset needs a `base_file` entry in the [dataset configuration](/user-guide/benchmarking-guide/cu-vs-bench-tool/datasets#dataset-configurations).
+
+From a source checkout, build the clustering executable and use it with the Python package from the same checkout. Follow the [installation guide](/user-guide/benchmarking-guide/cu-vs-bench-tool/installation) to set up the build environment.
+
+```bash
+./build.sh bench-cluster -n
+python -m cuvs_bench.get_dataset --dataset sift-128-euclidean
+python -m cuvs_bench.run_cluster \
+  --dataset sift-128-euclidean \
+  --groups test \
+  --subset-size 10000 \
+  --executable-dir cpp/build/bench/cluster
+```
+
+The built-in `test` group runs one configuration per algorithm. Omit `--executable-dir` if the executable is installed under `$CONDA_PREFIX/bin/cluster`. Use `--dry-run` to preview the generated command and configuration.
+
+To sweep cluster counts and training sample sizes, save a configuration such as `cluster.yaml`:
+
+```yaml
+name: cuvs_kmeans_balanced
+groups:
+  sweep:
+    fit:
+      n_clusters: [16, 64]
+      n_iters: [20]
+      ratio: [1, 4]
+```
+
+Pass `--configuration cluster.yaml --algorithms cuvs_kmeans_balanced --groups sweep` to select this grid. `--subset-size` limits the rows loaded from the base file. `ratio: 4` fits on a random quarter of those rows, with a minimum of `n_clusters` training rows when available.
+
+The runner writes one Google Benchmark JSON file and one CSV per algorithm and group to `<dataset-path>/<dataset>/result/cluster/`. `time` in the CSV is wall-clock fit time in milliseconds, and `n_rows` is the number of rows used for fitting. For `float32` and `float16` input, `inertia` is the sum of squared Euclidean distances to the nearest final centroid over all loaded rows, computed after timing. The scoring pass converts `float16` rows to `float32` in batches. Use `--force` to rerun an existing result.
+
+### Super K-means
+
+Select the experimental Super K-means method explicitly with `--algorithms cuvs_superkmeans`. Its `test` group fits 320 clusters for two iterations. Use a custom dataset configured with a compatible base file.
+
+```bash
+python -m cuvs_bench.run_cluster \
+  --dataset embeddings --dataset-configuration datasets.yaml \
+  --algorithms cuvs_superkmeans --groups test \
+  --executable-dir cpp/build/bench/cluster
+```
+
+- **Input and metric.** Use `float32` (`.fbin`) or `float16` (`.f16bin`) with the Euclidean metric. Vectors must have more than 1,024 dimensions. The row stride must be a multiple of 16 bytes, so the dimension must be divisible by 4 for `float32` or by 8 for `float16`. The fit requires more than 256 clusters and at least as many training rows as clusters after subsampling.
+- **GPU support.** The cuVS build must include the cuTile pruning kernel for the GPU. The first iteration uses full nearest-centroid assignment. Later iterations prune candidates and can miss the true nearest centroid. The inertia pass evaluates the final centroids with full nearest-centroid assignment.
+- **Batch size and memory.** The method automatically chooses the internal row batch size for pruned assignment. It starts from a limit of 524,288 rows per batch and can reduce the batch size to fit the available workspace. This is a per-batch limit. All loaded rows still reside on the GPU. Use `--subset-size` to reduce the number of rows loaded or `ratio` in the `fit` grid to reduce the training sample. The CLI does not expose an internal batch-size override.
+
 ## Smaller-scale benchmarks (&lt;1M to 10M vectors)
 
 Use `cuvs_bench.get_dataset` to prepare a built-in dataset. By default, datasets are stored under `RAPIDS_DATASET_ROOT_DIR` when that environment variable is set, or under a local `datasets` directory otherwise.
