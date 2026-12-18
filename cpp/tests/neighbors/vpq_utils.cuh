@@ -6,6 +6,7 @@
 
 #include <cuvs/neighbors/common.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/integer_utils.hpp>
 
 #include <cstddef>
@@ -25,8 +26,7 @@ __global__ void decode_vpq_dataset_kernel(data_t* const decoded_dataset_ptr,
                                           const uint8_t* const data_ptr,
                                           const uint32_t ldi)
 {
-  constexpr uint32_t warp_size = 32;
-  const size_t batch_id        = (blockIdx.x * blockDim.x + threadIdx.x) / warp_size;
+  const size_t batch_id = (blockIdx.x * blockDim.x + threadIdx.x) / raft::WarpSize;
   if (batch_id >= dataset_size) { return; }
 
   const auto local_data_ptr = data_ptr + ldi * batch_id;
@@ -35,8 +35,8 @@ __global__ void decode_vpq_dataset_kernel(data_t* const decoded_dataset_ptr,
   const auto vq_vec_ptr     = vq_codebook_ptr + vq_code * ldv;
   auto local_dst_ptr        = decoded_dataset_ptr + batch_id * ldd;
 
-  const auto lane_id = threadIdx.x % warp_size;
-  for (uint32_t i = lane_id; i < dataset_dim; i += warp_size) {
+  const auto lane_id = threadIdx.x % raft::WarpSize;
+  for (uint32_t i = lane_id; i < dataset_dim; i += raft::WarpSize) {
     const auto pq_code = pq_code_ptr[i / pq_subspace_dim];
     const auto pq_v    = pq_codebook_ptr[pq_code * pq_subspace_dim + (i % pq_subspace_dim)];
 
@@ -58,8 +58,7 @@ void decode_vpq_dataset(raft::device_matrix_view<data_t, int64_t> decoded_datase
                books.pq_bits());
 
   constexpr uint32_t block_size  = 256;
-  constexpr uint32_t warp_size   = 32;
-  constexpr int64_t vecs_per_cta = block_size / warp_size;
+  constexpr int64_t vecs_per_cta = block_size / raft::WarpSize;
   const auto grid_size = raft::div_rounding_up_safe(decoded_dataset.extent(0), vecs_per_cta);
 
   decode_vpq_dataset_kernel<data_t, math_t>
