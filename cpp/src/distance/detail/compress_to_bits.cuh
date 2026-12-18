@@ -34,10 +34,6 @@ RAFT_KERNEL compress_to_bits_kernel(
   constexpr int nthreads         = 128;
   constexpr int tile_dim_n       = nthreads;  // read 128 bools at once = 1 sector
 
-  // Tile in shared memory is transposed
-  __shared__ bool smem[tile_dim_n][tile_dim_m];
-
-  const int num_tiles_per_m = raft::ceildiv(in.extent(0), tile_dim_m);
   const int num_tiles_per_n = raft::ceildiv(in.extent(1), tile_dim_n);
 
   for (int lin_tile_idx = blockIdx.x; true; lin_tile_idx += gridDim.x) {
@@ -45,25 +41,24 @@ RAFT_KERNEL compress_to_bits_kernel(
     const int tile_idx_m = tile_dim_m * (lin_tile_idx / num_tiles_per_n);
 
     if (in.extent(0) <= tile_idx_m) { break; }
-    // Fill shared memory tile
-    bool reg_buf[tile_dim_m];
-#pragma unroll
-    for (int i = 0; i < tile_dim_m; ++i) {
-      const int in_m       = tile_idx_m + i;
-      const int in_n       = tile_idx_n + threadIdx.x;
-      bool in_bounds       = in_m < in.extent(0) && in_n < in.extent(1);
-      reg_buf[i]           = in_bounds ? in(in_m, in_n) : false;
-      smem[threadIdx.x][i] = reg_buf[i];
-    }
-    __syncthreads();
 
-    // Drain memory tile into single output element out_elem.
     T out_elem{0};
+    const int in_n = tile_idx_n + threadIdx.x;
+    if (in_n < in.extent(1)) {
+      const int rows_avail = min(tile_dim_m, in.extent(0) - tile_idx_m);
+      const size_t stride  = static_cast<size_t>(in.extent(1));
+      const bool* col_ptr  = in.data_handle() + static_cast<size_t>(tile_idx_m) * stride + in_n;
+      if (rows_avail == tile_dim_m) {
 #pragma unroll
-    for (int j = 0; j < tile_dim_n; ++j) {
-      if (smem[threadIdx.x][j]) { out_elem |= T(1) << j; }
+        for (int i = 0; i < tile_dim_m; ++i) {
+          if (col_ptr[static_cast<size_t>(i) * stride]) { out_elem |= T(1) << i; }
+        }
+      } else {
+        for (int i = 0; i < rows_avail; ++i) {
+          if (col_ptr[static_cast<size_t>(i) * stride]) { out_elem |= T(1) << i; }
+        }
+      }
     }
-    __syncthreads();
 
     // Write output.
     int out_m = tile_idx_m / bits_per_element;
