@@ -4,6 +4,10 @@
 
 set -euo pipefail
 
+# This job decides whether the Java and Lucene builds carry a -SNAPSHOT version: anything but a
+# release build does. Later jobs follow the cuvs-java artifact it produces.
+java/ci/use_snapshot_version.sh
+
 source rapids-configure-sccache
 
 export SCCACHE_S3_KEY_PREFIX="cuvs-java/${RAPIDS_CONDA_ARCH}/cuda${RAPIDS_CUDA_VERSION%%.*}/maven/objects-cache"

@@ -62,13 +62,34 @@ def copy_repository(files, output_dir):
         raise
 
 
-def assemble(module, tag, artifacts_dir, output_dir):
-    """Select common jars explicitly and preserve all native classifiers."""
-    match = re.fullmatch(r"v([0-9]{2})\.([0-9]{2})\.([0-9]+)", tag)
-    if not match or module not in GROUPS:
-        raise ValueError("A registered module and release tag are required")
+def maven_version(rapids_version, pattern):
+    """Drop the zero padding RAPIDS uses for patch numbers (26.12.00)."""
+    match = re.fullmatch(pattern, rapids_version)
+    if not match:
+        raise ValueError(f"Unexpected version: {rapids_version}")
     major, minor, patch = match.groups()
-    version = f"{major}.{minor}.{int(patch)}"
+    return f"{major}.{minor}.{int(patch)}"
+
+
+def release_version(tag):
+    """Map a release tag (v26.12.00) to the Maven version it publishes."""
+    return maven_version(tag, r"v([0-9]{2})\.([0-9]{2})\.([0-9]+)")
+
+
+def snapshot_version(version_file):
+    """Map the source's VERSION file (26.12.00) to its Maven snapshot."""
+    version = maven_version(
+        version_file.read_text().strip(), r"([0-9]{2})\.([0-9]{2})\.([0-9]+)"
+    )
+    return f"{version}-SNAPSHOT"
+
+
+def assemble(module, version, artifacts_dir, output_dir):
+    """Select common jars explicitly and preserve all native classifiers."""
+    if module not in GROUPS or not re.fullmatch(
+        r"[0-9]{2}\.[0-9]{2}\.[0-9]+(-SNAPSHOT)?", version
+    ):
+        raise ValueError("A registered module and Maven version are required")
     if module == "cuvs-lucene":
         return assemble_lucene(version, artifacts_dir, output_dir)
     builds = cuda_builds(module, artifacts_dir)
@@ -220,14 +241,26 @@ def assemble_lucene(version, artifacts_dir, output_dir):
 
 
 def main():
-    """Assemble artifacts downloaded from the current release workflow run."""
+    """Assemble artifacts downloaded from the current workflow run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", choices=GROUPS, required=True)
-    parser.add_argument("--tag", required=True)
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--tag", help="release tag, e.g. v26.12.00")
+    kind.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="expect the -SNAPSHOT of the source's VERSION file",
+    )
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    assemble(args.module, args.tag, args.artifacts_dir, args.output_dir)
+    if args.snapshot:
+        version = snapshot_version(
+            Path(__file__).resolve().parents[2] / "VERSION"
+        )
+    else:
+        version = release_version(args.tag)
+    assemble(args.module, version, args.artifacts_dir, args.output_dir)
 
 
 if __name__ == "__main__":
