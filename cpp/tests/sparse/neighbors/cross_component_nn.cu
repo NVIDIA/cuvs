@@ -18,6 +18,7 @@
 #include "../../../src/neighbors/detail/knn_graph.cuh"
 #include "../../../src/sparse/neighbors/cross_component_nn.cuh"
 #include <cuvs/distance/distance.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/transpose.cuh>
 #include <raft/sparse/convert/csr.cuh>
@@ -31,6 +32,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <limits>
+#include <tuple>
 #include <vector>
 
 namespace cuvs {
@@ -133,6 +137,34 @@ class ConnectComponentsTest
 
     ASSERT_TRUE(devArrMatch(
       out_edges.vals(), out_edges_batched.vals(), out_edges.nnz, CompareApprox<float>(1e-4)));
+
+    // With X on host, the edges are the same: computing the 1-nn of every row (samples 0) or of
+    // a sample at least as large as every component, in one tile and in tiles that don't divide
+    // n_row.
+    auto data_host = raft::make_host_matrix_view<const value_t, value_idx>(
+      params.data.data(), params.n_row, params.n_col);
+    for (auto [samples_per_component, row_batch_size, candidate_batch_size] :
+         std::vector<std::tuple<value_idx, value_idx, value_idx>>{
+           {0, 0, 0}, {0, 3, 4}, {params.n_row, 3, 4}}) {
+      raft::sparse::COO<value_t, value_idx> out_edges_host(stream.get());
+      cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
+                                                                      out_edges_host,
+                                                                      data_host,
+                                                                      colors.data(),
+                                                                      red_op,
+                                                                      samples_per_component,
+                                                                      0,
+                                                                      row_batch_size,
+                                                                      candidate_batch_size);
+
+      ASSERT_TRUE(out_edges.nnz == out_edges_host.nnz);
+      ASSERT_TRUE(
+        devArrMatch(out_edges.rows(), out_edges_host.rows(), out_edges.nnz, Compare<int>()));
+      ASSERT_TRUE(
+        devArrMatch(out_edges.cols(), out_edges_host.cols(), out_edges.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(
+        out_edges.vals(), out_edges_host.vals(), out_edges.nnz, CompareApprox<float>(1e-4)));
+    }
 
     /**
      * Construct final edge list
@@ -468,6 +500,39 @@ class ConnectComponentsEdgesTest
                             params.expected_vals.data(),
                             out_edges_batched.nnz,
                             CompareApprox<float>(1e-4)));
+
+    // With X on host, the edges are the same: computing the 1-nn of every row (samples 0) or of
+    // a sample at least as large as every component, in one tile and in tiles that don't divide
+    // n_row.
+    auto data_host = raft::make_host_matrix_view<const value_t, value_idx>(
+      params.data.data(), params.n_row, params.n_col);
+    // Tile sizes scale with n_row, so the 1000-row case takes a few tiles, not thousands.
+    value_idx row_tile = params.n_row / 3 + 1, candidate_tile = params.n_row / 4 + 1;
+    for (auto [samples_per_component, row_batch_size, candidate_batch_size] :
+         std::vector<std::tuple<value_idx, value_idx, value_idx>>{
+           {0, 0, 0}, {0, row_tile, candidate_tile}, {params.n_row, row_tile, candidate_tile}}) {
+      raft::sparse::COO<value_t, value_idx> out_edges_host(
+        raft::resource::get_cuda_stream(handle).get());
+      cuvs::sparse::neighbors::cross_component_nn<value_idx, value_t>(handle,
+                                                                      out_edges_host,
+                                                                      data_host,
+                                                                      colors.data(),
+                                                                      red_op,
+                                                                      samples_per_component,
+                                                                      0,
+                                                                      row_batch_size,
+                                                                      candidate_batch_size);
+
+      ASSERT_TRUE(out_edges_host.nnz == params.expected_rows.size());
+      ASSERT_TRUE(devArrMatch(
+        out_edges_host.rows(), params.expected_rows.data(), out_edges_host.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(
+        out_edges_host.cols(), params.expected_cols.data(), out_edges_host.nnz, Compare<int>()));
+      ASSERT_TRUE(devArrMatch(out_edges_host.vals(),
+                              params.expected_vals.data(),
+                              out_edges_host.nnz,
+                              CompareApprox<float>(1e-4)));
+    }
   }
 
   void SetUp() override { basicTest(); }
@@ -520,9 +585,9 @@ const std::vector<ConnectComponentsMutualReachabilityInputs<float, int>> mr_fix_
     2, 1, 0, 0, 0, 0, 1, 1, 0, 2, 2, 2, 2, 1, 1, 0, 2, 1, 2, 2, 1, 0, 0, 0, 1,
     1, 1, 2, 0, 0, 0, 2, 2, 1, 2, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 2, 1,
     0, 1, 0, 1, 1, 2, 1, 2, 0, 2, 2, 2, 1, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 0, 2},
-   {50, 54, 57, 63, 82, 87},
-   {57, 63, 50, 54, 87, 82},
-   {6.0764, 11.1843, 6.0764, 11.1843, 6.89004, 6.89004}},
+   {50, 54, 63, 85},
+   {85, 63, 54, 50},
+   {6.06714, 11.1844, 11.1844, 6.06714}},
   {1000,
    2,
    {-6.59634,  -7.13901,  -6.13753,  -6.58082, 5.19821,    2.04918,     -2.96856,  8.16444,
@@ -919,9 +984,9 @@ const std::vector<ConnectComponentsMutualReachabilityInputs<float, int>> mr_fix_
     3, 3, 0, 3, 3, 0, 2, 0, 0, 2, 3, 3, 0, 3, 2, 2, 2, 2, 2, 3, 3, 2, 2, 3, 3, 2, 3, 0, 3, 3, 0, 3,
     2, 2, 0, 2, 0, 3, 0, 3, 0, 2, 3, 0, 2, 3, 2, 0, 2, 0, 3, 0, 2, 3, 3, 2, 0, 3, 3, 3, 2, 2, 3, 3,
     2, 2, 2, 0, 3, 2, 2, 0},
-   {271, 271, 329, 343, 387, 426, 426, 601},
-   {426, 601, 426, 387, 343, 271, 329, 271},
-   {3.70991, 4.43491, 3.76334, 9.43944, 9.43944, 3.70991, 3.76334, 4.43491}}};
+   {55, 271, 343, 387, 426, 453},
+   {453, 426, 387, 343, 271, 55},
+   {11.9664, 3.70991, 9.43943, 9.43943, 3.70991, 11.9664}}};
 
 typedef ConnectComponentsEdgesTest<int, float> ConnectComponentsEdgesTestF_Int;
 TEST_P(ConnectComponentsEdgesTestF_Int, Result) { EXPECT_TRUE(true); }
@@ -929,6 +994,66 @@ TEST_P(ConnectComponentsEdgesTestF_Int, Result) { EXPECT_TRUE(true); }
 INSTANTIATE_TEST_CASE_P(ConnectComponentsEdgesTest,
                         ConnectComponentsEdgesTestF_Int,
                         ::testing::ValuesIn(mr_fix_conn_inputsf2));
+
+// Three segments of 500 points on a line, laid end to end 10 apart: [0, 100], [110, 210] and
+// [220, 320]. The closest pairs of neighboring segments are their end points, which a sample of
+// one point per segment almost never contains. Refining walks the edges to the end points.
+TEST(ConnectComponentsSampledTest, RefinementFindsClosestPairs)
+{
+  raft::resources handle;
+  auto stream                  = raft::resource::get_cuda_stream(handle);
+  constexpr int n_per_segment  = 500;
+  constexpr int n_segments     = 3;
+  constexpr int n_row          = n_per_segment * n_segments;
+  constexpr float segment_gap  = 10.0f;
+  constexpr float segment_step = 110.0f;
+
+  std::vector<float> data(n_row * 2, 0.0f);
+  std::vector<int> h_colors(n_row);
+  for (int i = 0; i < n_row; ++i) {
+    int segment = i / n_per_segment;
+    data[2 * i] = segment * segment_step + 100.0f * (i % n_per_segment) / (n_per_segment - 1);
+    h_colors[i] = segment;
+  }
+  rmm::device_uvector<int> colors(n_row, stream);
+  raft::copy(colors.data(), h_colors.data(), n_row, stream);
+  auto X = raft::make_host_matrix_view<const float, int>(data.data(), n_row, 2);
+  cuvs::sparse::neighbors::FixConnectivitiesRedOp<int, float> red_op(n_row);
+
+  // Smallest edge between each pair of neighboring segments, (0, 1) and (1, 2).
+  auto min_edges = [&](int samples_per_component, int n_refine_rounds) {
+    raft::sparse::COO<float, int> out(stream.get());
+    cuvs::sparse::neighbors::cross_component_nn<int, float>(
+      handle, out, X, colors.data(), red_op, samples_per_component, n_refine_rounds);
+    std::vector<int> rows(out.nnz), cols(out.nnz);
+    std::vector<float> vals(out.nnz);
+    raft::copy(rows.data(), out.rows(), out.nnz, stream);
+    raft::copy(cols.data(), out.cols(), out.nnz, stream);
+    raft::copy(vals.data(), out.vals(), out.nnz, stream);
+    raft::resource::sync_stream(handle, stream);
+    std::vector<float> best(n_segments - 1, std::numeric_limits<float>::max());
+    for (size_t e = 0; e < rows.size(); ++e) {
+      int a = std::min(h_colors[rows[e]], h_colors[cols[e]]);
+      int b = std::max(h_colors[rows[e]], h_colors[cols[e]]);
+      EXPECT_NE(a, b);
+      if (b == a + 1) { best[a] = std::min(best[a], vals[e]); }
+    }
+    return best;
+  };
+
+  for (float d : min_edges(0, 0)) {
+    EXPECT_NEAR(d, segment_gap, 1e-3);
+  }
+  // Without refinement, the edges start at the sampled points: no shorter than the gap, and
+  // every pair of neighboring segments is still joined.
+  for (float d : min_edges(1, 0)) {
+    EXPECT_GE(d, segment_gap - 1e-3);
+    EXPECT_LT(d, std::numeric_limits<float>::max());
+  }
+  for (float d : min_edges(1, 1)) {
+    EXPECT_NEAR(d, segment_gap, 1e-3);
+  }
+}
 
 };  // namespace sparse
 };  // end namespace cuvs
