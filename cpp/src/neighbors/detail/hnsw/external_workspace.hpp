@@ -45,8 +45,12 @@ inline std::string create_automatic_build_directory(const std::filesystem::path&
 
 class external_workspace {
  public:
-  explicit external_workspace(std::filesystem::path build_dir, uint64_t parameter_fingerprint)
-    : build_dir_(std::move(build_dir)), fingerprint_(parameter_fingerprint)
+  explicit external_workspace(std::filesystem::path build_dir,
+                              uint64_t parameter_fingerprint,
+                              int (*sync_manifest)(int) = ::fsync)
+    : build_dir_(std::move(build_dir)),
+      fingerprint_(parameter_fingerprint),
+      sync_manifest_(sync_manifest)
   {
     RAFT_EXPECTS(!build_dir_.empty(), "ACE build_dir must not be empty");
     std::error_code error;
@@ -77,11 +81,17 @@ class external_workspace {
     }
     RAFT_EXPECTS(!invocation_dir_.empty(), "failed to create a unique external HNSW workspace");
 
-    manifest_path_ = invocation_dir_ / "manifest.json";
-    manifest_fd_ =
-      cuvs::util::file_descriptor(manifest_path_.string(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    partial_path_ = invocation_dir_ / "hnsw_index.bin.partial";
-    update_manifest("created");
+    // The destructor will not run if initialization fails after mkdir succeeds.
+    try {
+      manifest_path_ = invocation_dir_ / "manifest.json";
+      manifest_fd_ =
+        cuvs::util::file_descriptor(manifest_path_.string(), O_CREAT | O_EXCL | O_RDWR, 0600);
+      partial_path_ = invocation_dir_ / "hnsw_index.bin.partial";
+      update_manifest("created");
+    } catch (...) {
+      cleanup_noexcept();
+      throw;
+    }
   }
 
   external_workspace(const external_workspace&)            = delete;
@@ -164,7 +174,7 @@ class external_workspace {
     RAFT_EXPECTS(::ftruncate(manifest_fd_.get(), 0) == 0,
                  "failed to truncate external HNSW manifest");
     pwrite_all(manifest_fd_.get(), contents.data(), contents.size(), 0);
-    RAFT_EXPECTS(::fsync(manifest_fd_.get()) == 0, "failed to sync external HNSW manifest");
+    RAFT_EXPECTS(sync_manifest_(manifest_fd_.get()) == 0, "failed to sync external HNSW manifest");
   }
 
   // Best-effort note before the destructor removes the private workspace.
@@ -252,14 +262,16 @@ class external_workspace {
   // hnsw_index.bin or unrelated files already in build_dir_.
   void cleanup_noexcept() noexcept
   {
-    manifest_fd_.close();
     std::error_code error;
+    if (manifest_fd_.is_valid()) {
+      manifest_fd_.close();
+      std::filesystem::remove(manifest_path_, error);
+      error.clear();
+    }
     for (const auto& path : owned_files_) {
       std::filesystem::remove(path, error);
       error.clear();
     }
-    std::filesystem::remove(manifest_path_, error);
-    error.clear();
     std::filesystem::remove(invocation_dir_, error);
   }
 
@@ -269,6 +281,7 @@ class external_workspace {
   std::filesystem::path partial_path_;
   std::filesystem::path final_path_;
   uint64_t fingerprint_;
+  int (*sync_manifest_)(int);
   bool published_ = false;
   cuvs::util::file_descriptor manifest_fd_;
   std::vector<std::filesystem::path> owned_files_;

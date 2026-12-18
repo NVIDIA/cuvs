@@ -19,6 +19,7 @@
 #include <raft/core/resources.hpp>
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -732,6 +733,26 @@ TEST(HnswExternalWorkspace, PreservesCallerFilesAndPublishesAtomically)
   EXPECT_TRUE(std::filesystem::exists(directory.path() / "hnsw_index.bin"));
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   EXPECT_THROW(external_workspace(directory.path(), 19), raft::logic_error);
+}
+
+TEST(HnswExternalWorkspace, ManifestFailureCleansPrivateDirectory)
+{
+  temporary_directory directory;
+  auto sentinel = directory.path() / "sentinel";
+  std::ofstream(sentinel) << "caller";
+  auto fail_sync = [](int) {
+    errno = EIO;
+    return -1;
+  };
+  EXPECT_THROW(external_workspace(directory.path(), 1, fail_sync), raft::logic_error);
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory.path()),
+                          std::filesystem::directory_iterator{}),
+            1);
+  std::string contents;
+  std::ifstream(sentinel) >> contents;
+  EXPECT_EQ(contents, "caller");
+  external_workspace retry(directory.path(), 2);
+  EXPECT_TRUE(std::filesystem::exists(retry.invocation_dir() / "manifest.json"));
 }
 
 TEST(HnswExternalWorkspace, ConcurrentPublishHasOneWinner)
