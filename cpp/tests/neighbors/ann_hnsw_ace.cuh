@@ -886,8 +886,15 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
       hnsw_params.metric          = ps.metric;
       hnsw_params.hierarchy       = hnsw::HnswHierarchy::NONE;
       hnsw_params.ef_construction = ps.ef_construction;
-      auto inmem_index            = hnsw::from_cagra(handle_, hnsw_params, cagra_index);
+      // ACE disk mode controls graph construction, not conversion of an existing graph.
+      test_detail::ace_workspace_directory workspace;
+      auto ace                       = graph_build_params::ace_params{};
+      ace.build_dir                  = workspace.path().string();
+      ace.use_disk                   = true;
+      hnsw_params.graph_build_params = ace;
+      auto inmem_index               = hnsw::from_cagra(handle_, hnsw_params, cagra_index);
       ASSERT_NE(inmem_index, nullptr);
+      EXPECT_TRUE(inmem_index->file_path().empty());
 
       auto indexes_inmem   = raft::make_host_matrix<uint64_t, int64_t>(ps.n_queries, ps.k);
       auto distances_inmem = raft::make_host_matrix<DistanceT, int64_t>(ps.n_queries, ps.k);

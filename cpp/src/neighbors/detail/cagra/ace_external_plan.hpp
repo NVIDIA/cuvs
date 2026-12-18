@@ -84,7 +84,6 @@ struct ace_external_plan_input {
   uint64_t rows                   = 0;
   uint64_t dim                    = 0;
   uint64_t element_size           = 0;
-  uint64_t index_size             = sizeof(uint32_t);
   uint64_t M                      = 0;
   uint64_t intermediate_degree    = 0;
   uint64_t graph_degree           = 0;
@@ -92,38 +91,12 @@ struct ace_external_plan_input {
   uint64_t available_host_bytes   = 0;
   uint64_t available_device_bytes = 0;
   bool guarantee_connectivity     = false;
-  bool force_disk                 = false;
   bool hierarchy                  = true;
   uint32_t requested_queue_depth  = 2;
 };
 
-struct ace_external_byte_ledger {
-  uint64_t source_scan                = 0;
-  uint64_t centroid_sample            = 0;
-  uint64_t stage_write                = 0;
-  uint64_t stage_read                 = 0;
-  uint64_t base_output                = 0;
-  uint64_t upper_sidecar_write        = 0;
-  uint64_t upper_sidecar_read         = 0;
-  uint64_t final_upper_output         = 0;
-  uint64_t expected_upper_occurrences = 0;
-
-  [[nodiscard]] uint64_t logical_total() const
-  {
-    uint64_t total = external_checked_add(source_scan, centroid_sample, "source and sample bytes");
-    total          = external_checked_add(total, stage_write, "logical byte total");
-    total          = external_checked_add(total, stage_read, "logical byte total");
-    total          = external_checked_add(total, base_output, "logical byte total");
-    total          = external_checked_add(total, upper_sidecar_write, "logical byte total");
-    total          = external_checked_add(total, upper_sidecar_read, "logical byte total");
-    return external_checked_add(total, final_upper_output, "logical byte total");
-  }
-};
-
 struct ace_external_plan {
-  bool use_disk                         = false;
   uint64_t partitions                   = 0;
-  uint64_t target_occurrences           = 0;
   uint64_t max_occurrences              = 0;
   uint64_t assignment_chunk_rows        = 0;
   uint64_t centroid_sample_rows         = 0;
@@ -152,7 +125,7 @@ struct ace_external_plan {
   uint64_t host_per_occurrence          = 0;
   uint64_t host_reader_per_occurrence   = 0;
   uint64_t device_per_occurrence        = 0;
-  ace_external_byte_ledger bytes;
+  uint64_t stage_bytes                  = 0;
 };
 
 inline uint64_t external_metadata_bytes(uint64_t partitions, uint64_t levels, uint64_t file_bytes)
@@ -172,52 +145,6 @@ inline uint64_t external_partition_host_bytes(const ace_external_plan& plan, uin
     external_checked_add(plan.metadata_bytes, plan.host_fixed_bytes, "partition fixed bytes"),
     external_checked_mul(rows, plan.host_per_occurrence, "partition host rows"),
     "partition host peak");
-}
-
-inline ace_external_byte_ledger make_external_byte_ledger(const ace_external_plan_input& in,
-                                                          uint64_t centroid_sample_rows)
-{
-  const uint64_t vector_bytes  = external_checked_mul(in.dim, in.element_size, "vector byte size");
-  const uint64_t dataset_bytes = external_checked_mul(in.rows, vector_bytes, "dataset byte size");
-  const uint64_t sample_bytes =
-    external_checked_mul(centroid_sample_rows, vector_bytes, "centroid sample bytes");
-  const uint64_t stage_record_bytes =
-    external_checked_add(vector_bytes, 2 * sizeof(uint32_t), "stage record byte size");
-  const uint64_t stage_one_direction = external_checked_mul(
-    external_checked_mul(in.rows, 2, "stage occurrence count"), stage_record_bytes, "stage bytes");
-  const uint64_t base_row_bytes = external_checked_add(
-    external_checked_add(
-      sizeof(uint32_t),
-      external_checked_mul(in.graph_degree, in.index_size, "base neighbor bytes"),
-      "base links"),
-    external_checked_add(vector_bytes, sizeof(size_t), "base vector and label"),
-    "base row bytes");
-  const uint64_t base_output =
-    external_checked_mul(in.rows, base_row_bytes, "base HNSW output bytes");
-
-  const uint64_t expected_upper_occurrences = in.hierarchy && in.M > 1 ? in.rows / (in.M - 1) : 0;
-  const uint64_t sidecar_record_bytes =
-    external_checked_add(sizeof(uint32_t),
-                         external_checked_mul(in.M, in.index_size, "upper sidecar links"),
-                         "upper sidecar record");
-  const uint64_t sidecar_one_direction =
-    external_checked_mul(expected_upper_occurrences, sidecar_record_bytes, "upper sidecar bytes");
-  const uint64_t upper_node_headers =
-    external_checked_mul(in.rows, sizeof(uint32_t), "upper node headers");
-  const uint64_t upper_block_bytes = external_checked_add(
-    sizeof(uint32_t), external_checked_mul(in.M, in.index_size, "upper links"), "upper block");
-  const uint64_t upper_links =
-    external_checked_mul(expected_upper_occurrences, upper_block_bytes, "upper output links");
-
-  return {dataset_bytes,
-          sample_bytes,
-          stage_one_direction,
-          stage_one_direction,
-          base_output,
-          sidecar_one_direction,
-          sidecar_one_direction,
-          external_checked_add(upper_node_headers, upper_links, "final upper output"),
-          expected_upper_occurrences};
 }
 
 inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& in)
@@ -247,7 +174,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
   constexpr uint64_t minimum_buffer    = uint64_t{64} << 10;
   const uint64_t minimum_output_buffer = std::max<uint64_t>(
     minimum_buffer,
-    external_checked_mul(in.graph_degree, in.index_size, "minimum graph output buffer"));
+    external_checked_mul(in.graph_degree, sizeof(uint32_t), "minimum graph output buffer"));
   const uint64_t two_output_buffers =
     external_checked_mul(2, minimum_output_buffer, "minimum output buffers");
   const auto stage_record =
@@ -261,7 +188,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     }
   }
   const auto link_record = external_checked_add(
-    sizeof(uint32_t), external_checked_mul(in.M, in.index_size, "upper links"), "upper record");
+    sizeof(uint32_t), external_checked_mul(in.M, sizeof(uint32_t), "upper links"), "upper record");
   const auto minimum_writers = external_checked_mul(levels, 2 * 4096, "upper writer buffers");
   const auto minimum_readers =
     levels ? std::max(stage_record,
@@ -296,20 +223,20 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
     sample_cap = std::min(sample_cap, device_budget / 4);
   }
   const uint64_t graph_row =
-    external_checked_mul(in.graph_degree, in.index_size, "partition graph row");
+    external_checked_mul(in.graph_degree, sizeof(uint32_t), "partition graph row");
   out.host_reader_per_occurrence = external_checked_add(
     vector_bytes,
-    external_checked_mul(2, in.index_size, "reader mapping and core label row"),
+    external_checked_mul(2, sizeof(uint32_t), "reader mapping and core label row"),
     "host bytes per prefetched partition occurrence");
   const auto host_row = external_checked_add(
     out.host_reader_per_occurrence,
     external_checked_add(graph_row, in.hierarchy ? sizeof(uint8_t) : 0, "graph and level"),
     "resident partition row");
   const auto device_row = external_checked_add(
-    external_checked_add(vector_bytes, in.index_size, "device vectors and mapping"),
+    external_checked_add(vector_bytes, sizeof(uint32_t), "device vectors and mapping"),
     external_checked_mul(
       external_checked_add(in.intermediate_degree, in.graph_degree, "combined graph degree"),
-      in.index_size,
+      sizeof(uint32_t),
       "device graph rows"),
     "device partition row");
 
@@ -338,16 +265,13 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
                  "host/device cap is too small for one centroid sample per partition");
     out.centroid_sample_rows = sample_rows;
     // Core plus spill with 3x imbalance. The optimizer's batch size depends on this candidate.
-    out.target_occurrences = external_div_rounding_up(
-      external_checked_mul(2, in.rows, "target partition occurrences"), out.partitions);
     out.max_occurrences = external_div_rounding_up(
       external_checked_mul(in.rows, 6, "skewed partition rows"), out.partitions);
     // Guard size_t arithmetic in the optimizer with an upper bound covering all
     // graph, batch and debug arrays, plus the optional quadratic MST scratch.
-    RAFT_EXPECTS(in.index_size == sizeof(uint32_t), "external HNSW requires uint32_t indices");
     auto graph_bytes = external_checked_mul(
       out.max_occurrences,
-      external_checked_mul(in.intermediate_degree, in.index_size, "optimizer row"),
+      external_checked_mul(in.intermediate_degree, sizeof(uint32_t), "optimizer row"),
       "optimizer graph");
     auto mst   = in.guarantee_connectivity
                    ? external_checked_mul(in.graph_degree, graph_row, "MST scratch")
@@ -359,7 +283,7 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
       cagra::helpers::optimize_workspace_size(out.max_occurrences,
                                               in.graph_degree,
                                               in.intermediate_degree,
-                                              in.index_size,
+                                              sizeof(uint32_t),
                                               in.guarantee_connectivity);
     RAFT_EXPECTS(host >= host_fixed && device >= device_fixed,
                  "invalid optimizer workspace estimate");
@@ -508,9 +432,8 @@ inline ace_external_plan make_ace_external_plan(const ace_external_plan_input& i
   RAFT_EXPECTS(out.host_peak_bytes <= host_budget && out.device_peak_bytes <= device_budget,
                "external HNSW phase buffers exceed the configured memory cap");
 
-  out.bytes = make_external_byte_ledger(in, out.centroid_sample_rows);
-
-  out.use_disk = in.force_disk;
+  out.stage_bytes = external_checked_mul(
+    external_checked_mul(in.rows, 2, "stage occurrence count"), stage_record, "stage bytes");
   return out;
 }
 

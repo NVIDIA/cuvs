@@ -60,7 +60,7 @@ class temporary_directory {
   std::filesystem::path path_;
 };
 
-TEST(HnswExternalPlan, BigannByteLedger)
+TEST(HnswExternalPlan, BigannStageSize)
 {
   cagra::detail::ace_external_plan_input input;
   input.rows                   = 1'000'000'000;
@@ -72,18 +72,10 @@ TEST(HnswExternalPlan, BigannByteLedger)
   input.requested_partitions   = 64;
   input.available_host_bytes   = uint64_t{2} << 40;
   input.available_device_bytes = uint64_t{2} << 40;
-  input.force_disk             = true;
   input.hierarchy              = true;
 
-  auto plan            = cagra::detail::make_ace_external_plan(input);
-  constexpr double gib = static_cast<double>(uint64_t{1} << 30);
-  EXPECT_TRUE(plan.use_disk);
-  EXPECT_NEAR((plan.bytes.source_scan + plan.bytes.centroid_sample) / gib, 120.4, 0.2);
-  EXPECT_NEAR((plan.bytes.stage_write + plan.bytes.stage_read) / gib, 506.6, 0.2);
-  EXPECT_NEAR(plan.bytes.base_output / gib, 309.2, 0.2);
-  EXPECT_NEAR((plan.bytes.upper_sidecar_write + plan.bytes.upper_sidecar_read) / gib, 8.1, 0.2);
-  EXPECT_NEAR(plan.bytes.final_upper_output / gib, 7.8, 0.2);
-  EXPECT_NEAR(plan.bytes.logical_total() / gib, 952.1, 0.5);
+  auto plan = cagra::detail::make_ace_external_plan(input);
+  EXPECT_EQ(plan.stage_bytes, 272'000'000'000ULL);
 }
 
 TEST(HnswHostMemory, EstimateIncludesRuntimeAndHierarchyStorage)
@@ -101,6 +93,32 @@ TEST(HnswHostMemory, EstimateIncludesRuntimeAndHierarchyStorage)
   EXPECT_GT(with_hierarchy, base_only);
 }
 
+TEST(HnswExternalRouting, AceFallbackCanStayInMemory)
+{
+  raft::resources res;
+  index_params params;
+  params.M         = 32;
+  params.hierarchy = HnswHierarchy::CPU;
+  cagra::index_params cagra_params;
+  cagra_params.graph_degree              = 64;
+  cagra_params.intermediate_graph_degree = 96;
+  graph_build_params::ace_params ace;
+  ace.max_host_memory_gb = 0.5;
+  auto plan              = [&](int64_t rows) {
+    return plan_external_hnsw<float>(res, params, cagra_params, ace, rows, 128);
+  };
+
+  // Falling back to ACE does not require the disk-only writer or exclude CPU hierarchies.
+  EXPECT_FALSE(plan(5000).has_value());
+  ace.use_disk = true;
+  EXPECT_THROW(plan(5000), raft::logic_error);
+  params.hierarchy = HnswHierarchy::GPU;
+  EXPECT_TRUE(plan(5000).has_value());
+  EXPECT_FALSE(plan(4).has_value());
+  params.output_format = HnswOutputFormat::GRAPH_ONLY;
+  EXPECT_FALSE(plan(5000).has_value());
+}
+
 TEST(HnswExternalPlan, OverflowAndHardCap)
 {
   cagra::detail::ace_external_plan_input input;
@@ -112,7 +130,6 @@ TEST(HnswExternalPlan, OverflowAndHardCap)
   input.intermediate_degree    = 96;
   input.available_host_bytes   = uint64_t{1} << 30;
   input.available_device_bytes = uint64_t{1} << 30;
-  input.force_disk             = true;
   EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
 
   EXPECT_THROW(cagra::detail::external_checked_mul(
@@ -137,7 +154,6 @@ TEST(HnswExternalPlan, PartitionsIncreaseMonotonically)
   input.intermediate_degree    = 72;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{8} << 30;
-  input.force_disk             = true;
   auto roomy                   = cagra::detail::make_ace_external_plan(input);
   input.available_host_bytes   = uint64_t{2} << 30;
   input.available_device_bytes = uint64_t{2} << 30;
@@ -154,7 +170,8 @@ TEST(HnswExternalPlan, PartitionsIncreaseMonotonically)
   auto clamped                 = cagra::detail::make_ace_external_plan(input);
   EXPECT_LE(clamped.partitions,
             cagra::detail::external_maximum_partitions(input.rows, input.intermediate_degree));
-  EXPECT_GT(clamped.target_occurrences, input.intermediate_degree);
+  EXPECT_GT(cagra::detail::external_div_rounding_up(2 * input.rows, clamped.partitions),
+            input.intermediate_degree);
 
   input.requested_partitions = input.rows + 1;
   EXPECT_THROW(cagra::detail::make_ace_external_plan(input), raft::logic_error);
@@ -171,7 +188,6 @@ TEST(HnswExternalPlan, OutputBufferFitsRemainingDeviceMemory)
   input.intermediate_degree    = 72;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{432} << 20;
-  input.force_disk             = true;
   auto plan                    = cagra::detail::make_ace_external_plan(input);
   EXPECT_LT(plan.hnsw_output_buffer_bytes, uint64_t{64} << 20);
   EXPECT_LE(plan.host_peak_bytes, plan.host_budget_bytes);
@@ -189,7 +205,6 @@ cagra::detail::ace_external_plan_input workspace_input()
   input.intermediate_degree    = 96;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{128} << 20;
-  input.force_disk             = true;
   return input;
 }
 
@@ -287,14 +302,14 @@ TEST(HnswExternalPlan, WorkspaceBatchBoundary)
       cagra::helpers::optimize_workspace_size(plan.max_occurrences,
                                               input.graph_degree,
                                               input.intermediate_degree,
-                                              input.index_size,
+                                              sizeof(uint32_t),
                                               input.guarantee_connectivity);
     EXPECT_EQ(plan.host_fixed_bytes, host_fixed);
     EXPECT_EQ(plan.device_fixed_bytes, device_fixed);
-    auto host_row = input.dim * input.element_size + (input.graph_degree + 2) * input.index_size +
+    auto host_row = input.dim * input.element_size + (input.graph_degree + 2) * sizeof(uint32_t) +
                     sizeof(uint8_t);
     auto device_row = input.dim * input.element_size +
-                      (input.graph_degree + input.intermediate_degree + 1) * input.index_size;
+                      (input.graph_degree + input.intermediate_degree + 1) * sizeof(uint32_t);
     EXPECT_GE((plan.host_per_occurrence - host_row) * plan.max_occurrences, host - host_fixed);
     EXPECT_GE((plan.device_per_occurrence - device_row) * plan.max_occurrences,
               device - device_fixed);
@@ -310,7 +325,6 @@ TEST(HnswExternalPlan, ReservesMinimumBuffersBeforeChoosingPartitions)
   input.M                      = 24;
   input.graph_degree           = 48;
   input.intermediate_degree    = 72;
-  input.force_disk             = true;
   input.available_host_bytes   = uint64_t{8} << 30;
   input.available_device_bytes = uint64_t{8} << 30;
   auto roomy                   = cagra::detail::make_ace_external_plan(input);
@@ -715,10 +729,10 @@ TEST(HnswExternalWorkspace, PreservesCallerFilesAndPublishesAtomically)
   {
     external_workspace workspace(directory.path(), 17);
     failed_workspace = workspace.invocation_dir();
-    auto stage       = workspace.create_private_file("owned.stage");
-    uint8_t value    = 7;
+    EXPECT_TRUE(std::filesystem::is_empty(failed_workspace));
+    auto stage    = workspace.create_private_file("owned.stage");
+    uint8_t value = 7;
     pwrite_all(stage.get(), &value, 1, 0);
-    workspace.mark_failed("test", "injected");
   }
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   EXPECT_FALSE(std::filesystem::exists(failed_workspace));
@@ -733,26 +747,6 @@ TEST(HnswExternalWorkspace, PreservesCallerFilesAndPublishesAtomically)
   EXPECT_TRUE(std::filesystem::exists(directory.path() / "hnsw_index.bin"));
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   EXPECT_THROW(external_workspace(directory.path(), 19), raft::logic_error);
-}
-
-TEST(HnswExternalWorkspace, ManifestFailureCleansPrivateDirectory)
-{
-  temporary_directory directory;
-  auto sentinel = directory.path() / "sentinel";
-  std::ofstream(sentinel) << "caller";
-  auto fail_sync = [](int) {
-    errno = EIO;
-    return -1;
-  };
-  EXPECT_THROW(external_workspace(directory.path(), 1, fail_sync), raft::logic_error);
-  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory.path()),
-                          std::filesystem::directory_iterator{}),
-            1);
-  std::string contents;
-  std::ifstream(sentinel) >> contents;
-  EXPECT_EQ(contents, "caller");
-  external_workspace retry(directory.path(), 2);
-  EXPECT_TRUE(std::filesystem::exists(retry.invocation_dir() / "manifest.json"));
 }
 
 TEST(HnswExternalWorkspace, ConcurrentPublishHasOneWinner)

@@ -60,6 +60,18 @@
 
 namespace cuvs::neighbors::hnsw::detail {
 
+inline auto hnsw_upper_layer_degree(size_t row_count, size_t M) -> size_t
+{
+  return row_count > M ? M : row_count > 0 ? row_count - 1 : 0;
+}
+
+inline auto elapsed_ms_since(std::chrono::steady_clock::time_point start) -> int64_t
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                               start)
+    .count();
+}
+
 template <typename T>
 void all_neighbors_graph(raft::resources const& res,
                          raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
@@ -410,18 +422,6 @@ struct hnsw_level_plan {
     return hist.empty() ? 0 : n_rows - hist[0];
   }
 };
-
-inline auto hnsw_upper_layer_degree(size_t row_count, size_t M) -> size_t
-{
-  return row_count > M ? M : row_count > 0 ? row_count - 1 : 0;
-}
-
-inline auto elapsed_ms_since(std::chrono::steady_clock::time_point start) -> int64_t
-{
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
-                                                               start)
-    .count();
-}
 
 inline auto elapsed_ms(std::chrono::steady_clock::duration elapsed) -> double
 {
@@ -2066,34 +2066,12 @@ size_t estimate_hnsw_host_memory(int64_t n_rows,
 }
 
 inline std::pair<size_t, size_t> get_available_memory(
-  std::optional<double> max_host_memory_gb = std::nullopt,
-  std::optional<double> max_gpu_memory_gb  = std::nullopt)
+  std::optional<double> max_host_memory_gb = std::nullopt)
 {
-  size_t available_host_memory = cuvs::util::get_free_host_memory();
-  if (max_host_memory_gb.has_value() && max_host_memory_gb.value() > 0) {
-    const auto configured_host_memory =
-      static_cast<size_t>(max_host_memory_gb.value() * (1ULL << 30));
-    if (available_host_memory < configured_host_memory) {
-      RAFT_LOG_WARN(
-        "ACE: Actual host memory (%.2f GiB) is less than configured limit (%.2f GiB). Using "
-        "actual host memory.",
-        static_cast<double>(available_host_memory) / (1ULL << 30),
-        max_host_memory_gb.value());
-    } else {
-      available_host_memory = configured_host_memory;
-      RAFT_LOG_INFO("ACE: Using overridden host memory limit: %.2f GiB",
-                    max_host_memory_gb.value());
-    }
-  }
-  // Note: We use total device memory rather than free memory because RMM pools
-  // and other allocators may report artificially low free memory. The assumption
-  // is that the full device memory will be available for the build operation.
-  size_t available_device_memory = rmm::available_device_memory().second;
-  if (max_gpu_memory_gb.has_value() && max_gpu_memory_gb.value() > 0) {
-    available_device_memory = static_cast<size_t>(max_gpu_memory_gb.value() * (1ULL << 30));
-    RAFT_LOG_INFO("ACE: Using overridden GPU memory limit: %.2f GiB", max_gpu_memory_gb.value());
-  }
-  return std::make_pair(available_host_memory, available_device_memory);
+  // Use total device memory because RMM pools can make free memory appear artificially low.
+  return {cagra::detail::ace_resolve_available_memory(
+            cuvs::util::get_free_host_memory(), max_host_memory_gb, "host"),
+          rmm::available_device_memory().second};
 }
 
 inline void validate_output_format(const index_params& params)
@@ -2173,10 +2151,11 @@ std::unique_ptr<index<T>> from_cagra(
   RAFT_EXPECTS(params.output_format == HnswOutputFormat::HNSWLIB,
                "GRAPH_ONLY requires disk-backed ACE build artifacts");
 
-  // In-memory CAGRA index: honor explicit ACE disk mode, or spill if the resulting HNSW index
-  // would not fit in host memory. serialize_to_hnswlib_from_inmem avoids constructing the full
-  // index in RAM (NONE/GPU only; the CPU hierarchy is not supported by the batched serializer,
-  // and GRAPH_ONLY is only produced from disk-backed ACE artifacts handled above).
+  // In-memory CAGRA index: the resulting HNSW index might still not fit in host memory.
+  // Estimate its host footprint and, if it does not fit, spill it to disk via
+  // serialize_to_hnswlib_from_inmem instead of constructing it in RAM (NONE/GPU only;
+  // the CPU hierarchy is not supported by the batched serializer, and GRAPH_ONLY is only
+  // produced from disk-backed ACE artifacts handled above).
   if (params.hierarchy == HnswHierarchy::NONE || params.hierarchy == HnswHierarchy::GPU) {
     int64_t n_rows       = dataset.has_value() ? dataset->extent(0) : cagra_index.size();
     int64_t dim          = dataset.has_value() ? dataset->extent(1) : cagra_index.dim();
@@ -2191,48 +2170,28 @@ std::unique_ptr<index<T>> from_cagra(
                                                         params.hierarchy,
                                                         params.ef_construction);
 
-    // Honor explicit disk mode and any host-memory limit from ACE params, mirroring hnsw::build.
-    // The memory limit also makes the spill branch deterministically testable.
-    const auto* ace_params =
-      std::get_if<graph_build_params::ace_params>(&params.graph_build_params);
-    const bool disk_requested                = ace_params != nullptr && ace_params->use_disk;
+    // Honor an explicit host-memory limit from ACE params (if configured), mirroring
+    // hnsw::build. This also makes the spill branch deterministically testable.
     std::optional<double> max_host_memory_gb = std::nullopt;
-    if (ace_params != nullptr && ace_params->max_host_memory_gb > 0) {
-      max_host_memory_gb = ace_params->max_host_memory_gb;
+    if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
+      const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
+      if (ace.max_host_memory_gb > 0) { max_host_memory_gb = ace.max_host_memory_gb; }
     }
     size_t available_host = get_available_memory(max_host_memory_gb).first;
-    if (max_host_memory_gb.has_value()) {
-      auto graph = cagra_index.graph();
-      cudaPointerAttributes attributes;
-      RAFT_CUDA_TRY(cudaPointerGetAttributes(&attributes, graph.data_handle()));
-      const bool graph_uses_host_memory =
-        attributes.type == cudaMemoryTypeUnregistered || attributes.hostPointer != nullptr;
-      if (graph_uses_host_memory) {
-        const size_t configured_host =
-          static_cast<size_t>(max_host_memory_gb.value() * static_cast<double>(uint64_t{1} << 30));
-        const size_t graph_bytes = graph.size() * sizeof(uint32_t);
-        const size_t remaining_configured_host =
-          graph_bytes < configured_host ? configured_host - graph_bytes : 0;
-        available_host = std::min(available_host, remaining_configured_host);
-      }
-    }
 
     RAFT_LOG_INFO(
       "hnsw::from_cagra - in-memory HNSW requires ~%4.1f GB host mem, available %4.1f GB",
       required_host / 1e9,
       available_host / 1e9);
 
-    if (disk_requested || required_host >= available_host) {
-      if (disk_requested) {
-        RAFT_LOG_INFO("ACE disk mode requested. Writing HNSW index to disk.");
-      } else {
-        RAFT_LOG_INFO("Not enough host memory for in-memory HNSW. Spilling HNSW index to disk.");
-      }
+    if (required_host >= available_host) {
+      RAFT_LOG_INFO("Not enough host memory for in-memory HNSW. Spilling HNSW index to disk.");
 
       // Use the ACE build_dir if configured, otherwise fallback to system temp
       std::string index_directory;
-      if (ace_params != nullptr && !ace_params->build_dir.empty()) {
-        index_directory = ace_params->build_dir;
+      if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
+        const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
+        if (!ace.build_dir.empty()) { index_directory = ace.build_dir; }
       }
       if (index_directory.empty()) {
         std::random_device rd;
@@ -2815,6 +2774,67 @@ void deserialize(raft::resources const& res,
   *idx            = hnsw_index.release();
 }
 
+// Both explicit ACE and the fallback from ordinary CAGRA can still fit in memory.
+template <typename T>
+std::optional<cagra::detail::ace_external_plan> plan_external_hnsw(
+  raft::resources const& res,
+  const index_params& params,
+  const cagra::index_params& cagra_params,
+  const graph_build_params::ace_params& ace,
+  int64_t rows,
+  int64_t dim)
+{
+  // The fused writer requires the full requested graph degree.
+  if (params.output_format != HnswOutputFormat::HNSWLIB ||
+      rows <= static_cast<int64_t>(cagra_params.intermediate_graph_degree)) {
+    return std::nullopt;
+  }
+
+  const auto partitions = cagra::detail::ace_initial_partition_count(ace.npartitions, rows);
+  cagra::detail::ace_memory_requirements memory{};
+  if (!cagra::detail::ace_check_use_disk_mode<T, uint32_t>(res,
+                                                           ace.use_disk,
+                                                           ace.build_dir,
+                                                           rows,
+                                                           dim,
+                                                           partitions,
+                                                           cagra_params.intermediate_graph_degree,
+                                                           cagra_params.graph_degree,
+                                                           ace.max_host_memory_gb,
+                                                           ace.max_gpu_memory_gb,
+                                                           cagra_params.guarantee_connectivity,
+                                                           memory)) {
+    // During conversion both the CAGRA graph and the HNSW index must fit.
+    const auto required = estimate_hnsw_host_memory<T>(rows,
+                                                       dim,
+                                                       cagra_params.graph_degree,
+                                                       params.metric,
+                                                       params.hierarchy,
+                                                       params.ef_construction);
+    if (memory.cagra_graph_size < memory.available_host_memory &&
+        required < memory.available_host_memory - memory.cagra_graph_size) {
+      return std::nullopt;
+    }
+  }
+
+  RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
+               "Disk ACE HNSW construction does not support a CPU hierarchy");
+  cagra::detail::ace_external_plan_input input;
+  input.stage_file_bytes       = external::stage_file_bytes<T>(ace.build_dir.size());
+  input.rows                   = rows;
+  input.dim                    = dim;
+  input.element_size           = sizeof(T);
+  input.M                      = params.M;
+  input.intermediate_degree    = cagra_params.intermediate_graph_degree;
+  input.graph_degree           = cagra_params.graph_degree;
+  input.requested_partitions   = ace.npartitions;
+  input.available_host_bytes   = memory.available_host_memory;
+  input.available_device_bytes = memory.available_gpu_memory;
+  input.guarantee_connectivity = cagra_params.guarantee_connectivity;
+  input.hierarchy              = params.hierarchy == HnswHierarchy::GPU;
+  return cagra::detail::make_ace_external_plan(input);
+}
+
 /**
  * @brief Build an HNSW index on the GPU using CAGRA graph building algorithm
  *
@@ -2833,14 +2853,14 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
   RAFT_EXPECTS(params.M <= static_cast<size_t>(std::numeric_limits<int>::max() / 3),
                "HNSW M is too large for CAGRA graph-degree parameters");
 
-  // GRAPH_ONLY materializes the layered index from disk-backed ACE artifacts, so it
-  // requires a GPU hierarchy and ACE disk mode with a build directory.
+  const auto* configured_ace =
+    std::get_if<graph_build_params::ace_params>(&params.graph_build_params);
   if (params.output_format == HnswOutputFormat::GRAPH_ONLY) {
-    RAFT_EXPECTS(std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params),
-                 "GRAPH_ONLY requires ACE parameters to be configured");
-    const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
-    RAFT_EXPECTS(ace.use_disk, "GRAPH_ONLY requires ACE disk mode (ace_params.use_disk = true)");
-    RAFT_EXPECTS(!ace.build_dir.empty(), "GRAPH_ONLY requires ace_params.build_dir to be set");
+    RAFT_EXPECTS(configured_ace != nullptr, "GRAPH_ONLY requires ACE parameters to be configured");
+    RAFT_EXPECTS(configured_ace->use_disk,
+                 "GRAPH_ONLY requires ACE disk mode (ace_params.use_disk = true)");
+    RAFT_EXPECTS(!configured_ace->build_dir.empty(),
+                 "GRAPH_ONLY requires ace_params.build_dir to be set");
   }
 
   cuvs::neighbors::cagra::index_params cagra_params =
@@ -2849,20 +2869,10 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
                                           params.ef_construction,
                                           cagra::hnsw_heuristic_type::SAME_GRAPH_FOOTPRINT,
                                           params.metric);
-  cagra_params.metric                  = params.metric;
-  cagra_params.attach_dataset_on_build = false;
+  cagra_params.metric = params.metric;
 
-  const bool cagra_ace_explicitly_selected =
-    std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params);
-  if (cagra_ace_explicitly_selected) {
-    const auto& explicit_ace_params =
-      std::get<graph_build_params::ace_params>(params.graph_build_params);
-    RAFT_EXPECTS(explicit_ace_params.npartitions <= static_cast<size_t>(dataset.extent(0)),
-                 "ACE: number of partitions cannot exceed dataset size");
-  }
-  bool cagra_ace_selected_for_memory = false;
-
-  if (std::holds_alternative<std::monostate>(params.graph_build_params)) {
+  bool use_ace = configured_ace != nullptr;
+  if (!use_ace) {
     auto [required_host, required_dev] = cuvs::neighbors::cagra::helpers::cagra_build_mem_usage(
       res, dataset.extents(), to_cuda_data_type<T>(), cagra_params);
     auto [available_host, available_dev] = get_available_memory();
@@ -2876,111 +2886,27 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
     if (required_host < available_host && required_dev < available_dev) {
       RAFT_LOG_INFO("We have sufficient memory to proceed with in memory build");
     } else {
-      cagra_ace_selected_for_memory = true;
+      use_ace = true;
       RAFT_LOG_INFO("Not enough host or device memory. Falling back to ACE partitioned HNSW build");
     }
   }
-  const bool cagra_ace_selected = cagra_ace_explicitly_selected || cagra_ace_selected_for_memory;
-  // Partitioned ACE needs more rows than the CAGRA intermediate degree. Smaller ACE requests keep
-  // the in-memory CAGRA conversion.
-  const bool ace_partitioned_build_possible =
-    dataset.extent(0) > static_cast<int64_t>(cagra_params.intermediate_graph_degree);
-
-  const bool partitioned = cagra_ace_selected && ace_partitioned_build_possible &&
-                           params.output_format == HnswOutputFormat::HNSWLIB;
-  auto ace_params   = cagra_ace_explicitly_selected
-                        ? std::get<graph_build_params::ace_params>(params.graph_build_params)
-                        : graph_build_params::ace_params{};
-  bool use_external = cagra_ace_selected_for_memory || ace_params.use_disk;
-  if (partitioned && !use_external) {
-    // Match CAGRA-ACE's storage decision, then allow for the host graph and HNSW
-    // index coexisting during in-memory conversion.
-    const auto partitions =
-      cagra::detail::ace_initial_partition_count(ace_params.npartitions, dataset.extent(0));
-    cagra::detail::ace_memory_requirements memory{};
-    use_external =
-      cagra::detail::ace_check_use_disk_mode<T, uint32_t>(res,
-                                                          false,
-                                                          ace_params.build_dir,
-                                                          dataset.extent(0),
-                                                          dataset.extent(1),
-                                                          partitions,
-                                                          cagra_params.intermediate_graph_degree,
-                                                          cagra_params.graph_degree,
-                                                          ace_params.max_host_memory_gb,
-                                                          ace_params.max_gpu_memory_gb,
-                                                          cagra_params.guarantee_connectivity,
-                                                          memory);
-    if (!use_external) {
-      auto required = estimate_hnsw_host_memory<T>(dataset.extent(0),
-                                                   dataset.extent(1),
-                                                   cagra_params.graph_degree,
-                                                   params.metric,
-                                                   params.hierarchy,
-                                                   params.ef_construction);
-      use_external  = memory.cagra_graph_size >= memory.available_host_memory ||
-                     required >= memory.available_host_memory - memory.cagra_graph_size;
+  if (use_ace) {
+    auto ace            = configured_ace ? *configured_ace : graph_build_params::ace_params{};
+    ace.ef_construction = params.ef_construction;
+    if (auto plan = plan_external_hnsw<T>(
+          res, params, cagra_params, ace, dataset.extent(0), dataset.extent(1))) {
+      RAFT_LOG_INFO(
+        "hnsw::build - using ACE partitioned HNSW build with %zu partitions, planned host/device "
+        "peaks %.3f/%.3f GiB",
+        static_cast<size_t>(plan->partitions),
+        cagra::detail::to_gib(plan->host_peak_bytes),
+        cagra::detail::to_gib(plan->device_peak_bytes));
+      if (!configured_ace) {
+        ace.build_dir = external::create_automatic_build_directory(ace.build_dir);
+      }
+      return external::build_external<T>(res, params, dataset, *plan, ace.build_dir, cagra_params);
     }
-  }
-
-  if (partitioned && use_external) {
-    RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
-                 "Disk ACE HNSW construction does not support a CPU hierarchy");
-    auto [available_host, available_device] = get_available_memory();
-    if (ace_params.max_host_memory_gb > 0) {
-      available_host = std::min(available_host,
-                                static_cast<size_t>(ace_params.max_host_memory_gb *
-                                                    static_cast<double>(uint64_t{1} << 30)));
-    }
-    if (ace_params.max_gpu_memory_gb > 0) {
-      available_device = std::min(
-        available_device,
-        static_cast<size_t>(ace_params.max_gpu_memory_gb * static_cast<double>(uint64_t{1} << 30)));
-    }
-    cagra::detail::ace_external_plan_input external_input;
-    external_input.stage_file_bytes    = external::stage_file_bytes<T>(ace_params.build_dir.size());
-    external_input.rows                = dataset.extent(0);
-    external_input.dim                 = dataset.extent(1);
-    external_input.element_size        = sizeof(T);
-    external_input.M                   = params.M;
-    external_input.intermediate_degree = cagra_params.intermediate_graph_degree;
-    external_input.graph_degree        = cagra_params.graph_degree;
-    external_input.requested_partitions   = ace_params.npartitions;
-    external_input.available_host_bytes   = available_host;
-    external_input.available_device_bytes = available_device;
-    external_input.guarantee_connectivity = cagra_params.guarantee_connectivity;
-    external_input.force_disk             = true;
-    external_input.hierarchy              = params.hierarchy == HnswHierarchy::GPU;
-    auto external_plan                    = cagra::detail::make_ace_external_plan(external_input);
-    RAFT_LOG_INFO(
-      "hnsw::build - using ACE partitioned HNSW build with %zu partitions, planned host/device "
-      "peaks %.3f/%.3f GiB",
-      static_cast<size_t>(external_plan.partitions),
-      external_plan.host_peak_bytes / static_cast<double>(uint64_t{1} << 30),
-      external_plan.device_peak_bytes / static_cast<double>(uint64_t{1} << 30));
-    if (cagra_ace_selected_for_memory) {
-      ace_params.build_dir = external::create_automatic_build_directory(ace_params.build_dir);
-    }
-    return external::build_external<T>(res,
-                                       params,
-                                       dataset,
-                                       external_plan,
-                                       ace_params,
-                                       cagra_params.graph_degree,
-                                       cagra_params.intermediate_graph_degree,
-                                       params.ef_construction);
-  }
-
-  // In-memory ACE and layered output both use the CAGRA-ACE builder.
-  if (partitioned || params.output_format == HnswOutputFormat::GRAPH_ONLY) {
-    cuvs::neighbors::cagra::graph_build_params::ace_params cagra_ace_params;
-    cagra_ace_params.npartitions        = ace_params.npartitions;
-    cagra_ace_params.ef_construction    = params.ef_construction;
-    cagra_ace_params.build_dir          = ace_params.build_dir;
-    cagra_ace_params.use_disk           = ace_params.use_disk;
-    cagra_ace_params.max_host_memory_gb = ace_params.max_host_memory_gb;
-    cagra_ace_params.max_gpu_memory_gb  = ace_params.max_gpu_memory_gb;
-    cagra_params.graph_build_params     = cagra_ace_params;
+    cagra_params.graph_build_params = std::move(ace);
   }
 
   // Public HNSW API uses host_matrix_view; CAGRA build expects a dataset view.

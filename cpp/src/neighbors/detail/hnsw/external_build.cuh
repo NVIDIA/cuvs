@@ -59,13 +59,6 @@ struct external_io_counters {
   uint64_t output_write_requests  = 0;
 };
 
-inline uint64_t elapsed_milliseconds(std::chrono::steady_clock::time_point start,
-                                     std::chrono::steady_clock::time_point end)
-{
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
-}
-
 template <typename T>
 void copy_rows_as_float(const T* source, float* destination, uint64_t rows, uint64_t dimension)
 {
@@ -88,15 +81,13 @@ uint64_t external_parameter_fingerprint(uint64_t rows,
                                         const index_params& params,
                                         const cagra::detail::ace_external_plan& plan,
                                         size_t graph_degree,
-                                        size_t intermediate_graph_degree,
-                                        size_t ace_ef_construction)
+                                        size_t intermediate_graph_degree)
 {
-  std::array<uint64_t, 12> fields{rows,
+  std::array<uint64_t, 11> fields{rows,
                                   dim,
                                   sizeof(T),
                                   params.M,
                                   static_cast<uint64_t>(params.ef_construction),
-                                  ace_ef_construction,
                                   static_cast<uint64_t>(params.metric),
                                   static_cast<uint64_t>(params.hierarchy),
                                   plan.partitions,
@@ -704,6 +695,31 @@ class level_file {
 };
 
 template <typename T>
+void write_level_graph(raft::resources const& res,
+                       raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
+                       const std::vector<uint32_t>& ids,
+                       size_t core_rows,
+                       size_t M,
+                       cuvs::distance::DistanceType metric,
+                       level_file<T>& sidecar)
+{
+  if (core_rows == 0) { return; }
+  const auto degree = hnsw_upper_layer_degree(ids.size(), M);
+  auto neighbors    = raft::make_host_matrix<uint32_t, int64_t>(ids.size(), degree);
+  if (degree > 0) { all_neighbors_graph(res, dataset, neighbors.view(), metric); }
+  std::vector<uint32_t> record(1 + M, std::numeric_limits<uint32_t>::max());
+  for (size_t row = 0; row < core_rows; ++row) {
+    record[0] = ids[row];
+    for (size_t neighbor = 0; neighbor < degree; ++neighbor) {
+      const auto local = neighbors(row, neighbor);
+      RAFT_EXPECTS(local < ids.size(), "Invalid external HNSW upper local ID");
+      record[neighbor + 1] = ids[local];
+    }
+    sidecar.append(record.data());
+  }
+}
+
+template <typename T>
 void write_partitioned_level(raft::resources const& res,
                              const resident_partition<T>& resident,
                              const std::vector<uint8_t>& hierarchy_levels,
@@ -712,10 +728,15 @@ void write_partitioned_level(raft::resources const& res,
                              cuvs::distance::DistanceType metric,
                              level_file<T>& sidecar)
 {
+  // Promoted rows retain source order, so core rows precede spill rows.
+  size_t core_count = 0;
   std::vector<uint64_t> promoted_rows;
   promoted_rows.reserve(resident.local_to_global.size());
   for (uint64_t row = 0; row < resident.local_to_global.size(); ++row) {
-    if (hierarchy_levels[row] >= level) { promoted_rows.push_back(row); }
+    if (hierarchy_levels[row] >= level) {
+      promoted_rows.push_back(row);
+      if (row < resident.core_rows) { ++core_count; }
+    }
   }
 
   const uint64_t count = promoted_rows.size();
@@ -730,26 +751,13 @@ void write_partitioned_level(raft::resources const& res,
     promoted_ids[promoted] = resident.local_to_global[source];
   }
 
-  uint64_t neighbor_count = count > 1 ? std::min<uint64_t>(layout.M, count - 1) : 0;
-  auto neighbors          = raft::make_host_matrix<uint32_t, int64_t>(count, neighbor_count);
-  if (count > 1) {
-    all_neighbors_graph(
-      res, raft::make_const_mdspan(promoted_vectors.view()), neighbors.view(), metric);
-  }
-
-  std::vector<uint32_t> record(1 + layout.M, std::numeric_limits<uint32_t>::max());
-  // Promoted rows retain source order, so core rows precede spill rows.
-  for (uint64_t promoted = 0; promoted < count && promoted_rows[promoted] < resident.core_rows;
-       ++promoted) {
-    record[0] = promoted_ids[promoted];
-    std::fill(record.begin() + 1, record.end(), std::numeric_limits<uint32_t>::max());
-    for (uint64_t neighbor = 0; neighbor < neighbor_count; ++neighbor) {
-      uint32_t local = neighbors(promoted, neighbor);
-      RAFT_EXPECTS(local < promoted_ids.size(), "Invalid external HNSW upper local ID");
-      record[neighbor + 1] = promoted_ids[local];
-    }
-    sidecar.append(record.data());
-  }
+  write_level_graph(res,
+                    raft::make_const_mdspan(promoted_vectors.view()),
+                    promoted_ids,
+                    core_count,
+                    layout.M,
+                    metric,
+                    sidecar);
 }
 
 template <typename T>
@@ -794,23 +802,8 @@ void build_global_level(raft::resources const& res,
   io.sidecar_read_bytes += reader.bytes_read();
   io.sidecar_read_requests += reader.read_requests();
 
-  uint64_t neighbor_count =
-    row > 1 ? std::min<uint64_t>(layout.M, static_cast<uint64_t>(row - 1)) : 0;
-  auto neighbors = raft::make_host_matrix<uint32_t, int64_t>(row, neighbor_count);
-  if (row > 1) {
-    all_neighbors_graph(res, raft::make_const_mdspan(dataset.view()), neighbors.view(), metric);
-  }
-  std::vector<uint32_t> output(1 + layout.M, std::numeric_limits<uint32_t>::max());
-  for (uint64_t index = 0; index < row; ++index) {
-    output[0] = ids[index];
-    std::fill(output.begin() + 1, output.end(), std::numeric_limits<uint32_t>::max());
-    for (uint64_t neighbor = 0; neighbor < neighbor_count; ++neighbor) {
-      uint32_t local = neighbors(index, neighbor);
-      RAFT_EXPECTS(local < ids.size(), "Invalid external HNSW global upper local ID");
-      output[neighbor + 1] = ids[local];
-    }
-    sidecar.append(output.data());
-  }
+  write_level_graph(
+    res, raft::make_const_mdspan(dataset.view()), ids, row, layout.M, metric, sidecar);
 }
 
 template <typename T>
@@ -819,479 +812,455 @@ std::unique_ptr<index<T>> build_external(
   const index_params& params,
   raft::host_matrix_view<const T, int64_t, raft::row_major> dataset,
   const cagra::detail::ace_external_plan& plan,
-  const graph_build_params::ace_params& ace_params,
-  size_t graph_degree,
-  size_t intermediate_graph_degree,
-  size_t ace_ef_construction)
+  const std::string& build_dir,
+  const cagra::index_params& cagra_params)
 {
-  RAFT_EXPECTS(plan.use_disk, "External HNSW builder requires a disk plan");
-  RAFT_EXPECTS(params.hierarchy != HnswHierarchy::CPU,
-               "Disk HNSW construction does not support a CPU hierarchy");
+  const auto graph_degree              = cagra_params.graph_degree;
+  const auto intermediate_graph_degree = cagra_params.intermediate_graph_degree;
   RAFT_EXPECTS(graph_degree == 2 * params.M,
                "External HNSW graph degree must equal the base-layer capacity 2*M");
   RAFT_EXPECTS(intermediate_graph_degree >= graph_degree,
                "External HNSW intermediate graph degree must be at least graph degree");
-  RAFT_EXPECTS(ace_ef_construction > 0, "External HNSW CAGRA-ACE ef_construction must be positive");
+  RAFT_EXPECTS(params.ef_construction > 0,
+               "External HNSW CAGRA-ACE ef_construction must be positive");
   const uint64_t rows        = dataset.extent(0);
   const uint64_t dim         = dataset.extent(1);
   const uint64_t fingerprint = external_parameter_fingerprint<T>(
-    rows, dim, params, plan, graph_degree, intermediate_graph_degree, ace_ef_construction);
+    rows, dim, params, plan, graph_degree, intermediate_graph_degree);
   [[maybe_unused]] const int num_threads =
     params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
-  external_workspace workspace(ace_params.build_dir, fingerprint);
+  external_workspace workspace(build_dir, fingerprint);
   external_io_counters io;
-  auto build_start               = std::chrono::steady_clock::now();
-  auto preflight_start           = build_start;
-  uint64_t preflight_ms          = 0;
-  uint64_t centroid_training_ms  = 0;
-  uint64_t assignment_stage_ms   = 0;
-  uint64_t partition_build_ms    = 0;
-  uint64_t partition_load_ms     = 0;
-  uint64_t cagra_build_ms        = 0;
-  uint64_t base_serialization_ms = 0;
-  uint64_t hierarchy_ms          = 0;
-  uint64_t publication_ms        = 0;
+  auto build_start              = std::chrono::steady_clock::now();
+  auto preflight_start          = build_start;
+  int64_t preflight_ms          = 0;
+  int64_t centroid_training_ms  = 0;
+  int64_t assignment_stage_ms   = 0;
+  int64_t partition_build_ms    = 0;
+  int64_t partition_load_ms     = 0;
+  int64_t cagra_build_ms        = 0;
+  int64_t base_serialization_ms = 0;
+  int64_t hierarchy_ms          = 0;
+  int64_t publication_ms        = 0;
 
-  try {
-    auto hierarchy = params.hierarchy == HnswHierarchy::GPU ? summarize_hierarchy(rows, params.M)
-                                                            : hierarchy_summary{};
-    auto hnsw_index =
-      std::make_unique<index_impl<T>>(static_cast<int>(dim), params.metric, params.hierarchy);
-    auto layout = make_hnsw_serialize_layout<T, typename hnsw_dist_t<T>::type>(
-      hnsw_index->get_space(),
-      rows,
-      dim,
-      graph_degree,
-      params.ef_construction,
-      params.hierarchy == HnswHierarchy::GPU,
-      hierarchy);
-    uint64_t exact_output      = layout.exact_file_size(hierarchy.total_active_occurrences);
-    auto output_fd             = workspace.create_partial(exact_output);
-    auto free_space            = std::filesystem::space(workspace.invocation_dir());
-    uint64_t stage_record_size = checked_file_add(
-      2 * sizeof(uint32_t), checked_file_mul(dim, sizeof(T), "stage vector"), "stage record");
-    uint64_t stage_growth_extent =
-      std::clamp<uint64_t>(checked_file_mul(stage_record_size, 1024, "stage growth extent"),
-                           uint64_t{64} << 10,
-                           uint64_t{8} << 20);
-    uint64_t stage_extent_overhead = checked_file_mul(
-      checked_file_mul(plan.partitions, 2, "stage file count"),
-      checked_file_add(stage_data_offset, stage_growth_extent, "stage file overhead"),
-      "stage extent overhead");
-    uint64_t required_sidecar_space = 0;
-    for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-      const uint64_t active = hierarchy.active_by_level[level - 1];
-      const uint64_t link_record =
-        checked_file_add(sizeof(uint32_t),
-                         checked_file_mul(layout.M, sizeof(uint32_t), "upper links"),
-                         "upper link record");
+  auto hierarchy = params.hierarchy == HnswHierarchy::GPU ? summarize_hierarchy(rows, params.M)
+                                                          : hierarchy_summary{};
+  auto hnsw_index =
+    std::make_unique<index_impl<T>>(static_cast<int>(dim), params.metric, params.hierarchy);
+  auto layout = make_hnsw_serialize_layout<T, typename hnsw_dist_t<T>::type>(
+    hnsw_index->get_space(),
+    rows,
+    dim,
+    graph_degree,
+    params.ef_construction,
+    params.hierarchy == HnswHierarchy::GPU,
+    hierarchy);
+  uint64_t exact_output      = layout.exact_file_size(hierarchy.total_active_occurrences);
+  auto output_fd             = workspace.create_partial(exact_output);
+  auto free_space            = std::filesystem::space(workspace.invocation_dir());
+  uint64_t stage_record_size = checked_file_add(
+    2 * sizeof(uint32_t), checked_file_mul(dim, sizeof(T), "stage vector"), "stage record");
+  uint64_t stage_growth_extent =
+    std::clamp<uint64_t>(checked_file_mul(stage_record_size, 1024, "stage growth extent"),
+                         uint64_t{64} << 10,
+                         uint64_t{8} << 20);
+  uint64_t stage_extent_overhead = checked_file_mul(
+    checked_file_mul(plan.partitions, 2, "stage file count"),
+    checked_file_add(stage_data_offset, stage_growth_extent, "stage file overhead"),
+    "stage extent overhead");
+  uint64_t required_sidecar_space = 0;
+  for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
+    const uint64_t active = hierarchy.active_by_level[level - 1];
+    const uint64_t link_record =
+      checked_file_add(sizeof(uint32_t),
+                       checked_file_mul(layout.M, sizeof(uint32_t), "upper links"),
+                       "upper link record");
+    required_sidecar_space =
+      checked_file_add(required_sidecar_space,
+                       checked_file_add(stage_data_offset,
+                                        checked_file_mul(active, link_record, "upper link sidecar"),
+                                        "upper link sidecar file"),
+                       "upper sidecar high-water space");
+    if (active <= plan.global_upper_level_max_rows) {
+      const uint64_t vector_record = checked_file_add(
+        sizeof(uint32_t), checked_file_mul(dim, sizeof(T), "upper vector"), "upper vector record");
       required_sidecar_space = checked_file_add(
         required_sidecar_space,
         checked_file_add(stage_data_offset,
-                         checked_file_mul(active, link_record, "upper link sidecar"),
-                         "upper link sidecar file"),
+                         checked_file_mul(active, vector_record, "upper vector sidecar"),
+                         "upper vector sidecar file"),
         "upper sidecar high-water space");
-      if (active <= plan.global_upper_level_max_rows) {
-        const uint64_t vector_record =
-          checked_file_add(sizeof(uint32_t),
-                           checked_file_mul(dim, sizeof(T), "upper vector"),
-                           "upper vector record");
-        required_sidecar_space = checked_file_add(
-          required_sidecar_space,
-          checked_file_add(stage_data_offset,
-                           checked_file_mul(active, vector_record, "upper vector sidecar"),
-                           "upper vector sidecar file"),
-          "upper sidecar high-water space");
-      }
     }
-    uint64_t required_working_space = checked_file_add(
-      checked_file_add(plan.bytes.stage_write, stage_extent_overhead, "stage high-water space"),
-      required_sidecar_space,
-      "external HNSW working-space high-water mark");
-    RAFT_EXPECTS(free_space.available >= required_working_space,
-                 "External HNSW staging and hierarchy sidecars require %zu bytes after final-index "
-                 "preallocation, but only %zu bytes are available",
-                 static_cast<size_t>(required_working_space),
-                 static_cast<size_t>(free_space.available));
-    preflight_ms = elapsed_milliseconds(preflight_start, std::chrono::steady_clock::now());
+  }
+  uint64_t required_working_space = checked_file_add(
+    checked_file_add(plan.stage_bytes, stage_extent_overhead, "stage high-water space"),
+    required_sidecar_space,
+    "external HNSW working-space high-water mark");
+  RAFT_EXPECTS(free_space.available >= required_working_space,
+               "External HNSW staging and hierarchy sidecars require %zu bytes after final-index "
+               "preallocation, but only %zu bytes are available",
+               static_cast<size_t>(required_working_space),
+               static_cast<size_t>(free_space.available));
+  preflight_ms = elapsed_ms_since(preflight_start);
 
-    stage_buffer_pool<T> stages(workspace,
-                                static_cast<uint32_t>(dim),
-                                static_cast<uint32_t>(plan.partitions),
-                                plan.staging_buffer_bytes,
-                                plan.preferred_buffer_bytes,
-                                fingerprint);
-    workspace.update_manifest("centroid_training");
-    auto centroid_start   = std::chrono::steady_clock::now();
-    auto assignment_start = centroid_start;
-    {
-      auto centroids       = train_external_centroids(res, dataset, plan, io);
-      centroid_training_ms = elapsed_milliseconds(centroid_start, std::chrono::steady_clock::now());
+  stage_buffer_pool<T> stages(workspace,
+                              static_cast<uint32_t>(dim),
+                              static_cast<uint32_t>(plan.partitions),
+                              plan.staging_buffer_bytes,
+                              plan.preferred_buffer_bytes,
+                              fingerprint);
+  auto centroid_start   = std::chrono::steady_clock::now();
+  auto assignment_start = centroid_start;
+  {
+    auto centroids       = train_external_centroids(res, dataset, plan, io);
+    centroid_training_ms = elapsed_ms_since(centroid_start);
 
-      workspace.update_manifest("assignment_and_staging");
-      assignment_start = std::chrono::steady_clock::now();
-      assign_and_stage(res, dataset, plan, raft::make_const_mdspan(centroids.view()), stages, io);
-    }
-    stages.finalize();
-    io.stage_write_bytes    = stages.bytes_written();
-    io.stage_write_requests = stages.write_requests();
-    assignment_stage_ms = elapsed_milliseconds(assignment_start, std::chrono::steady_clock::now());
+    assignment_start = std::chrono::steady_clock::now();
+    assign_and_stage(res, dataset, plan, raft::make_const_mdspan(centroids.view()), stages, io);
+  }
+  stages.finalize();
+  io.stage_write_bytes    = stages.bytes_written();
+  io.stage_write_requests = stages.write_requests();
+  assignment_stage_ms     = elapsed_ms_since(assignment_start);
 
-    std::vector<uint32_t> prefixes(plan.partitions + 1, 0);
-    uint64_t total_core  = 0;
-    uint64_t total_spill = 0;
-    for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
-      uint64_t core  = stages.core(partition).header.committed_records;
-      uint64_t spill = stages.spill(partition).header.committed_records;
-      uint64_t actual_occurrences =
-        checked_file_add(core, spill, "external HNSW actual partition rows");
-      uint64_t required_host =
-        cagra::detail::external_partition_host_bytes(plan, actual_occurrences);
-      uint64_t required_device = checked_file_add(
-        plan.device_fixed_bytes,
-        checked_file_mul(
-          actual_occurrences, plan.device_per_occurrence, "external HNSW actual device partition"),
-        "external HNSW required device bytes");
-      RAFT_EXPECTS(actual_occurrences <= plan.max_occurrences &&
-                     required_host <= plan.host_budget_bytes &&
-                     required_device <= plan.device_budget_bytes,
-                   "External HNSW partition %u has %zu rows; planned maximum is %zu. Estimated "
-                   "required/available host bytes are %zu/%zu and device bytes are %zu/%zu. "
-                   "Increase partitions or memory budget.",
-                   partition,
-                   static_cast<size_t>(actual_occurrences),
-                   static_cast<size_t>(plan.max_occurrences),
-                   static_cast<size_t>(required_host),
-                   static_cast<size_t>(plan.host_budget_bytes),
-                   static_cast<size_t>(required_device),
-                   static_cast<size_t>(plan.device_budget_bytes));
-      total_core += core;
-      total_spill += spill;
-      RAFT_EXPECTS(total_core <= std::numeric_limits<uint32_t>::max(),
-                   "External HNSW core prefix exceeds uint32_t");
-      prefixes[partition + 1] = static_cast<uint32_t>(total_core);
-    }
-    RAFT_EXPECTS(total_core == rows && total_spill == rows,
-                 "External HNSW staging counts do not match the dataset");
-    workspace.update_manifest("staged", total_core, total_spill);
+  std::vector<uint32_t> prefixes(plan.partitions + 1, 0);
+  uint64_t total_core  = 0;
+  uint64_t total_spill = 0;
+  for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
+    uint64_t core  = stages.core(partition).header.committed_records;
+    uint64_t spill = stages.spill(partition).header.committed_records;
+    uint64_t actual_occurrences =
+      checked_file_add(core, spill, "external HNSW actual partition rows");
+    uint64_t required_host = cagra::detail::external_partition_host_bytes(plan, actual_occurrences);
+    uint64_t required_device = checked_file_add(
+      plan.device_fixed_bytes,
+      checked_file_mul(
+        actual_occurrences, plan.device_per_occurrence, "external HNSW actual device partition"),
+      "external HNSW required device bytes");
+    RAFT_EXPECTS(actual_occurrences <= plan.max_occurrences &&
+                   required_host <= plan.host_budget_bytes &&
+                   required_device <= plan.device_budget_bytes,
+                 "External HNSW partition %u has %zu rows; planned maximum is %zu. Estimated "
+                 "required/available host bytes are %zu/%zu and device bytes are %zu/%zu. "
+                 "Increase partitions or memory budget.",
+                 partition,
+                 static_cast<size_t>(actual_occurrences),
+                 static_cast<size_t>(plan.max_occurrences),
+                 static_cast<size_t>(required_host),
+                 static_cast<size_t>(plan.host_budget_bytes),
+                 static_cast<size_t>(required_device),
+                 static_cast<size_t>(plan.device_budget_bytes));
+    total_core += core;
+    total_spill += spill;
+    RAFT_EXPECTS(total_core <= std::numeric_limits<uint32_t>::max(),
+                 "External HNSW core prefix exceeds uint32_t");
+    prefixes[partition + 1] = static_cast<uint32_t>(total_core);
+  }
+  RAFT_EXPECTS(total_core == rows && total_spill == rows,
+               "External HNSW staging counts do not match the dataset");
 
-    sequential_file_writer output(output_fd, 0, static_cast<size_t>(plan.hnsw_output_buffer_bytes));
-    write_hnsw_header(output, layout);
+  sequential_file_writer output(output_fd, 0, static_cast<size_t>(plan.hnsw_output_buffer_bytes));
+  write_hnsw_header(output, layout);
 
-    std::vector<std::unique_ptr<level_file<T>>> sidecars(hierarchy.max_level);
-    std::vector<std::unique_ptr<level_file<T>>> global_vectors(hierarchy.max_level);
-    std::vector<bool> global_level(hierarchy.max_level, false);
-    const auto level_buffer_size = level_writer_capacity(hierarchy, plan);
-    for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-      std::ostringstream sidecar_name;
-      sidecar_name << "upper." << level << ".links";
-      sidecars[level - 1] =
+  std::vector<std::unique_ptr<level_file<T>>> sidecars(hierarchy.max_level);
+  std::vector<std::unique_ptr<level_file<T>>> global_vectors(hierarchy.max_level);
+  std::vector<bool> global_level(hierarchy.max_level, false);
+  const auto level_buffer_size = level_writer_capacity(hierarchy, plan);
+  for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
+    std::ostringstream sidecar_name;
+    sidecar_name << "upper." << level << ".links";
+    sidecars[level - 1] =
+      std::make_unique<level_file<T>>(workspace,
+                                      sidecar_name.str(),
+                                      stage_kind::upper_links,
+                                      0,
+                                      level,
+                                      sizeof(uint32_t) + layout.M * sizeof(uint32_t),
+                                      fingerprint,
+                                      level_buffer_size);
+    global_level[level - 1] =
+      hierarchy.active_by_level[level - 1] <= plan.global_upper_level_max_rows;
+    if (global_level[level - 1]) {
+      std::ostringstream vectors_name;
+      vectors_name << "upper." << level << ".vectors";
+      global_vectors[level - 1] =
         std::make_unique<level_file<T>>(workspace,
-                                        sidecar_name.str(),
-                                        stage_kind::upper_links,
-                                        0,
+                                        vectors_name.str(),
+                                        stage_kind::upper_vectors,
+                                        static_cast<uint32_t>(dim),
                                         level,
-                                        sizeof(uint32_t) + layout.M * sizeof(uint32_t),
+                                        sizeof(uint32_t) + dim * sizeof(T),
                                         fingerprint,
                                         level_buffer_size);
-      global_level[level - 1] =
-        hierarchy.active_by_level[level - 1] <= plan.global_upper_level_max_rows;
-      if (global_level[level - 1]) {
-        std::ostringstream vectors_name;
-        vectors_name << "upper." << level << ".vectors";
-        global_vectors[level - 1] =
-          std::make_unique<level_file<T>>(workspace,
-                                          vectors_name.str(),
-                                          stage_kind::upper_vectors,
-                                          static_cast<uint32_t>(dim),
-                                          level,
-                                          sizeof(uint32_t) + dim * sizeof(T),
-                                          fingerprint,
-                                          level_buffer_size);
-      }
     }
-
-    workspace.update_manifest("partition_build", total_core, total_spill);
-    auto partition_start = std::chrono::steady_clock::now();
-    struct load_result {
-      resident_partition<T> resident;
-      external_io_counters io;
-      uint64_t elapsed_ms;
-    };
-    auto load_partition = [&](uint32_t partition) -> load_result {
-      auto load_start = std::chrono::steady_clock::now();
-      external_io_counters partition_io;
-      auto resident = read_resident_partition<T>(stages.core(partition),
-                                                 stages.spill(partition),
-                                                 partition,
-                                                 prefixes,
-                                                 stages.record_size(),
-                                                 fingerprint,
-                                                 plan.preferred_buffer_bytes,
-                                                 partition_io);
-      return {std::move(resident),
-              partition_io,
-              elapsed_milliseconds(load_start, std::chrono::steady_clock::now())};
-    };
-    std::optional<load_result> loaded;
-    for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
-      // Without prefetch, load only after the previous iteration released its resident storage.
-      if (!loaded.has_value()) { loaded.emplace(load_partition(partition)); }
-      std::future<load_result> next;
-      if (plan.queue_depth > 1 && partition + 1 < plan.partitions) {
-        next = std::async(std::launch::async, load_partition, partition + 1);
-      }
-
-      auto current = std::move(*loaded);
-      loaded.reset();
-      partition_load_ms += current.elapsed_ms;
-      io.stage_read_bytes += current.io.stage_read_bytes;
-      io.stage_read_requests += current.io.stage_read_requests;
-      auto& resident = current.resident;
-      if (resident.core_rows != 0) {
-        RAFT_EXPECTS(resident.vectors.extent(0) > 1,
-                     "External HNSW partition is too small for graph construction");
-
-        auto partition_params = cagra::index_params::from_dataset(
-          resident.vectors.view().extents(), graph_degree, params.metric, ace_ef_construction / 16);
-        RAFT_EXPECTS(partition_params.intermediate_graph_degree == intermediate_graph_degree,
-                     "External HNSW partition intermediate degree differs from the planned degree");
-        RAFT_EXPECTS(
-          resident.vectors.extent(0) >
-            static_cast<int64_t>(partition_params.intermediate_graph_degree),
-          "External HNSW partition %u has %zu rows, but at least %zu are required for M=%zu",
-          partition,
-          static_cast<size_t>(resident.vectors.extent(0)),
-          partition_params.intermediate_graph_degree + 1,
-          params.M);
-        partition_params.attach_dataset_on_build = false;
-        auto partition_dataset                   = cuvs::neighbors::make_host_standard_dataset_view(
-          raft::make_const_mdspan(resident.vectors.view()));
-        auto cagra_start     = std::chrono::steady_clock::now();
-        auto partition_index = cagra::build(res, partition_params, partition_dataset);
-        cagra_build_ms += elapsed_milliseconds(cagra_start, std::chrono::steady_clock::now());
-        auto serialization_start = std::chrono::steady_clock::now();
-
-        std::vector<uint8_t> hierarchy_levels;
-        if (params.hierarchy == HnswHierarchy::GPU) {
-          hierarchy_levels.resize(resident.local_to_global.size());
-#pragma omp parallel for num_threads(num_threads)
-          for (int64_t row = 0; row < static_cast<int64_t>(resident.local_to_global.size());
-               ++row) {
-            auto level =
-              level_for_internal_id(resident.local_to_global[row], hnsw_level_seed, layout.M);
-            hierarchy_levels[row] = static_cast<uint8_t>(level);
-          }
-        }
-
-        const uint64_t actual_graph_degree = partition_index.graph().extent(1);
-        RAFT_EXPECTS(actual_graph_degree == layout.graph_degree,
-                     "External HNSW partition graph degree changed unexpectedly");
-        const uint64_t graph_chunk_rows =
-          std::max<uint64_t>(1,
-                             plan.hnsw_output_buffer_bytes /
-                               std::max<uint64_t>(1, actual_graph_degree * sizeof(uint32_t)));
-        auto graph_chunk =
-          raft::make_host_matrix<uint32_t, int64_t>(graph_chunk_rows, actual_graph_degree);
-        auto device_graph_chunk =
-          raft::make_device_matrix<uint32_t, int64_t>(res, graph_chunk_rows, actual_graph_degree);
-        auto device_error = raft::make_device_vector<uint32_t, int64_t>(res, 1);
-        auto device_mapping =
-          raft::make_device_vector<uint32_t, int64_t>(res, resident.local_to_global.size());
-        raft::copy(res,
-                   device_mapping.view(),
-                   raft::make_host_vector_view<const uint32_t, int64_t>(
-                     resident.local_to_global.data(), resident.local_to_global.size()));
-        for (uint64_t base = 0; base < resident.core_rows; base += graph_chunk_rows) {
-          uint64_t count = std::min<uint64_t>(graph_chunk_rows, resident.core_rows - base);
-          auto host_view = raft::make_host_matrix_view<uint32_t, int64_t>(
-            graph_chunk.data_handle(), count, actual_graph_degree);
-          auto source_view = raft::make_device_matrix_view<const uint32_t, int64_t>(
-            partition_index.graph().data_handle() + base * actual_graph_degree,
-            count,
-            actual_graph_degree);
-          auto translated_view = raft::make_device_matrix_view<uint32_t, int64_t>(
-            device_graph_chunk.data_handle(), count, actual_graph_degree);
-          raft::copy(res, translated_view, source_view);
-          translate_graph_ids(res,
-                              translated_view.data_handle(),
-                              translated_view.size(),
-                              device_mapping.data_handle(),
-                              device_mapping.size(),
-                              device_error.data_handle());
-          uint32_t error;
-          raft::copy(res,
-                     raft::make_host_vector_view<uint32_t, int64_t>(&error, 1),
-                     raft::make_const_mdspan(device_error.view()));
-          raft::copy(res, host_view, raft::make_const_mdspan(translated_view));
-          raft::resource::sync_stream(res);
-          check_translation(error, partition, base);
-          for (uint64_t local = 0; local < count; ++local) {
-            validate_graph_row(&host_view(local, 0), actual_graph_degree, rows);
-            uint64_t core_row = base + local;
-            write_hnsw_base_row(output,
-                                layout,
-                                &host_view(local, 0),
-                                &resident.vectors(core_row, 0),
-                                resident.core_labels[core_row]);
-          }
-        }
-
-        for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-          if (global_level[level - 1]) {
-            append_global_level_vectors(
-              resident, hierarchy_levels, level, layout, *global_vectors[level - 1]);
-          } else {
-            write_partitioned_level(
-              res, resident, hierarchy_levels, level, layout, params.metric, *sidecars[level - 1]);
-          }
-        }
-        base_serialization_ms +=
-          elapsed_milliseconds(serialization_start, std::chrono::steady_clock::now());
-      }
-
-      if (next.valid()) { loaded.emplace(next.get()); }
-    }
-
-    auto base_commit_start = std::chrono::steady_clock::now();
-    output.flush();
-    RAFT_EXPECTS(output.position() == hnswlib_header_size + layout.base_section_size(),
-                 "External HNSW base section size mismatch");
-    if (::fsync(output_fd.get()) != 0) {
-      throw std::runtime_error("failed to commit external HNSW base section");
-    }
-    base_serialization_ms +=
-      elapsed_milliseconds(base_commit_start, std::chrono::steady_clock::now());
-    workspace.update_manifest("base_committed", total_core, total_spill, output.position());
-    for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
-      workspace.remove_consumed(stages.core(partition).path);
-      workspace.remove_consumed(stages.spill(partition).path);
-    }
-    partition_build_ms = elapsed_milliseconds(partition_start, std::chrono::steady_clock::now());
-
-    auto hierarchy_start = std::chrono::steady_clock::now();
-    for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-      if (global_level[level - 1]) {
-        build_global_level(res,
-                           *global_vectors[level - 1],
-                           *sidecars[level - 1],
-                           layout,
-                           params.metric,
-                           plan.level_reader_bytes,
-                           io);
-        io.sidecar_write_bytes += checked_file_mul(global_vectors[level - 1]->count(),
-                                                   global_vectors[level - 1]->header().record_size,
-                                                   "upper vector bytes");
-      }
-      sidecars[level - 1]->finalize();
-      RAFT_EXPECTS(sidecars[level - 1]->count() == hierarchy.active_by_level[level - 1],
-                   "External HNSW upper sidecar count mismatch");
-      io.sidecar_write_bytes += checked_file_mul(sidecars[level - 1]->count(),
-                                                 sidecars[level - 1]->header().record_size,
-                                                 "upper sidecar bytes");
-      io.sidecar_write_requests += sidecars[level - 1]->request_count();
-      if (global_level[level - 1]) {
-        io.sidecar_write_requests += global_vectors[level - 1]->request_count();
-      }
-    }
-
-    std::vector<std::unique_ptr<buffered_stage_reader>> sidecar_readers;
-    sidecar_readers.reserve(hierarchy.max_level);
-    const auto sidecar_reader_buffer =
-      plan.level_reader_bytes / std::max<uint32_t>(1, hierarchy.max_level);
-    RAFT_EXPECTS(!hierarchy.max_level || sidecar_reader_buffer >= layout.upper_block_size,
-                 "Insufficient upper reader capacity");
-    for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
-      sidecar_readers.push_back(std::make_unique<buffered_stage_reader>(
-        sidecars[level - 1]->descriptor(), sidecars[level - 1]->header(), sidecar_reader_buffer));
-    }
-    std::vector<uint32_t> upper_record(hierarchy.max_level ? 1 + layout.M : 0);
-    for (uint64_t row = 0; row < rows; ++row) {
-      uint32_t level =
-        params.hierarchy == HnswHierarchy::GPU
-          ? level_for_internal_id(static_cast<uint32_t>(row), hnsw_level_seed, layout.M)
-          : 0;
-      write_hnsw_upper_node_header(output, layout, level);
-      for (uint32_t current = 1; current <= level; ++current) {
-        const std::byte* record = nullptr;
-        RAFT_EXPECTS(sidecar_readers[current - 1]->next(record),
-                     "External HNSW upper sidecar ended early");
-        std::memcpy(upper_record.data(), record, sidecars[current - 1]->header().record_size);
-        RAFT_EXPECTS(upper_record[0] == row, "External HNSW upper sidecar is not in base-ID order");
-        uint32_t count = 0;
-        while (count < layout.M &&
-               upper_record[count + 1] != std::numeric_limits<uint32_t>::max()) {
-          uint32_t neighbor = upper_record[count + 1];
-          RAFT_EXPECTS(neighbor < rows, "External HNSW upper neighbor is out of range");
-          RAFT_EXPECTS(level_for_internal_id(neighbor, hnsw_level_seed, layout.M) >= current,
-                       "External HNSW upper neighbor is not active at this level");
-          ++count;
-        }
-        write_hnsw_upper_block(output, layout, upper_record.data() + 1, count);
-      }
-    }
-    for (auto& reader : sidecar_readers) {
-      io.sidecar_read_bytes += reader->bytes_read();
-      io.sidecar_read_requests += reader->read_requests();
-    }
-
-    output.flush();
-    RAFT_EXPECTS(output.position() == exact_output,
-                 "External HNSW output size mismatch: expected %zu, got %zu",
-                 static_cast<size_t>(exact_output),
-                 static_cast<size_t>(output.position()));
-    io.output_write_bytes    = output.position();
-    io.output_write_requests = output.request_count();
-    hierarchy_ms = elapsed_milliseconds(hierarchy_start, std::chrono::steady_clock::now());
-
-    auto publication_start = std::chrono::steady_clock::now();
-    workspace.update_manifest("publishing", total_core, total_spill, exact_output);
-    hnsw_index->set_file_descriptor(workspace.prepare_reader(output_fd),
-                                    workspace.final_path().string());
-    workspace.publish(output_fd);
-
-    try {
-      auto build_end = std::chrono::steady_clock::now();
-      publication_ms = elapsed_milliseconds(publication_start, build_end);
-      auto elapsed   = elapsed_milliseconds(build_start, build_end);
-      RAFT_LOG_INFO(
-        "External HNSW build complete in %ld ms: preflight %ld ms, centroid training %ld ms, "
-        "assignment/staging %ld ms, partition processing %ld ms (loads %ld ms cumulative, CAGRA "
-        "builds %ld ms, base serialization %ld ms), hierarchy %ld ms, publication %ld ms. Logical "
-        "I/O: sample %.3f GiB, source %.3f GiB, "
-        "stage write/read %.3f/%.3f GiB, sidecar write/read %.3f/%.3f GiB, output %.3f GiB; "
-        "KvikIO requests stage write/read %zu/%zu, output %zu",
-        elapsed,
-        preflight_ms,
-        centroid_training_ms,
-        assignment_stage_ms,
-        partition_build_ms,
-        partition_load_ms,
-        cagra_build_ms,
-        base_serialization_ms,
-        hierarchy_ms,
-        publication_ms,
-        io.sample_read_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.source_read_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.stage_write_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.stage_read_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.sidecar_write_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.sidecar_read_bytes / static_cast<double>(uint64_t{1} << 30),
-        io.output_write_bytes / static_cast<double>(uint64_t{1} << 30),
-        static_cast<size_t>(io.stage_write_requests),
-        static_cast<size_t>(io.stage_read_requests),
-        static_cast<size_t>(io.output_write_requests));
-    } catch (...) {
-      // A logging failure cannot invalidate the completed publication.
-    }
-    return hnsw_index;
-  } catch (const std::exception& error) {
-    if (!workspace.published()) { workspace.mark_failed("failed", error.what()); }
-    throw;
-  } catch (...) {
-    if (!workspace.published()) { workspace.mark_failed("failed", "unknown exception"); }
-    throw;
   }
+
+  auto partition_start = std::chrono::steady_clock::now();
+  struct load_result {
+    resident_partition<T> resident;
+    external_io_counters io;
+    int64_t elapsed_ms;
+  };
+  auto load_partition = [&](uint32_t partition) -> load_result {
+    auto load_start = std::chrono::steady_clock::now();
+    external_io_counters partition_io;
+    auto resident = read_resident_partition<T>(stages.core(partition),
+                                               stages.spill(partition),
+                                               partition,
+                                               prefixes,
+                                               stages.record_size(),
+                                               fingerprint,
+                                               plan.preferred_buffer_bytes,
+                                               partition_io);
+    return {std::move(resident), partition_io, elapsed_ms_since(load_start)};
+  };
+  std::optional<load_result> loaded;
+  for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
+    // Without prefetch, load only after the previous iteration released its resident storage.
+    if (!loaded.has_value()) { loaded.emplace(load_partition(partition)); }
+    std::future<load_result> next;
+    if (plan.queue_depth > 1 && partition + 1 < plan.partitions) {
+      next = std::async(std::launch::async, load_partition, partition + 1);
+    }
+
+    auto current = std::move(*loaded);
+    loaded.reset();
+    partition_load_ms += current.elapsed_ms;
+    io.stage_read_bytes += current.io.stage_read_bytes;
+    io.stage_read_requests += current.io.stage_read_requests;
+    auto& resident = current.resident;
+    if (resident.core_rows != 0) {
+      RAFT_EXPECTS(resident.vectors.extent(0) > 1,
+                   "External HNSW partition is too small for graph construction");
+
+      auto partition_params = cagra::index_params::from_dataset(resident.vectors.view().extents(),
+                                                                graph_degree,
+                                                                params.metric,
+                                                                params.ef_construction / 16);
+      RAFT_EXPECTS(partition_params.intermediate_graph_degree == intermediate_graph_degree,
+                   "External HNSW partition intermediate degree differs from the planned degree");
+      RAFT_EXPECTS(
+        resident.vectors.extent(0) >
+          static_cast<int64_t>(partition_params.intermediate_graph_degree),
+        "External HNSW partition %u has %zu rows, but at least %zu are required for M=%zu",
+        partition,
+        static_cast<size_t>(resident.vectors.extent(0)),
+        partition_params.intermediate_graph_degree + 1,
+        params.M);
+      partition_params.attach_dataset_on_build = false;
+      auto partition_dataset                   = cuvs::neighbors::make_host_standard_dataset_view(
+        raft::make_const_mdspan(resident.vectors.view()));
+      auto cagra_start     = std::chrono::steady_clock::now();
+      auto partition_index = cagra::build(res, partition_params, partition_dataset);
+      cagra_build_ms += elapsed_ms_since(cagra_start);
+      auto serialization_start = std::chrono::steady_clock::now();
+
+      std::vector<uint8_t> hierarchy_levels;
+      if (params.hierarchy == HnswHierarchy::GPU) {
+        hierarchy_levels.resize(resident.local_to_global.size());
+#pragma omp parallel for num_threads(num_threads)
+        for (int64_t row = 0; row < static_cast<int64_t>(resident.local_to_global.size()); ++row) {
+          auto level =
+            level_for_internal_id(resident.local_to_global[row], hnsw_level_seed, layout.M);
+          hierarchy_levels[row] = static_cast<uint8_t>(level);
+        }
+      }
+
+      const uint64_t actual_graph_degree = partition_index.graph().extent(1);
+      RAFT_EXPECTS(actual_graph_degree == layout.graph_degree,
+                   "External HNSW partition graph degree changed unexpectedly");
+      const uint64_t graph_chunk_rows =
+        std::max<uint64_t>(1,
+                           plan.hnsw_output_buffer_bytes /
+                             std::max<uint64_t>(1, actual_graph_degree * sizeof(uint32_t)));
+      auto graph_chunk =
+        raft::make_host_matrix<uint32_t, int64_t>(graph_chunk_rows, actual_graph_degree);
+      auto device_graph_chunk =
+        raft::make_device_matrix<uint32_t, int64_t>(res, graph_chunk_rows, actual_graph_degree);
+      auto device_error = raft::make_device_vector<uint32_t, int64_t>(res, 1);
+      auto device_mapping =
+        raft::make_device_vector<uint32_t, int64_t>(res, resident.local_to_global.size());
+      raft::copy(res,
+                 device_mapping.view(),
+                 raft::make_host_vector_view<const uint32_t, int64_t>(
+                   resident.local_to_global.data(), resident.local_to_global.size()));
+      for (uint64_t base = 0; base < resident.core_rows; base += graph_chunk_rows) {
+        uint64_t count = std::min<uint64_t>(graph_chunk_rows, resident.core_rows - base);
+        auto host_view = raft::make_host_matrix_view<uint32_t, int64_t>(
+          graph_chunk.data_handle(), count, actual_graph_degree);
+        auto source_view = raft::make_device_matrix_view<const uint32_t, int64_t>(
+          partition_index.graph().data_handle() + base * actual_graph_degree,
+          count,
+          actual_graph_degree);
+        auto translated_view = raft::make_device_matrix_view<uint32_t, int64_t>(
+          device_graph_chunk.data_handle(), count, actual_graph_degree);
+        raft::copy(res, translated_view, source_view);
+        translate_graph_ids(res,
+                            translated_view.data_handle(),
+                            translated_view.size(),
+                            device_mapping.data_handle(),
+                            device_mapping.size(),
+                            device_error.data_handle());
+        uint32_t error;
+        raft::copy(res,
+                   raft::make_host_vector_view<uint32_t, int64_t>(&error, 1),
+                   raft::make_const_mdspan(device_error.view()));
+        raft::copy(res, host_view, raft::make_const_mdspan(translated_view));
+        raft::resource::sync_stream(res);
+        check_translation(error, partition, base);
+        for (uint64_t local = 0; local < count; ++local) {
+          validate_graph_row(&host_view(local, 0), actual_graph_degree, rows);
+          uint64_t core_row = base + local;
+          write_hnsw_base_row(output,
+                              layout,
+                              &host_view(local, 0),
+                              &resident.vectors(core_row, 0),
+                              resident.core_labels[core_row]);
+        }
+      }
+
+      for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
+        if (global_level[level - 1]) {
+          append_global_level_vectors(
+            resident, hierarchy_levels, level, layout, *global_vectors[level - 1]);
+        } else {
+          write_partitioned_level(
+            res, resident, hierarchy_levels, level, layout, params.metric, *sidecars[level - 1]);
+        }
+      }
+      base_serialization_ms += elapsed_ms_since(serialization_start);
+    }
+
+    if (next.valid()) { loaded.emplace(next.get()); }
+  }
+
+  auto base_commit_start = std::chrono::steady_clock::now();
+  output.flush();
+  RAFT_EXPECTS(output.position() == hnswlib_header_size + layout.base_section_size(),
+               "External HNSW base section size mismatch");
+  if (::fsync(output_fd.get()) != 0) {
+    throw std::runtime_error("failed to commit external HNSW base section");
+  }
+  base_serialization_ms += elapsed_ms_since(base_commit_start);
+  for (uint32_t partition = 0; partition < plan.partitions; ++partition) {
+    workspace.remove_consumed(stages.core(partition).path);
+    workspace.remove_consumed(stages.spill(partition).path);
+  }
+  partition_build_ms = elapsed_ms_since(partition_start);
+
+  auto hierarchy_start = std::chrono::steady_clock::now();
+  for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
+    if (global_level[level - 1]) {
+      build_global_level(res,
+                         *global_vectors[level - 1],
+                         *sidecars[level - 1],
+                         layout,
+                         params.metric,
+                         plan.level_reader_bytes,
+                         io);
+      io.sidecar_write_bytes += checked_file_mul(global_vectors[level - 1]->count(),
+                                                 global_vectors[level - 1]->header().record_size,
+                                                 "upper vector bytes");
+    }
+    sidecars[level - 1]->finalize();
+    RAFT_EXPECTS(sidecars[level - 1]->count() == hierarchy.active_by_level[level - 1],
+                 "External HNSW upper sidecar count mismatch");
+    io.sidecar_write_bytes += checked_file_mul(sidecars[level - 1]->count(),
+                                               sidecars[level - 1]->header().record_size,
+                                               "upper sidecar bytes");
+    io.sidecar_write_requests += sidecars[level - 1]->request_count();
+    if (global_level[level - 1]) {
+      io.sidecar_write_requests += global_vectors[level - 1]->request_count();
+    }
+  }
+
+  std::vector<std::unique_ptr<buffered_stage_reader>> sidecar_readers;
+  sidecar_readers.reserve(hierarchy.max_level);
+  const auto sidecar_reader_buffer =
+    plan.level_reader_bytes / std::max<uint32_t>(1, hierarchy.max_level);
+  RAFT_EXPECTS(!hierarchy.max_level || sidecar_reader_buffer >= layout.upper_block_size,
+               "Insufficient upper reader capacity");
+  for (uint32_t level = 1; level <= hierarchy.max_level; ++level) {
+    sidecar_readers.push_back(std::make_unique<buffered_stage_reader>(
+      sidecars[level - 1]->descriptor(), sidecars[level - 1]->header(), sidecar_reader_buffer));
+  }
+  std::vector<uint32_t> upper_record(hierarchy.max_level ? 1 + layout.M : 0);
+  for (uint64_t row = 0; row < rows; ++row) {
+    uint32_t level =
+      params.hierarchy == HnswHierarchy::GPU
+        ? level_for_internal_id(static_cast<uint32_t>(row), hnsw_level_seed, layout.M)
+        : 0;
+    write_hnsw_upper_node_header(output, layout, level);
+    for (uint32_t current = 1; current <= level; ++current) {
+      const std::byte* record = nullptr;
+      RAFT_EXPECTS(sidecar_readers[current - 1]->next(record),
+                   "External HNSW upper sidecar ended early");
+      std::memcpy(upper_record.data(), record, sidecars[current - 1]->header().record_size);
+      RAFT_EXPECTS(upper_record[0] == row, "External HNSW upper sidecar is not in base-ID order");
+      uint32_t count = 0;
+      while (count < layout.M && upper_record[count + 1] != std::numeric_limits<uint32_t>::max()) {
+        uint32_t neighbor = upper_record[count + 1];
+        RAFT_EXPECTS(neighbor < rows, "External HNSW upper neighbor is out of range");
+        RAFT_EXPECTS(level_for_internal_id(neighbor, hnsw_level_seed, layout.M) >= current,
+                     "External HNSW upper neighbor is not active at this level");
+        ++count;
+      }
+      write_hnsw_upper_block(output, layout, upper_record.data() + 1, count);
+    }
+  }
+  for (auto& reader : sidecar_readers) {
+    io.sidecar_read_bytes += reader->bytes_read();
+    io.sidecar_read_requests += reader->read_requests();
+  }
+
+  output.flush();
+  RAFT_EXPECTS(output.position() == exact_output,
+               "External HNSW output size mismatch: expected %zu, got %zu",
+               static_cast<size_t>(exact_output),
+               static_cast<size_t>(output.position()));
+  io.output_write_bytes    = output.position();
+  io.output_write_requests = output.request_count();
+  hierarchy_ms             = elapsed_ms_since(hierarchy_start);
+
+  auto publication_start = std::chrono::steady_clock::now();
+  hnsw_index->set_file_descriptor(workspace.prepare_reader(output_fd),
+                                  workspace.final_path().string());
+  workspace.publish(output_fd);
+
+  try {
+    publication_ms = elapsed_ms_since(publication_start);
+    auto elapsed   = elapsed_ms_since(build_start);
+    RAFT_LOG_INFO(
+      "External HNSW build complete in %ld ms: preflight %ld ms, centroid training %ld ms, "
+      "assignment/staging %ld ms, partition processing %ld ms (loads %ld ms cumulative, CAGRA "
+      "builds %ld ms, base serialization %ld ms), hierarchy %ld ms, publication %ld ms. Logical "
+      "I/O: sample %.3f GiB, source %.3f GiB, "
+      "stage write/read %.3f/%.3f GiB, sidecar write/read %.3f/%.3f GiB, output %.3f GiB; "
+      "KvikIO requests stage write/read %zu/%zu, output %zu",
+      elapsed,
+      preflight_ms,
+      centroid_training_ms,
+      assignment_stage_ms,
+      partition_build_ms,
+      partition_load_ms,
+      cagra_build_ms,
+      base_serialization_ms,
+      hierarchy_ms,
+      publication_ms,
+      io.sample_read_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.source_read_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.stage_write_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.stage_read_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.sidecar_write_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.sidecar_read_bytes / static_cast<double>(uint64_t{1} << 30),
+      io.output_write_bytes / static_cast<double>(uint64_t{1} << 30),
+      static_cast<size_t>(io.stage_write_requests),
+      static_cast<size_t>(io.stage_read_requests),
+      static_cast<size_t>(io.output_write_requests));
+  } catch (...) {
+    // A logging failure cannot invalidate the completed publication.
+  }
+  return hnsw_index;
 }
 
 }  // namespace cuvs::neighbors::hnsw::detail::external
