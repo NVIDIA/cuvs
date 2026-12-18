@@ -1242,6 +1242,79 @@ if(NOT BUILD_CPU_ONLY)
     )
     list(APPEND cutile_fused_1nn_files "${cutile_fused_1nn_tiles}")
   endif()
+  if(CUVS_CUTILE_ENABLED)
+    set(cutile_fused_1nn_batched_generated_dir "${cutile_fused_1nn_generated_dir}")
+    # The cuTile kernels of the batched predict (top_1_nn_fused_batched.cuh): the rows of the JSON matrix
+    # (one per cubin) as the initializer of the table the planner chooses from. Regenerated when the
+    # JSON changes. They are written next to the other generated cuTile headers of the library, a directory
+    # that every file of the library can already include (the planner is used by predict_batched).
+    generate_string_matrix(
+      cutile_fused_1nn_batched_kernel_configs
+      MATRIX_JSON_FILE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/fused_distance_nn/cutile/fused_1nn_batched_cutile_matrix.json"
+      ITEM_FORMAT
+      "{cutile_predict_variant::@variant@, cutile_predict_layout::@matrix_layout@, @tile_m@, @tile_n@, @tile_k@, @occupancy@, @pq_len@, @n_clusters@, @cc_major@, @cc_minor@, &pq_predict_launcher<pq_predict_@variant_abbrev@_@layout_abbrev@_m@tile_m@_n@tile_n@_k@tile_k@_o@occupancy@_@gpu_code@>}"
+      GLUE ",\n"
+    )
+    # Exports one cubin for every different kernel of the matrix and embeds it in the library. The rows of
+    # the matrix are one per (GPU, pq_len, n_clusters), so many rows use the same kernel: it is made once.
+    # For every kernel it also writes a name (an empty struct, in fused_1nn_batched_cutile_tags.hpp): the
+    # generated file that embeds the cubin registers it under that name, and the rows of the table refer
+    # to it (pq_predict_launcher<name>).
+    function(cutile_pq_predict_generate source_list_var)
+      compute_matrix_product(
+        matrix_product MATRIX_JSON_FILE
+        "${fused_1nn_cutile_dir}/fused_1nn_batched_cutile_matrix.json"
+      )
+      string(JSON len LENGTH "${matrix_product}")
+      math(EXPR last "${len} - 1")
+      set(made_kernels "")
+      set(tags "")
+      foreach(i RANGE "${last}")
+        string(JSON entry GET "${matrix_product}" "${i}")
+        populate_matrix_variables("${entry}") # sets variant, tile_m, ... in this function
+        string(CONFIGURE "${artifact_basename}" kernel_name @ONLY)
+        if(kernel_name IN_LIST made_kernels OR gpu_code IN_LIST CUVS_CUTILE_EXCLUDED_GPU_CODES)
+          continue()
+        endif()
+        list(APPEND made_kernels "${kernel_name}")
+        set(tag "pq_predict_${kernel_name}")
+        string(APPEND tags
+               "struct ${tag} { static constexpr int cc_major = ${cc_major}; static constexpr int cc_minor = ${cc_minor}; };\n"
+        )
+        process_cutile_matrix_entry(
+          "${source_list_var}"
+          KERNEL_DIR "${fused_1nn_cutile_dir}"
+          KERNEL_BASENAME "pq_predict"
+          KERNEL_PYTHON "fused_1nn_batched_kernel.py"
+          EXPORT_SCRIPT "export_fused_1nn_batched.py"
+          OUTPUT_DIRECTORY "${cutile_fused_1nn_batched_generated_dir}"
+          FRAGMENT_TAG_FORMAT_CUBIN "cuvs::neighbors::ivf_pq::detail::${tag}"
+          FRAGMENT_TAG_HEADER_FILES "<fused_1nn_batched_cutile_tags.hpp>"
+          MATRIX_JSON_ENTRY "${entry}" PYTHON "${cutile_python}" BIN2C "${cutile_bin2c}"
+        )
+      endforeach()
+      file(
+        CONFIGURE
+        OUTPUT "${cutile_fused_1nn_batched_generated_dir}/fused_1nn_batched_cutile_tags.hpp"
+        CONTENT
+          "// Generated from fused_1nn_batched_cutile_matrix.json. Do not edit.\n#pragma once\nnamespace cuvs::neighbors::ivf_pq::detail {\n${tags}}\n"
+        @ONLY
+      )
+      set(${source_list_var}
+          "${${source_list_var}}"
+          PARENT_SCOPE
+      )
+    endfunction()
+    file(MAKE_DIRECTORY "${cutile_fused_1nn_batched_generated_dir}")
+    cutile_pq_predict_generate(cutile_fused_1nn_batched_files)
+    file(
+      CONFIGURE
+      OUTPUT "${cutile_fused_1nn_batched_generated_dir}/fused_1nn_batched_cutile_kernel_configs.inc"
+      CONTENT "// Generated from fused_1nn_batched_cutile_matrix.json. Do not edit.\n@cutile_fused_1nn_batched_kernel_configs@\n"
+      @ONLY
+    )
+  endif()
   # Note that this matrix contains an `arch_includes` placeholder, since we don't currently have a
   # way to do an item-wise transform on a list after computing the matrix product and before
   # configuring the file
@@ -1584,6 +1657,7 @@ if(NOT BUILD_CPU_ONLY)
       cuvs_objs
       PRIVATE ${cutile_fused_1nn_files}
               src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu ${cutile_smoke_files}
+              ${cutile_fused_1nn_batched_files}
     )
   endif()
 

@@ -72,6 +72,15 @@ void compute_fp32_tf32_norms(raft::resources const& handle,
                              raft::device_vector_view<float, IndexT> tf32_norms,
                              bool take_sqrt = false);
 
+/** TF32 squared (or, with take_sqrt, root) norms of the rows of a row-major matrix. */
+template <typename IndexT>
+void compute_tf32_norms(raft::resources const& handle,
+                        const float* matrix,
+                        float* norms,
+                        IndexT rows,
+                        IndexT cols,
+                        bool take_sqrt = false);
+
 template <typename DataT, typename IndexT>
 struct SamplingOp {
   DataT* rnd;

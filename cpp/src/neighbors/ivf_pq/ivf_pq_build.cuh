@@ -21,6 +21,7 @@
 #include "../detail/ann_utils.cuh"  // utils::mapping
 
 // TODO (cjnolet): This should be using an exposed API instead of circumventing the public APIs.
+#include "../../cluster/detail/kmeans_balanced_batched.cuh"  // build_clusters_batched
 #include "../../cluster/kmeans_balanced.cuh"
 #include <cuvs/cluster/kmeans.hpp>
 
@@ -28,11 +29,13 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/operators.hpp>
+#include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/add.cuh>
+#include <raft/linalg/detail/cublas_wrappers.hpp>
 #include <raft/linalg/detail/qr.cuh>
 #include <raft/linalg/gemm.cuh>
 #include <raft/linalg/map.cuh>
@@ -317,6 +320,147 @@ void transpose_pq_centers(const raft::resources& handle,
   });
 }
 
+/**
+ * The residuals of `n_subspaces` consecutive subspaces at once: the batched version of the first half
+ * of the loop body of train_per_subset. For subspace j (0-based within this call), training row r and
+ * position pos:
+ *   sub_trainset[j][r][pos] = (rotation_matrix * trainset[r])[j * pq_len + pos]
+ *                             - centers_rot[labels[r]][j * pq_len + pos]
+ * Layout: sub_trainset is [n_subspaces, pq_n_rows, pq_len], row-major, so subspace j is the contiguous
+ * block [pq_n_rows, pq_len] (what the k-means of subspace j reads).
+ *   trainset         [pq_n_rows, dim]   only the first pq_n_rows rows are read
+ *   labels           [pq_n_rows]        the coarse cluster of each row
+ *   rotation_matrix  the first row of the rotation block of the first subspace
+ *                    ([n_subspaces * pq_len, dim])
+ *   centers_rot      the first column of the first subspace in the rotated coarse centers; its rows
+ *                    are rot_dim floats apart
+ *   sub_trainset     [n_subspaces, pq_n_rows, padded_len]   (output)
+ * padded_len (default pq_len) is the length of a row of sub_trainset: rows longer than pq_len have zeros after
+ * the pq_len values (see train_per_subset_padded_len).
+ * To work on subspaces [first, first + n), pass rotation_matrix + dim * pq_len * first and
+ * centers_rot + pq_len * first.
+ */
+inline void residuals_batched(const raft::resources& handle,
+                              const float* trainset,
+                              const uint32_t* labels,
+                              const float* rotation_matrix,
+                              const float* centers_rot,
+                              int64_t pq_n_rows,
+                              int64_t dim,
+                              int64_t rot_dim,
+                              int64_t pq_len,
+                              int64_t n_subspaces,
+                              float* sub_trainset,
+                              int64_t padded_len = 0)
+{
+  auto stream = raft::resource::get_cuda_stream(handle);
+  if (padded_len == 0) { padded_len = pq_len; }
+
+  // Fill: sub_trainset[subspace, row, pos] = centers_rot[labels[row], subspace * pq_len + pos].
+  // One launch over the whole array; the flat index i is split into (subspace, row, pos).
+  const size_t rot_dim_sz   = rot_dim;
+  const size_t pq_len_sz    = pq_len;
+  const size_t padded_sz    = padded_len;
+  const size_t pq_n_rows_sz = pq_n_rows;
+  auto sub_trainset_flat    = raft::make_device_vector_view<float, int64_t>(
+    sub_trainset, n_subspaces * pq_n_rows * padded_len);
+  raft::linalg::map_offset(
+    handle,
+    sub_trainset_flat,
+    [centers_rot, labels, rot_dim_sz, pq_len_sz, padded_sz, pq_n_rows_sz] __device__(size_t i) {
+      size_t pos      = i % padded_sz;                   // position inside the (padded) row
+      size_t row      = (i / padded_sz) % pq_n_rows_sz;  // training row
+      size_t subspace = i / (padded_sz * pq_n_rows_sz);  // which subspace
+      if (pos >= pq_len_sz) { return 0.0f; }             // the padding
+      return centers_rot[size_t(labels[row]) * rot_dim_sz + subspace * pq_len_sz + pos];
+    });
+
+  // sub_trainset[j] = rotation_block_j * trainset^T - (what the fill put there), as one batched gemm
+  // with batch = n_subspaces. Block j of the rotation matrix starts dim * pq_len floats after block
+  // j-1; every batch reads the same trainset (stride 0); output blocks are pq_n_rows * pq_len floats
+  // apart.
+  float alpha           = 1.0;
+  float beta            = -1.0;
+  cublasStatus_t status = raft::linalg::detail::cublasgemmStridedBatched<float>(
+    raft::resource::get_cublas_handle(handle),
+    CUBLAS_OP_T,
+    CUBLAS_OP_N,
+    int(pq_len),
+    int(pq_n_rows),
+    int(dim),
+    &alpha,
+    rotation_matrix,
+    int(dim),
+    dim * pq_len,
+    trainset,
+    int(dim),
+    int64_t(0),
+    &beta,
+    sub_trainset,
+    int(padded_len),
+    pq_n_rows * padded_len,
+    int(n_subspaces),
+    stream.get());
+  RAFT_EXPECTS(status == CUBLAS_STATUS_SUCCESS, "strided batched gemm failed");
+}
+
+/**
+ * How many subspaces train_per_subset trains at once. The subspaces are independent, so they are
+ * trained in chunks, all the subspaces of a chunk at once:
+ *
+ *   chunk = min( pq_dim,
+ *                build_clusters_batched_max_batches,
+ *                free_workspace * workspace_fraction / (bytes of one subspace) )
+ *
+ *   - pq_dim: there is nothing more to train.
+ *   - build_clusters_batched_max_batches: a hard limit of the batched k-means (the grid of
+ *     adjust_centers_batched), not about memory.
+ *   - The memory term: every subspace of the chunk costs the arrays of train_per_subset (the
+ *     residuals, the labels and the cluster sizes) plus what build_clusters_batched needs in the
+ *     workspace (calc_centers_and_sizes_batched). Both are held at the same time, from the same
+ *     workspace, so they are added into one cost per subspace and not limited separately.
+ *   - workspace_fraction keeps the chunk from taking all of the free workspace: the predict step
+ *     allocates a large table of dot products and sizes its own groups from what is free, so it
+ *     needs some left over.
+ * The chunk is at least 1 subspace.
+ */
+/**
+ * The row length the batched k-means of train_per_subset works with. The fused cuTile predict is much faster
+ * when the length is a multiple of 4 (the strict kernels), so a pq_len above 8 that is not one is padded
+ * with zeros to the next multiple of 4. The zeros add nothing to a distance, a sum or a center, so they
+ * change no result; the centers are cropped back to pq_len before they are stored. Up to 8 the relaxed
+ * kernels are used as they are (padding 2 to 4 would double the data for no gain).
+ */
+inline int64_t train_per_subset_padded_len(int64_t pq_len)
+{
+  return pq_len <= 8 ? pq_len : (pq_len + 3) / 4 * 4;
+}
+
+inline auto train_per_subset_chunk_size(raft::resources const& handle,
+                                        uint32_t pq_dim,
+                                        size_t pq_n_rows,
+                                        size_t pq_len,
+                                        size_t pq_book_size) -> uint32_t
+{
+  constexpr double workspace_fraction = 0.5;  // a placeholder, to be tuned
+
+  // The workspace bytes of ONE subspace: the arrays of train_per_subset, and what
+  // build_clusters_batched needs on top of them.
+  const size_t bytes_per_subspace =
+    sizeof(float) * pq_n_rows * pq_len +                           // sub_trainset
+    sizeof(uint32_t) * pq_n_rows +                                 // sub_labels
+    sizeof(uint32_t) * pq_book_size +                              // pq_cluster_sizes
+    cuvs::cluster::kmeans::detail::build_clusters_batched_workspace_bytes(pq_n_rows, pq_book_size);
+  const size_t chunks_by_memory = std::max<size_t>(
+    1,
+    static_cast<size_t>(raft::resource::get_workspace_free_bytes(handle) * workspace_fraction) /
+      bytes_per_subspace);
+  return static_cast<uint32_t>(std::min<size_t>(
+    {size_t(pq_dim),
+     size_t(cuvs::cluster::kmeans::detail::build_clusters_batched_max_batches),
+     chunks_by_memory}));
+}
+
 template <typename IdxT>
 void train_per_subset(raft::resources const& handle,
                       owning_impl<IdxT>* impl,
@@ -333,77 +477,94 @@ void train_per_subset(raft::resources const& handle,
   // Subsampling the train set for codebook generation based on max_train_points_per_pq_code.
   size_t big_enough = max_train_points_per_pq_code * size_t(impl->pq_book_size());
   auto pq_n_rows    = uint32_t(std::min(big_enough, n_rows));
+
+  // The subspaces are trained in chunks, all the subspaces of a chunk at once. The k-means works with rows
+  // of padded_len values (see train_per_subset_padded_len).
+  const int64_t padded_len  = train_per_subset_padded_len(impl->pq_len());
+  const bool is_padded      = padded_len != int64_t(impl->pq_len());
+  const uint32_t chunk_size = train_per_subset_chunk_size(
+    handle, impl->pq_dim(), pq_n_rows, padded_len, impl->pq_book_size());
+
   rmm::device_uvector<float> sub_trainset(
-    pq_n_rows * size_t(impl->pq_len()), stream, device_memory);
-  rmm::device_uvector<uint32_t> sub_labels(pq_n_rows, stream, device_memory);
+    size_t(chunk_size) * pq_n_rows * size_t(padded_len), stream, device_memory);
+  // The centers of a chunk with padded rows, cropped into pq_centers_tmp when the chunk is trained.
+  rmm::device_uvector<float> centers_padded(
+    is_padded ? size_t(chunk_size) * impl->pq_book_size() * size_t(padded_len) : 0,
+    stream,
+    device_memory);
+  rmm::device_uvector<uint32_t> sub_labels(size_t(chunk_size) * pq_n_rows, stream, device_memory);
+  rmm::device_uvector<uint32_t> pq_cluster_sizes(
+    size_t(chunk_size) * impl->pq_book_size(), stream, device_memory);
 
-  rmm::device_uvector<uint32_t> pq_cluster_sizes(impl->pq_book_size(), stream, device_memory);
+  cuvs::cluster::kmeans::balanced_params kmeans_params;
+  kmeans_params.n_iters = kmeans_n_iters;
+  kmeans_params.metric  = cuvs::distance::DistanceType::L2Expanded;
+  // Preserve the historical donor selection behavior for IVF-PQ recall stability.
+  kmeans_params.donor_selection         = cuvs::cluster::kmeans::balanced_donor_selection::Random;
+  kmeans_params.balance_lower_tolerance = 0.25f;
+  kmeans_params.balance_upper_tolerance = 4.0f;
+  kmeans_params.centroid_offset         = 0.05f;
+  RAFT_LOG_DEBUG("tolerance: %f, %f, centroid_offset: %f",
+                 kmeans_params.balance_lower_tolerance,
+                 kmeans_params.balance_upper_tolerance,
+                 kmeans_params.centroid_offset);
 
-  for (uint32_t j = 0; j < impl->pq_dim(); j++) {
-    raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pq_per_subspace_scope(
-      "ivf_pq::build::per_subspace[%u]", j);
+  for (uint32_t first = 0; first < impl->pq_dim(); first += chunk_size) {
+    const int64_t n_subspaces = std::min<uint32_t>(chunk_size, impl->pq_dim() - first);
+    raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pq_per_chunk_scope(
+      "ivf_pq::build::per_subspace_chunk[%u, %u)", first, first + uint32_t(n_subspaces));
 
-    // Get the rotated cluster centers for each training vector.
-    // This will be subtracted from the input vectors afterwards.
-    utils::copy_selected<float, float, size_t, uint32_t>(
-      pq_n_rows,
-      impl->pq_len(),
-      impl->centers_rot().data_handle() + impl->pq_len() * j,
-      labels,
-      impl->rot_dim(),
-      sub_trainset.data(),
-      impl->pq_len(),
-      stream);
+    // The residuals of the subspaces of this chunk: rotate(trainset) - centers_rot, sliced.
+    residuals_batched(handle,
+                      trainset,
+                      labels,
+                      impl->rotation_matrix().data_handle() +
+                        size_t(impl->dim()) * impl->pq_len() * first,
+                      impl->centers_rot().data_handle() + size_t(impl->pq_len()) * first,
+                      pq_n_rows,
+                      impl->dim(),
+                      impl->rot_dim(),
+                      impl->pq_len(),
+                      n_subspaces,
+                      sub_trainset.data(),
+                      padded_len);
 
-    // sub_trainset is the slice of: rotate(trainset) - centers_rot
-    float alpha = 1.0;
-    float beta  = -1.0;
-    raft::linalg::gemm(handle,
-                       true,
-                       false,
-                       impl->pq_len(),
-                       pq_n_rows,
-                       impl->dim(),
-                       &alpha,
-                       impl->rotation_matrix().data_handle() + impl->dim() * impl->pq_len() * j,
-                       impl->dim(),
-                       trainset,
-                       impl->dim(),
-                       &beta,
-                       sub_trainset.data(),
-                       impl->pq_len(),
-                       stream.get());
-
-    // train PQ codebook for this subspace
-    auto sub_trainset_view = raft::make_device_matrix_view<const float, internal_extents_t>(
-      sub_trainset.data(), pq_n_rows, impl->pq_len());
-    auto centers_tmp_view = raft::make_device_matrix_view<float, internal_extents_t>(
-      pq_centers_tmp.data() + impl->pq_book_size() * impl->pq_len() * j,
-      impl->pq_book_size(),
-      impl->pq_len());
-    auto sub_labels_view =
-      raft::make_device_vector_view<uint32_t, internal_extents_t>(sub_labels.data(), pq_n_rows);
-    auto cluster_sizes_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
-      pq_cluster_sizes.data(), impl->pq_book_size());
-    cuvs::cluster::kmeans::balanced_params kmeans_params;
-    kmeans_params.n_iters = kmeans_n_iters;
-    kmeans_params.metric  = cuvs::distance::DistanceType::L2Expanded;
-    // Preserve the historical donor selection behavior for IVF-PQ recall stability.
-    kmeans_params.donor_selection         = cuvs::cluster::kmeans::balanced_donor_selection::Random;
-    kmeans_params.balance_lower_tolerance = 0.25f;
-    kmeans_params.balance_upper_tolerance = 4.0f;
-    kmeans_params.centroid_offset         = 0.05f;
-    RAFT_LOG_DEBUG("tolerance: %f, %f, centroid_offset: %f",
-                   kmeans_params.balance_lower_tolerance,
-                   kmeans_params.balance_upper_tolerance,
-                   kmeans_params.centroid_offset);
-    cuvs::cluster::kmeans_balanced::helpers::build_clusters(handle,
-                                                            kmeans_params,
-                                                            sub_trainset_view,
-                                                            centers_tmp_view,
-                                                            sub_labels_view,
-                                                            cluster_sizes_view,
-                                                            utils::mapping<float>{});
+    // Train the PQ codebooks of the subspaces of this chunk, all at once. Every buffer holds the
+    // subspaces one after the other, so each view has the subspace as its first dimension.
+    auto sub_trainset_view =
+      raft::make_mdspan<const float, internal_extents_t, raft::row_major, false, true>(
+        sub_trainset.data(),
+        raft::make_extents<internal_extents_t>(n_subspaces, pq_n_rows, padded_len));
+    float* centers_tmp_ptr =
+      is_padded ? centers_padded.data()
+                : pq_centers_tmp.data() + size_t(impl->pq_book_size()) * impl->pq_len() * first;
+    auto centers_tmp_view =
+      raft::make_mdspan<float, internal_extents_t, raft::row_major, false, true>(
+        centers_tmp_ptr,
+        raft::make_extents<internal_extents_t>(n_subspaces, impl->pq_book_size(), padded_len));
+    auto sub_labels_view = raft::make_device_matrix_view<uint32_t, internal_extents_t>(
+      sub_labels.data(), n_subspaces, pq_n_rows);
+    auto cluster_sizes_view = raft::make_device_matrix_view<uint32_t, internal_extents_t>(
+      pq_cluster_sizes.data(), n_subspaces, impl->pq_book_size());
+    cuvs::cluster::kmeans::detail::build_clusters_batched(handle,
+                                                          kmeans_params,
+                                                          sub_trainset_view,
+                                                          centers_tmp_view,
+                                                          sub_labels_view,
+                                                          cluster_sizes_view,
+                                                          utils::mapping<float>{});
+    if (is_padded) {
+      // crop: the first pq_len values of every center
+      RAFT_CUDA_TRY(cudaMemcpy2DAsync(
+        pq_centers_tmp.data() + size_t(impl->pq_book_size()) * impl->pq_len() * first,
+        size_t(impl->pq_len()) * sizeof(float),
+        centers_padded.data(),
+        size_t(padded_len) * sizeof(float),
+        size_t(impl->pq_len()) * sizeof(float),
+        size_t(n_subspaces) * impl->pq_book_size(),
+        cudaMemcpyDeviceToDevice,
+        stream.get()));
+    }
   }
   transpose_pq_centers(handle, impl, pq_centers_tmp.data());
 }

@@ -80,7 +80,7 @@ def make_kernel(tile_m: int, tile_n: int, tile_k: int, occupancy: int | None = N
     return predict_batched_kernel
 
 
-def make_kernel_single_k(tile_m: int, tile_n: int, tile_k: int, occupancy: int | None = None, gpu_code: str = "sm_90"):
+def make_kernel_no_loop_k(tile_m: int, tile_n: int, tile_k: int, occupancy: int | None = None, gpu_code: str = "sm_90"):
     """The same kernel as make_kernel, without the loop over k. It is only correct when pq_len <= tile_k.
 
     make_kernel takes its number of k tiles from the array at run time, so the compiler has to carry

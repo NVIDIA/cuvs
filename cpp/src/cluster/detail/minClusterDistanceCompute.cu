@@ -140,17 +140,6 @@ void launch_row_norms(raft::resources const& handle,
   }
 }
 
-template <typename IndexT>
-void compute_tf32_norms(raft::resources const& handle,
-                        const float* matrix,
-                        float* norms,
-                        IndexT rows,
-                        IndexT cols,
-                        bool take_sqrt)
-{
-  launch_row_norms<false>(handle, matrix, nullptr, norms, rows, cols, take_sqrt);
-}
-
 template <typename DataT, typename IndexT>
 MinClusterAndDistanceResult<DataT, IndexT> make_native_result(
   const cuvs::distance::detail::Top1nnPlan<IndexT>& plan,
@@ -163,6 +152,17 @@ MinClusterAndDistanceResult<DataT, IndexT> make_native_result(
   return cuvs::distance::bind_top_1_nn_result_view<DataT>(plan, size, storage, plan.output_bytes);
 }
 }  // namespace
+
+template <typename IndexT>
+void compute_tf32_norms(raft::resources const& handle,
+                        const float* matrix,
+                        float* norms,
+                        IndexT rows,
+                        IndexT cols,
+                        bool take_sqrt)
+{
+  launch_row_norms<false>(handle, matrix, nullptr, norms, rows, cols, take_sqrt);
+}
 
 template <typename IndexT>
 void compute_fp32_tf32_norms(raft::resources const& handle,
@@ -185,6 +185,11 @@ void compute_fp32_tf32_norms(raft::resources const& handle,
                          input.extent(1),
                          take_sqrt);
 }
+
+template void compute_tf32_norms<int>(
+  raft::resources const&, const float*, float*, int, int, bool);
+template void compute_tf32_norms<int64_t>(
+  raft::resources const&, const float*, float*, int64_t, int64_t, bool);
 
 template void compute_fp32_tf32_norms<int>(raft::resources const&,
                                            raft::device_matrix_view<const float, int>,
