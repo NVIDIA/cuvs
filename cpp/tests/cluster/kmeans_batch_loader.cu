@@ -8,6 +8,7 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resource/pinned_memory_resource.hpp>
 
 #include <rmm/cuda_stream_pool.hpp>
 #include <rmm/device_uvector.hpp>
@@ -61,13 +62,18 @@ class readonly_mapping {
 };
 
 template <typename T>
-void check_host_pipeline(int rows, int batch_rows, bool prefetch, bool pinned, bool mixed = false)
+void check_host_pipeline(int rows,
+                         int batch_rows,
+                         bool prefetch,
+                         bool pinned,
+                         bool mixed                = false,
+                         bool separate_copy_stream = true)
 {
   constexpr int features = 17;
   raft::device_resources resources;
   auto main_stream = raft::resource::get_cuda_stream(resources);
   auto copy_stream = main_stream;
-  if (prefetch) {
+  if (prefetch && separate_copy_stream) {
     raft::resource::set_cuda_stream_pool(resources, std::make_shared<rmm::cuda_stream_pool>(1));
     copy_stream = raft::resource::get_stream_from_stream_pool(resources);
   }
@@ -114,6 +120,9 @@ void check_host_pipeline(int rows, int batch_rows, bool prefetch, bool pinned, b
       copy_stream,
       raft::resource::get_workspace_resource_ref(resources),
       prefetch);
+    // The pinned resource is initialized lazily when the loader allocates staging buffers.
+    EXPECT_EQ(resources.has_resource_factory(raft::resource::resource_type::PINNED_MEMORY_RESOURCE),
+              prefetch && separate_copy_stream && loader.num_batches() > 1 && !pinned);
     cudaPointerAttributes attributes{};
     RAFT_CUDA_TRY(cudaPointerGetAttributes(&attributes, values));
     EXPECT_EQ(attributes.type, cudaMemoryTypeUnregistered);  // Never pin the complete input.
@@ -149,6 +158,11 @@ TYPED_TEST(KMeansBatchLoaderTest, ReadOnlyMmapRepeatedPassesAndTail)
       check_host_pipeline<TypeParam>(37, batch, prefetch, false);
     }
   }
+}
+
+TYPED_TEST(KMeansBatchLoaderTest, SharedStreamSkipsPinnedStaging)
+{
+  check_host_pipeline<TypeParam>(37, 7, true, false, false, /*separate_copy_stream=*/false);
 }
 
 TYPED_TEST(KMeansBatchLoaderTest, PinnedInputRetainsDirectPath)

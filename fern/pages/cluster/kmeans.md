@@ -505,7 +505,7 @@ $$
 \end{aligned}
 $$
 
-Pageable host input also requires one batch-sized pinned host staging buffer per GPU input buffer, approximately `Q * S * D * B_x` bytes of pinned host memory. Already pinned input is transferred directly.
+When an auxiliary stream overlaps multiple batches, pageable host input also requires one batch-sized pinned host staging buffer per GPU input buffer, approximately `Q * S * D * B_x` bytes of pinned host memory. A single batch, serialized execution, and already pinned input use direct transfers.
 
 Use a smaller `device_buffer_samples` when the host-data fit path runs out of GPU memory. Use a larger value when GPU memory is available and transfer overhead dominates.
 

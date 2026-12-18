@@ -90,8 +90,9 @@ class kmeans_batch {
  *
  * The device specialization is a zero-copy view. The host specialization below owns the cyclic
  * H2D pipeline used by out-of-core KMeans: two buffers when prefetching is enabled, or one buffer
- * for serialized execution. Pageable host partitions use batch-sized pinned staging buffers;
- * the input itself is never registered or copied in full.
+ * for serialized execution. With multiple batches and a separate copy stream, pageable host
+ * partitions use batch-sized pinned staging buffers to enable overlap. The loader never
+ * registers the full input.
  */
 template <typename DataT, typename IndexT, bool DataOnDevice>
 class kmeans_batch_loader;
@@ -188,12 +189,11 @@ class kmeans_batch_loader<DataT, IndexT, false> {
       copy_stream_(copy_stream),
       enable_prefetch_(enable_prefetch),
       buffer_0_(0, copy_stream, mr),
-      buffer_1_(0, copy_stream, mr)
+      buffer_1_(0, copy_stream, mr),
+      stage_partitions_(partitions.size(), false)
   {
     for (std::size_t partition = 0; partition < partitions.size(); ++partition) {
       append_batches(partitions[partition], partition);
-      pageable_partitions_.push_back(partitions[partition].extent(0) > 0 &&
-                                     is_pageable(partitions[partition].data_handle()));
     }
     if (batches_.empty()) { return; }
 
@@ -205,13 +205,17 @@ class kmeans_batch_loader<DataT, IndexT, false> {
     }
     buffer_0_.resize(max_batch_elements, copy_stream_);
     buffer_ptrs_[0] = buffer_0_.data();
-    if (num_slots() > 1) {
-      buffer_1_.resize(max_batch_elements, copy_stream_);
-      buffer_ptrs_[1] = buffer_1_.data();
-    }
+    if (num_slots() == 1) { return; }
+    buffer_1_.resize(max_batch_elements, copy_stream_);
+    buffer_ptrs_[1] = buffer_1_.data();
 
-    if (std::any_of(
-          pageable_partitions_.begin(), pageable_partitions_.end(), [](bool v) { return v; })) {
+    // Staging adds a host copy and a pinned allocation. It can enable overlap only when
+    // multiple batches are in flight on separate copy and compute streams.
+    if (copy_stream_.get() == raft::resource::get_cuda_stream(res).get()) { return; }
+    std::transform(partitions.begin(), partitions.end(), stage_partitions_.begin(), [](auto part) {
+      return part.extent(0) > 0 && is_pageable(part.data_handle());
+    });
+    if (std::any_of(stage_partitions_.begin(), stage_partitions_.end(), [](bool v) { return v; })) {
       // Only a batch-sized host allocation per device slot. Already pinned/registered inputs
       // retain the original direct H2D path without staging memory.
       for (int slot = 0; slot < num_slots(); ++slot) {
@@ -371,9 +375,9 @@ class kmeans_batch_loader<DataT, IndexT, false> {
     auto const& batch = batches_[pos];
     auto const* source =
       batch.input.data_handle() + batch.descriptor.offset() * batch.input.extent(1);
-    const auto elements = batch.descriptor.size() * batch.input.extent(1);
-    const bool pageable = pageable_partitions_[batch.descriptor.partition()];
-    if (pageable) {
+    const auto elements    = batch.descriptor.size() * batch.input.extent(1);
+    const bool use_staging = stage_partitions_[batch.descriptor.partition()];
+    if (use_staging) {
       // The host slot can be refilled after its previous H2D, while its device slot is computing.
       if (host_reusable_[slot] != nullptr) {
         RAFT_CUDA_TRY(cudaEventSynchronize(host_reusable_[slot]));
@@ -386,7 +390,7 @@ class kmeans_batch_loader<DataT, IndexT, false> {
     // Pinned H2D submission returns without waiting for the device-slot reuse event. Direct
     // pageable cudaMemcpyAsync may block here and prevent the next batch's compute being queued.
     raft::copy(buffer_ptrs_[slot], source, elements, copy_stream_);
-    if (pageable) { RAFT_CUDA_TRY(cudaEventRecord(host_reusable_[slot], copy_stream_.get())); }
+    if (use_staging) { RAFT_CUDA_TRY(cudaEventRecord(host_reusable_[slot], copy_stream_.get())); }
   }
 
   static bool is_pageable(DataT const* ptr)
@@ -417,7 +421,7 @@ class kmeans_batch_loader<DataT, IndexT, false> {
   cudaEvent_t ready_[2]    = {nullptr, nullptr};
   cudaEvent_t reusable_[2] = {nullptr, nullptr};
   std::vector<cudaEvent_t> events_;
-  std::vector<bool> pageable_partitions_;
+  std::vector<bool> stage_partitions_;
   std::optional<raft::pinned_vector<DataT, std::size_t>> host_buffers_[2];
   // Separate from ready_: mixed pinned partitions can reuse ready_ without using host_buffers_.
   cudaEvent_t host_reusable_[2] = {nullptr, nullptr};
