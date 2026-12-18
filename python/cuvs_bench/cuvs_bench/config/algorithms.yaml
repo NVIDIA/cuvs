@@ -71,6 +71,9 @@ hnswlib:
 cuvs_cagra_hnswlib:
   executable: CUVS_CAGRA_HNSWLIB_ANN_BENCH
   requires_gpu: true
+cuvs_directional:
+  executable: CUVS_DIRECTIONAL_ANN_BENCH
+  requires_gpu: true
 diskann_memory:
   executable: DISKANN_MEMORY_ANN_BENCH
   requires_gpu: false
