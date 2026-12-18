@@ -1,5 +1,5 @@
 diff --git a/hnswlib/hnswalg.h b/hnswlib/hnswalg.h
-index bef0017..fef119f 100644
+index bef0017..0303362 100644
 --- a/hnswlib/hnswalg.h
 +++ b/hnswlib/hnswalg.h
 @@ -16,6 +16,9 @@ typedef unsigned int linklistsizeint;
@@ -12,19 +12,33 @@ index bef0017..fef119f 100644
      static const tableint MAX_LABEL_OPERATION_LOCKS = 65536;
      static const unsigned char DELETE_MARK = 0x01;
 
-@@ -596,8 +599,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
-     }
+@@ -597,9 +600,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
 
      void saveIndex(const std::string &location) {
 -        std::ofstream output(location, std::ios::binary);
 -        std::streampos position;
+-
 +        std::ofstream output;
 +        output.exceptions(std::ios::failbit | std::ios::badbit);
 +        output.open(location, std::ios::binary);
-
++        saveIndex(output);
++        output.close();
++    }
++
++    void saveIndex(std::ostream &output) {
          writeBinaryPOD(output, offsetLevel0_);
-@@ -1098,7 +1102,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+         writeBinaryPOD(output, max_elements_);
+         writeBinaryPOD(output, cur_element_count);
+@@ -623,7 +631,6 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+             if (linkListSize)
+                 output.write(linkLists_[i], linkListSize);
+         }
+-        output.close();
+     }
+
+
+@@ -1098,7 +1105,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
          std::unique_lock <std::mutex> lock_el(link_list_locks_[cur_c]);
          int curlevel = getRandomLevel(mult_);
@@ -33,7 +47,7 @@ index bef0017..fef119f 100644
              curlevel = level;
 
          element_levels_[cur_c] = curlevel;
-@@ -1116,6 +1120,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+@@ -1116,6 +1123,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
          memcpy(getExternalLabeLp(cur_c), &label, sizeof(labeltype));
          memcpy(getDataByInternalId(cur_c), data_point, data_size_);
 
@@ -43,7 +57,7 @@ index bef0017..fef119f 100644
          if (curlevel) {
              linkLists_[cur_c] = (char *) malloc(size_links_per_element_ * curlevel + 1);
              if (linkLists_[cur_c] == nullptr)
-@@ -1138,7 +1145,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+@@ -1138,7 +1148,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                          tableint *datal = (tableint *) (data + 1);
                          for (int i = 0; i < size; i++) {
                              tableint cand = datal[i];
@@ -52,7 +66,7 @@ index bef0017..fef119f 100644
                                  throw std::runtime_error("cand error");
                              dist_t d = fstdistfunc_(data_point, getDataByInternalId(cand), dist_func_param_);
                              if (d < curdist) {
-@@ -1188,28 +1195,41 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+@@ -1188,28 +1198,41 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
          tableint currObj = enterpoint_node_;
          dist_t curdist = fstdistfunc_(query_data, getDataByInternalId(enterpoint_node_), dist_func_param_);
 

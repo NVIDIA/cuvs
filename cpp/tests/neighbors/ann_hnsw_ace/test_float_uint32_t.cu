@@ -9,7 +9,10 @@
 
 #include <filesystem>
 #include <ios>
+#include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace cuvs::neighbors::hnsw {
 
@@ -76,13 +79,19 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
   EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
 
-  // Exercise both a new private save and an overwrite of the earlier copy.
-  const auto fresh = workspace.path() / "fresh.bin";
+  // Saving a fresh index must not require room for a suffix on the requested filename.
+  const auto name_max = ::pathconf(workspace.path().c_str(), _PC_NAME_MAX);
+  ASSERT_GT(name_max, 0);
+  const auto fresh = workspace.path() / std::string(name_max, 'x');
   hnsw::serialize(res, fresh.string(), *index);
   using perms = std::filesystem::perms;
   EXPECT_EQ(std::filesystem::status(fresh).permissions() & (perms::group_all | perms::others_all),
             perms::none);
+  // Overwriting an existing file must update the original inode.
+  const auto saved_link = workspace.path() / "saved-link.bin";
+  std::filesystem::create_hard_link(saved, saved_link);
   hnsw::serialize(res, saved, *index);
+  EXPECT_TRUE(std::filesystem::equivalent(saved, saved_link));
   EXPECT_EQ(std::filesystem::file_size(fresh), std::filesystem::file_size(saved));
   hnswlib::L2Space<float, float> space(dataset.extent(1));
   hnswlib::HierarchicalNSW<float> reloaded(&space, saved);
@@ -90,7 +99,7 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   EXPECT_EQ(reloaded.getDataByLabel<float>(dataset.extent(0)),
             std::vector<float>(dataset.extent(1), -1.0f));
 #ifdef __linux__
-  // Exercise the patched writer directly since disk-backed saves reject devices before opening.
+  // Exercise the patched writer directly since disk-backed saves reject devices before writing.
   EXPECT_THROW(reloaded.saveIndex("/dev/full"), std::ios_base::failure);
 #endif
   hnswlib::HierarchicalNSW<float> unchanged(&space, original);
