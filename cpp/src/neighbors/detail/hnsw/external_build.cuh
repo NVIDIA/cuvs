@@ -1057,6 +1057,7 @@ std::unique_ptr<index<T>> build_external(
           raft::make_host_matrix<uint32_t, int64_t>(graph_chunk_rows, actual_graph_degree);
         auto device_graph_chunk =
           raft::make_device_matrix<uint32_t, int64_t>(res, graph_chunk_rows, actual_graph_degree);
+        auto device_error = raft::make_device_vector<uint32_t, int64_t>(res, 1);
         auto device_mapping =
           raft::make_device_vector<uint32_t, int64_t>(res, resident.local_to_global.size());
         raft::copy(res,
@@ -1078,16 +1079,17 @@ std::unique_ptr<index<T>> build_external(
                               translated_view.data_handle(),
                               translated_view.size(),
                               device_mapping.data_handle(),
-                              device_mapping.size());
+                              device_mapping.size(),
+                              device_error.data_handle());
+          uint32_t error;
+          raft::copy(res,
+                     raft::make_host_vector_view<uint32_t, int64_t>(&error, 1),
+                     raft::make_const_mdspan(device_error.view()));
           raft::copy(res, host_view, raft::make_const_mdspan(translated_view));
           raft::resource::sync_stream(res);
+          check_translation(error, partition, base);
           for (uint64_t local = 0; local < count; ++local) {
-            for (uint64_t edge = 0; edge < actual_graph_degree; ++edge) {
-              uint32_t neighbor = host_view(local, edge);
-              RAFT_EXPECTS(
-                neighbor < rows || neighbor == cuvs::neighbors::cagra::kInvalidNeighbor<uint32_t>,
-                "External HNSW partition neighbor is out of range");
-            }
+            validate_graph_row(&host_view(local, 0), actual_graph_degree, rows);
             uint64_t core_row = base + local;
             write_hnsw_base_row(output,
                                 layout,

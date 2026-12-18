@@ -353,11 +353,11 @@ TEST(HnswExternalGraph, OwnerTranslationIsPartitionLocal)
   EXPECT_THROW(external_owner_id(prefixes, 3, 0), raft::logic_error);
 }
 
-TEST(HnswExternalGraph, TranslatesIdsOnDevice)
+std::array<uint32_t, 5> translate_test_graph(std::array<uint32_t, 5> graph,
+                                             std::array<uint32_t, 4> mapping = {10, 20, 30, 40})
 {
   raft::resources res;
-  std::array<uint32_t, 5> graph{0, 2, 1, 3, 7};
-  std::array<uint32_t, 4> mapping{10, 20, 30, 40};
+  auto device_error   = raft::make_device_vector<uint32_t, int64_t>(res, 1);
   auto device_graph   = raft::make_device_vector<uint32_t, int64_t>(res, graph.size());
   auto device_mapping = raft::make_device_vector<uint32_t, int64_t>(res, mapping.size());
   raft::copy(res,
@@ -370,12 +370,43 @@ TEST(HnswExternalGraph, TranslatesIdsOnDevice)
                       device_graph.data_handle(),
                       device_graph.size(),
                       device_mapping.data_handle(),
-                      device_mapping.size());
+                      device_mapping.size(),
+                      device_error.data_handle());
+  uint32_t error;
+  raft::copy(res,
+             raft::make_host_vector_view<uint32_t, int64_t>(&error, 1),
+             raft::make_const_mdspan(device_error.view()));
   raft::copy(res,
              raft::make_host_vector_view<uint32_t, int64_t>(graph.data(), graph.size()),
              raft::make_const_mdspan(device_graph.view()));
   raft::resource::sync_stream(res);
-  EXPECT_EQ(graph, (std::array<uint32_t, 5>{10, 30, 20, 40, UINT32_MAX}));
+  check_translation(error, 0, 0);
+  return graph;
+}
+
+TEST(HnswExternalGraph, TranslatesIdsOnDevice)
+{
+  EXPECT_EQ(translate_test_graph({0, 2, 1, 3, UINT32_MAX}),
+            (std::array<uint32_t, 5>{10, 30, 20, 40, UINT32_MAX}));
+}
+
+TEST(HnswExternalGraph, RejectsInvalidLocalIds)
+{
+  for (auto invalid : {4u, 7u, UINT32_MAX - 1}) {
+    EXPECT_THROW(translate_test_graph({0, invalid, 3, UINT32_MAX, UINT32_MAX}), raft::logic_error);
+  }
+  EXPECT_THROW(translate_test_graph({0, 1, 3, UINT32_MAX, UINT32_MAX}, {10, UINT32_MAX, 30, 40}),
+               raft::logic_error);
+  auto valid = translate_test_graph({0, 3, UINT32_MAX, UINT32_MAX, UINT32_MAX});
+  EXPECT_EQ(valid, (std::array<uint32_t, 5>{10, 40, UINT32_MAX, UINT32_MAX, UINT32_MAX}));
+  EXPECT_NO_THROW(validate_graph_row(valid.data(), valid.size(), 41));
+}
+
+TEST(HnswExternalGraph, RejectsInteriorPadding)
+{
+  const uint32_t row[]{1, UINT32_MAX, 2};
+  EXPECT_THROW(validate_graph_row(row, 3, 3), raft::logic_error);
+  EXPECT_THROW(validate_graph_row(row, 1, 1), raft::logic_error);
 }
 
 TEST(HnswExternalWorkspace, AutomaticBuildsPublishIndependentOutputs)
