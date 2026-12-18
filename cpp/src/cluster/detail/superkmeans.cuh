@@ -109,7 +109,8 @@ inline std::size_t assignment_workspace_budget(std::size_t free_bytes)
 
 template <typename T>
 class full_assignment {
-  static constexpr int64_t label_alignment = pruned_nn::kAlignment / sizeof(uint32_t);
+  // cuTile writes four uint32_t labels per 16-byte output group.
+  static constexpr int64_t label_alignment = 4;
 
  public:
   void assign(raft::device_matrix_view<const float, int64_t> centroids,

@@ -42,6 +42,10 @@ inline auto filter_tile() -> std::optional<fused_filter_tile>
 #endif
 }
 
+constexpr std::size_t kAlignment = 16;
+static_assert(kAlignment % alignof(uint4) == 0,
+              "The pruning workspace must align bitmap vector loads");
+
 /** Byte offsets for the buffers reused by each row batch on the handle's stream. */
 template <typename DataT, typename FilterT>
 struct workspace_layout {
@@ -52,9 +56,10 @@ struct workspace_layout {
   workspace_layout(int64_t m, int64_t row_batch_size)
   {
     RAFT_EXPECTS(filter_tile().has_value(), "Pruned 1-NN needs the fused filter's cuTile kernel");
-    RAFT_EXPECTS(row_batch_size > 0 &&
-                   (row_batch_size >= m || row_batch_size % (kAlignment / sizeof(float)) == 0),
-                 "Pruned 1-NN row batches must preserve 16-byte alignment of per-row buffers");
+    RAFT_EXPECTS(row_batch_size > 0, "Pruned 1-NN needs a positive row batch size");
+    constexpr auto row_norm_alignment = kAlignment / sizeof(float);
+    RAFT_EXPECTS(row_batch_size >= m || row_batch_size % row_norm_alignment == 0,
+                 "Pruned 1-NN row batches must keep the FP32 row norms 16-byte aligned");
     if (m == 0) { return; }
 
     const auto aligned_byte_size = [&](std::size_t bytes) {
