@@ -14,6 +14,33 @@ from cuvs.neighbors import all_neighbors, brute_force, ivf_pq, nn_descent
 from cuvs.tests.ann_utils import calc_recall
 
 
+def test_nn_descent_intermediate_degree_below_k():
+    n_rows, k = 256, 64
+    rng = np.random.default_rng(42)
+    x = rng.integers(-8, 9, size=(n_rows, 4)).astype(np.float32)
+    params = all_neighbors.AllNeighborsParams(
+        algo="nn_descent",
+        n_clusters=1,
+        overlap_factor=0,
+        metric="sqeuclidean",
+        nn_descent_params=nn_descent.IndexParams(
+            metric="sqeuclidean", graph_degree=k, intermediate_graph_degree=16
+        ),
+    )
+
+    indices, distances = all_neighbors.build(
+        device_ndarray(x),
+        k,
+        params,
+        distances=cupy.empty((n_rows, k), dtype=cupy.float32),
+    )
+    ids = cupy.asnumpy(indices)
+    assert ids.shape == (n_rows, k)
+    assert ((ids >= 0) & (ids < n_rows)).all()
+    expected = np.square(x[:, None] - x[ids]).sum(axis=-1)
+    np.testing.assert_array_equal(cupy.asnumpy(distances), expected)
+
+
 def make_cosine(
     n_samples=100,
     n_features=2,
