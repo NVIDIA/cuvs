@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cub/block/block_merge_sort.cuh>
+#include <cub/block/block_store.cuh>
 
 #include "macros.cuh"
 #include "priority_queue.cuh"
@@ -27,49 +28,93 @@ namespace cuvs::neighbors::vamana::detail {
  * @{
  */
 
-/* Combines edge and candidate lists, removes duplicates, and sorts by distance
- * Uses CUB primitives, so needs to be templated. Called with Macros for supported sizes above */
-template <typename accT, typename IdxT, int CANDS>
-__forceinline__ __device__ void sort_visited(
-  QueryCandidates<IdxT, accT>* query,
-  typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, (CANDS / raft::WarpSize)>::
-    TempStorage* sort_mem)
-{
-  const int ELTS   = CANDS / raft::WarpSize;
-  using BlockSortT = cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, ELTS>;
-  DistPair<IdxT, accT> tmp[ELTS];
-  for (int i = 0; i < ELTS; i++) {
-    tmp[i].idx  = query->ids[ELTS * threadIdx.x + i];
-    tmp[i].dist = query->dists[ELTS * threadIdx.x + i];
-  }
+/* Compact pair used inside SortPairsKernel to avoid DistPair's 16-byte alignment padding
+ * in registers and shared memory. */
+template <typename IdxT, typename accT>
+struct SortPair {
+  accT dist;
+  IdxT idx;
+};
 
-  __syncthreads();
-  BlockSortT(*sort_mem).Sort(tmp, CmpDist<IdxT, accT>());
-  __syncthreads();
-
-  for (int i = 0; i < ELTS; i++) {
-    query->ids[ELTS * threadIdx.x + i]   = tmp[i].idx;
-    query->dists[ELTS * threadIdx.x + i] = tmp[i].dist;
+template <typename IdxT, typename accT>
+struct CmpSortPair {
+  __device__ __forceinline__ bool operator()(const SortPair<IdxT, accT>& a,
+                                             const SortPair<IdxT, accT>& b) const
+  {
+    return a.dist < b.dist;
   }
-  __syncthreads();
-}
+};
 
 namespace {
 
-template <typename T, typename accT, typename IdxT = uint32_t>
-__global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
+template <typename accT, typename IdxT, int CANDS, int BLOCK_DIM>
+__global__ void SortPairsKernel(void* query_list_ptr, int num_queries)
 {
-  union ShmemLayout {
-    typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, 1>::TempStorage sort_mem;
-  };
-  extern __shared__ __align__(alignof(ShmemLayout)) char smem[];
+  static_assert(CANDS % BLOCK_DIM == 0, "CANDS must be a multiple of BLOCK_DIM");
+  constexpr int ELTS = CANDS / BLOCK_DIM;
+
+  using PairT           = SortPair<IdxT, accT>;
+  using BlockSortT      = cub::BlockMergeSort<PairT, BLOCK_DIM, ELTS>;
+  using BlockStoreIdT   = cub::BlockStore<IdxT, BLOCK_DIM, ELTS, cub::BLOCK_STORE_WARP_TRANSPOSE>;
+  using BlockStoreDistT = cub::BlockStore<accT, BLOCK_DIM, ELTS, cub::BLOCK_STORE_WARP_TRANSPOSE>;
+
+  __shared__ union {
+    typename BlockSortT::TempStorage sort;
+    typename BlockStoreIdT::TempStorage store_id;
+    typename BlockStoreDistT::TempStorage store_dist;
+  } smem;
 
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
 
   for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
+    QueryCandidates<IdxT, accT>* query = &query_list[i];
+    PairT tmp[ELTS];
+
+    // Input order does not affect the sorted output, so load striped for coalesced reads.
+#pragma unroll
+    for (int e = 0; e < ELTS; ++e) {
+      const int idx = e * BLOCK_DIM + threadIdx.x;
+      tmp[e].idx    = query->ids[idx];
+      tmp[e].dist   = query->dists[idx];
+    }
+
+    BlockSortT(smem.sort).Sort(tmp, CmpSortPair<IdxT, accT>());
     __syncthreads();
-    SEARCH_SELECT_SORT(topk);
+
+    IdxT out_ids[ELTS];
+    accT out_dists[ELTS];
+#pragma unroll
+    for (int e = 0; e < ELTS; ++e) {
+      out_ids[e]   = tmp[e].idx;
+      out_dists[e] = tmp[e].dist;
+    }
+
+    BlockStoreIdT(smem.store_id).Store(query->ids, out_ids);
+    __syncthreads();
+    BlockStoreDistT(smem.store_dist).Store(query->dists, out_dists);
+    __syncthreads();
+  }
+}
+
+template <typename accT, typename IdxT = uint32_t>
+inline void launch_sort_pairs(
+  void* query_list_ptr, int num_queries, int topk, int num_blocks, cudaStream_t stream)
+{
+  if (topk > 32 && topk <= 64) {
+    SortPairsKernel<accT, IdxT, 64, 32><<<num_blocks, 32, 0, stream>>>(query_list_ptr, num_queries);
+  } else if (topk > 64 && topk <= 128) {
+    SortPairsKernel<accT, IdxT, 128, 64><<<num_blocks, 64, 0, stream>>>(
+      query_list_ptr, num_queries);
+  } else if (topk > 128 && topk <= 256) {
+    SortPairsKernel<accT, IdxT, 256, 128><<<num_blocks, 128, 0, stream>>>(
+      query_list_ptr, num_queries);
+  } else if (topk > 256 && topk <= 512) {
+    SortPairsKernel<accT, IdxT, 512, 128><<<num_blocks, 128, 0, stream>>>(
+      query_list_ptr, num_queries);
+  } else if (topk > 512 && topk <= 1024) {
+    SortPairsKernel<accT, IdxT, 1024, 256><<<num_blocks, 256, 0, stream>>>(
+      query_list_ptr, num_queries);
   }
 }
 
