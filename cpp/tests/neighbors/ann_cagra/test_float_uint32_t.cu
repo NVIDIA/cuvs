@@ -15,8 +15,8 @@
 namespace cuvs::neighbors::cagra {
 
 typedef AnnCagraTest<float, float, std::uint32_t> AnnCagraTestF_U32;
-TEST_P(AnnCagraTestF_U32, AnnCagra_U32) { this->testCagra<uint32_t>(); }
-TEST_P(AnnCagraTestF_U32, AnnCagra_I64) { this->testCagra<int64_t>(); }
+// Builds and serializes each index once, then checks searches into uint32 and int64 outputs.
+TEST_P(AnnCagraTestF_U32, AnnCagra_U32_I64) { this->testCagra<uint32_t, int64_t>(); }
 
 typedef AnnCagraAddNodesTest<float, float, std::uint32_t> AnnCagraAddNodesTestF_U32;
 TEST_P(AnnCagraAddNodesTestF_U32, AnnCagraAddNodes) { this->testCagra(); }
@@ -25,8 +25,11 @@ typedef AnnCagraFilterTest<float, float, std::uint32_t> AnnCagraFilterTestF_U32;
 TEST_P(AnnCagraFilterTestF_U32, AnnCagra) { this->testCagra(); }
 
 typedef AnnCagraIndexMergeTest<float, float, std::uint32_t> AnnCagraIndexMergeTestF_U32;
-TEST_P(AnnCagraIndexMergeTestF_U32, AnnCagraIndexMerge_U32) { this->testCagra<uint32_t>(); }
-TEST_P(AnnCagraIndexMergeTestF_U32, AnnCagraIndexMerge_I64) { this->testCagra<int64_t>(); }
+// Builds and merges each pair of indices once, then checks searches into uint32 and int64 outputs.
+TEST_P(AnnCagraIndexMergeTestF_U32, AnnCagraIndexMerge_U32_I64)
+{
+  this->testCagra<uint32_t, int64_t>();
+}
 
 typedef AnnCagraIndexFilteredMergeTest<float, float, std::uint32_t>
   AnnCagraIndexFilteredMergeTestF_U32;
@@ -35,7 +38,7 @@ TEST_P(AnnCagraIndexFilteredMergeTestF_U32, AnnCagraIndexFilteredMerge_U32)
   this->testCagra<uint32_t>();
 }
 
-INSTANTIATE_TEST_CASE_P(AnnCagraTest, AnnCagraTestF_U32, ::testing::ValuesIn(inputs));
+INSTANTIATE_TEST_CASE_P(AnnCagraTest, AnnCagraTestF_U32, ::testing::ValuesIn(inputs_cagra_test));
 INSTANTIATE_TEST_CASE_P(AnnCagraAddNodesTest,
                         AnnCagraAddNodesTestF_U32,
                         ::testing::ValuesIn(inputs_addnode));
@@ -44,7 +47,7 @@ INSTANTIATE_TEST_CASE_P(AnnCagraFilterTest,
                         ::testing::ValuesIn(inputs_filtering));
 INSTANTIATE_TEST_CASE_P(AnnCagraIndexMergeTest,
                         AnnCagraIndexMergeTestF_U32,
-                        ::testing::ValuesIn(inputs));
+                        ::testing::ValuesIn(inputs_index_merge));
 
 INSTANTIATE_TEST_CASE_P(AnnCagraIndexFilteredMergeTest,
                         AnnCagraIndexFilteredMergeTestF_U32,
