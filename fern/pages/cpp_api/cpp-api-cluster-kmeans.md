@@ -73,6 +73,7 @@ struct params : base_params {
   int64_t device_buffer_samples;
   bool use_ann_for_assignment;
   std::optional<ann_assignment_params> ann_params;
+  bool auto_pad_features;
 };
 ```
 
@@ -94,6 +95,7 @@ struct params : base_params {
 | `device_buffer_samples` | `int64_t` | Number of samples to process per GPU batch when fitting with host data. When set to 0, defaults to n_samples (process all at once). Only used by the batched (host-data) code path and ignored by device-data overloads.<br /><br />Default: 0. For a single host input matrix, this creates one full-dataset input buffer on the GPU, even when an auxiliary stream is configured. To stream that matrix in smaller batches, set a positive value less than n_samples.<br /><br />Inputs spanning multiple batches are double-buffered when the handle has an auxiliary stream, and use one buffer otherwise. No auxiliary stream pool is configured by<br />default, so transfers and compute are serialized. Configure a pool with at least one auxiliary stream to enable transfer/compute overlap. Budget about `device_buffer_samples * n_features * sizeof(value_type)` bytes per input buffer, plus algorithm workspaces. Sample weights require the same number of additional buffers with `device_buffer_samples * sizeof(value_type)` bytes each. In these estimates, substitute n_samples for device_buffer_samples when it is 0.<br /><br />In multi-GPU mode this is a per-rank batch size: each rank processes up to this many local samples per batch, clamped to that rank's local sample count. This is ignored by device-data overloads. |
 | `use_ann_for_assignment` | `bool` | Use approximate nearest neighbor search (a CAGRA index built over the centroids) instead of brute force for the nearest-centroid assignment (E-step) of `fit` and `predict`.<br /><br />ANN assignment only pays off when `n_clusters` is very large: for small `n_clusters` it is slower than brute force. There is no automatic threshold, so benchmark on your own data and hardware.<br /><br />In `fit` the ANN index is rebuilt over the current centroids on EVERY Lloyd iteration (the centroids move each iteration, so the index is never reused), and each point is assigned its approximate nearest centroid (top-1) from that fresh index. The CAGRA build and search settings come from `ann_params` (defaults, see `ann_assignment_params`, are used when it is `std::nullopt`); a larger `itopk_size` is more accurate and slower.<br /><br />Only `float` data is supported; other data types log a warning and use brute force (Lloyd's k-means itself already requires the L2Expanded or L2SqrtExpanded metric). When `n_features` is not a multiple of 4 (CAGRA row alignment), the centroids are copied into a zero-padded buffer for each index build. Ignored by the multi-GPU `fit`. The reported inertia of `fit` is always computed exactly.<br /><br />Default: false. |
 | `ann_params` | [`std::optional<ann_assignment_params>`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-ann-assignment-params) | CAGRA settings (index build and search parameters) for the ANN assignment. Only used when `use_ann_for_assignment` is true. When `std::nullopt`, a default-constructed `ann_assignment_params` is used (NN-descent graph build, `itopk_size = 32`).<br /><br />Held in a `std::optional`: the CAGRA params contain nested variants that are not worth constructing unless the feature is used. |
+| `auto_pad_features` | `bool` | Allow padding `n_features` with zero columns to the next 16-byte row (a multiple of 4 for `float`, 8 for `half`) when that is expected to make the nearest-centroid assignment faster.<br /><br />Applies to `fit`, `predict` and `fit_predict` with `float` or `half` data in device memory. Host-data (batched) `fit` and `double` data are never padded. The padded copy of X is temporary, so this costs GPU memory and a copy per call.<br /><br />Default: true (prefer performance). Set to `false` to never allocate the padded copy and save GPU memory. |
 
 <a id="cluster-kmeans-balanced-donor-selection"></a>
 ### cluster::kmeans::balanced_donor_selection
@@ -118,6 +120,70 @@ enum class balanced_donor_selection {
 
 <a id="cluster-kmeans-fit"></a>
 ### cluster::kmeans::fit
+
+Fit single-GPU KMeans to native FP16 device input.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const half, int> X,
+std::optional<raft::device_vector_view<const float, int>> sample_weight,
+raft::device_matrix_view<float, int> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int> n_iter);
+```
+
+Centroids, sample weights, centroid accumulation, norms and inertia are FP32. Assignment uses AUTO with a reusable FP16 centroid shadow, refreshed after each centroid update. If native FP16 assignment is unavailable, bounded input chunks use the existing FP32 AUTO path. Final inertia uses the authoritative FP32 centroids. Array and Random initialization do not promote the full dataset; KMeans++ uses an initialization-only FP32 copy. ANN assignment and multi-GPU handles are unsupported.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const half, int>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int>>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
+Native FP16 single-GPU fit with int64 extents and FP32 centroid arithmetic.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const half, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<float, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
+```
+
+raft::device_matrix_view&lt;const half, int&gt;, std::optional&lt;raft::device_vector_view&lt;const float, int&gt;&gt;, raft::device_matrix_view&lt;float, int&gt;, raft::host_scalar_view&lt;float&gt;, raft::host_scalar_view&lt;int&gt;)
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const half, int64_t>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int64_t>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
 
 Find clusters with k-means algorithm using batched processing of host data.
 
@@ -583,6 +649,70 @@ raft::host_scalar_view<double> inertia);
 Predict the closest cluster each sample in X belongs to.
 
 ```cpp
+void predict(raft::resources const& handle,
+const kmeans::params& params,
+raft::device_matrix_view<const half, int> X,
+std::optional<raft::device_vector_view<const float, int>> sample_weight,
+raft::device_matrix_view<const float, int> centroids,
+raft::device_vector_view<int, int> labels,
+bool normalize_weight,
+raft::host_scalar_view<float> inertia);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | The raft handle. |
+| `params` | in | [`const kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) | Parameters for KMeans model. |
+| `X` | in | `raft::device_matrix_view<const half, int>` | New FP16 data to predict. [dim = n_samples x n_features] |
+| `sample_weight` | in | `std::optional<raft::device_vector_view<const float, int>>` | Optional FP32 weights for each observation in X. [len = n_samples] |
+| `centroids` | in | `raft::device_matrix_view<const float, int>` | FP32 cluster centroids. The data must be in row-major format. [dim = n_clusters x n_features] |
+| `labels` | out | `raft::device_vector_view<int, int>` | Index of the cluster each sample in X belongs to. [len = n_samples] |
+| `normalize_weight` | in | `bool` | True if the weights should be normalized |
+| `inertia` | out | `raft::host_scalar_view<float>` | Sum of squared distances of samples to their closest cluster center. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::predict`
+
+Predict the closest cluster each sample in X belongs to.
+
+```cpp
+void predict(raft::resources const& handle,
+const kmeans::params& params,
+raft::device_matrix_view<const half, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<const float, int64_t> centroids,
+raft::device_vector_view<int, int64_t> labels,
+bool normalize_weight,
+raft::host_scalar_view<float> inertia);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | The raft handle. |
+| `params` | in | [`const kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) | Parameters for KMeans model. |
+| `X` | in | `raft::device_matrix_view<const half, int64_t>` | New FP16 data to predict. [dim = n_samples x n_features] |
+| `sample_weight` | in | `std::optional<raft::device_vector_view<const float, int64_t>>` | Optional FP32 weights for each observation in X. [len = n_samples] |
+| `centroids` | in | `raft::device_matrix_view<const float, int64_t>` | FP32 cluster centroids. The data must be in row-major format. [dim = n_clusters x n_features] |
+| `labels` | out | `raft::device_vector_view<int, int64_t>` | Index of the cluster each sample in X belongs to. Cluster ids fit `int`, since `params.n_clusters` is an `int`. [len = n_samples] |
+| `normalize_weight` | in | `bool` | True if the weights should be normalized |
+| `inertia` | out | `raft::host_scalar_view<float>` | Sum of squared distances of samples to their closest cluster center. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::predict`
+
+Predict the closest cluster each sample in X belongs to.
+
+```cpp
 void predict(const raft::resources& handle,
 cuvs::cluster::kmeans::balanced_params const& params,
 raft::device_matrix_view<const int8_t, int64_t> X,
@@ -1036,6 +1166,33 @@ Compute (optionally weighted) cluster cost
 ```cpp
 void cluster_cost(
 const raft::resources& handle,
+raft::device_matrix_view<const half, int> X,
+raft::device_matrix_view<const float, int> centroids,
+raft::host_scalar_view<float> cost,
+std::optional<raft::device_vector_view<const float, int>> sample_weight = std::nullopt);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `const raft::resources&` | The raft handle |
+| `X` | in | `raft::device_matrix_view<const half, int>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
+| `centroids` | in | `raft::device_matrix_view<const float, int>` | FP32 cluster centroids. The data must be in row-major format. [dim = n_clusters x n_features] |
+| `cost` | out | `raft::host_scalar_view<float>` | Resulting cluster cost |
+| `sample_weight` | in | `std::optional<raft::device_vector_view<const float, int>>` | Optional per-sample FP32 weights. [len = n_samples]<br />Default: `std::nullopt`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::cluster_cost`
+
+Compute (optionally weighted) cluster cost
+
+```cpp
+void cluster_cost(
+const raft::resources& handle,
 raft::device_matrix_view<const float, int64_t> X,
 raft::device_matrix_view<const float, int64_t> centroids,
 raft::host_scalar_view<float> cost,
@@ -1078,6 +1235,33 @@ std::optional<raft::device_vector_view<const double, int64_t>> sample_weight = s
 | `centroids` | in | `raft::device_matrix_view<const double, int64_t>` | Cluster centroids. The data must be in row-major format. [dim = n_clusters x n_features] |
 | `cost` | out | `raft::host_scalar_view<double>` | Resulting cluster cost |
 | `sample_weight` | in | `std::optional<raft::device_vector_view<const double, int64_t>>` | Optional per-sample weights. [len = n_samples]<br />Default: `std::nullopt`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::cluster_cost`
+
+Compute (optionally weighted) cluster cost
+
+```cpp
+void cluster_cost(
+const raft::resources& handle,
+raft::device_matrix_view<const half, int64_t> X,
+raft::device_matrix_view<const float, int64_t> centroids,
+raft::host_scalar_view<float> cost,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight = std::nullopt);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `const raft::resources&` | The raft handle |
+| `X` | in | `raft::device_matrix_view<const half, int64_t>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
+| `centroids` | in | `raft::device_matrix_view<const float, int64_t>` | FP32 cluster centroids. The data must be in row-major format. [dim = n_clusters x n_features] |
+| `cost` | out | `raft::host_scalar_view<float>` | Resulting cluster cost |
+| `sample_weight` | in | `std::optional<raft::device_vector_view<const float, int64_t>>` | Optional per-sample FP32 weights. [len = n_samples]<br />Default: `std::nullopt`. |
 
 **Returns**
 

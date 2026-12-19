@@ -126,6 +126,16 @@ struct cuvsKMeansParams {
    * or n_samples for device data.
    */
   int64_t init_size;
+
+  /**
+   * Allow padding n_features with zero columns to the next 16-byte row (a multiple of 4 for
+   * float32, 8 for float16) when that is expected to make the nearest-centroid assignment faster.
+   * Applies to device data and standard k-means only;
+   * The padding allocates a temporary zero-padded copy of X. Set to false to never allocate it,
+   * saving memory.
+   * Default: true (prefer performance).
+   */
+  bool auto_pad_features;
 };
 
 typedef struct cuvsKMeansParams* cuvsKMeansParams_t;
@@ -176,6 +186,9 @@ typedef enum { CUVS_KMEANS_TYPE_KMEANS = 0, CUVS_KMEANS_TYPE_KMEANS_BALANCED = 1
  *   compute are serialized. Pinned host memory (for example, from
  *   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered
  *   mmap-backed input degrades throughput rapidly.
+ *
+ *   Currently supported X dtypes are float32, float64 and float16. float16 is
+ *   supported only for device memory so far.
  *
  *   A memory pool is optional but recommended, especially for repeated fits:
  * @code{.c}

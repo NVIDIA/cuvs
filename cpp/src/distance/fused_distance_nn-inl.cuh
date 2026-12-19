@@ -9,6 +9,7 @@
 #pragma once
 
 #include "detail/fused_distance_nn.cuh"
+#include "detail/refine_distance.cuh"
 #include "detail/top_1_nn_cagra.cuh"
 #include "fused_distance_nn_helpers.cuh"
 #include "top_1_nn.cuh"
@@ -628,80 +629,6 @@ void top_1_nn_unfused(raft::resources const& handle,
   } else {
     RAFT_FAIL("Unfused top_1_nn requires matching norm types and native KVP or scalar output");
   }
-}
-
-template <typename IdxT>
-__device__ inline IdxT nearest_index(IdxT v)
-{
-  return v;
-}
-template <typename IdxT, typename DistT>
-__device__ inline IdxT nearest_index(const raft::KeyValuePair<IdxT, DistT>& v)
-{
-  return v.key;
-}
-
-template <typename DistT>
-__device__ inline void store_distance(DistT& out, DistT d)
-{
-  out = d;
-}
-template <typename IdxT, typename DistT>
-__device__ inline void store_distance(raft::KeyValuePair<IdxT, DistT>& out, DistT d)
-{
-  out.value = d;
-}
-
-/**
- * Compute L2-distance between each row of x and its nearest neighbor in y in fp32
- */
-template <typename IdxT, typename NearestT, typename OutT>
-RAFT_KERNEL refine_distance_kernel(const float* x,
-                                   const float* y,
-                                   const NearestT* nearest,
-                                   OutT* distance,
-                                   IdxT m,
-                                   IdxT k,
-                                   bool sqrt)
-{
-  const auto row =
-    static_cast<int64_t>(blockIdx.x) * (blockDim.x / raft::WarpSize) + threadIdx.x / raft::WarpSize;
-  if (row >= static_cast<int64_t>(m)) { return; }
-  const int lane  = raft::laneId();
-  const float* xr = x + row * k;
-  const float* yr = y + static_cast<int64_t>(nearest_index(nearest[row])) * k;
-  float acc       = 0;
-  for (int64_t j = lane; j < k; j += raft::WarpSize) {
-    const float diff = xr[j] - yr[j];
-    acc              = fmaf(diff, diff, acc);
-  }
-  acc = raft::warpReduce(acc);
-  if (lane == 0) { store_distance(distance[row], sqrt ? sqrtf(acc) : acc); }
-}
-
-template <typename IdxT, typename NearestT, typename OutT>
-void refine_distance(raft::resources const& handle,
-                     const float* x,
-                     const float* y,
-                     const NearestT* nearest,
-                     OutT* distance,
-                     IdxT m,
-                     IdxT k,
-                     bool sqrt)
-{
-  constexpr int kRowsPerBlock = 8;  // one warp per row
-  const auto blocks           = static_cast<unsigned>(raft::ceildiv<int64_t>(m, kRowsPerBlock));
-  raft::launch_kernel(handle,
-                      blocks,
-                      raft::WarpSize * kRowsPerBlock,
-                      refine_distance_kernel<IdxT, NearestT, OutT>,
-                      x,
-                      y,
-                      nearest,
-                      distance,
-                      m,
-                      k,
-                      sqrt);
 }
 
 /**
