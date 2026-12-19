@@ -557,6 +557,48 @@ class TestElasticWithExtraInstalled:
         assert config.indexes[0].build_param["type"] == "int8_hnsw"
         assert config.backend_config["type"] == "int8_hnsw"
 
+    def test_custom_configuration(self, tmp_path):
+        """A custom configuration is given for elastic_hnsw."""
+        algo = "elastic_hnsw"
+        (tmp_path / "configs").mkdir()
+        user_conf = tmp_path / "configs" / f"custom_{algo}.yaml"
+        user_conf.write_text(
+            f"""\
+            name: {algo}
+            groups:
+                base:
+                    build:
+                        m: [67]
+                    search:
+                        num_candidates: [67]
+                extra:
+                    search:
+                        num_candidates: [50]
+            """
+        )
+        loader_cls = get_config_loader("elastic")
+        loader = loader_cls()
+
+        _, configs = loader.load(
+            dataset="glove-50-angular",
+            dataset_path=str(tmp_path),
+            algorithms=algo,
+            groups="base,test,extra",
+            algorithm_configuration=str(user_conf),
+        )
+
+        names = [index.name for config in configs for index in config.indexes]
+
+        base_group_name = [n for n in names if n.startswith(f"{algo}_m")]
+        assert len(base_group_name) == 1
+        assert "m67" in base_group_name[0]
+
+        test_group_name = (n for n in names if n.startswith(f"{algo}_test"))
+        assert any(test_group_name)
+
+        extra_group_name = (n for n in names if n.startswith(f"{algo}_extra"))
+        assert any(extra_group_name)
+
     def test_elastic_dry_run_build(self):
         """ElasticsearchBackend.build(dry_run=True) returns a synthetic result."""
         cls = get_backend_class("elastic")

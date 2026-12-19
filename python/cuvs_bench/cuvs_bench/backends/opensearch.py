@@ -87,7 +87,7 @@ class OpenSearchConfigLoader(ConfigLoader):
             else None
         )
 
-        result = []
+        merged_groups = {}
 
         for algo_file in algo_files:
             algo_yaml = self.load_yaml_file(algo_file)
@@ -102,7 +102,11 @@ class OpenSearchConfigLoader(ConfigLoader):
                 }
 
             for group_name, group_conf in groups.items():
-                result.append((algo_name, group_name, group_conf, {}))
+                merged_groups[(algo_name, group_name)] = group_conf
+
+        result = []
+        for (algo_name, group_name), group_conf in merged_groups.items():
+            result.append((algo_name, group_name, group_conf, {}))
 
         return result
 

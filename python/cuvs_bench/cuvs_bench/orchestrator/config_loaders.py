@@ -674,12 +674,14 @@ class CppGBenchConfigLoader(ConfigLoader):
                 groups = {
                     k: v for k, v in groups.items() if k in allowed_groups
                 }
-            algos_conf[algo["name"]] = {
-                "groups": groups,
-                "constraints": algo.get("constraints", {}),
-            }
+
+            algo_conf = algos_conf.setdefault(
+                algo["name"], {"groups": {}, "constraints": {}}
+            )
+            algo_conf["groups"].update(groups)
+            algo_conf["constraints"].update(algo.get("constraints") or {})
             if allowed_algo_groups and algo["name"] in allowed_algo_groups[0]:
-                algos_conf[algo["name"]]["groups"].update(
+                algo_conf["groups"].update(
                     {
                         group: algo["groups"][group]
                         for group in allowed_algo_groups[1]
