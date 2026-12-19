@@ -1353,6 +1353,8 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         cagra::index_params index_params;
         index_params.metric = ps.metric;  // Note: currently ony the cagra::index_params metric is
                                           // not used for knn_graph building.
+        index_params.graph_degree              = ps.graph_degree;
+        index_params.intermediate_graph_degree = ps.graph_degree * 2;
 
         switch (ps.build_algo) {
           case graph_build_algo::IVF_PQ:
@@ -1456,7 +1458,10 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         raft::resource::sync_stream(handle_);
       }
 
+      // Heuristic recall threshold update
       double min_recall = ps.min_recall;
+      if (ps.graph_degree < 50) { min_recall *= 0.94; }
+      if (ps.graph_degree < 40) { min_recall *= 0.94; }
       EXPECT_TRUE(eval_neighbours(indices_naive,
                                   indices_Cagra,
                                   distances_naive,
