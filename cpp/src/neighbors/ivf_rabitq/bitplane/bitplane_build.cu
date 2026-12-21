@@ -1,0 +1,158 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "build.cuh"
+#include "codes.cuh"
+#include "serialize.cuh"
+
+#include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+
+namespace cuvs::neighbors::ivf_rabitq {
+
+#define CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(T)                                                  \
+  auto build(raft::resources const& res,                                                        \
+             const bitplane_index_params& params,                                               \
+             raft::device_matrix_view<const T, int64_t, raft::row_major> dataset)               \
+    -> bitplane_index<T, int64_t>                                                               \
+  {                                                                                             \
+    return detail::bitplane::build<T>(                                                          \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), false);         \
+  }                                                                                             \
+  auto build(raft::resources const& res,                                                        \
+             const bitplane_index_params& params,                                               \
+             raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)                 \
+    -> bitplane_index<T, int64_t>                                                               \
+  {                                                                                             \
+    return detail::bitplane::build<T>(                                                          \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), true);          \
+  }                                                                                             \
+  void serialize(raft::resources const& res,                                                    \
+                 const std::string& filename,                                                   \
+                 const bitplane_index<T, int64_t>& index)                                       \
+  {                                                                                             \
+    detail::bitplane::serialize<T>(res, filename, index);                                       \
+  }                                                                                             \
+  void serialize(                                                                               \
+    raft::resources const& res, std::ostream& os, const bitplane_index<T, int64_t>& index)      \
+  {                                                                                             \
+    detail::bitplane::serialize<T>(res, os, index);                                             \
+  }                                                                                             \
+  void deserialize(                                                                             \
+    raft::resources const& res, const std::string& filename, bitplane_index<T, int64_t>* index) \
+  {                                                                                             \
+    cuvs::util::kvikio_file_reader reader(filename);                                            \
+    *index = detail::bitplane::deserialize_impl<T>(res, reader);                                \
+  }                                                                                             \
+  void deserialize(                                                                             \
+    raft::resources const& res, std::istream& is, bitplane_index<T, int64_t>* index)            \
+  {                                                                                             \
+    *index = detail::bitplane::deserialize_impl<T>(res, is);                                    \
+  }
+
+CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(float)
+CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(half)
+#undef CUVS_INST_IVF_RABITQ_BITPLANE_BUILD
+
+namespace helpers::bitplane_codepacker {
+
+namespace {
+auto packed_bytes(int64_t n_rows, int64_t padded_dim, const std::vector<uint32_t>& level_bits)
+  -> int64_t
+{
+  int64_t total = 0;
+  for (auto b : level_bits) {
+    total += n_rows * padded_dim * b / 8;
+  }
+  return total;
+}
+}  // namespace
+
+void pack(raft::resources const& res,
+          raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> codes,
+          const std::vector<uint32_t>& level_bits,
+          raft::device_vector_view<uint8_t, int64_t> levels)
+{
+  const auto layout = detail::bitplane::make_level_layout(level_bits);
+  RAFT_EXPECTS(codes.extent(1) % 32 == 0,
+               "bitplane_codepacker::pack: padded_dim must be a multiple of 32");
+  RAFT_EXPECTS(reinterpret_cast<uintptr_t>(codes.data_handle()) % 4 == 0 &&
+                 reinterpret_cast<uintptr_t>(levels.data_handle()) % 4 == 0,
+               "bitplane_codepacker::pack: codes and levels must be 4-byte aligned");
+  RAFT_EXPECTS(levels.extent(0) == packed_bytes(codes.extent(0), codes.extent(1), level_bits),
+               "bitplane_codepacker::pack: levels must hold n_rows * padded_dim * "
+               "sum(level_bits) / 8 bytes");
+  const auto n  = codes.extent(0);
+  const auto pd = static_cast<uint32_t>(codes.extent(1));
+  detail::bitplane::pack_levels(
+    res,
+    codes.data_handle(),
+    n,
+    pd,
+    layout,
+    nullptr,
+    detail::bitplane::concatenated_levels(levels.data_handle(), n, pd, layout));
+}
+
+void unpack(raft::resources const& res,
+            raft::device_vector_view<const uint8_t, int64_t> levels,
+            const std::vector<uint32_t>& level_bits,
+            uint32_t n_levels,
+            raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes)
+{
+  const auto layout = detail::bitplane::make_level_layout(level_bits);
+  RAFT_EXPECTS(n_levels >= 1 && n_levels <= level_bits.size(),
+               "bitplane_codepacker::unpack: n_levels must be in [1, level_bits.size()]");
+  RAFT_EXPECTS(codes.extent(1) % 32 == 0,
+               "bitplane_codepacker::unpack: padded_dim must be a multiple of 32");
+  RAFT_EXPECTS(reinterpret_cast<uintptr_t>(codes.data_handle()) % 4 == 0 &&
+                 reinterpret_cast<uintptr_t>(levels.data_handle()) % 4 == 0,
+               "bitplane_codepacker::unpack: codes and levels must be 4-byte aligned");
+  RAFT_EXPECTS(levels.extent(0) == packed_bytes(codes.extent(0), codes.extent(1), level_bits),
+               "bitplane_codepacker::unpack: levels must hold n_rows * padded_dim * "
+               "sum(level_bits) / 8 bytes");
+  const auto n  = codes.extent(0);
+  const auto pd = static_cast<uint32_t>(codes.extent(1));
+  detail::bitplane::unpack_levels(
+    res,
+    detail::bitplane::concatenated_levels(levels.data_handle(), n, pd, layout),
+    n,
+    pd,
+    layout,
+    static_cast<int>(n_levels),
+    codes.data_handle());
+}
+
+}  // namespace helpers::bitplane_codepacker
+
+auto bitplane_memory(int64_t n_rows,
+                     uint32_t dim,
+                     const bitplane_index_params& params,
+                     size_t row_size) -> bitplane_memory_estimate
+{
+  const auto level_bits =
+    detail::bitplane::resolve_level_bits(params.bits_per_dim, params.level_bits);
+  const uint64_t n  = static_cast<uint64_t>(n_rows);
+  const uint64_t pd = raft::round_up_safe<uint32_t>(dim, detail::bitplane::kChunkDim);
+  const uint32_t device_levels =
+    params.device_levels == 0 ? static_cast<uint32_t>(level_bits.size()) : params.device_levels;
+  bitplane_memory_estimate est;
+  for (size_t k = 0; k < level_bits.size(); k++) {
+    bitplane_memory_estimate::level l;
+    l.bits         = level_bits[k];
+    l.code_bytes   = n * pd * level_bits[k] / 8;
+    l.factor_bytes = n * ((k == 0 && params.level0_factors == factor_dtype::float16) ? 8 : 16);
+    l.on_device    = k < device_levels;
+    (l.on_device ? est.device_bytes : est.host_bytes) += l.code_bytes + l.factor_bytes;
+    est.levels.push_back(l);
+  }
+  const uint64_t nl = params.n_lists;
+  // ids, lists (offsets, sizes, residual norms), centroids (plain and rotated, norms), rotation
+  est.device_bytes += n * 8 + nl * (8 + 4 + 4) + 8 + nl * (dim + pd + 1) * 4 +
+                      (params.rotation == rotation_kind::haar ? pd * pd * 4 : pd);
+  if (params.level0_factors == factor_dtype::float16) { est.device_bytes += nl * 16; }
+  est.row_bytes = n * dim * row_size;
+  return est;
+}
+}  // namespace cuvs::neighbors::ivf_rabitq

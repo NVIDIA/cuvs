@@ -418,6 +418,8 @@ navigation:
             path: "./pages/cpp_api/cpp-api-neighbors-ivf-pq.md"
           - page: "Neighbors IVF RaBitQ"
             path: "./pages/cpp_api/cpp-api-neighbors-ivf-rabitq.md"
+          - page: "Neighbors IVF RaBitQ Bitplane"
+            path: "./pages/cpp_api/cpp-api-neighbors-ivf-rabitq-bitplane.md"
           - page: "Neighbors IVF SQ"
             path: "./pages/cpp_api/cpp-api-neighbors-ivf-sq.md"
           - page: "Neighbors NN Descent"
