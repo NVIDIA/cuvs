@@ -24,7 +24,9 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <numeric>
+#include <type_traits>
 #include <typeinfo>
 
 namespace cuvs::neighbors::ivf_flat {
@@ -172,9 +174,9 @@ TEST(RangeIvfFlatSpecial, UnsupportedMetrics)
 }
 
 /**
- * The caller-owned search with probe margins, captured in a CUDA graph and replayed, at a small
- * batch and at a batch of more than 1,024 queries (where nothing may synchronize with the host
- * either).
+ * The caller-owned search, with its probe margins computed from a calibration in the same call,
+ * captured in a CUDA graph and replayed, at a small batch and at a batch of more than 1,024 queries
+ * (where nothing may synchronize with the host either).
  */
 TEST(RangeIvfFlatSpecial, CudaGraphCapture)
 {
@@ -199,11 +201,12 @@ TEST(RangeIvfFlatSpecial, CudaGraphCapture)
     ip.n_lists = 32;
     ip.metric  = DistanceType::InnerProduct;
     auto idx   = build(res, ip, raft::make_const_mdspan(data.view()));
-    std::vector<float> radii_h(nq, 0.3f), margins_h(nq, 0.2f);
+    const auto cal =
+      cuvs::neighbors::make_uniform_range_calibration(DistanceType::InnerProduct, 0.2f);
+    std::vector<float> radii_h(nq, 0.3f);
     auto radii   = raft::make_device_vector<float, int64_t>(res, nq);
     auto margins = raft::make_device_vector<float, int64_t>(res, nq);
     raft::update_device(radii.data_handle(), radii_h.data(), nq, stream);
-    raft::update_device(margins.data_handle(), margins_h.data(), nq, stream);
     auto offs = raft::make_device_vector<int64_t, int64_t>(res, nq + 1);
     auto inds = raft::make_device_vector<int64_t, int64_t>(res, cap);
     auto dsts = raft::make_device_vector<float, int64_t>(res, cap);
@@ -211,6 +214,8 @@ TEST(RangeIvfFlatSpecial, CudaGraphCapture)
     auto st   = raft::make_device_vector<range_status, int64_t>(res, nq);
     auto call = [&]() {
       RAFT_CUDA_TRY(cudaMemsetAsync(nn.data_handle(), 0, sizeof(int64_t), stream.get()));
+      cuvs::neighbors::compute_probe_margins(
+        res, cal, raft::make_const_mdspan(radii.view()), margins.view());
       range_search(res,
                    range_search_params{},
                    idx,
@@ -681,10 +686,135 @@ TEST(RangeIvfFlatSpecial, PlannerBatches)
 }
 
 /**
+ * The cap rule: with per-list spreads, the search returns exactly the in-range pairs of the lists
+ * the planner probes (the cap-rule gap), for a large batch (tiled planner) and a small one (the
+ * fused small-batch planner).
+ */
+TEST(RangeIvfFlatSpecial, CapRuleSearchMatchesProbedLists)
+{
+  namespace rd = cuvs::neighbors::detail::range;
+  for (auto metric : {DistanceType::InnerProduct, DistanceType::L2Expanded}) {
+    for (int64_t nq : {int64_t(40), int64_t(9)}) {
+      raft::resources res;
+      auto stream     = raft::resource::get_cuda_stream(res);
+      const int64_t n = 4000, dim = 32;
+      const bool ip = metric == DistanceType::InnerProduct;
+      auto data     = make_values<float>(n, dim, ip, 51);
+      auto queries  = make_queries<float>(data, n, dim, nq, ip, 52);
+      auto idx      = build_host(res, data, dim, metric, 32);
+      auto dd       = raft::make_device_matrix<float, int64_t>(res, n, dim);
+      auto qd       = raft::make_device_matrix<float, int64_t>(res, nq, dim);
+      raft::update_device(dd.data_handle(), data.data(), data.size(), stream);
+      raft::update_device(qd.data_handle(), queries.data(), queries.size(), stream);
+      std::vector<double> bounds;
+      auto dist = rt::brute_force_distances(
+        res, dd.data_handle(), n, qd.data_handle(), nq, dim, metric, &bounds);
+      auto radii       = rt::kth_radii(dist, n, nq, metric, 30);
+      const int64_t nl = idx.n_lists();
+      std::mt19937_64 rng(7);
+      std::vector<float> margins(nq), spreads(nl);
+      for (auto& m : margins) {
+        m = std::uniform_real_distribution<float>(0.f, 2.f)(rng);
+      }
+      for (auto& v : spreads) {
+        v = std::uniform_real_distribution<float>(ip ? 0.05f : 0.5f, ip ? 0.8f : 4.f)(rng);
+      }
+      auto rd_ = raft::make_device_vector<float, int64_t>(res, nq);
+      auto md  = raft::make_device_vector<float, int64_t>(res, nq);
+      auto sd  = raft::make_device_vector<float, int64_t>(res, nl);
+      raft::update_device(rd_.data_handle(), radii.data(), nq, stream);
+      raft::update_device(md.data_handle(), margins.data(), nq, stream);
+      raft::update_device(sd.data_handle(), spreads.data(), nl, stream);
+      rmm::device_uvector<float> cn(nl, stream);
+      auto centers =
+        raft::make_device_matrix_view<const float, int64_t>(idx.centers().data_handle(), nl, dim);
+      rd::compute_row_norms(
+        res, centers, raft::make_device_vector_view<float, int64_t>(cn.data(), nl));
+      rd::probe_plan plan(res,
+                          nq,
+                          nl,
+                          idx.size(),
+                          rd::probe_plan_params{},
+                          raft::resource::get_workspace_resource_ref(res));
+      rd::make_probe_plan(
+        res,
+        metric,
+        raft::make_const_mdspan(qd.view()),
+        centers,
+        raft::make_device_vector_view<const float, int64_t>(cn.data(), nl),
+        raft::make_device_vector_view<const uint32_t, int64_t>(idx.list_sizes().data_handle(), nl),
+        raft::make_const_mdspan(rd_.view()),
+        std::make_optional(raft::make_const_mdspan(md.view())),
+        plan,
+        sd.data_handle());
+      const int64_t words = (nl + 31) / 32;
+      std::vector<uint32_t> mask(nq * words);
+      raft::update_host(mask.data(), plan.probe_mask.data(), mask.size(), stream);
+      std::vector<uint32_t> sizes(nl);
+      raft::update_host(sizes.data(), idx.list_sizes().data_handle(), nl, stream);
+      std::vector<int64_t*> ptrs(nl);
+      raft::update_host(
+        ptrs.data(), const_cast<int64_t**>(idx.inds_ptrs().data_handle()), nl, stream);
+      raft::resource::sync_stream(res);
+      std::vector<int32_t> list_of(n, -1);
+      for (int64_t l = 0; l < nl; l++) {
+        std::vector<int64_t> li(sizes[l]);
+        raft::update_host(li.data(), ptrs[l], sizes[l], stream);
+        raft::resource::sync_stream(res);
+        for (auto x : li) {
+          list_of[x] = int32_t(l);
+        }
+      }
+      auto restricted = dist;
+      int64_t skipped = 0, kept = 0;
+      for (int64_t q = 0; q < nq; q++) {
+        for (int64_t x = 0; x < n; x++) {
+          const int32_t l = list_of[x];
+          if (((mask[q * words + l / 32] >> (l % 32)) & 1u) == 0) {
+            restricted[q * n + x] = std::nan("");
+            skipped++;
+          } else {
+            kept++;
+          }
+        }
+      }
+      ASSERT_GT(skipped, 0) << "the margins must skip some lists";
+      ASSERT_GT(kept, 0) << "the margins must probe some lists";
+      auto ref = rt::make_reference(restricted, n, nq, metric, radii, 0.0, nullptr, &bounds);
+      range_search_params sp;
+      sp.probe_list_spreads = raft::make_const_mdspan(sd.view());
+      auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq, n);
+      range_search(res,
+                   sp,
+                   idx,
+                   raft::make_const_mdspan(qd.view()),
+                   raft::make_const_mdspan(rd_.view()),
+                   std::make_optional(raft::make_const_mdspan(md.view())),
+                   out);
+      auto qy = rt::check_answer(rt::to_host_csr(res, out), ref, {}, 0.0);
+      EXPECT_EQ(qy.missed_pairs, 0) << int(metric) << " nq " << nq;
+      EXPECT_EQ(qy.false_pairs, 0) << int(metric) << " nq " << nq;
+      // spreads of the wrong size are rejected
+      range_search_params bad;
+      bad.probe_list_spreads =
+        raft::make_device_vector_view<const float, int64_t>(sd.data_handle(), nl - 1);
+      EXPECT_THROW(range_search(res,
+                                bad,
+                                idx,
+                                raft::make_const_mdspan(qd.view()),
+                                raft::make_const_mdspan(rd_.view()),
+                                std::make_optional(raft::make_const_mdspan(md.view())),
+                                out),
+                   raft::logic_error);
+    }
+  }
+}
+
+/**
  * Integer indexes plan in the units of their rows: an int8 (uint8) index and a float index of the
  * same integer data, with the same centers (stored scaled down by 128 (256) in the integer index,
  * as its k-means stores them) and so the same lists, probe the same lists at every margin (L2
- * gaps) and give the same answers.
+ * gaps), give the same answers, and calibrate the same margins and spreads, under both rules.
  */
 template <typename T>
 void integer_index_plans_in_row_units(DistanceType metric, float divisor)
@@ -756,6 +886,22 @@ void integer_index_plans_in_row_units(DistanceType metric, float divisor)
       probed += a.indices.size();
     }
     EXPECT_GT(probed, size_t(0));
+    // calibration: the same margins (and spreads) for both rules
+    auto tf = raft::make_device_matrix<float, int64_t>(res, 4 * nq, dim);
+    auto t8 = raft::make_device_matrix<T, int64_t>(res, 4 * nq, dim);
+    raft::update_device(tf.data_handle(), qf.data(), qf.size(), stream);
+    raft::update_device(t8.data_handle(), q8.data(), q8.size(), stream);
+    for (auto rule :
+         {cuvs::neighbors::range_probe_rule::gap, cuvs::neighbors::range_probe_rule::cap}) {
+      cuvs::neighbors::range_calibration_params cp;
+      cp.radii = {r, 2 * r};
+      cp.alpha = 0.2;
+      cp.rule  = rule;
+      auto cf  = calibrate_range(res, cp, idxf, raft::make_const_mdspan(tf.view()));
+      auto c8  = calibrate_range(res, cp, idx8, raft::make_const_mdspan(t8.view()));
+      EXPECT_EQ(cf.margins, c8.margins) << int(rule);
+      EXPECT_EQ(cf.list_spreads, c8.list_spreads) << int(rule);
+    }
   }
 }
 
@@ -939,6 +1085,167 @@ TEST(RangeIvfFlatSpecial, MarginsAgainstProbedListsAndFilteredOverflow)
     }
   }
   EXPECT_GT(written, 0);
+}
+
+/**
+ * The per-query cap (max_k): every row holds min(count, max_k) in-range pairs of the uncapped
+ * answer, sorted by index with the same distances; total_neighbors holds the exact counts (both
+ * forms, with batch splits and re-runs in the owning one); the status is truncated past the cap;
+ * a count-only call counts the capped rows; a cap above every answer gives the uncapped result.
+ */
+TEST(RangeIvfFlatSpecial, MaxK)
+{
+  raft::resources res;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  const int64_t n = 6000, dim = 16, nq = 300;
+  auto data    = make_values<float>(n, dim, false, 21);
+  auto queries = make_values<float>(nq, dim, false, 22);
+  auto dd      = raft::make_device_matrix<float, int64_t>(res, n, dim);
+  auto dq      = raft::make_device_matrix<float, int64_t>(res, nq, dim);
+  raft::update_device(dd.data_handle(), data.data(), data.size(), stream);
+  raft::update_device(dq.data_handle(), queries.data(), queries.size(), stream);
+  index_params ip;
+  ip.n_lists    = 32;
+  ip.metric     = DistanceType::L2Expanded;
+  auto idx      = build(res, ip, raft::make_const_mdspan(dd.view()));
+  const auto qv = raft::make_const_mdspan(dq.view());
+  // a radius at which the answers range from a few pairs to several hundred
+  std::vector<float> d2(n);
+  for (int64_t r = 0; r < n; r++) {
+    double v = 0;
+    for (int64_t d = 0; d < dim; d++) {
+      const double x = double(data[r * dim + d]) - queries[d];
+      v += x * x;
+    }
+    d2[r] = float(v);
+  }
+  std::sort(d2.begin(), d2.end());
+  const float radius = d2[n / 20];
+  auto owning        = [&](const range_search_params& p) {
+    auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq, n);
+    range_search(res, p, idx, qv, radius, std::nullopt, out);
+    return rt::to_host_csr(res, out);
+  };
+  const auto full = owning(range_search_params{});
+  int64_t largest = 0;
+  for (int64_t q = 0; q < nq; q++) {
+    largest = std::max(largest, full.offsets[q + 1] - full.offsets[q]);
+  }
+  ASSERT_GT(largest, 64);
+  auto totals  = raft::make_device_vector<int64_t, int64_t>(res, nq);
+  auto to_host = [&](const auto* d, int64_t m) {
+    std::vector<std::remove_cv_t<std::remove_pointer_t<decltype(d)>>> h(m);
+    raft::update_host(h.data(), d, m, stream);
+    raft::resource::sync_stream(res);
+    return h;
+  };
+  // a capped row: a subset of the uncapped one, of min(count, k) pairs, with the same distances
+  auto check_rows = [&](const rt::host_csr& got, int64_t k) {
+    for (int64_t q = 0; q < nq; q++) {
+      const int64_t total = full.offsets[q + 1] - full.offsets[q];
+      ASSERT_EQ(got.offsets[q + 1] - got.offsets[q], std::min(total, k)) << q;
+      std::map<int64_t, float> want;
+      for (int64_t i = full.offsets[q]; i < full.offsets[q + 1]; i++) {
+        want[full.indices[i]] = full.distances[i];
+      }
+      for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+        ASSERT_EQ(want.count(got.indices[i]), 1u) << q;
+        EXPECT_EQ(got.distances[i], want[got.indices[i]]) << q;
+        if (i > got.offsets[q]) { ASSERT_LT(got.indices[i - 1], got.indices[i]) << q; }
+      }
+    }
+  };
+  auto check_totals = [&]() {
+    auto ht = to_host(totals.data_handle(), nq);
+    for (int64_t q = 0; q < nq; q++) {
+      ASSERT_EQ(ht[q], full.offsets[q + 1] - full.offsets[q]) << q;
+    }
+  };
+  for (int64_t k : {int64_t{1}, int64_t{17}, int64_t{64}}) {
+    SCOPED_TRACE(::testing::Message() << "max_k " << k);
+    range_search_params p;
+    p.max_k           = k;
+    p.total_neighbors = totals.view();
+    // owning form, and with a tiny capacity hint (ignored: the cap bounds the rows); its
+    // statuses: truncated past the cap
+    auto qs        = raft::make_device_vector<range_status, int64_t>(res, nq);
+    p.query_status = qs.view();
+    check_rows(owning(p), k);
+    check_totals();
+    {
+      auto hs = to_host(qs.data_handle(), nq);
+      for (int64_t q = 0; q < nq; q++) {
+        const int64_t total = full.offsets[q + 1] - full.offsets[q];
+        EXPECT_EQ(hs[q], total > k ? range_status::truncated : range_status::complete) << q;
+      }
+    }
+    p.query_status  = {};
+    p.capacity_hint = 1;
+    check_rows(owning(p), k);
+    check_totals();
+    // caller-owned form with status: n_queries * k slots, then a count-only call
+    const int64_t cap = nq * k;
+    for (int64_t capacity : {cap, int64_t{0}}) {
+      auto offs   = raft::make_device_vector<int64_t, int64_t>(res, nq + 1);
+      auto inds   = raft::make_device_vector<int64_t, int64_t>(res, std::max<int64_t>(capacity, 1));
+      auto dsts   = raft::make_device_vector<float, int64_t>(res, std::max<int64_t>(capacity, 1));
+      auto nn     = raft::make_device_scalar<int64_t>(res, 0);
+      auto status = raft::make_device_vector<range_status, int64_t>(res, nq);
+      range_search(res,
+                   p,
+                   idx,
+                   qv,
+                   radius,
+                   std::nullopt,
+                   offs.view(),
+                   raft::make_device_vector_view<int64_t, int64_t>(inds.data_handle(), capacity),
+                   std::make_optional(
+                     raft::make_device_vector_view<float, int64_t>(dsts.data_handle(), capacity)),
+                   nn.view(),
+                   std::make_optional(status.view()));
+      check_totals();
+      auto ho = to_host(offs.data_handle(), nq + 1);
+      auto hs = to_host(status.data_handle(), nq);
+      for (int64_t q = 0; q < nq; q++) {
+        const int64_t total = full.offsets[q + 1] - full.offsets[q];
+        ASSERT_EQ(ho[q + 1] - ho[q], std::min(total, k)) << q;
+        if (capacity == 0) {
+          EXPECT_EQ(hs[q], total == 0 ? range_status::complete : range_status::overflow) << q;
+        } else {
+          EXPECT_EQ(hs[q], total > k ? range_status::truncated : range_status::complete) << q;
+        }
+      }
+      if (capacity > 0) {
+        check_rows(
+          rt::to_host_csr(res, offs.data_handle(), nq, inds.data_handle(), dsts.data_handle()), k);
+      }
+    }
+  }
+  // batch invariance: the second half of the queries searched alone gets the same counts
+  {
+    const int64_t h = nq / 2;
+    range_search_params p;
+    p.max_k           = 17;
+    auto th           = raft::make_device_vector<int64_t, int64_t>(res, nq - h);
+    p.total_neighbors = th.view();
+    auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq - h, n);
+    range_search(
+      res,
+      p,
+      idx,
+      raft::make_device_matrix_view<const float, int64_t>(dq.data_handle() + h * dim, nq - h, dim),
+      radius,
+      std::nullopt,
+      out);
+    auto ht = to_host(th.data_handle(), nq - h);
+    for (int64_t q = h; q < nq; q++) {
+      EXPECT_EQ(ht[q - h], full.offsets[q + 1] - full.offsets[q]) << q;
+    }
+  }
+  // a cap above every answer: the uncapped result, bit for bit
+  range_search_params p;
+  p.max_k = largest;
+  rt::expect_identical(owning(p), full);
 }
 
 }  // namespace cuvs::neighbors::ivf_flat

@@ -87,7 +87,11 @@ auto create_algo(const std::string& algo_name,
     if (algo_name == "raft_ivf_flat" || algo_name == "cuvs_ivf_flat") {
       typename cuvs::bench::cuvs_ivf_flat<T, int64_t>::build_param param;
       parse_build_param<T, int64_t>(conf, param);
-      a = std::make_unique<cuvs::bench::cuvs_ivf_flat<T, int64_t>>(metric, dim, param);
+      auto ivf = std::make_unique<cuvs::bench::cuvs_ivf_flat<T, int64_t>>(metric, dim, param);
+      if (auto calibration = parse_range_calibration_params(conf)) {
+        ivf->set_range_calibration_params(*calibration);
+      }
+      a = std::move(ivf);
     }
   }
 #endif

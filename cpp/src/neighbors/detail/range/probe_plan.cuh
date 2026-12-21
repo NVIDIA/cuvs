@@ -66,6 +66,14 @@ struct probe_plan_params {
   /** Order units tile by tile (all query groups of a tile, then the next tile) instead of group
    * by group. */
   bool tile_major = false;
+  /**
+   * Write every unit to `unit_list` / `unit_row0` / `unit_query0` (sized from a host bound of
+   * ceil(n_queries / queries_per_unit) * (ceil(total_rows / rows_per_unit) + n_lists) units, which
+   * must stay below 2^31). Without, a scan decodes unit u on the device with plan_unit_at from the
+   * per-list unit offsets, and the plan holds no per-unit array: its size grows with the batch and
+   * the lists, not with the row tiles.
+   */
+  bool materialize_units = true;
 };
 
 /** Indices of the statistics a plan records (device, `int64_t`). */
@@ -106,13 +114,13 @@ struct probe_plan {
   device_array<int32_t> list_query_offsets;
   /** list -> queries CSR values (query indices, ascending within a list) [n_queries * n_lists]. */
   device_array<int32_t> list_queries;
-  /** First offset of each list's units [n_lists]. */
-  device_array<int32_t> list_unit_offsets;
+  /** First unit of each list [n_lists + 1] (64-bit; the last element is the number of units). */
+  device_array<int64_t> list_unit_offsets;
   /** Work units: list, first row within the list, first index into `list_queries`. */
   device_array<int32_t> unit_list;
   device_array<int32_t> unit_row0;
   device_array<int32_t> unit_query0;
-  /** Number of units [1]. */
+  /** Number of units [1] (with materialized units; else min(units, 2^31 - 1), see stats). */
   device_array<int32_t> n_units;
   /** plan_stat counters [kNumPlanStats]. */
   device_array<int64_t> stats;
@@ -127,8 +135,10 @@ struct probe_plan {
                  "rows_per_unit must be a positive multiple of 32");
     RAFT_EXPECTS(params.queries_per_unit > 0, "queries_per_unit must be positive");
     RAFT_EXPECTS(n_queries >= 0 && n_lists >= 0 && total_rows >= 0, "Negative plan sizes");
+    // the list -> queries CSR has int32 offsets: n_queries * n_lists probes at most
     RAFT_EXPECTS(n_lists == 0 || n_queries <= std::numeric_limits<int32_t>::max() / n_lists,
                  "Too many queries in one range-search batch for this many lists");
+    if (!params.materialize_units) { return 0; }
     const int64_t capacity =
       raft::div_rounding_up_safe<int64_t>(n_queries, params.queries_per_unit) *
       (raft::div_rounding_up_safe<int64_t>(total_rows, params.rows_per_unit) + n_lists);
@@ -163,7 +173,8 @@ struct probe_plan {
     const size_t o_cs = l.add<float>(nq * nl), o_qn = l.add<float>(nq), o_cn = l.add<float>(nl);
     const size_t o_pm = l.add<uint32_t>(nq * words), o_lc = l.add<int32_t>(nl);
     const size_t o_lo = l.add<int32_t>(nl + 1), o_lq = l.add<int32_t>(nq * nl);
-    const size_t o_lu = l.add<int32_t>(nl), o_ul = l.add<int32_t>(nu), o_ur = l.add<int32_t>(nu);
+    const size_t o_lu = l.add<int64_t>(nl + 1), o_ul = l.add<int32_t>(nu),
+                 o_ur = l.add<int32_t>(nu);
     const size_t o_uq = l.add<int32_t>(nu), o_nu = l.add<int32_t>(1);
     const size_t o_st = l.add<int64_t>(kNumPlanStats);
     if (p != nullptr) {
@@ -175,7 +186,7 @@ struct probe_plan {
       p->list_query_counts  = buffer_layout::carve<int32_t>(b, o_lc, nl);
       p->list_query_offsets = buffer_layout::carve<int32_t>(b, o_lo, nl + 1);
       p->list_queries       = buffer_layout::carve<int32_t>(b, o_lq, nq * nl);
-      p->list_unit_offsets  = buffer_layout::carve<int32_t>(b, o_lu, nl);
+      p->list_unit_offsets  = buffer_layout::carve<int64_t>(b, o_lu, nl + 1);
       p->unit_list          = buffer_layout::carve<int32_t>(b, o_ul, nu);
       p->unit_row0          = buffer_layout::carve<int32_t>(b, o_ur, nu);
       p->unit_query0        = buffer_layout::carve<int32_t>(b, o_uq, nu);
@@ -185,6 +196,74 @@ struct probe_plan {
     return l;
   }
 };
+
+/** A work unit of a plan: the list, its first row within the list, its first index into
+ * `list_queries` (the unit's queries are the next min(queries_per_unit, count - that) ones). */
+struct plan_unit {
+  int32_t list;
+  uint32_t row0;
+  int32_t query0;
+};
+
+/** What a scan needs to decode the units of a plan on the device (see plan_unit_at). */
+struct plan_units_view {
+  const int64_t* list_unit_offsets;   ///< [n_lists + 1]
+  const int32_t* list_query_offsets;  ///< [n_lists + 1]
+  const uint32_t* list_sizes;         ///< [n_lists]
+  int32_t n_lists;
+  uint32_t rows_per_unit;
+  uint32_t queries_per_unit;
+  bool tile_major;
+};
+
+/** The units view of a plan (no host synchronization; the count stays on the device). */
+inline auto units_view(const probe_plan& plan, const uint32_t* list_sizes) -> plan_units_view
+{
+  return {plan.list_unit_offsets.data(),
+          plan.list_query_offsets.data(),
+          list_sizes,
+          static_cast<int32_t>(plan.n_lists),
+          plan.params.rows_per_unit,
+          plan.params.queries_per_unit,
+          plan.params.tile_major};
+}
+
+/** The number of units of a plan, on the device. */
+__device__ __forceinline__ int64_t plan_unit_count(const plan_units_view& v)
+{
+  return v.list_unit_offsets[v.n_lists];
+}
+
+/**
+ * Unit `u` of a plan (u < plan_unit_count), in the order make_plan_units writes them: its list
+ * by a 32-ary search of the unit offsets (every lane of the warp calls it and gets the unit), then
+ * its tile and query group within the list.
+ */
+__device__ inline plan_unit plan_unit_at(const plan_units_view& v, int64_t u)
+{
+  const int lane = threadIdx.x % 32;
+  int32_t lo = 0, hi = v.n_lists;  // list_unit_offsets[lo] <= u < list_unit_offsets[hi]
+  while (hi - lo > 1) {
+    const int32_t step = (hi - lo + 31) / 32;
+    const int64_t c    = int64_t(lo) + int64_t(lane + 1) * step;
+    const bool le      = c < hi && v.list_unit_offsets[c] <= u;
+    const int k        = __popc(__ballot_sync(0xffffffffu, le));  // the offsets are monotone
+    const int32_t nlo  = lo + k * step;
+    hi                 = nlo + step < hi ? nlo + step : hi;
+    lo                 = nlo;
+  }
+  const int64_t k     = u - v.list_unit_offsets[lo];
+  const int32_t begin = v.list_query_offsets[lo];
+  const int32_t count = v.list_query_offsets[lo + 1] - begin;
+  const auto tiles =
+    static_cast<int64_t>((v.list_sizes[lo] + v.rows_per_unit - 1) / v.rows_per_unit);
+  const auto groups   = static_cast<int64_t>((count + v.queries_per_unit - 1) / v.queries_per_unit);
+  const int64_t tile  = v.tile_major ? k / groups : k % tiles;
+  const int64_t group = v.tile_major ? k % groups : k / tiles;
+  return {lo,
+          static_cast<uint32_t>(tile * v.rows_per_unit),
+          static_cast<int32_t>(begin + group * v.queries_per_unit)};
+}
 
 /*
  * The functions below marked CUVS_EXPORT are exported from libcuvs only for its unit tests
@@ -249,6 +328,8 @@ void make_plan_units(raft::resources const& res,
  * @param[in] radii one radius per query, or one for all queries
  * @param[in] margins probe margins, one per query or one for all (nullopt: every list)
  * @param[inout] plan a plan sized for at least `n_queries` queries and the index's lists
+ * @param[in] list_spreads per-list spreads [n_lists] on the device: the margins are cap-rule
+ *            margins (probe_gap_cap); null (the default): gap-rule margins (probe_gap)
  * @param[in] center_scale the factor from the stored centers to the units of the queries (a power
  *            of two: the gaps are those of the scaled centers, bit for bit); the centroid scores
  *            and center norms of the plan stay those of the stored centers
@@ -266,6 +347,7 @@ CUVS_EXPORT void make_probe_plan(
   raft::device_vector_view<const float, int64_t> radii,
   std::optional<raft::device_vector_view<const float, int64_t>> margins,
   probe_plan& plan,
-  float center_scale = 1.f);
+  const float* list_spreads = nullptr,
+  float center_scale        = 1.f);
 
 }  // namespace cuvs::neighbors::detail::range

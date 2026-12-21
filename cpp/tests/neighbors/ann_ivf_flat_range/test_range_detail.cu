@@ -92,6 +92,21 @@ RAFT_KERNEL push_pairs(pair_sink_view sink,
   }
 }
 
+/** Every unit of a plan decoded on the device (one warp per unit). */
+RAFT_KERNEL decode_units(
+  plan_units_view v, int64_t n, int32_t* lists, int32_t* row0s, int32_t* query0s, int64_t* count)
+{
+  const int64_t u = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  if (u == 0 && threadIdx.x == 0) { *count = plan_unit_count(v); }
+  if (u >= n) { return; }  // whole warps
+  const auto un = plan_unit_at(v, u);
+  if (threadIdx.x % 32 == 0) {
+    lists[u]   = un.list;
+    row0s[u]   = static_cast<int32_t>(un.row0);
+    query0s[u] = un.query0;
+  }
+}
+
 RAFT_KERNEL mark_incomplete(pair_sink_view sink,
                             const uint32_t* queries,
                             const int64_t* needs,
@@ -412,10 +427,21 @@ TEST_P(RangeProbePlan, MatchesHostReference)
                     raft::make_device_matrix_view<const float, int64_t>(dc.data(), n_lists, dim),
                     raft::make_device_vector_view<float, int64_t>(dn.data(), n_lists));
 
-  for (int variant = 0; variant < 3; variant++) {
-    // 0: no margins (every list); 1: one margin for every query; 2: one margin per query
+  // per-list spreads of the cap rule
+  std::vector<float> hsp(n_lists);
+  {
+    std::mt19937_64 srng(13);
+    for (auto& v : hsp) {
+      v = std::uniform_real_distribution<float>(0.05f, 1.f)(srng);
+    }
+  }
+  auto dsp = to_device(res, hsp);
+  for (int variant = 0; variant < 4; variant++) {
+    // 0: no margins (every list); 1: one margin for every query; 2: one margin per query;
+    // 3: one margin per query, cap rule
+    const bool cap = variant == 3;
     std::vector<float> hm(n_q, 0.1f);
-    if (variant == 2) {
+    if (variant >= 2) {
       std::mt19937_64 mrng(11);
       for (auto& m : hm) {
         m = std::uniform_real_distribution<float>(0.f, 0.3f)(mrng);
@@ -441,7 +467,8 @@ TEST_P(RangeProbePlan, MatchesHostReference)
                         ? std::nullopt
                         : std::make_optional(raft::make_device_vector_view<const float, int64_t>(
                             dm.data(), variant == 1 ? 1 : n_q)),
-                      plan);
+                      plan,
+                      cap ? dsp.data() : nullptr);
       auto cs    = to_host(res, plan.centroid_scores.data(), n_q * n_lists);
       auto hn    = to_host(res, dn.data(), n_lists);
       auto lqo   = to_host(res, plan.list_query_offsets.data(), n_lists + 1);
@@ -461,10 +488,16 @@ TEST_P(RangeProbePlan, MatchesHostReference)
           for (int64_t i = 0; i < dim; i++) {
             qn2 += double(hq[q * dim + i]) * hq[q * dim + i];
           }
-          const float gap    = probe_gap(metric, cs[q * n_lists + l], hn[l], float(qn2), radii[q]);
+          const float gap    = probe_gap_rule(metric,
+                                           cap ? hsp.data() : nullptr,
+                                           l,
+                                           cs[q * n_lists + l],
+                                           hn[l],
+                                           float(qn2),
+                                           radii[q]);
           const float margin = variant == 0 ? std::numeric_limits<float>::infinity() : hm[q];
           if (sizes[l] > 0 && gap <= margin) { expected.push_back(int32_t(q)); }
-          if (std::abs(gap - margin) < 1e-4f && sizes[l] > 0) {
+          if (std::abs(gap - margin) < (cap ? 2e-3f : 1e-4f) && sizes[l] > 0) {
             // borderline (rounding of |q|^2 differs between host and device): accept either way
             const auto got = std::find(lq.begin() + lqo[l], lq.begin() + lqo[l + 1], int32_t(q)) !=
                              lq.begin() + lqo[l + 1];
@@ -503,6 +536,47 @@ TEST_P(RangeProbePlan, MatchesHostReference)
       }
       for (auto& [k, v] : unit_count) {
         ASSERT_EQ(v, 0);
+      }
+      // the units decoded on the device (plan_unit_at) are the written ones, in the same order,
+      // with or without written units
+      for (bool materialize : {true, false}) {
+        probe_plan_params pd = pp;
+        pd.materialize_units = materialize;
+        probe_plan dplan(
+          res, n_q, n_lists, total_rows, pd, raft::resource::get_workspace_resource_ref(res));
+        make_probe_plan(
+          res,
+          metric,
+          raft::make_device_matrix_view<const float, int64_t>(dq.data(), n_q, dim),
+          raft::make_device_matrix_view<const float, int64_t>(dc.data(), n_lists, dim),
+          raft::make_device_vector_view<const float, int64_t>(dn.data(), n_lists),
+          raft::make_device_vector_view<const uint32_t, int64_t>(ds.data(), n_lists),
+          raft::make_device_vector_view<const float, int64_t>(dr.data(), n_q),
+          variant == 0 ? std::nullopt
+                       : std::make_optional(raft::make_device_vector_view<const float, int64_t>(
+                           dm.data(), variant == 1 ? 1 : n_q)),
+          dplan,
+          cap ? dsp.data() : nullptr);
+        EXPECT_EQ(dplan.unit_capacity == 0, !materialize);
+        rmm::device_uvector<int32_t> dl(std::max(nu, 1), stream), dr0(std::max(nu, 1), stream),
+          dq0(std::max(nu, 1), stream);
+        rmm::device_uvector<int64_t> dcount(1, stream);
+        decode_units<<<std::max<int64_t>(1, (int64_t(nu) * 32 + 255) / 256),
+                       256,
+                       0,
+                       stream.get()>>>(
+          units_view(dplan, ds.data()), nu, dl.data(), dr0.data(), dq0.data(), dcount.data());
+        RAFT_CUDA_TRY(cudaPeekAtLastError());
+        ASSERT_EQ(to_host(res, dcount.data(), 1)[0], int64_t(nu));
+        if (nu > 0) {
+          ASSERT_EQ(to_host(res, dl.data(), nu), std::vector<int32_t>(ul.begin(), ul.begin() + nu));
+          ASSERT_EQ(to_host(res, dr0.data(), nu),
+                    std::vector<int32_t>(ur.begin(), ur.begin() + nu));
+          ASSERT_EQ(to_host(res, dq0.data(), nu),
+                    std::vector<int32_t>(uq.begin(), uq.begin() + nu));
+        }
+        auto lqo2 = to_host(res, dplan.list_query_offsets.data(), n_lists + 1);
+        ASSERT_EQ(lqo2, lqo);
       }
       if (variant == 0) {
         // every non-empty list is probed by every query with a valid radius
@@ -1217,7 +1291,13 @@ TEST(RangeDetail, SmallBatchProbeMatchesLargeBatch)
     probe_plan_params pp;
     pp.rows_per_unit    = 128;
     pp.queries_per_unit = 8;
-    auto plan_of        = [&](int64_t q0, int64_t b, bool norms) {
+    std::vector<float> hsp(nl);
+    for (auto& v : hsp) {
+      v = std::uniform_real_distribution<float>(0.05f, 1.f)(rng);
+    }
+    auto dsp             = to_device(res, hsp);
+    const float* spreads = nullptr;
+    auto plan_of         = [&](int64_t q0, int64_t b, bool norms) {
       auto plan = std::make_unique<probe_plan>(res, b, nl, total_rows, pp, ws);
       make_probe_plan(
         res,
@@ -1228,39 +1308,45 @@ TEST(RangeDetail, SmallBatchProbeMatchesLargeBatch)
         raft::make_device_vector_view<const uint32_t, int64_t>(ds.data(), nl),
         raft::make_device_vector_view<const float, int64_t>(dr.data() + q0, b),
         std::make_optional(raft::make_device_vector_view<const float, int64_t>(dm.data() + q0, b)),
-        *plan);
+        *plan,
+        spreads);
       return plan;
     };
-    auto big         = plan_of(0, nq, true);
-    auto big_scores  = to_host(res, big->centroid_scores.data(), nq * nl);
-    auto big_mask    = to_host(res, big->probe_mask.data(), nq * words);
-    auto big_sqnorms = to_host(res, big->query_sqnorms.data(), nq);
-    for (auto [q0, b] : std::vector<std::pair<int64_t, int64_t>>{
-           {0, 1}, {5, 2}, {9, 3}, {12, 4}, {17, 7}, {24, 8}, {1, 13}, {24, 16}}) {
-      for (bool norms : {true, false}) {
-        auto small  = plan_of(q0, b, norms);
-        auto scores = to_host(res, small->centroid_scores.data(), b * nl);
-        auto mask   = to_host(res, small->probe_mask.data(), b * words);
-        auto counts = to_host(res, small->list_query_counts.data(), nl);
-        ASSERT_EQ(std::memcmp(scores.data(), big_scores.data() + q0 * nl, b * nl * sizeof(float)),
-                  0)
-          << int(metric) << " [" << q0 << ", +" << b << ")";
-        ASSERT_EQ(std::memcmp(mask.data(), big_mask.data() + q0 * words, b * words * 4), 0)
-          << int(metric) << " [" << q0 << ", +" << b << ") norms " << norms;
-        if (metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded) {
-          auto sq = to_host(res, small->query_sqnorms.data(), b);
-          ASSERT_EQ(std::memcmp(sq.data(), big_sqnorms.data() + q0, b * sizeof(float)), 0);
-        }
-        if (!norms) {
-          auto pn = to_host(res, small->center_norms.data(), nl);
-          ASSERT_EQ(std::memcmp(pn.data(), hn.data(), nl * sizeof(float)), 0);
-        }
-        for (int64_t l = 0; l < nl; l++) {
-          int32_t c = 0;
-          for (int64_t q = 0; q < b; q++) {
-            c += (mask[q * words + l / 32] >> (l % 32)) & 1u;
+    // |q|^2 is computed (and written) for the L2 metrics only
+    const bool l2 = metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded;
+    for (bool cap : {false, true}) {
+      spreads          = cap ? dsp.data() : nullptr;
+      auto big         = plan_of(0, nq, true);
+      auto big_scores  = to_host(res, big->centroid_scores.data(), nq * nl);
+      auto big_mask    = to_host(res, big->probe_mask.data(), nq * words);
+      auto big_sqnorms = l2 ? to_host(res, big->query_sqnorms.data(), nq) : std::vector<float>{};
+      for (auto [q0, b] : std::vector<std::pair<int64_t, int64_t>>{
+             {0, 1}, {5, 2}, {9, 3}, {12, 4}, {17, 7}, {24, 8}, {1, 13}, {24, 16}}) {
+        for (bool norms : {true, false}) {
+          auto small  = plan_of(q0, b, norms);
+          auto scores = to_host(res, small->centroid_scores.data(), b * nl);
+          auto mask   = to_host(res, small->probe_mask.data(), b * words);
+          auto counts = to_host(res, small->list_query_counts.data(), nl);
+          ASSERT_EQ(std::memcmp(scores.data(), big_scores.data() + q0 * nl, b * nl * sizeof(float)),
+                    0)
+            << int(metric) << " [" << q0 << ", +" << b << ")";
+          ASSERT_EQ(std::memcmp(mask.data(), big_mask.data() + q0 * words, b * words * 4), 0)
+            << int(metric) << " [" << q0 << ", +" << b << ") norms " << norms;
+          if (l2) {
+            auto sq = to_host(res, small->query_sqnorms.data(), b);
+            ASSERT_EQ(std::memcmp(sq.data(), big_sqnorms.data() + q0, b * sizeof(float)), 0);
           }
-          ASSERT_EQ(counts[l], c) << l;
+          if (!norms) {
+            auto pn = to_host(res, small->center_norms.data(), nl);
+            ASSERT_EQ(std::memcmp(pn.data(), hn.data(), nl * sizeof(float)), 0);
+          }
+          for (int64_t l = 0; l < nl; l++) {
+            int32_t c = 0;
+            for (int64_t q = 0; q < b; q++) {
+              c += (mask[q * words + l / 32] >> (l % 32)) & 1u;
+            }
+            ASSERT_EQ(counts[l], c) << l;
+          }
         }
       }
     }

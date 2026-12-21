@@ -107,10 +107,7 @@ struct scan_args {
   const uint32_t* list_sizes;
   const int32_t* list_query_offsets;
   const int32_t* list_queries;
-  const int32_t* unit_list;
-  const int32_t* unit_row0;
-  const int32_t* unit_query0;
-  const int32_t* n_units;
+  rd::plan_units_view units;     ///< the work units, decoded on the device
   const query_t<T>* queries;     ///< the batch's queries [batch, dim]
   const float* query_norms;      ///< |q| (cosine, floating-point data) or null
   const int64_t* query_sqnorms;  ///< |q|^2, exact (cosine, integer data) or null
@@ -187,7 +184,7 @@ struct unit_meta {
  * order, as in `ivf_flat::search`'s interleaved scan; floating-point data gets the same fmaf
  * sequence whatever kN, so the distances do not depend on the batch.
  */
-template <typename T, int kVeclen, bool kL2, int kN>
+template <typename T, int kVeclen, bool kL2, int kN, bool kPlain>
 __device__ __forceinline__ void scan_unit(const scan_args<T>& a,
                                           void* qs_raw,
                                           const unit_meta& m,
@@ -396,7 +393,12 @@ __device__ __forceinline__ void scan_unit(const scan_args<T>& a,
           }
           in = defined && rd::in_range(a.similarity, dist, m.radius[g]);
         }
-        a.sink.push_warp(static_cast<uint32_t>(a.query_offset + m.query[g]), keep && in, id, dist);
+        const auto q = static_cast<uint32_t>(a.query_offset + m.query[g]);
+        if constexpr (kPlain) {
+          a.sink.push_warp_plain(q, keep && in, id, dist);
+        } else {
+          a.sink.push_warp(q, keep && in, id, dist);
+        }
       }
     }
   }
@@ -405,10 +407,11 @@ __device__ __forceinline__ void scan_unit(const scan_args<T>& a,
 /**
  * The range-search list scan (see the file comment). Template parameters: data type, elements per
  * load (`index.veclen()`), L2 (squared difference) or inner-product accumulation, and the most
- * queries a unit holds. Each unit takes the smallest slot class (1, 2, 4, 8, 16 or 32 queries, at
- * most kGroup) that holds its queries.
+ * queries a unit holds, and whether the sink has no cap (`kPlain`: the push of every pair then has
+ * none of its code, which is inlined once per query slot). Each unit takes the smallest slot class
+ * (1, 2, 4, 8, 16 or 32 queries, at most kGroup) that holds its queries.
  */
-template <typename T, int kVeclen, bool kL2, int kGroup>
+template <typename T, int kVeclen, bool kL2, int kGroup, bool kPlain>
 RAFT_KERNEL __launch_bounds__(kThreads) range_scan_kernel(scan_args<T> a)
 {
   using qs_t = query_t<T>;
@@ -418,19 +421,25 @@ RAFT_KERNEL __launch_bounds__(kThreads) range_scan_kernel(scan_args<T> a)
   __shared__ float s_radius[kGroup];
   __shared__ float s_qnorm[kGroup];
   __shared__ int64_t s_qsq[kGroup];
+  __shared__ rd::plan_unit s_unit;
   const unit_meta m{s_query, s_radius, s_qnorm, s_qsq};
-  const int n_units = *a.n_units;
+  const int64_t n_units = rd::plan_unit_count(a.units);
 
-  for (int u = blockIdx.x; u < n_units; u += gridDim.x) {
-    const int list      = a.unit_list[u];
-    const uint32_t row0 = a.unit_row0[u];
-    const int32_t q0    = a.unit_query0[u];
+  for (int64_t u = blockIdx.x; u < n_units; u += gridDim.x) {
+    __syncthreads();  // the previous unit is done with the shared memory
+    if (threadIdx.x < 32) {
+      const rd::plan_unit un = rd::plan_unit_at(a.units, u);
+      if (threadIdx.x == 0) { s_unit = un; }
+    }
+    __syncthreads();
+    const int list      = s_unit.list;
+    const uint32_t row0 = s_unit.row0;
+    const int32_t q0    = s_unit.query0;
     const int gq        = min(kGroup, a.list_query_offsets[list + 1] - q0);
     const uint32_t size = a.list_sizes[list];
     const uint32_t row1 = min(row0 + a.rows_per_unit, size);
     const T* data       = a.data_ptrs[list];
     const int64_t* inds = a.inds_ptrs[list];
-    __syncthreads();  // the previous unit is done with the shared memory
     if (threadIdx.x < gq) {
       const int32_t q       = a.list_queries[q0 + threadIdx.x];
       s_query[threadIdx.x]  = q;
@@ -441,19 +450,19 @@ RAFT_KERNEL __launch_bounds__(kThreads) range_scan_kernel(scan_args<T> a)
     __syncthreads();
     // the unit's slot class (uniform in the CTA)
     if (gq <= 1) {
-      scan_unit<T, kVeclen, kL2, 1>(a, qs_raw, m, gq, row0, row1, data, inds);
+      scan_unit<T, kVeclen, kL2, 1, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
     } else if constexpr (kGroup >= 8) {
       if (gq <= 2) {
-        scan_unit<T, kVeclen, kL2, 2>(a, qs_raw, m, gq, row0, row1, data, inds);
+        scan_unit<T, kVeclen, kL2, 2, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
       } else if (gq <= 4) {
-        scan_unit<T, kVeclen, kL2, 4>(a, qs_raw, m, gq, row0, row1, data, inds);
+        scan_unit<T, kVeclen, kL2, 4, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
       } else if (gq <= 8 || kGroup == 8) {
-        scan_unit<T, kVeclen, kL2, 8>(a, qs_raw, m, gq, row0, row1, data, inds);
+        scan_unit<T, kVeclen, kL2, 8, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
       } else if constexpr (kGroup >= 32) {
         if (gq <= 16) {
-          scan_unit<T, kVeclen, kL2, 16>(a, qs_raw, m, gq, row0, row1, data, inds);
+          scan_unit<T, kVeclen, kL2, 16, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
         } else {
-          scan_unit<T, kVeclen, kL2, 32>(a, qs_raw, m, gq, row0, row1, data, inds);
+          scan_unit<T, kVeclen, kL2, 32, kPlain>(a, qs_raw, m, gq, row0, row1, data, inds);
         }
       }
     }
@@ -546,54 +555,53 @@ RAFT_KERNEL fill_value(float* out, int64_t n, float v)
   if (i < n) { out[i] = v; }
 }
 
-template <typename T, int kVeclen, bool kL2, int kGroup>
-void launch_scan(raft::resources const& res, const scan_args<T>& args, int64_t unit_capacity)
+template <typename T, int kVeclen, bool kL2, int kGroup, bool kPlain>
+void launch_scan(raft::resources const& res, const scan_args<T>& args)
 {
-  auto kernel = range_scan_kernel<T, kVeclen, kL2, kGroup>;
+  auto kernel = range_scan_kernel<T, kVeclen, kL2, kGroup, kPlain>;
   // the occupancy of a kernel does not change between calls (it sizes the persistent grid only)
   static const int blocks_per_sm = [kernel] {
     int b = 0;
     RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, kThreads, 0));
     return b;
   }();
+  // a persistent grid (the number of units is only known on the device)
   const auto& prop   = raft::resource::get_device_properties(res);
-  const int64_t grid = std::max<int64_t>(
-    1,
-    std::min<int64_t>(unit_capacity,
-                      int64_t(std::max(blocks_per_sm, 1)) * prop.multiProcessorCount));
+  const int64_t grid = int64_t(std::max(blocks_per_sm, 1)) * prop.multiProcessorCount;
   kernel<<<grid, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(args);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
-template <typename T, int kVeclen, bool kL2>
-void dispatch_group(raft::resources const& res,
-                    const scan_args<T>& args,
-                    int64_t unit_capacity,
-                    uint32_t group)
+template <typename T, int kVeclen, bool kL2, bool kPlain>
+void dispatch_group(raft::resources const& res, const scan_args<T>& args, uint32_t group)
 {
   switch (group) {
-    case 1: return launch_scan<T, kVeclen, kL2, 1>(res, args, unit_capacity);
-    case 8: return launch_scan<T, kVeclen, kL2, 8>(res, args, unit_capacity);
-    default: return launch_scan<T, kVeclen, kL2, 32>(res, args, unit_capacity);
+    case 1: return launch_scan<T, kVeclen, kL2, 1, kPlain>(res, args);
+    case 8: return launch_scan<T, kVeclen, kL2, 8, kPlain>(res, args);
+    default: return launch_scan<T, kVeclen, kL2, 32, kPlain>(res, args);
   }
 }
 
+template <typename T, int kVeclen, bool kL2>
+void dispatch_plain(raft::resources const& res, const scan_args<T>& args, uint32_t group)
+{
+  // no cap: the push without its code (pair_sink_view::push_warp_plain)
+  if (args.sink.max_k == 0) { return dispatch_group<T, kVeclen, kL2, true>(res, args, group); }
+  return dispatch_group<T, kVeclen, kL2, false>(res, args, group);
+}
+
 template <typename T>
-void dispatch_scan(raft::resources const& res,
-                   const scan_args<T>& args,
-                   int64_t unit_capacity,
-                   uint32_t veclen,
-                   bool l2,
-                   uint32_t group)
+void dispatch_scan(
+  raft::resources const& res, const scan_args<T>& args, uint32_t veclen, bool l2, uint32_t group)
 {
   constexpr int kMaxVeclen = std::max<int>(1, 16 / sizeof(T));
   if (veclen == kMaxVeclen) {
-    if (l2) { return dispatch_group<T, kMaxVeclen, true>(res, args, unit_capacity, group); }
-    return dispatch_group<T, kMaxVeclen, false>(res, args, unit_capacity, group);
+    if (l2) { return dispatch_plain<T, kMaxVeclen, true>(res, args, group); }
+    return dispatch_plain<T, kMaxVeclen, false>(res, args, group);
   }
   RAFT_EXPECTS(veclen == 1, "Unexpected IVF-Flat veclen %u", veclen);
-  if (l2) { return dispatch_group<T, 1, true>(res, args, unit_capacity, group); }
-  return dispatch_group<T, 1, false>(res, args, unit_capacity, group);
+  if (l2) { return dispatch_plain<T, 1, true>(res, args, group); }
+  return dispatch_plain<T, 1, false>(res, args, group);
 }
 
 /** Queries per unit: small batches waste fewer accumulators with smaller groups. */
@@ -631,6 +639,7 @@ void search_into_sink(raft::resources const& res,
                       raft::device_matrix_view<const Q, int64_t, raft::row_major> queries,
                       raft::device_vector_view<const float, int64_t> radii,
                       std::optional<raft::device_vector_view<const float, int64_t>> margins,
+                      const float* list_spreads,
                       filter_bitset bitset,
                       rd::pair_sink& sink)
 {
@@ -680,8 +689,9 @@ void search_into_sink(raft::resources const& res,
   }
 
   rd::probe_plan_params pp;
-  pp.rows_per_unit    = kRowsPerUnit;
-  pp.queries_per_unit = group_size(batch);
+  pp.rows_per_unit     = kRowsPerUnit;
+  pp.queries_per_unit  = group_size(batch);
+  pp.materialize_units = false;  // the scan decodes them: no per-unit arrays
   rd::probe_plan plan(res, batch, n_lists, idx.size(), pp, mr);
 
   for (int64_t q0 = 0; q0 < n_queries; q0 += batch) {
@@ -736,6 +746,7 @@ void search_into_sink(raft::resources const& res,
                         slice(radii),
                         margins_b,
                         plan,
+                        list_spreads,
                         center_scale<T>());
     scan_args<T> args;
     args.data_ptrs          = idx.data_ptrs().data_handle();
@@ -743,10 +754,7 @@ void search_into_sink(raft::resources const& res,
     args.list_sizes         = idx.list_sizes().data_handle();
     args.list_query_offsets = plan.list_query_offsets.data();
     args.list_queries       = plan.list_queries.data();
-    args.unit_list          = plan.unit_list.data();
-    args.unit_row0          = plan.unit_row0.data();
-    args.unit_query0        = plan.unit_query0.data();
-    args.n_units            = plan.n_units.data();
+    args.units              = rd::units_view(plan, idx.list_sizes().data_handle());
     args.queries            = scan_q;
     args.query_norms        = cosine && !kIntQ ? qnorms.data() : nullptr;
     args.query_sqnorms      = cosine && kIntQ ? qsq.data() : nullptr;
@@ -763,7 +771,7 @@ void search_into_sink(raft::resources const& res,
     args.bitset_len         = bitset.size;
     args.bitset_nbits       = bitset.nbits;
     args.sink               = sink.view();
-    dispatch_scan<T>(res, args, plan.unit_capacity, idx.veclen(), l2, pp.queries_per_unit);
+    dispatch_scan<T>(res, args, idx.veclen(), l2, pp.queries_per_unit);
   }
 }
 
@@ -832,16 +840,37 @@ void range_search(raft::resources const& res,
   RAFT_EXPECTS(row_offsets.extent(0) == queries.extent(0) + 1,
                "row_offsets must have n_queries + 1 elements");
   const auto bits = filter_bits(sample_filter);
-  auto mr         = raft::resource::get_workspace_resource_ref(res);
+  RAFT_EXPECTS(params.probe_list_spreads.extent(0) == 0 ||
+                 params.probe_list_spreads.extent(0) == idx.n_lists(),
+               "probe_list_spreads must hold one spread per list of the index, or none");
+  RAFT_EXPECTS(params.max_k >= 0, "max_k must not be negative");
+  RAFT_EXPECTS(
+    params.total_neighbors.extent(0) == 0 || params.total_neighbors.extent(0) == queries.extent(0),
+    "total_neighbors must hold one count per query, or be empty");
+  RAFT_EXPECTS(params.query_status.extent(0) == 0,
+               "query_status is an output of the owning form; the caller-owned form takes its "
+               "statuses as an argument");
+  auto mr = raft::resource::get_workspace_resource_ref(res);
   // the sink holds a workspace budget of pairs, not the absolute capacity (see pair_sink.cuh)
   rd::pair_sink sink(res,
                      queries.extent(0),
-                     rd::staging_capacity(res, indices.extent(0)),
+                     rd::staging_capacity(res, indices.extent(0), queries.extent(0), params.max_k),
                      distances.has_value(),
                      mr);
+  sink.max_k = static_cast<uint64_t>(params.max_k);
   sink.reset(res);
-  search_into_sink<T, Q>(res, idx, queries, radii, probe_margins, bits, sink);
-  rd::finalize_range_output(res, sink, row_offsets, indices, distances, n_neighbors, query_status);
+  const float* spreads =
+    params.probe_list_spreads.extent(0) > 0 ? params.probe_list_spreads.data_handle() : nullptr;
+  search_into_sink<T, Q>(res, idx, queries, radii, probe_margins, spreads, bits, sink);
+  rd::finalize_range_output(
+    res,
+    sink,
+    row_offsets,
+    indices,
+    distances,
+    n_neighbors,
+    query_status,
+    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr);
 }
 
 /** One radius for every query, uploaded by value (no host memory is read on the device). */
@@ -891,6 +920,10 @@ void range_search(raft::resources const& res,
     params.capacity_hint > 0 ? params.capacity_hint : default_capacity(res, n_queries);
   // IVF-Flat has no candidate buffers: band_capacity and band_need are unused
   auto search = [&](const int64_t* subset, int64_t m, const rd::range_outputs& out) {
+    // every call writes the counts of its queries; the driver gathers them in query order
+    auto p            = params;
+    p.total_neighbors = out.total_neighbors_view();
+    p.query_status    = {};
     range_io io;
     io.distances = out.distances;
     io.status    = out.status;
@@ -898,7 +931,7 @@ void range_search(raft::resources const& res,
       io.margins   = margins;
       io.n_margins = n_margins;
       range_search(res,
-                   params,
+                   p,
                    idx,
                    queries,
                    radii,
@@ -932,7 +965,7 @@ void range_search(raft::resources const& res,
       io.n_margins = m;
     }
     range_search(res,
-                 params,
+                 p,
                  idx,
                  raft::make_device_matrix_view<const Q, int64_t>(q.data(), m, dim),
                  raft::make_device_vector_view<const float, int64_t>(r.data(), m),
@@ -942,7 +975,21 @@ void range_search(raft::resources const& res,
                  out.n_neighbors_view(),
                  sample_filter);
   };
-  rd::range_search_owning(res, n_queries, capacity, search, result);
+  RAFT_EXPECTS(params.max_k >= 0, "max_k must not be negative");
+  RAFT_EXPECTS(
+    params.total_neighbors.extent(0) == 0 || params.total_neighbors.extent(0) == n_queries,
+    "total_neighbors must hold one count per query, or be empty");
+  RAFT_EXPECTS(params.query_status.extent(0) == 0 || params.query_status.extent(0) == n_queries,
+               "query_status must hold one status per query, or be empty");
+  rd::range_search_owning(
+    res,
+    n_queries,
+    capacity,
+    search,
+    result,
+    params.max_k,
+    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
+    params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr);
 }
 
 }  // namespace cuvs::neighbors::ivf_flat::detail::range

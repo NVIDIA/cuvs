@@ -5,7 +5,10 @@
 #pragma once
 
 #include "../common/ann_types.hpp"
+#include "../common/conf.hpp"
+#include "../common/range_groundtruth.hpp"
 #include "cuvs_ann_bench_utils.h"
+#include "cuvs_range_utils.hpp"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
@@ -42,6 +45,10 @@ class cuvs_ivf_flat : public algo<T>, public algo_gpu {
     cuvs::neighbors::ivf_flat::search_params ivf_flat_params;
     /** Range search: the probe margin of every query; empty probes every list. */
     std::optional<float> probe_margin{std::nullopt};
+    /** Range search: probe by the margins calibrated when the index was built. */
+    bool calibrated = false;
+    /** Range search: replay each batch size's call from a CUDA graph (captured on first use). */
+    bool cuda_graph = false;
   };
 
   using build_param = cuvs::neighbors::ivf_flat::index_params;
@@ -65,6 +72,22 @@ class cuvs_ivf_flat : public algo<T>, public algo_gpu {
               float* distances) const override;
 
   [[nodiscard]] auto supports_range_search() const -> bool override { return true; }
+  [[nodiscard]] auto range_counters() const -> std::vector<std::pair<std::string, double>> override
+  {
+    if (!use_range_calibration_ || !range_calibration_.has_value()) { return {}; }
+    // 0: gap rule, 1: cap rule (the rule calibration chose).
+    return {{"probe_rule",
+             range_calibration_->rule == cuvs::neighbors::range_probe_rule::cap ? 1.0 : 0.0}};
+  }
+
+  /**
+   * Calibrate the range-search probe margins after the build, at the dataset's range radii, from
+   * the tuning queries and ground truth of the dataset's `range` block.
+   */
+  void set_range_calibration_params(cuvs::neighbors::range_calibration_params params)
+  {
+    range_calibration_params_ = std::move(params);
+  }
 
   auto range_search(const range_query_t<T>* queries,
                     int batch_size,
@@ -106,8 +129,17 @@ class cuvs_ivf_flat : public algo<T>, public algo_gpu {
   // Range search: the probe margin (one value for every query) on the device, and the storage of
   // answers that did not fit the benchmark's buffers (owned by each copy of the wrapper).
   std::shared_ptr<rmm::device_uvector<float>> probe_margin_;
+  std::optional<cuvs::neighbors::range_calibration_params> range_calibration_params_;
+  std::optional<cuvs::neighbors::range_calibration> range_calibration_;
+  bool use_range_calibration_ = false;
+
+  void calibrate_range();
   using csr_type = raft::device_csr_matrix<float, int64_t, int64_t, int64_t>;
   mutable std::shared_ptr<csr_type> range_fallback_;
+  // Per-list spreads of a cap-rule calibration, on the device.
+  mutable std::shared_ptr<rmm::device_uvector<float>> list_spreads_;
+  bool range_graph_ = false;
+  mutable std::shared_ptr<range_call_state<range_query_t<T>>> range_state_;
 };
 
 template <typename T, typename IdxT>
@@ -121,6 +153,52 @@ void cuvs_ivf_flat<T, IdxT>::build(const T* dataset, size_t nrow)
   // Note: internally the IVF-Flat build works with simple pointers, and accepts both host and
   // device pointer. Therefore, although we provide here a host_mdspan, this works with device
   // pointer too.
+  if (range_calibration_params_.has_value()) { calibrate_range(); }
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_flat<T, IdxT>::calibrate_range()
+{
+  using query_type   = range_query_t<T>;
+  const auto& ds     = configuration::singleton().get_dataset_conf();
+  const bool has_all = ds.range.has_value() && ds.range->tune_query_file.has_value() &&
+                       ds.range->tune_groundtruth_file.has_value();
+  if (!has_all) {
+    throw std::runtime_error(
+      "range calibration needs the dataset's range.tune_query_file and "
+      "range.tune_groundtruth_file");
+  }
+  auto params = *range_calibration_params_;
+  if (params.radii.empty()) {
+    for (const auto& r : ds.range->radii) {
+      if (r.radius.has_value()) { params.radii.push_back(*r.radius); }
+    }
+  }
+  size_t nq = 0, dim = 0;
+  auto h_queries = read_range_queries<query_type>(*ds.range->tune_query_file, nq, dim);
+  auto gt        = read_range_csr(*ds.range->tune_groundtruth_file);
+  if (gt.offsets.size() != nq + 1) {
+    throw std::runtime_error(
+      "range calibration: the tuning ground truth does not match the queries");
+  }
+  auto stream    = raft::resource::get_cuda_stream(handle_);
+  auto queries   = raft::make_device_matrix<query_type, int64_t>(handle_, nq, dim);
+  auto offsets   = raft::make_device_vector<int64_t, int64_t>(handle_, gt.offsets.size());
+  auto ids       = raft::make_device_vector<int64_t, int64_t>(handle_, gt.ids.size());
+  auto distances = raft::make_device_vector<float, int64_t>(handle_, gt.distances.size());
+  raft::copy(queries.data_handle(), h_queries.data(), h_queries.size(), stream);
+  raft::copy(offsets.data_handle(), gt.offsets.data(), gt.offsets.size(), stream);
+  raft::copy(ids.data_handle(), gt.ids.data(), gt.ids.size(), stream);
+  raft::copy(distances.data_handle(), gt.distances.data(), gt.distances.size(), stream);
+  range_calibration_ =
+    cuvs::neighbors::ivf_flat::calibrate_range(handle_,
+                                               params,
+                                               *index_,
+                                               raft::make_const_mdspan(queries.view()),
+                                               raft::make_const_mdspan(offsets.view()),
+                                               raft::make_const_mdspan(ids.view()),
+                                               raft::make_const_mdspan(distances.view()));
+  raft::resource::sync_stream(handle_);
 }
 
 template <typename T, typename IdxT>
@@ -132,6 +210,15 @@ void cuvs_ivf_flat<T, IdxT>::set_search_param(const search_param_base& param,
   search_params_ = sp.ivf_flat_params;
   assert(search_params_.n_probes <= index_params_.n_lists);
   probe_margin_.reset();
+  use_range_calibration_ = sp.calibrated;
+  range_graph_           = sp.cuda_graph;
+  if (sp.calibrated && sp.probe_margin.has_value()) {
+    throw std::runtime_error("give either probe_margin or calibrated, not both");
+  }
+  if (sp.calibrated && !range_calibration_.has_value()) {
+    throw std::runtime_error(
+      "the index has no range calibration: build it with the calibrate build parameter");
+  }
   if (sp.probe_margin.has_value()) {
     auto stream   = raft::resource::get_cuda_stream(handle_);
     probe_margin_ = std::make_shared<rmm::device_uvector<float>>(1, stream);
@@ -144,6 +231,10 @@ template <typename T, typename IdxT>
 void cuvs_ivf_flat<T, IdxT>::save(const std::string& file) const
 {
   cuvs::neighbors::ivf_flat::serialize(handle_, file, *index_);
+  if (range_calibration_.has_value()) {
+    std::ofstream os(file + ".range_calibration", std::ios::binary);
+    cuvs::neighbors::serialize_range_calibration(handle_, os, *range_calibration_);
+  }
   return;
 }
 
@@ -154,6 +245,12 @@ void cuvs_ivf_flat<T, IdxT>::load(const std::string& file)
     std::make_shared<cuvs::neighbors::ivf_flat::index<T, IdxT>>(handle_, index_params_, this->dim_);
 
   cuvs::neighbors::ivf_flat::deserialize(handle_, file, index_.get());
+  range_calibration_.reset();
+  std::ifstream is(file + ".range_calibration", std::ios::binary);
+  if (is) {
+    range_calibration_.emplace();
+    cuvs::neighbors::deserialize_range_calibration(handle_, is, &*range_calibration_);
+  }
   return;
 }
 
@@ -162,6 +259,8 @@ std::unique_ptr<algo<T>> cuvs_ivf_flat<T, IdxT>::copy()
 {
   auto c = std::make_unique<cuvs_ivf_flat<T, IdxT>>(*this);  // use copy constructor
   c->range_fallback_.reset();                                // per-copy range output storage
+  c->range_state_.reset();
+  c->list_spreads_.reset();
   return c;
 }
 
@@ -242,58 +341,116 @@ auto cuvs_ivf_flat<T, IdxT>::range_search(const range_query_t<T>* queries,
   static_assert(std::is_same_v<IdxT, int64_t>, "range search returns int64 indices");
   using query_type = range_query_t<T>;
   auto stream      = raft::resource::get_cuda_stream(handle_);
-  auto q =
-    raft::make_device_matrix_view<const query_type, int64_t>(queries, batch_size, index_->dim());
-  auto r = raft::make_device_vector_view<const float, int64_t>(radii, batch_size);
-  std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt;
+  auto r           = raft::make_device_vector_view<const float, int64_t>(radii, batch_size);
+  if (!range_state_) { range_state_ = std::make_shared<range_call_state<query_type>>(); }
+  const float* m_ptr = nullptr;
+  int64_t n_m        = 0;
   if (probe_margin_) {
-    margins = raft::make_device_vector_view<const float, int64_t>(probe_margin_->data(), 1);
+    m_ptr = probe_margin_->data();
+    n_m   = 1;
+  } else if (use_range_calibration_) {
+    // A cap-rule calibration (list-adaptive) also needs the per-list spreads in the search.
+    const bool cap = range_calibration_->rule == cuvs::neighbors::range_probe_rule::cap;
+    if (cap && !list_spreads_) {
+      list_spreads_ = std::make_shared<rmm::device_uvector<float>>(
+        range_calibration_->list_spreads.size(), stream);
+    }
+    m_ptr = range_state_->margins(radii, batch_size, stream.get(), [&](float* out) {
+      auto m = raft::make_device_vector_view<float, int64_t>(out, batch_size);
+      if (cap) {
+        cuvs::neighbors::compute_probe_margins(handle_,
+                                               *range_calibration_,
+                                               r,
+                                               m,
+                                               raft::make_device_vector_view<float, int64_t>(
+                                                 list_spreads_->data(), list_spreads_->size()));
+      } else {
+        cuvs::neighbors::compute_probe_margins(handle_, *range_calibration_, r, m);
+      }
+    });
+    n_m   = batch_size;
   }
   cuvs::neighbors::ivf_flat::range_search_params params;
-
-  // n_neighbors is the starting slot on input; start a new CSR.
-  rmm::device_uvector<int64_t> n_neighbors(1, stream);
-  rmm::device_uvector<cuvs::neighbors::range_status> status(batch_size, stream);
-  RAFT_CUDA_TRY(cudaMemsetAsync(n_neighbors.data(), 0, sizeof(int64_t), stream.get()));
-  cuvs::neighbors::ivf_flat::range_search(
-    handle_,
-    params,
-    *index_,
-    q,
-    r,
-    margins,
-    raft::make_device_vector_view<int64_t, int64_t>(row_offsets, batch_size + 1),
-    raft::make_device_vector_view<int64_t, int64_t>(indices, capacity),
-    std::make_optional(raft::make_device_vector_view<float, int64_t>(distances, capacity)),
-    raft::make_device_scalar_view<int64_t>(n_neighbors.data()),
-    std::make_optional(raft::make_device_vector_view<cuvs::neighbors::range_status, int64_t>(
-      status.data(), batch_size)),
-    *filter_);
-  int64_t n = 0;
-  std::vector<cuvs::neighbors::range_status> h_status(batch_size);
-  raft::copy(&n, n_neighbors.data(), 1, stream);
-  raft::copy(h_status.data(), status.data(), batch_size, stream);
-  raft::resource::sync_stream(handle_);
-  const auto n_rerun = std::count_if(h_status.begin(), h_status.end(), [](auto s) {
-    return s != cuvs::neighbors::range_status::complete;
-  });
-  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0}; }
-
-  // Some rows did not fit: the owning form searches those again and merges the answer.
-  if (!range_fallback_) {
-    range_fallback_ =
-      std::make_shared<csr_type>(raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
-        handle_, int64_t{batch_size}, static_cast<int64_t>(index_->size())));
+  if (use_range_calibration_ && list_spreads_ &&
+      range_calibration_->rule == cuvs::neighbors::range_probe_rule::cap) {
+    params.probe_list_spreads = raft::make_device_vector_view<const float, int64_t>(
+      list_spreads_->data(), list_spreads_->size());
   }
-  params.capacity_hint = std::max(n, capacity);
-  cuvs::neighbors::ivf_flat::range_search(
-    handle_, params, *index_, q, r, margins, *range_fallback_, *filter_);
-  auto structure = range_fallback_->structure_view();
-  raft::resource::sync_stream(handle_);
-  return {structure.get_indptr().data(),
-          structure.get_indices().data(),
-          range_fallback_->get_elements().data(),
-          structure.get_nnz(),
-          static_cast<int64_t>(n_rerun)};
+  auto& res = const_cast<raft::resources&>(static_cast<const raft::resources&>(handle_));
+  auto call = range_state_->call(
+    res,
+    range_graph_,
+    queries,
+    batch_size,
+    index_->dim(),
+    radii,
+    m_ptr,
+    n_m,
+    row_offsets,
+    indices,
+    distances,
+    capacity,
+    [&](const query_type* qp, const float* rp, const float* mp, int64_t* d_n, auto* d_status) {
+      std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt;
+      if (mp != nullptr) { margins = raft::make_device_vector_view<const float, int64_t>(mp, n_m); }
+      cuvs::neighbors::ivf_flat::range_search(
+        res,
+        params,
+        *index_,
+        raft::make_device_matrix_view<const query_type, int64_t>(qp, batch_size, index_->dim()),
+        raft::make_device_vector_view<const float, int64_t>(rp, batch_size),
+        margins,
+        raft::make_device_vector_view<int64_t, int64_t>(row_offsets, batch_size + 1),
+        raft::make_device_vector_view<int64_t, int64_t>(indices, capacity),
+        std::make_optional(raft::make_device_vector_view<float, int64_t>(distances, capacity)),
+        raft::make_device_scalar_view<int64_t>(d_n),
+        std::make_optional(raft::make_device_vector_view<cuvs::neighbors::range_status, int64_t>(
+          d_status, batch_size)),
+        *filter_);
+    });
+  const int64_t n       = call.n_neighbors;
+  const int64_t n_rerun = call.n_incomplete;
+  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0}; }
+  // Some queries did not complete: search only those again (owning form, on the sub-batch) and
+  // merge their rows with the others.
+  auto merged = range_state_->search_incomplete(
+    res,
+    batch_size,
+    index_->dim(),
+    queries,
+    radii,
+    m_ptr,
+    n_m,
+    row_offsets,
+    indices,
+    distances,
+    [&](const query_type* qs, const float* rs, const float* ms, int64_t n_sub) {
+      std::optional<raft::device_vector_view<const float, int64_t>> sub_margins = std::nullopt;
+      if (ms != nullptr) {
+        sub_margins = raft::make_device_vector_view<const float, int64_t>(ms, n_m == 1 ? 1 : n_sub);
+      }
+      range_fallback_ =
+        std::make_shared<csr_type>(raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
+          handle_, n_sub, static_cast<int64_t>(index_->size())));
+      auto q_sub =
+        raft::make_device_matrix_view<const query_type, int64_t>(qs, n_sub, index_->dim());
+      auto r_sub = raft::make_device_vector_view<const float, int64_t>(rs, n_sub);
+      cuvs::neighbors::ivf_flat::range_search(
+        handle_, params, *index_, q_sub, r_sub, sub_margins, *range_fallback_, *filter_);
+      auto structure = range_fallback_->structure_view();
+      typename range_call_state<query_type>::csr_rows out;
+      out.row_offsets = structure.get_indptr().data();
+      out.indices     = structure.get_indices().data();
+      out.distances   = range_fallback_->get_elements().data();
+      out.n_neighbors = structure.get_nnz();
+      return out;
+    });
+  return {merged.row_offsets,
+          merged.indices,
+          merged.distances,
+          merged.n_neighbors,
+          static_cast<int64_t>(n_rerun),
+          call.n_overflow,
+          call.n_band};
 }
 }  // namespace cuvs::bench

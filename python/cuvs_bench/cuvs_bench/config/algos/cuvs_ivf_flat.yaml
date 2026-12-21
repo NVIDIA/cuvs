@@ -31,6 +31,20 @@ groups:
       ratio: [10]
       niter: [20]
     search: {}
+  # Range search with probe margins calibrated at build time from the
+  # dataset's tuning queries (range.tune_query_file and tune_groundtruth_file),
+  # at the dataset's radii.
+  range_calibrated:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      cuda_graph: [false, true]
   # Range search through the IVF-Flat top-k search (the top-k path, see
   # cuvs_ivf_pq).
   range_topk:

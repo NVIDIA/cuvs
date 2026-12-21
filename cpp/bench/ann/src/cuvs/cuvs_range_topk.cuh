@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 
 namespace cuvs::bench::topk_range {
 
@@ -167,11 +168,19 @@ auto count(const topk_cut_args<T>& a) -> int64_t
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   scan_kernel<<<1, kBlock, 0, a.stream>>>(a.counts, a.row_offsets, a.n_queries);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  int64_t total = 0;
+  // A pinned slot per thread for the count, freed when the thread exits (open-loop servers are
+  // threads of one benchmark).
+  thread_local std::unique_ptr<int64_t, void (*)(int64_t*)> h_total{
+    [] {
+      int64_t* p = nullptr;
+      RAFT_CUDA_TRY(cudaMallocHost(&p, sizeof(int64_t)));
+      return p;
+    }(),
+    [](int64_t* p) { cudaFreeHost(p); }};
   RAFT_CUDA_TRY(cudaMemcpyAsync(
-    &total, a.row_offsets + a.n_queries, sizeof(int64_t), cudaMemcpyDeviceToHost, a.stream));
+    h_total.get(), a.row_offsets + a.n_queries, sizeof(int64_t), cudaMemcpyDeviceToHost, a.stream));
   RAFT_CUDA_TRY(cudaStreamSynchronize(a.stream));
-  return total;
+  return *h_total.get();
 }
 
 template <typename T>

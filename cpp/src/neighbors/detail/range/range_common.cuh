@@ -21,6 +21,7 @@
  * - the batch-invariant centroid scores and the device-side probe plan (probe_plan.cuh);
  * - the pair sink the scan kernels append to, and the CSR finalization (pair_sink.cuh);
  * - the owning-output driver that searches again only the queries that need it (owning.cuh);
+ * - the probe-margin calibration (calibration.cuh).
  */
 namespace cuvs::neighbors::detail::range {
 
@@ -140,6 +141,77 @@ __host__ __device__ inline float probe_gap(
     }
     default: return std::numeric_limits<float>::quiet_NaN();
   }
+}
+
+/** List spreads below this are taken as this (a list whose rows all sit on its centroid). */
+constexpr float kMinListSpread = 1e-6f;
+
+/** `v` clamped to [-1, 1] (NaN stays NaN). */
+__host__ __device__ inline float clamp_unit(float v)
+{
+  return v < -1.f ? -1.f : (v > 1.f ? 1.f : v);
+}
+
+/**
+ * The cap-rule gap of list L for query q (see "Probe margins" in range_search.hpp): for
+ * InnerProduct / CosineExpanded the angle from the query to the centroid beyond the radius's angle,
+ * for the L2 metrics probe_gap, both divided by the list's spread. Like probe_gap, the planner and
+ * the calibration call it on the same centroid scores, so their decisions agree bit for bit.
+ *
+ * @param metric index metric
+ * @param cs <q, c_L> in fp32, with q normalized for CosineExpanded
+ * @param cn |c_L|
+ * @param q_sqnorm |q|^2 (InnerProduct and the L2 metrics)
+ * @param radius the query's radius
+ * @param spread the list's spread (an angle for InnerProduct / CosineExpanded, a distance for L2)
+ */
+__host__ __device__ inline float probe_gap_cap(cuvs::distance::DistanceType metric,
+                                               float cs,
+                                               float cn,
+                                               float q_sqnorm,
+                                               float radius,
+                                               float spread)
+{
+  using cuvs::distance::DistanceType;
+  const float s = spread > kMinListSpread ? spread : kMinListSpread;
+  if (radius != radius) { return std::numeric_limits<float>::quiet_NaN(); }  // matches nothing
+  switch (metric) {
+    case DistanceType::InnerProduct: {
+      const float qn = sqrtf(q_sqnorm);
+      const float c  = cn > 0.f && qn > 0.f ? clamp_unit(cs / (qn * cn)) : 0.f;
+      const float t  = qn > 0.f ? clamp_unit(radius / qn) : (radius <= 0.f ? -1.f : 1.f);
+      return (acosf(c) - acosf(t)) / s;
+    }
+    case DistanceType::CosineExpanded: {
+      const float c = cn > 0.f ? clamp_unit(cs / cn) : 0.f;
+      return (acosf(c) - acosf(clamp_unit(1.f - radius))) / s;
+    }
+    case DistanceType::L2Expanded:
+    case DistanceType::L2SqrtExpanded: return probe_gap(metric, cs, cn, q_sqnorm, radius) / s;
+    default: return std::numeric_limits<float>::quiet_NaN();
+  }
+}
+
+/** Whether the planner needs |q|^2 for `metric` under the given rule (cap: `spreads` not null). */
+__host__ __device__ inline bool probe_needs_sqnorms(cuvs::distance::DistanceType metric,
+                                                    const float* spreads)
+{
+  using cuvs::distance::DistanceType;
+  return metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded ||
+         (spreads != nullptr && metric == DistanceType::InnerProduct);
+}
+
+/** The gap of list L under the probe rule: probe_gap, or probe_gap_cap with `spreads[list]`. */
+__host__ __device__ inline float probe_gap_rule(cuvs::distance::DistanceType metric,
+                                                const float* spreads,
+                                                int64_t list,
+                                                float cs,
+                                                float cn,
+                                                float q_sqnorm,
+                                                float radius)
+{
+  return spreads == nullptr ? probe_gap(metric, cs, cn, q_sqnorm, radius)
+                            : probe_gap_cap(metric, cs, cn, q_sqnorm, radius, spreads[list]);
 }
 
 }  // namespace cuvs::neighbors::detail::range

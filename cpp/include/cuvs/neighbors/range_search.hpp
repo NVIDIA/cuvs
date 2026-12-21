@@ -12,6 +12,10 @@
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
+#include <istream>
+#include <optional>
+#include <ostream>
+#include <vector>
 
 namespace CUVS_EXPORT cuvs {
 namespace neighbors {
@@ -91,6 +95,21 @@ namespace neighbors {
  *
  *   Margins are an optional device vector (one per query, or one for all). Without margins, or
  *   with an infinite margin, every list is probed.
+ *
+ *   **The cap rule** (`range_probe_rule::cap`, list-adaptive) measures the gap in units of the
+ *   list's own spread `s_L`, a quantile of how far the list's rows are from its centroid (the
+ *   spherical-cap rule of IVF range search on normalized data):
+ *   - `InnerProduct`, `CosineExpanded`: `(acos cos(q, c_L) - acos t) / s_L`, the angle from the
+ *     query to the centroid beyond the angle of the radius (`t = radius / |q|` for
+ *     `InnerProduct`, exact for unit-norm rows; `t = 1 - radius` for `CosineExpanded`), with
+ *     `s_L` a quantile of the angles between the list's rows and `c_L`;
+ *   - `L2Expanded`, `L2SqrtExpanded`: the gap above divided by `s_L`, a quantile of the distances
+ *     of the list's rows to `c_L`.
+ *
+ *   List `L` is then probed when `gap(q, L) / s_L <= margin`: the margin is a multiple of the
+ *   list's spread, so lists of a wider spread are probed from farther away. A calibration chooses
+ *   the rule (see range_calibration); cap-rule margins go with the calibration's per-list
+ *   spreads, which the search takes on the device (see the index's range search parameters).
  */
 
 /**
@@ -122,6 +141,172 @@ enum class range_status : uint8_t {
    */
   truncated = 3,
 };
+
+/** @} */
+
+/**
+ * @defgroup range_calibration_cpp Range search: probe-margin calibration
+ * @{
+ *
+ * IVF range search probes the lists whose gap to a query's radius is within the query's probe
+ * margin (see "Probe margins" above). A calibration (`calibrate_range` of the index) learns one
+ * margin per calibration radius from tuning queries, and `compute_probe_margins` turns it into the
+ * margins of a batch of radii, so each query can have its own radius.
+ *
+ * The calibration rule: for each tuning query with at least one match at a calibration radius, the
+ * smallest margin at which the probed lists hold at least `coverage` of its matches; the margin is
+ * the split-conformal quantile of these per-query margins at level `alpha` (as in conformally
+ * calibrated IVF probing, e.g. ConANN, PVLDB 19(1), 2025). The result is a **marginal** guarantee
+ * over queries drawn like the tuning queries: about `1 - alpha` of such queries have at least
+ * `coverage` of their matches in the probed lists. It is not a guarantee for any single query.
+ */
+
+/** @brief How the probe margins of a calibration are measured (see "Probe margins" above). */
+enum class range_probe_rule : uint8_t {
+  /** The gap of the list to the radius. */
+  gap = 0,
+  /** The gap in units of the list's spread (the list-adaptive cap rule). */
+  cap = 1,
+};
+
+/** @brief Parameters of a probe-margin calibration. */
+struct range_calibration_params {
+  /** Calibration radii, spanning the radii the index will be searched with (at most 32). */
+  std::vector<float> radii;
+  /** Share of each tuning query's matches the probed lists must hold. */
+  double coverage = 0.995;
+  /** Split-conformal miscoverage level: the share of tuning queries allowed above the margin. */
+  double alpha = 0.008;
+  /**
+   * Quantile of the per-list spreads of the cap rule, in (0, 1]. For an index whose calibration
+   * supports the cap rule (IVF-Flat), a calibration computes the margins of both rules and keeps
+   * the one whose margins probe fewer rows for the tuning queries, summed over the calibration
+   * radii. The other indexes calibrate the gap rule only.
+   */
+  double list_spread_quantile = 0.99;
+  /**
+   * The probe rule to calibrate: unset (the default), the cheaper of the rules the index supports
+   * (see list_spread_quantile); or the given rule (an index without the cap rule rejects `cap`).
+   */
+  std::optional<range_probe_rule> rule = std::nullopt;
+};
+
+/**
+ * @brief Probe margins of an IVF index for range search, at a set of calibration radii.
+ *
+ * A radius between two calibration radii gets the larger of their two margins; a radius outside
+ * the calibrated range gets an infinite margin (every list is probed). An empty calibration gives
+ * every radius an infinite margin.
+ *
+ * The margins depend on the centroids of the index they were computed for (recorded in
+ * `n_lists`, `dim` and `centroid_checksum`) and on its data. They stay valid after `extend()` with
+ * data drawn like the data the calibration saw, provided the centroids do not move (indexes with
+ * adaptive centers are rejected), and should be recomputed after a rebuild or on drift.
+ */
+struct range_calibration {
+  /** Metric of the index the margins were computed for. */
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded;
+  /** Number of lists of that index (0: any index, for a uniform margin). */
+  uint32_t n_lists = 0;
+  /** Dimension of that index (0: any index). */
+  uint32_t dim = 0;
+  /** Checksum of that index's centroids (0: any index). */
+  uint64_t centroid_checksum = 0;
+  /** Calibration radii, sorted from the most to the least selective. */
+  std::vector<float> radii;
+  /** Probe margin at each calibration radius. */
+  std::vector<float> margins;
+  /** `range_calibration_params::coverage` used to compute the margins. */
+  double coverage = 0;
+  /** `range_calibration_params::alpha` used to compute the margins. */
+  double alpha = 0;
+  /** Number of tuning queries with at least one match, at each calibration radius. */
+  std::vector<int64_t> n_queries;
+  /**
+   * How the margins are measured. Hand-made and uniform calibrations use the gap rule; a
+   * computed calibration keeps the rule that probes fewer rows on its tuning queries.
+   */
+  range_probe_rule rule = range_probe_rule::gap;
+  /**
+   * Cap rule only: the spread of every list of the index [n_lists] (see "Probe margins"). The
+   * margins are multiples of these spreads, so a search with these margins must also be given
+   * the spreads, on the device; empty for the gap rule.
+   */
+  std::vector<float> list_spreads;
+
+  /** @brief Whether the calibration is empty (every list is probed). */
+  [[nodiscard]] bool empty() const noexcept { return radii.empty(); }
+};
+
+/**
+ * @brief A calibration that gives every radius the same probe margin, for any index.
+ *
+ * @param[in] metric metric of the index
+ * @param[in] margin probe margin, in the units of the metric's gap
+ */
+auto make_uniform_range_calibration(cuvs::distance::DistanceType metric, float margin)
+  -> range_calibration;
+
+/**
+ * @brief The probe margins of a batch of radii, on the device, for a gap-rule calibration.
+ *
+ * Does not synchronize with the host; the calibration table is passed to the kernel by value.
+ * This function does not check that the calibration belongs to the index searched. A cap-rule
+ * calibration is rejected: its margins are only meaningful with its list spreads (use the overload
+ * below).
+ *
+ * @param[in] res raft resources
+ * @param[in] calibration a gap-rule calibration
+ * @param[in] radii radii [n] (one per query, or one for all)
+ * @param[out] margins probe margins [n]
+ */
+void compute_probe_margins(raft::resources const& res,
+                           const range_calibration& calibration,
+                           raft::device_vector_view<const float, int64_t> radii,
+                           raft::device_vector_view<float, int64_t> margins);
+
+/**
+ * @brief The probe margins of a batch of radii, and the list spreads they go with, on the device.
+ *
+ * As the overload above, for either rule. For a cap-rule calibration it also copies the per-list
+ * spreads (`calibration.list_spreads`) to `list_spreads`, which the search then takes with the
+ * margins (for IVF-Flat, `ivf_flat::range_search_params::probe_list_spreads`); the spreads do not
+ * depend on the radii, so a caller can compute them once. For a gap-rule calibration nothing is
+ * written to `list_spreads`, which may be empty, and the search takes no spreads.
+ *
+ * @param[in] res raft resources
+ * @param[in] calibration a calibration
+ * @param[in] radii radii [n] (one per query, or one for all)
+ * @param[out] margins probe margins [n]
+ * @param[out] list_spreads [calibration.list_spreads.size()]: the list spreads (cap rule)
+ */
+void compute_probe_margins(raft::resources const& res,
+                           const range_calibration& calibration,
+                           raft::device_vector_view<const float, int64_t> radii,
+                           raft::device_vector_view<float, int64_t> margins,
+                           raft::device_vector_view<float, int64_t> list_spreads);
+
+/**
+ * @brief Writes a calibration to a stream.
+ *
+ * @param[in] res raft resources
+ * @param[out] os output stream
+ * @param[in] calibration the calibration to write
+ */
+void serialize_range_calibration(raft::resources const& res,
+                                 std::ostream& os,
+                                 const range_calibration& calibration);
+
+/**
+ * @brief Reads a calibration written by `serialize_range_calibration`.
+ *
+ * @param[in] res raft resources
+ * @param[in] is input stream
+ * @param[out] calibration the calibration read
+ */
+void deserialize_range_calibration(raft::resources const& res,
+                                   std::istream& is,
+                                   range_calibration* calibration);
 
 /** @} */
 

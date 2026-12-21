@@ -483,6 +483,58 @@ inline void sync_stream([[maybe_unused]] cudaStream_t stream)
   cudaStreamSynchronize(stream);
 #endif
 }
+
+/** GPU time of every batch from a pair of events on the algorithm's stream. */
+struct batch_events {
+  std::vector<double> times;
+
+  explicit batch_events([[maybe_unused]] const algo_gpu* algo)
+  {
+#ifndef BUILD_CPU_ONLY
+    if (algo == nullptr) { return; }
+    stream_ = algo->get_sync_stream();
+    cudaEventCreate(&start_);
+    cudaEventCreate(&stop_);
+    active_ = true;
+#endif
+  }
+  batch_events(const batch_events&)                    = delete;
+  auto operator=(const batch_events&) -> batch_events& = delete;
+  ~batch_events()
+  {
+#ifndef BUILD_CPU_ONLY
+    if (active_) {
+      cudaEventDestroy(start_);
+      cudaEventDestroy(stop_);
+    }
+#endif
+  }
+  void start()
+  {
+#ifndef BUILD_CPU_ONLY
+    if (active_) { cudaEventRecord(start_, stream_); }
+#endif
+  }
+  void stop()
+  {
+#ifndef BUILD_CPU_ONLY
+    if (!active_) { return; }
+    cudaEventRecord(stop_, stream_);
+    cudaEventSynchronize(stop_);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, start_, stop_);
+    times.push_back(ms * 1e-3);
+#endif
+  }
+
+ private:
+  bool active_ = false;
+#ifndef BUILD_CPU_ONLY
+  cudaStream_t stream_ = nullptr;
+  cudaEvent_t start_   = nullptr;
+  cudaEvent_t stop_    = nullptr;
+#endif
+};
 }  // namespace detail
 
 /**
@@ -747,7 +799,14 @@ void bench_range_search(::benchmark::State& state,
     }
   }
 
-  std::ptrdiff_t batch_offset   = (state.thread_index() * n_queries) % query_set_size;
+  // The timed loop cycles over the first `timed_queries` queries (in whole batches) if given, for
+  // example to time the same queries as another benchmark; the quality pass uses all of them.
+  size_t timed_set_size = query_set_size;
+  if (sp_json.contains("timed_queries")) {
+    const auto limit = std::min<size_t>(sp_json.at("timed_queries").get<size_t>(), query_set_size);
+    timed_set_size   = std::max(n_queries, (limit / n_queries) * n_queries);
+  }
+  std::ptrdiff_t batch_offset   = (state.thread_index() * n_queries) % timed_set_size;
   std::ptrdiff_t queries_stride = state.threads() * n_queries;
 
   progress_barrier load_barrier{};
@@ -937,8 +996,11 @@ void bench_range_search(::benchmark::State& state,
     return out;
   };
 
-  int64_t n_rerun_queries = 0;
+  int64_t n_rerun_queries    = 0;
+  int64_t n_rerun_overflow   = 0;
+  int64_t n_rerun_incomplete = 0;
   std::vector<double> latencies;
+  std::vector<double> gpu_latencies;
 
   {
     nvtx_stats nvtx_stats{state};
@@ -972,6 +1034,9 @@ void bench_range_search(::benchmark::State& state,
       }
     }
     cuda_timer gpu_timer{a};
+    // Per-batch GPU time: events on the algorithm's stream around each call (the calls return a
+    // complete answer, so the stop event has completed when they return).
+    detail::batch_events events{dynamic_cast<const algo_gpu*>(a.get())};
     auto start = std::chrono::high_resolution_clock::now();
     {
       [[maybe_unused]] auto gpu_all = gpu_timer.lap(no_lap_sync);
@@ -981,8 +1046,12 @@ void bench_range_search(::benchmark::State& state,
           [[maybe_unused]] auto ntx_lap = nvtx.lap();
           [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
           try {
+            events.start();
             auto out = run_batch(*a, batch_offset, true);
+            events.stop();
             n_rerun_queries += out.n_rerun_queries;
+            n_rerun_overflow += out.n_rerun_overflow;
+            n_rerun_incomplete += out.n_rerun_incomplete;
           } catch (const std::exception& e) {
             state.SkipWithError("Benchmark loop: " + std::string(e.what()));
             break;
@@ -991,7 +1060,7 @@ void bench_range_search(::benchmark::State& state,
         latencies.push_back(std::chrono::duration_cast<std::chrono::duration<double>>(
                               std::chrono::high_resolution_clock::now() - t0)
                               .count());
-        batch_offset = (batch_offset + queries_stride) % query_set_size;
+        batch_offset = (batch_offset + queries_stride) % timed_set_size;
         queries_processed += n_queries;
       }
     }
@@ -1002,10 +1071,13 @@ void bench_range_search(::benchmark::State& state,
     if (gpu_timer.active()) {
       state.counters.insert({"GPU", {gpu_timer.total_time(), benchmark::Counter::kAvgIterations}});
     }
+    gpu_latencies = std::move(events.times);
   }
   state.SetItemsProcessed(queries_processed);
   state.counters.insert({{"total_queries", queries_processed}});
   state.counters.insert({{"rerun_queries", static_cast<double>(n_rerun_queries)}});
+  state.counters.insert({{"rerun_overflow", static_cast<double>(n_rerun_overflow)}});
+  state.counters.insert({{"rerun_incomplete", static_cast<double>(n_rerun_incomplete)}});
   if (state.skipped()) { return; }
 
   // Per-batch latencies (one batch per iteration; meaningful with the per-iteration sync, which is
@@ -1013,6 +1085,10 @@ void bench_range_search(::benchmark::State& state,
   if (state.thread_index() == 0) {
     state.counters.insert({{"Latency_p50", percentile(latencies, 50.0)}});
     state.counters.insert({{"Latency_p99", percentile(latencies, 99.0)}});
+    if (!gpu_latencies.empty()) {
+      state.counters.insert({{"GPU_p50", percentile(gpu_latencies, 50.0)}});
+      state.counters.insert({{"GPU_p99", percentile(gpu_latencies, 99.0)}});
+    }
     if (!latency_log.empty()) {
       static std::mutex log_mutex;
       std::lock_guard<std::mutex> guard(log_mutex);
@@ -1024,6 +1100,7 @@ void bench_range_search(::benchmark::State& state,
       j["threads"]     = state.threads();
       j["iterations"]  = state.iterations();
       j["latencies_s"] = latencies;
+      if (!gpu_latencies.empty()) { j["gpu_latencies_s"] = gpu_latencies; }
       log << j.dump() << "\n";
     }
   }
@@ -1050,10 +1127,25 @@ void bench_range_search(::benchmark::State& state,
   std::vector<int64_t> row;
   std::vector<int64_t> h_offsets(n_queries + 1);
   std::vector<int64_t> h_indices;
+  // The quality pass also times every batch once: the latency over all queries.
+  std::vector<double> all_latencies;
+  std::vector<double> all_answers;  // true pairs per query, averaged over each batch
+  detail::batch_events all_events{dynamic_cast<const algo_gpu*>(a.get())};
   for (size_t b = 0; b < query_set_size; b += n_queries) {
     range_search_output out;
     try {
+      auto t0 = std::chrono::high_resolution_clock::now();
+      all_events.start();
       out = run_batch(*a, b, false);
+      all_events.stop();
+      all_latencies.push_back(std::chrono::duration_cast<std::chrono::duration<double>>(
+                                std::chrono::high_resolution_clock::now() - t0)
+                                .count());
+      size_t answer = 0;
+      for (size_t q = b; q < b + n_queries; q++) {
+        answer += gt.n_true(q);
+      }
+      all_answers.push_back(static_cast<double>(answer) / static_cast<double>(n_queries));
     } catch (const std::exception& e) {
       state.SkipWithError("Recall evaluation: " + std::string(e.what()));
       return;
@@ -1088,6 +1180,19 @@ void bench_range_search(::benchmark::State& state,
   state.counters.insert({{"answer_max", static_cast<double>(metrics.answer_max)}});
   state.counters.insert({{"returned_mean", static_cast<double>(metrics.returned) / nq}});
   state.counters.insert({{"evaluated_queries", static_cast<double>(metrics.n_queries)}});
+  if (!all_latencies.empty()) {
+    double sum = 0;
+    for (auto x : all_latencies) {
+      sum += x;
+    }
+    state.counters.insert({{"Latency_all_mean", sum / static_cast<double>(all_latencies.size())}});
+    state.counters.insert({{"Latency_all_p50", percentile(all_latencies, 50.0)}});
+    state.counters.insert({{"Latency_all_p99", percentile(all_latencies, 99.0)}});
+  }
+  if (!all_events.times.empty()) {
+    state.counters.insert({{"GPU_all_p50", percentile(all_events.times, 50.0)}});
+    state.counters.insert({{"GPU_all_p99", percentile(all_events.times, 99.0)}});
+  }
   state.counters.insert(
     {{"duplicate_share",
       static_cast<double>(n_duplicates) / static_cast<double>(std::max<size_t>(n_returned, 1))}});
@@ -1095,22 +1200,50 @@ void bench_range_search(::benchmark::State& state,
     state.counters.insert({{"truncated_share", static_cast<double>(n_truncated) / nq}});
     state.counters.insert({{"distance_sign", static_cast<double>(distance_sign)}});
   }
+  std::vector<std::string> extra_names;
+  // Latency of the quality pass by answer size (true pairs per query of the batch), so that the
+  // typical queries and the heavy tail are reported apart.
+  {
+    struct bucket {
+      const char* name;
+      double lo, hi;
+    };
+    const bucket buckets[] = {{"answers_0", 0, 1},
+                              {"answers_1_99", 1, 100},
+                              {"answers_100_999", 100, 1000},
+                              {"answers_1k_10k", 1000, 10000},
+                              {"answers_10k_100k", 10000, 100000},
+                              {"answers_ge_100k", 100000, 1e300}};
+    for (const auto& bk : buckets) {
+      std::vector<double> lat;
+      for (size_t i = 0; i < all_latencies.size() && i < all_answers.size(); i++) {
+        if (all_answers[i] >= bk.lo && all_answers[i] < bk.hi) { lat.push_back(all_latencies[i]); }
+      }
+      if (lat.empty()) { continue; }
+      for (const auto& [suffix, value] :
+           {std::pair<const char*, double>{"_n", static_cast<double>(lat.size())},
+            std::pair<const char*, double>{"_p50", percentile(lat, 50.0)},
+            std::pair<const char*, double>{"_p99", percentile(lat, 99.0)}}) {
+        const auto name = std::string(bk.name) + suffix;
+        state.counters.insert({{name, value}});
+        extra_names.push_back(name);
+      }
+    }
+  }
+  for (const auto& [name, value] : a->range_counters()) {
+    state.counters.insert({{name, value}});
+    extra_names.push_back(name);
+  }
   auto& cached = eval_cache[eval_key];
-  for (const auto& name : {"Recall",
-                           "recall_mean",
-                           "recall_p01",
-                           "share_q_recall_ge_0.99",
-                           "meets_target",
-                           "precision",
-                           "pair_recall_strict",
-                           "precision_strict",
-                           "answer_mean",
-                           "answer_max",
-                           "returned_mean",
-                           "evaluated_queries",
-                           "duplicate_share",
-                           "truncated_share",
-                           "distance_sign"}) {
+  for (const auto& name : extra_names) {
+    cached.emplace_back(name, state.counters.at(name).value);
+  }
+  for (const auto& name :
+       {"Recall",           "recall_mean",     "recall_p01",         "share_q_recall_ge_0.99",
+        "meets_target",     "precision",       "pair_recall_strict", "precision_strict",
+        "answer_mean",      "answer_max",      "returned_mean",      "evaluated_queries",
+        "Latency_all_mean", "Latency_all_p50", "Latency_all_p99",    "GPU_all_p50",
+        "GPU_all_p99",      "duplicate_share", "truncated_share",    "distance_sign"}) {
     if (auto c = state.counters.find(name); c != state.counters.end()) {
       cached.emplace_back(name, c->second.value);
     }

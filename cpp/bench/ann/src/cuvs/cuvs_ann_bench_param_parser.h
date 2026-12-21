@@ -98,6 +98,18 @@ void parse_search_param(const nlohmann::json& conf,
   // Range search probes by margin, not by count: `nprobe` is only needed by top-k search.
   if (conf.contains("nprobe")) { param.ivf_flat_params.n_probes = conf.at("nprobe"); }
   if (conf.contains("probe_margin")) { param.probe_margin = conf.at("probe_margin").get<float>(); }
+  if (conf.contains("calibrated")) { param.calibrated = conf.at("calibrated"); }
+  param.cuda_graph = conf.value("cuda_graph", false);
+}
+/** Range-search calibration of an IVF index at build time (`calibrate` and `calib_*` keys). */
+inline auto parse_range_calibration_params(const nlohmann::json& conf)
+  -> std::optional<cuvs::neighbors::range_calibration_params>
+{
+  if (!conf.value("calibrate", false)) { return std::nullopt; }
+  cuvs::neighbors::range_calibration_params p;
+  if (conf.contains("calib_coverage")) { p.coverage = conf.at("calib_coverage"); }
+  if (conf.contains("calib_alpha")) { p.alpha = conf.at("calib_alpha"); }
+  return p;
 }
 #endif
 

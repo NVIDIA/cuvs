@@ -199,6 +199,7 @@ ConfigureTest(
        neighbors/ann_ivf_flat_range/test_int8.cu
        neighbors/ann_ivf_flat_range/test_uint8.cu
        neighbors/ann_ivf_flat_range/test_special.cu
+       neighbors/ann_ivf_flat_range/test_range_calibration.cu
   GPUS 1
   PERCENT 100
 )

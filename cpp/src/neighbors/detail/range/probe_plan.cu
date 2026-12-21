@@ -150,6 +150,7 @@ RAFT_KERNEL __launch_bounds__(kSkinnyLists) skinny_scores(const float* __restric
                                                           const float* __restrict__ margins,
                                                           int64_t n_margins,
                                                           cuvs::distance::DistanceType metric,
+                                                          const float* __restrict__ spreads,
                                                           float center_scale,
                                                           float* __restrict__ query_sqnorms_out,
                                                           uint32_t* __restrict__ probe_mask,
@@ -163,17 +164,16 @@ RAFT_KERNEL __launch_bounds__(kSkinnyLists) skinny_scores(const float* __restric
   const int t = threadIdx.x, lane = t % 32, warp = t / 32;
   const int64_t l0   = int64_t(blockIdx.x) * kSkinnyLists;
   const int64_t list = l0 + t;
-  const bool l2      = metric == cuvs::distance::DistanceType::L2Expanded ||
-                  metric == cuvs::distance::DistanceType::L2SqrtExpanded;
   if constexpr (kProbe) {
+    const bool sq = probe_needs_sqnorms(metric, spreads);
 #pragma unroll
     for (int g = warp; g < kB; g += kWarps) {
-      const float qn2 = l2 && g < n_queries ? warp_sqnorm(queries + g * dim, dim, lane) : 0.f;
+      const float qn2 = sq && g < n_queries ? warp_sqnorm(queries + g * dim, dim, lane) : 0.f;
       if (lane == 0) {
         s_qn2[g]    = qn2;
         s_radius[g] = g < n_queries ? radius_at(radii, n_radii, g) : 0.f;
         s_margin[g] = g < n_queries ? margin_at(margins, n_margins, g) : 0.f;
-        if (l2 && blockIdx.x == 0 && g < n_queries) { query_sqnorms_out[g] = qn2; }
+        if (sq && blockIdx.x == 0 && g < n_queries) { query_sqnorms_out[g] = qn2; }
       }
     }
   }
@@ -265,9 +265,13 @@ RAFT_KERNEL __launch_bounds__(kSkinnyLists) skinny_scores(const float* __restric
       if (g < n_queries) {
         bool probe = false;
         if (size > 0) {
-          probe =
-            probe_gap(metric, center_scale * acc[g], center_scale * cn, s_qn2[g], s_radius[g]) <=
-            s_margin[g];
+          probe = probe_gap_rule(metric,
+                                 spreads,
+                                 list,
+                                 center_scale * acc[g],
+                                 center_scale * cn,
+                                 s_qn2[g],
+                                 s_radius[g]) <= s_margin[g];
         }
         count += probe ? 1 : 0;
         const uint32_t bits = __ballot_sync(0xffffffffu, probe);
@@ -292,6 +296,7 @@ RAFT_KERNEL plan_probe(const float* __restrict__ centroid_scores,
                        const float* __restrict__ margins,
                        int64_t n_margins,
                        cuvs::distance::DistanceType metric,
+                       const float* __restrict__ spreads,
                        float center_scale,
                        int n_queries,
                        int n_lists,
@@ -305,8 +310,8 @@ RAFT_KERNEL plan_probe(const float* __restrict__ centroid_scores,
     const float radius = radius_at(radii, n_radii, q);
     const float cs     = center_scale * centroid_scores[int64_t(q) * n_lists + list];
     const float cn     = center_scale * center_norms[list];
-    const float gap =
-      probe_gap(metric, cs, cn, query_sqnorms != nullptr ? query_sqnorms[q] : 0.f, radius);
+    const float gap    = probe_gap_rule(
+      metric, spreads, list, cs, cn, query_sqnorms != nullptr ? query_sqnorms[q] : 0.f, radius);
     probe = gap <= margin_at(margins, n_margins, q);
     if (probe) { atomicAdd(list_query_counts + list, 1); }
   }
@@ -363,7 +368,7 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
                                                       int rows_per_unit,
                                                       int queries_per_unit,
                                                       int32_t* __restrict__ list_query_offsets,
-                                                      int32_t* __restrict__ list_unit_offsets,
+                                                      int64_t* __restrict__ list_unit_offsets,
                                                       int32_t* __restrict__ n_units,
                                                       int64_t* __restrict__ stats)
 {
@@ -403,34 +408,38 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
     scan_pair excl, total;
     scan_t(tmp.scan).ExclusiveScan(own, excl, scan_pair{0, 0}, scan_pair_sum{}, total);
     __syncthreads();
-    // in place: c and units become the exclusive offsets
-    int32_t* oq = c;
-    int32_t* ou = units;
+    // c becomes the exclusive query offsets (int32: at most n_queries * n_lists, checked by the
+    // plan), and the unit offsets are 64-bit
     int64_t bq = carry.queries + excl.queries, bu = carry.units + excl.units;
+    int64_t ou[kScanItems];
 #pragma unroll
     for (int j = 0; j < kScanItems; j++) {
-      const int32_t cj = c[j], uj = units[j];
-      oq[j] = static_cast<int32_t>(bq);
-      ou[j] = static_cast<int32_t>(bu);
+      const int32_t cj = c[j];
+      c[j]             = static_cast<int32_t>(bq);
+      ou[j]            = bu;
       bq += cj;
-      bu += uj;
+      bu += units[j];
     }
     if (l0 + kScanItems <= n_lists &&
         reinterpret_cast<uintptr_t>(list_query_offsets + l0) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(list_unit_offsets + l0) % 16 == 0) {
 #pragma unroll
       for (int j = 0; j < kScanItems; j += 4) {
-        uint4 wq, wu;
-        memcpy(&wq, oq + j, 16);
-        memcpy(&wu, ou + j, 16);
+        uint4 wq;
+        memcpy(&wq, c + j, 16);
         *reinterpret_cast<uint4*>(list_query_offsets + l0 + j) = wq;
-        *reinterpret_cast<uint4*>(list_unit_offsets + l0 + j)  = wu;
+      }
+#pragma unroll
+      for (int j = 0; j < kScanItems; j += 2) {
+        uint4 wu;
+        memcpy(&wu, ou + j, 16);
+        *reinterpret_cast<uint4*>(list_unit_offsets + l0 + j) = wu;
       }
     } else {
 #pragma unroll
       for (int j = 0; j < kScanItems; j++) {
         if (l0 + j < n_lists) {
-          list_query_offsets[l0 + j] = oq[j];
+          list_query_offsets[l0 + j] = c[j];
           list_unit_offsets[l0 + j]  = ou[j];
         }
       }
@@ -442,11 +451,14 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
   const int64_t st = reduce_t(tmp.reduce).Sum(streamed);
   if (threadIdx.x == 0) {
     list_query_offsets[n_lists] = static_cast<int32_t>(carry.queries);
-    *n_units                    = static_cast<int32_t>(carry.units);
-    stats[kProbedPairs]         = carry.queries;
-    stats[kUnits]               = carry.units;
-    stats[kScannedRows]         = r;
-    stats[kStreamedRows]        = st;
+    list_unit_offsets[n_lists]  = carry.units;
+    *n_units             = static_cast<int32_t>(carry.units < std::numeric_limits<int32_t>::max()
+                                      ? carry.units
+                                      : std::numeric_limits<int32_t>::max());
+    stats[kProbedPairs]  = carry.queries;
+    stats[kUnits]        = carry.units;
+    stats[kScannedRows]  = r;
+    stats[kStreamedRows] = st;
   }
 }
 
@@ -457,7 +469,7 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
 RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
                       const uint32_t* __restrict__ list_sizes,
                       const int32_t* __restrict__ list_query_offsets,
-                      const int32_t* __restrict__ list_unit_offsets,
+                      const int64_t* __restrict__ list_unit_offsets,
                       int n_queries,
                       int n_lists,
                       int rows_per_unit,
@@ -489,7 +501,8 @@ RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
     const int32_t tiles  = raft::div_rounding_up_safe<uint32_t>(list_sizes[list], rows_per_unit);
     const int32_t groups = raft::div_rounding_up_safe(count, queries_per_unit);
     const int32_t units  = groups * tiles;
-    const int32_t first  = list_unit_offsets[list];
+    const int64_t first  = list_unit_offsets[list];
+    if (unit_capacity == 0) { continue; }  // the scans decode the units (plan_unit_at)
     for (int32_t k = lane; k < units; k += 32) {
       const int64_t u = int64_t(first) + k;
       if (u < unit_capacity) {
@@ -536,6 +549,7 @@ struct skinny_probe {
   const float* margins;
   int64_t n_margins;
   cuvs::distance::DistanceType metric;
+  const float* spreads;
   float center_scale;
   float* query_sqnorms;
   uint32_t* probe_mask;
@@ -570,6 +584,7 @@ void launch_skinny_b(raft::resources const& res,
                                                      p.margins,
                                                      p.n_margins,
                                                      p.metric,
+                                                     p.spreads,
                                                      p.center_scale,
                                                      p.query_sqnorms,
                                                      p.probe_mask,
@@ -669,6 +684,7 @@ void make_probe_plan(raft::resources const& res,
                      raft::device_vector_view<const float, int64_t> radii,
                      std::optional<raft::device_vector_view<const float, int64_t>> margins,
                      probe_plan& plan,
+                     const float* list_spreads,
                      float center_scale)
 {
   const int64_t n_queries = queries.extent(0);
@@ -683,9 +699,8 @@ void make_probe_plan(raft::resources const& res,
                "probe margins must hold one margin per query, or a single margin");
   RAFT_EXPECTS(center_norms.extent(0) == n_lists || center_norms.extent(0) == 0,
                "One center norm per list, or none");
-  auto stream   = raft::resource::get_cuda_stream(res);
-  const bool l2 = metric == cuvs::distance::DistanceType::L2Expanded ||
-                  metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+  auto stream            = raft::resource::get_cuda_stream(res);
+  const bool sq          = probe_needs_sqnorms(metric, list_spreads);
   const bool norms_given = center_norms.extent(0) == n_lists && n_lists > 0;
   if (n_queries > 0 && n_queries <= kSkinnyMaxQueries) {
     // one kernel: scores (and |c_L| when not given), |q|^2, probe bits and per-list counts
@@ -695,6 +710,7 @@ void make_probe_plan(raft::resources const& res,
                    margins.has_value() ? margins->data_handle() : nullptr,
                    margins.has_value() ? margins->extent(0) : 0,
                    metric,
+                   list_spreads,
                    center_scale,
                    plan.query_sqnorms.data(),
                    plan.probe_mask.data(),
@@ -733,14 +749,14 @@ void make_probe_plan(raft::resources const& res,
   }
 
   compute_centroid_scores(res, queries, centers, plan.centroid_scores.data());
-  if (l2) { compute_row_sqnorms(res, queries, plan.query_sqnorms.data()); }
+  if (sq) { compute_row_sqnorms(res, queries, plan.query_sqnorms.data()); }
   {
     dim3 block(32, 8);
     dim3 grid(raft::div_rounding_up_safe<int64_t>(n_lists, 32),
               raft::div_rounding_up_safe<int64_t>(n_queries, 8));
     kernels::plan_probe<<<grid, block, 0, stream.get()>>>(
       plan.centroid_scores.data(),
-      l2 ? plan.query_sqnorms.data() : nullptr,
+      sq ? plan.query_sqnorms.data() : nullptr,
       cnorms,
       list_sizes.data_handle(),
       radii.data_handle(),
@@ -748,6 +764,7 @@ void make_probe_plan(raft::resources const& res,
       margins.has_value() ? margins->data_handle() : nullptr,
       margins.has_value() ? margins->extent(0) : 0,
       metric,
+      list_spreads,
       center_scale,
       static_cast<int>(n_queries),
       static_cast<int>(n_lists),

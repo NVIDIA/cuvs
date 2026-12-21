@@ -114,6 +114,10 @@ struct range_search_output {
   int64_t n_neighbors = 0;
   /** Queries searched a second time because an output or internal buffer was too small. */
   int64_t n_rerun_queries = 0;
+  /** Of those, the queries whose output did not fit (`overflow`) and those whose internal buffer
+   * did not fit (`incomplete`). */
+  int64_t n_rerun_overflow   = 0;
+  int64_t n_rerun_incomplete = 0;
 };
 
 /**
