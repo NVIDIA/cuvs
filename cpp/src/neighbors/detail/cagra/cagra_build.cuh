@@ -9,6 +9,7 @@
 #include "../../ivf_pq/ivf_pq_fp16_overflow.cuh"
 #include "cagra_ace.cuh"
 #include "cagra_build_brute_force.cuh"
+#include "cagra_helpers.hpp"
 #include "cagra_search.cuh"
 #include "graph_core.cuh"
 #include <cuvs/preprocessing/quantize/pq.hpp>
@@ -89,30 +90,6 @@ void check_graph_degree(size_t& intermediate_degree, size_t& graph_degree, size_
   }
 }
 
-template <typename IdxT>
-void write_to_graph(raft::host_matrix_view<IdxT, int64_t, raft::row_major> knn_graph,
-                    raft::host_matrix_view<int64_t, int64_t, raft::row_major> neighbors_host_view,
-                    size_t& num_self_included,
-                    size_t batch_size,
-                    size_t batch_offset)
-{
-  uint32_t node_degree = knn_graph.extent(1);
-  size_t top_k         = neighbors_host_view.extent(1);
-  // omit itself & write out
-  for (std::size_t i = 0; i < batch_size; i++) {
-    size_t vec_idx = i + batch_offset;
-    for (std::size_t j = 0, num_added = 0; j < top_k && num_added < node_degree; j++) {
-      const auto v = neighbors_host_view(i, j);
-      if (static_cast<size_t>(v) == vec_idx) {
-        num_self_included++;
-        continue;
-      }
-      knn_graph(vec_idx, num_added) = v;
-      num_added++;
-    }
-  }
-}
-
 template <typename DataT, typename IdxT, typename accessor>
 void refine_host_and_write_graph(
   raft::resources const& res,
@@ -155,7 +132,7 @@ void refine_host_and_write_graph(
     }
   }
 
-  write_to_graph(
+  helpers::write_to_graph(
     knn_graph, refined_neighbors_host_view, num_self_included, batch_size, batch_offset);
 }
 
@@ -404,7 +381,7 @@ void build_knn_graph(
 
       auto refined_neighbors_host_view = raft::make_host_matrix_view<int64_t, int64_t>(
         refined_neighbors_host.data_handle(), batch.size(), top_k);
-      write_to_graph(
+      helpers::write_to_graph(
         knn_graph, refined_neighbors_host_view, num_self_included, batch.size(), batch.offset());
     }
 

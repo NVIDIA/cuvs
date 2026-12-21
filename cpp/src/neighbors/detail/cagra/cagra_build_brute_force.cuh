@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "cagra_helpers.hpp"
+
 #include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 
@@ -18,34 +20,6 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
-// Search for degree + 1 candidates so each row has enough neighbors after removing
-// its own ID, even if other points tie with it or rank ahead of it.
-template <typename IdxT>
-void copy_brute_force_knn_rows(
-  raft::resources const& res,
-  raft::device_matrix_view<const int64_t, int64_t, raft::row_major> neighbors,
-  raft::host_matrix_view<int64_t, int64_t, raft::row_major> host_neighbors,
-  raft::host_matrix_view<IdxT, int64_t, raft::row_major> knn_graph,
-  int64_t query_offset)
-{
-  raft::copy(res, host_neighbors, neighbors);
-  raft::resource::sync_stream(res);
-  auto const degree = knn_graph.extent(1);
-  for (int64_t row = 0; row < host_neighbors.extent(0); ++row) {
-    int64_t output_rank = 0;
-    auto const query_id = query_offset + row;
-    for (int64_t rank = 0; rank < host_neighbors.extent(1) && output_rank < degree; ++rank) {
-      auto const neighbor = host_neighbors(row, rank);
-      RAFT_EXPECTS(neighbor >= 0 && neighbor < knn_graph.extent(0),
-                   "CAGRA: brute-force kNN returned an invalid neighbor");
-      if (neighbor == query_id) { continue; }
-      knn_graph(query_id, output_rank++) = static_cast<IdxT>(neighbor);
-    }
-    RAFT_EXPECTS(output_rank == degree,
-                 "CAGRA: brute-force kNN did not return enough non-self neighbors");
-  }
-}
-
 template <typename T, typename IdxT>
 void build_brute_force_device_knn_graph(
   raft::resources const& res,
@@ -59,7 +33,8 @@ void build_brute_force_device_knn_graph(
 
   // Size result buffers from the full remaining workspace after building the index.
   // Allocate them from the large workspace resource, as in the other graph builders.
-  auto free_bytes    = raft::resource::get_workspace_free_bytes(res);
+  auto free_bytes = raft::resource::get_workspace_free_bytes(res);
+  // Request one extra candidate so removing self still leaves graph degree neighbors.
   auto const top_k   = static_cast<size_t>(knn_graph.extent(1)) + 1;
   auto bytes_per_row = top_k * (sizeof(int64_t) + sizeof(float));
   // Half expanded L2 uses tiled GEMM instead of fusedL2Knn in the search dispatcher.
@@ -86,6 +61,7 @@ void build_brute_force_device_knn_graph(
     res, workspace_mr, raft::make_extents<int64_t>(max_batch_size, top_k));
   auto host_neighbors = raft::make_host_matrix<int64_t, int64_t>(max_batch_size, top_k);
 
+  size_t num_self_included = 0;
   for (size_t offset = 0; offset < rows; offset += max_batch_size) {
     auto const batch_size = std::min(max_batch_size, rows - offset);
     auto queries          = raft::make_device_matrix_view<const T, int64_t>(
@@ -97,8 +73,9 @@ void build_brute_force_device_knn_graph(
     auto neighbors_host = raft::make_host_matrix_view<int64_t, int64_t>(
       host_neighbors.data_handle(), batch_size, top_k);
     brute_force::search(res, params.search_params, index, queries, neighbors, distances);
-    copy_brute_force_knn_rows(
-      res, raft::make_const_mdspan(neighbors), neighbors_host, knn_graph, offset);
+    raft::copy(res, neighbors_host, neighbors);
+    raft::resource::sync_stream(res);
+    helpers::write_to_graph(knn_graph, neighbors_host, num_self_included, batch_size, offset);
   }
 }
 
