@@ -6,10 +6,18 @@ name: cuvs_ivf_rabitq_bitplane
 # `bits_per_dim`; level 0 is the scanned level: 1, 2 or 4 bits). `device_levels`
 # keeps the leading levels in GPU memory (0: all) and the rest in pinned host
 # memory; `id_map: host` keeps the position -> id map in pinned host memory;
-# `level0_factors: float16` halves the level-0 factors. `kmeans_type` trains
-# the lists with the balanced k-means (`balanced`, the default) or Lloyd's
+# `level0_factors: float16` halves the level-0 factors; `refine_records:
+# packed` pads the refine levels' records to 16 bytes instead of 32 (`aligned`,
+# the default): less memory, slightly slower reads. `kmeans_type` trains the
+# lists with the balanced k-means (`balanced`, the default) or Lloyd's
 # (`lloyd`). With `calibrate: true` the probe margins are calibrated at build
-# time from the dataset's tuning queries and its radii.
+# time from the dataset's tuning queries and its radii. `row_file_path` names a
+# file of the rows in the index's order (relative to the base file's
+# directory): the build writes it, or with `reorder: true` the library's
+# `reorder_rows` writes it from the base file (the same bytes). Give each build
+# its own file, never the base file. `level_file_path` names a file of the
+# refine levels, written after the build (`device_levels` at least 1); an index
+# with one is loaded without its refine levels, which the search then attaches.
 #
 # Search: `calibrated: true` probes by those margins; without margins, the
 # certified rule probes every list whose bound can reach the radius. `exact:
@@ -19,20 +27,24 @@ name: cuvs_ivf_rabitq_bitplane
 # loads it into pinned memory, `buffered` reads it through the page cache, the
 # default, and `direct` with O_DIRECT) or `mapped` (the bench's read-only file
 # mapping registered with CUDA, no copy; needs a GPU and driver with
-# cudaDevAttrHostRegisterReadOnlySupported, else use `host`). A search that
-# reads the file (`buffered`, `direct`) states its page-cache protocol, `cache:
-# cold` (the file's pages evicted before every timed call) or `cache: warm`
-# (every timed query searched once first); it is ignored for the other rows,
-# so give one value where a group also has them. `cuda_graph: true`
-# replays each batch
-# size's call from a CUDA graph (not with `rows: file`). `kernel` (auto, dp4a,
-# mma) and `scan_group_size` select the level-0 scan; every choice returns the
-# same answer. A non-zero group size belongs to its kernel (1, 2, 4, 8: dp4a;
-# 16, 32, 64: mma) and 0 (chosen per list with `auto`, from the batch size
-# with an explicit kernel) is valid with every
-# kernel; the search constraint keeps the valid pairs, so `range` sweeps `auto`
-# and `mma` with the size chosen, 16 or 32 queries per group (mma is faster at
-# large radii).
+# cudaDevAttrHostRegisterReadOnlySupported, else use `host`). With `rows:
+# file`, `row_order: index` reads the build's `row_file_path` instead of the
+# base file (`dataset`, the default): a list's rows are contiguous there, so
+# the rows a batch takes from a list share pages. `levels: file` reads the
+# refine levels from the build's level file by `levels_io_mode` (`pinned`,
+# `buffered`, the default, or `direct`) instead of pinned host memory (`host`,
+# the default). A search that reads a file (`buffered`, `direct`) states its
+# page-cache protocol, `cache: cold` (the file's pages evicted before every
+# timed call) or `cache: warm` (every timed query searched once first); it is
+# ignored for the other rows, so give one value where a group also has them.
+# `cuda_graph: true` replays each batch size's call from a CUDA graph (not with
+# `rows: file` or `levels: file`). `kernel` (auto, dp4a, mma) and
+# `scan_group_size` select the level-0 scan; every choice returns the same
+# answer. A non-zero group size belongs to its kernel (1, 2, 4, 8: dp4a; 16, 32,
+# 64: mma) and 0 (chosen per list with `auto`, from the batch size with an
+# explicit kernel) is valid with every kernel; the search constraint keeps the
+# valid pairs, so `range` sweeps `auto` and `mma` with the size chosen, 16 or 32
+# queries per group (mma is faster at large radii).
 constraints:
   search: cuvs_bench.config.algos.constraints.cuvs_ivf_rabitq_bitplane_search
 groups:
@@ -76,6 +88,61 @@ groups:
       rows: ["file"]
       io_mode: ["buffered", "direct"]
       cache: ["cold", "warm"]
+  # The rows on file in the index's order against dataset order, on one index
+  # (`range_file`'s Lloyd configuration) whose build also writes the
+  # index-ordered file. It reads fewer pages where rows are much smaller than a
+  # page.
+  range_file_order:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      kmeans_type: [lloyd]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+      row_file_path: ["range_file_order.rows.bin"]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      rows: ["file"]
+      row_order: ["dataset", "index"]
+      io_mode: ["buffered", "direct"]
+      cache: ["cold", "warm"]
+  # The refine levels on a level file against pinned host memory, on one index
+  # (Lloyd lists, device_levels 1) whose build writes the index-ordered row file
+  # and the level file; the rows read from the index-ordered file with O_DIRECT
+  # in every configuration. Levels in pinned host memory, or read from the level
+  # file with O_DIRECT or through the page cache (cold and warm); uncapped and at
+  # max_k 100 (any 100 pairs and the 100 nearest).
+  range_levels_file:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      kmeans_type: [lloyd]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+      row_file_path: ["range_levels_file.rows.bin"]
+      level_file_path: ["range_levels_file.levels.bin"]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      rows: ["file"]
+      row_order: ["index"]
+      io_mode: ["direct"]
+      levels: ["host", "file"]
+      levels_io_mode: ["buffered", "direct"]
+      cache: ["cold", "warm"]
+      max_k: [0, 100]
+      select: ["any", "best"]
   # One 32 GB GPU at a billion rows: a 1-bit level 0 with fp16 factors in GPU
   # memory; the refine levels, their factors and the id map in pinned host
   # memory; rows from the file (or pinned host memory where it fits).
@@ -98,6 +165,23 @@ groups:
       max_batch: [128]
       rows: ["file", "host"]
       cache: ["cold"]
+  # The refine-record layouts against each other, with the refine levels in
+  # pinned host memory (device_levels 1), where the layout matters.
+  range_records:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      refine_records: ["aligned", "packed"]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
   # The level-0 scan kernels against each other (a 1-bit and a 2-bit level 0).
   range_scan_kernels:
     build:

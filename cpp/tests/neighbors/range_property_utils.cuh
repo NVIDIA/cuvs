@@ -31,6 +31,8 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace cuvs::neighbors::range_property {
@@ -655,6 +657,249 @@ inline auto check_offsets(const std::vector<int64_t>& offsets,
     bad += offsets[q + 1] - offsets[q] != len;
   }
   return bad;
+}
+
+/** The inputs of check_one_query_invariance: host queries [n, dim] and radii [n]. */
+struct invariance_inputs {
+  const std::vector<float>* queries = nullptr;
+  int64_t dim                       = 0;
+  const std::vector<float>* radii   = nullptr;
+  /** One probe margin for every query (nullopt: none, the index's own rule). */
+  std::optional<float> margin;
+  /** The rows are those of a capped `any` search: a truncated row holds an unspecified subset. */
+  bool capped_any = false;
+  /** The counts are exact (no lower bounds): compared in every case. */
+  bool exact_counts = true;
+  /** With capped_any: the uncapped rows of every query (same mode), for size and membership. */
+  const rt::host_csr* full = nullptr;
+  /**
+   * The owning form only (a workspace whose staging a batch's pairs overflow: the caller-owned
+   * form's statuses then depend on the batch; the owning form searches the overflowing queries
+   * again, so its rows do not).
+   */
+  bool owning_only = false;
+};
+
+/** Whether a caller-owned row's count may vary between runs (an `incomplete` lower bound). */
+inline auto count_varies(range_status s) -> bool { return s == range_status::incomplete; }
+
+/** One search of a gathered batch, both forms: rows, statuses and counts. */
+struct invariance_run {
+  rt::host_csr owning;  ///< owning form
+  std::vector<int64_t> owning_totals;
+  std::vector<range_status> owning_status;
+  rt::host_csr caller;  ///< caller-owned form (ample capacity), written rows only
+  std::vector<int64_t> caller_totals;
+  std::vector<range_status> caller_status;
+};
+
+template <typename Index, typename Params, typename Filter>
+auto invariance_search(raft::resources const& res,
+                       Params p,
+                       const Index& index,
+                       const invariance_inputs& in,
+                       const std::vector<int64_t>& order,
+                       const Filter& filter) -> invariance_run
+{
+  const auto m = static_cast<int64_t>(order.size());
+  std::vector<float> r(m);
+  for (int64_t i = 0; i < m; i++) {
+    r[i] = (*in.radii)[order[i]];
+  }
+  const device_batch b(res, gather(*in.queries, in.dim, order), in.dim, r);
+  auto margin = raft::make_device_vector<float, int64_t>(res, 1);
+  std::optional<raft::device_vector_view<const float, int64_t>> mv;
+  if (in.margin.has_value()) {
+    const float h = *in.margin;
+    raft::update_device(margin.data_handle(), &h, 1, raft::resource::get_cuda_stream(res));
+    mv = raft::make_const_mdspan(margin.view());
+  }
+  invariance_run out;
+  {  // owning
+    auto totals       = raft::make_device_vector<int64_t, int64_t>(res, m);
+    auto status       = raft::make_device_vector<range_status, int64_t>(res, m);
+    auto q            = p;
+    q.total_neighbors = totals.view();
+    q.query_status    = status.view();
+    auto csr =
+      raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, m, int64_t(index.size()));
+    range_search(res, q, index, b.queries_view(0, m), b.radii_view(0, m), mv, csr, filter);
+    out.owning        = rt::to_host_csr(res, csr);
+    out.owning_totals = to_host(res, totals.data_handle(), m);
+    out.owning_status = to_host(res, status.data_handle(), m);
+  }
+  if (!in.owning_only) {  // caller-owned, ample capacity, appended at slot 3
+    const int64_t n_in = 3;
+    int64_t capacity   = n_in;
+    for (int64_t i = 0; i < m; i++) {
+      capacity += out.owning.offsets[i + 1] - out.owning.offsets[i];
+    }
+    capacity += 64;
+    auto offs   = raft::make_device_vector<int64_t, int64_t>(res, m + 1);
+    auto inds   = raft::make_device_vector<int64_t, int64_t>(res, capacity);
+    auto dsts   = raft::make_device_vector<float, int64_t>(res, capacity);
+    auto nn     = raft::make_device_scalar<int64_t>(res, n_in);
+    auto status = raft::make_device_vector<range_status, int64_t>(res, m);
+    auto t      = raft::make_device_vector<int64_t, int64_t>(res, m);
+    auto stream = raft::resource::get_cuda_stream(res);
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(inds.data_handle(), 0xff, inds.size() * sizeof(int64_t), stream.get()));
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(dsts.data_handle(), 0xff, dsts.size() * sizeof(float), stream.get()));
+    auto q            = p;
+    q.total_neighbors = t.view();
+    range_search(res,
+                 q,
+                 index,
+                 b.queries_view(0, m),
+                 b.radii_view(0, m),
+                 mv,
+                 offs.view(),
+                 inds.view(),
+                 std::make_optional(dsts.view()),
+                 nn.view(),
+                 std::make_optional(status.view()),
+                 filter);
+    out.caller_status = to_host(res, status.data_handle(), m);
+    out.caller_totals = to_host(res, t.data_handle(), m);
+    auto ho           = to_host(res, offs.data_handle(), m + 1);
+    const auto nn_out = to_host(res, nn.data_handle(), 1)[0];
+    EXPECT_EQ(nn_out, ho.back());
+    const auto hi = to_host(res, inds.data_handle(), std::min(capacity, ho.back()));
+    const auto hd = to_host(res, dsts.data_handle(), std::min(capacity, ho.back()));
+    // the written rows, rebased at 0
+    out.caller.offsets.assign(1, 0);
+    for (int64_t i = 0; i < m; i++) {
+      const bool w = out.caller_status[i] == range_status::complete ||
+                     out.caller_status[i] == range_status::truncated;
+      if (w) {
+        for (int64_t j = ho[i]; j < ho[i + 1]; j++) {
+          out.caller.indices.push_back(hi[j]);
+          out.caller.distances.push_back(hd[j]);
+        }
+      }
+      out.caller.offsets.push_back(int64_t(out.caller.indices.size()));
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether row qa of `a` and row qb of `b` agree as rows of the same query: the same bytes, or,
+ * with `capped_any` and a row of `k` pairs of a query with more (`truncated`), rows of k pairs that
+ * are both in the query's uncapped row `full` (row qf), with the same distance bits there.
+ */
+inline auto rows_agree(const rt::host_csr& a,
+                       int64_t qa,
+                       const rt::host_csr& b,
+                       int64_t qb,
+                       const invariance_inputs& in,
+                       int64_t k,
+                       int64_t qf) -> bool
+{
+  if (same_row(a, qa, b, qb)) { return true; }
+  if (!in.capped_any || in.full == nullptr) { return false; }
+  const int64_t full_len = in.full->offsets[qf + 1] - in.full->offsets[qf];
+  if (full_len <= k) { return false; }  // the row is the whole answer: it must match
+  auto subset = [&](const rt::host_csr& h, int64_t q) {
+    if (h.offsets[q + 1] - h.offsets[q] != k) { return false; }
+    for (int64_t j = h.offsets[q]; j < h.offsets[q + 1]; j++) {
+      bool found = false;
+      for (int64_t f = in.full->offsets[qf]; f < in.full->offsets[qf + 1] && !found; f++) {
+        found = in.full->indices[f] == h.indices[j] &&
+                std::memcmp(&in.full->distances[f], &h.distances[j], sizeof(float)) == 0;
+      }
+      if (!found) { return false; }
+    }
+    return true;
+  };
+  return subset(a, qa) && subset(b, qb);
+}
+
+/**
+ * Batch invariance of a query searched alone (the one-query paths of the finalization, the plan
+ * scan and the rotation): every query of `check` searched alone gives the row it gets inside
+ * batches of `sizes` queries (first, in the middle and last; the other queries drawn from the
+ * inputs), the same bytes, status and count, in the owning form and the caller-owned form (ample
+ * capacity, appended). A truncated row of a capped `any` search holds an unspecified subset: its
+ * size and membership are compared instead (rows_agree), and its count only when exact. Returns
+ * the number of failures (the first few are reported) and of the pairs of the rows compared (so a
+ * caller can check that the radii give rows at all).
+ */
+template <typename Index, typename Params, typename Filter>
+auto check_one_query_invariance(raft::resources const& res,
+                                const Params& p,
+                                const Index& index,
+                                const invariance_inputs& in,
+                                const std::vector<int64_t>& check,
+                                const std::vector<int64_t>& sizes,
+                                const Filter& filter,
+                                uint64_t seed) -> std::pair<int64_t, int64_t>
+{
+  const auto n = static_cast<int64_t>(in.radii->size());
+  std::mt19937_64 rng(seed);
+  int64_t bad = 0, pairs = 0;
+  auto fail = [&](const std::string& what, int64_t q, int64_t m, int64_t pos) {
+    if (bad++ < 5) {
+      ADD_FAILURE() << what << ": query " << q << " alone vs at " << pos << " of a batch of " << m;
+    }
+  };
+  const int64_t k = p.max_k;
+  for (int64_t q : check) {
+    const auto alone = invariance_search(res, p, index, in, {q}, filter);
+    pairs += alone.owning.offsets[1] - alone.owning.offsets[0];
+    for (int64_t m : sizes) {
+      for (int64_t pos : {int64_t{0}, m / 2, m - 1}) {
+        std::vector<int64_t> order(m);
+        for (auto& o : order) {
+          o = int64_t(rng() % uint64_t(n));
+        }
+        order[pos]       = q;
+        const auto batch = invariance_search(res, p, index, in, order, filter);
+        const int64_t full_len =
+          in.full != nullptr ? in.full->offsets[q + 1] - in.full->offsets[q] : -1;
+        // with lower-bound counts (capped `any`), a count is fixed only for a query of at most k
+        // pairs, and a status only for a query of other than k pairs
+        const bool counts_fixed = in.exact_counts || !in.capped_any || full_len <= k;
+        const bool status_fixed = in.exact_counts || !in.capped_any || full_len != k;
+        if (!rows_agree(alone.owning, 0, batch.owning, pos, in, k, q)) {
+          fail("owning row", q, m, pos);
+        }
+        if (!in.owning_only && !rows_agree(alone.caller, 0, batch.caller, pos, in, k, q)) {
+          fail("caller row", q, m, pos);
+        }
+        if (status_fixed) {
+          if (alone.owning_status[0] != batch.owning_status[pos]) {
+            fail("owning status", q, m, pos);
+          }
+          if (!in.owning_only && alone.caller_status[0] != batch.caller_status[pos]) {
+            fail("caller status", q, m, pos);
+          }
+        }
+        if (counts_fixed) {
+          if (alone.owning_totals[0] != batch.owning_totals[pos]) {
+            fail("owning count", q, m, pos);
+          }
+          if (!in.owning_only && !count_varies(alone.caller_status[0]) &&
+              alone.caller_totals[0] != batch.caller_totals[pos]) {
+            fail("caller count", q, m, pos);
+          }
+        } else {
+          std::vector<int64_t> ts = {alone.owning_totals[0], batch.owning_totals[pos]};
+          if (!in.owning_only) {
+            ts.push_back(alone.caller_totals[0]);
+            ts.push_back(batch.caller_totals[pos]);
+          }
+          for (int64_t t : ts) {
+            if (t < k || t > full_len) {
+              fail("lower-bound count out of [max_k, count]", q, m, pos);
+            }
+          }
+        }
+      }
+    }
+  }
+  return {bad, pairs};
 }
 
 }  // namespace cuvs::neighbors::range_property

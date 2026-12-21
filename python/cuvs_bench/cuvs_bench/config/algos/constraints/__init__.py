@@ -92,13 +92,27 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     # A non-zero level-0 scan group size belongs to one kernel (1, 2, 4 or 8
     # queries: dp4a; 16, 32 or 64: mma); 0 (chosen per list with `auto`,
     # from the batch size with an explicit kernel) is valid with every
-    # kernel. `auto` with a non-zero size runs that size's
-    # kernel, the same search as naming it, so only the named pair is kept.
-    # `exact_totals` applies to a result cap only (max_k > 0).
+    # kernel. `auto` with a non-zero size runs that size's kernel, the same
+    # search as naming it, so only the named pair is kept. `exact_totals`
+    # applies to a result cap only (max_k > 0).
     if params.get("exact_totals") and not params.get("max_k"):
         return False
-    # O_DIRECT reads bypass the page cache: a warm run is the cold run.
-    if params.get("io_mode") == "direct" and params.get("cache") == "warm":
+    # A warm run differs from the cold run only when a file is read through
+    # the page cache (`buffered` rows or levels; O_DIRECT reads bypass it).
+    levels_file = params.get("levels") == "file"
+    buffered = (
+        params.get("rows") == "file"
+        and params.get("io_mode", "buffered") == "buffered"
+    ) or (
+        levels_file and params.get("levels_io_mode", "buffered") == "buffered"
+    )
+    if params.get("cache") == "warm" and not buffered:
+        return False
+    # `levels_io_mode` applies to `levels: file`: one value without it.
+    if (
+        not levels_file
+        and params.get("levels_io_mode", "buffered") != "buffered"
+    ):
         return False
     if not range_select_valid(params):
         return False

@@ -571,6 +571,12 @@ inline auto make_pair_sink(raft::resources const& res,
  * @param[out] status optional, [n_queries]
  * @param[out] total_neighbors optional (null: none), [n_queries]
  * @param[inout] best_bounds optional (null: none), [n_queries]
+ * @param[in] one_query_path false: a call of one query takes the general kernels too, whatever its
+ *            pairs (for tests; the output is the same, bit for bit)
+ *
+ * A call of one query whose sink holds at most a CTA tile of pairs is finalized by one CTA (the
+ * same rules, sorts, order and writers as the general kernels, which return at once, or are not
+ * launched when the sink cannot hold more pairs).
  *
  * Exported from libcuvs only for its unit tests (NEIGHBORS_ANN_IVF_FLAT_RANGE_TEST); not public
  * API.
@@ -584,6 +590,7 @@ CUVS_EXPORT void finalize_range_output(
   raft::device_scalar_view<int64_t> n_neighbors,
   std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>> status,
   int64_t* total_neighbors        = nullptr,
-  unsigned long long* best_bounds = nullptr);
+  unsigned long long* best_bounds = nullptr,
+  bool one_query_path             = true);
 
 }  // namespace cuvs::neighbors::detail::range

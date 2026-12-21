@@ -409,14 +409,17 @@ inline void check_build_params(const bitplane_index_params& params, int64_t n_ro
  *
  * 1. k-means (balanced, or Lloyd's) on a strided sample (normalized rows for the cosine metric),
  *    staged in batches;
- * 2. the index arrays; the rotation (Haar matrix or fht_kac) and the encoder, both on the code
+ * 2. pass 1 over the rows: the list of every row (pinned host memory), list sizes and offsets;
+ * 3. with `row_file_path`: the list-major positions of the rows (a pass over the labels), and the
+ *    rows written in that order, while the index's arrays are not allocated yet (a host dataset's
+ *    writer sizes its buffer from the host memory available);
+ * 4. the index arrays; the rotation (Haar matrix or fht_kac) and the encoder, both on the code
  *    dimension round_up(dim, 64); the rotated centroids;
- * 3. pass 1 over the rows: the list of every row (pinned host memory), list sizes and offsets;
- * 4. pass 2: batches of rows in dataset order: list-major positions (stable within a list),
+ * 5. pass 2: batches of rows in dataset order: list-major positions (stable within a list),
  *    rotate, subtract the rotated centroid of each row's list, quantize (codes only; the quantizer
  *    does not see the centroid), and write every level's codes and factors (with the row's own
  *    centroid) and the row's id to its position, wherever the index keeps them;
- * 5. pass 3, for fp16 level-0 factors: the per-list scales are the maxima of pass 2; the level-0
+ * 6. pass 3, for fp16 level-0 factors: the per-list scales are the maxima of pass 2; the level-0
  *    factors are computed again and stored as fp16.
  */
 template <typename T>
@@ -513,7 +516,72 @@ auto build(raft::resources const& res,
     }
   }
 
-  // 2. the index (level 0 and its factors in device memory, the rest where params place them),
+  // 2. pass 1: the list of every row (kept in pinned host memory), the list sizes and offsets
+  rmm::device_uvector<uint32_t> list_sizes(n_lists, stream, workspace);
+  rmm::device_uvector<int64_t> list_offsets(int64_t{n_lists} + 1, stream, workspace);
+  RAFT_CUDA_TRY(cudaMemsetAsync(list_sizes.data(), 0, sizeof(uint32_t) * n_lists, stream.get()));
+  auto labels = raft::make_pinned_vector<uint32_t, int64_t>(res, n_rows);
+  rmm::device_uvector<uint32_t> batch_labels(batch, stream, workspace);
+  {
+    rmm::device_uvector<float> buf(batch * dim, stream, big);
+    for (int64_t first = 0; first < n_rows; first += batch) {
+      const int64_t count = std::min(batch, n_rows - first);
+      const T* src        = stager.contiguous(first, count);
+      gather_rows_kernel<T><<<grid_for(count * 32, 256), 256, 0, stream.get()>>>(
+        src, nullptr, count, dim, dim, cosine, buf.data());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      cuvs::cluster::kmeans::predict(
+        res,
+        kmeans_params,
+        raft::make_device_matrix_view<const float, int64_t>(buf.data(), count, dim),
+        raft::make_const_mdspan(centers.view()),
+        raft::make_device_vector_view<uint32_t, int64_t>(batch_labels.data(), count));
+      histogram_kernel<<<grid_for(count, 256), 256, 0, stream.get()>>>(
+        batch_labels.data(), count, list_sizes.data());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      raft::copy(labels.data_handle() + first, batch_labels.data(), count, stream);
+    }
+  }
+  {
+    rmm::device_uvector<int64_t> wide(int64_t{n_lists} + 1, stream, workspace);
+    widen_sizes_kernel<<<grid_for(int64_t{n_lists} + 1, 256), 256, 0, stream.get()>>>(
+      list_sizes.data(), n_lists, wide.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    size_t tmp_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
+      nullptr, tmp_bytes, wide.data(), list_offsets.data(), n_lists + 1, stream.get()));
+    rmm::device_uvector<char> tmp(tmp_bytes, stream, workspace);
+    RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
+      tmp.data(), tmp_bytes, wide.data(), list_offsets.data(), n_lists + 1, stream.get()));
+  }
+  raft::resource::sync_stream(res);  // the host labels of the last batch
+
+  // 3. the rows in the index's order (row_file_path), from the positions of a pass over the labels
+  //    (the positions pass 2 gives the rows), before the index's arrays are allocated: a host
+  //    dataset's writer sizes its buffer from the host memory available, which the index's refine
+  //    levels in pinned memory would take
+  batch_positioner positioner(res, n_lists, batch);
+  rmm::device_uvector<int64_t> positions(batch, stream, workspace);
+  if (!params.row_file_path.empty()) {
+    rmm::device_uvector<int64_t> ids(n_rows, stream, big);
+    positioner.reset();
+    for (int64_t first = 0; first < n_rows; first += batch) {
+      const int64_t count = std::min(batch, n_rows - first);
+      raft::copy(batch_labels.data(), labels.data_handle() + first, count, stream);
+      positioner.next(batch_labels.data(), count, list_offsets.data(), positions.data());
+      scatter_ids_kernel<<<grid_for(count, 256), 256, 0, stream.get()>>>(
+        positions.data(), count, first, ids.data());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+    if (on_host) {
+      write_index_ordered_rows_from_host(
+        res, ids.data(), n_rows, dim, dataset, params.row_file_path);
+    } else {
+      write_index_ordered_rows(res, ids.data(), n_rows, dim, dataset, params.row_file_path);
+    }
+  }
+
+  // 4. the index (level 0 and its factors in device memory, the rest where params place them),
   //    the rotation, the encoder and the rotated centroids
   bitplane_index<T, int64_t> index(res,
                                    params.metric,
@@ -549,60 +617,13 @@ auto build(raft::resources const& res,
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     rotate_rows(res, index, padded.data(), index.rotated_centers().data_handle(), n_lists);
   }
-  RAFT_CUDA_TRY(
-    cudaMemsetAsync(index.list_sizes().data_handle(), 0, sizeof(uint32_t) * n_lists, stream.get()));
+  raft::copy(index.list_sizes().data_handle(), list_sizes.data(), n_lists, stream);
+  raft::copy(index.list_offsets().data_handle(), list_offsets.data(), int64_t{n_lists} + 1, stream);
   RAFT_CUDA_TRY(cudaMemsetAsync(
     index.max_residual_norms().data_handle(), 0, sizeof(float) * n_lists, stream.get()));
 
-  // 3. pass 1: the list of every row (kept in pinned host memory), the list sizes and offsets
-  auto labels = raft::make_pinned_vector<uint32_t, int64_t>(res, n_rows);
-  rmm::device_uvector<uint32_t> batch_labels(batch, stream, workspace);
-  {
-    rmm::device_uvector<float> buf(batch * dim, stream, big);
-    for (int64_t first = 0; first < n_rows; first += batch) {
-      const int64_t count = std::min(batch, n_rows - first);
-      const T* src        = stager.contiguous(first, count);
-      gather_rows_kernel<T><<<grid_for(count * 32, 256), 256, 0, stream.get()>>>(
-        src, nullptr, count, dim, dim, cosine, buf.data());
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
-      cuvs::cluster::kmeans::predict(
-        res,
-        kmeans_params,
-        raft::make_device_matrix_view<const float, int64_t>(buf.data(), count, dim),
-        raft::make_const_mdspan(centers.view()),
-        raft::make_device_vector_view<uint32_t, int64_t>(batch_labels.data(), count));
-      histogram_kernel<<<grid_for(count, 256), 256, 0, stream.get()>>>(
-        batch_labels.data(), count, index.list_sizes().data_handle());
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
-      raft::copy(labels.data_handle() + first, batch_labels.data(), count, stream);
-    }
-  }
-  {
-    rmm::device_uvector<int64_t> wide(int64_t{n_lists} + 1, stream, workspace);
-    widen_sizes_kernel<<<grid_for(int64_t{n_lists} + 1, 256), 256, 0, stream.get()>>>(
-      index.list_sizes().data_handle(), n_lists, wide.data());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-    size_t tmp_bytes = 0;
-    RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(nullptr,
-                                                tmp_bytes,
-                                                wide.data(),
-                                                index.list_offsets().data_handle(),
-                                                n_lists + 1,
-                                                stream.get()));
-    rmm::device_uvector<char> tmp(tmp_bytes, stream, workspace);
-    RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(tmp.data(),
-                                                tmp_bytes,
-                                                wide.data(),
-                                                index.list_offsets().data_handle(),
-                                                n_lists + 1,
-                                                stream.get()));
-  }
-  raft::resource::sync_stream(res);  // the host labels of the last batch
-
-  // 4. pass 2 (and pass 3 for fp16 level-0 factors): encode in dataset order, each row's codes,
+  // 5. pass 2 (and pass 3 for fp16 level-0 factors): encode in dataset order, each row's codes,
   //    factors and id written to its list-major position, wherever the index keeps them
-  batch_positioner positioner(res, n_lists, batch);
-  rmm::device_uvector<int64_t> positions(batch, stream, workspace);
   rmm::device_uvector<float> max0(f16 ? int64_t{n_lists} * 4 : 0, stream, workspace);
   if (f16) { RAFT_CUDA_TRY(cudaMemsetAsync(max0.data(), 0, max0.size() * 4, stream.get())); }
   rmm::device_uvector<float4> batch_f0(f16 ? batch : 0, stream, workspace);
@@ -703,14 +724,6 @@ auto build(raft::resources const& res,
   index.set_rotation_error(measure_rotation_error(res, index));
   // a fingerprint of the dataset, checked when a row file is attached
   index.set_row_fingerprint(make_row_fingerprint(res, index, dataset, on_host));
-  // the rows in the index's order, for row_order::index
-  if (!params.row_file_path.empty()) {
-    if (on_host) {
-      write_index_ordered_rows_from_host(res, index, dataset, params.row_file_path);
-    } else {
-      write_index_ordered_rows(res, index, dataset, params.row_file_path);
-    }
-  }
   if (!on_host) {
     index.update_rows(res, raft::make_device_matrix_view<const T, int64_t>(dataset, n_rows, dim));
   }

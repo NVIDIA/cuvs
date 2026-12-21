@@ -1050,4 +1050,179 @@ TEST(IvfRabitqBitplaneFixedOrderGemm, SkinnyEqualsTiled)
   }
 }
 
+// A one-row product (a single query, a build chunk or a list of one row) is bit for bit its row of
+// the batched product: through the tiled, skinny and one-row kernels and the dispatchers that the
+// rotation calls (fixed_order_xwt, fixed_order_xwt_rows), as one row of a strided batch, for k of
+// several stages, a partial last stage and beyond the skinny kernel's shared-memory limit, with
+// wide magnitudes, exact zeros, subnormals and cancellations.
+TEST(IvfRabitqBitplaneFixedOrderGemm, OneRowEqualsSkinnyAndTiled)
+{
+  raft::resources res;
+  auto stream  = raft::resource::get_cuda_stream(res);
+  namespace bp = detail::bitplane;
+  struct shape {
+    int64_t n, k;
+  };
+  auto bits_equal = [](const std::vector<float>& a, const float* b, size_t count) {
+    return std::memcmp(a.data(), b, count * sizeof(float)) == 0;
+  };
+  for (auto sh : {shape{64, 64},
+                  shape{128, 128},
+                  shape{192, 192},
+                  shape{320, 320},
+                  shape{768, 768},
+                  shape{1024, 1024},
+                  shape{1536, 1536},
+                  shape{2048, 2048},
+                  shape{100, 36},
+                  shape{128, 17},
+                  shape{64, 1},
+                  shape{33, 129},
+                  shape{1, 300},
+                  shape{31, 256}}) {
+    for (int kind = 0; kind < 3; kind++) {
+      constexpr int64_t m = 5;  // rows of the strided batch
+      const int64_t ldx = sh.k + 3, ldw = sh.k + 5, ldo = sh.n + 2;
+      std::vector<float> x(m * ldx, 0.f), w(sh.n * ldw, 0.f);
+      std::mt19937 gen(uint32_t(sh.n * 7919 + sh.k * 31 + kind));
+      std::normal_distribution<float> nd(0.f, 1.f);
+      std::uniform_int_distribution<int> ex(-20, 20);
+      for (int64_t i = 0; i < m; i++) {
+        for (int64_t kk = 0; kk < sh.k; kk++) {
+          float v = std::ldexp(nd(gen), ex(gen));  // kind 0: wide magnitudes
+          if (kind == 1) {                         // exact zeros of both signs and subnormals
+            const int c = int(gen() % 4);
+            v           = c == 0 ? 0.f : (c == 1 ? -0.f : (c == 2 ? nd(gen) * 1e-40f : nd(gen)));
+          } else if (kind == 2) {  // pairs that cancel, then a small remainder
+            v = (kk % 2 == 0) ? std::ldexp(nd(gen), 10) : -x[i * ldx + kk - 1];
+            if (kk + 1 == sh.k) { v = nd(gen) * 1e-3f; }
+          }
+          x[i * ldx + kk] = v;
+        }
+      }
+      for (int64_t j = 0; j < sh.n; j++) {
+        for (int64_t kk = 0; kk < sh.k; kk++) {
+          w[j * ldw + kk] = nd(gen);
+        }
+      }
+      if (kind == 2) {  // the cancelling pairs meet equal weights
+        for (int64_t j = 0; j < sh.n; j++) {
+          for (int64_t kk = 1; kk < sh.k; kk += 2) {
+            w[j * ldw + kk] = w[j * ldw + kk - 1];
+          }
+        }
+      }
+      auto dx = raft::make_device_vector<float, int64_t>(res, m * ldx);
+      auto dw = raft::make_device_vector<float, int64_t>(res, sh.n * ldw);
+      auto ob = raft::make_device_vector<float, int64_t>(res, m * ldo);
+      auto o1 = raft::make_device_vector<float, int64_t>(res, sh.n);
+      raft::copy(dx.data_handle(), x.data(), x.size(), stream);
+      raft::copy(dw.data_handle(), w.data(), w.size(), stream);
+      for (bool compensated : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "n=" << sh.n << " k=" << sh.k << " kind=" << kind
+                                          << " compensated=" << compensated);
+        const float* px = dx.data_handle();
+        const float* pw = dw.data_handle();
+        const bool skinny_fits =
+          sh.k * bp::kSkinnyRows * int64_t{sizeof(float)} <= 48 * 1024;  // its x staging
+        auto run = [&](int which, const float* xr, int64_t rows, float* out, int64_t lo) {
+          // 0 tiled, 1 skinny, 2 one-row kernel, 3 fixed_order_xwt, 4 fixed_order_xwt_rows
+          if (compensated) {
+            if (which == 0)
+              bp::fixed_order_xwt_tiled<true>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 1)
+              bp::fixed_order_xwt_skinny<true>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 2) bp::fixed_order_xwt_row<true>(res, xr, pw, ldw, out, sh.n, sh.k);
+            if (which == 3)
+              bp::fixed_order_xwt<true>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 4)
+              bp::fixed_order_xwt_rows<true>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+          } else {
+            if (which == 0)
+              bp::fixed_order_xwt_tiled<false>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 1)
+              bp::fixed_order_xwt_skinny<false>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 2) bp::fixed_order_xwt_row<false>(res, xr, pw, ldw, out, sh.n, sh.k);
+            if (which == 3)
+              bp::fixed_order_xwt<false>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+            if (which == 4)
+              bp::fixed_order_xwt_rows<false>(res, xr, ldx, pw, ldw, out, lo, rows, sh.n, sh.k);
+          }
+        };
+        // the reference: the tiled kernel over the whole strided batch (the row padding past n is
+        // never written: set, so that the copy to the host reads only initialized memory)
+        RAFT_CUDA_TRY(
+          cudaMemsetAsync(ob.data_handle(), 0xff, ob.size() * sizeof(float), stream.get()));
+        run(0, px, m, ob.data_handle(), ldo);
+        const auto ref = test::to_host(res, ob.view());
+        if (skinny_fits) {  // the skinny kernel over the batch agrees (as SkinnyEqualsTiled checks)
+          RAFT_CUDA_TRY(
+            cudaMemsetAsync(ob.data_handle(), 0xff, ob.size() * sizeof(float), stream.get()));
+          run(1, px, m, ob.data_handle(), ldo);
+          const auto sk = test::to_host(res, ob.view());
+          for (int64_t i = 0; i < m; i++) {
+            ASSERT_TRUE(
+              bits_equal(std::vector<float>(ref.begin() + i * ldo, ref.begin() + i * ldo + sh.n),
+                         sk.data() + i * ldo,
+                         sh.n))
+              << "skinny batch row " << i;
+          }
+        }
+        for (int64_t i = 0; i < m; i++) {
+          const std::vector<float> want(ref.begin() + i * ldo, ref.begin() + i * ldo + sh.n);
+          for (int which = 0; which <= 4; which++) {
+            if (which == 1 && !skinny_fits) { continue; }
+            RAFT_CUDA_TRY(
+              cudaMemsetAsync(o1.data_handle(), 0xff, o1.size() * sizeof(float), stream.get()));
+            run(which, px + i * ldx, 1, o1.data_handle(), sh.n);
+            const auto got = test::to_host(res, o1.view());
+            EXPECT_TRUE(bits_equal(want, got.data(), sh.n))
+              << "row " << i << " alone, path " << which;
+          }
+        }
+      }
+    }
+  }
+}
+
+// rotate_rows at one row (a query searched alone, a build chunk of one row, a list of one row)
+// gives the bits of the same row rotated in a batch, with the index's Haar rotation.
+TEST(IvfRabitqBitplaneFixedOrderGemm, RotateOneRowEqualsBatch)
+{
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+  for (uint32_t dim : {96u, 100u, 768u}) {
+    const int64_t n = 2000, m = 37;
+    auto data   = test::clustered_data(n, dim, 8, 11 + dim);
+    auto d_data = test::to_device(res, data, n, dim);
+    bitplane_index_params ip;
+    ip.n_lists       = 8;
+    ip.rotation      = rotation_kind::haar;
+    ip.level_bits    = {2};
+    ip.bits_per_dim  = 2;
+    auto index       = build(res, ip, raft::make_const_mdspan(d_data.view()));
+    const int64_t pd = index.padded_dim();
+    std::vector<float> q(m * pd, 0.f);
+    std::mt19937 gen(dim);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (int64_t i = 0; i < m; i++) {
+      for (uint32_t t = 0; t < dim; t++) {
+        q[i * pd + t] = nd(gen);
+      }
+    }
+    auto dq = raft::make_device_vector<float, int64_t>(res, m * pd);
+    auto ub = raft::make_device_vector<float, int64_t>(res, m * pd);
+    auto u1 = raft::make_device_vector<float, int64_t>(res, pd);
+    raft::copy(dq.data_handle(), q.data(), q.size(), stream);
+    detail::bitplane::rotate_rows(res, index, dq.data_handle(), ub.data_handle(), m);
+    const auto batch = test::to_host(res, ub.view());
+    for (int64_t i = 0; i < m; i++) {
+      detail::bitplane::rotate_rows(res, index, dq.data_handle() + i * pd, u1.data_handle(), 1);
+      const auto one = test::to_host(res, u1.view());
+      EXPECT_EQ(0, std::memcmp(one.data(), batch.data() + i * pd, pd * sizeof(float)))
+        << "dim " << dim << " row " << i;
+    }
+  }
+}
+
 }  // namespace cuvs::neighbors::ivf_rabitq

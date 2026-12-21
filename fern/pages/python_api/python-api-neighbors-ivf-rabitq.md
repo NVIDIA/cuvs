@@ -43,6 +43,7 @@ while it is searched.
 | `refine_records` | property |
 | `has_rows` | property |
 | `rows_order` | property |
+| `pinned_bytes` | property |
 
 ### trained
 
@@ -138,6 +139,17 @@ def rows_order(self)
 
 The order of the attached rows, "dataset" or "index".
 
+### pinned_bytes
+
+```python
+def pinned_bytes(self)
+```
+
+Bytes of pinned host memory the index holds: the levels past
+``device_levels`` (unless read from a level file), a host id map, the
+rows of a "pinned" row file (not the staging pools of row and level
+files).
+
 ## BitplaneIndexParams
 
 ```python
@@ -177,7 +189,7 @@ Every parameter left as None keeps the library default.
 | `device_levels` | `int, default = 0` | The number of leading code levels kept in device memory (0: all); the others go to pinned host memory. Level 0 is always in device memory. |
 | `id_map` | `str, default = "device"` | Placement of the position to dataset index map (8 bytes per row), "device" or "host". |
 | `batch_size` | `int, default = 65536` | The number of rows encoded per batch of the build. |
-| `row_file_path` | `str or os.PathLike, default = None` | When set, the build also writes the dataset to this file in the index's order (see RowFile): a cuvs-bench binary file (``.fbin`` for float32 rows, ``.f16bin`` for float16 rows) with a header of two uint32 values (rows, dim), whose row ``p`` is the dataset row at position ``p``. Attach it with ``RowFile(path, offset=8, order="index")``. The file is written as ``path + ".tmp"``, synced and renamed, so it is either complete or untouched. Do not name the dataset's own file: the write would replace it. A host build refuses a path (or its ``.tmp`` name) that is the file its dataset is mapped from (the same device and inode); a device build cannot tell where its dataset came from. |
+| `row_file_path` | `str or os.PathLike, default = None` | When set, the build also writes the dataset to this file in the index's order (see RowFile): a cuvs-bench binary file (``.fbin`` for float32 rows, ``.f16bin`` for float16 rows) with a header of two uint32 values (rows, dim), whose row ``p`` is the dataset row at position ``p``. Attach it with ``RowFile(path, offset=8, order="index")``. A host dataset is read in order, as reorder_rows reads its input, with the buffer it takes by default. The file is written before the index's arrays are allocated (so they do not shrink that buffer), and a build that fails after that leaves the complete file. It is written as ``path + ".tmp"``, synced and renamed, so it is either complete or untouched. Do not name the dataset's own file: the write would replace it. A host build refuses a path (or its ``.tmp`` name) that is the file its dataset is mapped from (the same device and inode); a device build cannot tell where its dataset came from. |
 
 **Constructor**
 
@@ -309,6 +321,55 @@ def batch_size(self)
 
 ```python
 def row_file_path(self)
+```
+
+## LevelFile
+
+```python
+class LevelFile
+```
+
+A file holding the refine levels of a bit-plane index (see
+write_level_file, update_levels and
+load_bitplane).
+
+The file holds every refine level (levels 1, 2, ...) of one index, byte
+for byte the records the index keeps in memory (see ``refine_records``
+of BitplaneIndexParams): a 4 KiB header, then each level's
+array in level order (whole 4 KiB blocks of records, in position
+order). No record straddles a block, so a refine level reads one 4 KiB
+page for each record it needs.
+
+A level file is a capacity option, not a speed option: use it when the
+refine levels do not fit in host RAM. Refine-level reads are not
+pruned, so a search reads far more from the drive. On Deep-100M with
+2-bit levels (batches of 128 queries, rows read "direct" in the index's
+order) a level file read "direct" ran at 0.26-0.28x the speed of pinned
+levels uncapped and 0.06x for best-k 100, limited by the drive's reads
+per second and bandwidth; read "buffered" from a warm page cache it ran
+at 0.67-0.86x. It frees the pinned host memory of the levels (12.8 GB
+there).
+
+Building and loading: the build keeps every level in memory, the levels
+past ``device_levels`` in pinned host memory (see
+memory_estimate), so the build host must be able to pin
+them. Write the level file there (write_level_file) and the
+index (save_bitplane); a search host that cannot pin the
+levels loads the index with ``load_bitplane(path, levels=LevelFile(...))``,
+which never allocates them.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
+| `io_mode` | `str, default = "buffered"` | How the levels are read: "pinned" reads them into pinned host memory the index owns when the file is attached; "buffered" (through the page cache) and "direct" (O_DIRECT, where the file system supports it) keep them on the file, and a search reads the records of each refine level's undecided pairs from it. Every mode gives the same answers. With "buffered", every reader thread reads through a descriptor of its own on the file, as a RowFile's do. |
+| `io_threads` | `int, default = 0` | The most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the records of one refine level of a search; 0 picks four times the hardware threads, between 16 and 64. |
+
+**Constructor**
+
+```python
+def __init__(self, path, io_mode="buffered", io_threads=0)
 ```
 
 ## RangeSearchParams
@@ -600,13 +661,18 @@ bool
 `@auto_sync_resources`
 
 ```python
-def load_bitplane(filename, device_levels=None, id_map=None, resources=None)
+def load_bitplane(filename, device_levels=None, id_map=None, levels=None, resources=None)
 ```
 
 Loads a bit-plane index from a file written by save_bitplane.
 
 The index has no rows: attach them with update_rows before
-searching.
+searching. With ``levels``, the refine levels past ``device_levels``
+come from that level file instead of the index file: the index
+allocates no memory for them, and the file is attached and checked as
+update_levels does (with ``io_mode="pinned"`` the levels are
+read from it into pinned host memory). A host that cannot pin the
+refine levels loads an index this way.
 
 **Parameters**
 
@@ -615,6 +681,7 @@ searching.
 | `filename` | `str, bytes or os.PathLike` | Name of the file. |
 | `device_levels` | `Optional int` | The number of leading code levels to keep in device memory (0: all; the others in pinned host memory). Default: as saved. |
 | `id_map` | `Optional str` | Placement of the id map, "device" or "host". Default: as saved. |
+| `levels` | `Optional LevelFile` | The level file of the index's refine levels past ``device_levels`` (there must be at least one). Default: the levels come from the index file. |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Returns**
@@ -774,7 +841,9 @@ The output is assembled in a host buffer, one range of positions at a
 time, and the input is read in order once per range, 64 MiB at a time
 (through the page cache with ``io_mode="buffered"``, with O_DIRECT
 otherwise). On top of the buffer: the 64 MiB input block and a host
-copy of the id map's inverse (8 bytes per row).
+copy of the id map's inverse (8 bytes per row). An index with refine
+levels in pinned host memory leaves that much less for the default
+buffer.
 
 **Parameters**
 
@@ -862,6 +931,11 @@ def save_bitplane(filename, BitplaneIndex index not None, resources=None)
 
 Saves a bit-plane index to a file. The attached rows are not saved.
 
+An index whose refine levels past ``device_levels`` are not in memory
+(read from a level file with ``io_mode="buffered"`` or "direct", or
+dropped by a failed "pinned" attach) is refused before anything is
+written: attach the level file with ``io_mode="pinned"`` first.
+
 **Parameters**
 
 | Name | Type | Description |
@@ -884,6 +958,41 @@ Saves a bit-plane index to a file. The attached rows are not saved.
 False
 >>> ivf_rabitq.update_rows(loaded, dataset)
 ```
+
+## update_levels
+
+`@auto_sync_resources`
+
+```python
+def update_levels(BitplaneIndex index not None, levels, resources=None)
+```
+
+Attach a level file: the refine levels past ``device_levels`` come
+from it (see LevelFile).
+
+The file is opened read-only and checked: its header must describe this
+index (its shape, level schedule and record layout, and the level-0
+codes of sampled positions, which tell the build apart), and sampled
+records of every level it serves must match the header's hashes.
+``io_mode="pinned"`` reads the levels into the index's pinned host
+memory (allocated first if the index has none; if the read fails the
+levels are dropped, and a search fails until a later attach).
+``"buffered"`` and ``"direct"`` free that pinned memory at once and
+keep the file: before each refine level, a search gathers the records
+of the level's undecided pairs from it (and synchronizes its stream to
+do so). Levels in device memory stay there. Every mode gives the same
+answers.
+
+It must not run while a search of the index runs: synchronize the
+streams of the index's searches first.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `levels` | `LevelFile` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
 
 ## update_rows
 
@@ -934,4 +1043,49 @@ True
 ...     cp.asnumpy(dataset).tofile(path)
 ...     ivf_rabitq.update_rows(
 ...         index, ivf_rabitq.RowFile(path, io_mode="pinned"))
+```
+
+## write_level_file
+
+`@auto_sync_resources`
+
+```python
+def write_level_file(BitplaneIndex index not None, path, resources=None)
+```
+
+Write the refine levels of an index to a level file (see
+LevelFile).
+
+Every refine level is written, so the file serves any
+``device_levels``. The levels must be in memory (device or pinned host
+memory, not on a level file). ``path`` is written as ``path + ".tmp"``,
+synced and renamed, so it is either complete or untouched.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `path` | `str, bytes or os.PathLike` | The file to write. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Examples**
+
+```python
+>>> import os, tempfile
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> params = ivf_rabitq.BitplaneIndexParams(n_lists=64, device_levels=1)
+>>> index = ivf_rabitq.build_bitplane(params, dataset)
+>>> with tempfile.TemporaryDirectory() as tmp:
+...     index_path = os.path.join(tmp, "index.bin")
+...     level_path = os.path.join(tmp, "levels.bin")
+...     ivf_rabitq.write_level_file(index, level_path)
+...     ivf_rabitq.save_bitplane(index_path, index)
+...     loaded = ivf_rabitq.load_bitplane(
+...         index_path,
+...         levels=ivf_rabitq.LevelFile(level_path, io_mode="pinned"))
+>>> loaded.pinned_bytes > 0
+True
 ```

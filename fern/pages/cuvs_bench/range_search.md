@@ -74,7 +74,7 @@ With radius `r` and tolerance `tol`, a pair is *must-find* if it is inside the r
 
 A search parameter `timed_queries: N` makes the timed loop cycle over the first `N` queries only (in whole batches), for example to time the same queries as another benchmark; the quality counters always cover every query.
 
-**Page cache.** A search that reads files while it searches (bit-plane `rows: file` with `io_mode` `buffered` or `direct`) must state its page-cache protocol, `cache: cold` or `cache: warm`; a run without it fails. Every number of such a run is a cold or a warm number:
+**Page cache.** A search that reads files while it searches (bit-plane `rows: file` with `io_mode` `buffered` or `direct`: the base file, or the index-ordered file with `row_order: index`; bit-plane `levels: file` read `buffered` or `direct`: the level file) must state its page-cache protocol, `cache: cold` or `cache: warm`; a run without it fails. Every number of such a run is a cold or a warm number:
 
 - `cold`: the files' pages are evicted from the page cache before every timed call and every call of the quality pass, and once before an open-loop experiment (outside the timing, `posix_fadvise(POSIX_FADV_DONTNEED)` on these files only: no privileges needed, no other file touched). A call still shares the pages it reads itself. `DONTNEED` cannot evict pages that another process has mapped, nor dirty pages; `page_cache_share_start` (0 after a full eviction) is the check.
 - `warm`: every timed query is searched once before the timed loop, so that the pages they read are in the page cache as far as memory allows.
@@ -173,7 +173,7 @@ The packaged cap groups: `range_cap` and `range_file_cap` (bit-plane), `range_ca
 | Algorithm | Range groups | Parameters |
 | --- | --- | --- |
 | `cuvs_ivf_flat` | `range`, `range_all_lists`, `range_calibrated`, `range_cap` (its range search); `range_topk`, `range_topk_cap` | search: `max_k` and `select` (see [Result cap](#result-cap)), `cuda_graph` (replay each batch size's call from a CUDA graph, captured after a warm-up call with a stream-ordered workspace), `probe_margin` (probe a list when its gap to the radius is at most this margin; omitted, every list is probed) or `calibrated: true`; build: `calibrate: true`, `calib_coverage`, `calib_alpha` |
-| `cuvs_ivf_rabitq_bitplane` | `range`, `range_file`, `range_large`, `range_scan_kernels`, `range_shards` | see [The bit-plane index](#the-bit-plane-index) |
+| `cuvs_ivf_rabitq_bitplane` | `range`, `range_file`, `range_file_order`, `range_levels_file`, `range_large`, `range_records`, `range_scan_kernels`, `range_shards`, `range_cap`, `range_file_cap` | see [The bit-plane index](#the-bit-plane-index) |
 | `cuvs_ivf_pq`, `cuvs_cagra`, `cuvs_brute_force`, `cuvs_ivf_rabitq` | `range_topk`, `range_topk_cap` | the algorithm's search parameters, `topk`, `refine` (`cuvs_cagra` without `itopk`: the range mode's configuration sets `itopk` to `topk` when `topk` is above CAGRA's default of 64; top-k runs are unchanged) |
 
 Calibration at build time uses the dataset's `tune_query_file` and `tune_groundtruth_file`, at every fixed radius of the dataset, and is saved next to the index file (`<index>.range_calibration`).
@@ -188,7 +188,10 @@ The bit-plane index does not store its rows: the benchmark attaches the base set
 | --- | --- |
 | `range` | Everything in GPU memory: `bits_per_dim` 2 / 4 / 6 with balanced and Lloyd lists, calibrated; calibrated and certified probing, exact off and on, CUDA graphs off and on, and the level-0 scans `auto` and `mma` (`mma` with the group size chosen, 16 or 32 queries per group). |
 | `range_file` | Level 0 in GPU memory, the refine levels in pinned host memory, the rows read from the base file in place (`rows: file`): an index larger than GPU memory. Lloyd and balanced lists; rows read `buffered` (cold and warm) and `direct`. |
+| `range_file_order` | The rows on file in the index's order against dataset order (`row_order: index` and `dataset`), on one index with Lloyd lists whose build also writes the index-ordered file; rows read `buffered` (cold and warm) and `direct`. |
 | `range_large` | A billion rows on one 32 GB GPU: a 1-bit level 0 with fp16 factors in GPU memory; the refine levels, their factors and the id map in pinned host memory; rows from the file or from pinned host memory. |
+| `range_records` | The refine-record layouts against each other (`refine_records: aligned` and `packed`), with the refine levels in pinned host memory. |
+| `range_levels_file` | The refine levels on a level file against pinned host memory (`levels: host` and `file`), on one Lloyd index whose build writes the index-ordered row file and the level file; rows read `direct` in the index's order throughout; the level file read `direct`, and `buffered` cold and warm; uncapped and at `max_k` 100 (`select: any` and `best`). |
 | `range_scan_kernels` | The level-0 scan kernels (`dp4a`, `mma`) against each other, with a 1-bit and a 2-bit level 0. |
 | `range_shards` | One index per GPU over row ranges (`shards: 4`); see [Shards](#shards). |
 | `range_cap`, `range_file_cap` | The result cap: Lloyd lists, without a cap and at 1, 10 and 100 times the median answer, with and without exact totals; in GPU memory, and with the rows read from the base file. See [Result cap](#result-cap). |
@@ -201,6 +204,7 @@ Build keys:
 | `bits_per_dim` | (6) | Code bits per padded dimension. |
 | `level_bits` | `"1,3,2"` or `[1, 3, 2]` (2-bit levels) | The bits of every code level, most significant first; they sum to `bits_per_dim`. Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4. |
 | `level0_factors` | `float32`, `float16` (`float32`) | Storage of level 0's correction factors; `float16` takes 8 bytes per row and keeps the decisions rigorous. |
+| `refine_records` | `aligned`, `packed` (`aligned`) | The padding of each row's record in the refine levels: to a multiple of 32 bytes, the sector the GPU reads (`aligned`: a record starts a sector, the fastest reads), or of 16 bytes (`packed`: almost no memory over the codes and factors, slightly slower reads). It matters with the refine levels in pinned host memory (`device_levels`); with every level in GPU memory both layouts search as fast. |
 | `device_levels` | (0: all) | The leading code levels kept in GPU memory; the rest in pinned host memory. |
 | `id_map` | `device`, `host` (`device`) | Where the position-to-id map lives. |
 | `kmeans_type` | `balanced`, `lloyd` (`balanced`) | The k-means that trains the lists. |
@@ -211,6 +215,9 @@ Build keys:
 | `seed` | | Seed of the rotation and the k-means. |
 | `encode_batch_size` | | Rows encoded per batch at build time. |
 | `calibrate`, `calib_coverage`, `calib_alpha` | | Calibrate the probe margins at build time, as for IVF-Flat. |
+| `row_file_path` | | A file of the rows in the index's order, for `row_order: index`: a cuvs-bench binary file whose row `p` is the row at the index's position `p`, so a list's rows are contiguous. A relative path is taken from the base file's directory. The build writes it (`.tmp`, synced, renamed), and the build time includes the write; give each build its own file. It must not be the base file (the build fails). Not with `shards`. |
+| `level_file_path` | | A file of the refine levels (the levels past level 0; see `level_file` in `cuvs/neighbors/ivf_rabitq_bitplane.hpp`), for `levels: file`. Relative to the base file's directory; the build writes it after the index is built (the build time includes the write). It needs `device_levels` of at least 1. A saved index with a level file is loaded without its refine levels (no pinned host memory for them), and each search attaches them as it asks: `levels: host` reads them into pinned host memory. It must not be the base file or the row file. Not with `shards`. |
+| `reorder` | (`false`) | Write `row_file_path` with the library's `reorder_rows` from the base file once the index is built, instead of in the build (the same bytes; it reads the whole base file, so not with a subset). |
 | `shards` | (1) | One index per GPU over row ranges; see [Shards](#shards). |
 
 Search keys:
@@ -228,7 +235,10 @@ Search keys:
 | `rows` | `device`, `host`, `file`, `mapped` (`device`) | The rows the exact level reads: copied to GPU memory once (`device`); a pinned host copy read over PCIe (`host`); read in place from the dataset's base file (`file`); the base file's mapping registered read-only and read over PCIe (`mapped`: no copy, but the registration pins every page of the file in host memory, the footprint of `host`, and needs a GPU and driver that support read-only registration). |
 | `io_mode` | `pinned`, `buffered`, `direct` (`buffered`) | `rows: file`: how the rows are read. `pinned` loads the whole file range into pinned memory the index owns when the rows are attached (no file reads while searching; the footprint of `host`). `buffered` reads through the page cache: rows read before come from memory, at the cost of page-cache memory (reclaimable, shared with other processes) and one more copy into pinned staging. `direct` reads with `O_DIRECT` where the file system supports it: no page cache, the same latency cold and warm. |
 | `io_threads` | (0: four times the hardware threads, 16 to 64) | `rows: file`: the most `pread` threads of one search call. |
-| `cache` | `cold`, `warm` | `rows: file` read `buffered` or `direct`: the page-cache protocol, required; see [Page cache](#metrics). |
+| `row_order` | `dataset`, `index` (`dataset`) | `rows: file`: the order of the rows read. `dataset` reads the base file; `index` reads the build's `row_file_path`, where the rows a batch takes from a list share pages and coalesce into fewer reads (it gains where rows are much smaller than a page). Both give the same answers; the index checks the file against the rows it was built from, so a file in the wrong order fails. `index` without `row_file_path`, or without `rows: file`, is an error. Not with `shards`. |
+| `levels` | `host`, `file` (`host`) | The refine levels past `device_levels`: in pinned host memory, or read from the build's `level_file_path`. `file` without `level_file_path` is an error. Not with `cuda_graph` or `shards`. |
+| `levels_io_mode` | `pinned`, `buffered`, `direct` (`buffered`) | `levels: file`: how the level file is read, as `io_mode` reads a row file (`pinned` reads it into pinned host memory when it is attached); the reads use `io_threads`. A level file is a capacity option: the search reads far more than the rows alone. |
+| `cache` | `cold`, `warm` | `rows: file` or `levels: file` read `buffered` or `direct`: the page-cache protocol, required; see [Page cache](#metrics). |
 | `cuda_graph` | (`false`) | Replay each batch size's call from a CUDA graph, captured after a warm-up call; not with `rows: file` or `shards`. |
 | `max_k` | (0: no cap) | At most `max_k` pairs per query; see [Result cap](#result-cap). Not with `shards` yet. |
 | `select` | `any`, `best` (`any`) | With `max_k`: which pairs a capped row holds, any `max_k` or the `max_k` nearest; see [Result cap](#result-cap). Not with `shards` yet. |

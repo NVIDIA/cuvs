@@ -5,10 +5,15 @@
 
 #include "build.cuh"
 #include "codes.cuh"
+#include "level_file.cuh"
 #include "row_order.cuh"
 #include "serialize.cuh"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+
+#include <cerrno>
+#include <cstring>
+#include <fstream>
 
 namespace cuvs::neighbors::ivf_rabitq {
 
@@ -44,18 +49,22 @@ namespace cuvs::neighbors::ivf_rabitq {
                    const std::string& filename,                                            \
                    bitplane_index<T, int64_t>* index,                                      \
                    std::optional<uint32_t> device_levels,                                  \
-                   std::optional<memory_placement> id_map)                                 \
+                   std::optional<memory_placement> id_map,                                 \
+                   const std::optional<level_file>& levels)                                \
   {                                                                                        \
+    using detail::bitplane::deserialize_impl;                                              \
     cuvs::util::kvikio_file_reader reader(filename);                                       \
-    *index = detail::bitplane::deserialize_impl<T>(res, reader, device_levels, id_map);    \
+    *index = deserialize_impl<T>(res, reader, device_levels, id_map, levels);              \
   }                                                                                        \
   void deserialize(raft::resources const& res,                                             \
                    std::istream& is,                                                       \
                    bitplane_index<T, int64_t>* index,                                      \
                    std::optional<uint32_t> device_levels,                                  \
-                   std::optional<memory_placement> id_map)                                 \
+                   std::optional<memory_placement> id_map,                                 \
+                   const std::optional<level_file>& levels)                                \
   {                                                                                        \
-    *index = detail::bitplane::deserialize_impl<T>(res, is, device_levels, id_map);        \
+    using detail::bitplane::deserialize_impl;                                              \
+    *index = deserialize_impl<T>(res, is, device_levels, id_map, levels);                  \
   }                                                                                        \
   void reorder_rows(raft::resources const& res,                                            \
                     const bitplane_index<T, int64_t>& index,                               \
@@ -79,6 +88,47 @@ namespace cuvs::neighbors::ivf_rabitq {
 CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(float)
 CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(half)
 #undef CUVS_INST_IVF_RABITQ_BITPLANE_BUILD
+
+void reorder_rows(raft::resources const& res,
+                  const std::string& index_path,
+                  const row_file& in,
+                  const std::string& out_path,
+                  uint64_t buffer_bytes)
+{
+  std::ifstream is(index_path, std::ios::binary);
+  RAFT_EXPECTS(is.good(), "ivf_rabitq reorder_rows: cannot open %s", index_path.c_str());
+  // the output must not replace the index file either (checked before anything is written)
+  const auto index_id = detail::bitplane::identity_of_path(index_path);
+  RAFT_EXPECTS(index_id.has_value(),
+               "ivf_rabitq reorder_rows: cannot stat %s: %s",
+               index_path.c_str(),
+               std::strerror(errno));
+  detail::bitplane::refuse_output_over_input(
+    *index_id, "the index file " + index_path, out_path, "ivf_rabitq reorder_rows");
+  const auto r = detail::bitplane::read_serialized_row_order(res, is);
+  if (cuvs::util::validate_serialized_dtype<float>(r.dtype, sizeof(r.dtype))) {
+    detail::bitplane::reorder_rows<float>(
+      res, r.n_rows, r.dim, r.fingerprint, r.ids.data(), in, out_path, buffer_bytes);
+  } else if (cuvs::util::validate_serialized_dtype<half>(r.dtype, sizeof(r.dtype))) {
+    detail::bitplane::reorder_rows<half>(
+      res, r.n_rows, r.dim, r.fingerprint, r.ids.data(), in, out_path, buffer_bytes);
+  } else {
+    RAFT_FAIL("ivf_rabitq reorder_rows: %s holds neither float nor half rows", index_path.c_str());
+  }
+}
+
+void write_level_file(raft::resources const& res,
+                      const bitplane_index<float, int64_t>& index,
+                      const std::string& path)
+{
+  detail::bitplane::write_level_file<float>(res, index, path);
+}
+void write_level_file(raft::resources const& res,
+                      const bitplane_index<half, int64_t>& index,
+                      const std::string& path)
+{
+  detail::bitplane::write_level_file<half>(res, index, path);
+}
 
 namespace helpers::bitplane_codepacker {
 

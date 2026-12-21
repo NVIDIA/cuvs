@@ -825,6 +825,12 @@ struct refine_args {
    * trips; with every level in device memory, the direct kernel reads the records in place.
    */
   bool staged;
+  /**
+   * Per level, for a level read from a level file: each pair's slot in the records gathered for
+   * the batch (`levels` then holds them compactly, with no blocks), which the staged loads read
+   * instead of the pair's position; nullptr for a level in memory.
+   */
+  const uint32_t* slots[kMaxLevels];
   const int64_t* ids;
   const float* u;  ///< fp32 rotated queries [n_queries, padded_dim], natural order
   const query_params* qp;
@@ -970,7 +976,7 @@ RAFT_KERNEL refine_kernel(refine_args a)
         if (i >= a.load_vectors[j]) { continue; }
         if (j != cj) {
           cj  = j;
-          rec = a.levels.row(static_cast<int>(j), pos);
+          rec = a.levels.row(static_cast<int>(j), a.slots[j] != nullptr ? a.slots[j][w] : pos);
         }
         v[u]   = reinterpret_cast<const uint4*>(rec)[i];
         dst[u] = a.slot_offset[j] + 16 * i;

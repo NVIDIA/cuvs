@@ -212,19 +212,30 @@ auto serialized_row_dtype(const char* filename) -> DLDataType
             dtype.kind);
 }
 
+/** The C++ level file of a C one. */
+auto level_file_of(const cuvsIvfRabitqBitplaneLevelFile& f) -> bp::level_file
+{
+  RAFT_EXPECTS(f.path != nullptr, "the level file's path must not be NULL");
+  return bp::level_file{std::string(f.path), io_mode_of(f.io_mode), f.io_threads};
+}
+
+/** Loads an index file into `index` with the file's row type and the given placement overrides. */
 void deserialize_into(cuvsResources_t res,
                       const char* filename,
                       std::optional<uint32_t> device_levels,
                       std::optional<bp::memory_placement> id_map,
+                      const cuvsIvfRabitqBitplaneLevelFile* levels,
                       cuvsIvfRabitqBitplaneIndex_t index)
 {
   RAFT_EXPECTS(filename != nullptr && index != nullptr, "filename and index must not be NULL");
   auto res_ptr     = reinterpret_cast<raft::resources*>(res);
   const auto dtype = serialized_row_dtype(filename);
+  std::optional<bp::level_file> level_file;
+  if (levels != nullptr) { level_file = level_file_of(*levels); }
   index->index.emplace<std::monostate>();
   dispatch_row_type(dtype, [&]<typename T>() {
     bp::bitplane_index<T, int64_t> idx(*res_ptr);
-    bp::deserialize(*res_ptr, std::string(filename), &idx, device_levels, id_map);
+    bp::deserialize(*res_ptr, std::string(filename), &idx, device_levels, id_map, level_file);
     index->index.template emplace<bp::bitplane_index<T, int64_t>>(std::move(idx));
   });
 }
@@ -701,7 +712,7 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneDeserialize(cuvsResources_t res,
                                                         cuvsIvfRabitqBitplaneIndex_t index)
 {
   return cuvs::core::translate_exceptions(
-    [=] { deserialize_into(res, filename, std::nullopt, std::nullopt, index); });
+    [=] { deserialize_into(res, filename, std::nullopt, std::nullopt, nullptr, index); });
 }
 
 extern "C" cuvsError_t cuvsIvfRabitqBitplaneDeserializeWithPlacement(
@@ -709,12 +720,13 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneDeserializeWithPlacement(
   const char* filename,
   const uint32_t* device_levels,
   const cuvsIvfRabitqBitplanePlacement* id_map,
+  const cuvsIvfRabitqBitplaneLevelFile* levels,
   cuvsIvfRabitqBitplaneIndex_t index)
 {
   return cuvs::core::translate_exceptions([=] {
-    std::optional<uint32_t> levels;
+    std::optional<uint32_t> n_device_levels;
     std::optional<bp::memory_placement> ids;
-    if (device_levels != nullptr) { levels = *device_levels; }
+    if (device_levels != nullptr) { n_device_levels = *device_levels; }
     if (id_map != nullptr) {
       RAFT_EXPECTS(*id_map == CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE ||
                      *id_map == CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST,
@@ -722,7 +734,40 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneDeserializeWithPlacement(
                    static_cast<int>(*id_map));
       ids = static_cast<bp::memory_placement>(*id_map);
     }
-    deserialize_into(res, filename, levels, ids, index);
+    deserialize_into(res, filename, n_device_levels, ids, levels, index);
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneUpdateLevels(cuvsResources_t res,
+                                                         cuvsIvfRabitqBitplaneIndex_t index,
+                                                         const cuvsIvfRabitqBitplaneLevelFile* file)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(file != nullptr, "file must not be NULL");
+    const auto lf = level_file_of(*file);
+    auto res_ptr  = reinterpret_cast<raft::resources*>(res);
+    with_index(index, [&](auto& idx) { idx.update_levels(*res_ptr, lf); });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneWriteLevelFile(cuvsResources_t res,
+                                                           cuvsIvfRabitqBitplaneIndex_t index,
+                                                           const char* path)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(path != nullptr, "path must not be NULL");
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    with_index(index,
+               [&](const auto& idx) { bp::write_level_file(*res_ptr, idx, std::string(path)); });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetPinnedBytes(cuvsIvfRabitqBitplaneIndex_t index,
+                                                                uint64_t* pinned_bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(pinned_bytes != nullptr, "pinned_bytes must not be NULL");
+    with_index(index, [&](const auto& idx) { *pinned_bytes = idx.pinned_bytes(); });
   });
 }
 

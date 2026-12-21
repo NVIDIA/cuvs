@@ -353,6 +353,8 @@ python -m cuvs_bench.run --search --dataset wiki_all_88M-inner --dataset-path $T
   --groups range_file --range-radius r10 -k 10 --batch-size 128 --search-mode throughput --search-threads 2
 ```
 
+The `range_file_order` group runs the same searches on one Lloyd index with the rows in dataset order and in the index's order (`row_order: dataset` and `index`, the same answers). Its build also writes the index-ordered file, `range_file_order.rows.bin` next to the base file (as large as the base file's rows: 135 GB for wiki_all 88M). Run the loop above with `--groups range_file_order`.
+
 ## 8. Latency under load (open loop)
 
 `--search-mode open_loop` measures the latency under load: it offers Poisson arrivals of single queries at `--arrival-rate` queries per second, and `--search-threads` servers take them. Each server takes every query that is waiting, up to `--batch-size`, as one batch, without waiting for more. The latency of a query runs from its scheduled arrival to the end of its batch. The first `--warmup` seconds are not measured; `--duration` seconds are; each experiment runs once. For wiki_all 88M with its rows on NVMe (the `range_file` group of section 7, whose reference configuration is `kmeans_type: lloyd`), at 100, 300 and 500 queries per second, batches of at most 128, with one and two servers:

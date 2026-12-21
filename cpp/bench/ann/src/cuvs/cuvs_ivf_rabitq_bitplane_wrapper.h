@@ -21,6 +21,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 
 #include <cuda_runtime_api.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -52,6 +53,27 @@ inline auto host_bytes_resident() -> int64_t
   int64_t pages = 0, resident = 0;
   statm >> pages >> resident;
   return resident * static_cast<int64_t>(sysconf(_SC_PAGESIZE));
+}
+
+/**
+ * The path of a file a bit-plane build writes (`row_file_path`, `level_file_path`): a relative path
+ * is taken from the directory of the dataset's base file, so one name serves every dataset.
+ */
+inline auto bitplane_file_path(const std::string& path) -> std::string
+{
+  if (path.empty() || path.front() == '/') { return path; }
+  const auto& base = configuration::singleton().get_dataset_conf().base_file;
+  const auto slash = base.rfind('/');
+  return slash == std::string::npos ? path : base.substr(0, slash + 1) + path;
+}
+
+/** Whether two paths name the same existing file (device and inode, through links). */
+inline auto same_file(const std::string& a, const std::string& b) -> bool
+{
+  struct stat sa{};
+  struct stat sb{};
+  return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 && sa.st_dev == sb.st_dev &&
+         sa.st_ino == sb.st_ino;
 }
 
 /**
@@ -169,6 +191,8 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
 
   /** Where the rows the exact level reads come from. */
   enum class rows_source { device, host, file, mapped };
+  /** Where the refine levels past `device_levels` come from. */
+  enum class levels_source { host, file };
 
   struct search_param : public search_param_base {
     cuvs::neighbors::ivf_rabitq::range_search_params params;
@@ -187,6 +211,21 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
      */
     cuvs::neighbors::ivf_rabitq::io_mode io_mode = cuvs::neighbors::ivf_rabitq::io_mode::buffered;
     uint32_t io_threads                          = 0;
+    /**
+     * File rows only: the order of the rows read. `dataset` reads the base file; `index` reads the
+     * build's index-ordered file (`row_file_path`), in which the rows of a list are contiguous, so
+     * the rows a batch takes from a list share pages.
+     */
+    cuvs::neighbors::ivf_rabitq::row_order row_order =
+      cuvs::neighbors::ivf_rabitq::row_order::dataset;
+    /**
+     * The refine levels past `device_levels`: in pinned host memory (`host`), or read from the
+     * build's level file (`file`, `level_file_path`) by `levels_io_mode` (`pinned`: read into
+     * pinned memory when attached; `buffered`, `direct`: read while searching), with `io_threads`.
+     */
+    levels_source levels = levels_source::host;
+    cuvs::neighbors::ivf_rabitq::io_mode levels_io_mode =
+      cuvs::neighbors::ivf_rabitq::io_mode::buffered;
     /** The probe margin of every query; empty probes by the certified rule. */
     std::optional<float> probe_margin{std::nullopt};
     /** Probe by the margins calibrated when the index was built. */
@@ -197,7 +236,17 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
     [[nodiscard]] auto needs_dataset() const -> bool override { return true; }
   };
 
-  using build_param = cuvs::neighbors::ivf_rabitq::bitplane_index_params;
+  /**
+   * The library's build parameters. `row_file_path` names the index-ordered row file (relative to
+   * the base file's directory), which the build writes, or with `reorder` the library's
+   * `reorder_rows` writes from the base file once the index is built (the same bytes).
+   * `level_file_path` names the level file (`write_level_file`, after the build); a saved index
+   * with one is loaded without its refine levels (`deserialize` with the level file).
+   */
+  struct build_param : public cuvs::neighbors::ivf_rabitq::bitplane_index_params {
+    bool reorder = false;
+    std::string level_file_path;
+  };
 
   cuvs_ivf_rabitq_bitplane(Metric metric, int dim, const build_param& param)
     : algo<T>(metric, dim), index_params_(param), dimension_(dim)
@@ -215,11 +264,16 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   }
 
   [[nodiscard]] auto supports_range_search() const -> bool override { return true; }
-  /** File rows read `direct`, where O_DIRECT takes effect, bypass the page cache. */
+  /**
+   * Every file of `search_files` read `direct`, where O_DIRECT takes effect, around the page cache.
+   */
   [[nodiscard]] auto search_files_direct() const -> bool override
   {
-    return attached_source_ == rows_source::file &&
-           attached_io_mode_ == cuvs::neighbors::ivf_rabitq::io_mode::direct &&
+    using cuvs::neighbors::ivf_rabitq::io_mode;
+    const bool rows   = reads_row_file();
+    const bool levels = reads_level_file();
+    return (rows || levels) && (!rows || attached_io_mode_ == io_mode::direct) &&
+           (!levels || *attached_levels_mode_ == io_mode::direct) &&
            o_direct_takes_effect(search_files());
   }
   [[nodiscard]] auto range_counters() const -> std::vector<std::pair<std::string, double>> override
@@ -228,14 +282,17 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
     if (search_param_.calibrated) { return {{"probe_rule", 0.0}}; }
     return {};
   }
-  /** The base file with `rows: file` read `buffered` or `direct` (`pinned` reads it at attach). */
+  /**
+   * The files read `buffered` or `direct` (`pinned` reads them at attach): with `rows: file` the
+   * base file, or the index-ordered file with `row_order: index`; with `levels: file` the level
+   * file.
+   */
   [[nodiscard]] auto search_files() const -> std::vector<std::string> override
   {
-    if (attached_source_ != rows_source::file ||
-        attached_io_mode_ == cuvs::neighbors::ivf_rabitq::io_mode::pinned) {
-      return {};
-    }
-    return {configuration::singleton().get_dataset_conf().base_file};
+    std::vector<std::string> files;
+    if (reads_row_file()) { files.push_back(attached_file_); }
+    if (reads_level_file()) { files.push_back(bitplane_file_path(index_params_.level_file_path)); }
+    return files;
   }
 
   auto range_search(const range_query_t<T>* queries,
@@ -286,11 +343,28 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   cuvs::neighbors::ivf_rabitq::io_mode attached_io_mode_ =
     cuvs::neighbors::ivf_rabitq::io_mode::buffered;  // rows: file, the reader options attached
   uint32_t attached_io_threads_ = 0;
+  cuvs::neighbors::ivf_rabitq::row_order attached_order_ =
+    cuvs::neighbors::ivf_rabitq::row_order::dataset;
+  std::string attached_file_;
+  // The level file's attached mode; empty while the refine levels are in memory as built.
+  std::optional<cuvs::neighbors::ivf_rabitq::io_mode> attached_levels_mode_{};
+  uint32_t attached_levels_threads_ = 0;
   std::shared_ptr<raft::device_matrix<T, int64_t, raft::row_major>> device_rows_;
   std::shared_ptr<T> pinned_rows_;
   std::shared_ptr<void> registered_rows_;
 
   void attach_rows(rows_source source);
+  void attach_levels();
+  [[nodiscard]] auto reads_row_file() const -> bool
+  {
+    return attached_source_ == rows_source::file &&
+           attached_io_mode_ != cuvs::neighbors::ivf_rabitq::io_mode::pinned;
+  }
+  [[nodiscard]] auto reads_level_file() const -> bool
+  {
+    return attached_levels_mode_.has_value() &&
+           *attached_levels_mode_ != cuvs::neighbors::ivf_rabitq::io_mode::pinned;
+  }
 
   search_param search_param_;
   std::shared_ptr<rmm::device_uvector<float>> probe_margin_;
@@ -307,10 +381,42 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
 template <typename T, typename IdxT>
 void cuvs_ivf_rabitq_bitplane<T, IdxT>::build(const T* dataset, size_t nrow)
 {
+  const auto& ds        = configuration::singleton().get_dataset_conf();
+  const auto row_file   = bitplane_file_path(index_params_.row_file_path);
+  const auto level_file = bitplane_file_path(index_params_.level_file_path);
+  if (index_params_.reorder &&
+      (ds.subset_first_row != 0 || (ds.subset_size != 0 && ds.subset_size != nrow))) {
+    throw std::runtime_error("reorder reads the whole base file; it cannot use a subset");
+  }
+  // The files the build writes (as `<path>.tmp`, then renamed) must not be the base file: for a
+  // dataset in device memory the library cannot tell.
+  for (const auto& [path, key] :
+       {std::pair{row_file, "row_file_path"}, std::pair{level_file, "level_file_path"}}) {
+    if (!path.empty() &&
+        (same_file(path, ds.base_file) || same_file(path + ".tmp", ds.base_file))) {
+      throw std::runtime_error(std::string(key) + " names the base file (" + ds.base_file +
+                               "), which the build would overwrite");
+    }
+  }
+  if (!row_file.empty() && (row_file == level_file || same_file(row_file, level_file))) {
+    throw std::runtime_error("row_file_path and level_file_path name the same file");
+  }
+  // The index-ordered row file: written by the build, or with `reorder` from the base file.
+  cuvs::neighbors::ivf_rabitq::bitplane_index_params params = index_params_;
+  params.row_file_path = index_params_.reorder ? std::string{} : row_file;
+
   index_ = std::make_shared<index_type>(cuvs::neighbors::ivf_rabitq::build(
-    handle_,
-    index_params_,
-    raft::make_host_matrix_view<const T, int64_t>(dataset, nrow, dimension_)));
+    handle_, params, raft::make_host_matrix_view<const T, int64_t>(dataset, nrow, dimension_)));
+  if (index_params_.reorder) {
+    cuvs::neighbors::ivf_rabitq::row_file in;
+    in.path    = ds.base_file;
+    in.offset  = cuvs::util::read_bin_file_header(ds.base_file, sizeof(T)).data_offset;
+    in.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::direct;
+    cuvs::neighbors::ivf_rabitq::reorder_rows(handle_, *index_, in, row_file);
+  }
+  if (!level_file.empty()) {
+    cuvs::neighbors::ivf_rabitq::write_level_file(handle_, *index_, level_file);
+  }
   if (range_calibration_params_.has_value()) {
     // A failed calibration (for example out of device memory next to a large index) must not lose
     // the build: the index is saved without margins, and a calibrated search reports them missing.
@@ -390,10 +496,11 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
   if (dataset_ == nullptr) {
     throw std::runtime_error("the bit-plane index needs its dataset rows");
   }
-  // The attach key: the placement, the rows and, for file rows, the reader options.
+  // The attach key: the placement, the rows and, for file rows, the reader options and the order.
   const bool same_reader =
     source != rows_source::file || (attached_io_mode_ == search_param_.io_mode &&
-                                    attached_io_threads_ == search_param_.io_threads);
+                                    attached_io_threads_ == search_param_.io_threads &&
+                                    attached_order_ == search_param_.row_order);
   if (attached_source_ == source && attached_rows_ == dataset_ && same_reader) { return; }
   auto stream  = raft::resource::get_cuda_stream(handle_);
   const auto n = static_cast<int64_t>(dataset_rows_);
@@ -406,16 +513,24 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
                         raft::make_host_matrix_view<const T, int64_t>(dataset_, n, dimension_));
   } else if (source == rows_source::file) {
     const auto& ds = configuration::singleton().get_dataset_conf();
-    if (ds.subset_first_row != 0 || (ds.subset_size != 0 && ds.subset_size != dataset_rows_)) {
+    const bool index_order =
+      search_param_.row_order == cuvs::neighbors::ivf_rabitq::row_order::index;
+    // Dataset order reads the base file; the index's order reads the file written at build time
+    // (the index checks either against the rows it was built from).
+    const auto path = index_order ? bitplane_file_path(index_params_.row_file_path) : ds.base_file;
+    if (!index_order &&
+        (ds.subset_first_row != 0 || (ds.subset_size != 0 && ds.subset_size != dataset_rows_))) {
       throw std::runtime_error("rows: file reads the whole base file; it cannot use a subset");
     }
-    const auto header = cuvs::util::read_bin_file_header(ds.base_file, sizeof(T));
+    const auto header = cuvs::util::read_bin_file_header(path, sizeof(T));
     cuvs::neighbors::ivf_rabitq::row_file file;
-    file.path       = ds.base_file;
+    file.path       = path;
     file.offset     = header.data_offset;
     file.io_mode    = search_param_.io_mode;
+    file.order      = search_param_.row_order;
     file.io_threads = search_param_.io_threads;
     index_->update_rows(handle_, file);
+    attached_file_ = path;
   } else {
     cudaPointerAttributes attr{};
     RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, dataset_));
@@ -459,6 +574,35 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
   attached_source_     = source;
   attached_io_mode_    = search_param_.io_mode;
   attached_io_threads_ = search_param_.io_threads;
+  attached_order_      = search_param_.row_order;
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_levels()
+{
+  using cuvs::neighbors::ivf_rabitq::io_mode;
+  const bool from_file = search_param_.levels == levels_source::file;
+  if (index_params_.level_file_path.empty()) {
+    if (from_file) {
+      throw std::runtime_error(
+        "levels: file reads the build's level file: build with level_file_path");
+    }
+    return;  // the refine levels are in memory, as built
+  }
+  // `levels: host` keeps them in pinned memory: as built, or read from the level file (`pinned`).
+  if (!from_file && !attached_levels_mode_.has_value()) { return; }
+  const auto mode = from_file ? search_param_.levels_io_mode : io_mode::pinned;
+  if (attached_levels_mode_ == mode && attached_levels_threads_ == search_param_.io_threads) {
+    return;
+  }
+  cuvs::neighbors::ivf_rabitq::level_file file;
+  file.path       = bitplane_file_path(index_params_.level_file_path);
+  file.io_mode    = mode;
+  file.io_threads = search_param_.io_threads;
+  index_->update_levels(handle_, file);
+  raft::resource::sync_stream(handle_);
+  attached_levels_mode_    = mode;
+  attached_levels_threads_ = search_param_.io_threads;
 }
 
 template <typename T, typename IdxT>
@@ -469,10 +613,23 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::set_search_param(const search_param_base
     throw std::runtime_error("the IVF-RaBitQ bit-plane index does not support filters");
   }
   search_param_ = dynamic_cast<const search_param&>(param);
-  if (search_param_.cuda_graph && search_param_.rows == rows_source::file) {
+  if (search_param_.cuda_graph &&
+      (search_param_.rows == rows_source::file || search_param_.levels == levels_source::file)) {
     throw std::runtime_error(
-      "cuda_graph cannot be used with rows: file (a file gather synchronizes the stream)");
+      "cuda_graph cannot be used with rows: file or levels: file (a file gather synchronizes the "
+      "stream)");
   }
+  if (search_param_.row_order == cuvs::neighbors::ivf_rabitq::row_order::index) {
+    if (search_param_.rows != rows_source::file) {
+      throw std::runtime_error("row_order: index reads the index-ordered row file: use rows: file");
+    }
+    if (index_params_.row_file_path.empty()) {
+      throw std::runtime_error(
+        "row_order: index needs an index-ordered row file: build with row_file_path (written by "
+        "the build, or by reorder_rows with reorder: true)");
+    }
+  }
+  attach_levels();
   attach_rows(search_param_.rows);
   if (search_param_.calibrated && search_param_.probe_margin.has_value()) {
     throw std::runtime_error("give either probe_margin or calibrated, not both");
@@ -507,12 +664,26 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
   const auto device_before = device_bytes_in_use();
   const auto host_before   = host_bytes_resident();
   index_                   = std::make_shared<index_type>(handle_);
+  // With a level file, the refine levels past device_levels stay on it: the load allocates no
+  // memory for them (`levels: host` reads them into pinned memory when a search attaches them).
+  std::optional<cuvs::neighbors::ivf_rabitq::level_file> levels;
+  if (!index_params_.level_file_path.empty()) {
+    levels.emplace();
+    levels->path = bitplane_file_path(index_params_.level_file_path);
+  }
   cuvs::neighbors::ivf_rabitq::deserialize(handle_,
                                            file,
                                            index_.get(),
                                            std::make_optional(index_params_.device_levels),
-                                           std::make_optional(index_params_.id_map));
+                                           std::make_optional(index_params_.id_map),
+                                           levels);
   raft::resource::sync_stream(handle_);
+  attached_levels_mode_.reset();
+  if (levels.has_value()) { attached_levels_mode_ = levels->io_mode; }
+  attached_levels_threads_ = 0;
+  log_info("bitplane index: %.3f GB of pinned host memory%s",
+           static_cast<double>(index_->pinned_bytes()) / 1e9,
+           levels.has_value() ? " (refine levels on the level file)" : "");
   log_bitplane_memory<T>("index",
                          index_->size(),
                          dimension_,

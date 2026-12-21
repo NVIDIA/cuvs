@@ -511,18 +511,21 @@ inline auto writer_chunk_rows(uint64_t row_bytes) -> int64_t
   return std::max<int64_t>(1, static_cast<int64_t>((uint64_t{64} << 20) / row_bytes));
 }
 
-/** Write the rows of a device dataset to `path` in the index's order: gathered on the device, a
- * chunk of positions at a time, and written in order through a pinned buffer. */
+/**
+ * Write the rows of a device dataset to `path` in the order of the id map `ids` [n] (the dataset id
+ * at each position, in device memory): gathered on the device, a chunk of positions at a time, and
+ * written in order through a pinned buffer.
+ */
 template <typename T>
 void write_index_ordered_rows(raft::resources const& res,
-                              const bitplane_index<T, int64_t>& index,
+                              const int64_t* ids,
+                              int64_t n,
+                              uint32_t dim,
                               const T* dataset,
                               const std::string& path)
 {
   auto stream          = raft::resource::get_cuda_stream(res);
   auto mr              = raft::resource::get_workspace_resource_ref(res);
-  const int64_t n      = index.size();
-  const uint32_t dim   = index.dim();
   const uint64_t row_b = uint64_t{dim} * sizeof(T);
   const int64_t chunk  = std::min<int64_t>(writer_chunk_rows(row_b), std::max<int64_t>(n, 1));
   staged_output_file out(path);
@@ -531,8 +534,8 @@ void write_index_ordered_rows(raft::resources const& res,
   rmm::device_uvector<T> rows(static_cast<size_t>(chunk) * dim, stream, mr);
   for (int64_t p0 = 0; p0 < n; p0 += chunk) {
     const int64_t m = std::min(chunk, n - p0);
-    gather_rows_kernel<T><<<grid_for(m * dim, 256), 256, 0, stream.get()>>>(
-      dataset, index.indices().data_handle() + p0, m, dim, rows.data());
+    gather_rows_kernel<T>
+      <<<grid_for(m * dim, 256), 256, 0, stream.get()>>>(dataset, ids + p0, m, dim, rows.data());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     raft::copy(host.data_handle(), rows.data(), static_cast<size_t>(m) * dim, stream);
     raft::resource::sync_stream(res);
@@ -590,33 +593,43 @@ inline auto default_reorder_buffer_bytes(uint64_t total) -> uint64_t
  * is assembled in a host buffer of `buffer_bytes` (0: `default_reorder_buffer_bytes`), one range of
  * positions at a time; for each range the source is read in order and each row is copied to its
  * position if it falls in the range. So the source is read `ceil(rows' bytes / buffer)` times, in
- * order, and never at random. The position of every dataset id comes from the id map (8 bytes per
- * row on the host).
+ * order, and never at random. The position of every dataset id comes from the id map `ids` [n] (the
+ * dataset id at each position, in device or host memory; 8 bytes per row on the host).
  */
 template <typename T, typename Read>
 void scatter_index_ordered_rows(raft::resources const& res,
-                                const bitplane_index<T, int64_t>& index,
+                                const int64_t* ids_map,
+                                int64_t n,
+                                uint32_t dim,
                                 Read&& read,
                                 uint64_t buffer_bytes,
                                 const std::string& path)
 {
   auto stream          = raft::resource::get_cuda_stream(res);
-  const int64_t n      = index.size();
-  const uint32_t dim   = index.dim();
   const uint64_t row_b = uint64_t{dim} * sizeof(T);
   const int64_t block  = writer_chunk_rows(row_b);
-  // the position of every dataset id
-  std::vector<int64_t> pos_of_id(n);
+  // the position of every dataset id. The id map must be a permutation of [0, n): every id in
+  // range and none twice (n distinct ids in [0, n) leave no id without a position). The map may
+  // come from a file (reorder_rows of a serialized index), so this is checked, before anything is
+  // written.
+  std::vector<int64_t> pos_of_id(n, -1);
   {
     const int64_t ids_chunk = int64_t{1} << 23;
     std::vector<int64_t> ids(std::min(ids_chunk, n));
     for (int64_t p0 = 0; p0 < n; p0 += ids_chunk) {
       const int64_t m = std::min(ids_chunk, n - p0);
-      raft::copy(ids.data(), index.indices().data_handle() + p0, m, stream);
+      raft::copy(ids.data(), ids_map + p0, m, stream);
       raft::resource::sync_stream(res);
       for (int64_t i = 0; i < m; i++) {
-        RAFT_EXPECTS(ids[i] >= 0 && ids[i] < n, "ivf_rabitq bit-plane index: invalid id map");
-        pos_of_id[ids[i]] = p0 + i;
+        const int64_t id = ids[i];
+        RAFT_EXPECTS(id >= 0 && id < n, "ivf_rabitq bit-plane index: invalid id map");
+        RAFT_EXPECTS(pos_of_id[id] < 0,
+                     "ivf_rabitq bit-plane index: invalid id map (dataset id %lld at positions "
+                     "%lld and %lld)",
+                     static_cast<long long>(id),
+                     static_cast<long long>(pos_of_id[id]),
+                     static_cast<long long>(p0 + i));
+        pos_of_id[id] = p0 + i;
       }
     }
   }
@@ -643,24 +656,35 @@ void scatter_index_ordered_rows(raft::resources const& res,
   out.commit();
 }
 
-/** Write the rows of a host dataset to `path` in the index's order (read in order, see
- * `scatter_index_ordered_rows`: an mmap larger than RAM is read sequentially). */
+/**
+ * Write the rows of a host dataset to `path` in the order of the id map `ids` [n] (read in order,
+ * see `scatter_index_ordered_rows`: an mmap larger than RAM is read sequentially).
+ */
 template <typename T>
 void write_index_ordered_rows_from_host(raft::resources const& res,
-                                        const bitplane_index<T, int64_t>& index,
+                                        const int64_t* ids,
+                                        int64_t n,
+                                        uint32_t dim,
                                         const T* dataset,
                                         const std::string& path)
 {
-  const uint64_t row_b = uint64_t{index.dim()} * sizeof(T);
+  const uint64_t row_b = uint64_t{dim} * sizeof(T);
   const auto* bytes    = reinterpret_cast<const uint8_t*>(dataset);
-  scatter_index_ordered_rows(
-    res, index, [&](int64_t r0, int64_t) { return bytes + uint64_t(r0) * row_b; }, 0, path);
+  scatter_index_ordered_rows<T>(
+    res, ids, n, dim, [&](int64_t r0, int64_t) { return bytes + uint64_t(r0) * row_b; }, 0, path);
 }
 
-/** Write a dataset-order row file `in` to `out_path` in the index's order (see `reorder_rows`). */
+/**
+ * Write a dataset-order row file `in` of `n` rows of `dim` elements to `out_path` in the order of
+ * the id map `ids` [n] (device or host memory), after checking `in` against the build's
+ * `fingerprint` (see `reorder_rows`).
+ */
 template <typename T>
 void reorder_rows(raft::resources const& res,
-                  const bitplane_index<T, int64_t>& index,
+                  int64_t n,
+                  uint32_t dim,
+                  const std::vector<row_sample>& fingerprint,
+                  const int64_t* ids,
                   const row_file& in,
                   const std::string& out_path,
                   uint64_t buffer_bytes)
@@ -682,20 +706,15 @@ void reorder_rows(raft::resources const& res,
   refuse_output_over_input(
     *in_id, "the input file " + in.path, out_path, "ivf_rabitq reorder_rows");
   constexpr uint64_t A = reader_t::kAlignment;
-  const uint64_t row_b = uint64_t{index.dim()} * sizeof(T);
+  const uint64_t row_b = uint64_t{dim} * sizeof(T);
   reader_t reader(in.path,
                   in.offset,
                   row_b,
-                  static_cast<uint64_t>(index.size()),
+                  static_cast<uint64_t>(n),
                   in.io_mode != io_mode::buffered,
                   in.io_threads);
-  check_row_samples(index.row_fingerprint(),
-                    row_order::dataset,
-                    row_b,
-                    &reader,
-                    nullptr,
-                    in.path,
-                    "ivf_rabitq reorder_rows");
+  check_row_samples(
+    fingerprint, row_order::dataset, row_b, &reader, nullptr, in.path, "ivf_rabitq reorder_rows");
   // a block of input rows: one aligned extent, read into an aligned buffer
   const uint64_t in_bytes =
     raft::round_up_safe<uint64_t>(uint64_t(writer_chunk_rows(row_b)) * row_b, A) + 2 * A;
@@ -714,7 +733,25 @@ void reorder_rows(raft::resources const& res,
     reader.read(plan, in_buf.get());
     return in_buf.get() + (start - lo);
   };
-  scatter_index_ordered_rows(res, index, read, buffer_bytes, out_path);
+  scatter_index_ordered_rows<T>(res, ids, n, dim, read, buffer_bytes, out_path);
+}
+
+/** Write a dataset-order row file `in` to `out_path` in the index's order (see `reorder_rows`). */
+template <typename T>
+void reorder_rows(raft::resources const& res,
+                  const bitplane_index<T, int64_t>& index,
+                  const row_file& in,
+                  const std::string& out_path,
+                  uint64_t buffer_bytes)
+{
+  reorder_rows<T>(res,
+                  index.size(),
+                  index.dim(),
+                  index.row_fingerprint(),
+                  index.indices().data_handle(),
+                  in,
+                  out_path,
+                  buffer_bytes);
 }
 
 }  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane

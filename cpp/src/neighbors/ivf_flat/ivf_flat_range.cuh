@@ -773,6 +773,7 @@ void search_into_sink(raft::resources const& res,
     args.bitset_len         = bitset.size;
     args.bitset_nbits       = bitset.nbits;
     args.sink               = sink.view();
+    cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("ivf_flat::range::scan");
     dispatch_scan<T>(res, args, idx.veclen(), l2, pp.queries_per_unit);
   }
 }

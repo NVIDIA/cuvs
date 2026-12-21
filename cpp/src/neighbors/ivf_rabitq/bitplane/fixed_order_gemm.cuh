@@ -10,8 +10,11 @@
 #include <raft/core/resources.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 
+#include <cuda_pipeline.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
 
@@ -34,6 +37,13 @@ __device__ __forceinline__ void fixed_order_step(float& acc, float& comp, float 
   } else {
     acc = fmaf(a, b, acc);
   }
+}
+
+/** An output of the fixed-order products after its last step (every kernel below ends with it). */
+template <bool Compensated>
+__device__ __forceinline__ auto fixed_order_result(float acc, float comp) -> float
+{
+  return Compensated ? __fadd_rn(acc, comp) : acc;
 }
 
 /**
@@ -111,7 +121,7 @@ RAFT_KERNEL __launch_bounds__(256) fixed_order_xwt_kernel(const float* __restric
     for (int jj = 0; jj < 4; jj++) {
       const int64_t gj = j0 + tx * 4 + jj;
       if (gj < n) {
-        out[gi * ldo + gj] = Compensated ? __fadd_rn(acc[ii][jj], comp[ii][jj]) : acc[ii][jj];
+        out[gi * ldo + gj] = fixed_order_result<Compensated>(acc[ii][jj], comp[ii][jj]);
       }
     }
   }
@@ -165,7 +175,7 @@ RAFT_KERNEL __launch_bounds__(kSkinnyThreads)
   }
 #pragma unroll
   for (int r = 0; r < Q; r++) {
-    if (r < rows) { out[(i0 + r) * ldo + j] = Compensated ? __fadd_rn(acc[r], comp[r]) : acc[r]; }
+    if (r < rows) { out[(i0 + r) * ldo + j] = fixed_order_result<Compensated>(acc[r], comp[r]); }
   }
 }
 
@@ -232,6 +242,101 @@ void fixed_order_xwt_skinny(raft::resources const& res,
   }
 }
 
+/** Outputs per block of the one-row kernel (one warp computes them, a lane each). */
+constexpr int kRowOutputs = 32;
+/** Threads per block of the one-row kernel: every warp stages, the first one also computes. */
+constexpr int kRowThreads = 128;
+/** Columns of w (and x) per stage of the one-row kernel. */
+constexpr int kRowChunk = 128;
+/** Shared-memory floats of one stage: x's columns, then kRowOutputs rows of w (one pad float). */
+constexpr int kRowStage = kRowChunk + kRowOutputs * (kRowChunk + 1);
+
+/**
+ * The same products for one row of x (one query): lane r of the first warp of block b computes
+ * output j = b * kRowOutputs + r through fixed_order_step for k = 0, 1, ..., K - 1, in that order,
+ * across the stages, and ends with fixed_order_result, so every output equals the skinny and tiled
+ * kernels' bit for bit (the operands are the same floats, copied to shared memory unchanged).
+ *
+ * Only the loads differ: the skinny kernel at one row has a thread walk its own row of w (32 rows
+ * per warp per step, few loads in flight; 4% occupancy for one query), while here all the block's
+ * threads stage kRowChunk columns of the block's rows of w, coalesced and asynchronously (two
+ * stages in flight), while the first warp runs the previous stage's steps.
+ */
+template <bool Compensated>
+RAFT_KERNEL __launch_bounds__(kRowThreads) fixed_order_xwt_row_kernel(const float* __restrict__ x,
+                                                                      const float* __restrict__ w,
+                                                                      int64_t ldw,
+                                                                      float* __restrict__ out,
+                                                                      int64_t n,
+                                                                      int64_t k)
+{
+  __shared__ float stage_buf[2][kRowStage];
+  const int64_t j0  = static_cast<int64_t>(blockIdx.x) * kRowOutputs;
+  const int rows    = static_cast<int>(min(static_cast<int64_t>(kRowOutputs), n - j0));
+  const int64_t nch = (k + kRowChunk - 1) / kRowChunk;
+  auto stage        = [&](int64_t c) {
+    float* s         = stage_buf[c % 2];
+    const int64_t k0 = c * kRowChunk;
+    const int cols   = static_cast<int>(min(static_cast<int64_t>(kRowChunk), k - k0));
+    for (int e = threadIdx.x; e < cols; e += kRowThreads) {
+      __pipeline_memcpy_async(s + e, x + k0 + e, sizeof(float));
+    }
+    for (int e = threadIdx.x; e < rows * cols; e += kRowThreads) {
+      const int r  = e / cols;
+      const int c2 = e - r * cols;
+      __pipeline_memcpy_async(
+        s + kRowChunk + r * (kRowChunk + 1) + c2, w + (j0 + r) * ldw + k0 + c2, sizeof(float));
+    }
+    __pipeline_commit();
+  };
+  float acc  = 0.0f;
+  float comp = 0.0f;
+  if (nch > 0) { stage(0); }
+  for (int64_t c = 0; c < nch; c++) {
+    if (c + 1 < nch) {
+      stage(c + 1);
+      __pipeline_wait_prior(1);  // stage c has landed (c + 1 may be in flight)
+    } else {
+      __pipeline_wait_prior(0);
+    }
+    __syncthreads();
+    if (threadIdx.x < rows) {
+      const float* s     = stage_buf[c % 2];
+      const float* wr    = s + kRowChunk + threadIdx.x * (kRowChunk + 1);  // banks: lane + kk
+      const int64_t cols = min(static_cast<int64_t>(kRowChunk), k - c * kRowChunk);
+#pragma unroll 8
+      for (int64_t kk = 0; kk < cols; kk++) {
+        fixed_order_step<Compensated>(acc, comp, s[kk], wr[kk]);
+      }
+    }
+    __syncthreads();  // the next iteration stages into this buffer
+  }
+  if (threadIdx.x < rows) { out[j0 + threadIdx.x] = fixed_order_result<Compensated>(acc, comp); }
+}
+
+/**
+ * The one-row form of fixed_order_xwt (x [1, k]): the same result as the skinny and tiled kernels,
+ * bit for bit, for any k.
+ */
+template <bool Compensated>
+void fixed_order_xwt_row(raft::resources const& res,
+                         const float* x,
+                         const float* w,
+                         int64_t ldw,
+                         float* out,
+                         int64_t n,
+                         int64_t k)
+{
+  if (n == 0) { return; }
+  auto stream        = raft::resource::get_cuda_stream(res);
+  const int64_t grid = (n + kRowOutputs - 1) / kRowOutputs;
+  RAFT_EXPECTS(grid <= int64_t{std::numeric_limits<int32_t>::max()},
+               "fixed_order_xwt: too many outputs for one launch");
+  fixed_order_xwt_row_kernel<Compensated>
+    <<<static_cast<unsigned>(grid), kRowThreads, 0, stream.get()>>>(x, w, ldw, out, n, k);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
 /** The tiled form of fixed_order_xwt (64 x 64 outputs per block). */
 template <bool Compensated>
 void fixed_order_xwt_tiled(raft::resources const& res,
@@ -256,8 +361,8 @@ void fixed_order_xwt_tiled(raft::resources const& res,
 
 /**
  * out [m, n] = x [m, k] * w [n, k]^T, all row-major, with the fixed reduction order above: the
- * skinny kernel for few rows, the tiled one otherwise (the same result either way, so a row's
- * output does not depend on the batch it is computed in).
+ * one-row kernel for a single row, the skinny kernel for few rows, the tiled one otherwise (the
+ * same result in every case, so a row's output does not depend on the batch it is computed in).
  */
 template <bool Compensated>
 void fixed_order_xwt(raft::resources const& res,
@@ -271,7 +376,9 @@ void fixed_order_xwt(raft::resources const& res,
                      int64_t n,
                      int64_t k)
 {
-  if (use_skinny_xwt(m, n, k)) {
+  if (m == 1) {
+    fixed_order_xwt_row<Compensated>(res, x, w, ldw, out, n, k);
+  } else if (use_skinny_xwt(m, n, k)) {
     fixed_order_xwt_skinny<Compensated>(res, x, ldx, w, ldw, out, ldo, m, n, k);
   } else {
     fixed_order_xwt_tiled<Compensated>(res, x, ldx, w, ldw, out, ldo, m, n, k);

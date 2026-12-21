@@ -20,25 +20,31 @@
 // - a second index of the same rows (other lists, levels, k-means and placements) returns the same
 //   exact-mode answer, bit for bit, and the same pairs in code-decided mode.
 // With fht_kac (Haar-model bounds, not guarantees) exact mode must still return no pair out of
-// range; its recall is not checked. Both modes: the caller-owned and count-only forms; owning-form
-// re-runs (a capacity hint of one pair, tiny candidate buffers); every level-0 scan kernel, group
-// size and internal batch size; the result cap with `range_select::any` (rows of min(count, max_k)
-// pairs of the uncapped row; with `exact_totals`, exact counts and `truncated` iff count > max_k in
-// both forms; without, counts between max_k and the count, and the same statuses except at
-// count == max_k); invariance under a permutation of the queries and under batching, for the rows
-// (truncated `any` rows hold an unspecified, nondeterministic subset: only their size and
-// membership are compared), the counts and the statuses. A case is reproduced with
-// --gtest_filter=Seeds/IvfRabitqRangeProperty.Invariants/<seed>.
+// range; its recall is not checked. Both modes, with either rotation:
+// - the caller-owned and count-only forms;
+// - owning-form re-runs (a capacity hint of one pair, tiny candidate buffers), every level-0 scan
+//   kernel, group size and internal batch size give the same bytes;
+// - the result cap with `range_select::any`: rows of min(count, max_k) pairs of the uncapped row;
+//   with `exact_totals`, exact counts and `truncated` iff count > max_k in both forms; without,
+//   counts between max_k and the count, and the same statuses except at count == max_k;
+// - invariance of the rows, counts and statuses under a permutation of the queries and under
+//   batching (every query alone too: the one-query paths, both forms and modes, certified and
+//   margin probing, filtered); truncated `any` rows hold an unspecified, nondeterministic subset,
+//   so only their size and membership are compared;
+// - monotonicity in the radius: the rows at looser radii hold every pair of the rows.
+// A case is reproduced with --gtest_filter=Seeds/IvfRabitqRangeProperty.Invariants/<seed>.
 
 #include "../range_property_utils.cuh"
 #include "bitplane_test_data.cuh"
 
+#include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <gtest/gtest.h>
 
@@ -344,6 +350,55 @@ TEST_P(IvfRabitqRangeProperty, Invariants)
         EXPECT_EQ(own.totals[i], one.totals[first + i]) << i;
         EXPECT_EQ(own.status[i], one.status[first + i]) << i;
       }
+    }
+    // every query alone (the one-query paths of the rotation, the plan scan and the finalization):
+    // the bytes of its row in the batch, both modes, owning and caller-owned forms (statuses,
+    // counts, n_neighbors), certified and margin probing, and filtered (the rows whose index is
+    // not a multiple of 3)
+    std::vector<uint32_t> words(raft::div_rounding_up_safe<int64_t>(n, 32), 0);
+    for (int64_t i = 0; i < n; i++) {
+      if (i % 3 != 0) { words[i / 32] |= 1u << (i % 32); }
+    }
+    cuvs::core::bitset<uint32_t, int64_t> bs(res, n);
+    raft::update_device(bs.data(), words.data(), words.size(), stream);
+    const cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(bs.view());
+    auto filtered = [&](const range_search_params& sp, int64_t q0, int64_t m) {
+      auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, m, n);
+      range_search(
+        res, sp, index, b.queries_view(q0, m), b.radii_view(q0, m), std::nullopt, csr, filter);
+      return rt::to_host_csr(res, csr);
+    };
+    const auto ff = filtered(co, 0, nq);
+    auto margin   = raft::make_device_vector<float, int64_t>(res, 1);
+    {
+      const float h = 0.5f;
+      raft::update_device(margin.data_handle(), &h, 1, stream);
+    }
+    const auto mv = std::make_optional(raft::make_const_mdspan(margin.view()));
+    const auto fm = rp::search_owning(res, co, index, b, 0, nq, false, mv).rows;
+    for (int64_t q = 0; q < nq; q++) {
+      SCOPED_TRACE(::testing::Message() << "query " << q << " alone");
+      const std::vector<int64_t> one_q = {q};
+      rt::expect_identical(rp::search_owning(res, ex, index, b, q, 1).rows,
+                           rp::gather_rows(fe, one_q));
+      rt::expect_identical(rp::search_owning(res, co, index, b, q, 1).rows,
+                           rp::gather_rows(fc, one_q));
+      rt::expect_identical(rp::search_owning(res, co, index, b, q, 1, false, mv).rows,
+                           rp::gather_rows(fm, one_q));
+      rt::expect_identical(filtered(co, q, 1), rp::gather_rows(ff, one_q));
+      const rp::device_batch bq(
+        res, rp::gather(queries, c.dim, one_q), c.dim, rp::gather_radii(radii, one_q));
+      const int64_t n_in = int64_t(c.seed % 5);
+      const auto r       = rp::search_caller(res, ex, index, bq, n_in, n_in + counts[q], true);
+      EXPECT_EQ(r.status[0], range_status::complete);
+      EXPECT_EQ(r.totals[0], counts[q]);
+      EXPECT_EQ(r.n_neighbors, n_in + counts[q]);
+      EXPECT_TRUE(rp::same_row(r.rows, 0, rp::gather_rows(fe, one_q), 0));
+      // and code-decided
+      const auto rc = rp::search_caller(res, co, index, bq, n_in, n_in + counts_c[q], true);
+      EXPECT_EQ(rc.status[0], range_status::complete);
+      EXPECT_EQ(rc.totals[0], counts_c[q]);
+      EXPECT_TRUE(rp::same_row(rc.rows, 0, rp::gather_rows(fc, one_q), 0));
     }
   }
 

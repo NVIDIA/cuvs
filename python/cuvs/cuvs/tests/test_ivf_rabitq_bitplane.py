@@ -975,6 +975,100 @@ def test_row_orders():
         )
 
 
+def test_level_files():
+    """Level files in every io mode give the answers of pinned levels.
+
+    Attached at load or later. Levels on a file cannot be saved, and a
+    file of another index, or with nothing to serve, is refused without
+    changing the index.
+    """
+    n_rows, n_cols, n_queries = 3000, 96, 25
+    dataset, queries = make_data(n_rows, n_cols, n_queries, seed=41)
+    radius = kth_radius(
+        brute_force(dataset, queries, "sqeuclidean"), "sqeuclidean", 30
+    )
+    q_dev = device_ndarray(queries)
+    d_rows = device_ndarray(dataset)
+    # 2-bit levels, levels 1 and 2 in pinned host memory
+    params = ivf_rabitq.BitplaneIndexParams(n_lists=16, device_levels=1)
+    index = ivf_rabitq.build_bitplane(params, d_rows)
+    host_levels = ivf_rabitq.memory_estimate(
+        params, n_rows, n_cols, dtype=np.float32
+    )["host_bytes"]
+    assert index.pinned_bytes >= host_levels
+    sps = [ivf_rabitq.RangeSearchParams(exact=e) for e in (False, True)]
+    want = [ivf_rabitq.range_search(sp, index, q_dev, radius) for sp in sps]
+    assert to_np(want[1][2])[-1] > 0  # row offsets: some pairs
+
+    def expect_same_answers(idx):
+        for sp, w in zip(sps, want):
+            assert_same(w, ivf_rabitq.range_search(sp, idx, q_dev, radius))
+
+    assert ivf_rabitq.LevelFile("x").io_mode == "buffered"
+    with pytest.raises(ValueError):
+        ivf_rabitq.LevelFile("x", io_mode="mapped")
+    with tempfile.TemporaryDirectory() as tmp:
+        index_path = os.path.join(tmp, "index.bin")
+        level_path = os.path.join(tmp, "levels.bin")
+        ivf_rabitq.write_level_file(index, pathlib.Path(level_path))
+        ivf_rabitq.save_bitplane(index_path, index)
+        saved = pathlib.Path(index_path).read_bytes()
+
+        # loaded with the level file, every io mode
+        for io_mode in ("pinned", "buffered", "direct"):
+            lf = ivf_rabitq.LevelFile(level_path, io_mode=io_mode)
+            assert repr(io_mode) in repr(lf)
+            loaded = ivf_rabitq.load_bitplane(index_path, levels=lf)
+            if io_mode == "pinned":
+                assert host_levels <= loaded.pinned_bytes <= host_levels + 4096
+            else:
+                assert loaded.pinned_bytes == 0  # the levels stay on the file
+            ivf_rabitq.update_rows(loaded, d_rows)
+            expect_same_answers(loaded)
+            if io_mode != "pinned":
+                # levels on the file cannot be saved: refused before writing
+                with pytest.raises(CuvsException):
+                    ivf_rabitq.save_bitplane(index_path, loaded)
+                assert pathlib.Path(index_path).read_bytes() == saved
+
+        # attached to the built index: its pinned levels are freed, then read
+        # back
+        ivf_rabitq.update_levels(index, ivf_rabitq.LevelFile(level_path))
+        assert index.pinned_bytes == 0
+        expect_same_answers(index)
+        ivf_rabitq.update_levels(
+            index, ivf_rabitq.LevelFile(level_path, io_mode="pinned")
+        )
+        assert index.pinned_bytes >= host_levels
+        expect_same_answers(index)
+
+        # another index's level file; nothing to serve (every level on the
+        # device); not a LevelFile
+        other_path = os.path.join(tmp, "other_levels.bin")
+        other = ivf_rabitq.build_bitplane(
+            ivf_rabitq.BitplaneIndexParams(n_lists=32, device_levels=1),
+            d_rows,
+        )
+        ivf_rabitq.write_level_file(other, other_path)
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_levels(index, ivf_rabitq.LevelFile(other_path))
+        with pytest.raises(CuvsException):
+            ivf_rabitq.load_bitplane(
+                index_path, levels=ivf_rabitq.LevelFile(other_path)
+            )
+        with pytest.raises(CuvsException):
+            ivf_rabitq.load_bitplane(
+                index_path,
+                device_levels=3,
+                levels=ivf_rabitq.LevelFile(level_path),
+            )
+        with pytest.raises(TypeError):
+            ivf_rabitq.update_levels(index, level_path)
+        with pytest.raises(TypeError):
+            ivf_rabitq.load_bitplane(index_path, levels=level_path)
+        expect_same_answers(index)  # the failed attaches changed nothing
+
+
 def test_errors():
     """Invalid indexes, arguments, shapes and dtypes raise."""
     dataset, queries = make_data(500, 64, 3, seed=11)

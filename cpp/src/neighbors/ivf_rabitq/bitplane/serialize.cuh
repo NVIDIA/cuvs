@@ -18,6 +18,7 @@
 #include <raft/core/copy.hpp>
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/serialize.hpp>
 
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <istream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -58,9 +60,29 @@ RAFT_KERNEL check_indices_kernel(const int64_t* __restrict__ ids, int64_t n, int
   }
 }
 
+/**
+ * An index whose refine levels past device_levels are not all in memory is not serialized (nothing
+ * is written): levels read from a level file, never attached, or dropped by a failed pinned attach.
+ */
+template <typename T>
+void check_serializable(const bitplane_index<T, int64_t>& index)
+{
+  RAFT_EXPECTS(index.level_file_data() == nullptr,
+               "ivf_rabitq::serialize: the refine levels are read from a level file; attach it "
+               "with io_mode::pinned to serialize the index");
+  for (uint32_t k = index.device_levels(); k < index.n_levels(); k++) {
+    RAFT_EXPECTS(index.level_data(k) != nullptr,
+                 "ivf_rabitq::serialize: refine level %u is not in memory (never attached, or a "
+                 "failed io_mode::pinned attach dropped it); attach the level file with "
+                 "io_mode::pinned to serialize the index",
+                 k);
+  }
+}
+
 template <typename T, typename Output>
 void serialize(raft::resources const& res, Output& os, const bitplane_index<T, int64_t>& index)
 {
+  check_serializable(index);  // before the first byte
   std::string dtype_string = cuvs::util::detail::numpy_dtype_string<T>();
   dtype_string.resize(4);
   os << dtype_string;
@@ -141,17 +163,41 @@ void serialize(raft::resources const& res,
                const std::string& filename,
                const bitplane_index<T, int64_t>& index)
 {
+  check_serializable(index);  // before the file is opened (and truncated)
   cuvs::util::kvikio_ofstream of(filename);
   serialize(res, of, index);
   of.close();
   if (!of) { RAFT_FAIL("Error writing output %s", filename.c_str()); }
 }
 
+/**
+ * Skip a serialized uint8 vector of `bytes` bytes in `is`: its numpy header is checked, and its
+ * data is seeked over (read and dropped where the stream cannot seek).
+ */
+inline void skip_level_array(std::istream& is, int64_t bytes)
+{
+  const auto expected = cuvs::util::detail::get_numpy_header<uint8_t>({static_cast<size_t>(bytes)});
+  const auto actual   = raft::numpy_serializer::read_header(is);
+  RAFT_EXPECTS(actual.dtype.to_string() == expected.dtype.to_string() && !actual.fortran_order &&
+                 actual.shape == expected.shape,
+               "ivf_rabitq::deserialize: unexpected refine level array");
+  const auto pos = is.tellg();
+  if (pos != std::istream::pos_type(-1)) {
+    is.seekg(static_cast<std::streamoff>(bytes), std::ios_base::cur);
+    if (is) { return; }
+    is.clear();
+    is.seekg(pos);
+  }
+  is.ignore(static_cast<std::streamsize>(bytes));
+}
+
 template <typename T, typename Input>
 auto deserialize_impl(raft::resources const& res,
                       Input& input,
                       std::optional<uint32_t> device_levels_override,
-                      std::optional<memory_placement> id_map_override) -> bitplane_index<T, int64_t>
+                      std::optional<memory_placement> id_map_override,
+                      const std::optional<level_file>& levels = std::nullopt)
+  -> bitplane_index<T, int64_t>
 {
   auto& is = cuvs::util::detail::input_stream(input);
   char dtype_string[4];
@@ -239,8 +285,23 @@ auto deserialize_impl(raft::resources const& res,
     device_levels = *device_levels_override == 0 ? n_levels : *device_levels_override;
   }
   if (id_map_override.has_value()) { id_map = *id_map_override; }
-  bitplane_index<T, int64_t> index(
-    res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels, id_map, records);
+  // with a level file, the levels past device_levels are neither allocated nor read from `input`
+  const bool on_file = levels.has_value();
+  RAFT_EXPECTS(!on_file || device_levels < n_levels,
+               "ivf_rabitq::deserialize: a level file serves the levels past device_levels, and "
+               "every level is in device memory");
+  bitplane_index<T, int64_t> index(res,
+                                   metric,
+                                   n_rows,
+                                   dim,
+                                   n_lists,
+                                   level_bits,
+                                   rotation,
+                                   f0,
+                                   device_levels,
+                                   id_map,
+                                   records,
+                                   !on_file);
   index.set_rotation_error(rot_err);
   index.set_encoder(e);
   index.set_row_fingerprint(std::move(fingerprint));
@@ -271,6 +332,10 @@ auto deserialize_impl(raft::resources const& res,
       raft::make_device_matrix_view<float, int64_t>(index.level0_factor_data(), n_rows, 4));
   }
   for (uint32_t k = 1; k < index.n_levels(); k++) {
+    if (on_file && k >= index.device_levels()) {
+      skip_level_array(is, index.level_bytes(k));
+      continue;
+    }
     cuvs::util::detail::deserialize_mdspan(
       res,
       input,
@@ -312,7 +377,120 @@ auto deserialize_impl(raft::resources const& res,
       std::all_of(norms.begin(), norms.end(), [](float v) { return v >= 0 && std::isfinite(v); }),
       "ivf_rabitq::deserialize: invalid centroid or residual norms");
   }
+  if (on_file) { index.update_levels(res, *levels); }  // checked against the loaded index
   return index;
+}
+
+/** Skip one serialized array or scalar (numpy) in `is`: its header is read, its data skipped. */
+inline void skip_serialized_array(std::istream& is)
+{
+  const auto h = raft::numpy_serializer::read_header(is);
+  uint64_t n   = 1;
+  for (const auto d : h.shape) {
+    n *= static_cast<uint64_t>(d);
+  }
+  const uint64_t bytes = n * h.dtype.itemsize;
+  const auto pos       = is.tellg();
+  if (pos != std::istream::pos_type(-1)) {
+    is.seekg(static_cast<std::streamoff>(bytes), std::ios_base::cur);
+    if (is) { return; }
+    is.clear();
+    is.seekg(pos);
+  }
+  is.ignore(static_cast<std::streamsize>(bytes));
+}
+
+/** What `reorder_rows` needs of a serialized index (see `read_serialized_row_order`). */
+struct serialized_row_order {
+  char dtype[4]  = {};  ///< the dtype prefix of the index's row type
+  int64_t n_rows = 0;
+  uint32_t dim   = 0;
+  std::vector<row_sample> fingerprint;
+  std::vector<int64_t> ids;       ///< the id map: the dataset id at each position
+  uint64_t level0_row_bytes = 0;  ///< bytes per row of the level-0 codes (from their header)
+};
+
+// The items `serialize` writes before the id map that `read_serialized_row_order` skips (each by
+// its own numpy header, so their sizes come from the file). SerializedRowOrderFollowsTheLayout
+// fails if `serialize` changes them.
+// After n_levels, besides the n_levels level bits: the level-0 factor dtype, the record layout,
+// the rotation, device_levels, the rotation error and the id map's placement.
+inline constexpr uint32_t kSerializedScalarsAfterLevelBits = 6;
+// After the fingerprint: the encoder's ex_bits, seed, delta_mode, use_fast, coarse_samples,
+// fine_samples, const_scaling_factor, dim and padded_dim.
+inline constexpr int kSerializedEncoderScalars = 9;
+// Then the rotation (the Haar matrix or the fht_kac flip bits), the centers, their norms, the
+// rotated centers, the list offsets, the list sizes and the residual norms.
+inline constexpr int kSerializedArraysBeforeIdMap = 7;
+
+/**
+ * Read a serialized index's shape, row fingerprint and id map: no array of the index is allocated
+ * (no level in device or host memory), so a reorder keeps the host memory the index's refine levels
+ * would pin for its buffer. It follows the layout `serialize` writes: the id map comes before the
+ * levels (a test round-trips an index and checks that this reader returns its id map and stops at
+ * its level-0 codes, so a change of that layout fails there).
+ *
+ * Checked, with `deserialize_impl`'s messages: the tag, the version, the shape (n_rows, dim,
+ * n_levels), the fingerprint, the id map's header and length, and the header of the level-0 codes
+ * that follow it (so a file cut inside the id map or right after it is refused). The caller checks
+ * the dtype prefix. The other scalars and arrays before the id map are skipped, not checked, and
+ * nothing past the level-0 header is read: damage there is not detected (`deserialize` refuses
+ * such a file).
+ */
+inline auto read_serialized_row_order(raft::resources const& res, std::istream& is)
+  -> serialized_row_order
+{
+  serialized_row_order r;
+  RAFT_EXPECTS(is.read(r.dtype, 4), "ivf_rabitq::deserialize: failed to read dtype prefix");
+  RAFT_EXPECTS(raft::deserialize_scalar<uint32_t>(res, is) == kFormatTag,
+               "ivf_rabitq::deserialize: not an IVF-RaBitQ bit-plane index");
+  const auto ver = raft::deserialize_scalar<int>(res, is);
+  RAFT_EXPECTS(ver == kSerializationVersion,
+               "ivf_rabitq::deserialize: serialization version mismatch, expected %d, got %d",
+               kSerializationVersion,
+               ver);
+  skip_serialized_array(is);  // metric
+  r.n_rows = raft::deserialize_scalar<int64_t>(res, is);
+  r.dim    = raft::deserialize_scalar<uint32_t>(res, is);
+  skip_serialized_array(is);  // n_lists
+  const auto n_levels = raft::deserialize_scalar<uint32_t>(res, is);
+  RAFT_EXPECTS(r.n_rows > 0 && r.n_rows < (int64_t{1} << 31) && r.dim > 0 && r.dim <= kMaxDim &&
+                 n_levels >= 1 && n_levels <= kMaxLevels,
+               "ivf_rabitq::deserialize: invalid index header");
+  for (uint32_t k = 0; k < n_levels + kSerializedScalarsAfterLevelBits; k++) {
+    skip_serialized_array(is);
+  }
+  const auto n_samples = raft::deserialize_scalar<uint32_t>(res, is);
+  RAFT_EXPECTS(n_samples <= kFingerprintRows + 2,
+               "ivf_rabitq::deserialize: invalid row fingerprint");
+  r.fingerprint.resize(n_samples);
+  for (auto& s : r.fingerprint) {
+    s.id       = raft::deserialize_scalar<int64_t>(res, is);
+    s.position = raft::deserialize_scalar<int64_t>(res, is);
+    s.hash     = raft::deserialize_scalar<uint64_t>(res, is);
+    RAFT_EXPECTS(s.id >= 0 && s.id < r.n_rows && s.position >= 0 && s.position < r.n_rows,
+                 "ivf_rabitq::deserialize: invalid row fingerprint");
+  }
+  for (int k = 0; k < kSerializedEncoderScalars + kSerializedArraysBeforeIdMap; k++) {
+    skip_serialized_array(is);
+  }
+  // the id map, then the header of the level-0 codes, which shows that the file goes on past it
+  r.ids.resize(r.n_rows);
+  bool complete = false;
+  try {
+    auto ids = raft::make_host_vector_view<int64_t, int64_t>(r.ids.data(), r.n_rows);
+    raft::deserialize_mdspan(res, is, ids);
+    const auto next = raft::numpy_serializer::read_header(is);
+    complete        = !is.fail() && next.dtype.kind == 'u' && next.dtype.itemsize == 1 &&
+               next.shape.size() == 2 &&
+               next.shape[0] == static_cast<raft::numpy_serializer::ndarray_len_t>(r.n_rows) &&
+               next.shape[1] > 0;
+    if (complete) { r.level0_row_bytes = next.shape[1]; }
+  } catch (const raft::logic_error&) {
+    complete = false;
+  }
+  RAFT_EXPECTS(complete, "ivf_rabitq::deserialize: truncated or unreadable stream");
+  return r;
 }
 
 }  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane

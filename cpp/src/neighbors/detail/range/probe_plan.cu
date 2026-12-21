@@ -5,6 +5,8 @@
 
 #include "probe_plan.cuh"
 
+#include "../../../core/nvtx.hpp"
+
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_properties.hpp>
@@ -409,26 +411,47 @@ struct scan2_sum {
   }
 };
 
-/** `kScanItems` consecutive values from `p[i0]` (zero past `n`); 16-byte loads where possible. */
-template <typename T>
-__device__ __forceinline__ void load_run(const T* __restrict__ p,
-                                         int64_t i0,
-                                         int64_t n,
-                                         T (&v)[kScanItems])
+/** `N` consecutive values from `p[i0]` (zero past `n`); 16-byte loads where possible. */
+template <typename T, int N>
+__device__ __forceinline__ void load_run(const T* __restrict__ p, int64_t i0, int64_t n, T (&v)[N])
 {
-  static_assert(sizeof(T) == 4 && kScanItems % 4 == 0);
-  if (i0 + kScanItems <= n && reinterpret_cast<uintptr_t>(p + i0) % 16 == 0) {
+  static_assert(sizeof(T) == 4 && N % 4 == 0);
+  if (i0 + N <= n && reinterpret_cast<uintptr_t>(p + i0) % 16 == 0) {
 #pragma unroll
-    for (int j = 0; j < kScanItems; j += 4) {
+    for (int j = 0; j < N; j += 4) {
       const uint4 w = __ldg(reinterpret_cast<const uint4*>(p + i0 + j));
       memcpy(v + j, &w, 16);
     }
   } else {
 #pragma unroll
-    for (int j = 0; j < kScanItems; j++) {
+    for (int j = 0; j < N; j++) {
       v[j] = i0 + j < n ? p[i0 + j] : T{0};
     }
   }
+}
+
+/**
+ * The work of a list probed by `c` queries in a plan scan: its bucket, query groups and units (the
+ * unit shape is a power of two in practice: shifts instead of integer divisions).
+ */
+template <int NB>
+__device__ __forceinline__ void list_work(int32_t c,
+                                          uint32_t size,
+                                          const plan_buckets& buckets,
+                                          int rows_per_unit,
+                                          int r_shift,
+                                          int& bucket,
+                                          int32_t& groups,
+                                          int32_t& units)
+{
+  bucket          = NB == 1 ? 0 : buckets.of(c);
+  const int qpu   = buckets.qpu_of(bucket);
+  const int shift = buckets.shift_of(bucket);
+  groups          = shift >= 0 ? (c + qpu - 1) >> shift : raft::div_rounding_up_safe(c, qpu);
+  const int32_t tiles =
+    r_shift >= 0 ? static_cast<int32_t>((size + uint32_t(rows_per_unit) - 1) >> r_shift)
+                 : static_cast<int32_t>(raft::div_rounding_up_safe<uint32_t>(size, rows_per_unit));
+  units = groups * tiles;
 }
 
 /**
@@ -468,18 +491,10 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
     scan_pair<NB> own{};
 #pragma unroll
     for (int j = 0; j < kScanItems; j++) {
-      // the unit shape is a power of two in practice: shifts instead of integer divisions; the
-      // bucket is recomputed from the count where needed (fewer live registers than an array)
-      const int bucket = NB == 1 ? 0 : buckets.of(c[j]);
-      const int qpu    = buckets.qpu_of(bucket);
-      const int shift  = buckets.shift_of(bucket);
-      const int32_t g =
-        shift >= 0 ? (c[j] + qpu - 1) >> shift : raft::div_rounding_up_safe(c[j], qpu);
-      const int32_t tiles =
-        r_shift >= 0
-          ? static_cast<int32_t>((size[j] + uint32_t(rows_per_unit) - 1) >> r_shift)
-          : static_cast<int32_t>(raft::div_rounding_up_safe<uint32_t>(size[j], rows_per_unit));
-      units[j] = g * tiles;
+      // the bucket is recomputed from the count where needed (fewer live registers than an array)
+      int bucket;
+      int32_t g;
+      list_work<NB>(c[j], size[j], buckets, rows_per_unit, r_shift, bucket, g, units[j]);
       own.queries += c[j];
 #pragma unroll
       for (int k = 0; k < NB; k++) {
@@ -574,6 +589,264 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
     stats[kUnits]               = units;
     stats[kScannedRows]         = r;
     stats[kStreamedRows]        = st;
+  }
+}
+
+constexpr int kTileThreads = 256;
+constexpr int kTileItems   = static_cast<int>(kPlanTileLists / kTileThreads);  // lists per thread
+static_assert(kTileThreads * kTileItems == kPlanTileLists && kTileItems % 4 == 0);
+
+/** A published counter of another CTA's tile (read past L1, after the status word). */
+__device__ __forceinline__ auto load_published(const int64_t* p) -> int64_t
+{
+  return *reinterpret_cast<const volatile int64_t*>(p);
+}
+
+/**
+ * The plan scan of a one-query plan (see make_plan_units): the same results as plan_scan, bit for
+ * bit (integer sums), from one CTA per tile of kPlanTileLists lists.
+ *
+ * A CTA takes its tile from a ticket (so a tile only waits for tiles that running CTAs hold,
+ * whatever the order in which CTAs start), scans its lists as plan_scan does, publishes its
+ * aggregate, and its first warp looks back over the tiles before it (Merrill and Garland,
+ * "Single-pass parallel prefix scan with decoupled look-back", 2016): a window of 32 tiles at a
+ * time, each lane waiting for its tile's status word, summing aggregates up to the nearest
+ * inclusive prefix. A tile publishes its counters, fences, then sets its status word; a reader
+ * reads the status word, fences, then the counters. The ticket and the status words are zeroed by
+ * make_plan_units before every launch. The last tile writes the totals and the statistics.
+ * `aggregates_only` (tests): tiles past the first publish their aggregates only, so every look-back
+ * walks back to the first tile (every window, and the lanes past the first tile).
+ */
+template <int NB>
+RAFT_KERNEL __launch_bounds__(kTileThreads)
+  plan_scan_tiles(const int32_t* __restrict__ list_query_counts,
+                  const uint32_t* __restrict__ list_sizes,
+                  int n_lists,
+                  int rows_per_unit,
+                  plan_buckets buckets,
+                  uint32_t* __restrict__ tile_status,  // [1 + n_tiles]: the ticket, the statuses
+                  int64_t* __restrict__ tile_aggregate,
+                  int64_t* __restrict__ tile_inclusive,
+                  int32_t* __restrict__ list_query_offsets,
+                  int64_t* __restrict__ list_unit_offsets,
+                  int32_t* __restrict__ n_units,
+                  int64_t* __restrict__ stats,
+                  bool aggregates_only)
+{
+  using scan_t      = cub::BlockScan<scan2, kTileThreads>;
+  using reduce_t    = cub::BlockReduce<scan2, kTileThreads>;
+  constexpr int F   = kPlanTileFields;
+  constexpr int kQ  = 0;                    // field of the probes
+  constexpr int kU  = 1;                    // fields of the units of the buckets: kU + k
+  constexpr int kR  = 1 + kMaxPlanBuckets;  // rows, then streamed rows
+  auto log2_or      = [](int v) { return v > 0 && (v & (v - 1)) == 0 ? __ffs(v) - 1 : -1; };
+  const int r_shift = log2_or(rows_per_unit);
+  const int n_tiles = static_cast<int>((n_lists + kPlanTileLists - 1) / kPlanTileLists);
+  __shared__ union {
+    typename scan_t::TempStorage scan;
+    typename reduce_t::TempStorage reduce;
+  } tmp;
+  __shared__ uint32_t s_tile;
+  __shared__ int64_t s_agg[F];
+  __shared__ int64_t s_prefix[F];
+  if (threadIdx.x == 0) { s_tile = atomicAdd(tile_status, 1u); }
+  __syncthreads();
+  if (s_tile >= static_cast<uint32_t>(n_tiles)) { return; }
+  const int tile   = static_cast<int>(s_tile);
+  uint32_t* status = tile_status + 1;
+
+  // the tile's lists, as plan_scan scans them
+  const int64_t l0 = int64_t(tile) * kPlanTileLists + int64_t(threadIdx.x) * kTileItems;
+  int32_t c[kTileItems];
+  uint32_t size[kTileItems];
+  load_run(list_query_counts, l0, n_lists, c);
+  load_run(list_sizes, l0, n_lists, size);
+  int32_t units[kTileItems];
+  scan_pair<NB> own{};
+  int64_t rows = 0, streamed = 0;
+#pragma unroll
+  for (int j = 0; j < kTileItems; j++) {
+    int bucket;
+    int32_t g;
+    list_work<NB>(c[j], size[j], buckets, rows_per_unit, r_shift, bucket, g, units[j]);
+    own.queries += c[j];
+#pragma unroll
+    for (int k = 0; k < NB; k++) {
+      own.units[k] += bucket == k ? units[j] : 0;
+    }
+    rows += int64_t(c[j]) * size[j];
+    streamed += int64_t(g) * size[j];
+  }
+  scan_pair<NB> excl, total;
+  {
+    scan2 e, t;
+    scan_t(tmp.scan).ExclusiveScan(scan2{own.queries, own.units[0]}, e, scan2{}, scan2_sum{}, t);
+    __syncthreads();
+    excl.queries   = e.a;
+    excl.units[0]  = e.b;
+    total.queries  = t.a;
+    total.units[0] = t.b;
+  }
+  if constexpr (NB > 1) {
+    scan2 e, t;
+    const scan2 v{own.units[1], NB > 2 ? own.units[NB > 2 ? 2 : 1] : 0};
+    scan_t(tmp.scan).ExclusiveScan(v, e, scan2{}, scan2_sum{}, t);
+    __syncthreads();
+    excl.units[1]  = e.a;
+    total.units[1] = t.a;
+    if constexpr (NB > 2) {
+      excl.units[2]  = e.b;
+      total.units[2] = t.b;
+    }
+  }
+  const scan2 rs = reduce_t(tmp.reduce).Reduce(scan2{rows, streamed}, scan2_sum{});
+  if (threadIdx.x == 0) {
+    s_agg[kQ] = total.queries;
+#pragma unroll
+    for (int k = 0; k < kMaxPlanBuckets; k++) {
+      s_agg[kU + k] = k < NB ? total.units[k < NB ? k : 0] : 0;
+    }
+    s_agg[kR]     = rs.a;
+    s_agg[kR + 1] = rs.b;
+  }
+  __syncthreads();
+
+  // publish, then look back (the first warp)
+  if (threadIdx.x < 32) {
+    const int lane = threadIdx.x;
+    int64_t pre[F];
+#pragma unroll
+    for (int f = 0; f < F; f++) {
+      pre[f] = 0;
+    }
+    if (lane == 0) {
+      int64_t* dst = (tile == 0 ? tile_inclusive : tile_aggregate) + int64_t(tile) * F;
+#pragma unroll
+      for (int f = 0; f < F; f++) {
+        dst[f] = s_agg[f];
+      }
+      __threadfence();
+      *reinterpret_cast<volatile uint32_t*>(status + tile) = tile == 0 ? 2u : 1u;
+    }
+    if (tile > 0) {
+      for (int top = tile - 1;; top -= 32) {
+        const int t = top - lane;
+        uint32_t st = 2;  // past the first tile: nothing to add, and the window ends there
+        if (t >= 0) {
+          do {
+            st = *reinterpret_cast<volatile uint32_t*>(status + t);
+          } while (st == 0);
+          __threadfence();
+        }
+        const uint32_t inclusive = __ballot_sync(0xffffffffu, st == 2);
+        const int stop           = inclusive != 0 ? __ffs(inclusive) - 1 : 32;
+        int64_t v[F];
+#pragma unroll
+        for (int f = 0; f < F; f++) {
+          v[f] = 0;
+        }
+        if (t >= 0 && lane <= stop) {
+          const int64_t* src = (lane == stop ? tile_inclusive : tile_aggregate) + int64_t(t) * F;
+#pragma unroll
+          for (int f = 0; f < F; f++) {
+            v[f] = load_published(src + f);
+          }
+        }
+#pragma unroll
+        for (int f = 0; f < F; f++) {
+#pragma unroll
+          for (int d = 16; d > 0; d >>= 1) {
+            v[f] += __shfl_down_sync(0xffffffffu, v[f], d);
+          }
+          pre[f] += v[f];
+        }
+        if (inclusive != 0) { break; }
+      }
+      if (lane == 0 && !aggregates_only) {
+        int64_t* dst = tile_inclusive + int64_t(tile) * F;
+#pragma unroll
+        for (int f = 0; f < F; f++) {
+          dst[f] = pre[f] + s_agg[f];
+        }
+        __threadfence();
+        *reinterpret_cast<volatile uint32_t*>(status + tile) = 2u;
+      }
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int f = 0; f < F; f++) {
+        s_prefix[f] = pre[f];
+      }
+    }
+  }
+  __syncthreads();
+
+  // the tile's offsets, as plan_scan writes them
+  scan_pair<NB> run{};
+  run.queries = s_prefix[kQ] + excl.queries;
+#pragma unroll
+  for (int k = 0; k < NB; k++) {
+    run.units[k] = s_prefix[kU + k] + excl.units[k];
+  }
+  int64_t ou[kTileItems];
+#pragma unroll
+  for (int j = 0; j < kTileItems; j++) {
+    const int32_t cj = c[j];
+    const int bucket = NB == 1 ? 0 : buckets.of(cj);
+    c[j]             = static_cast<int32_t>(run.queries);
+    run.queries += cj;
+#pragma unroll
+    for (int k = 0; k < NB; k++) {
+      if (bucket == k) {
+        ou[j] = run.units[k];
+        run.units[k] += units[j];
+      }
+    }
+  }
+  if (l0 + kTileItems <= n_lists &&
+      reinterpret_cast<uintptr_t>(list_query_offsets + l0) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(list_unit_offsets + l0) % 16 == 0) {
+#pragma unroll
+    for (int j = 0; j < kTileItems; j += 4) {
+      uint4 wq;
+      memcpy(&wq, c + j, 16);
+      *reinterpret_cast<uint4*>(list_query_offsets + l0 + j) = wq;
+    }
+#pragma unroll
+    for (int j = 0; j < kTileItems; j += 2) {
+      uint4 wu;
+      memcpy(&wu, ou + j, 16);
+      *reinterpret_cast<uint4*>(list_unit_offsets + l0 + j) = wu;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kTileItems; j++) {
+      if (l0 + j < n_lists) {
+        list_query_offsets[l0 + j] = c[j];
+        list_unit_offsets[l0 + j]  = ou[j];
+      }
+    }
+  }
+
+  // the totals and statistics, from the last tile (as plan_scan's thread 0 writes them)
+  if (tile == n_tiles - 1 && threadIdx.x == 0) {
+    constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
+    int64_t all_units      = 0;
+    for (int k = 0; k < NB; k++) {
+      const int64_t u = s_prefix[kU + k] + s_agg[kU + k];
+      all_units += u;
+      n_units[k] = static_cast<int32_t>(u < kMax ? u : kMax);
+    }
+    for (int k = NB; k < kMaxPlanBuckets; k++) {
+      n_units[k] = 0;
+    }
+    const int64_t queries       = s_prefix[kQ] + s_agg[kQ];
+    list_query_offsets[n_lists] = static_cast<int32_t>(queries);
+    list_unit_offsets[n_lists]  = all_units;
+    stats[kProbedPairs]         = queries;
+    stats[kUnits]               = all_units;
+    stats[kScannedRows]         = s_prefix[kR] + s_agg[kR];
+    stats[kStreamedRows]        = s_prefix[kR + 1] + s_agg[kR + 1];
   }
 }
 
@@ -782,6 +1055,7 @@ void compute_centroid_scores(
   raft::device_matrix_view<const float, int64_t, raft::row_major> centers,
   float* out)
 {
+  cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("range::centroid_scores");
   const int64_t n_queries = queries.extent(0), n_lists = centers.extent(0);
   if (n_queries == 0 || n_lists == 0) { return; }
   if (n_queries <= kSkinnyMaxQueries) {
@@ -821,6 +1095,7 @@ void make_probe_plan(raft::resources const& res,
                "probe margins must hold one margin per query, or a single margin");
   RAFT_EXPECTS(center_norms.extent(0) == n_lists || center_norms.extent(0) == 0,
                "One center norm per list, or none");
+  cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("range::probe");
   auto stream            = raft::resource::get_cuda_stream(res);
   const bool sq          = probe_needs_sqnorms(metric, list_spreads);
   const bool norms_given = center_norms.extent(0) == n_lists && n_lists > 0;
@@ -901,8 +1176,11 @@ void make_probe_plan(raft::resources const& res,
 void make_plan_units(raft::resources const& res,
                      raft::device_vector_view<const uint32_t, int64_t> list_sizes,
                      int64_t n_queries,
-                     probe_plan& plan)
+                     probe_plan& plan,
+                     bool tile_scan,
+                     bool tile_aggregates_only)
 {
+  cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("range::plan_units");
   const int64_t n_lists = plan.n_lists;
   RAFT_EXPECTS(list_sizes.extent(0) == n_lists, "One list size per list");
   RAFT_EXPECTS(n_queries <= plan.n_queries, "The probe plan is too small for this batch");
@@ -910,18 +1188,43 @@ void make_plan_units(raft::resources const& res,
   const auto buckets = kernels::buckets_of(plan.params);
   // a plan without buckets scans one unit counter (its scan is on the path of every batch); one
   // with two takes the three-counter scan, which measured faster than a two-counter one
-  const auto plan_scan =
-    buckets.n == 1 ? kernels::plan_scan<1> : kernels::plan_scan<kMaxPlanBuckets>;
-  plan_scan<<<1, kernels::kScanThreads, 0, stream.get()>>>(
-    plan.list_query_counts.data(),
-    list_sizes.data_handle(),
-    static_cast<int>(n_lists),
-    static_cast<int>(plan.params.rows_per_unit),
-    buckets,
-    plan.list_query_offsets.data(),
-    plan.list_unit_offsets.data(),
-    plan.n_units.data(),
-    plan.stats.data());
+  const int64_t n_tiles = raft::div_rounding_up_safe<int64_t>(n_lists, kPlanTileLists);
+  if (tile_scan && n_queries == 1 && n_tiles > 0 &&
+      plan.tile_status.size() == static_cast<size_t>(1 + n_tiles)) {
+    // one query: one CTA per tile of lists, chained by a look-back whose ticket and status words
+    // are zeroed here, on every call
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      plan.tile_status.data(), 0, plan.tile_status.size() * sizeof(uint32_t), stream.get()));
+    const auto scan_tiles =
+      buckets.n == 1 ? kernels::plan_scan_tiles<1> : kernels::plan_scan_tiles<kMaxPlanBuckets>;
+    scan_tiles<<<static_cast<unsigned>(n_tiles), kernels::kTileThreads, 0, stream.get()>>>(
+      plan.list_query_counts.data(),
+      list_sizes.data_handle(),
+      static_cast<int>(n_lists),
+      static_cast<int>(plan.params.rows_per_unit),
+      buckets,
+      plan.tile_status.data(),
+      plan.tile_aggregate.data(),
+      plan.tile_inclusive.data(),
+      plan.list_query_offsets.data(),
+      plan.list_unit_offsets.data(),
+      plan.n_units.data(),
+      plan.stats.data(),
+      tile_aggregates_only);
+  } else {
+    const auto plan_scan =
+      buckets.n == 1 ? kernels::plan_scan<1> : kernels::plan_scan<kMaxPlanBuckets>;
+    plan_scan<<<1, kernels::kScanThreads, 0, stream.get()>>>(
+      plan.list_query_counts.data(),
+      list_sizes.data_handle(),
+      static_cast<int>(n_lists),
+      static_cast<int>(plan.params.rows_per_unit),
+      buckets,
+      plan.list_query_offsets.data(),
+      plan.list_unit_offsets.data(),
+      plan.n_units.data(),
+      plan.stats.data());
+  }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   {
     constexpr int kThreads = 256;

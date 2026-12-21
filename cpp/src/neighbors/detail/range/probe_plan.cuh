@@ -63,6 +63,14 @@ constexpr int64_t kSkinnyMaxQueries = 16;
 /** The most buckets of a plan's lists by number of probing queries (see probe_plan_params). */
 constexpr int kMaxPlanBuckets = 3;
 
+/**
+ * Lists per tile of the one-query plan scan (see make_plan_units): one CTA scans a tile, the tiles
+ * chained by a decoupled look-back.
+ */
+constexpr int64_t kPlanTileLists = 2048;
+/** Counters per tile of the one-query plan scan: probes, units per bucket, rows, streamed. */
+constexpr int kPlanTileFields = 1 + kMaxPlanBuckets + 2;
+
 /** Shape of the work units of a probe plan. */
 struct probe_plan_params {
   /** Rows of one list per work unit (a multiple of 32). */
@@ -178,6 +186,15 @@ struct probe_plan {
   device_array<int32_t> n_units;
   /** plan_stat counters [kNumPlanStats]. */
   device_array<int64_t> stats;
+  /**
+   * The look-back state of the one-query plan scan (a plan of one query only; empty otherwise):
+   * [1 + n_tiles] the tile ticket, then a status word per tile (0: nothing, 1: its aggregate, 2:
+   * its inclusive prefix), zeroed by make_plan_units on every call; the tiles' aggregates and
+   * inclusive prefixes [n_tiles * kPlanTileFields] each.
+   */
+  device_array<uint32_t> tile_status;
+  device_array<int64_t> tile_aggregate;
+  device_array<int64_t> tile_inclusive;
 
   /** The capacity of the unit arrays, after checking the parameters (before any allocation). */
   static auto checked_unit_capacity(int64_t n_queries,
@@ -264,6 +281,11 @@ struct probe_plan {
                  o_ur = l.add<int32_t>(nu);
     const size_t o_uq = l.add<int32_t>(nu), o_nu = l.add<int32_t>(kMaxPlanBuckets);
     const size_t o_st = l.add<int64_t>(kNumPlanStats);
+    // the look-back state of the one-query plan scan
+    const size_t nt   = n_queries == 1 ? (nl + kPlanTileLists - 1) / kPlanTileLists : 0;
+    const size_t o_ts = l.add<uint32_t>(nt > 0 ? 1 + nt : 0);
+    const size_t o_ta = l.add<int64_t>(nt * kPlanTileFields);
+    const size_t o_ti = l.add<int64_t>(nt * kPlanTileFields);
     if (p != nullptr) {
       void* b               = p->storage.data();
       p->centroid_scores    = buffer_layout::carve<float>(b, o_cs, nq * nl);
@@ -279,6 +301,9 @@ struct probe_plan {
       p->unit_query0        = buffer_layout::carve<int32_t>(b, o_uq, nu);
       p->n_units            = buffer_layout::carve<int32_t>(b, o_nu, kMaxPlanBuckets);
       p->stats              = buffer_layout::carve<int64_t>(b, o_st, kNumPlanStats);
+      p->tile_status        = buffer_layout::carve<uint32_t>(b, o_ts, nt > 0 ? 1 + nt : 0);
+      p->tile_aggregate     = buffer_layout::carve<int64_t>(b, o_ta, nt * kPlanTileFields);
+      p->tile_inclusive     = buffer_layout::carve<int64_t>(b, o_ti, nt * kPlanTileFields);
     }
     return l;
   }
@@ -392,15 +417,26 @@ CUVS_EXPORT void compute_centroid_scores(
  * calls it; an index with its own probe rule fills `plan.probe_mask` and `plan.list_query_counts`
  * (zeroed first) and calls it directly. No host synchronization.
  *
+ * The scan of the lists runs in one CTA; a plan of one query (`plan.n_queries == n_queries == 1`)
+ * scans them in tiles of kPlanTileLists lists instead, one CTA each, chained by a decoupled
+ * look-back (a single query's plan is on the path of every call, and one CTA over 16K lists is
+ * latency-bound). Every result is an integer sum, so both give the same plan, bit for bit.
+ *
  * @param[in] res raft resources
  * @param[in] list_sizes rows per list [n_lists]
  * @param[in] n_queries queries of the batch (at most `plan.n_queries`)
  * @param[inout] plan the plan of the batch
+ * @param[in] tile_scan false: the one-CTA scan for a plan of one query too (for tests)
+ * @param[in] tile_aggregates_only true: the tiles of the one-query scan past the first publish
+ *            their aggregates only, so every look-back walks back to the first tile (for tests; the
+ *            same plan)
  */
-void make_plan_units(raft::resources const& res,
-                     raft::device_vector_view<const uint32_t, int64_t> list_sizes,
-                     int64_t n_queries,
-                     probe_plan& plan);
+CUVS_EXPORT void make_plan_units(raft::resources const& res,
+                                 raft::device_vector_view<const uint32_t, int64_t> list_sizes,
+                                 int64_t n_queries,
+                                 probe_plan& plan,
+                                 bool tile_scan            = true,
+                                 bool tile_aggregates_only = false);
 
 /**
  * Builds the probe plan of one batch of queries (no host synchronization).

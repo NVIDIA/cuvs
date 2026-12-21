@@ -137,7 +137,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. The other levels and their factors go to pinned host memory, which the refine levels read through unified addressing: they read only the rows of the pairs a level leaves undecided, a small share of the scanned rows. |
 | `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the exact level (to find its row; with a row file, before the rows are gathered), and, with a sample filter, for the pairs level 0 does not reject. |
 | `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in pinned host memory, and the dataset is read two times (three with fp16 level-0 factors). |
-| `row_file_path` | `std::string` | When not empty, the build also writes the dataset to this file in the index's order (`row_order::index`): a cuvs-bench binary file (`.fbin` for float rows, `.f16bin` / `.hbin` for half rows) with a header of two `uint32` (rows, dim), whose row `p` is the dataset row at position `p` (so ids and ground truth computed from it are positions, not dataset ids). Attach it with `row_file{path, 8, io_mode, row_order::index}`. A device dataset is gathered on the device; a host dataset is read in order, as `reorder_rows` reads its input, with its default buffer (a quarter of the available host memory). The file is written as `path + ".tmp"`, synced and renamed, so `path` is either complete or untouched.<br /><br />Do not name the dataset's own file: the write would replace it. A host build refuses a `path` (or `path + ".tmp"`) that is the file its dataset is mapped from (same device and inode, read from `/proc/self/maps`); a device build cannot tell where its dataset came from. |
+| `row_file_path` | `std::string` | When not empty, the build also writes the dataset to this file in the index's order (`row_order::index`): a cuvs-bench binary file (`.fbin` for float rows, `.f16bin` / `.hbin` for half rows) with a header of two `uint32` (rows, dim), whose row `p` is the dataset row at position `p` (so ids and ground truth computed from it are positions, not dataset ids). Attach it with `row_file{path, 8, io_mode, row_order::index}`. A device dataset is gathered on the device; a host dataset is read in order, as `reorder_rows` reads its input, with its default buffer (a quarter of the available host memory, taken before the index's arrays are allocated, so that refine levels in pinned host memory do not shrink it). The file is written before the index's arrays are allocated, so a build that fails after that leaves the complete file. It is written as `path + ".tmp"`, synced and renamed, so `path` is either complete or untouched.<br /><br />Do not name the dataset's own file: the write would replace it. A host build refuses a `path` (or `path + ".tmp"`) that is the file its dataset is mapped from (same device and inode, read from `/proc/self/maps`); a device build cannot tell where its dataset came from. |
 
 ## IVF-RaBitQ range search parameters
 
@@ -210,7 +210,7 @@ struct range_search_params : cuvs::neighbors::search_params {
 <a id="neighbors-ivf-rabitq-io-mode"></a>
 ### neighbors::ivf_rabitq::io_mode
 
-How a search reads data that is not in device memory: the exact level's rows attached from a file (`row_file`).
+How a search reads data that is not in device memory: the exact level's rows attached from a file (`row_file`), and the refine levels attached from a level file (`level_file`).
 
 The modes trade RAM for latency and its predictability. `pinned` holds the whole data in pinned RAM, and a search takes as long cold as warm. `buffered` holds what the page cache keeps (reclaimable, shared with every other process): rows that repeated or overlapping queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy, from the page cache to the staging buffer. `direct` holds nothing: every row comes from the drive, cold or warm. A measurement of `buffered` is cold or warm and should say which (drop the page cache before a cold run); `direct` is the drive's worst case. Every mode gives the same answers. With `buffered`, every reader thread reads through a descriptor of its own: a file is open up to `io_threads` more times while it is attached (fewer when the process is near its limit of open descriptors, `RLIMIT_NOFILE`, and none with one thread; see `cuvs::util::file_record_reader`).
 
@@ -227,7 +227,7 @@ enum class io_mode : uint8_t {
 | Name | Value | Description |
 | --- | --- | --- |
 | `pinned` | `0` | the data is in pinned host memory owned by the index, which the kernels read through unified addressing (one PCIe read per element accessed). A file is read into it when it is attached, with `O_DIRECT` where the file system supports it (so that it does not fill the page cache); a search reads nothing from the file. |
-| `buffered` | `1` | a search reads the rows it needs from the file through the page cache, without readahead (`POSIX_FADV_RANDOM`: a read reads only its pages, the same device bytes as `direct`), on the reader team, into pinned staging buffers. |
+| `buffered` | `1` | a search reads the rows (or records) it needs from the file through the page cache, without readahead (`POSIX_FADV_RANDOM`: a read reads only its pages, the same device bytes as `direct`), on the reader team, into pinned staging buffers. |
 | `direct` | `2` | as `buffered`, but the reads bypass the page cache (`O_DIRECT`, where the file system supports it; buffered reads otherwise). |
 
 <a id="neighbors-ivf-rabitq-row-order"></a>
@@ -277,6 +277,33 @@ struct row_file {
 | `io_mode` | [`ivf_rabitq::io_mode`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-io-mode) | How the rows are read (see `io_mode`): through the page cache by default. |
 | `order` | [`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order) | The order of the rows in the file (see `row_order`). |
 | `io_threads` | `uint32_t` | The most threads (a bounded OpenMP team of the searching thread) that read the rows of one search call, each with one read in flight (with `io_mode::pinned`: the rows of the attach). 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`: four times the hardware threads, between 16 and 64 (an NVMe drive reaches its rate of small random reads only with many in flight). |
+
+<a id="neighbors-ivf-rabitq-level-file"></a>
+### neighbors::ivf_rabitq::level_file
+
+A file holding the refine levels of a bit-plane index (see `write_level_file` and `bitplane_index::update_levels`).
+
+The file holds every refine level (levels 1, 2, ...) of one index, byte for byte the records the index keeps in memory (see `bitplane_index_params::refine_records`): a 4 KiB header, then each level's array in level order (whole 4 KiB blocks of records, in position order). No record straddles a block, so a refine level reads one 4 KiB page for each record it needs.
+
+A level file is a capacity option, not a speed option: use it when the refine levels do not fit in host RAM. Refine-level reads are not pruned, so a search reads far more from the drive. On Deep-100M \{2,2,2\} (batches of 128 queries, rows read `direct` in the index's order) a level file read `direct` ran at 0.26-0.28x the speed of pinned levels uncapped and 0.06x for best-k 100, limited by the drive's reads per second and bandwidth; read `buffered` from a warm page cache it ran at 0.67-0.86x. It frees the pinned host memory of the levels (12.8 GB there).
+
+Building and loading: the build keeps every level in memory, the levels past `device_levels` in pinned host memory (`bitplane_memory` estimates them: at a billion rows of 96 dimensions with levels \{2,2,2\}, the two refine levels take 2 x 64 GB with aligned records, 2 x 48 GB packed), so the build host must be able to pin them. Write the level file there (`write_level_file`) and the index (`serialize`); a search host that cannot pin the levels loads the index with `deserialize(res, path, &index, device_levels, id_map, level_file{...})`, which never allocates them.
+
+```cpp
+struct level_file {
+  std::string path;
+  ivf_rabitq::io_mode io_mode;
+  uint32_t io_threads;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `path` | `std::string` | The file; opened when attached, and never written into a serialized index. |
+| `io_mode` | [`ivf_rabitq::io_mode`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-io-mode) | How the levels are read (see `io_mode`): through the page cache by default. |
+| `io_threads` | `uint32_t` | The most threads (a bounded OpenMP team of the searching thread) that read the records of one refine level of a search, each with one read in flight. 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`. |
 
 <a id="neighbors-ivf-rabitq-row-sample"></a>
 ### neighbors::ivf_rabitq::row_sample
@@ -353,7 +380,8 @@ rotation_kind rotation,
 factor_dtype level0_factors  = factor_dtype::float32,
 uint32_t device_levels       = 0,
 memory_placement id_map      = memory_placement::device,
-record_layout refine_records = record_layout::aligned);
+record_layout refine_records = record_layout::aligned,
+bool host_levels             = true);
 ```
 
 **Parameters**
@@ -371,6 +399,7 @@ record_layout refine_records = record_layout::aligned);
 | `device_levels` | in | `uint32_t` | the number of leading levels in device memory (0: every level)<br />Default: `0`. |
 | `id_map` | in | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | placement of the position -&gt; dataset index map<br />Default: `memory_placement::device`. |
 | `refine_records` | in | [`record_layout`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-record-layout) | the padding of the refine levels' records<br />Default: `record_layout::aligned`. |
+| `host_levels` | in | `bool` | false: the levels past `device_levels` get no pinned host memory (attach them from a level file with `update_levels` before a search; `deserialize` with a level file does so)<br />Default: `true`. |
 
 **Returns**
 
@@ -640,6 +669,8 @@ Device-accessible pointer to the array of level `k` (`level_bytes(k)` bytes).
 ```cpp
 [[nodiscard]] auto level_data(uint32_t k) const noexcept -> const uint8_t*;
 ```
+
+Null for a level read from a level file (`update_levels` with `io_mode::buffered` or `io_mode::direct`) or not attached yet (`host_levels = false`).
 
 Level 0's codes [n_rows, level_row_bytes(0)], or a later level's records. The row at position `pos` starts at byte `level_row_offset(k, pos)`; a record holds the level's codes, then its factors. The codes of a row: dimension `d` at bits `[d b, d b + b)` of the row's little-endian bit stream (`b` the level's bits). The level holds bits `[B - P_k, B - P_k + b)` of every `B`-bit code, with `P_k` the bits of levels `0..k`. Level `k`'s code is the prefix of levels `0..k`; its factors are `(f_rescale, f_add, f_error, f_rescale * \|y\|)` in the score form of the metric (see the developer notes of the implementation).
 
@@ -1023,6 +1054,63 @@ The order of the attached rows (see `row_order`).
 
 [`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order)
 
+<a id="neighbors-ivf-rabitq-bitplane-index-update-levels"></a>
+### neighbors::ivf_rabitq::bitplane_index::update_levels
+
+Read the refine levels beyond `device_levels()` from a level file (see `level_file`).
+
+```cpp
+void update_levels(raft::resources const& res, const level_file& file);
+```
+
+The file is opened read-only and checked: its header must describe this index (its shape, level schedule and record layout, and the level-0 codes of sampled positions, which tell the build apart), and sampled records of every level it serves must match the header's hashes.
+
+With `io_mode::pinned` the levels are read into the index's pinned host memory, as a deserialized index keeps them: in one pass with `O_DIRECT` where the file system supports it, straight into that memory (allocated first if the index has none; if the read fails the levels are dropped, and a search fails until a later attach). With `io_mode::buffered` or `io_mode::direct` the index frees that pinned memory (`bitplane_memory` estimates it) and keeps its descriptors (with `io_mode::buffered`, one per reader thread; see `io_mode`): before each refine level that reads a level from the file, a search gathers the records of the level's undecided pairs (their distinct positions, as 4 KiB pages, sorted and coalesced) through pinned staging into device memory, and synchronizes its stream to do so. A later level reuses the records an earlier level gathered for its pairs. Every mode gives the same answers.
+
+Memory (buffered and direct), in device memory, per refine level of an internal batch: the records it gathers (one per distinct position of its pairs, for every level it reads from the file), with a position and a slot each, and about 64 bytes per pair for the gather; the records stay until the batch's last refine level, which reuses them. When a level's gather would take more than a quarter of the free workspace, the level runs on ranges of consecutive queries whose pairs fit (each range gathered on its own; later levels then gather their records again). Pinned staging: two buffers of at most 64 MiB, one of pages and one of the records they hold (copied to the device a chunk at a time), from a pool the level file owns.
+
+Must not run while a search of the index runs: synchronize the streams of its searches first (with `io_mode::buffered` or `io_mode::direct` the pinned levels are freed at once). Levels in device memory stay there.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `file` | in | [`const level_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-level-file) | the level file |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-pinned-bytes"></a>
+### neighbors::ivf_rabitq::bitplane_index::pinned_bytes
+
+Bytes of pinned host memory the index holds: the levels past `device_levels()` (unless read
+
+```cpp
+[[nodiscard]] auto pinned_bytes() const noexcept -> uint64_t;
+```
+
+from a level file), a host id map, the rows of an `io_mode::pinned` row file. The staging pools of row and level files are not included.
+
+**Returns**
+
+`uint64_t`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-level-file-data"></a>
+### neighbors::ivf_rabitq::bitplane_index::level_file_data
+
+The attached level file, if any (used by the search; an implementation detail).
+
+```cpp
+[[nodiscard]] auto level_file_data() const noexcept
+-> std::shared_ptr<detail::bitplane::level_file_source>;
+```
+
+**Returns**
+
+`std::shared_ptr<detail::bitplane::level_file_source>`
+
 <a id="neighbors-ivf-rabitq-bitplane-index-row-file-data"></a>
 ### neighbors::ivf_rabitq::bitplane_index::row_file_data
 
@@ -1284,7 +1372,7 @@ raft::host_matrix_view<const float, int64_t, raft::row_major> dataset)
 -> cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>;
 ```
 
-The dataset is read once in order for the labels and once for the codes, in batches of `params.batch_size` rows staged through pinned buffers; only the codes and factors are kept. No rows are attached: call `update_rows` before searching.
+The dataset is read once in order for the labels and once for the codes (twice with fp16 level-0 factors), in batches of `params.batch_size` rows staged through pinned buffers; only the codes and factors are kept. No rows are attached: call `update_rows` before searching. The levels past `device_levels` are pinned host memory during the build (see `level_file` for that build-host requirement).
 
 **Parameters**
 
@@ -1334,6 +1422,8 @@ std::ostream& os,
 const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index);
 ```
 
+An index whose refine levels past `device_levels` are not in memory is refused before anything is written: levels read from a level file (`update_levels` with `io_mode::buffered` or `io_mode::direct`), never attached (`host_levels = false`), or dropped by a failed `io_mode::pinned` attach. Attach the level file with `io_mode::pinned` first.
+
 **Parameters**
 
 | Name | Direction | Type | Description |
@@ -1378,6 +1468,8 @@ const std::string& filename,
 const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index);
 ```
 
+An index whose refine levels are not in memory is refused before the file is opened, so an existing file is left as it is (see the stream overload).
+
 **Parameters**
 
 | Name | Direction | Type | Description |
@@ -1421,9 +1513,12 @@ Read a bit-plane index from a stream written by `serialize`. Attach its rows wit
 void deserialize(raft::resources const& res,
 std::istream& is,
 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
-std::optional<uint32_t> device_levels  = std::nullopt,
-std::optional<memory_placement> id_map = std::nullopt);
+std::optional<uint32_t> device_levels   = std::nullopt,
+std::optional<memory_placement> id_map  = std::nullopt,
+const std::optional<level_file>& levels = std::nullopt);
 ```
+
+With `levels`, the refine levels past `device_levels` come from that level file (see `level_file`) instead of the stream: their arrays in the stream are skipped (their headers checked, their bytes seeked over, or read and dropped where the stream cannot seek), the index allocates no memory for them, and the file is then attached and checked as `bitplane_index::update_levels(res, *levels)` does (with `io_mode::pinned` the levels are read from the level file into pinned host memory). A host that cannot pin the refine levels loads an index this way (`pinned_bytes()` then holds none of them).
 
 **Parameters**
 
@@ -1432,8 +1527,9 @@ std::optional<memory_placement> id_map = std::nullopt);
 | `res` | in | `raft::resources const&` | raft resources |
 | `is` | in | `std::istream&` | the input stream |
 | `index` | out | [`cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
-| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory); default: as serialized<br />Default: `std::nullopt`. |
+| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory, or on `levels`); default: as serialized<br />Default: `std::nullopt`. |
 | `id_map` | in | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | optional: placement of the id map; default: as serialized<br />Default: `std::nullopt`. |
+| `levels` | in | [`const std::optional<level_file>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-level-file) | optional: the level file of the index's refine levels past `device_levels` (there must be at least one)<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1447,8 +1543,9 @@ Read a bit-plane index with half-precision rows from a stream.
 void deserialize(raft::resources const& res,
 std::istream& is,
 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
-std::optional<uint32_t> device_levels  = std::nullopt,
-std::optional<memory_placement> id_map = std::nullopt);
+std::optional<uint32_t> device_levels   = std::nullopt,
+std::optional<memory_placement> id_map  = std::nullopt,
+const std::optional<level_file>& levels = std::nullopt);
 ```
 
 **Parameters**
@@ -1460,6 +1557,7 @@ std::optional<memory_placement> id_map = std::nullopt);
 | `index` |  | [`cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
 | `device_levels` |  | `std::optional<uint32_t>` | Default: `std::nullopt`. |
 | `id_map` |  | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Default: `std::nullopt`. |
+| `levels` |  | [`const std::optional<level_file>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-level-file) | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1467,14 +1565,15 @@ std::optional<memory_placement> id_map = std::nullopt);
 
 **Additional overload:** `neighbors::ivf_rabitq::deserialize`
 
-Read a bit-plane index from a file written by `serialize`.
+Read a bit-plane index from a file written by `serialize` (see the stream overload).
 
 ```cpp
 void deserialize(raft::resources const& res,
 const std::string& filename,
 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
-std::optional<uint32_t> device_levels  = std::nullopt,
-std::optional<memory_placement> id_map = std::nullopt);
+std::optional<uint32_t> device_levels   = std::nullopt,
+std::optional<memory_placement> id_map  = std::nullopt,
+const std::optional<level_file>& levels = std::nullopt);
 ```
 
 **Parameters**
@@ -1484,8 +1583,9 @@ std::optional<memory_placement> id_map = std::nullopt);
 | `res` | in | `raft::resources const&` | raft resources |
 | `filename` | in | `const std::string&` | the file to read |
 | `index` | out | [`cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
-| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory); default: as serialized<br />Default: `std::nullopt`. |
+| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory, or on `levels`); default: as serialized<br />Default: `std::nullopt`. |
 | `id_map` | in | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | optional: placement of the id map; default: as serialized<br />Default: `std::nullopt`. |
+| `levels` | in | [`const std::optional<level_file>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-level-file) | optional: the level file of the index's refine levels past `device_levels` (there must be at least one)<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1499,8 +1599,9 @@ Read a bit-plane index with half-precision rows from a file.
 void deserialize(raft::resources const& res,
 const std::string& filename,
 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
-std::optional<uint32_t> device_levels  = std::nullopt,
-std::optional<memory_placement> id_map = std::nullopt);
+std::optional<uint32_t> device_levels   = std::nullopt,
+std::optional<memory_placement> id_map  = std::nullopt,
+const std::optional<level_file>& levels = std::nullopt);
 ```
 
 **Parameters**
@@ -1512,6 +1613,7 @@ std::optional<memory_placement> id_map = std::nullopt);
 | `index` |  | [`cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
 | `device_levels` |  | `std::optional<uint32_t>` | Default: `std::nullopt`. |
 | `id_map` |  | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Default: `std::nullopt`. |
+| `levels` |  | [`const std::optional<level_file>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-level-file) | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1534,7 +1636,7 @@ uint64_t buffer_bytes = 0);
 
 The rows of `in` (in `row_order::dataset`; checked against the build's fingerprint) go to `out_path` as a cuvs-bench binary file: a header of two `uint32` (rows, dim), then the rows of positions 0, 1, ... (what `bitplane_index_params::row_file_path` writes at build). Attach it with `row_file{out_path, 8, io_mode, row_order::index}`. `out_path` is written as `out_path + ".tmp"`, synced and renamed, so it is either complete or untouched. An `out_path` that would replace or truncate the input (`out_path` or `out_path + ".tmp"` is the file of `in.path`: the same device and inode, also through a link) throws before anything is written.
 
-Memory and reads: the output is assembled in a host buffer of `floor(buffer_bytes / row bytes)` rows (at least one, at most all of them), one range of positions at a time, and the input is read in order once per range, 64 MiB at a time (with `O_DIRECT` unless `in.io_mode` is `buffered`). On top of the buffer: the 64 MiB input block and a host copy of the id map's inverse (8 bytes per row). The default buffer is a quarter of the host memory available at the call (`MemAvailable`), at least 256 MiB and at most a quarter of the host's memory; pass `buffer_bytes` to bound it further (each halving doubles the passes over the input).
+Memory and reads: the output is assembled in a host buffer of `floor(buffer_bytes / row bytes)` rows (at least one, at most all of them), one range of positions at a time, and the input is read in order once per range, 64 MiB at a time (with `O_DIRECT` unless `in.io_mode` is `buffered`). On top of the buffer: the 64 MiB input block and a host copy of the id map's inverse (8 bytes per row). The default buffer is a quarter of the host memory available at the call (`MemAvailable`), at least 256 MiB and at most a quarter of the host's memory; pass `buffer_bytes` to bound it further (each halving doubles the passes over the input). An index with refine levels in pinned host memory leaves that much less for the buffer: to reorder the rows of a large index, pass its serialized file instead (the overload below), which reads only the id map.
 
 **Parameters**
 
@@ -1571,6 +1673,83 @@ uint64_t buffer_bytes = 0);
 | `in` |  | [`const cuvs::neighbors::ivf_rabitq::row_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-file) |  |
 | `out_path` |  | `const std::string&` |  |
 | `buffer_bytes` |  | `uint64_t` | Default: `0`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::ivf_rabitq::reorder_rows`
+
+Write a dataset-order row file in the order of a serialized index, without loading it.
+
+```cpp
+void reorder_rows(raft::resources const& res,
+const std::string& index_path,
+const cuvs::neighbors::ivf_rabitq::row_file& in,
+const std::string& out_path,
+uint64_t buffer_bytes = 0);
+```
+
+As `reorder_rows` above, for the index serialized at `index_path` (float or half rows, as its file says): its shape, row fingerprint and id map are read, so no level of the index takes device or host memory, and the default buffer is a quarter of the host memory available without them. With wiki_all's 88M rows of 768 dimensions (1,536-byte half rows) on a host with 64 GB of RAM, an index whose two refine levels take 39 GB of pinned memory leaves a buffer of 5.4 GB (25 passes over the 134.5 GB input); its file leaves 15.8 GB (9 passes). On top of the buffer and the 64 MiB input block, the id map and its inverse take 16 bytes per row of host memory (1.4 GB at 88M rows).
+
+The file is read up to the header of the level-0 codes, which follow the id map, so a file cut before them is refused. The other fields before the id map are skipped, not checked, and damage past that header is not detected (`deserialize` refuses such a file). An `out_path` that would replace the index file (as the input file above) is refused too, and so is an id map that is not a permutation of the positions, before anything is written.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `index_path` | in | `const std::string&` | a file written by `serialize` |
+| `in` | in | [`const cuvs::neighbors::ivf_rabitq::row_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-file) | the dataset-order row file of the rows the index was built from |
+| `out_path` | in | `const std::string&` | the file to write |
+| `buffer_bytes` | in | `uint64_t` | bytes of the output buffer; 0: a quarter of the available host memory (at least 256 MiB, at most a quarter of the host's memory)<br />Default: `0`. |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-ivf-rabitq-write-level-file"></a>
+### neighbors::ivf_rabitq::write_level_file
+
+Write the refine levels of an index to a level file (see `level_file`).
+
+```cpp
+void write_level_file(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index,
+const std::string& path);
+```
+
+Every refine level is written, so the file serves any `device_levels`. The levels must be in memory (device or pinned host memory, not on a level file). `path` is written as `path + ".tmp"`, synced and renamed, so it is either complete or untouched. Attach it with `bitplane_index::update_levels`.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `index` | in | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
+| `path` | in | `const std::string&` | the file to write |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::ivf_rabitq::write_level_file`
+
+Write the refine levels of an index with half-precision rows to a level file.
+
+```cpp
+void write_level_file(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>& index,
+const std::string& path);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `index` |  | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `path` |  | `const std::string&` |  |
 
 **Returns**
 

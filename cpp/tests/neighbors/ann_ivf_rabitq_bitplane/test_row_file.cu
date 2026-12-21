@@ -6,6 +6,7 @@
 #include "../../../src/neighbors/ivf_rabitq/bitplane/row_file.hpp"
 #include "../../../src/neighbors/ivf_rabitq/bitplane/row_order.cuh"
 #include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
+#include "../../../src/neighbors/ivf_rabitq/bitplane/serialize.cuh"
 #include "../range_test_utils.cuh"
 #include "bitplane_test_data.cuh"
 #include "row_file_test_utils.cuh"
@@ -1246,6 +1247,7 @@ auto file_exists(const std::string& path) -> bool { return ::access(path.c_str()
  */
 TEST_F(IvfRabitqRowFileIndexTest, IndexOrderedRowFiles)
 {
+  int compared = 0;  // the builds whose index was compared with one without the file (see below)
   for (bool on_host : {false, true}) {
     SCOPED_TRACE(on_host);
     test::temp_file ordered("ivf_rabitq_ordered");
@@ -1262,9 +1264,32 @@ TEST_F(IvfRabitqRowFileIndexTest, IndexOrderedRowFiles)
     EXPECT_EQ(h.data_offset, 8u);
     const auto rows  = index_ordered(data_, host_ids(res_, index), dim_);
     const auto bytes = file_bytes(ordered.path);
+    // writing the rows (before the index's arrays are allocated) leaves the index as without it.
+    // The balanced k-means accumulates its centers with atomics, so two builds can differ in the
+    // last bits of the centers (see test_index.cu): the serialized bytes are compared with the
+    // first of up to three builds without the file whose centers agree, and at least one of the
+    // two cases must find one (the builds of one placement have come out equal)
+    for (int attempt = 0; attempt < 3; attempt++) {
+      auto plain =
+        on_host
+          ? build(
+              res_, ip_, raft::make_host_matrix_view<const float, int64_t>(data_.data(), n_, dim_))
+          : build(res_, ip_, raft::make_const_mdspan(d_data_.view()));
+      if (test::to_host(res_, plain.centers()) == test::to_host(res_, index.centers())) {
+        std::ostringstream with_file, without_file;
+        serialize(res_, with_file, index);
+        serialize(res_, without_file, plain);
+        EXPECT_EQ(with_file.str(), without_file.str());
+        compared++;
+        break;
+      }
+    }
     ASSERT_EQ(bytes.size(), 8 + rows.size() * sizeof(float));
     EXPECT_EQ(std::memcmp(bytes.data() + 8, rows.data(), rows.size() * sizeof(float)), 0);
-    // reorder_rows writes the same bytes, in any number of ranges and any input io_mode
+    // reorder_rows writes the same bytes, in any number of ranges and any input io_mode, from the
+    // index and from its serialized file (which it reads without loading the index)
+    test::temp_file serialized("ivf_rabitq_reorder_index");
+    serialize(res_, serialized.path, index);
     const uint64_t row_b = dim_ * sizeof(float);
     for (uint64_t buffer : {uint64_t{0}, 700 * row_b, 997 * row_b + row_b / 2}) {
       for (auto mode : {io_mode::buffered, io_mode::direct}) {
@@ -1273,9 +1298,16 @@ TEST_F(IvfRabitqRowFileIndexTest, IndexOrderedRowFiles)
         reorder_rows(res_, index, row_file{file_.path, 8, mode}, reordered.path, buffer);
         EXPECT_EQ(file_bytes(reordered.path), bytes);
         EXPECT_FALSE(file_exists(reordered.path + ".tmp"));
+        test::temp_file from_file("ivf_rabitq_reordered_from_file");
+        reorder_rows(res_, serialized.path, row_file{file_.path, 8, mode}, from_file.path, buffer);
+        EXPECT_EQ(file_bytes(from_file.path), bytes);
+        EXPECT_FALSE(file_exists(from_file.path + ".tmp"));
       }
     }
   }
+  RecordProperty("builds_compared", compared);
+  EXPECT_GT(compared, 0) << "no build was compared: every build without row_file_path had other "
+                            "k-means centers";
 }
 
 /**
@@ -1300,6 +1332,44 @@ TEST(IvfRabitqRowFileOrder, DefaultReorderBuffer)
   EXPECT_LE(d, std::max(ram / 4, 256 * MiB));
 }
 
+/**
+ * The reader of a serialized index's id map (the file form of `reorder_rows`) walks the layout
+ * `serialize` writes without loading the index: round-trip an index and check that it reads the
+ * shape, fingerprint and id map that `deserialize` reads, and stops exactly where the level-0 codes
+ * begin (so a change of the layout before the levels fails here).
+ */
+TEST_F(IvfRabitqRowFileIndexTest, SerializedRowOrderFollowsTheLayout)
+{
+  std::stringstream ss;
+  serialize(res_, ss, *index_);
+  const auto r = detail::bitplane::read_serialized_row_order(res_, ss);
+  EXPECT_EQ(r.n_rows, index_->size());
+  EXPECT_EQ(r.dim, index_->dim());
+  EXPECT_TRUE(cuvs::util::validate_serialized_dtype<float>(r.dtype, sizeof(r.dtype)));
+  EXPECT_EQ(r.ids, host_ids(res_, *index_));
+  const auto& want = index_->row_fingerprint();
+  ASSERT_EQ(r.fingerprint.size(), want.size());
+  for (size_t i = 0; i < want.size(); i++) {
+    EXPECT_EQ(r.fingerprint[i].id, want[i].id);
+    EXPECT_EQ(r.fingerprint[i].position, want[i].position);
+    EXPECT_EQ(r.fingerprint[i].hash, want[i].hash);
+  }
+  // the reader read the header of the level-0 codes (n rows of level_row_bytes(0) bytes), and the
+  // stream is at the codes themselves
+  EXPECT_EQ(r.level0_row_bytes, static_cast<uint64_t>(index_->level_row_bytes(0)));
+  const size_t level0_bytes = size_t(index_->size()) * index_->level_row_bytes(0);
+  std::vector<uint8_t> want0(level0_bytes), got0(level0_bytes);
+  raft::copy(
+    want0.data(), index_->level_data(0), level0_bytes, raft::resource::get_cuda_stream(res_));
+  raft::resource::sync_stream(res_);
+  ss.read(reinterpret_cast<char*>(got0.data()), static_cast<std::streamsize>(level0_bytes));
+  EXPECT_TRUE(ss.good());
+  EXPECT_EQ(got0, want0);
+  // a stream of another kind of file: deserialize's messages
+  std::stringstream not_index("not an index at all, just some bytes");
+  EXPECT_THROW(detail::bitplane::read_serialized_row_order(res_, not_index), raft::logic_error);
+}
+
 /** `reorder_rows` takes a dataset-order file of the index's rows, and writes nothing otherwise. */
 TEST_F(IvfRabitqRowFileIndexTest, ReorderRowsRejectsWrongFiles)
 {
@@ -1309,6 +1379,51 @@ TEST_F(IvfRabitqRowFileIndexTest, ReorderRowsRejectsWrongFiles)
   test::temp_file changed("ivf_rabitq_changed");
   test::write_bin_file(changed.path, other.data(), n_, dim_, sizeof(float), 8);
   EXPECT_THROW(reorder_rows(res_, *index_, row_file{changed.path, 8}, out.path), raft::logic_error);
+  // from the serialized index: the same checks, and the file must be an index
+  {
+    test::temp_file serialized("ivf_rabitq_reorder_index");
+    serialize(res_, serialized.path, *index_);
+    EXPECT_THROW(reorder_rows(res_, serialized.path, row_file{changed.path, 8}, out.path),
+                 raft::logic_error);
+    EXPECT_THROW(reorder_rows(res_, file_.path, row_file{file_.path, 8}, out.path),
+                 raft::logic_error);
+    EXPECT_THROW(reorder_rows(res_, "/nonexistent/index.bin", row_file{file_.path, 8}, out.path),
+                 raft::logic_error);
+    // an output that would replace the index file (the file itself, or the file as the staging
+    // name of the output) is refused, and the index file is untouched
+    const auto index_bytes = file_bytes(serialized.path);
+    EXPECT_THROW(reorder_rows(res_, serialized.path, row_file{file_.path, 8}, serialized.path),
+                 raft::logic_error);
+    test::temp_file over_index("ivf_rabitq_reorder_over_index");
+    ASSERT_EQ(::symlink(serialized.path.c_str(), (over_index.path + ".tmp").c_str()), 0);
+    EXPECT_THROW(reorder_rows(res_, serialized.path, row_file{file_.path, 8}, over_index.path),
+                 raft::logic_error);
+    std::remove((over_index.path + ".tmp").c_str());
+    EXPECT_EQ(file_bytes(serialized.path), index_bytes);
+    EXPECT_FALSE(file_exists(over_index.path));
+    // truncated index files: cut in the header, in its arrays, inside the id map (after its first
+    // id, and one byte short of its end) and right after it (before and inside the header of the
+    // level-0 codes)
+    const auto whole     = file_bytes(serialized.path);
+    const auto ids       = host_ids(res_, *index_);
+    const auto* id_bytes = reinterpret_cast<const char*>(ids.data());
+    const auto at =
+      std::search(whole.begin(), whole.end(), id_bytes, id_bytes + ids.size() * sizeof(int64_t));
+    ASSERT_NE(at, whole.end());
+    const auto ids_at  = static_cast<size_t>(at - whole.begin());
+    const auto ids_end = ids_at + ids.size() * sizeof(int64_t);
+    for (size_t keep :
+         {size_t{200}, whole.size() / 64, ids_at + 8, ids_end - 1, ids_end, ids_end + 16}) {
+      test::temp_file truncated("ivf_rabitq_reorder_truncated");
+      {
+        std::ofstream f(truncated.path, std::ios::binary | std::ios::trunc);
+        f.write(whole.data(), static_cast<std::streamsize>(keep));
+      }
+      EXPECT_THROW(reorder_rows(res_, truncated.path, row_file{file_.path, 8}, out.path),
+                   raft::logic_error)
+        << keep;
+    }
+  }
   EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 4}, out.path), raft::logic_error);
   EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 6}, out.path), raft::logic_error);
   EXPECT_THROW(
@@ -1322,6 +1437,18 @@ TEST_F(IvfRabitqRowFileIndexTest, ReorderRowsRejectsWrongFiles)
                raft::logic_error);
   EXPECT_FALSE(file_exists(out.path));
   EXPECT_FALSE(file_exists(out.path + ".tmp"));
+  // an id map that is not a permutation (a dataset id at two positions, as a corrupt index file
+  // would give) is refused before anything is written
+  {
+    auto ids = host_ids(res_, *index_);
+    ids[1]   = ids[0];
+    test::temp_file dup("ivf_rabitq_reorder_duplicate_id");
+    EXPECT_THROW(detail::bitplane::write_index_ordered_rows_from_host(
+                   res_, ids.data(), n_, dim_, data_.data(), dup.path),
+                 raft::logic_error);
+    EXPECT_FALSE(file_exists(dup.path));
+    EXPECT_FALSE(file_exists(dup.path + ".tmp"));
+  }
   // an output that would replace or truncate the input: the input itself, a link to it, or a path
   // whose staging file (path + ".tmp") is the input
   EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 8}, file_.path), raft::logic_error);
@@ -1701,6 +1828,563 @@ TEST_F(IvfRabitqRowFileIndexTest, TwoThreads)
   EXPECT_LE(open, size_t{1} + file_record_reader::default_io_threads());
   index_.reset();
   EXPECT_TRUE(test::descriptor_flags(file_.path).empty());
+}
+
+namespace {
+
+/** Answers, statuses and counts of a search (see IoModesGiveIdenticalAnswersAndStatuses). */
+struct level_answer {
+  rt::host_csr csr;
+  std::vector<cuvs::neighbors::range_status> status;
+  std::vector<int64_t> totals;
+};
+
+auto search_levels(raft::resources const& res,
+                   const bitplane_index<float, int64_t>& index,
+                   const raft::device_matrix<float, int64_t>& queries,
+                   const raft::device_vector<float, int64_t>& radii,
+                   bool exact,
+                   int64_t max_k,
+                   cuvs::neighbors::range_select select) -> level_answer
+{
+  const int64_t nq = queries.extent(0);
+  range_search_params sp;
+  sp.exact           = exact;
+  sp.max_k           = max_k;
+  sp.select          = select;
+  sp.exact_totals    = max_k > 0;
+  auto status        = raft::make_device_vector<cuvs::neighbors::range_status, int64_t>(res, nq);
+  auto totals        = raft::make_device_vector<int64_t, int64_t>(res, nq);
+  sp.query_status    = status.view();
+  sp.total_neighbors = totals.view();
+  auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq, index.size());
+  range_search(res,
+               sp,
+               index,
+               raft::make_const_mdspan(queries.view()),
+               raft::make_const_mdspan(radii.view()),
+               std::nullopt,
+               csr);
+  level_answer a{rt::to_host_csr(res, csr),
+                 std::vector<cuvs::neighbors::range_status>(nq),
+                 std::vector<int64_t>(nq)};
+  raft::copy(a.status.data(), status.data_handle(), nq, raft::resource::get_cuda_stream(res));
+  raft::copy(a.totals.data(), totals.data_handle(), nq, raft::resource::get_cuda_stream(res));
+  raft::resource::sync_stream(res);
+  return a;
+}
+
+auto serialized(raft::resources const& res, const bitplane_index<float, int64_t>& index)
+  -> std::string
+{
+  std::stringstream ss;
+  serialize(res, ss, index);
+  return ss.str();
+}
+
+void expect_same_answers(const std::vector<level_answer>& got,
+                         const std::vector<level_answer>& want)
+{
+  ASSERT_EQ(got.size(), want.size());
+  for (size_t c = 0; c < got.size(); c++) {
+    SCOPED_TRACE(c);
+    if (c < 3) {
+      rt::expect_identical(got[c].csr, want[c].csr);
+    } else {
+      EXPECT_EQ(got[c].csr.offsets, want[c].csr.offsets);  // any max_k pairs: the counts
+    }
+    EXPECT_EQ(got[c].status, want[c].status);
+    EXPECT_EQ(got[c].totals, want[c].totals);
+  }
+}
+
+}  // namespace
+
+/**
+ * An index with two refine levels in pinned host memory (level 0 on the device, a host id map) and
+ * its level file, searched in four cases (run_cases: approximate and exact uncapped, best-k, a cap
+ * with exact counts).
+ */
+class IvfRabitqLevelFileTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    data_    = test::clustered_data(n_, dim_, 10, 5);
+    queries_ = std::vector<float>(data_.begin(), data_.begin() + nq_ * dim_);
+    for (auto& v : queries_) {
+      v += 0.01f;
+    }
+    d_data_    = test::to_device(res_, data_, n_, dim_);
+    d_queries_ = test::to_device(res_, queries_, nq_, dim_);
+    auto dist  = rt::brute_force_distances<float>(res_,
+                                                 d_data_.data_handle(),
+                                                 n_,
+                                                 d_queries_.data_handle(),
+                                                 nq_,
+                                                 dim_,
+                                                 DistanceType::L2Expanded);
+    d_radii_   = test::to_device(res_, rt::kth_radii(dist, n_, nq_, DistanceType::L2Expanded, 100));
+    ip_.metric = DistanceType::L2Expanded;
+    ip_.n_lists       = 32;
+    ip_.bits_per_dim  = 6;
+    ip_.level_bits    = {2, 2, 2};
+    ip_.device_levels = 1;
+    ip_.id_map        = memory_placement::host;
+    index_.emplace(build(res_, ip_, raft::make_const_mdspan(d_data_.view())));
+  }
+
+  auto run_cases(const bitplane_index<float, int64_t>& index) -> std::vector<level_answer>
+  {
+    using cuvs::neighbors::range_select;
+    std::vector<level_answer> out;
+    out.push_back(search_levels(res_, index, d_queries_, d_radii_, false, 0, range_select::any));
+    out.push_back(search_levels(res_, index, d_queries_, d_radii_, true, 0, range_select::any));
+    out.push_back(search_levels(res_, index, d_queries_, d_radii_, false, 5, range_select::best));
+    out.push_back(search_levels(res_, index, d_queries_, d_radii_, false, 1, range_select::any));
+    return out;
+  }
+
+  static void expect_same(const std::vector<level_answer>& got,
+                          const std::vector<level_answer>& want)
+  {
+    expect_same_answers(got, want);
+  }
+
+  raft::resources res_;
+  int64_t n_ = 6000, nq_ = 40;
+  uint32_t dim_ = 96;
+  std::vector<float> data_, queries_;
+  raft::device_matrix<float, int64_t> d_data_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_matrix<float, int64_t> d_queries_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_vector<float, int64_t> d_radii_ = raft::make_device_vector<float, int64_t>(res_, 0);
+  bitplane_index_params ip_;
+  std::optional<bitplane_index<float, int64_t>> index_;
+  test::temp_file file_{"ivf_rabitq_levels"};
+};
+
+/**
+ * Refine levels on a level file: every io_mode, and refine levels in device memory, give the same
+ * answers, statuses and counts. `buffered` and `direct` free the pinned host levels and read their
+ * records from the file; `pinned` reads them back into pinned memory, byte for byte (the serialized
+ * index is the same).
+ */
+TEST_F(IvfRabitqLevelFileTest, ModesGiveIdenticalAnswersAndStatuses)
+{
+  const auto expected = run_cases(*index_);
+  const auto bytes    = serialized(res_, *index_);
+  write_level_file(res_, *index_, file_.path);
+  // every level in device memory
+  {
+    std::stringstream ss(bytes);
+    bitplane_index<float, int64_t> dev(res_);
+    deserialize(res_, ss, &dev, 3);
+    dev.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+    expect_same(run_cases(dev), expected);
+  }
+  for (auto mode : {io_mode::buffered, io_mode::direct, io_mode::pinned}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    index_->update_levels(res_, level_file{file_.path, mode});
+    const bool on_file = mode != io_mode::pinned;
+    EXPECT_EQ(index_->level_file_data() != nullptr, on_file);
+    EXPECT_EQ(index_->level_data(1) == nullptr, on_file);
+    EXPECT_EQ(index_->level_data(2) == nullptr, on_file);
+    uint64_t r0 = on_file ? index_->level_file_data()->blocks->reader.stats().records : 0;
+    expect_same(run_cases(*index_), expected);
+    if (on_file) {
+      EXPECT_GT(index_->level_file_data()->blocks->reader.stats().records, r0);
+      EXPECT_THROW(serialized(res_, *index_), raft::logic_error);
+    }
+  }
+  EXPECT_EQ(serialized(res_, *index_), bytes) << "pinned reads the levels back byte for byte";
+  // level 1 in device memory, level 2 on the file
+  {
+    std::stringstream ss(bytes);
+    bitplane_index<float, int64_t> two(res_);
+    deserialize(res_, ss, &two, 2);
+    two.update_levels(res_, level_file{file_.path, io_mode::direct});
+    EXPECT_NE(two.level_data(1), nullptr);
+    EXPECT_EQ(two.level_data(2), nullptr);
+    two.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+    expect_same(run_cases(two), expected);
+  }
+}
+
+/**
+ * A serialize refused because the refine levels are read from a level file writes nothing: an
+ * existing file stays byte for byte, and a stream stays empty.
+ */
+TEST_F(IvfRabitqLevelFileTest, RefusedSerializeWritesNothing)
+{
+  write_level_file(res_, *index_, file_.path);
+  test::temp_file saved("ivf_rabitq_saved_index");
+  serialize(res_, saved.path, *index_);
+  std::ifstream in(saved.path, std::ios::binary);
+  const std::vector<char> before{std::istreambuf_iterator<char>(in),
+                                 std::istreambuf_iterator<char>()};
+  ASSERT_GT(before.size(), 0u);
+  index_->update_levels(res_, level_file{file_.path, io_mode::buffered});
+  EXPECT_THROW(serialize(res_, saved.path, *index_), raft::logic_error);
+  std::ifstream again(saved.path, std::ios::binary);
+  const std::vector<char> after{std::istreambuf_iterator<char>(again),
+                                std::istreambuf_iterator<char>()};
+  EXPECT_EQ(after, before) << "the existing file is left as it is";
+  std::stringstream ss;
+  EXPECT_THROW(serialize(res_, ss, *index_), raft::logic_error);
+  EXPECT_TRUE(ss.str().empty());
+  // pinned levels serialize again
+  index_->update_levels(res_, level_file{file_.path, io_mode::pinned});
+  std::stringstream ok;
+  serialize(res_, ok, *index_);
+  EXPECT_EQ(ok.str().size(), before.size());
+}
+
+/**
+ * `deserialize` from a file with a level file allocates no pinned memory for the levels the file
+ * serves, and the index gives the answers of pinned levels. The file is read through kvikio, whose
+ * device writes compute-sanitizer's initcheck does not track, so the sanitizer runs leave this test
+ * out (the stream forms are DeserializeWithALevelFileAllocatesNoLevels).
+ */
+TEST_F(IvfRabitqLevelFileTest, DeserializeAFileWithALevelFile)
+{
+  const auto expected = run_cases(*index_);
+  write_level_file(res_, *index_, file_.path);
+  test::temp_file saved("ivf_rabitq_saved_index");
+  serialize(res_, saved.path, *index_);
+  const auto host_levels = static_cast<uint64_t>(index_->level_bytes(1) + index_->level_bytes(2));
+  for (auto mode : {io_mode::buffered, io_mode::direct, io_mode::pinned}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    bitplane_index<float, int64_t> loaded(res_);
+    deserialize(
+      res_, saved.path, &loaded, 1, memory_placement::device, level_file{file_.path, mode});
+    if (mode == io_mode::pinned) {
+      EXPECT_GE(loaded.pinned_bytes(), host_levels);
+      EXPECT_LE(loaded.pinned_bytes(), host_levels + 4096);
+    } else {
+      EXPECT_EQ(loaded.pinned_bytes(), 0u) << "no pinned memory for the levels on the file";
+    }
+    loaded.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+    expect_same(run_cases(loaded), expected);
+  }
+}
+
+/**
+ * An index whose refine levels are not in memory is not serialized either, and nothing is written:
+ * one constructed without host levels, and one whose pinned attach failed mid-read (a test hook
+ * fails the read after its first half; the attach then drops the levels). An existing file stays
+ * byte for byte, a stream stays empty, a search fails, and a later attach recovers.
+ */
+TEST_F(IvfRabitqLevelFileTest, SerializeRefusesMissingLevels)
+{
+  write_level_file(res_, *index_, file_.path);
+  test::temp_file saved("ivf_rabitq_saved_index");
+  serialize(res_, saved.path, *index_);
+  auto bytes_of = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<char>{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  };
+  const auto before = bytes_of(saved.path);
+  ASSERT_GT(before.size(), 0u);
+  auto expect_refused = [&](const bitplane_index<float, int64_t>& ix) {
+    EXPECT_THROW(serialize(res_, saved.path, ix), raft::logic_error);
+    EXPECT_EQ(bytes_of(saved.path), before) << "the existing file is left as it is";
+    std::stringstream ss;
+    EXPECT_THROW(serialize(res_, ss, ix), raft::logic_error);
+    EXPECT_TRUE(ss.str().empty());
+  };
+  {
+    SCOPED_TRACE("host_levels = false");
+    bitplane_index<float, int64_t> bare(res_,
+                                        DistanceType::L2Expanded,
+                                        n_,
+                                        dim_,
+                                        32,
+                                        {2, 2, 2},
+                                        rotation_kind::fht_kac,
+                                        factor_dtype::float32,
+                                        1,
+                                        memory_placement::device,
+                                        record_layout::aligned,
+                                        false);
+    expect_refused(bare);
+  }
+  {
+    SCOPED_TRACE("a failed pinned attach");
+    detail::bitplane::level_read_test_failures() = 1;
+    EXPECT_THROW(index_->update_levels(res_, level_file{file_.path, io_mode::pinned}),
+                 raft::logic_error);
+    EXPECT_EQ(detail::bitplane::level_read_test_failures().load(), 0);
+    EXPECT_TRUE(index_->level_data(1) == nullptr);
+    EXPECT_TRUE(index_->level_file_data() == nullptr);
+    expect_refused(*index_);
+    EXPECT_THROW(
+      search_levels(
+        res_, *index_, d_queries_, d_radii_, false, 0, cuvs::neighbors::range_select::any),
+      raft::logic_error);
+  }
+  index_->update_levels(res_, level_file{file_.path, io_mode::pinned});
+  std::stringstream ok;
+  serialize(res_, ok, *index_);
+  EXPECT_EQ(ok.str(), std::string(before.begin(), before.end())) << "the levels read back";
+}
+
+/**
+ * A level file of another index, a truncated or damaged one, or another file is rejected, and a
+ * failed attach keeps the levels the index had.
+ */
+TEST_F(IvfRabitqLevelFileTest, RejectsWrongFiles)
+{
+  const auto expected = run_cases(*index_);
+  write_level_file(res_, *index_, file_.path);
+  std::ifstream in(file_.path, std::ios::binary);
+  const std::vector<char> good{std::istreambuf_iterator<char>(in),
+                               std::istreambuf_iterator<char>()};
+  auto write = [](const std::string& path, const std::vector<char>& b) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(b.data(), b.size());
+  };
+  for (auto mode : {io_mode::pinned, io_mode::direct}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    // another index of the same shape
+    {
+      auto other = test::clustered_data(n_, dim_, 10, 9);
+      auto d     = test::to_device(res_, other, n_, dim_);
+      auto oi    = build(res_, ip_, raft::make_const_mdspan(d.view()));
+      test::temp_file f("ivf_rabitq_levels_other");
+      write_level_file(res_, oi, f.path);
+      EXPECT_THROW(index_->update_levels(res_, level_file{f.path, mode}), raft::logic_error);
+    }
+    // truncated; a damaged record (the sampled position 0 of level 1); not a level file
+    {
+      test::temp_file f("ivf_rabitq_levels_bad");
+      write(f.path, std::vector<char>(good.begin(), good.end() - 4096));
+      EXPECT_THROW(index_->update_levels(res_, level_file{f.path, mode}), raft::logic_error);
+      auto damaged = good;
+      damaged[4096] ^= 1;
+      write(f.path, damaged);
+      EXPECT_THROW(index_->update_levels(res_, level_file{f.path, mode}), raft::logic_error);
+      std::vector<float> rows(data_);
+      test::write_bin_file(f.path, rows.data(), n_, dim_, sizeof(float), 8);
+      EXPECT_THROW(index_->update_levels(res_, level_file{f.path, mode}), raft::logic_error);
+    }
+  }
+  EXPECT_THROW(index_->update_levels(res_, level_file{file_.path, static_cast<io_mode>(3)}),
+               raft::logic_error);
+  EXPECT_THROW(index_->update_levels(res_, level_file{"/nonexistent/levels.bin"}),
+               raft::logic_error);
+  EXPECT_NE(index_->level_data(1), nullptr) << "a failed attach keeps the pinned levels";
+  expect_same(run_cases(*index_), expected);
+  // every level in device memory: nothing to attach; the levels on file: nothing to write
+  {
+    std::stringstream ss(serialized(res_, *index_));
+    bitplane_index<float, int64_t> dev(res_);
+    deserialize(res_, ss, &dev, 3);
+    EXPECT_THROW(dev.update_levels(res_, level_file{file_.path}), raft::logic_error);
+  }
+  index_->update_levels(res_, level_file{file_.path, io_mode::buffered});
+  test::temp_file again("ivf_rabitq_levels_again");
+  EXPECT_THROW(write_level_file(res_, *index_, again.path), raft::logic_error);
+}
+
+/**
+ * Level files of records that do not divide a 4 KiB block (blocked records, per_block > 0: 48-byte
+ * packed records at 96 dimensions, 320- and 304-byte records at 1,152 padded dimensions, where a
+ * pair takes 32 lanes): every io_mode gives the answers of the levels in memory.
+ */
+TEST(IvfRabitqLevelFileLayouts, BlockedRecordsAndLargeDimensions)
+{
+  raft::resources res;
+  const int64_t n = 3000, nq = 16;
+  for (auto [dim, layout] : {std::pair<uint32_t, record_layout>{96, record_layout::packed},
+                             {1100, record_layout::aligned},
+                             {1100, record_layout::packed}}) {
+    SCOPED_TRACE(dim);
+    SCOPED_TRACE(static_cast<int>(layout));
+    const auto data = test::clustered_data(n, dim, 10, 5);
+    std::vector<float> queries(data.begin(), data.begin() + nq * dim);
+    for (auto& v : queries) {
+      v += 0.01f;
+    }
+    auto d_data     = test::to_device(res, data, n, dim);
+    auto d_queries  = test::to_device(res, queries, nq, dim);
+    const auto dist = rt::brute_force_distances<float>(
+      res, d_data.data_handle(), n, d_queries.data_handle(), nq, dim, DistanceType::L2Expanded);
+    auto d_radii = test::to_device(res, rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 50));
+    bitplane_index_params ip;
+    ip.metric         = DistanceType::L2Expanded;
+    ip.n_lists        = 16;
+    ip.bits_per_dim   = 6;
+    ip.level_bits     = {2, 2, 2};
+    ip.device_levels  = 1;
+    ip.refine_records = layout;
+    auto index        = build(res, ip, raft::make_const_mdspan(d_data.view()));
+    ASSERT_NE(detail::bitplane::records_per_block(index.level_record_bytes(1)), 0u)
+      << "the records must not divide a block";
+    auto cases = [&]() {
+      using cuvs::neighbors::range_select;
+      std::vector<level_answer> out;
+      out.push_back(search_levels(res, index, d_queries, d_radii, false, 0, range_select::any));
+      out.push_back(search_levels(res, index, d_queries, d_radii, true, 0, range_select::any));
+      out.push_back(search_levels(res, index, d_queries, d_radii, false, 5, range_select::best));
+      out.push_back(search_levels(res, index, d_queries, d_radii, false, 1, range_select::any));
+      return out;
+    };
+    const auto expected = cases();
+    test::temp_file file("ivf_rabitq_levels_layout");
+    write_level_file(res, index, file.path);
+    for (auto mode : {io_mode::buffered, io_mode::direct, io_mode::pinned}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      index.update_levels(res, level_file{file.path, mode});
+      expect_same_answers(cases(), expected);
+    }
+  }
+}
+
+/**
+ * A refine level whose gather would take more than a quarter of a small workspace (many queries
+ * with many pairs each) runs on ranges of queries, each gathered on its own: the answers are those
+ * of the pinned levels in the same workspace.
+ */
+TEST_F(IvfRabitqLevelFileTest, GatherUnderASmallWorkspace)
+{
+  write_level_file(res_, *index_, file_.path);
+  const int64_t nq = 256;
+  std::vector<float> queries(nq * dim_);
+  for (int64_t i = 0; i < nq; i++) {
+    for (uint32_t j = 0; j < dim_; j++) {
+      queries[i * dim_ + j] = data_[(i * 23 % n_) * dim_ + j] + 0.01f;
+    }
+  }
+  auto d_queries  = test::to_device(res_, queries, nq, dim_);
+  const auto dist = rt::brute_force_distances<float>(
+    res_, d_data_.data_handle(), n_, d_queries.data_handle(), nq, dim_, DistanceType::L2Expanded);
+  auto d_radii = test::to_device(res_, rt::kth_radii(dist, n_, nq, DistanceType::L2Expanded, 1000));
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, size_t{24} << 20);
+  for (bool exact : {false, true}) {
+    SCOPED_TRACE(exact);
+    range_search_params sp;
+    sp.exact = exact;
+    auto run = [&]() {
+      auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(small, nq, n_);
+      range_search(small,
+                   sp,
+                   *index_,
+                   raft::make_const_mdspan(d_queries.view()),
+                   raft::make_const_mdspan(d_radii.view()),
+                   std::nullopt,
+                   csr);
+      return rt::to_host_csr(small, csr);
+    };
+    index_->update_levels(res_, level_file{file_.path, io_mode::pinned});
+    const auto expected = run();
+    index_->update_levels(res_, level_file{file_.path, io_mode::buffered});
+    auto& src = *index_->level_file_data();
+    // the planner keeps this workspace's batches to a few queries, whose gathers fit its quarter:
+    // bound the gathers lower, as a small workspace would, so that every refine level splits
+    src.gather_bytes_limit = uint64_t{1} << 20;
+    rt::expect_identical(run(), expected);
+    // the budget split the levels' gathers into query ranges (each split level ran on two or more)
+    EXPECT_GT(src.split_levels.load(), 0u);
+    EXPECT_GE(src.query_ranges.load(), 2 * src.split_levels.load());
+  }
+}
+
+/** A stream that can only be read forward (no seek, no tell). */
+struct forward_only_buf : std::streambuf {
+  explicit forward_only_buf(std::string s) : s_(std::move(s))
+  {
+    setg(s_.data(), s_.data(), s_.data() + s_.size());
+  }
+  std::string s_;
+};
+
+/**
+ * `deserialize` with a level file allocates no memory for the levels the file serves: their arrays
+ * are skipped (in a stream and a forward-only stream; a file read through kvikio is the test
+ * DeserializeAFileWithALevelFile), and the index answers as with pinned levels. Without a level
+ * file nor host levels, a search fails.
+ */
+TEST_F(IvfRabitqLevelFileTest, DeserializeWithALevelFileAllocatesNoLevels)
+{
+  const auto expected = run_cases(*index_);
+  const auto bytes    = serialized(res_, *index_);
+  write_level_file(res_, *index_, file_.path);
+  const auto host_levels = static_cast<uint64_t>(index_->level_bytes(1) + index_->level_bytes(2));
+  EXPECT_GE(index_->pinned_bytes(), host_levels);
+  for (auto mode : {io_mode::buffered, io_mode::direct, io_mode::pinned}) {
+    for (int from : {0, 1}) {  // a stream, a forward-only stream (a file: DeserializeAFile...)
+      SCOPED_TRACE(std::to_string(static_cast<int>(mode)) + " " + std::to_string(from));
+      bitplane_index<float, int64_t> loaded(res_);
+      const level_file lf{file_.path, mode};
+      if (from == 1) {
+        forward_only_buf buf(bytes);
+        std::istream is(&buf);
+        deserialize(res_, is, &loaded, 1, memory_placement::device, lf);
+      } else {
+        std::stringstream ss(bytes);
+        deserialize(res_, ss, &loaded, 1, memory_placement::device, lf);
+      }
+      if (mode == io_mode::pinned) {
+        EXPECT_GE(loaded.pinned_bytes(), host_levels);
+        EXPECT_LE(loaded.pinned_bytes(), host_levels + 4096);
+        EXPECT_TRUE(loaded.level_file_data() == nullptr);
+      } else {
+        EXPECT_EQ(loaded.pinned_bytes(), 0u) << "no pinned memory for the levels on the file";
+        EXPECT_TRUE(loaded.level_data(1) == nullptr);
+        EXPECT_TRUE(loaded.level_file_data() != nullptr);
+      }
+      loaded.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+      expect_same(run_cases(loaded), expected);
+    }
+  }
+  // level 1 in device memory: the file serves level 2 only
+  {
+    std::stringstream ss(bytes);
+    bitplane_index<float, int64_t> two(res_);
+    deserialize(res_, ss, &two, 2, memory_placement::device, level_file{file_.path});
+    EXPECT_TRUE(two.level_data(1) != nullptr);
+    EXPECT_TRUE(two.level_data(2) == nullptr);
+    EXPECT_EQ(two.pinned_bytes(), 0u);
+    two.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+    expect_same(run_cases(two), expected);
+  }
+  // every level in device memory (nothing for a level file to serve), another index's level file
+  {
+    std::stringstream ss(bytes);
+    bitplane_index<float, int64_t> all(res_);
+    EXPECT_THROW(deserialize(res_, ss, &all, 3, std::nullopt, level_file{file_.path}),
+                 raft::logic_error);
+  }
+  {
+    auto ip    = ip_;
+    ip.n_lists = 16;
+    auto other = build(res_, ip, raft::make_const_mdspan(d_data_.view()));
+    std::stringstream ss(serialized(res_, other));
+    bitplane_index<float, int64_t> wrong(res_);
+    EXPECT_THROW(deserialize(res_, ss, &wrong, 1, std::nullopt, level_file{file_.path}),
+                 raft::logic_error);
+  }
+  // an index without its host levels and no level file: a search fails
+  bitplane_index<float, int64_t> bare(res_,
+                                      DistanceType::L2Expanded,
+                                      n_,
+                                      dim_,
+                                      32,
+                                      {2, 2, 2},
+                                      rotation_kind::fht_kac,
+                                      factor_dtype::float32,
+                                      1,
+                                      memory_placement::device,
+                                      record_layout::aligned,
+                                      false);
+  EXPECT_EQ(bare.pinned_bytes(), 0u);
+  EXPECT_TRUE(bare.level_data(1) == nullptr);
+  bare.update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+  EXPECT_THROW(
+    search_levels(res_, bare, d_queries_, d_radii_, false, 0, cuvs::neighbors::range_select::any),
+    raft::logic_error);
 }
 
 }  // namespace cuvs::neighbors::ivf_rabitq

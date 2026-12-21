@@ -72,6 +72,7 @@ extern "C" cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
                                                          uint32_t n_lists,
                                                          const char* index_file,
                                                          const char* ordered_file,
+                                                         const char* level_file,
                                                          const char* row_file,
                                                          uint64_t row_offset,
                                                          cuvsIvfRabitqBitplaneIoMode io_mode,
@@ -411,8 +412,9 @@ INSTANTIATE_TEST_SUITE_P(
                     RangeCInputs{InnerProduct, 3000, 25, 64, 16, 20, false}));
 
 /**
- * Host build (also writing the rows in the index's order), serialization with a placement
- * override, rows from a file in either order, all from C.
+ * From C code, a host-built index reloaded with a placement override gives the same exact answer
+ * from row files in either order and every io mode (the index-ordered file is the build's, with
+ * the refine level read from a level file).
  */
 TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
 {
@@ -428,13 +430,14 @@ TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
   bt::temp_file index_file("ivf_rabitq_bitplane_c_index");
   bt::temp_file row_file("ivf_rabitq_bitplane_c_rows");
   bt::temp_file ordered_file("ivf_rabitq_bitplane_c_ordered_rows");
+  bt::temp_file level_file("ivf_rabitq_bitplane_c_levels");
   bt::write_bin_file(row_file.path, data.rows.data(), n, dim, sizeof(float), 8);
 
   const int64_t max_pairs = n * nq;
   const auto ref =
     rt::make_reference(dist, n, nq, DistanceType::L2Expanded, {radius}, 0, nullptr, &bounds);
-  // every io mode, the dataset-order file and the one the build writes in the index's order (the
-  // build of the run that attaches it): the same answer
+  // every io mode, with the dataset-order file, and with the index-ordered file of the same run's
+  // build plus its refine level from a level file in that io mode: the same answer
   std::optional<rt::host_csr> first;
   for (auto [io_mode, order] : {std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, kDatasetOrder},
                                 std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, kDatasetOrder},
@@ -458,6 +461,7 @@ TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
                 16,
                 index_file.path.c_str(),
                 ordered_file.path.c_str(),
+                order == kIndexOrder ? level_file.path.c_str() : nullptr,
                 order == kIndexOrder ? ordered_file.path.c_str() : row_file.path.c_str(),
                 8,
                 io_mode,
@@ -643,7 +647,7 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
       c_index loaded;
       const cuvsIvfRabitqBitplanePlacement host = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST;
       ASSERT_EQ(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
-                  res, index_file.path.c_str(), nullptr, &host, loaded.index),
+                  res, index_file.path.c_str(), nullptr, &host, nullptr, loaded.index),
                 CUVS_SUCCESS)
         << last_error();
       ASSERT_EQ(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded.index, &device_levels, &id_map),
@@ -973,6 +977,160 @@ TEST(IvfRabitqBitplaneC, RowOrders)
                                                reordered_file.path.c_str(),
                                                0),
               CUVS_ERROR);
+  }
+  EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+}
+
+/**
+ * Refine levels from a level file (loaded with the index in every io mode, or attached to a built
+ * index) give the answers of pinned levels and take no pinned memory unless pinned; a level file
+ * of another index or with no level to serve is rejected, and a refused serialize of an index
+ * whose levels are on the file leaves the existing index file unchanged.
+ */
+TEST(IvfRabitqBitplaneC, LevelFiles)
+{
+  raft::resources rr;
+  const int64_t n = 3000, nq = 25;
+  const uint32_t dim = 96;
+  auto data          = make_data(n, nq, dim, 41);
+  auto dist = distances(rr, data.rows, data.queries, dim, DistanceType::L2Expanded, nullptr);
+  const float radius = median(rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 30));
+  auto d_rows        = bt::to_device(rr, data.rows, n, dim);
+  auto d_queries     = bt::to_device(rr, data.queries, nq, dim);
+  float* q           = d_queries.data_handle();
+  bt::temp_file index_file("ivf_rabitq_bitplane_c_level_index");
+  bt::temp_file level_file("ivf_rabitq_bitplane_c_level_file");
+  bt::temp_file other_level_file("ivf_rabitq_bitplane_c_other_level_file");
+  auto file_bytes = [](const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    EXPECT_TRUE(f.good()) << "cannot read " << path;
+    return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  };
+  auto pinned_bytes = [](cuvsIvfRabitqBitplaneIndex_t index) {
+    uint64_t bytes = ~uint64_t{0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexGetPinnedBytes(index, &bytes), CUVS_SUCCESS)
+      << last_error();
+    return bytes;
+  };
+  tensor rows_t(d_rows.data_handle(), {n, int64_t{dim}}, kF32);
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  {
+    // levels {2, 2, 2}, levels 1 and 2 in pinned host memory
+    cuvsIvfRabitqBitplaneIndexParams_t p;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneIndexParamsCreate(&p), CUVS_SUCCESS);
+    p->metric        = L2Expanded;
+    p->n_lists       = 16;
+    p->device_levels = 1;
+    c_index idx(res, p, d_rows.data_handle(), n, dim);
+    cuvsIvfRabitqBitplaneMemory m;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(float), nullptr, 0, &m),
+              CUVS_SUCCESS)
+      << last_error();
+    const uint64_t host_levels = m.host_bytes;  // levels 1 and 2 (the id map is on the device)
+    EXPECT_GE(pinned_bytes(idx.index), host_levels);
+    std::vector<rt::host_csr> want;
+    for (bool exact : {false, true}) {
+      want.push_back(owning_search(res, idx.index, q, nq, dim, radius, exact));
+    }
+    EXPECT_GT(want[1].indices.size(), 0u);
+    auto expect_same_answers = [&](cuvsIvfRabitqBitplaneIndex_t index) {
+      for (bool exact : {false, true}) {
+        rt::expect_identical(owning_search(res, index, q, nq, dim, radius, exact), want[exact]);
+      }
+    };
+
+    ASSERT_EQ(cuvsIvfRabitqBitplaneWriteLevelFile(res, idx.index, level_file.path.c_str()),
+              CUVS_SUCCESS)
+      << last_error();
+    ASSERT_EQ(cuvsIvfRabitqBitplaneSerialize(res, index_file.path.c_str(), idx.index), CUVS_SUCCESS)
+      << last_error();
+    const auto saved = file_bytes(index_file.path);
+
+    // loaded with the level file, every io mode
+    for (auto io_mode : {CUVS_IVF_RABITQ_BITPLANE_IO_PINNED,
+                         CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                         CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT}) {
+      SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode));
+      const cuvsIvfRabitqBitplaneLevelFile lf{level_file.path.c_str(), io_mode, 0};
+      c_index loaded;
+      ASSERT_EQ(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
+                  res, index_file.path.c_str(), nullptr, nullptr, &lf, loaded.index),
+                CUVS_SUCCESS)
+        << last_error();
+      if (io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
+        EXPECT_GE(pinned_bytes(loaded.index), host_levels);
+        EXPECT_LE(pinned_bytes(loaded.index), host_levels + 4096);
+      } else {
+        EXPECT_EQ(pinned_bytes(loaded.index), 0u) << "no pinned memory for levels on the file";
+      }
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get(), kDatasetOrder),
+                CUVS_SUCCESS)
+        << last_error();
+      expect_same_answers(loaded.index);
+      if (io_mode != CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
+        // levels on the file cannot be saved: refused before the file is opened
+        EXPECT_EQ(cuvsIvfRabitqBitplaneSerialize(res, index_file.path.c_str(), loaded.index),
+                  CUVS_ERROR);
+        EXPECT_TRUE(file_bytes(index_file.path) == saved);
+      }
+    }
+
+    // attached to the built index: its pinned levels are freed (buffered), then read back (pinned)
+    for (auto io_mode :
+         {CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, CUVS_IVF_RABITQ_BITPLANE_IO_PINNED}) {
+      SCOPED_TRACE(testing::Message() << "attach, io mode " << int(io_mode));
+      const cuvsIvfRabitqBitplaneLevelFile lf{level_file.path.c_str(), io_mode, 2};
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &lf), CUVS_SUCCESS)
+        << last_error();
+      if (io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
+        EXPECT_GE(pinned_bytes(idx.index), host_levels);
+      } else {
+        EXPECT_EQ(pinned_bytes(idx.index), 0u);
+      }
+      expect_same_answers(idx.index);
+    }
+
+    // another index's level file; a level file with nothing to serve (every level on the device);
+    // unknown io modes, missing files and paths
+    p->n_lists = 32;
+    {
+      c_index other(res, p, d_rows.data_handle(), n, dim);
+      ASSERT_EQ(
+        cuvsIvfRabitqBitplaneWriteLevelFile(res, other.index, other_level_file.path.c_str()),
+        CUVS_SUCCESS)
+        << last_error();
+    }
+    const cuvsIvfRabitqBitplaneLevelFile other_lf{
+      other_level_file.path.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &other_lf), CUVS_ERROR);
+    {
+      c_index loaded;
+      EXPECT_EQ(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
+                  res, index_file.path.c_str(), nullptr, nullptr, &other_lf, loaded.index),
+                CUVS_ERROR);
+      const uint32_t every_level = 3;
+      const cuvsIvfRabitqBitplaneLevelFile lf{
+        level_file.path.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0};
+      EXPECT_EQ(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
+                  res, index_file.path.c_str(), &every_level, nullptr, &lf, loaded.index),
+                CUVS_ERROR);
+    }
+    const cuvsIvfRabitqBitplaneLevelFile bad_mode{
+      level_file.path.c_str(), static_cast<cuvsIvfRabitqBitplaneIoMode>(7), 0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &bad_mode), CUVS_ERROR);
+    const auto missing = level_file.path + ".missing";
+    const cuvsIvfRabitqBitplaneLevelFile missing_lf{
+      missing.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &missing_lf), CUVS_ERROR);
+    const cuvsIvfRabitqBitplaneLevelFile no_path{nullptr, CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &no_path), CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, nullptr), CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneWriteLevelFile(res, idx.index, nullptr), CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexGetPinnedBytes(idx.index, nullptr), CUVS_ERROR);
+    expect_same_answers(idx.index);  // the failed attaches left the levels as they were
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
   }
   EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }

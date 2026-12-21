@@ -292,15 +292,7 @@ def test_bitplane_file_row_protocol():
         cuvs_ivf_rabitq_bitplane_search as valid,
     )
 
-    path = os.path.join(
-        os.path.dirname(__file__),
-        "..",
-        "config",
-        "algos",
-        "cuvs_ivf_rabitq_bitplane.yaml",
-    )
-    with open(path) as f:
-        groups = yaml.safe_load(f)["groups"]
+    groups = _bitplane_groups()
     # Every packaged group that reads the base file states its page-cache
     # protocol; `direct` (O_DIRECT) has no warm variant.
     for name, group in groups.items():
@@ -316,6 +308,123 @@ def test_bitplane_file_row_protocol():
         ("buffered", "warm"),
         ("direct", "cold"),
     ]
+
+
+def _bitplane_groups():
+    path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "config",
+        "algos",
+        "cuvs_ivf_rabitq_bitplane.yaml",
+    )
+    with open(path) as f:
+        return yaml.safe_load(f)["groups"]
+
+
+def test_bitplane_refine_records():
+    """Packaged `refine_records` values are the library's layout names."""
+    groups = _bitplane_groups()
+    # The build key's values are the library's record_layout names (the C++
+    # parser rejects any other); `range_records` sweeps both.
+    for name, group in groups.items():
+        for v in group["build"].get("refine_records", []):
+            assert v in ("aligned", "packed"), name
+    build = groups["range_records"]["build"]
+    assert build["refine_records"] == ["aligned", "packed"]
+    assert build["device_levels"] == [1]
+
+
+def test_bitplane_row_order():
+    """`row_order: index` needs `rows: file` and a build that writes it."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+
+    groups = _bitplane_groups()
+    # `row_order: index` reads the build's index-ordered file: only with
+    # `rows: file` and a build that writes one (`row_file_path`, with or
+    # without `reorder`), one file per build and none with shards.
+    for name, group in groups.items():
+        build, search = group["build"], group["search"]
+        orders = search.get("row_order", [])
+        assert set(orders) <= {"dataset", "index"}, name
+        if "index" in orders:
+            assert search.get("rows") == ["file"], name
+            assert build.get("row_file_path"), name
+        if any(build.get("reorder", [])):
+            assert build.get("row_file_path"), name
+        if "row_file_path" in build:
+            assert len(expand_param_grid(build)) == 1, name
+            assert "shards" not in build, name
+    # One index, both orders, each with the file-row protocol.
+    combos = [
+        (c["row_order"], c["io_mode"], c["cache"])
+        for c in expand_param_grid(groups["range_file_order"]["search"])
+        if valid(c, {}, 10, 1)
+    ]
+    assert combos == [
+        (order, io_mode, cache)
+        for order in ("dataset", "index")
+        for io_mode, cache in (
+            ("buffered", "cold"),
+            ("buffered", "warm"),
+            ("direct", "cold"),
+        )
+    ]
+
+
+def test_bitplane_level_file():
+    """`levels: file` needs a build that writes the level file."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+
+    groups = _bitplane_groups()
+    # `levels: file` reads the build's level file, which holds the levels
+    # past device_levels: one file per build, none with shards.
+    for name, group in groups.items():
+        build, search = group["build"], group["search"]
+        if "file" in search.get("levels", []):
+            assert build.get("level_file_path"), name
+        if "level_file_path" in build:
+            assert len(expand_param_grid(build)) == 1, name
+            assert "shards" not in build, name
+            assert min(build["device_levels"]) >= 1, name
+    # Pinned host levels; the level file read through the page cache cold and
+    # warm, and with O_DIRECT (no warm run); each uncapped and at max_k 100.
+    kept = [
+        (c["levels"], c["levels_io_mode"], c["cache"])
+        for c in expand_param_grid(groups["range_levels_file"]["search"])
+        if valid(c, {}, 10, 1)
+    ]
+    assert sorted(set(kept)) == [
+        ("file", "buffered", "cold"),
+        ("file", "buffered", "warm"),
+        ("file", "direct", "cold"),
+        ("host", "buffered", "cold"),
+    ]
+    assert len(kept) == 12
+
+
+def test_bitplane_build_files_are_not_base_files():
+    """Packaged build-written file names are unique and not base files."""
+    # The names are relative to the base file's directory.
+    path = os.path.join(
+        os.path.dirname(__file__), "..", "config", "datasets", "datasets.yaml"
+    )
+    with open(path) as f:
+        bases = {os.path.basename(d["base_file"]) for d in yaml.safe_load(f)}
+    names = [
+        v
+        for group in _bitplane_groups().values()
+        for key in ("row_file_path", "level_file_path")
+        for v in group["build"].get(key, [])
+    ]
+    assert names and not set(names) & bases
+    assert len(names) == len(set(names))
 
 
 def _range_result(tmp_path, rows):

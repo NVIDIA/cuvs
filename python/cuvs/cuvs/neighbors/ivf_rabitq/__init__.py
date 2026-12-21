@@ -12,6 +12,7 @@ from cuvs.neighbors.range_calibration import (
 from .ivf_rabitq import (
     BitplaneIndex,
     BitplaneIndexParams,
+    LevelFile,
     RangeSearchParams,
     RowFile,
     build_bitplane,
@@ -23,7 +24,9 @@ from .ivf_rabitq import (
     reorder_rows,
     row_positions,
     save_bitplane,
+    update_levels,
     update_rows,
+    write_level_file,
 )
 
 __all__ = [
@@ -33,6 +36,7 @@ __all__ = [
     "RANGE_TRUNCATED",
     "BitplaneIndex",
     "BitplaneIndexParams",
+    "LevelFile",
     "RangeSearchParams",
     "RowFile",
     "build_bitplane",
@@ -44,5 +48,7 @@ __all__ = [
     "reorder_rows",
     "row_positions",
     "save_bitplane",
+    "update_levels",
     "update_rows",
+    "write_level_file",
 ]

@@ -14,6 +14,7 @@
 #include "../../detail/range/sample_filter.cuh"
 #include "common.cuh"
 #include "launch.cuh"
+#include "level_file.cuh"
 #include "prep_kernels.cuh"
 #include "rotation.cuh"
 #include "row_file.hpp"
@@ -76,6 +77,11 @@ void check_search_inputs(const range_search_params& params,
   RAFT_EXPECTS(index.size() > 0, "ivf_rabitq range_search: the index is empty");
   RAFT_EXPECTS(index.rows().has_value() || index.row_file_data() != nullptr,
                "ivf_rabitq range_search: attach the rows first (bitplane_index::update_rows)");
+  RAFT_EXPECTS(index.device_levels() == index.n_levels() ||
+                 index.level_data(index.device_levels()) != nullptr ||
+                 index.level_file_data() != nullptr,
+               "ivf_rabitq range_search: attach the refine levels first "
+               "(bitplane_index::update_levels)");
   RAFT_EXPECTS(queries.extent(1) == index.dim(),
                "ivf_rabitq range_search: the queries must have the index's dimension");
   RAFT_EXPECTS(radii.extent(0) == 1 || radii.extent(0) == b,
@@ -516,6 +522,7 @@ void gather_and_decide(raft::resources const& res,
                        Launch&& launch_exact,
                        int64_t* rows_read = nullptr)
 {
+  cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("ivf_rabitq::range::gather");
   auto stream = raft::resource::get_cuda_stream(res);
   auto mr     = raft::resource::get_workspace_resource_ref(res);
   if (m == 0) { return; }
@@ -940,6 +947,304 @@ struct deferred_exact {
   deferred_stats stats{};
 };
 
+/** out[i] = i. */
+RAFT_KERNEL iota_u32_kernel(uint32_t* __restrict__ out, int64_t n)
+{
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < n;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    out[i] = static_cast<uint32_t>(i);
+  }
+}
+
+/** heads[t] = 1 where a run of equal keys of `sorted` [m] starts, else 0. */
+RAFT_KERNEL run_heads_kernel(const uint64_t* __restrict__ sorted, int64_t m, uint32_t* heads)
+{
+  for (int64_t t = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; t < m;
+       t += int64_t{gridDim.x} * blockDim.x) {
+    heads[t] = t == 0 || sorted[t] != sorted[t - 1] ? 1u : 0u;
+  }
+}
+
+/**
+ * With rank = the inclusive sum of the heads: slots[order[t]] = rank[t] - 1, and the distinct keys
+ * upos[rank[t] - 1] = sorted[t].
+ */
+RAFT_KERNEL scatter_slots_kernel(const uint64_t* __restrict__ sorted,
+                                 const uint32_t* __restrict__ order,
+                                 const uint32_t* __restrict__ rank,
+                                 int64_t m,
+                                 uint32_t* __restrict__ slots,
+                                 int64_t* __restrict__ upos)
+{
+  for (int64_t t = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; t < m;
+       t += int64_t{gridDim.x} * blockDim.x) {
+    const uint32_t s = rank[t] - 1;
+    slots[order[t]]  = s;
+    if (t == 0 || sorted[t] != sorted[t - 1]) { upos[s] = static_cast<int64_t>(sorted[t]); }
+  }
+}
+
+/** slots[i] = the index of rows[i] in upos [U] (sorted; it holds every rows[i]). */
+RAFT_KERNEL find_slots_kernel(const uint64_t* __restrict__ rows,
+                              int64_t m,
+                              const int64_t* __restrict__ upos,
+                              int64_t U,
+                              uint32_t* __restrict__ slots)
+{
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    const auto p = static_cast<int64_t>(rows[i]);
+    int64_t lo = 0, hi = U;
+    while (lo < hi) {
+      const int64_t mid = (lo + hi) / 2;
+      if (upos[mid] < p) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    slots[i] = static_cast<uint32_t>(lo);
+  }
+}
+
+/** The records of a refine level gathered from a level file for an internal batch. */
+struct gathered_level {
+  rmm::device_uvector<uint8_t> records;    ///< one record per distinct position, compact
+  rmm::device_uvector<int64_t> positions;  ///< the distinct positions (sorted)
+};
+
+/**
+ * Before refine level `l` of an internal batch, with levels [src.first_level, l] on a level file:
+ * gather level l's records for the distinct positions of the level's pairs (`in`), into device
+ * memory, and point `ra` at them and at the records earlier levels gathered for their own pairs
+ * (a superset of this level's), with each pair's slot in each. Synchronizes the stream.
+ */
+template <typename T>
+void gather_file_levels(raft::resources const& res,
+                        const bitplane_index<T, int64_t>& index,
+                        level_file_source& src,
+                        uint32_t l,
+                        key_source in,
+                        std::vector<std::optional<gathered_level>>& gathered,
+                        std::vector<std::optional<rmm::device_uvector<uint32_t>>>& slots,
+                        refine_args& ra)
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto mr     = raft::resource::get_workspace_resource_ref(res);
+  int64_t m   = 0;
+  raft::copy(&m, in.offsets + in.n_queries, 1, stream);
+  raft::resource::sync_stream(res);
+  // the pairs' positions
+  rmm::device_uvector<uint64_t> rows(m, stream, mr);
+  {
+    rmm::device_uvector<uint32_t> unused(m, stream, mr);
+    if (m > 0) {
+      pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+        in, m, index.indices().data_handle(), true, rows.data(), unused.data(), 0);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+  }
+  // level l: the distinct positions, and each pair's slot among them
+  int64_t U = 0;
+  rmm::device_uvector<uint32_t> slot_l(m, stream, mr);
+  rmm::device_uvector<int64_t> upos(m, stream, mr);
+  if (m > 0) {
+    rmm::device_uvector<uint64_t> sorted(m, stream, mr);
+    rmm::device_uvector<uint32_t> iota(m, stream, mr);
+    rmm::device_uvector<uint32_t> order(m, stream, mr);
+    rmm::device_uvector<uint32_t> rank(m, stream, mr);
+    iota_u32_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(iota.data(), m);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    int end_bit = 1;
+    while (end_bit < 63 && (int64_t{1} << end_bit) < index.size()) {
+      end_bit++;
+    }
+    size_t tmp_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                  tmp_bytes,
+                                                  rows.data(),
+                                                  sorted.data(),
+                                                  iota.data(),
+                                                  order.data(),
+                                                  m,
+                                                  0,
+                                                  end_bit,
+                                                  stream.get()));
+    rmm::device_uvector<char> tmp(tmp_bytes, stream, mr);
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(tmp.data(),
+                                                  tmp_bytes,
+                                                  rows.data(),
+                                                  sorted.data(),
+                                                  iota.data(),
+                                                  order.data(),
+                                                  m,
+                                                  0,
+                                                  end_bit,
+                                                  stream.get()));
+    run_heads_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(sorted.data(), m, iota.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    size_t scan_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      nullptr, scan_bytes, iota.data(), rank.data(), m, stream.get()));
+    rmm::device_uvector<char> scan_tmp(scan_bytes, stream, mr);
+    RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      scan_tmp.data(), scan_bytes, iota.data(), rank.data(), m, stream.get()));
+    scatter_slots_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+      sorted.data(), order.data(), rank.data(), m, slot_l.data(), upos.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    uint32_t u32 = 0;
+    raft::copy(&u32, rank.data() + m - 1, 1, stream);
+    raft::resource::sync_stream(res);
+    U = u32;
+  }
+  upos.resize(U, stream);
+  std::vector<int64_t> h_upos(U);
+  if (U > 0) {
+    raft::copy(h_upos.data(), upos.data(), U, stream);
+    raft::resource::sync_stream(res);
+  }
+  // level j's records for the distinct positions: read on the host, compacted and copied to the
+  // device a chunk of pages at a time
+  auto read_level = [&](uint32_t j) {
+    const uint32_t stride = index.level_record_bytes(j);
+    rmm::device_uvector<uint8_t> records(static_cast<size_t>(U) * stride, stream, mr);
+    read_level_records_to_device(res, src, j, stride, h_upos.data(), U, records.data());
+    return records;
+  };
+  // the earlier levels read from the file: each pair's slot in the records an earlier level
+  // gathered for its own pairs (a superset of these), or, where none are kept, records gathered
+  // now for these pairs
+  for (uint32_t j = src.first_level; j < l; j++) {
+    rmm::device_uvector<uint32_t> s(m, stream, mr);
+    if (gathered[j].has_value()) {
+      if (m > 0) {
+        find_slots_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+          rows.data(),
+          m,
+          gathered[j]->positions.data(),
+          static_cast<int64_t>(gathered[j]->positions.size()),
+          s.data());
+        RAFT_CUDA_TRY(cudaPeekAtLastError());
+      }
+    } else {
+      rmm::device_uvector<int64_t> p(U, stream, mr);
+      raft::copy(p.data(), upos.data(), U, stream);
+      raft::copy(s.data(), slot_l.data(), m, stream);
+      gathered[j].emplace(gathered_level{read_level(j), std::move(p)});
+    }
+    slots[j].emplace(std::move(s));
+  }
+  gathered[l].emplace(gathered_level{read_level(l), std::move(upos)});
+  slots[l].emplace(std::move(slot_l));
+  for (uint32_t j = src.first_level; j <= l; j++) {
+    ra.levels.p[j]         = gathered[j]->records.data();
+    ra.levels.per_block[j] = 0;  // compact: slot x stride
+    ra.slots[j]            = slots[j]->data();
+  }
+  ra.staged = true;
+}
+
+/**
+ * Bytes a gather of levels [src.first_level, l] takes per pair, at most (see gather_file_levels).
+ */
+template <typename T>
+auto file_levels_bytes_per_pair(const bitplane_index<T, int64_t>& index,
+                                const level_file_source& src,
+                                uint32_t l) -> uint64_t
+{
+  uint64_t bytes = 64;  // positions, the sort and its slots, the distinct positions
+  for (uint32_t j = src.first_level; j <= l; j++) {
+    bytes += 4 + 8 + index.level_record_bytes(j);  // a slot, a position and a record
+  }
+  return bytes;
+}
+
+/** `s` for the queries from `qa` on (key buffers are per query). */
+inline auto shift_sink(key_sink s, uint32_t qa) -> key_sink
+{
+  s.keys += static_cast<int64_t>(qa) * s.per_query;
+  s.counts += qa;
+  if (s.intervals != nullptr) { s.intervals += static_cast<int64_t>(qa) * s.per_query; }
+  return s;
+}
+
+/**
+ * Refine level `l` of an internal batch with levels [src.first_level, l] on a level file: gather
+ * their records for the level's pairs, then run the level. The gather takes about
+ * `file_levels_bytes_per_pair` per pair of device memory: when all the level's pairs take more than
+ * a quarter of the free workspace, the level runs on consecutive ranges of queries whose pairs fit
+ * (at least one query each), each gathered on its own, and later levels gather their own records
+ * again.
+ */
+template <typename T>
+void refine_from_file(raft::resources const& res,
+                      const bitplane_index<T, int64_t>& index,
+                      level_file_source& src,
+                      uint32_t l,
+                      refine_args ra,
+                      std::vector<std::optional<gathered_level>>& gathered,
+                      std::vector<std::optional<rmm::device_uvector<uint32_t>>>& slots)
+{
+  auto stream       = raft::resource::get_cuda_stream(res);
+  const uint32_t nq = ra.in.n_queries;
+  std::vector<int64_t> off(static_cast<size_t>(nq) + 1);
+  raft::copy(off.data(), ra.in.offsets, off.size(), stream);
+  raft::resource::sync_stream(res);
+  const uint64_t per_pair = file_levels_bytes_per_pair(index, src, l);
+  const uint64_t budget   = std::min(raft::resource::get_workspace_free_bytes(res) / 4,
+                                   src.gather_bytes_limit.load(std::memory_order_relaxed));
+  if (static_cast<uint64_t>(off[nq]) * per_pair <= budget || nq <= 1) {
+    gather_file_levels(res, index, src, l, ra.in, gathered, slots, ra);
+    launch_refine(res, ra);
+    return;
+  }
+  for (uint32_t j = src.first_level; j <= l; j++) {
+    gathered[j].reset();  // a range's records serve that range only
+  }
+  src.split_levels.fetch_add(1, std::memory_order_relaxed);
+  rmm::device_uvector<int64_t> sub_offsets(
+    off.size(), stream, raft::resource::get_workspace_resource_ref(res));
+  for (uint32_t qa = 0; qa < nq;) {
+    uint32_t qb = qa + 1;
+    while (qb < nq && static_cast<uint64_t>(off[qb + 1] - off[qa]) * per_pair <= budget) {
+      qb++;
+    }
+    std::vector<int64_t> so(qb - qa + 1);
+    for (uint32_t i = 0; i <= qb - qa; i++) {
+      so[i] = off[qa + i] - off[qa];
+    }
+    // ordered after the previous range's level on the stream
+    raft::copy(sub_offsets.data(), so.data(), so.size(), stream);
+    refine_args rs = ra;
+    rs.in          = key_source{ra.in.keys + static_cast<int64_t>(qa) * ra.in.per_query,
+                       sub_offsets.data(),
+                       ra.in.per_query,
+                       qb - qa};
+    rs.u += static_cast<int64_t>(qa) * ra.padded_dim;
+    rs.qp += qa;
+    rs.cq += static_cast<int64_t>(qa) * ra.n_lists;
+    rs.qn2 += qa;
+    rs.accept.q0 += qa;
+    rs.undecided = shift_sink(ra.undecided, qa);
+    rs.check     = shift_sink(ra.check, qa);
+    std::vector<std::optional<gathered_level>> g(gathered.size());
+    std::vector<std::optional<rmm::device_uvector<uint32_t>>> sl(slots.size());
+    gather_file_levels(res, index, src, l, rs.in, g, sl, rs);
+    launch_refine(res, rs);
+    raft::resource::sync_stream(res);  // the range's buffers and offsets are reused or freed
+    src.query_ranges.fetch_add(1, std::memory_order_relaxed);
+    qa = qb;
+  }
+}
+
+/**
+ * The search of one batch into a pair sink: prep, plan, level-0 scan, refine levels, exact level.
+ * Stream-ordered; it synchronizes the stream only to read rows or refine levels from a file. Pairs
+ * go to `out` with query indices offset by the batch's first query; a query whose pairs overflow
+ * one of its buffers is marked incomplete. `scanning` (optional) is set once pairs go to `out`,
+ * after which an out-of-memory error cannot be retried; `defer` (with file rows) takes the exact
+ * level's pairs for the call's deferred exact level.
+ */
 template <typename T>
 void search_into_sink(raft::resources const& res,
                       const range_search_params& params,
@@ -1009,7 +1314,10 @@ void search_into_sink(raft::resources const& res,
   auto* qp  = carve_layout::at<query_params>(work.data(), qp_off);
   auto* qc  = carve_layout::at<float>(work.data(), qc_off);
 
+  // the stages, one NVTX range each (compiled out unless CUVS_NVTX is set)
+  std::optional<cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs>> stage;
   // 1. prep: the queries the scores use, rotated, quantized
+  stage.emplace("ivf_rabitq::range::prep");
   prepare_queries_kernel<<<grid_for(b * 32, 256), 256, 0, stream.get()>>>(
     queries.data_handle(), b, dim, pd, cosine, qs, qn2);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
@@ -1032,6 +1340,8 @@ void search_into_sink(raft::resources const& res,
     cosine ? qc : queries.data_handle(), b, dim);
 
   // 2. plan
+  stage.reset();
+  stage.emplace("ivf_rabitq::range::plan");
   const scan_choice choice       = choose_scan(params, b, pd);
   const rd::probe_plan_params pp = plan_params(choice);
   rd::probe_plan plan(res, b, nl, index.size(), pp, mr);
@@ -1083,6 +1393,8 @@ void search_into_sink(raft::resources const& res,
   };
 
   // 4. level-0 scan
+  stage.reset();
+  stage.emplace("ivf_rabitq::range::level0_scan");
   scan_args sa{};
   sa.level0        = index.level_data(0);
   sa.factors       = reinterpret_cast<const float4*>(index.level0_factor_data());
@@ -1120,9 +1432,14 @@ void search_into_sink(raft::resources const& res,
   if (scanning != nullptr) { *scanning = true; }  // pairs go to `out` from here on
   launch_scan(res, sa, choice, layout.bits[0]);
 
-  // 5. refine levels: level l reads levels 0..l
-  const auto levels = index_levels<const uint8_t*>(index);
+  // 5. refine levels: level l reads levels 0..l (the levels on a level file gathered first)
+  const auto levels      = index_levels<const uint8_t*>(index);
+  const auto levels_file = index.level_file_data();
+  std::vector<std::optional<gathered_level>> gathered(n_levels);
+  std::vector<std::optional<rmm::device_uvector<uint32_t>>> level_slots(n_levels);
   for (uint32_t l = 1; l <= n_refine; l++) {
+    stage.reset();
+    stage.emplace("ivf_rabitq::range::refine_level_%u", l);
     band& in = level_out(l - 1);
     stop_full_queries(in.sink(), in.n, out, stream.get());
     in.finish(stream.get());
@@ -1156,10 +1473,16 @@ void search_into_sink(raft::resources const& res,
     ra.accept             = out;
     ra.undecided          = next.sink();
     ra.check              = check.sink();
-    launch_refine(res, ra);
+    if (levels_file && l >= levels_file->first_level) {
+      refine_from_file(res, index, *levels_file, l, ra, gathered, level_slots);
+    } else {
+      launch_refine(res, ra);
+    }
   }
 
   // 6. exact level (with range_select::best under a cap, of the pairs that can be among the best)
+  stage.reset();
+  stage.emplace("ivf_rabitq::range::exact");
   stop_full_queries(check.sink(), check.n, out, stream.get());
   if (prune && b > 0) {
     prune_kernel<<<static_cast<unsigned>(b), kPruneThreads, 0, stream.get()>>>(

@@ -6,6 +6,7 @@
 #include "../../../src/neighbors/ivf_rabitq/bitplane/rotation.cuh"
 #include "../../../src/neighbors/ivf_rabitq/bitplane/scan_planner.hpp"
 #include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
+#include "../range_property_utils.cuh"
 #include "../range_test_utils.cuh"
 #include "bitplane_test_data.cuh"
 #include "row_file_test_utils.cuh"
@@ -52,6 +53,7 @@
 namespace cuvs::neighbors::ivf_rabitq {
 
 namespace rt = cuvs::neighbors::range_test;
+namespace rp = cuvs::neighbors::range_property;
 using cuvs::distance::DistanceType;
 
 /** range_failure_probability matches reference values; range_error_multiplier is its inverse. */
@@ -3019,6 +3021,447 @@ TEST(IvfRabitqRangeBound, EmpiricalViolationRate)
           EXPECT_GE(m, 0.5 * delta - 3 * se);
         }
       }
+    }
+  }
+}
+
+/** An index and data of the one-query invariance test (IvfRabitqRangeOneQuery). */
+struct one_query_inputs {
+  int64_t n_rows;
+  uint32_t dim;
+  uint32_t n_lists;
+  DistanceType metric;
+  bool half_rows;
+  factor_dtype level0_factors;
+  int64_t neighbors;           ///< radii at about this many neighbors per query
+  std::vector<int64_t> sizes;  ///< the batches the queries are searched in
+  rotation_kind rotation = rotation_kind::haar;
+};
+
+inline auto operator<<(std::ostream& os, const one_query_inputs& p) -> std::ostream&
+{
+  return os << "{n=" << p.n_rows << ", dim=" << p.dim << ", lists=" << p.n_lists
+            << ", metric=" << static_cast<int>(p.metric) << ", half=" << p.half_rows
+            << ", f16=" << (p.level0_factors == factor_dtype::float16)
+            << ", neighbors=" << p.neighbors << ", rot=" << static_cast<int>(p.rotation) << "}";
+}
+
+/**
+ * A query searched alone (the one-query paths: the rotation's one-row kernel, the plan scan's
+ * tiles, the finalization's one CTA) gives the bytes of its row in batches of 2, 16, 128 (and
+ * 1,024: the tiled rotation) queries, with its status and count, in the owning and caller-owned
+ * forms: `any` uncapped and capped at 1, 10 and the radius's neighbors (with and without exact
+ * counts), `best` capped at the same, exact and code-decided modes, certified and margin probing,
+ * a filter, small candidate buffers (incomplete queries, `any` and `best`), a small workspace
+ * (a small staging, owning form; not with the 768-dimension batches of 1,024), a caller-owned
+ * output one slot short (overflow), float and half rows, fp16 level-0 factors, the three metrics,
+ * the Haar and fht_kac rotations, rows below and above one CTA tile of pairs, and 64 or 5,000
+ * lists (a plan scan of several tiles).
+ */
+class IvfRabitqRangeOneQuery : public ::testing::TestWithParam<one_query_inputs> {
+ protected:
+  template <typename T>
+  void run()
+  {
+    const auto p = GetParam();
+    raft::resources res;
+    raft::resource::set_workspace_to_pool_resource(res, int64_t{2} << 30);
+    auto stream      = raft::resource::get_cuda_stream(res);
+    const int64_t nq = 48;
+    auto data        = test::clustered_data(p.n_rows, p.dim, 16, 4321 + p.dim);
+    std::mt19937_64 rng(p.dim + p.n_lists);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    std::vector<float> queries(nq * p.dim);
+    for (int64_t q = 0; q < nq; q++) {
+      const int64_t src = static_cast<int64_t>(rng() % p.n_rows);
+      for (uint32_t d = 0; d < p.dim; d++) {
+        queries[q * p.dim + d] =
+          q % 4 == 3 ? 1.5f * normal(rng) : data[src * p.dim + d] + 0.15f * normal(rng);
+      }
+    }
+    if (p.half_rows) {
+      for (auto& v : data) {
+        v = __half2float(__float2half(v));
+      }
+    }
+    std::vector<T> rows_t(data.size());
+    for (size_t i = 0; i < data.size(); i++) {
+      rows_t[i] = static_cast<T>(data[i]);
+    }
+    auto d_rows    = test::to_device(res, rows_t, p.n_rows, p.dim);
+    auto d_queries = test::to_device(res, queries, nq, p.dim);
+    const auto dist =
+      rt::brute_force_distances<float>(res,
+                                       test::to_device(res, data, p.n_rows, p.dim).data_handle(),
+                                       p.n_rows,
+                                       d_queries.data_handle(),
+                                       nq,
+                                       p.dim,
+                                       p.metric);
+    auto radii = rt::kth_radii(dist, p.n_rows, nq, p.metric, p.neighbors);
+    for (int64_t q = 0; q < nq; q += 17) {  // a few empty answers
+      radii[q] = p.metric == DistanceType::InnerProduct ? 1e30f : -1.0f;
+    }
+    bitplane_index_params ip;
+    ip.metric                        = p.metric;
+    ip.n_lists                       = p.n_lists;
+    ip.bits_per_dim                  = 4;
+    ip.level_bits                    = {2, 2};
+    ip.level0_factors                = p.level0_factors;
+    ip.rotation                      = p.rotation;
+    auto index                       = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+    const std::vector<int64_t> check = {0, 1, 5, 17, 23, 42};
+
+    // a filter: the rows whose index is not a multiple of 3
+    std::vector<uint32_t> words(raft::div_rounding_up_safe<int64_t>(p.n_rows, 32), 0);
+    for (int64_t i = 0; i < p.n_rows; i++) {
+      if (i % 3 != 0) { words[i / 32] |= 1u << (i % 32); }
+    }
+    cuvs::core::bitset<uint32_t, int64_t> bs(res, p.n_rows);
+    raft::update_device(bs.data(), words.data(), words.size(), stream);
+    const cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(bs.view());
+    const cuvs::neighbors::filtering::none_sample_filter none{};
+
+    const rp::device_batch all(res, queries, p.dim, radii);
+    int64_t mode = 0;
+    // a small workspace (1 MiB): a staging of at most about 26,000 pairs, which the pairs of a
+    // large batch can overflow (the owning form then searches those queries again; not asserted
+    // here, see RangeFinalizeOneQuery.OwningRerunMatchesGeneralPath)
+    raft::resources small;
+    raft::resource::set_workspace_to_pool_resource(small, size_t{1} << 20);
+    auto check_mode = [&](range_search_params sp,
+                          bool capped_any,
+                          bool exact_counts,
+                          std::optional<float> margin,
+                          bool filtered,
+                          bool small_workspace = false) {
+      SCOPED_TRACE(::testing::Message()
+                   << "mode " << mode << ": exact " << sp.exact << " select "
+                   << static_cast<int>(sp.select) << " max_k " << sp.max_k << " exact_totals "
+                   << sp.exact_totals << " band " << sp.band_capacity << " margin "
+                   << (margin.has_value() ? *margin : -1.f) << " filter " << filtered
+                   << " small workspace " << small_workspace);
+      rp::invariance_inputs in;
+      in.owning_only  = small_workspace;
+      in.queries      = &queries;
+      in.dim          = p.dim;
+      in.radii        = &radii;
+      in.margin       = margin;
+      in.capped_any   = capped_any;
+      in.exact_counts = exact_counts;
+      rt::host_csr full;
+      if (capped_any) {  // the uncapped rows of the same mode
+        auto u  = sp;
+        u.max_k = 0;
+        auto mv = raft::make_device_vector<float, int64_t>(res, 1);
+        std::optional<raft::device_vector_view<const float, int64_t>> mo;
+        if (margin.has_value()) {
+          const float h = *margin;
+          raft::update_device(mv.data_handle(), &h, 1, stream);
+          mo = raft::make_const_mdspan(mv.view());
+        }
+        full    = filtered
+                    ? owning_search(
+                     res, u, index, all.queries_view(0, nq), all.radii_view(0, nq), mo, filter)
+                    : owning_search(res, u, index, all.queries_view(0, nq), all.radii_view(0, nq), mo);
+        in.full = &full;
+      }
+      raft::resources const& r = small_workspace ? small : res;
+      const auto bad =
+        filtered
+          ? rp::check_one_query_invariance(r, sp, index, in, check, p.sizes, filter, 77 + mode)
+          : rp::check_one_query_invariance(r, sp, index, in, check, p.sizes, none, 77 + mode);
+      EXPECT_EQ(bad.first, 0);
+      EXPECT_GT(bad.second, 0) << "no pair compared: the radii give empty rows";
+      mode++;
+    };
+    range_search_params sp;
+    sp.exact = true;
+    check_mode(sp, false, true, std::nullopt, false);  // any, uncapped, exact
+    sp.exact = false;
+    check_mode(sp, false, true, std::nullopt, false);  // code-decided (distances from u)
+    for (int64_t k : {int64_t{1}, int64_t{10}, p.neighbors}) {
+      auto c         = sp;
+      c.max_k        = k;
+      c.exact        = true;
+      c.exact_totals = true;
+      check_mode(c, true, true, std::nullopt, false);  // capped any, exact counts
+      c.exact        = false;
+      c.exact_totals = false;
+      check_mode(c, true, false, std::nullopt, false);  // capped any, lower-bound counts
+      c.select = cuvs::neighbors::range_select::best;
+      check_mode(c, false, true, std::nullopt, false);  // best (unique rows)
+    }
+    {
+      // margin probing (the skinny probe's own path), at the first of these margins whose rows hold
+      // pairs (the margins are in the units of the metric's probe gaps)
+      float margin = 0.f;
+      for (float m : {0.f, 0.25f, 1.f, 4.f, 16.f, 64.f, 256.f}) {
+        margin  = m;
+        auto mv = raft::make_device_vector<float, int64_t>(res, 1);
+        raft::update_device(mv.data_handle(), &m, 1, stream);
+        const auto rows = owning_search(res,
+                                        sp,
+                                        index,
+                                        all.queries_view(0, nq),
+                                        all.radii_view(0, nq),
+                                        raft::make_const_mdspan(mv.view()));
+        int64_t pairs   = 0;  // of the queries the check searches
+        for (int64_t q : check) {
+          pairs += rows.offsets[q + 1] - rows.offsets[q];
+        }
+        if (pairs > 0) { break; }
+      }
+      check_mode(sp, false, true, margin, false);
+    }
+    check_mode(sp, false, true, std::nullopt, true);  // filtered
+    {
+      auto c   = sp;
+      c.max_k  = 10;
+      c.select = cuvs::neighbors::range_select::best;
+      check_mode(c, false, true, std::nullopt, true);  // filtered best
+    }
+    {
+      auto c          = sp;
+      c.exact         = true;
+      c.band_capacity = 4;  // queries lose candidates: incomplete in the caller-owned form
+      check_mode(c, false, true, std::nullopt, false);
+      // capped best with small candidate buffers: incomplete best queries (ranked for their bound
+      // only in the first pass), searched again by the owning form
+      c.select = cuvs::neighbors::range_select::best;
+      c.max_k  = 10;
+      check_mode(c, false, true, std::nullopt, false);
+    }
+    // a small workspace: a small staging (owning form; any, and capped best).
+    // The owning form gathers the queries it searches again into the workspace (dim floats each)
+    // before their search sizes its staging, so this runs where a batch of them takes at most a
+    // quarter of the 1 MiB (at 768 dimensions in batches of 1,024 the re-run would not fit the
+    // undecided-pair buffers of one query, an error that asks for a larger workspace)
+    const int64_t largest = *std::max_element(p.sizes.begin(), p.sizes.end());
+    if (largest * int64_t{p.dim} * int64_t{sizeof(float)} <= int64_t{1} << 18) {
+      check_mode(sp, false, true, std::nullopt, false, true);
+      auto c   = sp;
+      c.max_k  = 10;
+      c.select = cuvs::neighbors::range_select::best;
+      check_mode(c, false, true, std::nullopt, false, true);
+    }
+
+    // overflow: a caller-owned output one slot short of the query's row, alone and in a batch
+    // whose other queries find nothing (the same slots before and after it)
+    {
+      SCOPED_TRACE("overflow");
+      const auto full =
+        owning_search(res, sp, index, all.queries_view(0, nq), all.radii_view(0, nq));
+      for (int64_t q : check) {
+        const int64_t cnt = full.offsets[q + 1] - full.offsets[q];
+        if (cnt == 0) { continue; }
+        for (int64_t m : {int64_t{1}, int64_t{16}}) {
+          const int64_t pos = m / 2;
+          std::vector<int64_t> order(m, q);
+          std::vector<float> r(m, p.metric == DistanceType::InnerProduct ? 1e30f : -1.0f);
+          r[pos] = radii[q];
+          const rp::device_batch b(res, rp::gather(queries, p.dim, order), p.dim, r);
+          const int64_t n_in = 2, capacity = n_in + cnt - 1;
+          auto offs         = raft::make_device_vector<int64_t, int64_t>(res, m + 1);
+          auto inds         = raft::make_device_vector<int64_t, int64_t>(res, capacity);
+          auto dsts         = raft::make_device_vector<float, int64_t>(res, capacity);
+          auto nn           = raft::make_device_scalar<int64_t>(res, n_in);
+          auto status       = raft::make_device_vector<range_status, int64_t>(res, m);
+          auto tot          = raft::make_device_vector<int64_t, int64_t>(res, m);
+          auto c            = sp;
+          c.total_neighbors = tot.view();
+          range_search(res,
+                       c,
+                       index,
+                       b.queries_view(0, m),
+                       b.radii_view(0, m),
+                       std::nullopt,
+                       offs.view(),
+                       inds.view(),
+                       std::make_optional(dsts.view()),
+                       nn.view(),
+                       std::make_optional(status.view()));
+          const auto hs = rp::to_host(res, status.data_handle(), m);
+          const auto ht = rp::to_host(res, tot.data_handle(), m);
+          const auto ho = rp::to_host(res, offs.data_handle(), m + 1);
+          EXPECT_EQ(hs[pos], range_status::overflow) << "query " << q << " in " << m;
+          EXPECT_EQ(ht[pos], cnt) << "query " << q << " in " << m;
+          EXPECT_EQ(ho[pos + 1] - ho[pos], cnt) << "query " << q << " in " << m;
+          EXPECT_EQ(rp::to_host(res, nn.data_handle(), 1)[0], n_in + cnt);
+        }
+      }
+    }
+  }
+};
+
+/**
+ * A query searched alone gives the bytes, status and count of its row in a batch (the cases are
+ * listed on the fixture).
+ */
+TEST_P(IvfRabitqRangeOneQuery, MatchesBatched)
+{
+  if (GetParam().half_rows) {
+    run<half>();
+  } else {
+    run<float>();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  IvfRabitqRangeOneQuery,
+  IvfRabitqRangeOneQuery,
+  ::testing::Values(
+    one_query_inputs{
+      20000, 96, 64, DistanceType::L2Expanded, false, factor_dtype::float32, 40, {2, 16, 128}},
+    one_query_inputs{20000,
+                     768,
+                     64,
+                     DistanceType::InnerProduct,
+                     true,
+                     factor_dtype::float16,
+                     40,
+                     {2, 16, 128, 1024}},
+    one_query_inputs{
+      12000, 1000, 64, DistanceType::CosineExpanded, false, factor_dtype::float32, 40, {2, 16}},
+    one_query_inputs{
+      20000, 96, 5000, DistanceType::L2Expanded, false, factor_dtype::float32, 300, {2, 16, 128}},
+    one_query_inputs{
+      20000, 96, 5000, DistanceType::InnerProduct, true, factor_dtype::float16, 3000, {2, 16}},
+    one_query_inputs{
+      20000, 128, 64, DistanceType::L2Expanded, false, factor_dtype::float32, 2500, {2, 16}},
+    one_query_inputs{20000,
+                     96,
+                     64,
+                     DistanceType::L2Expanded,
+                     false,
+                     factor_dtype::float32,
+                     40,
+                     {2, 16, 128},
+                     rotation_kind::fht_kac}));
+
+/**
+ * A search of one query captured into a CUDA graph (as cuvs-bench's cuda_graph option captures it)
+ * replays the eager answer, bit for bit, of whatever query its input buffers hold: two queries
+ * alternate in the captured buffers between replays (updated in place), so a replay that did not
+ * re-zero the plan scan's ticket and status words or the finalization's counters would show. Rows
+ * below and above one CTA tile of pairs (the one-CTA finalization, and the general kernels behind
+ * it), uncapped, capped `any` (a truncated row: its size, and its pairs with their distance bits
+ * in the uncapped row) and `best`; 4,096 lists (a plan scan of two tiles).
+ */
+TEST(IvfRabitqRangeOneQuery, GraphCaptureReplaysTheSameAnswer)
+{
+  raft::resources res;
+  static auto* async_mr = new rmm::mr::cuda_async_memory_resource();
+  raft::resource::set_workspace_resource(
+    res, cuda::mr::any_device_resource{cuda::mr::device_resource_ref{*async_mr}});
+  auto stream        = raft::resource::get_cuda_stream(res);
+  const int64_t n    = 20000;
+  const uint32_t dim = 96;
+  auto data          = test::clustered_data(n, dim, 16, 99);
+  auto d_rows        = test::to_device(res, data, n, dim);
+  bitplane_index_params ip;
+  ip.n_lists      = 4096;
+  ip.bits_per_dim = 4;
+  ip.level_bits   = {2, 2};
+  auto index      = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+  // two queries (rows 7 and 1234), their distances to every row
+  std::vector<float> two(2 * dim);
+  std::copy(data.begin() + 7 * dim, data.begin() + 8 * dim, two.begin());
+  std::copy(data.begin() + 1234 * dim, data.begin() + 1235 * dim, two.begin() + dim);
+  auto d_two      = test::to_device(res, two, 2, dim);
+  const auto dist = rt::brute_force_distances<float>(
+    res, d_rows.data_handle(), n, d_two.data_handle(), 2, dim, DistanceType::L2Expanded);
+  // the captured input buffers
+  auto d_q = raft::make_device_matrix<float, int64_t>(res, 1, dim);
+  auto d_r = raft::make_device_vector<float, int64_t>(res, 1);
+  for (int64_t neighbors : {int64_t{30}, int64_t{5000}}) {
+    const auto radii = rt::kth_radii(dist, n, 2, DistanceType::L2Expanded, neighbors);
+    auto load        = [&](int which) {  // query `which` into the captured buffers
+      raft::copy(d_q.data_handle(), d_two.data_handle() + which * dim, dim, stream);
+      raft::copy(d_r.data_handle(), radii.data() + which, 1, stream);
+      raft::resource::sync_stream(res);
+    };
+    std::vector<std::tuple<std::vector<int64_t>, std::vector<int64_t>, std::vector<uint32_t>, int>>
+      uncapped(2);
+    for (int mode = 0; mode < 3; mode++) {
+      SCOPED_TRACE(::testing::Message() << "neighbors " << neighbors << " mode " << mode);
+      range_search_params sp;
+      sp.max_k = mode == 0 ? 0 : 100;
+      sp.select =
+        mode == 2 ? cuvs::neighbors::range_select::best : cuvs::neighbors::range_select::any;
+      const int64_t capacity = 2 * neighbors + 64;
+      auto offs              = raft::make_device_vector<int64_t, int64_t>(res, 2);
+      auto inds              = raft::make_device_vector<int64_t, int64_t>(res, capacity);
+      auto dsts              = raft::make_device_vector<float, int64_t>(res, capacity);
+      auto nn                = raft::make_device_scalar<int64_t>(res, 0);
+      auto status            = raft::make_device_vector<range_status, int64_t>(res, 1);
+      auto issue             = [&]() {
+        RAFT_CUDA_TRY(cudaMemsetAsync(nn.data_handle(), 0, sizeof(int64_t), stream.get()));
+        RAFT_CUDA_TRY(
+          cudaMemsetAsync(inds.data_handle(), 0xff, capacity * sizeof(int64_t), stream.get()));
+        RAFT_CUDA_TRY(
+          cudaMemsetAsync(dsts.data_handle(), 0xff, capacity * sizeof(float), stream.get()));
+        range_search(res,
+                     sp,
+                     index,
+                     raft::make_const_mdspan(d_q.view()),
+                     raft::make_const_mdspan(d_r.view()),
+                     std::nullopt,
+                     offs.view(),
+                     inds.view(),
+                     std::make_optional(dsts.view()),
+                     nn.view(),
+                     std::make_optional(status.view()));
+      };
+      auto snapshot = [&]() {
+        auto o = rp::to_host(res, offs.data_handle(), 2);
+        auto i = rp::to_host(res, inds.data_handle(), capacity);
+        auto d = rp::to_host(res, dsts.data_handle(), capacity);
+        auto s = rp::to_host(res, status.data_handle(), 1);
+        std::vector<uint32_t> db(d.size());
+        std::memcpy(db.data(), d.data(), d.size() * 4);
+        return std::make_tuple(o, i, db, int(s[0]));
+      };
+      // the eager answers of both queries
+      std::vector<decltype(snapshot())> eager(2);
+      for (int which = 0; which < 2; which++) {
+        load(which);
+        issue();
+        eager[which] = snapshot();
+        ASSERT_GT(std::get<0>(eager[which])[1], 0) << "query " << which;
+        if (mode == 0) { uncapped[which] = eager[which]; }
+      }
+      // a truncated `any` row holds an unspecified subset: its size, and its pairs (with their
+      // distance bits) among the query's uncapped row
+      auto agrees = [&](const decltype(snapshot())& got, int which) {
+        if (got == eager[which]) { return true; }
+        if (mode != 1 || neighbors <= sp.max_k) { return false; }
+        const auto& [o, i, d, st]     = got;
+        const auto& [uo, ui, ud, ust] = uncapped[which];
+        if (o != std::get<0>(eager[which]) || st != std::get<3>(eager[which])) { return false; }
+        for (int64_t e = o[0]; e < o[1]; e++) {
+          bool found = false;
+          for (int64_t f = uo[0]; f < uo[1] && !found; f++) {
+            found = ui[f] == i[e] && ud[f] == d[e];
+          }
+          if (!found) { return false; }
+        }
+        return true;
+      };
+      load(0);
+      cudaGraph_t graph;
+      RAFT_CUDA_TRY(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+      issue();
+      RAFT_CUDA_TRY(cudaStreamEndCapture(stream.get(), &graph));
+      cudaGraphExec_t exec;
+      RAFT_CUDA_TRY(cudaGraphInstantiate(&exec, graph, 0));
+      for (int which : {0, 1, 0, 1}) {
+        load(which);
+        RAFT_CUDA_TRY(cudaGraphLaunch(exec, stream.get()));
+        EXPECT_TRUE(agrees(snapshot(), which)) << "replay of query " << which;
+      }
+      RAFT_CUDA_TRY(cudaGraphExecDestroy(exec));
+      RAFT_CUDA_TRY(cudaGraphDestroy(graph));
     }
   }
 }

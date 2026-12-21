@@ -623,29 +623,30 @@ inline void warn_unknown_bitplane_keys(const nlohmann::json& conf,
   }
 }
 
+/** A bit-plane `io_mode` value; `key` names the key in the error. */
+inline auto parse_bitplane_io_mode(const std::string& m, const char* key)
+  -> cuvs::neighbors::ivf_rabitq::io_mode
+{
+  if (m == "pinned") { return cuvs::neighbors::ivf_rabitq::io_mode::pinned; }
+  if (m == "buffered") { return cuvs::neighbors::ivf_rabitq::io_mode::buffered; }
+  if (m == "direct") { return cuvs::neighbors::ivf_rabitq::io_mode::direct; }
+  throw std::runtime_error(std::string("invalid ") + key + ": '" + m +
+                           "' (pinned, buffered or direct)");
+}
+
 template <typename T, typename IdxT>
 void parse_build_param(const nlohmann::json& conf,
                        typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::build_param& param)
 {
-  warn_unknown_bitplane_keys(conf,
-                             {"nlist",
-                              "bits_per_dim",
-                              "niter",
-                              "max_train_points_per_cluster",
-                              "rotation",
-                              "fast_quantize",
-                              "seed",
-                              "level_bits",
-                              "level0_factors",
-                              "device_levels",
-                              "kmeans_type",
-                              "id_map",
-                              "encode_batch_size",
-                              "calibrate",
-                              "calib_coverage",
-                              "calib_alpha",
-                              "shards"},
-                             "build");
+  warn_unknown_bitplane_keys(
+    conf,
+    {"nlist",          "bits_per_dim",      "niter",         "max_train_points_per_cluster",
+     "rotation",       "fast_quantize",     "seed",          "level_bits",
+     "level0_factors", "refine_records",    "device_levels", "kmeans_type",
+     "id_map",         "encode_batch_size", "calibrate",     "calib_coverage",
+     "calib_alpha",    "row_file_path",     "reorder",       "level_file_path",
+     "shards"},
+    "build");
   if (conf.contains("nlist")) { param.n_lists = conf.at("nlist"); }
   if (conf.contains("bits_per_dim")) { param.bits_per_dim = conf.at("bits_per_dim"); }
   if (conf.contains("niter")) { param.kmeans_n_iters = conf.at("niter"); }
@@ -689,6 +690,16 @@ void parse_build_param(const nlohmann::json& conf,
       throw std::runtime_error("invalid level0_factors: '" + f + "'");
     }
   }
+  if (conf.contains("refine_records")) {
+    const std::string r = conf.at("refine_records");
+    if (r == "aligned") {
+      param.refine_records = cuvs::neighbors::ivf_rabitq::record_layout::aligned;
+    } else if (r == "packed") {
+      param.refine_records = cuvs::neighbors::ivf_rabitq::record_layout::packed;
+    } else {
+      throw std::runtime_error("invalid refine_records: '" + r + "' (aligned or packed)");
+    }
+  }
   if (conf.contains("device_levels")) { param.device_levels = conf.at("device_levels"); }
   if (conf.contains("kmeans_type")) {
     const std::string k = conf.at("kmeans_type");
@@ -711,6 +722,21 @@ void parse_build_param(const nlohmann::json& conf,
     }
   }
   if (conf.contains("encode_batch_size")) { param.batch_size = conf.at("encode_batch_size"); }
+  if (conf.contains("row_file_path")) {
+    param.row_file_path = conf.at("row_file_path").get<std::string>();
+  }
+  if (conf.contains("reorder")) { param.reorder = conf.at("reorder"); }
+  if (param.reorder && param.row_file_path.empty()) {
+    throw std::runtime_error("reorder writes the file row_file_path names: give row_file_path");
+  }
+  if (conf.contains("level_file_path")) {
+    param.level_file_path = conf.at("level_file_path").get<std::string>();
+    if (param.device_levels == 0) {
+      throw std::runtime_error(
+        "level_file_path holds the refine levels past device_levels: give device_levels (0 keeps "
+        "every level in GPU memory)");
+    }
+  }
 }
 
 template <typename T, typename IdxT>
@@ -727,6 +753,9 @@ void parse_search_param(
                               "rows",
                               "io_mode",
                               "io_threads",
+                              "row_order",
+                              "levels",
+                              "levels_io_mode",
                               "kernel",
                               "probe_margin",
                               "calibrated",
@@ -771,18 +800,34 @@ void parse_search_param(
     }
   }
   if (conf.contains("io_mode")) {
-    const std::string m = conf.at("io_mode");
-    if (m == "pinned") {
-      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::pinned;
-    } else if (m == "buffered") {
-      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::buffered;
-    } else if (m == "direct") {
-      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::direct;
-    } else {
-      throw std::runtime_error("invalid io_mode: '" + m + "' (pinned, buffered or direct)");
-    }
+    param.io_mode = parse_bitplane_io_mode(conf.at("io_mode").get<std::string>(), "io_mode");
   }
   if (conf.contains("io_threads")) { param.io_threads = conf.at("io_threads"); }
+  if (conf.contains("levels")) {
+    using ls            = typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::levels_source;
+    const std::string l = conf.at("levels");
+    if (l == "host") {
+      param.levels = ls::host;
+    } else if (l == "file") {
+      param.levels = ls::file;
+    } else {
+      throw std::runtime_error("invalid levels: '" + l + "' (host or file)");
+    }
+  }
+  if (conf.contains("levels_io_mode")) {
+    param.levels_io_mode =
+      parse_bitplane_io_mode(conf.at("levels_io_mode").get<std::string>(), "levels_io_mode");
+  }
+  if (conf.contains("row_order")) {
+    const std::string o = conf.at("row_order");
+    if (o == "dataset") {
+      param.row_order = cuvs::neighbors::ivf_rabitq::row_order::dataset;
+    } else if (o == "index") {
+      param.row_order = cuvs::neighbors::ivf_rabitq::row_order::index;
+    } else {
+      throw std::runtime_error("invalid row_order: '" + o + "' (dataset or index)");
+    }
+  }
   if (conf.contains("kernel")) {
     const std::string k = conf.at("kernel");
     if (k == "auto") {

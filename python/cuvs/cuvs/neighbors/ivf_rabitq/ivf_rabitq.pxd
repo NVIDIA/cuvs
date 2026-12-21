@@ -181,6 +181,24 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         const char* out_path,
         uint64_t buffer_bytes)
 
+    ctypedef struct cuvsIvfRabitqBitplaneLevelFile:
+        const char* path
+        cuvsIvfRabitqBitplaneIoMode io_mode
+        uint32_t io_threads
+
+    cuvsError_t cuvsIvfRabitqBitplaneUpdateLevels(
+        cuvsResources_t res,
+        cuvsIvfRabitqBitplaneIndex_t index,
+        const cuvsIvfRabitqBitplaneLevelFile* file)
+
+    cuvsError_t cuvsIvfRabitqBitplaneWriteLevelFile(
+        cuvsResources_t res,
+        cuvsIvfRabitqBitplaneIndex_t index,
+        const char* path)
+
+    cuvsError_t cuvsIvfRabitqBitplaneIndexGetPinnedBytes(
+        cuvsIvfRabitqBitplaneIndex_t index, uint64_t* pinned_bytes)
+
     cuvsError_t cuvsIvfRabitqBitplaneRowPositions(
         cuvsResources_t res,
         cuvsIvfRabitqBitplaneIndex_t index,
@@ -245,6 +263,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         const char* filename,
         const uint32_t* device_levels,
         const cuvsIvfRabitqBitplanePlacement* id_map,
+        const cuvsIvfRabitqBitplaneLevelFile* levels,
         cuvsIvfRabitqBitplaneIndex_t index)
 
     ctypedef struct cuvsIvfRabitqBitplaneSearchWorkspace:

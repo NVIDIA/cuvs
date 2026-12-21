@@ -227,7 +227,12 @@ class cuvs_ivf_rabitq_bitplane_shards : public algo<T>, public algo_gpu {
     : algo<T>(metric, dim), index_params_(param), dimension_(dim)
   {
     index_params_.metric = parse_metric_type(metric);
-    int n_devices        = 0;
+    if (!index_params_.row_file_path.empty() || !index_params_.level_file_path.empty()) {
+      throw std::runtime_error(
+        "shards: row_file_path and level_file_path are not supported (each shard would need its "
+        "own file)");
+    }
+    int n_devices = 0;
     RAFT_CUDA_TRY(cudaGetDevice(&device0_));
     RAFT_CUDA_TRY(cudaGetDeviceCount(&n_devices));
     if (n_shards < 1 || n_shards > detail::bitplane_shards::kMaxShards || n_shards > n_devices) {
@@ -692,6 +697,12 @@ void cuvs_ivf_rabitq_bitplane_shards<T, IdxT>::set_search_param(const search_par
   if (search_param_.params.select != cuvs::neighbors::range_select::any) {
     // The concatenation of the shards' rows is sorted by shard, not from the best pair.
     throw std::runtime_error("shards: select: best is not supported yet");
+  }
+  if (search_param_.row_order != cuvs::neighbors::ivf_rabitq::row_order::dataset) {
+    throw std::runtime_error("shards: row_order: index is not supported");
+  }
+  if (search_param_.levels != single::levels_source::host) {
+    throw std::runtime_error("shards: levels: file is not supported");
   }
   // The attach key: the placement and, for file rows, the reader options.
   const bool same_reader =

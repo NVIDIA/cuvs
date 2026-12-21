@@ -132,6 +132,26 @@ TEST_P(RangeIvfFlatBestProperty, Invariants)
       rt::expect_identical(rp::search_owning(res, p, idx, b, first, len).rows,
                            rp::gather_rows(want, sub));
     }
+    // every query alone (the one-query paths of the plan scan and the finalization), for the
+    // smallest cap and without one: its row's bytes, count and status, owning and caller-owned
+    if (k == 0 || k == caps.front()) {
+      for (int64_t q = 0; q < nq; q++) {
+        SCOPED_TRACE(::testing::Message() << "query " << q << " alone");
+        const std::vector<int64_t> one_q = {q};
+        const auto alone                 = rp::search_owning(res, p, idx, b, q, 1, true);
+        rt::expect_identical(alone.rows, rp::gather_rows(want, one_q));
+        EXPECT_EQ(alone.totals[0], counts[q]);
+        EXPECT_EQ(alone.status[0], rp::capped_status(counts[q], k));
+        if (k > 0) {
+          const rp::device_batch bq(
+            res, rp::gather(queries, c.dim, one_q), c.dim, rp::gather_radii(radii, one_q));
+          const auto r = rp::search_caller(res, p, idx, bq, 1, 1 + k, true);
+          ASSERT_EQ(r.status[0], rp::capped_status(counts[q], k));
+          EXPECT_TRUE(rp::same_row(r.rows, 0, rp::gather_rows(want, one_q), 0));
+          EXPECT_EQ(r.totals[0], counts[q]);
+        }
+      }
+    }
   }
 }
 
