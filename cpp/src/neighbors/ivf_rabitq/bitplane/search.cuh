@@ -109,18 +109,19 @@ inline auto filter_bits(const cuvs::neighbors::filtering::base_filter& f) -> rd:
   return b;
 }
 
-/** The dataset id (as unsigned) and the query of every pair of a key buffer. */
+/** The dataset id (as unsigned) and the query (`q0` + its index) of every pair of a key buffer. */
 RAFT_KERNEL pair_rows_kernel(key_source in,
                              int64_t m,
                              const int64_t* __restrict__ ids,
                              uint64_t* __restrict__ rows,
-                             uint32_t* __restrict__ queries)
+                             uint32_t* __restrict__ queries,
+                             uint32_t q0)
 {
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
        i += int64_t{gridDim.x} * blockDim.x) {
     uint32_t q = 0;
     rows[i]    = static_cast<uint64_t>(ids[key_position(key_at(in, i, q))]);
-    queries[i] = q;
+    queries[i] = q0 + q;
   }
 }
 
@@ -467,28 +468,51 @@ struct event_pair {
 };
 
 /**
- * The exact level of a batch whose rows are read from a file. The pairs are sorted by row on the
- * device (the id map is read once per pair) and their distinct rows read in chunks of consecutive
- * rows. Each chunk takes at most an eighth of the free workspace on the device (at least 1 MiB),
- * and at most the row file's chunk limit of pinned staging. Two chunks are in flight: while one is
- * copied to the device and decided, the next is read. A pair is decided once, in its row's chunk;
- * the answer does not depend on the chunks. The stream is synchronized to plan the reads, before a
- * staging buffer is reused, and at the end.
+ * Launch the exact level for `ea`: compiled for rows gathered from a file or not
+ * (`ea.pair_bounds`), and for a sink that refuses pairs or not.
+ */
+template <typename T>
+void launch_exact_kernel(raft::resources const& res, const exact_args<T>& ea)
+{
+  auto stream                 = raft::resource::get_cuda_stream(res);
+  constexpr int kExactThreads = 256;
+  auto launch                 = [&](auto kernel) {
+    const int grid = persistent_grid(reinterpret_cast<const void*>(kernel), kExactThreads, 0);
+    kernel<<<grid, kExactThreads, 0, stream.get()>>>(ea);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  };
+  const bool gathered = ea.pair_bounds != nullptr, refusing = ea.accept.refusing();
+  if (gathered) {
+    launch(refusing ? exact_kernel<T, true, true> : exact_kernel<T, true, false>);
+  } else {
+    launch(refusing ? exact_kernel<T, false, true> : exact_kernel<T, false, false>);
+  }
+}
+
+/**
+ * The exact level of pairs whose rows are read from a file: `m` pairs given by their dataset rows
+ * `rows_in` and their queries `queries_in` (indices into `ea`'s query arrays). The pairs are sorted
+ * by row on the device and their distinct rows read in chunks of consecutive rows. Each chunk takes
+ * at most an eighth of the free workspace on the device (at least 1 MiB), and at most the row
+ * file's chunk limit of pinned staging. Two chunks are in flight: while one is copied to the device
+ * and decided, the next is read. A pair is decided once, in its row's chunk; the answer does not
+ * depend on the chunks. The stream is synchronized to plan the reads, before a staging buffer is
+ * reused, and at the end. `launch_exact` launches the exact level of `ea` for a chunk; `rows_read`
+ * (host, or null) is increased by the distinct rows read.
  */
 template <typename T, typename Launch>
 void gather_and_decide(raft::resources const& res,
                        const bitplane_index<T, int64_t>& index,
                        row_file_source& file,
-                       key_source pairs,
+                       const uint64_t* rows_in,
+                       const uint32_t* queries_in,
+                       int64_t m,
                        exact_args<T>& ea,
                        Launch&& launch_exact,
                        int64_t* rows_read = nullptr)
 {
   auto stream = raft::resource::get_cuda_stream(res);
   auto mr     = raft::resource::get_workspace_resource_ref(res);
-  int64_t m   = 0;
-  raft::copy(&m, pairs.offsets + pairs.n_queries, 1, stream);
-  raft::resource::sync_stream(res);
   if (m == 0) { return; }
   // the pairs' rows and queries, sorted by row
   int end_bit = 1;
@@ -498,17 +522,12 @@ void gather_and_decide(raft::resources const& res,
   rmm::device_uvector<uint64_t> rows(m, stream, mr);
   rmm::device_uvector<uint32_t> queries(m, stream, mr);
   {
-    rmm::device_uvector<uint64_t> rows_in(m, stream, mr);
-    rmm::device_uvector<uint32_t> queries_in(m, stream, mr);
-    pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
-      pairs, m, index.indices().data_handle(), rows_in.data(), queries_in.data());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
     size_t temp_bytes = 0;
     RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
                                                   temp_bytes,
-                                                  rows_in.data(),
+                                                  rows_in,
                                                   rows.data(),
-                                                  queries_in.data(),
+                                                  queries_in,
                                                   queries.data(),
                                                   m,
                                                   0,
@@ -517,9 +536,9 @@ void gather_and_decide(raft::resources const& res,
     rmm::device_buffer temp(temp_bytes, stream, mr);
     RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp.data(),
                                                   temp_bytes,
-                                                  rows_in.data(),
+                                                  rows_in,
                                                   rows.data(),
-                                                  queries_in.data(),
+                                                  queries_in,
                                                   queries.data(),
                                                   m,
                                                   0,
@@ -619,6 +638,302 @@ void gather_and_decide(raft::resources const& res,
   raft::resource::sync_stream(res);  // before the staging buffers return to the pool
 }
 
+/**
+ * What the deferred exact level of the range-search calls on this thread held since the tests last
+ * reset it (a public call may run several internal calls, as the owning form's reruns):
+ * `peak_bytes`, the most bytes of prepared queries and pending pairs; `peak_share`, the largest
+ * share of the budget (a quarter of the free workspace at the start of the call) that the window
+ * and the pairs of the batches before the current one took; `peak_alloc_share`, the largest share
+ * the buffers' capacities took (the window's capacity in queries and the pairs' capacity, counted
+ * as the budget counts them, without the current batch's own pairs); `windows`, the gathers of a
+ * window's pairs; and the counts below.
+ */
+struct deferred_stats {
+  uint64_t peak_bytes     = 0;
+  double peak_share       = 0;
+  double peak_alloc_share = 0;
+  int64_t windows         = 0;
+  int64_t releases        = 0;  ///< old windows' buffers released by a new window
+  int64_t shrinks         = 0;  ///< buffers shrunk to their contents to make room for the other's
+  int64_t capped_batches  = 0;  ///< planned batch sizes capped at what one window holds
+
+  /** Add a call's stats (the peaks of all, the sums of the counts). */
+  void merge(const deferred_stats& o) noexcept
+  {
+    peak_bytes       = std::max(peak_bytes, o.peak_bytes);
+    peak_share       = std::max(peak_share, o.peak_share);
+    peak_alloc_share = std::max(peak_alloc_share, o.peak_alloc_share);
+    windows += o.windows;
+    releases += o.releases;
+    shrinks += o.shrinks;
+    capped_batches += o.capped_batches;
+  }
+};
+/** This thread's deferred_stats (exported for the unit tests). */
+CUVS_EXPORT auto last_deferred_stats() -> deferred_stats&;
+
+/**
+ * The exact level of a range-search call with file rows, deferred to the end of the call. The call
+ * runs as internal batches of queries (`batch_queries`), whose pairs share rows: decided batch by
+ * batch, a row two batches need is read twice. Instead, each batch appends its exact-level pairs
+ * (their dataset rows, read through the id map, and their queries) and its prepared queries, and
+ * `decide` gathers the distinct rows of all of them once. The queries of the batches are disjoint,
+ * so deciding a batch's pairs later gives the same answer.
+ *
+ * Memory: the prepared queries of a window of consecutive batches (`query_bytes()` each) and the
+ * pending pairs (about 64 bytes each with the gather's sort) are bounded by a quarter of the free
+ * workspace at the start of the call. A batch whose queries would pass it decides the pending pairs
+ * and starts a new window first (`begin_batch`, outside the batch's out-of-memory retry, as any
+ * gather is); a batch whose pairs would pass it decides the pairs before it, and its own pairs
+ * (bounded by its undecided-pair buffers) come on top until the next batch. A deferred call's
+ * internal batches hold at most `max_window_queries()` queries, so one batch's window fits too.
+ * The buffers' capacities obey the same bound: they grow geometrically up to what the budget
+ * leaves next to the other buffers' capacity, the other buffers shrink to their content when the
+ * content alone needs it, and a new window releases the old window's buffers. While a buffer grows,
+ * its old and new allocations coexist for the copy. The window grows inside the batch's retry,
+ * before the batch pushes a pair (`reserve`); the pair buffers grow in `append`, after the batch's
+ * scan, where an allocation failure fails the call (a batch that has pushed pairs is not retried).
+ */
+template <typename T>
+struct deferred_exact {
+  static constexpr uint64_t kBytesPerPair = 64;
+
+  deferred_exact(raft::resources const& res,
+                 const float* call_queries,
+                 uint32_t dim,
+                 uint32_t padded_dim)
+    : dim(dim),
+      pd(padded_dim),
+      queries(call_queries),
+      budget(raft::resource::get_workspace_free_bytes(res) / 4),
+      qs(0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
+      qp(0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
+      rows(
+        0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
+      pair_queries(
+        0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res))
+  {
+  }
+
+  /** Bytes of the window per query: its prepared fp32 query and its parameters. */
+  [[nodiscard]] auto query_bytes() const noexcept -> uint64_t
+  {
+    return uint64_t{pd} * sizeof(float) + sizeof(query_params);
+  }
+  /** The most queries a window holds within the budget (at least 1): the largest batch. */
+  [[nodiscard]] auto max_window_queries() const noexcept -> int64_t
+  {
+    return std::max<int64_t>(1, static_cast<int64_t>(budget / query_bytes()));
+  }
+
+  /**
+   * Before the batch of the call's queries [q0, q0 + b): if the window with them and the pending
+   * pairs would pass a quarter of the free workspace, decide the pending pairs and start a new
+   * window at the batch.
+   */
+  void begin_batch(raft::resources const& res,
+                   const bitplane_index<T, int64_t>& index,
+                   row_file_source& file,
+                   int64_t q0,
+                   int64_t b)
+  {
+    if (wq > 0) {
+      const uint64_t need = static_cast<uint64_t>(q0 + b - w0) * query_bytes() +
+                            static_cast<uint64_t>(m) * kBytesPerPair;
+      if (need > budget) {
+        decide(res, index, file);
+        wq = 0;
+        // the old window's queries are no longer read: release its buffers
+        if (qp.size() > 0) { stats.releases++; }
+        auto stream = raft::resource::get_cuda_stream(res);
+        qs.resize(0, stream);
+        qs.shrink_to_fit(stream);
+        qp.resize(0, stream);
+        qp.shrink_to_fit(stream);
+      }
+    }
+    if (wq == 0) { w0 = q0; }
+  }
+
+  /** Bytes the window's buffers take, per their capacity (as the budget counts them). */
+  [[nodiscard]] auto window_capacity_bytes() const noexcept -> uint64_t
+  {
+    return static_cast<uint64_t>(qp.size()) * query_bytes();
+  }
+  /** Bytes the pair buffers take, per their capacity (as the budget counts them). */
+  [[nodiscard]] auto pairs_capacity_bytes() const noexcept -> uint64_t
+  {
+    return static_cast<uint64_t>(rows.size()) * kBytesPerPair;
+  }
+  /**
+   * Record the share of the budget that the buffers' capacities take, without `own` bytes (the
+   * current batch's own pairs, which may pass the bound, as in note).
+   */
+  void note_capacity(uint64_t own = 0) noexcept
+  {
+    if (budget > 0) {
+      const uint64_t held = window_capacity_bytes() + pairs_capacity_bytes();
+      stats.peak_alloc_share =
+        std::max(stats.peak_alloc_share,
+                 static_cast<double>(held > own ? held - own : uint64_t{0}) / budget);
+    }
+  }
+
+  /** Room in the window for the batch's queries [q0, q0 + b) (before the batch pushes a pair). */
+  void reserve(raft::resources const& res, int64_t q0, int64_t b)
+  {
+    const int64_t need = q0 + b - w0;
+    if (static_cast<int64_t>(qp.size()) >= need) { return; }
+    auto stream = raft::resource::get_cuda_stream(res);
+    auto mr     = raft::resource::get_workspace_resource_ref(res);
+    if (static_cast<uint64_t>(need) * query_bytes() + pairs_capacity_bytes() > budget &&
+        static_cast<int64_t>(rows.size()) > m) {
+      // the pair buffers' spare capacity is in the way: shrink them to the pending pairs
+      rmm::device_uvector<uint64_t> r(m, stream, mr);
+      rmm::device_uvector<uint32_t> q(m, stream, mr);
+      raft::copy(r.data(), rows.data(), m, stream);
+      raft::copy(q.data(), pair_queries.data(), m, stream);
+      rows         = std::move(r);
+      pair_queries = std::move(q);
+      stats.shrinks++;
+    }
+    // grow geometrically, up to what the budget leaves next to the pair buffers (begin_batch keeps
+    // the window's queries and the pending pairs within it), copying the queries so far (the rest
+    // is not written yet)
+    const uint64_t left =
+      budget > pairs_capacity_bytes() ? budget - pairs_capacity_bytes() : uint64_t{0};
+    const int64_t cap = std::max(
+      need,
+      std::min(2 * static_cast<int64_t>(qp.size()), static_cast<int64_t>(left / query_bytes())));
+    rmm::device_uvector<float> s(static_cast<size_t>(cap) * pd, stream, mr);
+    rmm::device_uvector<query_params> p(cap, stream, mr);
+    raft::copy(s.data(), qs.data(), static_cast<size_t>(wq) * pd, stream);
+    raft::copy(p.data(), qp.data(), wq, stream);
+    qs = std::move(s);
+    qp = std::move(p);
+    note_capacity();
+  }
+
+  /**
+   * Append a batch's pairs (the call's queries `q0` + [0, b), in the window) and its prepared
+   * queries. `rows_read` (host, or nullptr) counts the rows the gathers read.
+   */
+  void append(raft::resources const& res,
+              const bitplane_index<T, int64_t>& index,
+              row_file_source& file,
+              key_source pairs,
+              int64_t q0,
+              int64_t b,
+              const exact_args<T>& batch,
+              int64_t* rows_read)
+  {
+    auto stream    = raft::resource::get_cuda_stream(res);
+    const auto off = static_cast<size_t>(q0 - w0);
+    raft::copy(qs.data() + off * pd, batch.qs, static_cast<size_t>(b) * pd, stream);
+    raft::copy(qp.data() + off, batch.qp, b, stream);
+    wq           = q0 + b - w0;
+    reads        = rows_read;
+    ea           = batch;
+    ea.in        = key_source{};
+    ea.queries   = queries + static_cast<size_t>(w0) * dim;
+    ea.qs        = qs.data();
+    ea.qp        = qp.data();
+    ea.accept.q0 = static_cast<uint32_t>(w0);
+    int64_t mb   = 0;
+    raft::copy(&mb, pairs.offsets + pairs.n_queries, 1, stream);
+    raft::resource::sync_stream(res);
+    if (mb == 0) { return; }
+    if (m > 0 &&
+        static_cast<uint64_t>(wq) * query_bytes() + static_cast<uint64_t>(m + mb) * kBytesPerPair >
+          budget) {
+      decide(res, index, file);
+    }
+    if (static_cast<int64_t>(rows.size()) < m + mb) {
+      auto mr = raft::resource::get_workspace_resource_ref(res);
+      if (window_capacity_bytes() + static_cast<uint64_t>(m + mb) * kBytesPerPair > budget &&
+          static_cast<int64_t>(qp.size()) > wq) {
+        // the window's spare capacity is in the way: shrink it to the window's queries
+        rmm::device_uvector<float> s(static_cast<size_t>(wq) * pd, stream, mr);
+        rmm::device_uvector<query_params> p(wq, stream, mr);
+        raft::copy(s.data(), qs.data(), static_cast<size_t>(wq) * pd, stream);
+        raft::copy(p.data(), qp.data(), wq, stream);
+        qs    = std::move(s);
+        qp    = std::move(p);
+        ea.qs = qs.data();
+        ea.qp = qp.data();
+        stats.shrinks++;
+      }
+      // grow geometrically, up to what the budget leaves next to the window, copying only the
+      // pairs so far (the rest of a buffer is not written yet)
+      const uint64_t left =
+        budget > window_capacity_bytes() ? budget - window_capacity_bytes() : uint64_t{0};
+      const auto cap =
+        static_cast<size_t>(std::max(m + mb,
+                                     std::min(2 * static_cast<int64_t>(rows.size()),
+                                              static_cast<int64_t>(left / kBytesPerPair))));
+      rmm::device_uvector<uint64_t> r(cap, stream, mr);
+      rmm::device_uvector<uint32_t> q(cap, stream, mr);
+      raft::copy(r.data(), rows.data(), m, stream);
+      raft::copy(q.data(), pair_queries.data(), m, stream);
+      rows         = std::move(r);
+      pair_queries = std::move(q);
+      note_capacity(static_cast<uint64_t>(mb) *
+                    kBytesPerPair);  // the batch's own pairs come on top
+    }
+    pair_rows_kernel<<<grid_for(mb, 256), 256, 0, stream.get()>>>(pairs,
+                                                                  mb,
+                                                                  index.indices().data_handle(),
+                                                                  rows.data() + m,
+                                                                  pair_queries.data() + m,
+                                                                  static_cast<uint32_t>(off));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    m += mb;
+    note(mb);
+  }
+
+  /**
+   * Record what the window and the pending pairs hold (deferred_stats): with the batch's own `mb`
+   * pairs, and the share of the budget without them.
+   */
+  void note(int64_t mb) noexcept
+  {
+    const uint64_t window = static_cast<uint64_t>(wq) * query_bytes();
+    const uint64_t prior  = static_cast<uint64_t>(m - mb) * kBytesPerPair;
+    stats.peak_bytes = std::max(stats.peak_bytes, window + prior + uint64_t(mb) * kBytesPerPair);
+    if (budget > 0) {
+      stats.peak_share = std::max(stats.peak_share, static_cast<double>(window + prior) / budget);
+    }
+  }
+
+  /** Gather the rows of the appended pairs and decide them. */
+  void decide(raft::resources const& res,
+              const bitplane_index<T, int64_t>& index,
+              row_file_source& file)
+  {
+    if (m == 0) { return; }
+    auto launch_exact = [&]() { launch_exact_kernel(res, ea); };
+    gather_and_decide(
+      res, index, file, rows.data(), pair_queries.data(), m, ea, launch_exact, reads);
+    m = 0;
+    stats.windows++;
+  }
+
+  uint32_t dim;
+  uint32_t pd;
+  const float* queries;           ///< the call's queries
+  uint64_t budget;                ///< a quarter of the free workspace at the start of the call
+  int64_t w0 = 0;                 ///< the window's first query (of the call)
+  int64_t wq = 0;                 ///< the window's queries
+  rmm::device_uvector<float> qs;  ///< the window's prepared queries
+  rmm::device_uvector<query_params> qp;  ///< the window's query parameters
+  rmm::device_uvector<uint64_t> rows;
+  rmm::device_uvector<uint32_t> pair_queries;  ///< in the window
+  int64_t m      = 0;
+  int64_t* reads = nullptr;
+  exact_args<T> ea{};
+  deferred_stats stats{};
+};
+
 template <typename T>
 void search_into_sink(raft::resources const& res,
                       const range_search_params& params,
@@ -632,10 +947,13 @@ void search_into_sink(raft::resources const& res,
                       rd::filter_bitset bitset  = {},
                       const search_trace& trace = {},
                       bool* scanning            = nullptr,
-                      bool prune_best           = true)
+                      bool prune_best           = true,
+                      deferred_exact<T>* defer  = nullptr)
 {
   const int64_t b = queries.extent(0);
   if (b == 0) { return; }
+  // the deferred exact level's window takes the batch's queries before the batch pushes a pair
+  if (defer != nullptr) { defer->reserve(res, out.q0, b); }
   auto stream             = raft::resource::get_cuda_stream(res);
   auto mr                 = raft::resource::get_workspace_resource_ref(res);
   const auto metric       = index.metric();
@@ -884,8 +1202,28 @@ void search_into_sink(raft::resources const& res,
   if (row_file == nullptr) {
     ea.rows = index.rows()->data_handle();
     launch_exact();
+  } else if (defer != nullptr) {
+    defer->append(res, index, *row_file, check.source(), out.q0, b, ea, trace.file_rows);
   } else {
-    gather_and_decide(res, index, *row_file, check.source(), ea, launch_exact, trace.file_rows);
+    int64_t m = 0;
+    raft::copy(&m, check.offsets + check.n, 1, stream);
+    raft::resource::sync_stream(res);
+    if (m > 0) {
+      rmm::device_uvector<uint64_t> rows(m, stream, mr);
+      rmm::device_uvector<uint32_t> pair_queries(m, stream, mr);
+      pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+        check.source(), m, index.indices().data_handle(), rows.data(), pair_queries.data(), 0);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      gather_and_decide(res,
+                        index,
+                        *row_file,
+                        rows.data(),
+                        pair_queries.data(),
+                        m,
+                        ea,
+                        launch_exact,
+                        trace.file_rows);
+    }
   }
 }
 
@@ -1033,8 +1371,21 @@ void range_search(
                static_cast<unsigned long long>(one_query),
                static_cast<unsigned long long>(free_ws));
   int64_t bq = batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget);
+  // with file rows, the exact level is deferred: decided per window of batches (see deferred_exact)
+  std::optional<deferred_exact<T>> defer;
+  if (row_file != nullptr && n_queries > 0) {
+    defer.emplace(res, queries.data_handle(), index.dim(), index.padded_dim());
+  }
+  // a deferred call's batch fits its window's budget (a one-batch window is not split)
+  auto cap_batch = [&](int64_t q) {
+    if (!defer || q <= defer->max_window_queries()) { return q; }
+    defer->stats.capped_batches++;
+    return defer->max_window_queries();
+  };
+  bq = cap_batch(bq);
   for (int64_t q0 = 0; q0 < n_queries;) {
     const int64_t m = std::min(bq, n_queries - q0);
+    if (defer) { defer->begin_batch(res, index, *row_file, q0, m); }
     std::optional<raft::device_vector_view<const float, int64_t>> g;
     if (margins.has_value()) { g = batch_slice(*margins, q0, m); }
     bool scanning = false;
@@ -1052,7 +1403,8 @@ void range_search(
                        bits,
                        {},
                        &scanning,
-                       prune_best);
+                       prune_best,
+                       defer ? &*defer : nullptr);
     } catch (const rmm::out_of_memory&) {
       // the batch's buffers could not be allocated before it pushed a pair (the device has less
       // memory than the workspace limit allows, e.g. it holds a large index): halve their budget,
@@ -1060,10 +1412,15 @@ void range_search(
       if (scanning || (bq == 1 && pq == band_per_query(params, n_queries, 0))) { throw; }
       budget /= 2;
       pq = band_per_query(params, n_queries, budget);
-      bq = batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget);
+      bq = cap_batch(
+        batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget));
       continue;
     }
     q0 += m;
+  }
+  if (defer) {
+    defer->decide(res, index, *row_file);
+    last_deferred_stats().merge(defer->stats);
   }
   rd::finalize_range_output(
     res,

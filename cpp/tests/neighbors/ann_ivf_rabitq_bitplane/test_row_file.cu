@@ -852,6 +852,295 @@ TEST_F(IvfRabitqRowFileIndexTest, RowsOfALargerFile)
 }
 
 /**
+ * A call's internal batches share rows, and the call reads each of them once: in internal batches
+ * of 4 queries it reads as many rows as in one batch, fewer than calls of 4 queries each, and gives
+ * the same answer.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, OneGatherPerCall)
+{
+  for (auto mode : {io_mode::direct, io_mode::buffered}) {
+    index_->update_rows(res_, row_file{file_.path, 8, mode});
+    const auto& reader = index_->row_file_data()->reader;
+    auto run           = [&](int64_t first, int64_t n, int64_t max_batch) {
+      range_search_params sp;
+      sp.exact     = true;
+      sp.max_batch = max_batch;
+      auto csr     = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, n, n_);
+      range_search(
+        res_,
+        sp,
+        *index_,
+        raft::make_device_matrix_view<const float, int64_t>(
+          d_queries_.data_handle() + first * dim_, n, dim_),
+        raft::make_device_vector_view<const float, int64_t>(d_radii_.data_handle() + first, n),
+        std::nullopt,
+        csr);
+      return rt::to_host_csr(res_, csr);
+    };
+    const auto r0  = reader.stats().records;
+    const auto one = run(0, nq_, 0);
+    const auto r1  = reader.stats().records;
+    const auto got = run(0, nq_, 4);
+    const auto r2  = reader.stats().records;
+    rt::expect_identical(got, one);
+    EXPECT_EQ(r2 - r1, r1 - r0) << "a call reads each row once";
+    for (int64_t q = 0; q < nq_; q += 4) {
+      run(q, std::min<int64_t>(4, nq_ - q), 0);
+    }
+    EXPECT_GT(reader.stats().records - r2, r1 - r0) << "the queries must share rows";
+  }
+}
+
+/**
+ * The shape of an IvfRabitqRowFileWindow test: `n` rows of `dim` dimensions in `clusters` clusters
+ * and `n_lists` lists, `nq` queries (row `i % n` moved by 0.01), the workspace of the file-row
+ * call, and the band capacity (0: the default). The tests run at their full shapes and at small
+ * ones (IvfRabitqRowFileWindowSmall: 256 dimensions, at most 4,096 queries, a 4 MiB workspace) that
+ * take the same window, budget, release and shrink paths, and finish under racecheck. The small
+ * shapes set a band capacity: the default's 2^14 pairs per query would leave a 4 MiB workspace
+ * batches of a few queries.
+ */
+struct window_shape {
+  int64_t n;
+  int64_t nq;
+  uint32_t dim;
+  uint32_t n_lists;
+  uint32_t clusters;
+  size_t workspace;
+  int64_t band_capacity;
+};
+
+/** The rows and queries of a window test, on the device, and the queries' distances to the rows. */
+struct window_case {
+  std::vector<float> data;
+  raft::device_matrix<float, int64_t> d_data;
+  raft::device_matrix<float, int64_t> d_queries;
+  std::vector<double> dist;
+
+  window_case(raft::resources const& res, const window_shape& s)
+    : data(test::clustered_data(s.n, s.dim, s.clusters, 5)),
+      d_data(test::to_device(res, data, s.n, s.dim)),
+      d_queries(raft::make_device_matrix<float, int64_t>(res, 0, s.dim))
+  {
+    std::vector<float> queries(s.nq * s.dim);
+    for (int64_t i = 0; i < s.nq; i++) {
+      for (uint32_t j = 0; j < s.dim; j++) {
+        queries[i * s.dim + j] = data[(i % s.n) * s.dim + j] + 0.01f;
+      }
+    }
+    d_queries = test::to_device(res, queries, s.nq, s.dim);
+    dist      = rt::brute_force_distances<float>(res,
+                                            d_data.data_handle(),
+                                            s.n,
+                                            d_queries.data_handle(),
+                                            s.nq,
+                                            s.dim,
+                                            DistanceType::L2Expanded);
+  }
+};
+
+/**
+ * A call of many queries at a large dimension under a small workspace: the deferred exact level's
+ * window of prepared queries (4 x padded_dim + 24 bytes each: 64 MiB at the full shape, 2 MiB at
+ * the small one, 8 and 2 times the budget) and its pending pairs stay within a quarter of the free
+ * workspace (the peak share the call records), so the call succeeds, in several windows, and gives
+ * the answer of device rows.
+ */
+void many_queries_under_a_small_workspace(const window_shape& s)
+{
+  raft::resources res;
+  const window_case c(res, s);
+  auto d_radii =
+    test::to_device(res, rt::kth_radii(c.dist, s.n, s.nq, DistanceType::L2Expanded, 10));
+  bitplane_index_params ip;
+  ip.metric       = DistanceType::L2Expanded;
+  ip.n_lists      = s.n_lists;
+  ip.bits_per_dim = 4;
+  ip.level_bits   = {2, 2};
+  auto index      = build(res, ip, raft::make_const_mdspan(c.d_data.view()));
+  test::temp_file file("ivf_rabitq_window");
+  test::write_bin_file(file.path, c.data.data(), s.n, s.dim, sizeof(float), 8);
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, s.workspace);
+  for (bool exact : {false, true}) {
+    SCOPED_TRACE(exact);
+    range_search_params sp;
+    sp.exact         = exact;
+    sp.band_capacity = s.band_capacity;
+    auto run         = [&](raft::resources const& r) {
+      auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, s.nq, s.n);
+      range_search(r,
+                   sp,
+                   index,
+                   raft::make_const_mdspan(c.d_queries.view()),
+                   raft::make_const_mdspan(d_radii.view()),
+                   std::nullopt,
+                   csr);
+      return rt::to_host_csr(r, csr);
+    };
+    index.update_rows(res, raft::make_const_mdspan(c.d_data.view()));
+    const auto expected = run(res);
+    index.update_rows(res, row_file{file.path, 8, io_mode::direct});
+    detail::bitplane::last_deferred_stats() = {};
+    rt::expect_identical(run(small), expected);
+    // the window and the pending pairs stayed within their budget, in several windows
+    const auto st = detail::bitplane::last_deferred_stats();
+    EXPECT_GT(st.windows, 1);
+    EXPECT_GT(st.peak_bytes, 0u);
+    EXPECT_LE(st.peak_share, 1.0);
+    EXPECT_LE(st.peak_alloc_share, 1.0);
+  }
+}
+
+/**
+ * The deferred buffers' capacities stay within the budget too, on the sequence that would push
+ * them past it: a large first window with few pairs (queries of a small radius, so the window's
+ * buffers grow to many queries), then queries of a large radius (the `large_k`-th neighbor's)
+ * whose many pairs need the pair buffers to grow (the window shrinks to its queries, and a new
+ * window releases the old one's).
+ */
+void capacities_stay_within_the_budget(const window_shape& s, int64_t large_k)
+{
+  raft::resources res;
+  const window_case c(res, s);
+  const int64_t few = s.nq * 3 / 4;
+  auto radii        = rt::kth_radii(c.dist, s.n, s.nq, DistanceType::L2Expanded, 1);
+  const auto large  = rt::kth_radii(c.dist, s.n, s.nq, DistanceType::L2Expanded, large_k);
+  std::copy(large.begin() + few, large.end(), radii.begin() + few);
+  auto d_radii = test::to_device(res, radii);
+  bitplane_index_params ip;
+  ip.metric       = DistanceType::L2Expanded;
+  ip.n_lists      = s.n_lists;
+  ip.bits_per_dim = 4;
+  ip.level_bits   = {2, 2};
+  auto index      = build(res, ip, raft::make_const_mdspan(c.d_data.view()));
+  test::temp_file file("ivf_rabitq_window_capacity");
+  test::write_bin_file(file.path, c.data.data(), s.n, s.dim, sizeof(float), 8);
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, s.workspace);
+  for (bool exact : {false, true}) {
+    SCOPED_TRACE(exact);
+    range_search_params sp;
+    sp.exact         = exact;
+    sp.band_capacity = s.band_capacity;
+    auto run         = [&](raft::resources const& r) {
+      auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, s.nq, s.n);
+      range_search(r,
+                   sp,
+                   index,
+                   raft::make_const_mdspan(c.d_queries.view()),
+                   raft::make_const_mdspan(d_radii.view()),
+                   std::nullopt,
+                   csr);
+      return rt::to_host_csr(r, csr);
+    };
+    index.update_rows(res, raft::make_const_mdspan(c.d_data.view()));
+    const auto expected = run(res);
+    index.update_rows(res, row_file{file.path, 8, io_mode::direct});
+    detail::bitplane::last_deferred_stats() = {};
+    rt::expect_identical(run(small), expected);
+    const auto st = detail::bitplane::last_deferred_stats();
+    // the first windows hold few or no pairs (a window without pairs decides nothing, so the count
+    // is of gathers); the budget, not the count, is the point
+    EXPECT_GE(st.windows, 1);
+    EXPECT_LE(st.peak_share, 1.0);
+    EXPECT_GT(st.peak_alloc_share, 0.0);
+    EXPECT_LE(st.peak_alloc_share, 1.0) << "the buffers' capacities, not only their contents";
+    // the sequence ran the paths that keep the capacities in bounds
+    EXPECT_GT(st.releases, 0);
+    EXPECT_GT(st.shrinks, 0);
+  }
+}
+
+/**
+ * One batch's window within the budget: with small undecided-pair buffers and a large max_batch,
+ * the planner would put many queries in one batch, whose prepared queries alone pass a quarter of
+ * the workspace (twice over at both shapes). The planner's batch is bounded by the band buffers (24
+ * x band_capacity bytes per query) and a window by the prepared queries (4 x padded_dim + 24 bytes
+ * each), both from a quarter of the free workspace, so the cap binds when a prepared query is the
+ * larger: 16,408 > 1,536 bytes at the full shape (4,096 dimensions, band_capacity 64), 1,048 > 384
+ * at the small one (256, 16). A deferred call's batch is capped at what its window may hold, so the
+ * window stays within the budget.
+ */
+void one_batch_within_the_budget(const window_shape& s)
+{
+  raft::resources res;
+  const window_case c(res, s);
+  auto d_radii =
+    test::to_device(res, rt::kth_radii(c.dist, s.n, s.nq, DistanceType::L2Expanded, 5));
+  bitplane_index_params ip;
+  ip.metric       = DistanceType::L2Expanded;
+  ip.n_lists      = s.n_lists;
+  ip.bits_per_dim = 4;
+  ip.level_bits   = {2, 2};
+  auto index      = build(res, ip, raft::make_const_mdspan(c.d_data.view()));
+  test::temp_file file("ivf_rabitq_window_batch");
+  test::write_bin_file(file.path, c.data.data(), s.n, s.dim, sizeof(float), 8);
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, s.workspace);
+  range_search_params sp;
+  sp.band_capacity = s.band_capacity;
+  sp.max_batch     = 4096;
+  auto run         = [&](raft::resources const& r) {
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, s.nq, s.n);
+    range_search(r,
+                 sp,
+                 index,
+                 raft::make_const_mdspan(c.d_queries.view()),
+                 raft::make_const_mdspan(d_radii.view()),
+                 std::nullopt,
+                 csr);
+    return rt::to_host_csr(r, csr);
+  };
+  index.update_rows(res, raft::make_const_mdspan(c.d_data.view()));
+  const auto expected = run(small);
+  index.update_rows(res, row_file{file.path, 8, io_mode::direct});
+  detail::bitplane::last_deferred_stats() = {};
+  rt::expect_identical(run(small), expected);
+  const auto st = detail::bitplane::last_deferred_stats();
+  EXPECT_GT(st.capped_batches, 0) << "the planner's batch was capped at what a window holds";
+  EXPECT_GT(st.windows, 0);
+  EXPECT_LE(st.peak_share, 1.0);
+  EXPECT_LE(st.peak_alloc_share, 1.0);
+}
+
+/** The deferred exact level's window stays within its budget (full shape). */
+TEST(IvfRabitqRowFileWindow, ManyQueriesUnderASmallWorkspace)
+{
+  many_queries_under_a_small_workspace({2000, 16384, 1024, 16, 10, size_t{32} << 20, 0});
+}
+
+/** The deferred buffers' capacities stay within the budget (full shape). */
+TEST(IvfRabitqRowFileWindow, CapacitiesStayWithinTheBudget)
+{
+  capacities_stay_within_the_budget({2000, 16384, 1024, 16, 10, size_t{32} << 20, 0}, 500);
+}
+
+/** A deferred call's batch is capped at what its window may hold (full shape). */
+TEST(IvfRabitqRowFileWindow, OneBatchWithinTheBudget)
+{
+  one_batch_within_the_budget({1000, 2048, 4096, 8, 8, size_t{64} << 20, 64});
+}
+
+/** ManyQueriesUnderASmallWorkspace at the small, racecheck-sized shape. */
+TEST(IvfRabitqRowFileWindowSmall, ManyQueriesUnderASmallWorkspace)
+{
+  many_queries_under_a_small_workspace({1000, 2048, 256, 16, 10, size_t{4} << 20, 256});
+}
+
+/** CapacitiesStayWithinTheBudget at the small, racecheck-sized shape. */
+TEST(IvfRabitqRowFileWindowSmall, CapacitiesStayWithinTheBudget)
+{
+  capacities_stay_within_the_budget({1000, 4096, 256, 16, 10, size_t{4} << 20, 1024}, 250);
+}
+
+/** OneBatchWithinTheBudget at the small, racecheck-sized shape. */
+TEST(IvfRabitqRowFileWindowSmall, OneBatchWithinTheBudget)
+{
+  one_batch_within_the_budget({500, 2048, 256, 8, 8, size_t{4} << 20, 16});
+}
+
+/**
  * The exact level reads the file rows of a batch in chunks bounded by the free workspace: with a
  * small workspace (several chunks per batch) the answer is the same bytes as with a large one.
  */

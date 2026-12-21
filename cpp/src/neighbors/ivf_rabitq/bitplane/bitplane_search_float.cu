@@ -11,6 +11,12 @@ namespace cuvs::neighbors::ivf_rabitq {
 
 // the test hooks and the traced search declared in search.cuh, defined once (in this unit)
 namespace detail::bitplane {
+auto last_deferred_stats() -> deferred_stats&
+{
+  thread_local deferred_stats stats;
+  return stats;
+}
+
 auto trace_range_search(raft::resources const& res,
                         const range_search_params& params,
                         const bitplane_index<float, int64_t>& index,

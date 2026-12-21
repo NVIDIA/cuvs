@@ -669,18 +669,25 @@ struct bitplane_index : cuvs::neighbors::index {
    *
    * With `io_mode::buffered` or `io_mode::direct` the index keeps the descriptor for its lifetime,
    * and a search gathers the rows of its exact-level pairs from the file (sorted, deduplicated,
-   * coalesced into 4 KiB-aligned reads) through pinned staging buffers; it synchronizes its stream
-   * to do so. The index may be searched from several host threads at once (each with its own
+   * coalesced into 4 KiB-aligned reads) through pinned staging buffers, once for the whole call
+   * (its internal batches share rows); it synchronizes its stream to do so. The index may be
+   * searched from several host threads at once (each with its own
    * resources). With `io_mode::pinned` the rows are read into pinned host memory the index owns
    * (`size() * dim() * sizeof(T)` bytes, plus less than 12 KiB), the file is closed, and a search
    * reads them as host rows (`rows()`).
    *
-   * Memory (buffered and direct): a batch's rows are read in chunks of at most 256 MiB of pinned
+   * Memory (buffered and direct): a call's rows are read in chunks of at most 256 MiB of pinned
    * staging, two at a time (one chunk is read while the previous one is copied and compared), plus
-   * 8 bytes per distinct row for the batch's row ids. The pinned buffers come from pinned memory
-   * the row file owns; it keeps up to 1 GiB of released buffers for later searches and frees the
-   * rest. On the device, a batch takes about 32 bytes per exact-level pair and, for the two chunks
-   * in flight, at most a quarter of the free workspace (each chunk at most 256 MiB).
+   * 8 bytes per distinct row for the row ids. The pinned buffers come from pinned memory the row
+   * file owns; it keeps up to 1 GiB of released buffers for later searches and frees the rest. On
+   * the device, the call's exact-level pairs take about 64 bytes each and their queries
+   * `4 * padded_dim() + 24` bytes each, together up to a quarter of the free workspace, their
+   * buffers' capacities too, except that one internal batch's own pairs may pass it (past the
+   * quarter, the pairs so far are decided first, and a row they share with later pairs is read
+   * again). While a buffer grows, its old and new allocations coexist for the copy. The queries'
+   * buffers grow inside the batch's out-of-memory retry; the pairs' buffers grow after the batch's
+   * scan, where an allocation failure fails the call. The two chunks in flight take at most a
+   * quarter of the free workspace (each chunk at most 256 MiB).
    *
    * No `update_rows` overload may run while a search of the index runs (a search keeps the row file
    * it started with, but replacing the index's rows races with the search reading them).
