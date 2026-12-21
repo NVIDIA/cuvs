@@ -259,10 +259,14 @@ cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
   cuvsRangeResult_t result                       = NULL;
   const uint32_t one_device_level                = 1;
   const enum cuvsIvfRabitqBitplanePlacement host = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST;
+  /* the refine level read from the level file in the rows' io mode; with pinned rows, kept in
+     pinned host memory (host_levels 1: a level file is read buffered or direct) */
   struct cuvsIvfRabitqBitplaneLevelFile levels;
-  levels.path                                = level_file;
-  levels.io_mode                             = io_mode;
-  levels.io_threads                          = 0;
+  levels.path = level_file;
+  levels.io_mode =
+    io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED ? CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED : io_mode;
+  levels.io_threads  = 0;
+  levels.host_levels = io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED ? 1 : 0;
   enum cuvsIvfRabitqBitplanePlacement id_map = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE;
 
   if (cuvsResourcesCreate(&res) != CUVS_SUCCESS) { return CUVS_ERROR; }
@@ -295,7 +299,7 @@ cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
   TRY(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
     res, index_file, &one_device_level, &host, level_file != NULL ? &levels : NULL, loaded));
   TRY(cuvsIvfRabitqBitplaneIndexHasRows(loaded, &has_rows[1]));
-  TRY(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded, device_levels, &id_map));
+  TRY(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded, device_levels, NULL, &id_map));
   if (id_map != CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST) { goto cleanup; }
   TRY(
     cuvsIvfRabitqBitplaneUpdateRowsFromFile(res, loaded, row_file, row_offset, io_mode, order, 0));

@@ -320,7 +320,7 @@ TEST_P(IvfRabitqBitplaneIndexTest, LevelsAreQuantizerCodes)
   uint64_t code_bytes = 0, factor_bytes = 0;
   for (uint32_t k = 0; k < nl; k++) {
     EXPECT_EQ(est.levels[k].bits, lb[k]);
-    EXPECT_TRUE(est.levels[k].on_device);
+    EXPECT_EQ(est.levels[k].placement, level_placement::device);
     code_bytes += est.levels[k].code_bytes;
     factor_bytes += est.levels[k].factor_bytes;
     // the arrays of the levels: level 0's codes, the records of the others
@@ -528,8 +528,10 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
       const auto est    = bitplane_memory(p.n_rows, p.dim, ipp, sizeof(float));
       uint64_t est_dev = 0, est_host = 0;
       for (const auto& l : est.levels) {
-        (l.on_device ? est_dev : est_host) += l.code_bytes + l.factor_bytes + l.padding_bytes;
+        (l.placement == level_placement::device ? est_dev : est_host) +=
+          l.code_bytes + l.factor_bytes + l.padding_bytes;
       }
+      EXPECT_EQ(est.file_bytes, 0u);  // as built: the refine levels in pinned host memory
       EXPECT_EQ(est_dev,
                 uint64_t(h.codes().size() + h.factors().size() * sizeof(float) +
                          h.level0_factors_half().size() * sizeof(half)));
@@ -898,12 +900,12 @@ TEST(IvfRabitqBitplaneParams, MemoryEstimateExample)
   ASSERT_EQ(est.levels.size(), 3u);
   EXPECT_EQ(est.levels[0].code_bytes, 96'000'000'000ULL);
   EXPECT_EQ(est.levels[0].factor_bytes, 8'000'000'000ULL);
-  EXPECT_TRUE(est.levels[0].on_device);
+  EXPECT_EQ(est.levels[0].placement, level_placement::device);
   EXPECT_EQ(est.levels[1].code_bytes, 192'000'000'000ULL);
   EXPECT_EQ(est.levels[1].factor_bytes, 16'000'000'000ULL);
-  EXPECT_FALSE(est.levels[1].on_device);
+  EXPECT_EQ(est.levels[1].placement, level_placement::host);
   EXPECT_EQ(est.levels[2].code_bytes, 288'000'000'000ULL);
-  EXPECT_FALSE(est.levels[2].on_device);
+  EXPECT_EQ(est.levels[2].placement, level_placement::host);
   // records of 224 and 320 bytes, 18 and 12 to a 4 KiB block
   EXPECT_EQ(est.levels[0].padding_bytes, 0u);
   EXPECT_EQ(est.levels[1].padding_bytes, 55'555'556ULL * 4096 - 208'000'000'000ULL);

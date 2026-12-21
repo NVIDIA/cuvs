@@ -32,6 +32,11 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE
         CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST
 
+    ctypedef enum cuvsIvfRabitqBitplaneLevelPlacement:
+        CUVS_IVF_RABITQ_BITPLANE_LEVEL_DEVICE
+        CUVS_IVF_RABITQ_BITPLANE_LEVEL_HOST
+        CUVS_IVF_RABITQ_BITPLANE_LEVEL_FILE
+
     ctypedef enum cuvsIvfRabitqBitplaneFactorDtype:
         CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32
         CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16
@@ -138,6 +143,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
     cuvsError_t cuvsIvfRabitqBitplaneIndexGetPlacement(
         cuvsIvfRabitqBitplaneIndex_t index,
         uint32_t* device_levels,
+        uint32_t* host_levels,
         cuvsIvfRabitqBitplanePlacement* id_map)
 
     cuvsError_t cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
@@ -186,6 +192,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         const char* path
         cuvsIvfRabitqBitplaneIoMode io_mode
         uint32_t io_threads
+        uint32_t host_levels
 
     cuvsError_t cuvsIvfRabitqBitplaneUpdateLevels(
         cuvsResources_t res,
@@ -284,9 +291,11 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         uint64_t level_factor_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint64_t level_padding_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint32_t level_record_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
-        bool level_on_device[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
+        cuvsIvfRabitqBitplaneLevelPlacement level_placement[
+            CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint64_t device_bytes
         uint64_t host_bytes
+        uint64_t file_bytes
         uint64_t row_bytes
         bool has_search
         cuvsIvfRabitqBitplaneSearchWorkspace search
@@ -296,6 +305,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         int64_t n_rows,
         int64_t dim,
         size_t row_size,
+        const uint32_t* host_levels,
         cuvsIvfRabitqBitplaneRangeSearchParams_t search_params,
         int64_t n_queries,
         cuvsIvfRabitqBitplaneMemory* memory)

@@ -133,7 +133,7 @@ struct bitplane_index<T, IdxT>::pinned_arrays {
   }
   /**
    * `n` bytes of pinned host memory from a 4 KiB boundary (for `O_DIRECT` reads into it), none for
-   * 0; less than 4 KiB more is allocated.
+   * 0; 4 KiB more is allocated (and counted by `bytes()`) for the alignment.
    */
   auto allocate_page_aligned(int64_t n, const char* what) -> uint8_t*
   {
@@ -212,7 +212,7 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
                                         uint32_t device_levels,
                                         memory_placement id_map,
                                         record_layout refine_records,
-                                        bool host_levels)
+                                        bool allocate_host_levels)
   : metric_(metric),
     n_rows_(checked_rows(n_rows)),
     dim_(dim),
@@ -260,12 +260,13 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
     res, levels_bytes(n_rows, padded_dim_, level_bits, refine_records_, 0, device_levels_));
   factors_ = raft::make_device_vector<float, int64_t>(
     res, f0_dtype_ == factor_dtype::float32 ? n_rows * 4 : 0);
-  if ((device_levels_ < nl && host_levels) || id_map == memory_placement::host) {
+  if ((device_levels_ < nl && allocate_host_levels) || id_map == memory_placement::host) {
     pinned_ = std::make_shared<pinned_arrays>();
-    if (device_levels_ < nl && host_levels) {
+    if (device_levels_ < nl && allocate_host_levels) {
       pinned_->codes = pinned_->allocate_page_aligned(
         levels_bytes(n_rows, padded_dim_, level_bits, refine_records_, device_levels_, nl),
         "the host code levels");
+      host_levels_ = nl - device_levels_;
     }
     if (id_map == memory_placement::host) {
       pinned_->ids = pinned_->template allocate<IdxT>(n_rows, "the id map");
@@ -281,12 +282,15 @@ void bitplane_index<T, IdxT>::set_pointers()
   level_ptr_.assign(nl, nullptr);
   uint8_t* hc = device_pointer(pinned_ ? pinned_->codes : nullptr);
   // device: the records of levels 1 .. device_levels - 1 (whole 4 KiB blocks each), then level 0;
-  // host: the records of the other levels
-  int64_t off = 0;
+  // host: the records of the next host_levels levels; the levels after them (on a level file, or
+  // not attached) have no array
+  const uint32_t host_end = device_levels_ + host_levels_;
+  int64_t off             = 0;
   for (uint32_t k = 1; k < nl; k++) {
     if (k == device_levels_) { off = 0; }
-    // host levels read from a level file (io_mode buffered or direct) have no array
-    level_ptr_[k] = k < device_levels_ ? codes_.data_handle() + off : (hc ? hc + off : nullptr);
+    level_ptr_[k] = k < device_levels_ ? codes_.data_handle() + off
+                    : k < host_end     ? (hc ? hc + off : nullptr)
+                                       : nullptr;
     off += level_array_bytes(n_rows_, padded_dim_, level_bits_, refine_records_, k);
   }
   level_ptr_[0] =
@@ -539,69 +543,84 @@ template <typename T, typename IdxT>
 void bitplane_index<T, IdxT>::update_levels(raft::resources const& res, const level_file& file)
 {
   namespace bp = detail::bitplane;
-  RAFT_EXPECTS(file.io_mode == io_mode::pinned || file.io_mode == io_mode::buffered ||
-                 file.io_mode == io_mode::direct,
-               "ivf_rabitq bit-plane index: invalid level file io_mode");
+  RAFT_EXPECTS(file.io_mode == io_mode::buffered || file.io_mode == io_mode::direct,
+               "ivf_rabitq bit-plane index: a level file is read with io_mode::buffered or "
+               "io_mode::direct (host_levels keeps refine levels in pinned host memory)");
   const uint32_t nl = n_levels();
   RAFT_EXPECTS(device_levels_ < nl,
                "ivf_rabitq bit-plane index: every level of this index is in device memory");
+  RAFT_EXPECTS(file.host_levels <= nl - device_levels_,
+               "ivf_rabitq bit-plane index: host_levels (%u) is more than the %u refine levels "
+               "after device_levels",
+               file.host_levels,
+               nl - device_levels_);
   const auto h = bp::read_level_file_header(file.path);
   bp::check_level_file_header(res, *this, h, file.path);
-  const uint64_t end = h.level_offset[nl - 1] + h.level_bytes[nl - 1];
-  // opens the file and checks its size
-  // pinned reads the levels once with O_DIRECT (as a row file), so they do not fill the page cache
-  auto source = std::make_shared<bp::level_file_source>(file.path,
-                                                        end / bp::kRecordBlockBytes,
-                                                        file.io_mode != io_mode::buffered,
-                                                        file.io_threads,
-                                                        h,
-                                                        device_levels_);
+  const uint64_t end      = h.level_offset[nl - 1] + h.level_bytes[nl - 1];
+  const uint64_t n_blocks = end / bp::kRecordBlockBytes;
+  const uint32_t first    = device_levels_ + file.host_levels;  // the first level on the file
   std::vector<uint32_t> strides(nl, 0);
   for (uint32_t k = 1; k < nl; k++) {
     strides[k] = level_record_bytes(k);
   }
-  bp::check_level_file_records(*source, strides, file.path);
-  if (file.io_mode != io_mode::pinned) {
-    // the levels stay on file: free their pinned memory
-    if (pinned_ && pinned_->codes != nullptr) {
-      pinned_->free(pinned_->codes);
-      pinned_->codes = nullptr;
-    }
-    level_file_ = std::move(source);
-    set_pointers();
-    return;
+  // Before the index changes: the sampled records of every level past device_levels (those to be
+  // pinned too), through a reader with O_DIRECT where the file system supports it, which also
+  // reads the host levels (so they do not fill the page cache); and the source of the levels that
+  // stay on the file, by io_mode (opens the file and checks its size).
+  bp::level_file_source attach(file.path, n_blocks, true, file.io_threads, h, device_levels_);
+  bp::check_level_file_records(attach, strides, file.path, device_levels_);
+  // the host levels: contiguous in the file and in the index's host array, both from a 4 KiB
+  // boundary, in whole 4 KiB blocks: one extent of the file, of exactly their arrays' size
+  const int64_t bytes =
+    levels_bytes(n_rows_, padded_dim_, level_bits_, refine_records_, device_levels_, first);
+  const uint64_t from = h.level_offset[device_levels_];
+  const uint64_t to   = first < nl ? h.level_offset[first] : end;
+  RAFT_EXPECTS(static_cast<uint64_t>(bytes) == to - from,
+               "ivf_rabitq bit-plane index: %s does not lay out the levels of this index",
+               file.path.c_str());
+  std::shared_ptr<bp::level_file_source> source;
+  if (first < nl) {
+    source = std::make_shared<bp::level_file_source>(
+      file.path, n_blocks, file.io_mode == io_mode::direct, file.io_threads, h, first);
   }
-  // pinned: read the host levels (contiguous in the file, and in the index's host array, both from
-  // a 4 KiB boundary, in whole 4 KiB blocks) straight into the index's pinned host memory, in one
-  // extent that the reader splits across its team
-  const uint64_t first = h.level_offset[device_levels_];
-  const uint64_t bytes = end - first;
-  if (!pinned_) { pinned_ = std::make_shared<pinned_arrays>(); }
-  if (pinned_->codes == nullptr) {
-    pinned_->codes =
-      pinned_->allocate_page_aligned(static_cast<int64_t>(bytes), "the host code levels");
-  }
+  // Drop the levels held past device_levels (an attached source and the pinned levels) before
+  // anything is allocated or read, so that a failed allocation or read leaves neither a stale
+  // source nor a partial array; the pinned peak is the larger of the old and the new levels.
   level_file_.reset();
-  set_pointers();
-  cuvs::util::file_record_reader::plan p;
-  p.extents.push_back(cuvs::util::file_record_reader::extent{first, bytes, 0});
-  p.staging_bytes = bytes;
-  try {
-    if (bp::level_read_test_failures().load() > 0) {
-      bp::level_read_test_failures()--;
-      p.extents[0].bytes = bytes / 2 / bp::kRecordBlockBytes * bp::kRecordBlockBytes;
-      p.staging_bytes    = p.extents[0].bytes;
-      source->blocks->reader.read(p, pinned_->codes);
-      RAFT_FAIL("ivf_rabitq bit-plane index: injected level file read failure (test hook)");
-    }
-    source->blocks->reader.read(p, pinned_->codes);
-  } catch (...) {
-    // the levels are partly read: drop them, so that a search fails until a later attach
+  if (pinned_ && pinned_->codes != nullptr) {
     pinned_->free(pinned_->codes);
     pinned_->codes = nullptr;
-    set_pointers();
-    throw;
   }
+  host_levels_ = 0;
+  set_pointers();
+  if (file.host_levels > 0) {
+    // the host levels' extent, which the reader splits across its team, into an array of exactly
+    // their size (a failed allocation leaves the levels dropped, as a failed read does)
+    if (!pinned_) { pinned_ = std::make_shared<pinned_arrays>(); }
+    uint8_t* codes = pinned_->allocate_page_aligned(bytes, "the host code levels");
+    cuvs::util::file_record_reader::plan p;
+    p.extents.push_back(
+      cuvs::util::file_record_reader::extent{from, static_cast<uint64_t>(bytes), 0});
+    p.staging_bytes = static_cast<uint64_t>(bytes);
+    try {
+      if (bp::level_read_test_failures().load() > 0) {
+        bp::level_read_test_failures()--;
+        p.extents[0].bytes = p.extents[0].bytes / 2 / bp::kRecordBlockBytes * bp::kRecordBlockBytes;
+        p.staging_bytes    = p.extents[0].bytes;
+        attach.blocks->reader.read(p, codes);
+        RAFT_FAIL("ivf_rabitq bit-plane index: injected level file read failure (test hook)");
+      }
+      attach.blocks->reader.read(p, codes);
+    } catch (...) {
+      // the levels are partly read: they stay dropped, so that a search fails until a later attach
+      pinned_->free(codes);
+      throw;
+    }
+    pinned_->codes = codes;
+  }
+  level_file_  = std::move(source);
+  host_levels_ = file.host_levels;
+  set_pointers();
 }
 
 namespace detail::bitplane {

@@ -62,7 +62,8 @@ static_assert(sizeof(level_file_header) <= kLevelFileHeaderBytes);
 /**
  * A level file attached to an index: the file as 4 KiB blocks (record b = bytes
  * [4096 b, 4096 b + 4096)), read through a row-file source (one descriptor, a pinned staging pool),
- * and its header. The index reads levels [first_level, n_levels) from it.
+ * and its header. The index reads levels [first_level, n_levels) from it (the levels before
+ * first_level, from device_levels on, are its host_levels, in pinned host memory).
  */
 struct level_file_source {
   level_file_source(const std::string& path,
@@ -89,6 +90,8 @@ struct level_file_source {
    */
   std::atomic<uint64_t> split_levels{0};
   std::atomic<uint64_t> query_ranges{0};
+  /** Records of each level read through this source (for tests and diagnostics). */
+  std::atomic<uint64_t> records_read[kMaxLevels]{};
   /**
    * The most bytes a refine level's gather may take, on top of the quarter of the free workspace (a
    * test hook, as row_file_source's chunk_bytes_limit: smaller values give more query ranges).
@@ -97,8 +100,8 @@ struct level_file_source {
 };
 
 /**
- * Test hook: while positive, an io_mode::pinned attach reads the first half of the levels, then
- * fails as a read error would (and decrements it). Defined in bitplane_index.cu, exported for the
+ * Test hook: while positive, an attach with host_levels reads the first half of them, then fails
+ * as a read error would (and decrements it). Defined in bitplane_index.cu, exported for the
  * unit tests.
  */
 CUVS_EXPORT auto level_read_test_failures() noexcept -> std::atomic<int>&;
@@ -248,6 +251,7 @@ void read_level_chunks(
 {
   const uint32_t per_block   = records_per_block(stride);
   const uint64_t first_block = src.header.level_offset[k] / kRecordBlockBytes;
+  src.records_read[k].fetch_add(static_cast<uint64_t>(U), std::memory_order_relaxed);
   const int64_t max_blocks =
     static_cast<int64_t>(level_file_source::kChunkBytes / kRecordBlockBytes);
   auto& reader = src.blocks->reader;
@@ -323,18 +327,19 @@ inline void read_level_records_to_device(raft::resources const& res,
 
 /**
  * Check the sampled records of levels [first, n_levels) of a level file against its header's
- * hashes.
+ * hashes (an attach checks every level past device_levels: those it pins too).
  */
 inline void check_level_file_records(level_file_source& src,
                                      const std::vector<uint32_t>& strides,
-                                     const std::string& path)
+                                     const std::string& path,
+                                     uint32_t first)
 {
   const auto& h = src.header;
   std::vector<int64_t> pos(h.sample_positions, h.sample_positions + h.n_samples);
   std::vector<int64_t> upos(pos);
   std::sort(upos.begin(), upos.end());
   upos.erase(std::unique(upos.begin(), upos.end()), upos.end());
-  for (uint32_t k = src.first_level; k < h.n_levels; k++) {
+  for (uint32_t k = first; k < h.n_levels; k++) {
     std::vector<uint8_t> rec(upos.size() * strides[k]);
     read_level_records(
       src, k, strides[k], upos.data(), static_cast<int64_t>(upos.size()), rec.data());

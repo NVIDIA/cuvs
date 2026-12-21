@@ -689,7 +689,12 @@ def test_memory_estimate():
     n, dim = 10**6, 96
     est = ivf_rabitq.memory_estimate(p, n, dim)
     assert [lv["bits"] for lv in est["levels"]] == [2, 2, 2]
-    assert [lv["on_device"] for lv in est["levels"]] == [True, False, False]
+    assert [lv["placement"] for lv in est["levels"]] == [
+        "device",
+        "host",
+        "host",
+    ]
+    assert est["file_bytes"] == 0
     assert all(lv["code_bytes"] == n * 128 * 2 // 8 for lv in est["levels"])
     assert [lv["factor_bytes"] for lv in est["levels"]] == [
         8 * n,
@@ -1036,8 +1041,28 @@ def test_level_files():
             assert_same(w, ivf_rabitq.range_search(sp, idx, q_dev, radius))
 
     assert ivf_rabitq.LevelFile("x").io_mode == "buffered"
+    assert ivf_rabitq.LevelFile("x").host_levels == 0
+    # pinned levels are given by host_levels, not by an io mode
+    for bad in ("mapped", "pinned"):
+        with pytest.raises(ValueError):
+            ivf_rabitq.LevelFile("x", io_mode=bad)
     with pytest.raises(ValueError):
-        ivf_rabitq.LevelFile("x", io_mode="mapped")
+        ivf_rabitq.LevelFile("x", host_levels=-1)
+    # level 1 in pinned host memory, level 2 on the file
+    split = ivf_rabitq.memory_estimate(
+        params, n_rows, n_cols, dtype=np.float32, host_levels=1
+    )
+    assert [lv["placement"] for lv in split["levels"]] == [
+        "device",
+        "host",
+        "file",
+    ]
+    level1 = split["host_bytes"]
+    assert split["file_bytes"] == host_levels - level1
+    with pytest.raises(CuvsException):
+        ivf_rabitq.memory_estimate(
+            params, n_rows, n_cols, dtype=np.float32, host_levels=3
+        )
     with tempfile.TemporaryDirectory() as tmp:
         index_path = os.path.join(tmp, "index.bin")
         level_path = os.path.join(tmp, "levels.bin")
@@ -1045,33 +1070,58 @@ def test_level_files():
         ivf_rabitq.save_bitplane(index_path, index)
         saved = pathlib.Path(index_path).read_bytes()
 
-        # loaded with the level file, every io mode
-        for io_mode in ("pinned", "buffered", "direct"):
-            lf = ivf_rabitq.LevelFile(level_path, io_mode=io_mode)
+        # loaded with the level file, every placement: both refine levels on
+        # the file (buffered, direct), level 1 pinned, both pinned
+        for io_mode, host in (
+            ("buffered", 0),
+            ("direct", 0),
+            ("buffered", 1),
+            ("buffered", 2),
+        ):
+            lf = ivf_rabitq.LevelFile(
+                level_path, io_mode=io_mode, host_levels=host
+            )
             assert repr(io_mode) in repr(lf)
+            assert f"host_levels={host}" in repr(lf)
             loaded = ivf_rabitq.load_bitplane(index_path, levels=lf)
-            if io_mode == "pinned":
-                assert host_levels <= loaded.pinned_bytes <= host_levels + 4096
+            assert loaded.host_levels == host
+            pinned = (0, level1, host_levels)[host]
+            if pinned:
+                assert pinned <= loaded.pinned_bytes <= pinned + 4096
             else:
                 assert loaded.pinned_bytes == 0  # the levels stay on the file
             ivf_rabitq.update_rows(loaded, d_rows)
             expect_same_answers(loaded)
-            if io_mode != "pinned":
+            if host < 2:
                 # levels on the file cannot be saved: refused before writing
                 with pytest.raises(CuvsException):
                     ivf_rabitq.save_bitplane(index_path, loaded)
                 assert pathlib.Path(index_path).read_bytes() == saved
 
-        # attached to the built index: its pinned levels are freed, then read
-        # back
+        # attached to the built index: its pinned levels are freed, then
+        # read back, level 1 and then both
+        assert index.host_levels == 2
         ivf_rabitq.update_levels(index, ivf_rabitq.LevelFile(level_path))
         assert index.pinned_bytes == 0
+        assert index.host_levels == 0
         expect_same_answers(index)
         ivf_rabitq.update_levels(
-            index, ivf_rabitq.LevelFile(level_path, io_mode="pinned")
+            index, ivf_rabitq.LevelFile(level_path, host_levels=1)
+        )
+        assert level1 <= index.pinned_bytes <= level1 + 4096
+        assert index.host_levels == 1
+        expect_same_answers(index)
+        ivf_rabitq.update_levels(
+            index, ivf_rabitq.LevelFile(level_path, host_levels=2)
         )
         assert index.pinned_bytes >= host_levels
+        assert index.host_levels == 2
         expect_same_answers(index)
+        # more host_levels than refine levels
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_levels(
+                index, ivf_rabitq.LevelFile(level_path, host_levels=3)
+            )
 
         # another index's level file; nothing to serve (every level on the
         # device); not a LevelFile

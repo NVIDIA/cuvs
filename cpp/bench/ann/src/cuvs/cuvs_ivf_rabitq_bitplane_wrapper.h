@@ -154,6 +154,7 @@ void log_bitplane_memory(const std::string& what,
   const auto e = cuvs::neighbors::ivf_rabitq::bitplane_memory(n_rows, dim, params, sizeof(T));
   std::string levels;
   for (const auto& l : e.levels) {
+    const bool on_device = l.placement == cuvs::neighbors::ivf_rabitq::level_placement::device;
     char buf[64];
     snprintf(buf,
              sizeof(buf),
@@ -161,7 +162,7 @@ void log_bitplane_memory(const std::string& what,
              l.bits,
              l.code_bytes / 1e9,
              l.factor_bytes / 1e9,
-             l.on_device ? "device" : "host");
+             on_device ? "device" : "host");
     levels += buf;
   }
   log_info(
@@ -595,10 +596,13 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_levels()
   if (attached_levels_mode_ == mode && attached_levels_threads_ == search_param_.io_threads) {
     return;
   }
+  // `pinned` keeps every refine level past device_levels in pinned host memory (host_levels)
+  const bool pin = mode == io_mode::pinned;
   cuvs::neighbors::ivf_rabitq::level_file file;
-  file.path       = bitplane_file_path(index_params_.level_file_path);
-  file.io_mode    = mode;
-  file.io_threads = search_param_.io_threads;
+  file.path        = bitplane_file_path(index_params_.level_file_path);
+  file.io_mode     = pin ? io_mode::buffered : mode;
+  file.io_threads  = search_param_.io_threads;
+  file.host_levels = pin ? index_->n_levels() - index_->device_levels() : 0;
   index_->update_levels(handle_, file);
   raft::resource::sync_stream(handle_);
   attached_levels_mode_    = mode;

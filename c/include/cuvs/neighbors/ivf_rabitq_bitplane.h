@@ -62,6 +62,16 @@ enum cuvsIvfRabitqBitplanePlacement {
   CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST = 1,
 };
 
+/** @brief Where a code level is while searching (see cuvsIvfRabitqBitplaneMemory). */
+enum cuvsIvfRabitqBitplaneLevelPlacement {
+  /** Device memory. */
+  CUVS_IVF_RABITQ_BITPLANE_LEVEL_DEVICE = 0,
+  /** Pinned host memory, read by the kernels through unified addressing. */
+  CUVS_IVF_RABITQ_BITPLANE_LEVEL_HOST = 1,
+  /** A level file, read while searching (see cuvsIvfRabitqBitplaneLevelFile). */
+  CUVS_IVF_RABITQ_BITPLANE_LEVEL_FILE = 2,
+};
+
 /** @brief Storage type of the level-0 correction factors. */
 enum cuvsIvfRabitqBitplaneFactorDtype {
   /** 16 bytes per row. */
@@ -424,14 +434,17 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneIndexGetLevelBits(cuvsIvfRabitqBitp
  * @brief The memory placement of a built index; any output may be NULL
  *
  * @param[in] index the index
- * @param[out] device_levels the number of leading levels in device memory (the others are in
- *             pinned host memory)
+ * @param[out] device_levels the number of leading levels in device memory
+ * @param[out] host_levels the number of refine levels after them in pinned host memory (all of
+ *             them as built or loaded without a level file; the others are read from the attached
+ *             level file; 0 before an index loaded without them is attached)
  * @param[out] id_map placement of the position -> dataset index map
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t
 cuvsIvfRabitqBitplaneIndexGetPlacement(cuvsIvfRabitqBitplaneIndex_t index,
                                        uint32_t* device_levels,
+                                       uint32_t* host_levels,
                                        enum cuvsIvfRabitqBitplanePlacement* id_map);
 
 /**
@@ -550,8 +563,9 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(cuvsResources_t res,
 
 /**
  * @brief How a search reads data that is not in device memory: the exact level's rows attached
- * from a file (see cuvsIvfRabitqBitplaneUpdateRowsFromFile) and the refine levels attached from a
- * level file (see cuvsIvfRabitqBitplaneUpdateLevels).
+ * from a file (see cuvsIvfRabitqBitplaneUpdateRowsFromFile) and the refine levels read from a level
+ * file (see cuvsIvfRabitqBitplaneUpdateLevels: BUFFERED or DIRECT; its `host_levels` are read into
+ * pinned host memory as PINNED reads a row file).
  *
  * The modes trade RAM for latency and its predictability. PINNED holds the whole data in pinned
  * RAM, and a search takes as long cold as warm. BUFFERED holds what the page cache keeps
@@ -714,13 +728,18 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneRowPositions(cuvsResources_t res,
  * order). No record straddles a block, so a refine level reads one 4 KiB page for each record it
  * needs.
  *
- * A level file is a capacity option, not a speed option: use it when the refine levels do not fit
- * in host RAM. Refine-level reads are not pruned, so a search reads far more from the drive. On
- * Deep-100M {2,2,2} (batches of 128 queries, rows read with CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT in
- * the index's order) a level file read with CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT ran at 0.26-0.28x
- * the speed of pinned levels uncapped and 0.06x for best-k 100, limited by the drive's reads per
- * second and bandwidth; read with CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED from a warm page cache it
- * ran at 0.67-0.86x. It frees the pinned host memory of the levels (12.8 GB there).
+ * The levels are placed in level order: levels [0, device_levels) in device memory, the next
+ * `host_levels` in pinned host memory (read from the file when it is attached), and the rest read
+ * from the file while searching. A level file is a capacity option, not a speed option: use it
+ * when the refine levels do not fit in host RAM. Refine-level reads are not pruned, so a search
+ * reads far more from the drive. On Deep-100M {2,2,2} (batches of 128 queries, rows read with
+ * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT in the index's order) a level file read with
+ * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT ran at 0.26-0.28x the speed of pinned levels uncapped and
+ * 0.06x for best-k 100, limited by the drive's reads per second and bandwidth; read with
+ * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED from a warm page cache it ran at 0.67-0.86x. It frees the
+ * pinned host memory of the levels it serves (12.8 GB there). `host_levels` makes it a middle
+ * tier: the leading refine levels stay in pinned host memory and only the later ones, which see
+ * fewer pairs, are read from the drive.
  *
  * Building and loading: the build keeps every level in memory, the levels past `device_levels` in
  * pinned host memory (cuvsIvfRabitqBitplaneEstimateMemory estimates them: at a billion rows of 96
@@ -728,47 +747,63 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneRowPositions(cuvsResources_t res,
  * GB packed), so the build host must be able to pin them. Write the level file there
  * (cuvsIvfRabitqBitplaneWriteLevelFile) and the index (cuvsIvfRabitqBitplaneSerialize); a search
  * host that cannot pin the levels loads the index with
- * cuvsIvfRabitqBitplaneDeserializeWithPlacement and the level file, which never allocates them.
+ * cuvsIvfRabitqBitplaneDeserializeWithPlacement and the level file, which allocates only its
+ * `host_levels`.
  */
 struct cuvsIvfRabitqBitplaneLevelFile {
   /** The file; opened when attached, and never written into a serialized index. */
   const char* path;
   /**
-   * How the levels are read (see cuvsIvfRabitqBitplaneIoMode): CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED
-   * is the default of the C++ `level_file`; with it every reader thread reads through a descriptor
-   * of its own on the file.
+   * How the levels on the file are read while searching (see cuvsIvfRabitqBitplaneIoMode):
+   * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED (the default of the C++ `level_file`; with it every reader
+   * thread reads through a descriptor of its own on the file) or
+   * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT. The levels kept in pinned host memory are given by
+   * `host_levels`.
    */
   enum cuvsIvfRabitqBitplaneIoMode io_mode;
   /**
    * The most threads that read the records of one refine level of a search, each with one read in
    * flight: the searching thread and io_threads - 1 threads of the file's reader, kept with the
-   * file and shared by concurrent searches; 0 picks four times the hardware threads, between 16
-   * and 64.
+   * file and shared by concurrent searches (and the threads that read the `host_levels` when the
+   * file is attached); 0 picks four times the hardware threads, between 16 and 64.
    */
   uint32_t io_threads;
+  /**
+   * The number of refine levels after `device_levels` kept in pinned host memory, in
+   * [0, n_levels - device_levels]: they are read from the file into it when it is attached (once,
+   * in one pass with O_DIRECT where the file system supports it, so that they do not fill the page
+   * cache), and the levels after them are read from the file while searching, by `io_mode`. 0 reads
+   * every refine level from the file while searching; n_levels - device_levels keeps every refine
+   * level in pinned host memory, and the file is closed once they are read.
+   */
+  uint32_t host_levels;
 };
 
 /**
- * @brief Read the refine levels beyond `device_levels` from a level file.
+ * @brief Attach the refine levels beyond `device_levels` from a level file: its `host_levels` into
+ * pinned host memory, the levels after them read from the file.
  *
- * The file is opened read-only and checked: its header must describe this index (its shape, level
- * schedule and record layout, and the level-0 codes of sampled positions, which tell the build
- * apart), and sampled records of every level it serves must match the header's hashes.
+ * The file is opened read-only and checked before the index changes: its header must describe this
+ * index (its shape, level schedule and record layout, and the level-0 codes of sampled positions,
+ * which tell the build apart), and sampled records of every level past `device_levels` must match
+ * the header's hashes. `io_mode` must be CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED or
+ * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, and `host_levels` at most n_levels - device_levels.
  *
- * With CUVS_IVF_RABITQ_BITPLANE_IO_PINNED the levels are read into the index's pinned host memory,
- * as a deserialized index keeps them: in one pass with O_DIRECT where the file system supports it,
- * straight into that memory (allocated first if the index has none; if the read fails the levels
- * are dropped, and a search fails until a later attach). With
- * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT the index frees that
- * pinned memory and keeps its descriptors (with CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED one per reader
- * thread, see cuvsIvfRabitqBitplaneIoMode): before each refine level that reads a level from the
- * file, a search gathers the records of the level's undecided pairs (their distinct positions, as
- * 4 KiB pages, sorted and coalesced) through pinned staging into device memory, and synchronizes
- * its stream to do so. Every mode gives the same answers. Levels in device memory stay there.
+ * The index then drops the levels it held past `device_levels` (its pinned levels and an attached
+ * level file), allocates pinned host memory for exactly the `host_levels` levels and reads them
+ * into it, in one pass with O_DIRECT where the file system supports it (where it does not, the read
+ * goes through the page cache, which counts against a memory cgroup's limit while it runs). If the
+ * allocation or the read fails the levels are dropped, and a search fails until a later attach. The
+ * peak of pinned memory is the larger of the old and the new levels, not their sum. The levels
+ * after the `host_levels` stay on the file, and the index keeps its descriptors (with
+ * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED one per reader thread, see cuvsIvfRabitqBitplaneIoMode):
+ * before each refine level that reads a level from the file, a search gathers the records of the
+ * level's undecided pairs (their distinct positions, as 4 KiB pages, sorted and coalesced) through
+ * pinned staging into device memory, and synchronizes its stream to do so. Every placement gives
+ * the same answers. Levels in device memory stay there.
  *
- * Must not run while a search of the index runs: synchronize the streams of its searches first
- * (with CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT the pinned
- * levels are freed at once).
+ * Must not run while a search of the index runs: synchronize the streams of its searches first (the
+ * pinned levels are freed at once).
  *
  * @param[in] res cuvsResources_t opaque C handle
  * @param[inout] index the index
@@ -800,9 +835,9 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneWriteLevelFile(cuvsResources_t res,
 /**
  * @brief The pinned host memory an index holds
  *
- * The levels past `device_levels` (unless read from a level file), a host id map, the rows of a
- * row file attached with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED. The staging pools of row and level
- * files are not included.
+ * The `host_levels` refine levels after `device_levels` (and 4 KiB for their alignment), a host id
+ * map, the rows of a row file attached with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED. The staging pools
+ * of row and level files are not included.
  *
  * @param[in] index the index
  * @param[out] pinned_bytes bytes of pinned host memory
@@ -975,10 +1010,9 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneIsCalibrationOf(cuvsResources_t res
  * @brief Save the index to a file. The attached rows (or row file) are not written.
  *
  * An index whose refine levels past `device_levels` are not in memory is refused before anything
- * is written: levels read from a level file (cuvsIvfRabitqBitplaneUpdateLevels with
- * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT) or dropped by a
- * failed CUVS_IVF_RABITQ_BITPLANE_IO_PINNED attach. Attach the level file with
- * CUVS_IVF_RABITQ_BITPLANE_IO_PINNED first.
+ * is written: levels read from a level file (cuvsIvfRabitqBitplaneUpdateLevels with fewer
+ * `host_levels` than the refine levels past `device_levels`) or dropped by a failed attach. Attach
+ * the level file with `host_levels` = n_levels - device_levels first.
  *
  * @param[in] res cuvsResources_t opaque C handle
  * @param[in] filename the file name for saving the index
@@ -1011,15 +1045,16 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneDeserialize(cuvsResources_t res,
  * With `levels`, the refine levels past `device_levels` come from that level file (see
  * cuvsIvfRabitqBitplaneLevelFile) instead of the index file: their arrays in the index file are
  * skipped, the index allocates no memory for them, and the level file is then attached and checked
- * as cuvsIvfRabitqBitplaneUpdateLevels does (with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED the levels
- * are read from the level file into pinned host memory). A host that cannot pin the refine levels
- * loads an index this way (cuvsIvfRabitqBitplaneIndexGetPinnedBytes then counts none of them).
+ * as cuvsIvfRabitqBitplaneUpdateLevels does (its `host_levels` are read from the level file into
+ * pinned host memory, at most n_levels - device_levels with the `device_levels` used here). A host
+ * that cannot pin the refine levels loads an index this way
+ * (cuvsIvfRabitqBitplaneIndexGetPinnedBytes then counts only the `host_levels`).
  *
  * @param[in] res cuvsResources_t opaque C handle
  * @param[in] filename the name of the file that stores the index
  * @param[in] device_levels optional (NULL: as serialized): the number of leading code levels to
- *            keep in device memory, the others in pinned host memory or on `levels` (0: every
- *            level on device)
+ *            keep in device memory, the others in pinned host memory or as `levels` places them
+ *            (0: every level on device)
  * @param[in] id_map optional (NULL: as serialized): placement of the id map
  * @param[in] levels optional (NULL: none): the level file of the index's refine levels past
  *            `device_levels` (there must be at least one)
@@ -1100,18 +1135,23 @@ struct cuvsIvfRabitqBitplaneMemory {
    * levels (see `refine_records`).
    */
   uint32_t level_record_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
-  /** Whether every level (and its factors) is in device memory. */
-  bool level_on_device[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
+  /** Where every level (and its factors) is: device memory, pinned host memory or a level file. */
+  enum cuvsIvfRabitqBitplaneLevelPlacement level_placement[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
   /**
    * Device memory of the index: levels in device memory (codes, factors and record padding),
    * lists, centroids, rotation.
    */
   uint64_t device_bytes;
   /**
-   * Pinned host memory of the index: the levels kept in host memory (with their record padding),
-   * and the id map there.
+   * Pinned host memory of the index: the refine levels in pinned host memory (with their record
+   * padding), and the id map there.
    */
   uint64_t host_bytes;
+  /**
+   * The refine levels read from a level file while searching (their arrays, with record padding):
+   * the bytes of the file a search can read. 0 without a level file.
+   */
+  uint64_t file_bytes;
   /** The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). */
   uint64_t row_bytes;
   /** Whether `search` is filled (search parameters were given). */
@@ -1140,6 +1180,9 @@ struct cuvsIvfRabitqBitplaneMemory {
  * @param[in] n_rows number of rows (at most 2^31 - 1, as for the build)
  * @param[in] dim dimensionality, in [1, 2^32)
  * @param[in] row_size bytes per element of the rows: 2 (float16) or 4 (float32)
+ * @param[in] host_levels optional (NULL: all of them, as built): the refine levels after
+ *            `device_levels` in pinned host memory, in [0, n_levels - device_levels]; the others
+ *            on a level file (see cuvsIvfRabitqBitplaneLevelFile)
  * @param[in] search_params optional cuvsIvfRabitqBitplaneRangeSearchParams_t (NULL: no search
  *            workspace estimate)
  * @param[in] n_queries queries per search call (with `search_params`, at least 1)
@@ -1151,6 +1194,7 @@ cuvsIvfRabitqBitplaneEstimateMemory(cuvsIvfRabitqBitplaneIndexParams_t params,
                                     int64_t n_rows,
                                     int64_t dim,
                                     size_t row_size,
+                                    const uint32_t* host_levels,
                                     cuvsIvfRabitqBitplaneRangeSearchParams_t search_params,
                                     int64_t n_queries,
                                     struct cuvsIvfRabitqBitplaneMemory* memory);

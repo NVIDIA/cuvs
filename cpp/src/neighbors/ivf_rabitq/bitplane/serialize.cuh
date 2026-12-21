@@ -62,19 +62,19 @@ RAFT_KERNEL check_indices_kernel(const int64_t* __restrict__ ids, int64_t n, int
 
 /**
  * An index whose refine levels past device_levels are not all in memory is not serialized (nothing
- * is written): levels read from a level file, never attached, or dropped by a failed pinned attach.
+ * is written): levels read from a level file, never attached, or dropped by a failed attach.
  */
 template <typename T>
 void check_serializable(const bitplane_index<T, int64_t>& index)
 {
   RAFT_EXPECTS(index.level_file_data() == nullptr,
-               "ivf_rabitq::serialize: the refine levels are read from a level file; attach it "
-               "with io_mode::pinned to serialize the index");
+               "ivf_rabitq::serialize: refine levels are read from a level file; attach it with "
+               "host_levels = n_levels - device_levels to serialize the index");
   for (uint32_t k = index.device_levels(); k < index.n_levels(); k++) {
     RAFT_EXPECTS(index.level_data(k) != nullptr,
                  "ivf_rabitq::serialize: refine level %u is not in memory (never attached, or a "
-                 "failed io_mode::pinned attach dropped it); attach the level file with "
-                 "io_mode::pinned to serialize the index",
+                 "failed attach dropped it); attach the level file with host_levels = n_levels - "
+                 "device_levels to serialize the index",
                  k);
   }
 }

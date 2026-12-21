@@ -46,6 +46,12 @@ static_assert(static_cast<int>(bp::row_order::dataset) ==
                   CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET &&
                 static_cast<int>(bp::row_order::index) == CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX,
               "cuvsIvfRabitqBitplaneRowOrder must match ivf_rabitq::row_order");
+static_assert(static_cast<int>(bp::level_placement::device) ==
+                  CUVS_IVF_RABITQ_BITPLANE_LEVEL_DEVICE &&
+                static_cast<int>(bp::level_placement::host) ==
+                  CUVS_IVF_RABITQ_BITPLANE_LEVEL_HOST &&
+                static_cast<int>(bp::level_placement::file) == CUVS_IVF_RABITQ_BITPLANE_LEVEL_FILE,
+              "cuvsIvfRabitqBitplaneLevelPlacement must match ivf_rabitq::level_placement");
 
 /** A bit-plane index with float32 or float16 rows, or nothing before a build or a load. */
 struct cuvsIvfRabitqBitplaneIndex {
@@ -217,7 +223,7 @@ auto serialized_row_dtype(const char* filename) -> DLDataType
 auto level_file_of(const cuvsIvfRabitqBitplaneLevelFile& f) -> bp::level_file
 {
   RAFT_EXPECTS(f.path != nullptr, "the level file's path must not be NULL");
-  return bp::level_file{std::string(f.path), io_mode_of(f.io_mode), f.io_threads};
+  return bp::level_file{std::string(f.path), io_mode_of(f.io_mode), f.io_threads, f.host_levels};
 }
 
 /** Loads an index file into `index` with the file's row type and the given placement overrides. */
@@ -383,11 +389,13 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetLevelBits(cuvsIvfRabitqBitpl
 extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetPlacement(
   cuvsIvfRabitqBitplaneIndex_t index,
   uint32_t* device_levels,
+  uint32_t* host_levels,
   cuvsIvfRabitqBitplanePlacement* id_map)
 {
   return cuvs::core::translate_exceptions([=] {
     with_index(index, [&](const auto& idx) {
       if (device_levels != nullptr) { *device_levels = idx.device_levels(); }
+      if (host_levels != nullptr) { *host_levels = idx.host_levels(); }
       if (id_map != nullptr) {
         *id_map = static_cast<cuvsIvfRabitqBitplanePlacement>(idx.id_map_placement());
       }
@@ -778,6 +786,7 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneEstimateMemory(
   int64_t n_rows,
   int64_t dim,
   size_t row_size,
+  const uint32_t* host_levels,
   cuvsIvfRabitqBitplaneRangeSearchParams_t search_params,
   int64_t n_queries,
   cuvsIvfRabitqBitplaneMemory* memory)
@@ -792,11 +801,17 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneEstimateMemory(
                  "dim must be in [1, 2^32)");
     const auto build_param = convert_index_params(*params);
     const auto d32         = static_cast<uint32_t>(dim);
-    const auto est =
-      search_params == nullptr
-        ? bp::bitplane_memory(n_rows, d32, build_param, row_size)
-        : bp::bitplane_memory(
-            n_rows, d32, build_param, convert_search_params(*search_params), n_queries, row_size);
+    std::optional<uint32_t> host;
+    if (host_levels != nullptr) { host = *host_levels; }
+    const auto est = search_params == nullptr
+                       ? bp::bitplane_memory(n_rows, d32, build_param, row_size, host)
+                       : bp::bitplane_memory(n_rows,
+                                             d32,
+                                             build_param,
+                                             convert_search_params(*search_params),
+                                             n_queries,
+                                             row_size,
+                                             host);
     RAFT_EXPECTS(est.levels.size() <= CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS, "Too many code levels");
     *memory          = cuvsIvfRabitqBitplaneMemory{};
     memory->n_levels = static_cast<uint32_t>(est.levels.size());
@@ -806,10 +821,12 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneEstimateMemory(
       memory->level_factor_bytes[k]  = est.levels[k].factor_bytes;
       memory->level_padding_bytes[k] = est.levels[k].padding_bytes;
       memory->level_record_bytes[k]  = est.levels[k].record_bytes;
-      memory->level_on_device[k]     = est.levels[k].on_device;
+      memory->level_placement[k] =
+        static_cast<cuvsIvfRabitqBitplaneLevelPlacement>(est.levels[k].placement);
     }
     memory->device_bytes = est.device_bytes;
     memory->host_bytes   = est.host_bytes;
+    memory->file_bytes   = est.file_bytes;
     memory->row_bytes    = est.row_bytes;
     memory->has_search   = est.search.has_value();
     if (est.search.has_value()) {

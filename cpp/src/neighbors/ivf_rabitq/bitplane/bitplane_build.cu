@@ -11,6 +11,7 @@
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -204,7 +205,8 @@ void unpack(raft::resources const& res,
 auto bitplane_memory(int64_t n_rows,
                      uint32_t dim,
                      const bitplane_index_params& params,
-                     size_t row_size) -> bitplane_memory_estimate
+                     size_t row_size,
+                     std::optional<uint32_t> host_levels) -> bitplane_memory_estimate
 {
   const auto level_bits =
     detail::bitplane::resolve_level_bits(params.bits_per_dim, params.level_bits);
@@ -213,8 +215,16 @@ auto bitplane_memory(int64_t n_rows,
   RAFT_EXPECTS(n_rows < (int64_t{1} << 31),
                "ivf_rabitq bit-plane index: at most 2^31 - 1 rows are supported");
   const uint64_t pd = detail::bitplane::checked_padded_dim(dim);
+  const auto L      = static_cast<uint32_t>(level_bits.size());
   const uint32_t device_levels =
-    params.device_levels == 0 ? static_cast<uint32_t>(level_bits.size()) : params.device_levels;
+    params.device_levels == 0 ? L : std::min<uint32_t>(params.device_levels, L);
+  // the refine levels after device_levels in pinned host memory; the others on a level file
+  const uint32_t host = host_levels.value_or(L - device_levels);
+  RAFT_EXPECTS(host <= L - device_levels,
+               "bitplane_memory: host_levels (%u) is more than the %u refine levels after "
+               "device_levels",
+               host,
+               L - device_levels);
   bitplane_memory_estimate est;
   for (size_t k = 0; k < level_bits.size(); k++) {
     bitplane_memory_estimate::level l;
@@ -232,9 +242,13 @@ auto bitplane_memory(int64_t n_rows,
         static_cast<uint64_t>(detail::bitplane::record_level_bytes(n_rows, stride)) - l.code_bytes -
         l.factor_bytes;
     }
-    l.on_device = k < device_levels;
-    (l.on_device ? est.device_bytes : est.host_bytes) +=
-      l.code_bytes + l.factor_bytes + l.padding_bytes;
+    l.placement          = k < device_levels          ? level_placement::device
+                           : k < device_levels + host ? level_placement::host
+                                                      : level_placement::file;
+    const uint64_t array = l.code_bytes + l.factor_bytes + l.padding_bytes;
+    (l.placement == level_placement::device ? est.device_bytes
+     : l.placement == level_placement::host ? est.host_bytes
+                                            : est.file_bytes) += array;
     est.levels.push_back(l);
   }
   const uint64_t nl = params.n_lists;

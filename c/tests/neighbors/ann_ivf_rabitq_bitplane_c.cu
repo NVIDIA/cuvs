@@ -437,7 +437,8 @@ TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
   const auto ref =
     rt::make_reference(dist, n, nq, DistanceType::L2Expanded, {radius}, 0, nullptr, &bounds);
   // every io mode, with the dataset-order file, and with the index-ordered file of the same run's
-  // build plus its refine level from a level file in that io mode: the same answer
+  // build plus its refine level from a level file in that io mode (with pinned rows, the refine
+  // level kept in pinned host memory): the same answer
   std::optional<rt::host_csr> first;
   for (auto [io_mode, order] : {std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, kDatasetOrder},
                                 std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, kDatasetOrder},
@@ -543,10 +544,13 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
     EXPECT_EQ(std::vector<uint32_t>(level_bits, level_bits + n_levels),
               (std::vector<uint32_t>{2, 2, 2}));
     uint32_t device_levels                = 99;
+    uint32_t host_levels                  = 99;
     cuvsIvfRabitqBitplanePlacement id_map = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST;
-    ASSERT_EQ(cuvsIvfRabitqBitplaneIndexGetPlacement(idx.index, &device_levels, &id_map),
-              CUVS_SUCCESS);
+    ASSERT_EQ(
+      cuvsIvfRabitqBitplaneIndexGetPlacement(idx.index, &device_levels, &host_levels, &id_map),
+      CUVS_SUCCESS);
     EXPECT_EQ(device_levels, n_levels);  // device_levels = 0 in the params: every level
+    EXPECT_EQ(host_levels, 0u);
     EXPECT_EQ(id_map, CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE);
     bool has_rows = false;
     ASSERT_EQ(cuvsIvfRabitqBitplaneIndexHasRows(idx.index, &has_rows), CUVS_SUCCESS);
@@ -650,8 +654,9 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
                   res, index_file.path.c_str(), nullptr, &host, nullptr, loaded.index),
                 CUVS_SUCCESS)
         << last_error();
-      ASSERT_EQ(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded.index, &device_levels, &id_map),
-                CUVS_SUCCESS);
+      ASSERT_EQ(
+        cuvsIvfRabitqBitplaneIndexGetPlacement(loaded.index, &device_levels, nullptr, &id_map),
+        CUVS_SUCCESS);
       EXPECT_EQ(device_levels, n_levels);  // as serialized
       EXPECT_EQ(id_map, CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST);
       ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
@@ -1025,11 +1030,20 @@ TEST(IvfRabitqBitplaneC, LevelFiles)
     p->device_levels = 1;
     c_index idx(res, p, d_rows.data_handle(), n, dim);
     cuvsIvfRabitqBitplaneMemory m;
-    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(float), nullptr, 0, &m),
-              CUVS_SUCCESS)
+    ASSERT_EQ(
+      cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(float), nullptr, nullptr, 0, &m),
+      CUVS_SUCCESS)
       << last_error();
     const uint64_t host_levels = m.host_bytes;  // levels 1 and 2 (the id map is on the device)
     EXPECT_GE(pinned_bytes(idx.index), host_levels);
+    const uint32_t one = 1;
+    cuvsIvfRabitqBitplaneMemory m1;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(float), &one, nullptr, 0, &m1),
+              CUVS_SUCCESS)
+      << last_error();
+    const uint64_t level1 = m1.host_bytes;  // level 1 in pinned host memory, level 2 on the file
+    EXPECT_LT(level1, host_levels);
+    EXPECT_EQ(m1.file_bytes, host_levels - level1);
     std::vector<rt::host_csr> want;
     for (bool exact : {false, true}) {
       want.push_back(owning_search(res, idx.index, q, nq, dim, radius, exact));
@@ -1048,20 +1062,32 @@ TEST(IvfRabitqBitplaneC, LevelFiles)
       << last_error();
     const auto saved = file_bytes(index_file.path);
 
-    // loaded with the level file, every io mode
-    for (auto io_mode : {CUVS_IVF_RABITQ_BITPLANE_IO_PINNED,
-                         CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
-                         CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT}) {
-      SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode));
-      const cuvsIvfRabitqBitplaneLevelFile lf{level_file.path.c_str(), io_mode, 0};
+    // loaded with the level file, every placement: both refine levels on the file (buffered,
+    // direct), level 1 pinned and level 2 on the file, both pinned
+    struct placement_case {
+      cuvsIvfRabitqBitplaneIoMode io_mode;
+      uint32_t host;
+    };
+    for (const auto& c : {placement_case{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0},
+                          placement_case{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, 0},
+                          placement_case{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 1},
+                          placement_case{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 2}}) {
+      SCOPED_TRACE(testing::Message()
+                   << "io mode " << int(c.io_mode) << ", host_levels " << c.host);
+      const cuvsIvfRabitqBitplaneLevelFile lf{level_file.path.c_str(), c.io_mode, 0, c.host};
       c_index loaded;
       ASSERT_EQ(cuvsIvfRabitqBitplaneDeserializeWithPlacement(
                   res, index_file.path.c_str(), nullptr, nullptr, &lf, loaded.index),
                 CUVS_SUCCESS)
         << last_error();
-      if (io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
-        EXPECT_GE(pinned_bytes(loaded.index), host_levels);
-        EXPECT_LE(pinned_bytes(loaded.index), host_levels + 4096);
+      uint32_t host = 99;
+      ASSERT_EQ(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded.index, nullptr, &host, nullptr),
+                CUVS_SUCCESS);
+      EXPECT_EQ(host, c.host);
+      const uint64_t pinned = c.host == 0 ? 0 : c.host == 1 ? level1 : host_levels;
+      if (pinned > 0) {
+        EXPECT_GE(pinned_bytes(loaded.index), pinned);
+        EXPECT_LE(pinned_bytes(loaded.index), pinned + 4096);
       } else {
         EXPECT_EQ(pinned_bytes(loaded.index), 0u) << "no pinned memory for levels on the file";
       }
@@ -1069,7 +1095,7 @@ TEST(IvfRabitqBitplaneC, LevelFiles)
                 CUVS_SUCCESS)
         << last_error();
       expect_same_answers(loaded.index);
-      if (io_mode != CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
+      if (c.host < 2) {
         // levels on the file cannot be saved: refused before the file is opened
         EXPECT_EQ(cuvsIvfRabitqBitplaneSerialize(res, index_file.path.c_str(), loaded.index),
                   CUVS_ERROR);
@@ -1077,18 +1103,17 @@ TEST(IvfRabitqBitplaneC, LevelFiles)
       }
     }
 
-    // attached to the built index: its pinned levels are freed (buffered), then read back (pinned)
-    for (auto io_mode :
-         {CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, CUVS_IVF_RABITQ_BITPLANE_IO_PINNED}) {
-      SCOPED_TRACE(testing::Message() << "attach, io mode " << int(io_mode));
-      const cuvsIvfRabitqBitplaneLevelFile lf{level_file.path.c_str(), io_mode, 2};
+    // attached to the built index: its pinned levels are freed (both on the file), level 1 is read
+    // back, then both are
+    for (uint32_t host : {0u, 1u, 2u}) {
+      SCOPED_TRACE(testing::Message() << "attach, host_levels " << host);
+      const cuvsIvfRabitqBitplaneLevelFile lf{
+        level_file.path.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 2, host};
       ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &lf), CUVS_SUCCESS)
         << last_error();
-      if (io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED) {
-        EXPECT_GE(pinned_bytes(idx.index), host_levels);
-      } else {
-        EXPECT_EQ(pinned_bytes(idx.index), 0u);
-      }
+      const uint64_t pinned = host == 0 ? 0 : host == 1 ? level1 : host_levels;
+      EXPECT_GE(pinned_bytes(idx.index), pinned);
+      EXPECT_LE(pinned_bytes(idx.index), pinned + (host > 0 ? 4096 : 0));
       expect_same_answers(idx.index);
     }
 
@@ -1120,6 +1145,14 @@ TEST(IvfRabitqBitplaneC, LevelFiles)
     const cuvsIvfRabitqBitplaneLevelFile bad_mode{
       level_file.path.c_str(), static_cast<cuvsIvfRabitqBitplaneIoMode>(7), 0};
     EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &bad_mode), CUVS_ERROR);
+    // pinned levels are given by host_levels, not by an io mode; at most the refine levels
+    const cuvsIvfRabitqBitplaneLevelFile pinned_mode{
+      level_file.path.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_PINNED, 0};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &pinned_mode), CUVS_ERROR);
+    const cuvsIvfRabitqBitplaneLevelFile too_many{
+      level_file.path.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0, 3};
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateLevels(res, idx.index, &too_many), CUVS_ERROR);
+    EXPECT_NE(last_error().find("host_levels"), std::string::npos) << last_error();
     const auto missing = level_file.path + ".missing";
     const cuvsIvfRabitqBitplaneLevelFile missing_lf{
       missing.c_str(), CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, 0};
@@ -1692,10 +1725,13 @@ TEST(IvfRabitqBitplaneRangeC, ProtocolEdgesAndBuildOptions)
     {
       c_index placed(res, p, d_rows.data_handle(), n, dim);
       uint32_t device_levels                = 0;
+      uint32_t host_levels                  = 0;
       cuvsIvfRabitqBitplanePlacement id_map = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE;
-      ASSERT_EQ(cuvsIvfRabitqBitplaneIndexGetPlacement(placed.index, &device_levels, &id_map),
-                CUVS_SUCCESS);
+      ASSERT_EQ(
+        cuvsIvfRabitqBitplaneIndexGetPlacement(placed.index, &device_levels, &host_levels, &id_map),
+        CUVS_SUCCESS);
       EXPECT_EQ(device_levels, 1u);
+      EXPECT_EQ(host_levels, 2u);  // as built: every refine level in pinned host memory
       EXPECT_EQ(id_map, CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST);
       expect_exact_answer(owning_search(res, placed.index, q, nq, dim, radius, true), ref);
     }
@@ -1772,7 +1808,7 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   p->device_levels   = 1;
   p->id_map          = CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST;
   cuvsIvfRabitqBitplaneMemory m;
-  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, nullptr, 0, &m),
             CUVS_SUCCESS)
     << last_error();
   ASSERT_EQ(m.n_levels, 3u);
@@ -1783,17 +1819,38 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
     EXPECT_EQ(m.level_factor_bytes[k], uint64_t(n) * (k == 0 ? 8 : 16));
     EXPECT_EQ(m.level_padding_bytes[k], k == 0 ? 0 : uint64_t(n) * 16);
     EXPECT_EQ(m.level_record_bytes[k], k == 0 ? 32u : 64u);
-    EXPECT_EQ(m.level_on_device[k], k == 0);
+    EXPECT_EQ(m.level_placement[k],
+              k == 0 ? CUVS_IVF_RABITQ_BITPLANE_LEVEL_DEVICE : CUVS_IVF_RABITQ_BITPLANE_LEVEL_HOST);
     if (k > 0) {
       host += m.level_code_bytes[k] + m.level_factor_bytes[k] + m.level_padding_bytes[k];
     }
   }
   EXPECT_EQ(m.host_bytes, host + uint64_t(n) * 8);
+  EXPECT_EQ(m.file_bytes, 0u);
   EXPECT_GT(m.device_bytes, m.level_code_bytes[0] + m.level_factor_bytes[0]);
+  {
+    // level 1 in pinned host memory, level 2 on a level file; more host_levels than refine levels
+    const uint32_t one = 1, three = 3;
+    cuvsIvfRabitqBitplaneMemory split;
+    ASSERT_EQ(
+      cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), &one, nullptr, 0, &split),
+      CUVS_SUCCESS)
+      << last_error();
+    EXPECT_EQ(split.level_placement[1], CUVS_IVF_RABITQ_BITPLANE_LEVEL_HOST);
+    EXPECT_EQ(split.level_placement[2], CUVS_IVF_RABITQ_BITPLANE_LEVEL_FILE);
+    const uint64_t level2 =
+      split.level_code_bytes[2] + split.level_factor_bytes[2] + split.level_padding_bytes[2];
+    EXPECT_EQ(split.file_bytes, level2);
+    EXPECT_EQ(split.host_bytes, m.host_bytes - level2);
+    EXPECT_EQ(split.device_bytes, m.device_bytes);
+    EXPECT_EQ(
+      cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), &three, nullptr, 0, &split),
+      CUVS_ERROR);
+  }
   EXPECT_EQ(m.row_bytes, uint64_t(n) * dim * 2);
   EXPECT_FALSE(m.has_search);
 
-  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 1024, &m),
+  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, sp, 1024, &m),
             CUVS_SUCCESS)
     << last_error();
   ASSERT_TRUE(m.has_search);
@@ -1817,7 +1874,7 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
     EXPECT_EQ(m.search.owning_bytes, want.search->owning_bytes);
   }
   sp->exact_regroup = true;
-  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 1024, &m),
+  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, sp, 1024, &m),
             CUVS_SUCCESS)
     << last_error();
   // refine levels: the regroup's pairs take a consumed buffer, only the bucket counters are added
@@ -1827,24 +1884,27 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
     m.search.band_bytes + m.search.plan_bytes + m.search.query_bytes + m.search.regroup_bytes);
   sp->max_batch        = 128;
   const auto big_batch = m.search.total_bytes;
-  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 1024, &m),
+  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, sp, 1024, &m),
             CUVS_SUCCESS);
   EXPECT_LE(m.search.batch, 128);
   EXPECT_LT(m.search.total_bytes, big_batch);
 
   // errors: no queries with search params, rows that are not float16 or float32, no dimension, a
   // negative or too large row count, an invalid schedule
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 0, &m), CUVS_ERROR);
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(double), nullptr, 0, &m),
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, sp, 0, &m),
             CUVS_ERROR);
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, 0, sizeof(half), nullptr, 0, &m), CUVS_ERROR);
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, -1, dim, sizeof(half), nullptr, 0, &m),
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(double), nullptr, nullptr, 0, &m),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, 0, sizeof(half), nullptr, nullptr, 0, &m),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, -1, dim, sizeof(half), nullptr, nullptr, 0, &m),
             CUVS_ERROR);
   EXPECT_EQ(  // more rows than a build takes
-    cuvsIvfRabitqBitplaneEstimateMemory(p, int64_t{1} << 31, dim, sizeof(half), nullptr, 0, &m),
+    cuvsIvfRabitqBitplaneEstimateMemory(
+      p, int64_t{1} << 31, dim, sizeof(half), nullptr, nullptr, 0, &m),
     CUVS_ERROR);
   p->bits_per_dim = 5;  // odd: no default 2-bit levels
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, nullptr, 0, &m),
             CUVS_ERROR);
   EXPECT_EQ(cuvsIvfRabitqBitplaneRangeSearchParamsDestroy(sp), CUVS_SUCCESS);
   EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
@@ -1886,7 +1946,7 @@ TEST(IvfRabitqBitplaneCParams, RecordLayoutMemoryEstimate)
     p->refine_records  = e.c;
     cpp.refine_records = e.cpp;
     cuvsIvfRabitqBitplaneMemory m;
-    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, nullptr, 0, &m),
               CUVS_SUCCESS)
       << last_error();
     const auto want = bp::bitplane_memory(n, dim, cpp, sizeof(half));
@@ -1898,7 +1958,7 @@ TEST(IvfRabitqBitplaneCParams, RecordLayoutMemoryEstimate)
       EXPECT_EQ(m.level_factor_bytes[k], want.levels[k].factor_bytes);
       EXPECT_EQ(m.level_padding_bytes[k], want.levels[k].padding_bytes);
       EXPECT_EQ(m.level_record_bytes[k], want.levels[k].record_bytes);
-      EXPECT_EQ(m.level_on_device[k], want.levels[k].on_device);
+      EXPECT_EQ(int(m.level_placement[k]), int(want.levels[k].placement));
       EXPECT_EQ(m.level_record_bytes[k], k == 0 ? 32u : e.record_bytes);
       EXPECT_EQ(m.level_padding_bytes[k], k == 0 ? 0u : e.padding_bytes);
     }
@@ -1909,7 +1969,7 @@ TEST(IvfRabitqBitplaneCParams, RecordLayoutMemoryEstimate)
   }
   p->refine_records = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(7);
   cuvsIvfRabitqBitplaneMemory m;
-  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, nullptr, 0, &m),
             CUVS_ERROR);
   EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
 }

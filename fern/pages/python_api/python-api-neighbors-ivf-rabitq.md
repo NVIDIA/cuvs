@@ -39,6 +39,7 @@ while it is searched.
 | `dtype` | property |
 | `level_bits` | property |
 | `device_levels` | property |
+| `host_levels` | property |
 | `id_map` | property |
 | `refine_records` | property |
 | `has_rows` | property |
@@ -107,6 +108,18 @@ def device_levels(self)
 
 The number of leading code levels in device memory.
 
+### host_levels
+
+```python
+def host_levels(self)
+```
+
+The number of refine levels after ``device_levels`` in pinned host
+memory: all of them as built or loaded without a level file, the
+attached LevelFile's ``host_levels`` with one (the levels
+after them are read from the file), and 0 before an index loaded
+without them is attached.
+
 ### id_map
 
 ```python
@@ -145,10 +158,10 @@ The order of the attached rows, "dataset" or "index".
 def pinned_bytes(self)
 ```
 
-Bytes of pinned host memory the index holds: the levels past
-``device_levels`` (unless read from a level file), a host id map, the
-rows of a "pinned" row file (not the staging pools of row and level
-files).
+Bytes of pinned host memory the index holds: the ``host_levels``
+refine levels after ``device_levels`` (and 4 KiB for their alignment),
+a host id map, the rows of a "pinned" row file (not the staging pools
+of row and level files).
 
 ## BitplaneIndexParams
 
@@ -340,15 +353,20 @@ array in level order (whole 4 KiB blocks of records, in position
 order). No record straddles a block, so a refine level reads one 4 KiB
 page for each record it needs.
 
-A level file is a capacity option, not a speed option: use it when the
-refine levels do not fit in host RAM. Refine-level reads are not
-pruned, so a search reads far more from the drive. On Deep-100M with
+The levels are placed in level order: levels ``[0, device_levels)`` in
+device memory, the next ``host_levels`` in pinned host memory (read from
+the file when it is attached), and the rest read from the file while
+searching. A level file is a capacity option, not a speed option: use it
+when the refine levels do not fit in host RAM. Refine-level reads are
+not pruned, so a search reads far more from the drive. On Deep-100M with
 2-bit levels (batches of 128 queries, rows read "direct" in the index's
 order) a level file read "direct" ran at 0.26-0.28x the speed of pinned
 levels uncapped and 0.06x for best-k 100, limited by the drive's reads
 per second and bandwidth; read "buffered" from a warm page cache it ran
-at 0.67-0.86x. It frees the pinned host memory of the levels (12.8 GB
-there).
+at 0.67-0.86x. It frees the pinned host memory of the levels it serves
+(12.8 GB there). ``host_levels`` makes it a middle tier: the leading
+refine levels stay in pinned host memory and only the later ones,
+which see fewer pairs, are read from the drive.
 
 Building and loading: the build keeps every level in memory, the levels
 past ``device_levels`` in pinned host memory (see
@@ -356,20 +374,21 @@ memory_estimate), so the build host must be able to pin
 them. Write the level file there (write_level_file) and the
 index (save_bitplane); a search host that cannot pin the
 levels loads the index with ``load_bitplane(path, levels=LevelFile(...))``,
-which never allocates them.
+which allocates only its ``host_levels``.
 
 **Parameters**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
-| `io_mode` | `str, default = "buffered"` | How the levels are read: "pinned" reads them into pinned host memory the index owns when the file is attached; "buffered" (through the page cache) and "direct" (O_DIRECT, where the file system supports it) keep them on the file, and a search reads the records of each refine level's undecided pairs from it. Every mode gives the same answers. With "buffered", every reader thread reads through a descriptor of its own on the file, as a RowFile's do. |
-| `io_threads` | `int, default = 0` | The most threads (each with one read in flight) that read the records of one refine level of a search: the searching thread and io_threads - 1 threads of the file's reader, kept with the file and shared by concurrent searches; 0 picks four times the hardware threads, between 16 and 64. |
+| `io_mode` | `str, default = "buffered"` | How the levels on the file are read while searching: "buffered" (through the page cache) or "direct" (O_DIRECT, where the file system supports it); a search reads the records of each such refine level's undecided pairs from the file. Every placement gives the same answers. With "buffered", every reader thread reads through a descriptor of its own on the file, as a RowFile's do. |
+| `io_threads` | `int, default = 0` | The most threads (each with one read in flight) that read the records of one refine level of a search: the searching thread and io_threads - 1 threads of the file's reader, kept with the file and shared by concurrent searches (and the threads that read the ``host_levels`` when the file is attached); 0 picks four times the hardware threads, between 16 and 64. |
+| `host_levels` | `int, default = 0` | The number of refine levels after ``device_levels`` kept in pinned host memory, at most the index's refine levels after ``device_levels``: they are read from the file into it when it is attached (once, with O_DIRECT where the file system supports it, so that they do not fill the page cache), and the levels after them are read from the file while searching, by ``io_mode``. 0 reads every refine level from the file while searching; all of them keep every refine level in pinned host memory, and the file is closed once they are read. |
 
 **Constructor**
 
 ```python
-def __init__(self, path, io_mode="buffered", io_threads=0)
+def __init__(self, path, io_mode="buffered", io_threads=0, host_levels=0)
 ```
 
 ## RangeSearchParams
@@ -678,9 +697,10 @@ The index has no rows: attach them with update_rows before
 searching. With ``levels``, the refine levels past ``device_levels``
 come from that level file instead of the index file: the index
 allocates no memory for them, and the file is attached and checked as
-update_levels does (with ``io_mode="pinned"`` the levels are
-read from it into pinned host memory). A host that cannot pin the
-refine levels loads an index this way.
+update_levels does (its ``host_levels`` are read from it into
+pinned host memory, at most the refine levels after the
+``device_levels`` used here). A host that cannot pin the refine levels
+loads an index this way.
 
 **Parameters**
 
@@ -701,7 +721,7 @@ refine levels loads an index this way.
 ## memory_estimate
 
 ```python
-def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim, dtype=np.float16, RangeSearchParams search_params=None, n_queries=None)
+def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim, dtype=np.float16, RangeSearchParams search_params=None, n_queries=None, host_levels=None)
 ```
 
 The memory a bit-plane index takes, and optionally the device workspace
@@ -717,12 +737,13 @@ of a range search.
 | `dtype` | `numpy dtype, default = float16` | The dtype of the rows. |
 | `search_params` | `Optional` | cuvs.neighbors.ivf_rabitq.RangeSearchParams: also estimate the device workspace of one internal batch of a search. |
 | `n_queries` | `Optional int` | Queries per search call (required with ``search_params``). |
+| `host_levels` | `Optional int` | The refine levels after ``device_levels`` in pinned host memory, the others on a level file (see LevelFile). Default: all of them in pinned host memory, as built. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `estimate` | `dict` | - ``levels``: one dict per code level, with ``bits``, ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the levels after the first, the rest of their records: the padding of every record and the tails of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per row: the codes for level 0, the record for later levels) and ``on_device``.<br />- ``device_bytes`` and ``host_bytes``: the index, with the record padding.<br />- ``row_bytes``: the rows, wherever they are attached.<br />- ``search``: None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes``, ``regroup_bytes`` (the exact level's pairs regrouped by row, with ``exact_regroup``, an uncapped ``any`` and batches of at least 64 queries; rows in device memory and no CUDA graph capture assumed), ``total_bytes`` (the sum of the above) and ``owning_bytes`` (the owning form's outputs, not in ``total_bytes``: those of its first search and of one later search of the queries searched again, for 4 GiB of free workspace; further later searches can hold more, so size the workspace with headroom). |
+| `estimate` | `dict` | - ``levels``: one dict per code level, with ``bits``, ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the levels after the first, the rest of their records: the padding of every record and the tails of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per row: the codes for level 0, the record for later levels) and ``placement`` ("device", "host" for pinned host memory, or "file" for a level file).<br />- ``device_bytes``, ``host_bytes`` and ``file_bytes``: the index, with the record padding (``file_bytes``: the levels read from a level file).<br />- ``row_bytes``: the rows, wherever they are attached.<br />- ``search``: None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes``, ``regroup_bytes`` (the exact level's pairs regrouped by row, with ``exact_regroup``, an uncapped ``any`` and batches of at least 64 queries; rows in device memory and no CUDA graph capture assumed), ``total_bytes`` (the sum of the above) and ``owning_bytes`` (the owning form's outputs, not in ``total_bytes``: those of its first search and of one later search of the queries searched again, for 4 GiB of free workspace; further later searches can hold more, so size the workspace with headroom). |
 
 **Examples**
 
@@ -743,6 +764,14 @@ of a range search.
 [32, 48, 48]
 >>> estimate["row_bytes"]
 256000000
+>>> split = ivf_rabitq.BitplaneIndexParams(level_bits=[2, 2, 2],
+...                                        device_levels=1)
+>>> estimate = ivf_rabitq.memory_estimate(split, 10**6, 128,
+...                                       host_levels=1)
+>>> [level["placement"] for level in estimate["levels"]]
+['device', 'host', 'file']
+>>> estimate["file_bytes"]
+64000000
 ```
 
 ## range_search
@@ -940,9 +969,9 @@ def save_bitplane(filename, BitplaneIndex index not None, resources=None)
 Saves a bit-plane index to a file. The attached rows are not saved.
 
 An index whose refine levels past ``device_levels`` are not in memory
-(read from a level file with ``io_mode="buffered"`` or "direct", or
-dropped by a failed "pinned" attach) is refused before anything is
-written: attach the level file with ``io_mode="pinned"`` first.
+(some of them read from a level file, or dropped by a failed attach) is
+refused before anything is written: attach the level file with every
+refine level in ``host_levels`` first.
 
 **Parameters**
 
@@ -975,21 +1004,23 @@ False
 def update_levels(BitplaneIndex index not None, levels, resources=None)
 ```
 
-Attach a level file: the refine levels past ``device_levels`` come
-from it (see LevelFile).
+Attach a level file: of the refine levels past ``device_levels``, its
+``host_levels`` are read from it into pinned host memory and the others
+are read from it while searching (see LevelFile).
 
-The file is opened read-only and checked: its header must describe this
-index (its shape, level schedule and record layout, and the level-0
-codes of sampled positions, which tell the build apart), and sampled
-records of every level it serves must match the header's hashes.
-``io_mode="pinned"`` reads the levels into the index's pinned host
-memory (allocated first if the index has none; if the read fails the
-levels are dropped, and a search fails until a later attach).
-``"buffered"`` and ``"direct"`` free that pinned memory at once and
-keep the file: before each refine level, a search gathers the records
-of the level's undecided pairs from it (and synchronizes its stream to
-do so). Levels in device memory stay there. Every mode gives the same
-answers.
+The file is opened read-only and checked before the index changes: its
+header must describe this index (its shape, level schedule and record
+layout, and the level-0 codes of sampled positions, which tell the build
+apart), and sampled records of every level past ``device_levels`` must
+match the header's hashes. The index then drops the levels it held past
+``device_levels`` (its pinned levels and an attached level file),
+allocates pinned host memory for exactly the ``host_levels`` levels and
+reads them into it (if the allocation or the read fails the levels are
+dropped, and a search fails until a later attach); the pinned peak is
+the larger of the old and the new levels, not their sum. Before each
+refine level on the file, a search gathers the records of the level's
+undecided pairs from it (and synchronizes its stream to do so). Levels
+in device memory stay there. Every placement gives the same answers.
 
 It must not run while a search of the index runs: synchronize the
 streams of the index's searches first.
@@ -1093,7 +1124,9 @@ synced and renamed, so it is either complete or untouched.
 ...     ivf_rabitq.save_bitplane(index_path, index)
 ...     loaded = ivf_rabitq.load_bitplane(
 ...         index_path,
-...         levels=ivf_rabitq.LevelFile(level_path, io_mode="pinned"))
+...         levels=ivf_rabitq.LevelFile(level_path, host_levels=1))
+>>> loaded.host_levels
+1
 >>> loaded.pinned_bytes > 0
 True
 ```

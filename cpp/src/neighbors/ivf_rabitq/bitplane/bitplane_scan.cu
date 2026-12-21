@@ -300,10 +300,11 @@ auto bitplane_memory(int64_t n_rows,
                      const bitplane_index_params& params,
                      const range_search_params& search,
                      int64_t n_queries,
-                     size_t row_size) -> bitplane_memory_estimate
+                     size_t row_size,
+                     std::optional<uint32_t> host_levels) -> bitplane_memory_estimate
 {
   namespace bp = detail::bitplane;
-  auto est     = bitplane_memory(n_rows, dim, params, row_size);
+  auto est     = bitplane_memory(n_rows, dim, params, row_size, host_levels);
   RAFT_EXPECTS(n_queries > 0, "bitplane_memory: n_queries must be positive");
   const uint32_t pd = raft::round_up_safe<uint32_t>(dim, bp::kChunkDim);
   const uint64_t nl = params.n_lists;
