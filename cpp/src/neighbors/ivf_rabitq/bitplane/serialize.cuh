@@ -36,14 +36,16 @@ namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
 
 /*
  * Layout: a 4-byte numpy dtype prefix of the row type (as IVF-Flat), a format tag, the version,
- * the scalars (the shape and level schedule, the number of levels in device memory, the rotation
+ * the scalars (the shape and level schedule with the level-0 factor type and the record layout,
+ * the number of levels in device memory, the rotation
  * error, the placement of the id map (uint8, 0: device memory) and the row fingerprint (a uint32
  * count of at most kFingerprintRows, then the uint64 hashes)), the encoder, the rotation (Haar
- * matrix, or the fht_kac sign bits), then the arrays as numpy blobs: the lists, every level's
- * codes, every fp32 level's factors, and the fp16 level-0 factors with their scales. The attached
- * rows are not part of the index and are never written.
+ * matrix, or the fht_kac sign bits), then the arrays as numpy blobs: the lists, level 0's codes
+ * and its fp32 factors, the records of every later level (one uint8 blob per level, byte for byte
+ * the level's array: whole 4 KiB blocks of records), and the fp16 level-0 factors with their
+ * scales. The attached rows are not part of the index and are never written.
  */
-constexpr int kSerializationVersion = 1;
+constexpr int kSerializationVersion = 2;
 constexpr uint32_t kFormatTag       = 0x62727062u;  // "bprb": bit-plane RaBitQ
 
 /** Every position's dataset index is in range (one flag for the whole array). */
@@ -72,6 +74,7 @@ void serialize(raft::resources const& res, Output& os, const bitplane_index<T, i
     raft::serialize_scalar(res, os, static_cast<uint8_t>(b));
   }
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.level0_factor_dtype()));
+  raft::serialize_scalar(res, os, static_cast<uint8_t>(index.refine_record_layout()));
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.rotation()));
   raft::serialize_scalar(res, os, index.device_levels());
   raft::serialize_scalar(res, os, index.rotation_error());
@@ -107,18 +110,21 @@ void serialize(raft::resources const& res, Output& os, const bitplane_index<T, i
   cuvs::util::detail::serialize_mdspan(res, os, index.list_sizes());
   cuvs::util::detail::serialize_mdspan(res, os, index.max_residual_norms());
   cuvs::util::detail::serialize_mdspan(res, os, index.indices());
-  for (uint32_t k = 0; k < index.n_levels(); k++) {
-    cuvs::util::detail::serialize_mdspan(res,
-                                         os,
-                                         raft::make_device_matrix_view<const uint8_t, int64_t>(
-                                           index.level_data(k), n, index.level_row_bytes(k)));
-  }
-  for (uint32_t k = 0; k < index.n_levels(); k++) {
-    if (index.level_factor_data(k) == nullptr) { continue; }
+  cuvs::util::detail::serialize_mdspan(res,
+                                       os,
+                                       raft::make_device_matrix_view<const uint8_t, int64_t>(
+                                         index.level_data(0), n, index.level_row_bytes(0)));
+  if (index.level0_factor_data() != nullptr) {
     cuvs::util::detail::serialize_mdspan(
       res,
       os,
-      raft::make_device_matrix_view<const float, int64_t>(index.level_factor_data(k), n, 4));
+      raft::make_device_matrix_view<const float, int64_t>(index.level0_factor_data(), n, 4));
+  }
+  for (uint32_t k = 1; k < index.n_levels(); k++) {
+    cuvs::util::detail::serialize_mdspan(res,
+                                         os,
+                                         raft::make_device_vector_view<const uint8_t, int64_t>(
+                                           index.level_data(k), index.level_bytes(k)));
   }
   if (index.level0_factor_dtype() == factor_dtype::float16) {
     cuvs::util::detail::serialize_mdspan(res, os, index.level0_factors_half());
@@ -173,6 +179,7 @@ auto deserialize_impl(raft::resources const& res,
     bits += b;
   }
   const auto f0       = static_cast<factor_dtype>(raft::deserialize_scalar<uint8_t>(res, is));
+  const auto records  = static_cast<record_layout>(raft::deserialize_scalar<uint8_t>(res, is));
   const auto rotation = static_cast<rotation_kind>(raft::deserialize_scalar<uint8_t>(res, is));
   auto device_levels  = raft::deserialize_scalar<uint32_t>(res, is);
   const auto rot_err  = raft::deserialize_scalar<float>(res, is);
@@ -193,6 +200,7 @@ auto deserialize_impl(raft::resources const& res,
                  n_lists <= cuvs::util::kMaxIvfNLists &&
                  (rotation == rotation_kind::haar || rotation == rotation_kind::fht_kac) &&
                  (f0 == factor_dtype::float32 || f0 == factor_dtype::float16) &&
+                 (records == record_layout::aligned || records == record_layout::packed) &&
                  device_levels >= 1 && device_levels <= n_levels && std::isfinite(rot_err) &&
                  rot_err >= 0,
                "ivf_rabitq::deserialize: invalid index header");
@@ -222,7 +230,7 @@ auto deserialize_impl(raft::resources const& res,
   }
   if (id_map_override.has_value()) { id_map = *id_map_override; }
   bitplane_index<T, int64_t> index(
-    res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels, id_map);
+    res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels, id_map, records);
   index.set_rotation_error(rot_err);
   index.set_encoder(e);
   index.set_row_fingerprint(std::move(fingerprint));
@@ -242,19 +250,21 @@ auto deserialize_impl(raft::resources const& res,
   cuvs::util::detail::deserialize_mdspan(res, input, index.list_sizes());
   cuvs::util::detail::deserialize_mdspan(res, input, index.max_residual_norms());
   cuvs::util::detail::deserialize_mdspan(res, input, index.indices());
-  for (uint32_t k = 0; k < index.n_levels(); k++) {
+  cuvs::util::detail::deserialize_mdspan(res,
+                                         input,
+                                         raft::make_device_matrix_view<uint8_t, int64_t>(
+                                           index.level_data(0), n_rows, index.level_row_bytes(0)));
+  if (index.level0_factor_data() != nullptr) {
     cuvs::util::detail::deserialize_mdspan(
       res,
       input,
-      raft::make_device_matrix_view<uint8_t, int64_t>(
-        index.level_data(k), n_rows, index.level_row_bytes(k)));
+      raft::make_device_matrix_view<float, int64_t>(index.level0_factor_data(), n_rows, 4));
   }
-  for (uint32_t k = 0; k < index.n_levels(); k++) {
-    if (index.level_factor_data(k) == nullptr) { continue; }
+  for (uint32_t k = 1; k < index.n_levels(); k++) {
     cuvs::util::detail::deserialize_mdspan(
       res,
       input,
-      raft::make_device_matrix_view<float, int64_t>(index.level_factor_data(k), n_rows, 4));
+      raft::make_device_vector_view<uint8_t, int64_t>(index.level_data(k), index.level_bytes(k)));
   }
   if (f0 == factor_dtype::float16) {
     cuvs::util::detail::deserialize_mdspan(res, input, index.level0_factors_half());

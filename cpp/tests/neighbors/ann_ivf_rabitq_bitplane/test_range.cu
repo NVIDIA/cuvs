@@ -1823,6 +1823,75 @@ TEST(IvfRabitqRangeOwning, HeavyTailedAnswers)
 }
 
 /**
+ * The refine levels' record layouts (aligned, packed) and placements (device memory: the records
+ * read in place; pinned host memory: staged through shared memory; both, with one of two refine
+ * levels on the host) give the same answers, bit for bit: uncapped, exact, and best-k, over level
+ * schedules whose records fill a 4 KiB block or not, and above 1,024 padded dimensions, where a
+ * lane of the refine kernel reads more than one 32-dimension chunk of every level.
+ */
+TEST(IvfRabitqRangeRecords, LayoutsAndPlacementsAgree)
+{
+  raft::resources res;
+  const int64_t n = 6000, nq = 40;
+  struct shape {
+    uint32_t dim;
+    std::vector<uint32_t> level_bits;
+  };
+  for (const auto& sh : {shape{96, {2, 2, 2}},
+                         shape{200, {2, 2}},
+                         shape{64, {1, 2, 3}},
+                         shape{1536, {2, 2, 2}},
+                         shape{2048, {2, 2, 2}}}) {
+    auto data = test::clustered_data(n, sh.dim, 8, 31);
+    std::vector<float> queries(data.begin(), data.begin() + nq * sh.dim);
+    auto d_data      = test::to_device(res, data, n, sh.dim);
+    auto d_queries   = test::to_device(res, queries, nq, sh.dim);
+    const auto dist  = rt::brute_force_distances<float>(res,
+                                                       d_data.data_handle(),
+                                                       n,
+                                                       d_queries.data_handle(),
+                                                       nq,
+                                                       sh.dim,
+                                                       DistanceType::L2Expanded,
+                                                       nullptr);
+    const auto radii = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 60);
+    auto d_radii     = test::to_device(res, radii);
+    const auto qv    = raft::make_const_mdspan(d_queries.view());
+    const auto rv    = raft::make_const_mdspan(d_radii.view());
+    bitplane_index_params ip;
+    ip.n_lists      = 16;
+    ip.bits_per_dim = 0;
+    for (auto b : sh.level_bits) {
+      ip.bits_per_dim += b;
+    }
+    ip.level_bits = sh.level_bits;
+    auto a        = build(res, ip, raft::make_const_mdspan(d_data.view()));
+    std::vector<bitplane_index<float, int64_t>> others;
+    others.push_back(test::relayout(res, a, record_layout::packed, 0));
+    others.push_back(test::relayout(res, a, record_layout::aligned, 1));
+    others.push_back(test::relayout(res, a, record_layout::packed, 1));
+    if (sh.level_bits.size() > 2) {  // level 1 in device memory, level 2 on the host
+      others.push_back(test::relayout(res, a, record_layout::aligned, 2));
+      others.push_back(test::relayout(res, a, record_layout::packed, 2));
+    }
+    if (sh.dim == 96) {  // 48-byte packed records against 64-byte aligned ones
+      EXPECT_EQ(a.level_record_bytes(1), 64u);
+      EXPECT_EQ(others[0].level_record_bytes(1), 48u);
+    }
+    range_search_params plain, exact, best;
+    exact.exact = true;
+    best.max_k  = 25;
+    best.select = cuvs::neighbors::range_select::best;
+    for (const auto* sp : {&plain, &exact, &best}) {
+      const auto want = owning_search(res, *sp, a, qv, rv);
+      for (const auto& o : others) {
+        rt::expect_identical(owning_search(res, *sp, o, qv, rv), want);
+      }
+    }
+  }
+}
+
+/**
  * An index owns its memory: built, and loaded, with its refine levels and id map in pinned host
  * memory under resources destroyed right after, it is searched with other resources (the same
  * answer as the index it was serialized from, the brute-force answer for the build) and destroyed

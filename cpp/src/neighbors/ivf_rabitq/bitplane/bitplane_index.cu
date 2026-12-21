@@ -32,31 +32,45 @@ auto checked_rows(int64_t n_rows) -> int64_t { return detail::bitplane::checked_
 }  // namespace
 
 namespace {
+/** Bytes between rows of level `k` (level 0's code rows, or a later level's records). */
+auto level_stride(uint32_t padded_dim,
+                  const std::vector<uint32_t>& level_bits,
+                  record_layout layout,
+                  uint32_t k) -> uint32_t
+{
+  return k == 0 ? padded_dim * level_bits[0] / 8
+                : detail::bitplane::record_bytes(
+                    padded_dim, level_bits[k], detail::bitplane::record_alignment(layout));
+}
+
 /**
- * Bytes of the codes of levels [first, last) (no overflow: the constructor checks the rows and the
- * dimension first, so n_rows * padded_dim * 8 < 2^63).
+ * Bytes of the array of level `k` (no overflow: the constructor checks the rows and the dimension
+ * first, so every level is below 2^63 bytes).
  */
-auto code_bytes(int64_t n_rows,
-                uint32_t padded_dim,
-                const std::vector<uint32_t>& level_bits,
-                uint32_t first,
-                uint32_t last) -> int64_t
+auto level_array_bytes(int64_t n_rows,
+                       uint32_t padded_dim,
+                       const std::vector<uint32_t>& level_bits,
+                       record_layout layout,
+                       uint32_t k) -> int64_t
+{
+  return k == 0 ? n_rows * padded_dim * level_bits[0] / 8
+                : detail::bitplane::record_level_bytes(
+                    n_rows, level_stride(padded_dim, level_bits, layout, k));
+}
+
+/** Bytes of the arrays of levels [first, last). */
+auto levels_bytes(int64_t n_rows,
+                  uint32_t padded_dim,
+                  const std::vector<uint32_t>& level_bits,
+                  record_layout layout,
+                  uint32_t first,
+                  uint32_t last) -> int64_t
 {
   int64_t total = 0;
   for (uint32_t k = first; k < last; k++) {
-    total += n_rows * padded_dim * level_bits[k] / 8;
+    total += level_array_bytes(n_rows, padded_dim, level_bits, layout, k);
   }
   return total;
-}
-
-/** Number of fp32 factor levels among [first, last). */
-auto fp32_factor_levels(uint32_t first, uint32_t last, factor_dtype level0) -> int64_t
-{
-  int64_t n = 0;
-  for (uint32_t k = first; k < last; k++) {
-    n += (k == 0 && level0 == factor_dtype::float16) ? 0 : 1;
-  }
-  return n;
 }
 
 auto resolve_device_levels(uint32_t device_levels, size_t n_levels) -> uint32_t
@@ -116,8 +130,7 @@ struct bitplane_index<T, IdxT>::pinned_arrays {
     return static_cast<V*>(p);
   }
 
-  uint8_t* codes = nullptr;  ///< the codes of the host levels
-  float* factors = nullptr;  ///< their fp32 factors
+  uint8_t* codes = nullptr;  ///< the records of the host levels
   IdxT* ids      = nullptr;  ///< the id map, when it is in host memory
 
  private:
@@ -153,7 +166,8 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
                                         rotation_kind rotation,
                                         factor_dtype level0_factors,
                                         uint32_t device_levels,
-                                        memory_placement id_map)
+                                        memory_placement id_map,
+                                        record_layout refine_records)
   : metric_(metric),
     n_rows_(checked_rows(n_rows)),
     dim_(dim),
@@ -164,6 +178,7 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
     f0_dtype_(level0_factors),
     device_levels_(resolve_device_levels(device_levels, level_bits.size())),
     id_map_(id_map),
+    refine_records_(refine_records),
     centers_(raft::make_device_matrix<float, int64_t>(res, n_lists, dim)),
     center_norms_(raft::make_device_vector<float, int64_t>(res, n_lists)),
     rotated_centers_(raft::make_device_matrix<float, int64_t>(res, n_lists, padded(dim))),
@@ -193,18 +208,19 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
                "ivf_rabitq bit-plane index: device_levels must be in [1, number of levels] (or 0)");
   RAFT_EXPECTS(id_map == memory_placement::device || id_map == memory_placement::host,
                "ivf_rabitq bit-plane index: invalid id map placement");
+  RAFT_EXPECTS(refine_records == record_layout::aligned || refine_records == record_layout::packed,
+               "ivf_rabitq bit-plane index: invalid record layout");
   const uint32_t nl = n_levels();
   codes_            = raft::make_device_vector<uint8_t, int64_t>(
-    res, code_bytes(n_rows, padded_dim_, level_bits, 0, device_levels_));
+    res, levels_bytes(n_rows, padded_dim_, level_bits, refine_records_, 0, device_levels_));
   factors_ = raft::make_device_vector<float, int64_t>(
-    res, fp32_factor_levels(0, device_levels_, f0_dtype_) * n_rows * 4);
+    res, f0_dtype_ == factor_dtype::float32 ? n_rows * 4 : 0);
   if (device_levels_ < nl || id_map == memory_placement::host) {
     pinned_ = std::make_shared<pinned_arrays>();
     if (device_levels_ < nl) {
       pinned_->codes = pinned_->template allocate<uint8_t>(
-        code_bytes(n_rows, padded_dim_, level_bits, device_levels_, nl), "the host code levels");
-      pinned_->factors = pinned_->template allocate<float>(
-        fp32_factor_levels(device_levels_, nl, f0_dtype_) * n_rows * 4, "their factors");
+        levels_bytes(n_rows, padded_dim_, level_bits, refine_records_, device_levels_, nl),
+        "the host code levels");
     }
     if (id_map == memory_placement::host) {
       pinned_->ids = pinned_->template allocate<IdxT>(n_rows, "the id map");
@@ -218,22 +234,40 @@ void bitplane_index<T, IdxT>::set_pointers()
 {
   const uint32_t nl = n_levels();
   level_ptr_.assign(nl, nullptr);
-  factor_ptr_.assign(nl, nullptr);
-  uint8_t* hc      = device_pointer(pinned_ ? pinned_->codes : nullptr);
-  float* hf        = device_pointer(pinned_ ? pinned_->factors : nullptr);
-  int64_t code_off = 0, factor_off = 0;
-  for (uint32_t k = 0; k < nl; k++) {
-    if (k == device_levels_) { code_off = factor_off = 0; }
-    const bool dev = k < device_levels_;
-    level_ptr_[k]  = (dev ? codes_.data_handle() : hc) + code_off;
-    code_off += n_rows_ * padded_dim_ * level_bits_[k] / 8;
-    if (!(k == 0 && f0_dtype_ == factor_dtype::float16)) {
-      factor_ptr_[k] = (dev ? factors_.data_handle() : hf) + factor_off;
-      factor_off += n_rows_ * 4;
-    }
+  uint8_t* hc = device_pointer(pinned_ ? pinned_->codes : nullptr);
+  // device: the records of levels 1 .. device_levels - 1 (whole 4 KiB blocks each), then level 0;
+  // host: the records of the other levels
+  int64_t off = 0;
+  for (uint32_t k = 1; k < nl; k++) {
+    if (k == device_levels_) { off = 0; }
+    level_ptr_[k] = (k < device_levels_ ? codes_.data_handle() : hc) + off;
+    off += level_array_bytes(n_rows_, padded_dim_, level_bits_, refine_records_, k);
   }
+  level_ptr_[0] =
+    codes_.data_handle() +
+    levels_bytes(n_rows_, padded_dim_, level_bits_, refine_records_, 1, device_levels_);
   ids_ptr_ = id_map_ == memory_placement::device ? indices_.data_handle()
                                                  : device_pointer(pinned_ ? pinned_->ids : nullptr);
+}
+
+template <typename T, typename IdxT>
+auto bitplane_index<T, IdxT>::level_record_bytes(uint32_t k) const noexcept -> uint32_t
+{
+  return level_stride(padded_dim_, level_bits_, refine_records_, k);
+}
+template <typename T, typename IdxT>
+auto bitplane_index<T, IdxT>::level_row_offset(uint32_t k, int64_t pos) const noexcept -> int64_t
+{
+  // in 64 bits for every position (the kernels' row_offset takes positions below 2^31)
+  const int64_t stride    = level_stride(padded_dim_, level_bits_, refine_records_, k);
+  const int64_t per_block = k == 0 ? 0 : detail::bitplane::records_per_block(stride);
+  if (per_block == 0) { return pos * stride; }
+  return pos / per_block * detail::bitplane::kRecordBlockBytes + pos % per_block * stride;
+}
+template <typename T, typename IdxT>
+auto bitplane_index<T, IdxT>::level_bytes(uint32_t k) const noexcept -> int64_t
+{
+  return level_array_bytes(n_rows_, padded_dim_, level_bits_, refine_records_, k);
 }
 
 template <typename T, typename IdxT>

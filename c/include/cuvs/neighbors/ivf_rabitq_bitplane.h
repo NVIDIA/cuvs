@@ -71,6 +71,28 @@ enum cuvsIvfRabitqBitplaneFactorDtype {
 };
 
 /**
+ * @brief The padding of the refine-level records (the levels after the first).
+ *
+ * Every refine level stores one record per row: the level's codes, then its four fp32 factors at
+ * the next multiple of 16 bytes, then zero padding. It trades the memory the records take against
+ * how fast a search reads them.
+ */
+enum cuvsIvfRabitqBitplaneRecordLayout {
+  /**
+   * Records padded to a multiple of 32 bytes, the sector the device reads, so that every record
+   * starts a sector: the fastest reads. With 2-bit levels and 128 padded dimensions (65 to 128
+   * dimensions) a record takes 64 bytes for 48 bytes of codes and factors (+33%).
+   */
+  CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED = 0,
+  /**
+   * Records padded to a multiple of 16 bytes: almost no memory over the codes and factors (48 bytes
+   * per row with 2-bit levels and 128 padded dimensions, that is 65 to 128 dimensions; 85 records
+   * to a 4 KiB block), slightly slower reads than CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED.
+   */
+  CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED = 1,
+};
+
+/**
  * @brief Parameters to build a bit-plane IVF-RaBitQ index.
  */
 struct cuvsIvfRabitqBitplaneIndexParams {
@@ -92,6 +114,13 @@ struct cuvsIvfRabitqBitplaneIndexParams {
   uint32_t level_bits[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
   /** Storage type of the level-0 factors. */
   enum cuvsIvfRabitqBitplaneFactorDtype level0_factors;
+  /**
+   * The padding of the refine levels' records (CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED by default;
+   * see cuvsIvfRabitqBitplaneRecordLayout for the memory each layout takes and the speed it buys
+   * with refine levels in pinned host memory). With every level in device memory, the layout does
+   * not change the search speed (within 1%).
+   */
+  enum cuvsIvfRabitqBitplaneRecordLayout refine_records;
   /** The number of iterations searching for k-means centers. */
   uint32_t kmeans_n_iters;
   /**
@@ -372,6 +401,16 @@ CUVS_EXPORT cuvsError_t
 cuvsIvfRabitqBitplaneIndexGetPlacement(cuvsIvfRabitqBitplaneIndex_t index,
                                        uint32_t* device_levels,
                                        enum cuvsIvfRabitqBitplanePlacement* id_map);
+
+/**
+ * @brief The padding of the refine levels' records of a built index
+ *
+ * @param[in] index the index
+ * @param[out] refine_records the record layout
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
+  cuvsIvfRabitqBitplaneIndex_t index, enum cuvsIvfRabitqBitplaneRecordLayout* refine_records);
 
 /**
  * @brief Whether rows are attached to the index (in memory or as a file), as a search needs
@@ -774,11 +813,29 @@ struct cuvsIvfRabitqBitplaneMemory {
   uint64_t level_code_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
   /** Factor bytes of every level. */
   uint64_t level_factor_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
+  /**
+   * Record padding bytes of every level: for the levels after the first, the rest of their records
+   * (the padding of every record and the tails of the 4 KiB blocks); 0 for level 0. With 2-bit
+   * levels and 128 padded dimensions it is a third of the codes and factors (`n_rows * 16` bytes
+   * per level) with aligned records.
+   */
+  uint64_t level_padding_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
+  /**
+   * Bytes per row of every level: `padded_dim * bits / 8` for level 0, the record size for later
+   * levels (see `refine_records`).
+   */
+  uint32_t level_record_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
   /** Whether every level (and its factors) is in device memory. */
   bool level_on_device[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS];
-  /** Device memory of the index: device levels and factors, lists, centroids, rotation. */
+  /**
+   * Device memory of the index: levels in device memory (codes, factors and record padding),
+   * lists, centroids, rotation.
+   */
   uint64_t device_bytes;
-  /** Pinned host memory of the index: the levels in host memory (and the id map there). */
+  /**
+   * Pinned host memory of the index: the levels kept in host memory (with their record padding),
+   * and the id map there.
+   */
   uint64_t host_bytes;
   /** The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). */
   uint64_t row_bytes;

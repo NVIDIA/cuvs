@@ -28,11 +28,71 @@ namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
  * row of level k is padded_dim * b_k / 8 bytes; 32 dimensions take b_k 32-bit words.
  */
 
-/** One pointer per code level: levels may live in different memories. */
+/**
+ * One array per code level (levels may live in different memories): row `pos` of level `k` is at
+ * `p[k] + row_offset(pos, stride[k], per_block[k])`, its code bits first (see common.cuh).
+ */
 template <typename P>
 struct level_ptrs {
   P p[kMaxLevels];
+  uint32_t stride[kMaxLevels];
+  uint32_t per_block[kMaxLevels];
+
+  /** Start of the row at position `pos` of level `k`. */
+  __host__ __device__ auto row(int k, int64_t pos) const -> P
+  {
+    return p[k] + row_offset(pos, stride[k], per_block[k]);
+  }
 };
+
+/** Level `k` of `levels` as plain rows of its code bits (`padded_dim * b_k / 8` bytes). */
+template <typename P>
+inline void set_plain_level(level_ptrs<P>& levels, int k, P base, uint32_t padded_dim, uint32_t b)
+{
+  levels.p[k]         = base;
+  levels.stride[k]    = padded_dim * b / 8;
+  levels.per_block[k] = 0;
+}
+
+/** Level `k` of `levels` as records of `stride` bytes (see common.cuh). */
+template <typename P>
+inline void set_record_level(level_ptrs<P>& levels, int k, P base, uint32_t stride)
+{
+  levels.p[k]         = base;
+  levels.stride[k]    = stride;
+  levels.per_block[k] = records_per_block(stride);
+}
+
+/** The levels of an index: level 0 plain, later levels records (`P`: `uint8_t*` or const). */
+template <typename P, typename Index>
+inline auto index_levels(Index& index) -> level_ptrs<P>
+{
+  level_ptrs<P> out{};
+  for (uint32_t k = 0; k < index.n_levels(); k++) {
+    if (k == 0) {
+      set_plain_level<P>(out, 0, index.level_data(0), index.padded_dim(), index.level_bits()[0]);
+    } else {
+      set_record_level<P>(out, k, index.level_data(k), index.level_record_bytes(k));
+    }
+  }
+  return out;
+}
+
+/**
+ * Where the build writes every level's fp32 factors: level 0's factor array (none with fp16
+ * level-0 factors), and the records of the later levels (after their codes).
+ */
+template <typename Index>
+inline auto index_factor_rows(Index& index) -> level_ptrs<uint8_t*>
+{
+  auto out = index_levels<uint8_t*>(index);
+  for (uint32_t k = 1; k < index.n_levels(); k++) {
+    out.p[k] += record_factor_offset(index.padded_dim() * index.level_bits()[k] / 8);
+  }
+  out.p[0]      = reinterpret_cast<uint8_t*>(index.level0_factor_data());
+  out.stride[0] = kRecordFactorBytes;
+  return out;
+}
 
 /**
  * Pack codes into levels: one thread per (row, 32-dimension group). Row `i` of `codes` goes to
@@ -57,11 +117,10 @@ RAFT_KERNEL pack_levels_kernel(const uint8_t* __restrict__ codes,
       const uint32_t b     = layout.bits[k];
       const uint32_t shift = layout.total_bits - layout.prefix[k];
       const uint32_t mask  = (1u << b) - 1u;
-      const int64_t rb     = int64_t{padded_dim} * b / 8;
-      auto* out     = reinterpret_cast<uint32_t*>(levels.p[k] + pos * rb + int64_t{grp} * 4 * b);
-      uint64_t acc  = 0;
-      uint32_t nacc = 0;
-      uint32_t wout = 0;
+      auto* out            = reinterpret_cast<uint32_t*>(levels.row(k, pos) + int64_t{grp} * 4 * b);
+      uint64_t acc         = 0;
+      uint32_t nacc        = 0;
+      uint32_t wout        = 0;
       for (uint32_t d = 0; d < 32; d++) {
         acc |= static_cast<uint64_t>((c[d] >> shift) & mask) << nacc;
         nacc += b;
@@ -95,9 +154,7 @@ RAFT_KERNEL unpack_levels_kernel(level_ptrs<const uint8_t*> levels,
     uint8_t out[32]    = {};
     for (int k = 0; k < n_levels; k++) {
       const uint32_t b = layout.bits[k];
-      const int64_t rb = int64_t{padded_dim} * b / 8;
-      const auto* in =
-        reinterpret_cast<const uint32_t*>(levels.p[k] + row * rb + int64_t{grp} * 4 * b);
+      const auto* in = reinterpret_cast<const uint32_t*>(levels.row(k, row) + int64_t{grp} * 4 * b);
       const uint32_t mask = (1u << b) - 1u;
       for (uint32_t d = 0; d < 32; d++) {
         const uint32_t bit = d * b;
@@ -133,7 +190,7 @@ inline void pack_levels(raft::resources const& res,
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
-/** Levels concatenated in level order ([sum_k n_rows * padded_dim * b_k / 8]). */
+/** Plain levels concatenated in level order ([sum_k n_rows * padded_dim * b_k / 8]). */
 template <typename P>
 inline auto concatenated_levels(P base, int64_t n_rows, uint32_t padded_dim, const level_layout& l)
   -> level_ptrs<P>
@@ -141,7 +198,7 @@ inline auto concatenated_levels(P base, int64_t n_rows, uint32_t padded_dim, con
   level_ptrs<P> out{};
   int64_t offset = 0;
   for (int k = 0; k < l.n_levels; k++) {
-    out.p[k] = base + offset;
+    set_plain_level(out, k, base + offset, padded_dim, l.bits[k]);
     offset += n_rows * padded_dim * l.bits[k] / 8;
   }
   return out;
@@ -176,7 +233,8 @@ __device__ inline void atomic_max_nonneg(float* addr, float v)
  * @param codes per-dimension B-bit codes [n_rows, padded_dim]
  * @param labels list of every row [n_rows]
  * @param rotated_centers rotated centroids [n_lists, padded_dim]
- * @param factors output, one pointer per level (by position)
+ * @param factors output: row `pos` of level `l` takes the float4 at `factors.row(l, pos)` (none
+ *   where `factors.p[l]` is null)
  * @param max_residual_norms per-list max |r| (atomic max)
  * @param max_level0 per-list max |factor| of level 0 [n_lists, 4] (atomic max), or null
  */
@@ -189,7 +247,7 @@ RAFT_KERNEL level_factors_kernel(const float* __restrict__ residuals,
                                  level_layout layout,
                                  bool l2,
                                  const int64_t* __restrict__ positions,
-                                 level_ptrs<float4*> factors,
+                                 level_ptrs<uint8_t*> factors,
                                  float* __restrict__ max_residual_norms,
                                  float* __restrict__ max_level0)
 {
@@ -269,7 +327,7 @@ RAFT_KERNEL level_factors_kernel(const float* __restrict__ residuals,
                                      static_cast<float>(fa),
                                      __double2float_ru(fe),
                                      __double2float_ru(fw));
-        if (factors.p[l] != nullptr) { factors.p[l][pos] = f; }
+        if (factors.p[l] != nullptr) { *reinterpret_cast<float4*>(factors.row(l, pos)) = f; }
         if (l == 0 && max_level0 != nullptr) {
           float* m = max_level0 + int64_t{list} * 4;
           atomic_max_nonneg(m + 0, fabsf(f.x));

@@ -65,6 +65,27 @@ enum cuvsIvfRabitqBitplaneFactorDtype {
 | `CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32` | `0` |
 | `CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16` | `1` |
 
+<a id="cuvsivfrabitqbitplanerecordlayout"></a>
+### cuvsIvfRabitqBitplaneRecordLayout
+
+The padding of the refine-level records (the levels after the first).
+
+Every refine level stores one record per row: the level's codes, then its four fp32 factors at the next multiple of 16 bytes, then zero padding. It trades the memory the records take against how fast a search reads them.
+
+```c
+enum cuvsIvfRabitqBitplaneRecordLayout {
+  CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED = 0,
+  CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED` | `1` |
+
 <a id="cuvsivfrabitqbitplaneindexparams"></a>
 ### cuvsIvfRabitqBitplaneIndexParams
 
@@ -78,6 +99,7 @@ struct cuvsIvfRabitqBitplaneIndexParams {
   uint32_t n_levels;
   uint32_t level_bits;
   enum cuvsIvfRabitqBitplaneFactorDtype level0_factors;
+  enum cuvsIvfRabitqBitplaneRecordLayout refine_records;
   uint32_t kmeans_n_iters;
   cuvsKMeansType kmeans_type;
   uint32_t max_train_points_per_cluster;
@@ -100,6 +122,7 @@ struct cuvsIvfRabitqBitplaneIndexParams {
 | `n_levels` | `uint32_t` | The number of code levels in `level_bits` (at most CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS); 0 uses 2-bit levels (`bits_per_dim` must then be even). |
 | `level_bits` | `uint32_t` | The bits of every code level, most significant first (the first `n_levels` entries); they sum to `bits_per_dim`. Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4 bits. |
 | `level0_factors` | [`enum cuvsIvfRabitqBitplaneFactorDtype`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanefactordtype) | Storage type of the level-0 factors. |
+| `refine_records` | [`enum cuvsIvfRabitqBitplaneRecordLayout`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerecordlayout) | The padding of the refine levels' records (CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED by default; see cuvsIvfRabitqBitplaneRecordLayout for the memory each layout takes and the speed it buys with refine levels in pinned host memory). With every level in device memory, the layout does not change the search speed (within 1%). |
 | `kmeans_n_iters` | `uint32_t` | The number of iterations searching for k-means centers. |
 | `kmeans_type` | [`cuvsKMeansType`](/api-reference/c-api-cluster-kmeans#cuvskmeanstype) | The k-means flavour of the coarse quantizer: balanced (equal-sized lists) or Lloyd's (centers that follow the clusters: fewer lists per answer on clustered data, more list-size skew). |
 | `max_train_points_per_cluster` | `uint32_t` | The number of data vectors per cluster used to train the k-means centers (at least 1). |
@@ -446,6 +469,27 @@ enum cuvsIvfRabitqBitplanePlacement* id_map);
 | `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
 | `device_levels` | out | `uint32_t*` | the number of leading levels in device memory (the others are in pinned host memory) |
 | `id_map` | out | [`enum cuvsIvfRabitqBitplanePlacement*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneplacement) | placement of the position -&gt; dataset index map |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetrefinerecordlayout"></a>
+### cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout
+
+The padding of the refine levels' records of a built index
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
+cuvsIvfRabitqBitplaneIndex_t index, enum cuvsIvfRabitqBitplaneRecordLayout* refine_records);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `refine_records` | out | [`enum cuvsIvfRabitqBitplaneRecordLayout*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerecordlayout) | the record layout |
 
 **Returns**
 
@@ -850,6 +894,8 @@ struct cuvsIvfRabitqBitplaneMemory {
   uint32_t level_bits;
   uint64_t level_code_bytes;
   uint64_t level_factor_bytes;
+  uint64_t level_padding_bytes;
+  uint32_t level_record_bytes;
   bool level_on_device;
   uint64_t device_bytes;
   uint64_t host_bytes;
@@ -866,9 +912,11 @@ struct cuvsIvfRabitqBitplaneMemory {
 | `level_bits` | `uint32_t` | Code bits per dimension of every level (the first `n_levels` entries). |
 | `level_code_bytes` | `uint64_t` | Code bytes of every level. |
 | `level_factor_bytes` | `uint64_t` | Factor bytes of every level. |
+| `level_padding_bytes` | `uint64_t` | Record padding bytes of every level: for the levels after the first, the rest of their records (the padding of every record and the tails of the 4 KiB blocks); 0 for level 0. With 2-bit levels and 128 padded dimensions it is a third of the codes and factors (`n_rows * 16` bytes per level) with aligned records. |
+| `level_record_bytes` | `uint32_t` | Bytes per row of every level: `padded_dim * bits / 8` for level 0, the record size for later levels (see `refine_records`). |
 | `level_on_device` | `bool` | Whether every level (and its factors) is in device memory. |
-| `device_bytes` | `uint64_t` | Device memory of the index: device levels and factors, lists, centroids, rotation. |
-| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels in host memory (and the id map there). |
+| `device_bytes` | `uint64_t` | Device memory of the index: levels in device memory (codes, factors and record padding), lists, centroids, rotation. |
+| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory (with their record padding), and the id map there. |
 | `row_bytes` | `uint64_t` | The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). |
 | `has_search` | `bool` | Whether `search` is filled (search parameters were given). |
 

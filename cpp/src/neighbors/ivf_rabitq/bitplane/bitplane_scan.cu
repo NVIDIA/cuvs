@@ -220,8 +220,17 @@ template <int S>
 void launch_refine_lanes(raft::resources const& res, const refine_args& args)
 {
   constexpr int kThreads = 256;
-  const int grid = persistent_grid(reinterpret_cast<const void*>(refine_kernel<S>), kThreads, 0);
-  refine_kernel<S><<<grid, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(args);
+  auto stream            = raft::resource::get_cuda_stream(res).get();
+  if (args.staged) {
+    const size_t smem = refine_smem_bytes(args, kThreads, S);
+    const int grid =
+      persistent_grid(reinterpret_cast<const void*>(refine_kernel<S, true>), kThreads, smem);
+    refine_kernel<S, true><<<grid, kThreads, smem, stream>>>(args);
+  } else {
+    const int grid =
+      persistent_grid(reinterpret_cast<const void*>(refine_kernel<S, false>), kThreads, 0);
+    refine_kernel<S, false><<<grid, kThreads, 0, stream>>>(args);
+  }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 

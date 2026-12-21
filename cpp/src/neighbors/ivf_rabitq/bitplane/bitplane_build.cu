@@ -152,8 +152,20 @@ auto bitplane_memory(int64_t n_rows,
     l.bits         = level_bits[k];
     l.code_bytes   = n * pd * level_bits[k] / 8;
     l.factor_bytes = n * ((k == 0 && params.level0_factors == factor_dtype::float16) ? 8 : 16);
-    l.on_device    = k < device_levels;
-    (l.on_device ? est.device_bytes : est.host_bytes) += l.code_bytes + l.factor_bytes;
+    l.record_bytes = static_cast<uint32_t>(pd * level_bits[k] / 8);
+    if (k > 0) {
+      const auto stride =
+        detail::bitplane::record_bytes(static_cast<uint32_t>(pd),
+                                       level_bits[k],
+                                       detail::bitplane::record_alignment(params.refine_records));
+      l.record_bytes = stride;
+      l.padding_bytes =
+        static_cast<uint64_t>(detail::bitplane::record_level_bytes(n_rows, stride)) - l.code_bytes -
+        l.factor_bytes;
+    }
+    l.on_device = k < device_levels;
+    (l.on_device ? est.device_bytes : est.host_bytes) +=
+      l.code_bytes + l.factor_bytes + l.padding_bytes;
     est.levels.push_back(l);
   }
   const uint64_t nl = params.n_lists;

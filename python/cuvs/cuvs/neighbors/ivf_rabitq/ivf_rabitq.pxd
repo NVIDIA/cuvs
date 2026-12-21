@@ -36,6 +36,10 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32
         CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16
 
+    ctypedef enum cuvsIvfRabitqBitplaneRecordLayout:
+        CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED
+        CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED
+
     ctypedef enum cuvsIvfRabitqBitplaneScanKernel:
         CUVS_IVF_RABITQ_BITPLANE_SCAN_AUTO
         CUVS_IVF_RABITQ_BITPLANE_SCAN_DP4A
@@ -53,6 +57,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         uint32_t n_levels
         uint32_t level_bits[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         cuvsIvfRabitqBitplaneFactorDtype level0_factors
+        cuvsIvfRabitqBitplaneRecordLayout refine_records
         uint32_t kmeans_n_iters
         cuvsKMeansType kmeans_type
         uint32_t max_train_points_per_cluster
@@ -128,6 +133,10 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         cuvsIvfRabitqBitplaneIndex_t index,
         uint32_t* device_levels,
         cuvsIvfRabitqBitplanePlacement* id_map)
+
+    cuvsError_t cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
+        cuvsIvfRabitqBitplaneIndex_t index,
+        cuvsIvfRabitqBitplaneRecordLayout* refine_records)
 
     cuvsError_t cuvsIvfRabitqBitplaneIndexHasRows(
         cuvsIvfRabitqBitplaneIndex_t index, bool* has_rows)
@@ -224,6 +233,8 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         uint32_t level_bits[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint64_t level_code_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint64_t level_factor_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
+        uint64_t level_padding_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
+        uint32_t level_record_bytes[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         bool level_on_device[CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS]
         uint64_t device_bytes
         uint64_t host_bytes

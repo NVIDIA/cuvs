@@ -1079,7 +1079,7 @@ void search_into_sink(raft::resources const& res,
   // 4. level-0 scan
   scan_args sa{};
   sa.level0        = index.level_data(0);
-  sa.factors       = reinterpret_cast<const float4*>(index.level_factor_data(0));
+  sa.factors       = reinterpret_cast<const float4*>(index.level0_factor_data());
   sa.factors_half  = index.level0_factors_half().data_handle();
   sa.factor_scales = sa.factors == nullptr ? index.level0_factor_scales().data_handle() : nullptr;
   sa.bitset        = bitset;
@@ -1115,10 +1115,7 @@ void search_into_sink(raft::resources const& res,
   launch_scan(res, sa, choice, layout.bits[0]);
 
   // 5. refine levels: level l reads levels 0..l
-  level_ptrs<const uint8_t*> levels{};
-  for (uint32_t k = 0; k < n_levels; k++) {
-    levels.p[k] = index.level_data(k);
-  }
+  const auto levels = index_levels<const uint8_t*>(index);
   for (uint32_t l = 1; l <= n_refine; l++) {
     band& in = level_out(l - 1);
     stop_full_queries(in.sink(), in.n, out, stream.get());
@@ -1127,17 +1124,18 @@ void search_into_sink(raft::resources const& res,
     band& next = level_out(l);
     if (l >= 2 && &next != &check) { next.reset(stream.get()); }  // band (l % 2) was level l-2's
     refine_args ra{};
-    ra.in                 = in.source();
-    ra.levels             = levels;
-    ra.layout             = layout;
-    ra.level              = l;
-    ra.factors            = reinterpret_cast<const float4*>(index.level_factor_data(l));
-    ra.ids                = index.indices().data_handle();
-    ra.u                  = u;
-    ra.qp                 = qp;
-    ra.cq                 = plan.centroid_scores.data();
-    ra.qn2                = qn2;
-    ra.center_norms       = index.center_norms().data_handle();
+    ra.in     = in.source();
+    ra.levels = levels;
+    ra.layout = layout;
+    ra.level  = l;
+    set_refine_slots(ra, pd, layout);
+    ra.staged       = l >= index.device_levels();  // levels 1..l include a level in host memory
+    ra.ids          = index.indices().data_handle();
+    ra.u            = u;
+    ra.qp           = qp;
+    ra.cq           = plan.centroid_scores.data();
+    ra.qn2          = qn2;
+    ra.center_norms = index.center_norms().data_handle();
     ra.max_residual_norms = index.max_residual_norms().data_handle();
     ra.n_lists            = nl;
     ra.padded_dim         = pd;

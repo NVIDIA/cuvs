@@ -63,6 +63,10 @@ _FACTOR_DTYPES = {
     "float32": CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32,
     "float16": CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16,
 }
+_RECORD_LAYOUTS = {
+    "aligned": CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED,
+    "packed": CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED,
+}
 _KMEANS_TYPES = {
     "balanced": cuvsKMeansType.CUVS_KMEANS_TYPE_KMEANS_BALANCED,
     "lloyd": cuvsKMeansType.CUVS_KMEANS_TYPE_KMEANS,
@@ -121,6 +125,17 @@ cdef class BitplaneIndexParams:
     level0_factors : str, default = "float32"
         Storage type of the level-0 correction factors, "float32" (16 bytes
         per row) or "float16" (8 bytes per row; the bounds stay rigorous).
+    refine_records : str, default = "aligned"
+        The padding of the records of the refine levels (the levels after
+        the first, which store one record of codes and factors per row):
+        "aligned" (a multiple of 32 bytes, the sector the device reads: the
+        fastest reads) or "packed" (a multiple of 16 bytes: almost no memory
+        over the codes and factors, slightly slower reads). With 2-bit
+        levels and 65 to 128 dimensions a record takes 64 bytes aligned and
+        48 bytes packed. With the refine levels in pinned host memory aligned
+        records search fastest and packed ones slightly slower; with every
+        level in device memory the layout does not change the search speed
+        (within 1%).
     kmeans_n_iters : int, default = 20
         The number of iterations searching for k-means centers.
     kmeans_type : str, default = "balanced"
@@ -163,6 +178,7 @@ cdef class BitplaneIndexParams:
                  bits_per_dim=None,
                  level_bits=None,
                  level0_factors=None,
+                 refine_records=None,
                  kmeans_n_iters=None,
                  kmeans_type=None,
                  max_train_points_per_cluster=None,
@@ -191,6 +207,10 @@ cdef class BitplaneIndexParams:
             self.params.level0_factors = \
                 <cuvsIvfRabitqBitplaneFactorDtype><int>_choice(
                     _FACTOR_DTYPES, level0_factors, "level0_factors")
+        if refine_records is not None:
+            self.params.refine_records = \
+                <cuvsIvfRabitqBitplaneRecordLayout><int>_choice(
+                    _RECORD_LAYOUTS, refine_records, "refine_records")
         if kmeans_n_iters is not None:
             self.params.kmeans_n_iters = kmeans_n_iters
         if kmeans_type is not None:
@@ -238,6 +258,10 @@ cdef class BitplaneIndexParams:
     @property
     def level0_factors(self):
         return _name_of(_FACTOR_DTYPES, self.params.level0_factors)
+
+    @property
+    def refine_records(self):
+        return _name_of(_RECORD_LAYOUTS, self.params.refine_records)
 
     @property
     def kmeans_n_iters(self):
@@ -619,6 +643,15 @@ cdef class BitplaneIndex:
         check_cuvs(cuvsIvfRabitqBitplaneIndexGetPlacement(
             self.index, NULL, &id_map))
         return _name_of(_PLACEMENTS, id_map)
+
+    @property
+    def refine_records(self):
+        """ The padding of the refine levels' records. """
+        self._check_trained()
+        cdef cuvsIvfRabitqBitplaneRecordLayout refine_records
+        check_cuvs(cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
+            self.index, &refine_records))
+        return _name_of(_RECORD_LAYOUTS, refine_records)
 
     @property
     def has_rows(self):
@@ -1191,10 +1224,14 @@ def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim,
     -------
     estimate : dict
         ``levels`` (one dict per code level: ``bits``, ``code_bytes``,
-        ``factor_bytes``, ``on_device``), ``device_bytes`` and
-        ``host_bytes`` (the index), ``row_bytes`` (the rows, wherever they
-        are attached) and ``search`` (None, or a dict of ``batch``,
-        ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes`` and
+        ``factor_bytes``, ``padding_bytes`` (for the levels after the first,
+        the rest of their records: the padding of every record and the tails
+        of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per
+        row: the codes for level 0, the record for later levels) and
+        ``on_device``), ``device_bytes`` and ``host_bytes`` (the index, with
+        the record padding), ``row_bytes`` (the rows, wherever they are
+        attached) and ``search`` (None, or a dict of ``batch``, ``group``,
+        ``band_bytes``, ``plan_bytes``, ``query_bytes`` and
         ``total_bytes``).
 
     Examples
@@ -1204,6 +1241,15 @@ def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim,
     >>> estimate = ivf_rabitq.memory_estimate(params, 10**6, 128)
     >>> [level["code_bytes"] for level in estimate["levels"]]
     [32000000, 32000000, 32000000]
+    >>> [level["record_bytes"] for level in estimate["levels"]]
+    [32, 64, 64]
+    >>> [level["padding_bytes"] for level in estimate["levels"]]
+    [0, 16000000, 16000000]
+    >>> packed = ivf_rabitq.BitplaneIndexParams(level_bits=[2, 2, 2],
+    ...                                         refine_records="packed")
+    >>> estimate = ivf_rabitq.memory_estimate(packed, 10**6, 128)
+    >>> [level["record_bytes"] for level in estimate["levels"]]
+    [32, 48, 48]
     >>> estimate["row_bytes"]
     256000000
     """
@@ -1221,6 +1267,8 @@ def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim,
     levels = [{"bits": m.level_bits[k],
                "code_bytes": m.level_code_bytes[k],
                "factor_bytes": m.level_factor_bytes[k],
+               "padding_bytes": m.level_padding_bytes[k],
+               "record_bytes": m.level_record_bytes[k],
                "on_device": m.level_on_device[k]}
               for k in range(m.n_levels)]
     search = None

@@ -636,6 +636,96 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
 }
 
 /**
+ * Aligned and packed refine records, in device or host memory, give the same answers; the index
+ * reports its layout, serialization keeps it, and an unknown layout is rejected.
+ */
+TEST(IvfRabitqBitplaneC, RefineRecordLayouts)
+{
+  raft::resources rr;
+  const int64_t n = 3000, nq = 25;
+  const uint32_t dim = 96;  // 128 padded dimensions: 64-byte aligned and 48-byte packed records
+  auto data          = make_data(n, nq, dim, 17);
+  // integer-valued rows: the k-means sums are exact in any order of their atomic additions, so the
+  // builds below differ only in their record layout and their device levels
+  for (auto& x : data.rows) {
+    x = std::round(16 * x);
+  }
+  for (auto& x : data.queries) {
+    x *= 16;
+  }
+  auto dist = distances(rr, data.rows, data.queries, dim, DistanceType::L2Expanded, nullptr);
+  const float radius = median(rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 30));
+  auto d_rows        = bt::to_device(rr, data.rows, n, dim);
+  auto d_queries     = bt::to_device(rr, data.queries, nq, dim);
+  float* q           = d_queries.data_handle();
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  {
+    cuvsIvfRabitqBitplaneIndexParams_t p;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneIndexParamsCreate(&p), CUVS_SUCCESS);
+    p->metric  = L2Expanded;
+    p->n_lists = 16;
+    c_index aligned(res, p, d_rows.data_handle(), n, dim);
+    p->refine_records = CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED;
+    c_index packed(res, p, d_rows.data_handle(), n, dim);
+    p->device_levels = 1;  // levels 1 and 2 in pinned host memory
+    c_index packed_host(res, p, d_rows.data_handle(), n, dim);
+    p->refine_records = CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED;
+    c_index aligned_host(res, p, d_rows.data_handle(), n, dim);
+    auto layout_of = [&](cuvsIvfRabitqBitplaneIndex_t index) {
+      auto layout = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(7);
+      EXPECT_EQ(cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(index, &layout), CUVS_SUCCESS)
+        << last_error();
+      return layout;
+    };
+    EXPECT_EQ(layout_of(aligned.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED);
+    EXPECT_EQ(layout_of(packed.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED);
+    EXPECT_EQ(layout_of(packed_host.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED);
+    EXPECT_EQ(layout_of(aligned_host.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(packed.index, nullptr), CUVS_ERROR);
+
+    // code-estimate and exact distances
+    for (bool exact : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "exact " << exact);
+      const auto want = owning_search(res, aligned.index, q, nq, dim, radius, exact);
+      EXPECT_GT(want.indices.size(), 0u);
+      for (const c_index* other : {&packed, &aligned_host, &packed_host}) {
+        rt::expect_identical(owning_search(res, other->index, q, nq, dim, radius, exact), want);
+      }
+    }
+
+    // the file keeps the layout
+    bt::temp_file index_file("ivf_rabitq_bitplane_c_packed_index");
+    ASSERT_EQ(cuvsIvfRabitqBitplaneSerialize(res, index_file.path.c_str(), packed_host.index),
+              CUVS_SUCCESS)
+      << last_error();
+    {
+      c_index loaded;
+      ASSERT_EQ(cuvsIvfRabitqBitplaneDeserialize(res, index_file.path.c_str(), loaded.index),
+                CUVS_SUCCESS)
+        << last_error();
+      EXPECT_EQ(layout_of(loaded.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED);
+      tensor rows_t(d_rows.data_handle(), {n, int64_t{dim}}, kF32);
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get()), CUVS_SUCCESS)
+        << last_error();
+      rt::expect_identical(owning_search(res, loaded.index, q, nq, dim, radius, true),
+                           owning_search(res, aligned.index, q, nq, dim, radius, true));
+    }
+
+    // an unknown layout
+    p->refine_records = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(7);
+    {
+      c_index bad;
+      tensor dt(d_rows.data_handle(), {n, int64_t{dim}}, kF32);
+      EXPECT_EQ(cuvsIvfRabitqBitplaneBuild(res, p, dt.get(), bad.index), CUVS_ERROR);
+    }
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
+  }
+  EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+}
+
+/**
  * A gap-rule calibration through the C API survives serialization, applies only to its index (or,
  * uniform, to its metric), and its margins keep at least 98% of the certified rule's pairs; the cap
  * rule, missing ground truth and no radii are errors.
@@ -1234,6 +1324,8 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   EXPECT_EQ(p->bits_per_dim, d.bits_per_dim);
   EXPECT_EQ(p->n_levels, d.level_bits.size());
   EXPECT_EQ(int(p->level0_factors), int(d.level0_factors));
+  EXPECT_EQ(int(p->refine_records), int(d.refine_records));
+  EXPECT_EQ(p->refine_records, CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED);
   EXPECT_EQ(p->kmeans_n_iters, d.kmeans_n_iters);
   EXPECT_EQ(int(p->kmeans_type), int(d.kmeans_type));
   EXPECT_EQ(p->kmeans_type, CUVS_KMEANS_TYPE_KMEANS_BALANCED);
@@ -1259,8 +1351,8 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   EXPECT_EQ(sp->max_k, 0);
   EXPECT_FALSE(sp->exact_totals);
 
-  // 10^6 fp16 rows of D = 96 (padded 128): 2-bit levels, fp16 level-0 factors, levels 1-2 and the
-  // id map in host memory
+  // 10^6 fp16 rows of D = 96 (padded 128): 2-bit levels, fp16 level-0 factors, levels 1-2 (in
+  // 64-byte aligned records) and the id map in host memory
   const int64_t n    = 1000000;
   const uint32_t dim = 96;
   p->n_lists         = 1024;
@@ -1277,8 +1369,12 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
     EXPECT_EQ(m.level_bits[k], 2u);
     EXPECT_EQ(m.level_code_bytes[k], uint64_t(n) * 128 * 2 / 8);
     EXPECT_EQ(m.level_factor_bytes[k], uint64_t(n) * (k == 0 ? 8 : 16));
+    EXPECT_EQ(m.level_padding_bytes[k], k == 0 ? 0 : uint64_t(n) * 16);
+    EXPECT_EQ(m.level_record_bytes[k], k == 0 ? 32u : 64u);
     EXPECT_EQ(m.level_on_device[k], k == 0);
-    if (k > 0) { host += m.level_code_bytes[k] + m.level_factor_bytes[k]; }
+    if (k > 0) {
+      host += m.level_code_bytes[k] + m.level_factor_bytes[k] + m.level_padding_bytes[k];
+    }
   }
   EXPECT_EQ(m.host_bytes, host + uint64_t(n) * 8);
   EXPECT_GT(m.device_bytes, m.level_code_bytes[0] + m.level_factor_bytes[0]);
@@ -1318,6 +1414,70 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
             CUVS_ERROR);
   EXPECT_EQ(cuvsIvfRabitqBitplaneRangeSearchParamsDestroy(sp), CUVS_SUCCESS);
+  EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
+}
+
+/**
+ * The C memory estimate of both record layouts is the C++ estimate (10^6 rows of D = 128 in levels
+ * {2, 2, 2}, levels 1 and 2 in host memory), and an unknown layout is rejected.
+ */
+TEST(IvfRabitqBitplaneCParams, RecordLayoutMemoryEstimate)
+{
+  namespace bp       = cuvs::neighbors::ivf_rabitq;
+  const int64_t n    = 1000000;
+  const uint32_t dim = 128;
+  cuvsIvfRabitqBitplaneIndexParams_t p;
+  ASSERT_EQ(cuvsIvfRabitqBitplaneIndexParamsCreate(&p), CUVS_SUCCESS);
+  p->n_lists       = 1024;
+  p->device_levels = 1;
+  bp::bitplane_index_params cpp;
+  cpp.n_lists       = 1024;
+  cpp.device_levels = 1;
+  // 32 bytes of codes and 16 of factors per row of a refine level: aligned records of 64 bytes (64
+  // to a 4 KiB block: 15625 blocks, n * 16 bytes of padding), packed records of 48 bytes (85 to a
+  // block: 11765 blocks, the last one partly filled)
+  struct layout_case {
+    cuvsIvfRabitqBitplaneRecordLayout c;
+    bp::record_layout cpp;
+    uint32_t record_bytes;
+    uint64_t padding_bytes;
+  };
+  for (const auto& e :
+       {layout_case{
+          CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED, bp::record_layout::aligned, 64, 16000000},
+        layout_case{CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED,
+                    bp::record_layout::packed,
+                    48,
+                    11765ULL * 4096 - 48000000}}) {
+    SCOPED_TRACE(testing::Message() << "layout " << int(e.c));
+    p->refine_records  = e.c;
+    cpp.refine_records = e.cpp;
+    cuvsIvfRabitqBitplaneMemory m;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+              CUVS_SUCCESS)
+      << last_error();
+    const auto want = bp::bitplane_memory(n, dim, cpp, sizeof(half));
+    ASSERT_EQ(want.levels.size(), 3u);
+    ASSERT_EQ(m.n_levels, 3u);
+    for (uint32_t k = 0; k < 3; k++) {
+      EXPECT_EQ(m.level_bits[k], want.levels[k].bits);
+      EXPECT_EQ(m.level_code_bytes[k], want.levels[k].code_bytes);
+      EXPECT_EQ(m.level_factor_bytes[k], want.levels[k].factor_bytes);
+      EXPECT_EQ(m.level_padding_bytes[k], want.levels[k].padding_bytes);
+      EXPECT_EQ(m.level_record_bytes[k], want.levels[k].record_bytes);
+      EXPECT_EQ(m.level_on_device[k], want.levels[k].on_device);
+      EXPECT_EQ(m.level_record_bytes[k], k == 0 ? 32u : e.record_bytes);
+      EXPECT_EQ(m.level_padding_bytes[k], k == 0 ? 0u : e.padding_bytes);
+    }
+    EXPECT_EQ(m.device_bytes, want.device_bytes);
+    EXPECT_EQ(m.host_bytes, want.host_bytes);
+    EXPECT_EQ(m.host_bytes, 2 * (uint64_t(n) * (32 + 16) + e.padding_bytes));
+    EXPECT_EQ(m.row_bytes, want.row_bytes);
+  }
+  p->refine_records = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(7);
+  cuvsIvfRabitqBitplaneMemory m;
+  EXPECT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), nullptr, 0, &m),
+            CUVS_ERROR);
   EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
 }
 

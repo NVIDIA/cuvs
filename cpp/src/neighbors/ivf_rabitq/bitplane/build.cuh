@@ -513,7 +513,8 @@ auto build(raft::resources const& res,
                                    params.rotation,
                                    params.level0_factors,
                                    params.device_levels,
-                                   params.id_map);
+                                   params.id_map,
+                                   params.refine_records);
   preprocessing::quantize::rabitq::params qparams;
   qparams.ex_bits  = layout.total_bits - 1;
   qparams.rotator  = preprocessing::quantize::rabitq::rotator_kind::fht_kac;
@@ -626,11 +627,11 @@ auto build(raft::resources const& res,
     }
   };
   {
-    level_ptrs<uint8_t*> levels{};
-    level_ptrs<float4*> factors{};
-    for (uint32_t k = 0; k < index.n_levels(); k++) {
-      levels.p[k]  = index.level_data(k);
-      factors.p[k] = reinterpret_cast<float4*>(index.level_factor_data(k));  // null: fp16 level 0
+    const auto levels  = index_levels<uint8_t*>(index);
+    const auto factors = index_factor_rows(index);  // level 0: none with fp16 factors
+    // the padding of the records and the tails of their blocks
+    for (uint32_t k = 1; k < index.n_levels(); k++) {
+      RAFT_CUDA_TRY(cudaMemsetAsync(index.level_data(k), 0, index.level_bytes(k), stream.get()));
     }
     encode_pass([&](int64_t first, int64_t count) {
       scatter_ids_kernel<<<grid_for(count, 256), 256, 0, stream.get()>>>(
@@ -660,8 +661,9 @@ auto build(raft::resources const& res,
     factor_scales_kernel<<<grid_for(int64_t{n_lists} * 4, 256), 256, 0, stream.get()>>>(
       index.level0_factor_scales().data_handle(), int64_t{n_lists} * 4);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    level_ptrs<float4*> factors{};
-    factors.p[0] = batch_f0.data();
+    level_ptrs<uint8_t*> factors{};
+    factors.p[0]      = reinterpret_cast<uint8_t*>(batch_f0.data());
+    factors.stride[0] = kRecordFactorBytes;
     encode_pass([&](int64_t, int64_t count) {
       level_factors_kernel<<<grid_for(count * 32, 256), 256, 0, stream.get()>>>(
         r.data(),

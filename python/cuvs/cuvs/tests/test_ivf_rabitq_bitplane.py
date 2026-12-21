@@ -207,6 +207,7 @@ def test_params():
     assert p.n_lists == 1024 and p.metric == "sqeuclidean"
     assert p.bits_per_dim == 6 and p.level_bits == []
     assert p.level0_factors == "float32" and p.rotation == "haar"
+    assert p.refine_records == "aligned"
     assert p.kmeans_n_iters == 20 and p.max_train_points_per_cluster == 256
     assert p.kmeans_type == "balanced"
     assert p.fast_quantize and p.seed == 12345
@@ -224,8 +225,10 @@ def test_params():
         kmeans_n_iters=5,
         kmeans_type="lloyd",
         max_train_points_per_cluster=64,
+        refine_records="packed",
     )
     assert (p.n_lists, p.metric, p.rotation) == (8, "cosine", "fht_kac")
+    assert p.refine_records == "packed"
     assert (p.fast_quantize, p.seed, p.device_levels) == (False, 3, 1)
     assert (p.id_map, p.batch_size, p.kmeans_n_iters) == ("host", 1000, 5)
     assert p.max_train_points_per_cluster == 64 and p.kmeans_type == "lloyd"
@@ -235,6 +238,8 @@ def test_params():
         ivf_rabitq.BitplaneIndexParams(rotation="dense")
     with pytest.raises(ValueError):
         ivf_rabitq.BitplaneIndexParams(id_map="disk")
+    with pytest.raises(ValueError):
+        ivf_rabitq.BitplaneIndexParams(refine_records="tight")
     with pytest.raises(ValueError):
         ivf_rabitq.BitplaneIndexParams(level_bits=[1] * 9)
     s = ivf_rabitq.RangeSearchParams()
@@ -690,10 +695,14 @@ def test_memory_estimate():
         16 * n,
         16 * n,
     ]
+    # 64-byte aligned records of 48 bytes of codes and factors
+    assert [lv["record_bytes"] for lv in est["levels"]] == [32, 64, 64]
+    assert [lv["padding_bytes"] for lv in est["levels"]] == [0, 16 * n, 16 * n]
     host = sum(
-        lv["code_bytes"] + lv["factor_bytes"] for lv in est["levels"][1:]
+        lv["code_bytes"] + lv["factor_bytes"] + lv["padding_bytes"]
+        for lv in est["levels"][1:]
     )
-    assert est["host_bytes"] == host + 8 * n
+    assert est["host_bytes"] == host + 8 * n == 136_000_000
     assert est["device_bytes"] > est["levels"][0]["code_bytes"]
     assert est["row_bytes"] == n * dim * 2
     assert est["search"] is None
@@ -724,6 +733,83 @@ def test_memory_estimate():
         )
     with pytest.raises(CuvsException):  # more rows than a build takes
         ivf_rabitq.memory_estimate(p, 2**31, dim)
+
+
+@pytest.mark.parametrize(
+    "refine_records, record_bytes, padding_bytes",
+    [
+        # 64 records to a 4 KiB block: 15625 blocks
+        ("aligned", 64, 16_000_000),
+        # 85 records to a block: 11765 blocks, the last one partly filled
+        ("packed", 48, 11765 * 4096 - 48_000_000),
+    ],
+)
+def test_record_layout_memory_estimate(
+    refine_records, record_bytes, padding_bytes
+):
+    """Record and padding bytes per layout; only host memory changes.
+
+    10^6 rows of 128 dimensions in 2-bit levels, levels 1 and 2 in host
+    memory (32 bytes of codes and 16 of factors per row).
+    """
+    n = 10**6
+    p = ivf_rabitq.BitplaneIndexParams(
+        level_bits=[2, 2, 2], device_levels=1, refine_records=refine_records
+    )
+    est = ivf_rabitq.memory_estimate(p, n, 128)
+    levels = est["levels"]
+    assert [lv["record_bytes"] for lv in levels] == [32] + [record_bytes] * 2
+    assert [lv["padding_bytes"] for lv in levels] == [0] + [padding_bytes] * 2
+    assert est["host_bytes"] == 2 * (48 * n + padding_bytes)
+    aligned = ivf_rabitq.memory_estimate(
+        ivf_rabitq.BitplaneIndexParams(level_bits=[2, 2, 2], device_levels=1),
+        n,
+        128,
+    )
+    assert est["device_bytes"] == aligned["device_bytes"]
+
+
+def test_refine_record_layouts():
+    """Both record layouts, in device or host memory, give one answer."""
+    n_rows, n_cols, n_queries = 3000, 96, 25
+    dataset, queries = make_data(n_rows, n_cols, n_queries, seed=17)
+    # integer-valued rows: the k-means sums are exact in any order of their
+    # atomic additions, so the builds differ only in their record layout and
+    # their device levels
+    dataset = np.round(16 * dataset)
+    queries = 16 * queries
+    radius = kth_radius(
+        brute_force(dataset, queries, "sqeuclidean"), "sqeuclidean", 30
+    )
+    q_dev = device_ndarray(queries)
+    indexes = {}
+    for layout in ("aligned", "packed"):
+        for device_levels in (0, 1):
+            params = ivf_rabitq.BitplaneIndexParams(
+                n_lists=16,
+                refine_records=layout,
+                device_levels=device_levels,
+            )
+            index = ivf_rabitq.build_bitplane(params, device_ndarray(dataset))
+            assert index.refine_records == layout
+            indexes[layout, device_levels] = index
+    base = indexes["aligned", 0]
+    for exact in (False, True):
+        sp = ivf_rabitq.RangeSearchParams(exact=exact)
+        want = ivf_rabitq.range_search(sp, base, q_dev, radius)
+        assert to_np(want[2])[-1] > 0  # row offsets: some pairs
+        for index in indexes.values():
+            assert_same(
+                want, ivf_rabitq.range_search(sp, index, q_dev, radius)
+            )
+    # the file keeps the layout (the exact answer)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "index.bin")
+        ivf_rabitq.save_bitplane(path, indexes["packed", 1])
+        loaded = ivf_rabitq.load_bitplane(path)
+    assert loaded.refine_records == "packed" and loaded.device_levels == 1
+    ivf_rabitq.update_rows(loaded, device_ndarray(dataset))
+    assert_same(want, ivf_rabitq.range_search(sp, loaded, q_dev, radius))
 
 
 def test_errors():

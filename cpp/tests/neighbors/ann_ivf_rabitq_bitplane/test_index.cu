@@ -222,16 +222,19 @@ TEST_P(IvfRabitqBitplaneIndexTest, LevelsAreQuantizerCodes)
     EXPECT_EQ(mismatches, 0) << "level " << k << " differs from the quantizer's codes";
   }
   // the code packer writes the concatenated levels
-  auto packed = raft::make_device_vector<uint8_t, int64_t>(res_, index.codes().extent(0));
+  const auto index_levels = test::packed_levels(res_, index);
+  auto index_codes        = test::to_device(res_, index_levels);
+  const auto codes_view   = raft::make_const_mdspan(index_codes.view());
+  auto packed             = raft::make_device_vector<uint8_t, int64_t>(res_, codes_view.extent(0));
   helpers::bitplane_codepacker::pack(
     res_, raft::make_const_mdspan(d_codes.view()), lb, packed.view());
-  EXPECT_EQ(test::to_host(res_, packed.view()), test::to_host(res_, index.codes()));
+  EXPECT_EQ(test::to_host(res_, packed.view()), index_levels);
   // unpacking every level gives the per-dimension codes back, a prefix of levels the top bits
   auto back = raft::make_device_matrix<uint8_t, int64_t>(res_, n, pd);
-  helpers::bitplane_codepacker::unpack(res_, index.codes(), lb, nl, back.view());
+  helpers::bitplane_codepacker::unpack(res_, codes_view, lb, nl, back.view());
   EXPECT_EQ(codes, test::to_host(res_, back.view()));
   for (uint32_t m = 1; m < nl; m++) {
-    helpers::bitplane_codepacker::unpack(res_, index.codes(), lb, m, back.view());
+    helpers::bitplane_codepacker::unpack(res_, codes_view, lb, m, back.view());
     uint32_t prefix = 0;
     for (uint32_t k = 0; k < m; k++) {
       prefix += lb[k];
@@ -320,10 +323,18 @@ TEST_P(IvfRabitqBitplaneIndexTest, LevelsAreQuantizerCodes)
     EXPECT_TRUE(est.levels[k].on_device);
     code_bytes += est.levels[k].code_bytes;
     factor_bytes += est.levels[k].factor_bytes;
+    // the arrays of the levels: level 0's codes, the records of the others
+    EXPECT_EQ(est.levels[k].code_bytes + (k > 0 ? est.levels[k].factor_bytes : 0) +
+                est.levels[k].padding_bytes,
+              uint64_t(index.level_bytes(k)))
+      << "level " << k;
   }
-  EXPECT_EQ(code_bytes, uint64_t(index.codes().size()));
-  EXPECT_EQ(factor_bytes,
-            uint64_t(index.factors().size() * sizeof(float) +
+  uint64_t padding_bytes = 0;
+  for (uint32_t k = 0; k < nl; k++) {
+    padding_bytes += est.levels[k].padding_bytes;
+  }
+  EXPECT_EQ(code_bytes + factor_bytes + padding_bytes,
+            uint64_t(index.codes().size() + index.factors().size() * sizeof(float) +
                      index.level0_factors_half().size() * sizeof(half)));
   EXPECT_GE(est.device_bytes, code_bytes + factor_bytes);
   EXPECT_EQ(est.host_bytes, 0u);
@@ -506,7 +517,7 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
       EXPECT_EQ(h.id_map_placement(), id_map);
       uint64_t device_code_bytes = 0;
       for (uint32_t k = 0; k < dl; k++) {
-        device_code_bytes += h.level_row_bytes(k) * uint64_t(h.size());
+        device_code_bytes += uint64_t(h.level_bytes(k));
       }
       EXPECT_EQ(uint64_t(h.codes().size()), device_code_bytes);
       // the device arrays of the levels are what the estimate says, the id map is where it should
@@ -517,7 +528,7 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
       const auto est    = bitplane_memory(p.n_rows, p.dim, ipp, sizeof(float));
       uint64_t est_dev = 0, est_host = 0;
       for (const auto& l : est.levels) {
-        (l.on_device ? est_dev : est_host) += l.code_bytes + l.factor_bytes;
+        (l.on_device ? est_dev : est_host) += l.code_bytes + l.factor_bytes + l.padding_bytes;
       }
       EXPECT_EQ(est_dev,
                 uint64_t(h.codes().size() + h.factors().size() * sizeof(float) +
@@ -529,8 +540,8 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
       for (uint32_t k = 0; k < nl; k++) {
         const auto info = raft::get_pointer_memory_info(h.level_data(k));
         EXPECT_EQ(info.type == raft::memory_type::device, k < dl) << "level " << k;
-        if (h.level_factor_data(k) != nullptr) {
-          const auto fi = raft::get_pointer_memory_info(h.level_factor_data(k));
+        if (k == 0 && h.level0_factor_data() != nullptr) {
+          const auto fi = raft::get_pointer_memory_info(h.level0_factor_data());
           EXPECT_EQ(fi.type == raft::memory_type::device, k < dl) << "factors of level " << k;
         }
       }
@@ -587,10 +598,88 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
   // the estimate counts the id map and the levels where they are
   uint64_t moved = uint64_t(p.n_rows) * 8;
   for (uint32_t k = 1; k < nl; k++) {
-    moved += est_d.levels[k].code_bytes + est_d.levels[k].factor_bytes;
+    moved +=
+      est_d.levels[k].code_bytes + est_d.levels[k].factor_bytes + est_d.levels[k].padding_bytes;
   }
   EXPECT_EQ(est_h.host_bytes, moved);
   EXPECT_EQ(est_h.device_bytes + moved, est_d.device_bytes);
+}
+
+/**
+ * The refine levels are records: the level's codes, then its factors at the next multiple of 16
+ * bytes, zero-padded to a multiple of 32 bytes (`record_layout::aligned`) or 16 bytes
+ * (`record_layout::packed`), packed whole into 4 KiB blocks in position order, the tail of every
+ * block zero. The same in device memory and in pinned host memory (loaded, or built there from
+ * host rows), and the layout is serialized.
+ */
+TEST_P(IvfRabitqBitplaneIndexTest, RefineLevelsAreBlockedRecords)
+{
+  const auto p = GetParam();
+  auto data    = test::clustered_data(p.n_rows, p.dim, 16, 11);
+  auto d_data  = test::to_device(res_, data, p.n_rows, p.dim);
+  for (auto layout : {record_layout::aligned, record_layout::packed}) {
+    const uint64_t align = layout == record_layout::aligned ? 32 : 16;
+    auto ip              = make_params(p);
+    ip.refine_records    = layout;
+    auto a               = build(res_, ip, raft::make_const_mdspan(d_data.view()));
+    const auto n         = a.size();
+    const auto nl        = a.n_levels();
+    EXPECT_EQ(a.refine_record_layout(), layout);
+    EXPECT_EQ(a.level_record_bytes(0), a.level_row_bytes(0));
+    EXPECT_EQ(a.level_bytes(0), n * int64_t(a.level_row_bytes(0)));
+    for (int64_t pos : {int64_t{0}, int64_t{1}, n - 1}) {
+      EXPECT_EQ(a.level_row_offset(0, pos), pos * int64_t(a.level_row_bytes(0)));
+    }
+    std::stringstream ss;
+    serialize(res_, ss, a);
+    bitplane_index<float, int64_t> h(res_);
+    deserialize(res_, ss, &h, 1);  // the refine levels in pinned host memory
+    EXPECT_EQ(h.refine_record_layout(), layout);
+    auto ih          = ip;
+    ih.device_levels = 1;
+    auto hb          = build(
+      res_, ih, raft::make_host_matrix_view<const float, int64_t>(data.data(), p.n_rows, p.dim));
+    const auto est = bitplane_memory(p.n_rows, p.dim, ip, sizeof(float));
+    for (const auto* x : {&a, &h, &hb}) {
+      for (uint32_t k = 1; k < nl; k++) {
+        const uint64_t rb  = x->level_row_bytes(k);
+        const uint32_t rec = x->level_record_bytes(k);
+        const uint64_t fo  = (rb + 15) / 16 * 16;
+        EXPECT_EQ(rec, (fo + 16 + align - 1) / align * align) << "level " << k;
+        EXPECT_EQ(est.levels[k].record_bytes, rec) << "level " << k;
+        const int64_t per_block = 4096 / rec;
+        EXPECT_EQ(x->level_bytes(k), (n + per_block - 1) / per_block * 4096) << "level " << k;
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(x->level_data(k)) % 256, 0u) << "level " << k;
+        const auto bytes = test::level_array_to_host(res_, *x, k);
+        // the codes and factors of `a`, or of the host build (whose k-means centers may differ)
+        const auto codes = test::level_to_host(res_, x == &hb ? hb : a, k);
+        const auto f     = test::factors_to_host(res_, x == &hb ? hb : a, k);
+        std::vector<uint8_t> want(bytes.size(), 0);
+        int64_t last = -1;
+        for (int64_t pos = 0; pos < n; pos++) {
+          const int64_t off = x->level_row_offset(k, pos);
+          ASSERT_GT(off, last) << "level " << k << " position " << pos;
+          ASSERT_EQ(off % int64_t(align), 0) << "level " << k << " position " << pos;
+          ASSERT_EQ(off / 4096, (off + rec - 1) / 4096) << "a record straddles a block";
+          ASSERT_LE(off + rec, int64_t(bytes.size()));
+          EXPECT_EQ(off, pos / per_block * 4096 + pos % per_block * rec);
+          std::memcpy(want.data() + off, codes.data() + pos * rb, rb);
+          std::memcpy(want.data() + off + fo, f.data() + pos * 4, 16);
+          last = off;
+        }
+        int64_t mismatches = 0;
+        for (size_t i = 0; i < bytes.size(); i++) {
+          mismatches += bytes[i] != want[i];
+        }
+        EXPECT_EQ(mismatches, 0) << "level " << k << (x == &a ? " (device)" : " (host)")
+                                 << ": codes, factors, then zeros";
+        if (x == &hb) {
+          EXPECT_NE(raft::get_pointer_memory_info(x->level_data(k)).type,
+                    raft::memory_type::device);
+        }
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -815,7 +904,18 @@ TEST(IvfRabitqBitplaneParams, MemoryEstimateExample)
   EXPECT_FALSE(est.levels[1].on_device);
   EXPECT_EQ(est.levels[2].code_bytes, 288'000'000'000ULL);
   EXPECT_FALSE(est.levels[2].on_device);
-  EXPECT_EQ(est.host_bytes, 512'000'000'000ULL);
+  // records of 224 and 320 bytes, 18 and 12 to a 4 KiB block
+  EXPECT_EQ(est.levels[0].padding_bytes, 0u);
+  EXPECT_EQ(est.levels[1].padding_bytes, 55'555'556ULL * 4096 - 208'000'000'000ULL);
+  EXPECT_EQ(est.levels[2].padding_bytes, 83'333'334ULL * 4096 - 304'000'000'000ULL);
+  EXPECT_EQ(est.host_bytes, (55'555'556ULL + 83'333'334ULL) * 4096);
+  // packed: records of 208 and 304 bytes, 19 and 13 to a block
+  auto ipp           = ip;
+  ipp.refine_records = record_layout::packed;
+  const auto est_p   = bitplane_memory(1'000'000'000, 768, ipp);
+  EXPECT_EQ(est_p.levels[1].record_bytes, 208u);
+  EXPECT_EQ(est_p.levels[2].record_bytes, 304u);
+  EXPECT_EQ(est_p.host_bytes, (52'631'579ULL + 76'923'077ULL) * 4096);
   EXPECT_EQ(est.row_bytes, 1'536'000'000'000ULL);
   ip.id_map        = memory_placement::host;
   const auto est_h = bitplane_memory(1'000'000'000, 768, ip);

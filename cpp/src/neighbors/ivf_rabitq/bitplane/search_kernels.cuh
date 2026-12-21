@@ -807,10 +807,24 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
 /** Everything a refine level needs (passed by value). */
 struct refine_args {
   key_source in;
-  level_ptrs<const uint8_t*> levels;  ///< level pointers (device or device-accessible memory)
+  /** Level 0's codes and the later levels' records (device or device-accessible memory). */
+  level_ptrs<const uint8_t*> levels;
   level_layout layout;
-  uint32_t level;         ///< this level; its code is the prefix of levels 0..level
-  const float4* factors;  ///< factors of this level, by position
+  uint32_t level;  ///< this level; its code is the prefix of levels 0..level
+  /**
+   * A pair's records in shared memory (see refine_kernel): `slot_bytes` per pair, level j's record
+   * (levels 1..level) at `slot_offset[j]`, of which the first `load_vectors[j]` 16-byte vectors are
+   * copied (the codes; for this level, its factors too, at `factor_offset` in the record).
+   */
+  uint32_t slot_bytes;
+  uint32_t slot_offset[kMaxLevels];
+  uint32_t load_vectors[kMaxLevels];
+  uint32_t factor_offset;
+  /**
+   * Whether a level the pairs read is in host memory: the staged kernel then hides the round
+   * trips; with every level in device memory, the direct kernel reads the records in place.
+   */
+  bool staged;
   const int64_t* ids;
   const float* u;  ///< fp32 rotated queries [n_queries, padded_dim], natural order
   const query_params* qp;
@@ -856,6 +870,30 @@ inline auto refine_lanes(uint32_t padded_dim) -> int
   return s;
 }
 
+/** Shared memory of a refine launch: one record slot per pair of every warp. */
+inline auto refine_smem_bytes(const refine_args& a, int threads, int lanes_per_pair) -> size_t
+{
+  return static_cast<size_t>(threads / 32) * (32 / lanes_per_pair) * a.slot_bytes;
+}
+
+/**
+ * The record slots of refine level `a.level` (see refine_args; levels 1..level, 16-byte vectors of
+ * the codes and factors of each record).
+ */
+inline void set_refine_slots(refine_args& a, uint32_t padded_dim, const level_layout& layout)
+{
+  uint32_t off = 0;
+  for (uint32_t j = 1; j <= a.level; j++) {
+    const uint32_t rb  = padded_dim * layout.bits[j] / 8;
+    const uint32_t vec = (record_factor_offset(rb) + kRecordFactorBytes) / 16;
+    a.slot_offset[j]   = off;
+    a.load_vectors[j]  = j < a.level ? (rb + 15) / 16 : vec;
+    off += 16 * vec;
+  }
+  a.factor_offset = record_factor_offset(padded_dim * layout.bits[a.level] / 8);
+  a.slot_bytes    = off;
+}
+
 /**
  * A refine level: S lanes per undecided pair (32 / S pairs per warp). Rebuilds the level's code
  * (levels 0..level) for the pair's row, takes its fp32 dot product with the fp32 rotated query
@@ -863,31 +901,106 @@ inline auto refine_lanes(uint32_t padded_dim) -> int
  * with the level's factors. With 2 y_j the signed prefix of levels 0..j,
  * 2 y_j = 2^{b_j} 2 y_{j-1} + (2 v_j - (2^{b_j} - 1)).
  *
+ * Loads. With every level the pairs read in device memory, the records are read in place. When one
+ * is in host memory (`Staged`), the S lanes of a pair first copy the records it needs into the
+ * pair's shared-memory slot, each record with one 16-byte vector per lane (one instruction for up
+ * to 16 S bytes): levels 1..level-1 their codes, this level its codes and factors. Every load of
+ * the pair (and its level-0 words and per-(query, list) terms) is issued before the first is used,
+ * so a pair waits for one round trip to host memory and reads one request per record.
+ *
  * Lane l of a pair sums the 32-dimension chunks l, l + S, ... in order; the lanes' sums are then
  * reduced by butterfly over the S lanes. S covers every chunk (S = 32 beyond 1,024 dimensions), so
  * the sum, and the decision, do not depend on S: a butterfly over more lanes only adds zeros of
  * lanes without a chunk first.
  */
-template <int S>
+template <int S, bool Staged>
 RAFT_KERNEL refine_kernel(refine_args a)
 {
   static_assert(S >= 1 && S <= 32 && (S & (S - 1)) == 0, "lanes per pair: a power of two");
-  constexpr int P       = 32 / S;  // pairs per warp
+  constexpr int P     = 32 / S;  // pairs per warp
+  constexpr int kRows = 8;       // 16-byte loads in flight per lane
+  extern __shared__ __align__(16) uint8_t refine_slots[];
   const int lane        = threadIdx.x & 31;
   const int sub         = lane / S;
   const int sl          = lane % S;
   const int64_t m       = key_count(a.in);
   const int64_t warp0   = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
   const int64_t n_warps = (int64_t{gridDim.x} * blockDim.x) >> 5;
-  uint32_t qc           = 0;  // the query of this lane's pairs, moving forward
+  uint8_t* slot = refine_slots + (static_cast<uint32_t>(threadIdx.x >> 5) * P + sub) * a.slot_bytes;
+  // rows of S vectors per record: the levels before this one without their factors
+  uint32_t n_rows = 0;
+  if constexpr (Staged) {
+    for (uint32_t j = 1; j <= a.level; j++) {
+      n_rows += (a.load_vectors[j] + S - 1) / S;
+    }
+  }
+  const uint32_t b0 = a.layout.bits[0];
+  uint32_t qc       = 0;  // the query of this lane's pairs, moving forward
   for (int64_t w0 = warp0 * P; w0 < m; w0 += n_warps * P) {
     const int64_t w   = w0 + sub;
     const bool valid  = w < m;
     const key_t key   = valid ? key_at_after(a.in, w, qc) : key_t{0};
     const uint32_t q  = qc;
     const int64_t pos = key_position(key);
-    const float* uq   = a.u + static_cast<int64_t>(q) * a.padded_dim;
-    float s           = 0.f;
+    const uint32_t L  = key_list(key);
+    if constexpr (Staged) { __syncwarp(); }  // the slots' previous pairs are done
+    // 1. (staged) issue every load of the pair, then stage its records
+    uint32_t w0s[4]  = {};
+    query_params qpv = {};
+    float cqv = 0.f, cnv = 0.f, rmv = 0.f;
+    double qn2v = 0;
+    for (uint32_t r0 = 0; r0 < n_rows; r0 += kRows) {
+      uint4 v[kRows];
+      uint32_t dst[kRows];
+      uint32_t cj        = 0;
+      const uint8_t* rec = nullptr;
+#pragma unroll
+      for (int u = 0; u < kRows; u++) {
+        dst[u]           = ~0u;
+        const uint32_t r = r0 + u;
+        if (!valid || r >= n_rows) { continue; }
+        uint32_t j = 1, rr = r;
+        while (true) {
+          const uint32_t rows_j = (a.load_vectors[j] + S - 1) / S;
+          if (rr < rows_j) { break; }
+          rr -= rows_j;
+          j++;
+        }
+        const uint32_t i = rr * S + sl;
+        if (i >= a.load_vectors[j]) { continue; }
+        if (j != cj) {
+          cj  = j;
+          rec = a.levels.row(static_cast<int>(j), pos);
+        }
+        v[u]   = reinterpret_cast<const uint4*>(rec)[i];
+        dst[u] = a.slot_offset[j] + 16 * i;
+      }
+      if (r0 == 0 && valid) {
+        // the level-0 words of the lane's first chunk, and the pair's terms
+        if (sl * 32 < a.padded_dim) {
+          const auto* src0 = reinterpret_cast<const uint32_t*>(a.levels.row(0, pos)) + sl * b0;
+#pragma unroll
+          for (uint32_t i = 0; i < 4; i++) {
+            if (i < b0) { w0s[i] = src0[i]; }
+          }
+        }
+        if (sl == 0) {
+          qpv  = a.qp[q];
+          cqv  = a.cq[static_cast<int64_t>(q) * a.n_lists + L];
+          qn2v = a.qn2[q];
+          cnv  = a.center_norms[L];
+          rmv  = a.max_residual_norms[L];
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kRows; u++) {
+        if (dst[u] != ~0u) { *reinterpret_cast<uint4*>(slot + dst[u]) = v[u]; }
+      }
+    }
+    if constexpr (Staged) { __syncwarp(); }
+    // 2. the code of levels 0..level against the query
+    const float* uq = a.u + static_cast<int64_t>(q) * a.padded_dim;
+    float s         = 0.f;
     for (uint32_t d0 = sl * 32; valid && d0 < a.padded_dim; d0 += S * 32) {
       // 32 dimensions: b_j words of every level j
       int two_y[32];
@@ -896,12 +1009,20 @@ RAFT_KERNEL refine_kernel(refine_args a)
         two_y[i] = 0;
       }
       for (uint32_t j = 0; j <= a.level; j++) {
-        const uint32_t b = a.layout.bits[j];
-        const int64_t rb = int64_t{a.padded_dim} * b / 8;
-        const auto* src = reinterpret_cast<const uint32_t*>(a.levels.p[j] + pos * rb) + d0 / 32 * b;
+        const uint32_t b  = a.layout.bits[j];
         uint32_t words[9] = {};
-        for (uint32_t i = 0; i < b; i++) {
-          words[i] = src[i];
+        if (Staged && j == 0 && d0 == sl * 32) {
+#pragma unroll
+          for (uint32_t i = 0; i < 4; i++) {
+            if (i < b) { words[i] = w0s[i]; }
+          }
+        } else {
+          const uint8_t* row =
+            j == 0 || !Staged ? a.levels.row(static_cast<int>(j), pos) : slot + a.slot_offset[j];
+          const auto* src = reinterpret_cast<const uint32_t*>(row) + d0 / 32 * b;
+          for (uint32_t i = 0; i < b; i++) {
+            words[i] = src[i];
+          }
         }
         const int off = static_cast<int>((1u << b) - 1u);
 #pragma unroll
@@ -919,18 +1040,18 @@ RAFT_KERNEL refine_kernel(refine_args a)
       s += __shfl_xor_sync(0xffffffffu, s, o);
     }
     if (sl != 0 || !valid) { continue; }
-    const uint32_t L       = key_list(key);
-    const query_params qpv = a.qp[q];
-    const pair_terms pt    = make_pair_terms(a.cq[static_cast<int64_t>(q) * a.n_lists + L],
-                                          a.qn2[q],
-                                          qpv.qn,
-                                          a.center_norms[L],
-                                          a.max_residual_norms[L],
-                                          a.kappa,
-                                          a.gamma_dim,
-                                          a.l2);
-    const float4 f         = a.factors[pos];
-    const float d          = 0.5f * s;
+    if constexpr (!Staged) {
+      qpv  = a.qp[q];
+      cqv  = a.cq[static_cast<int64_t>(q) * a.n_lists + L];
+      qn2v = a.qn2[q];
+      cnv  = a.center_norms[L];
+      rmv  = a.max_residual_norms[L];
+    }
+    const pair_terms pt = make_pair_terms(cqv, qn2v, qpv.qn, cnv, rmv, a.kappa, a.gamma_dim, a.l2);
+    const uint8_t* frow =
+      Staged ? slot + a.slot_offset[a.level] : a.levels.row(static_cast<int>(a.level), pos);
+    const float4 f = *reinterpret_cast<const float4*>(frow + a.factor_offset);
+    const float d  = 0.5f * s;
     // the fp32 sum, and the rotated query against the exact rotation of q (covered by the slack)
     const float re = __fmul_ru(__fmul_ru(static_cast<float>(a.gamma_padded), f.w), qpv.qn);
     float est;

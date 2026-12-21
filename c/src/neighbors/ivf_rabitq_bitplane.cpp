@@ -33,6 +33,11 @@
 
 namespace bp = cuvs::neighbors::ivf_rabitq;
 
+static_assert(static_cast<int>(bp::record_layout::aligned) ==
+                  CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED &&
+                static_cast<int>(bp::record_layout::packed) ==
+                  CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED,
+              "cuvsIvfRabitqBitplaneRecordLayout must match ivf_rabitq::record_layout");
 static_assert(static_cast<int>(bp::io_mode::pinned) == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED &&
                 static_cast<int>(bp::io_mode::buffered) == CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED &&
                 static_cast<int>(bp::io_mode::direct) == CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT,
@@ -68,12 +73,17 @@ auto convert_index_params(const cuvsIvfRabitqBitplaneIndexParams& p) -> bp::bitp
     p.kmeans_type == CUVS_KMEANS_TYPE_KMEANS || p.kmeans_type == CUVS_KMEANS_TYPE_KMEANS_BALANCED,
     "Unknown kmeans_type %d",
     static_cast<int>(p.kmeans_type));
+  RAFT_EXPECTS(p.refine_records == CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED ||
+                 p.refine_records == CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED,
+               "Unknown refine_records layout %d",
+               static_cast<int>(p.refine_records));
   bp::bitplane_index_params out;
   out.metric       = static_cast<cuvs::distance::DistanceType>(p.metric);
   out.n_lists      = p.n_lists;
   out.bits_per_dim = p.bits_per_dim;
   out.level_bits.assign(p.level_bits, p.level_bits + p.n_levels);
   out.level0_factors               = static_cast<bp::factor_dtype>(p.level0_factors);
+  out.refine_records               = static_cast<bp::record_layout>(p.refine_records);
   out.kmeans_n_iters               = p.kmeans_n_iters;
   out.kmeans_type                  = static_cast<cuvs::cluster::kmeans::kmeans_type>(p.kmeans_type);
   out.max_train_points_per_cluster = p.max_train_points_per_cluster;
@@ -210,6 +220,7 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexParamsCreate(
     p->bits_per_dim   = d.bits_per_dim;
     p->n_levels       = static_cast<uint32_t>(d.level_bits.size());
     p->level0_factors = static_cast<cuvsIvfRabitqBitplaneFactorDtype>(d.level0_factors);
+    p->refine_records = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(d.refine_records);
     p->kmeans_n_iters = d.kmeans_n_iters;
     p->kmeans_type    = static_cast<cuvsKMeansType>(d.kmeans_type);
     p->max_train_points_per_cluster = d.max_train_points_per_cluster;
@@ -342,6 +353,17 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetPlacement(
       if (id_map != nullptr) {
         *id_map = static_cast<cuvsIvfRabitqBitplanePlacement>(idx.id_map_placement());
       }
+    });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetRefineRecordLayout(
+  cuvsIvfRabitqBitplaneIndex_t index, cuvsIvfRabitqBitplaneRecordLayout* refine_records)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(refine_records != nullptr, "refine_records must not be NULL");
+    with_index(index, [&](const auto& idx) {
+      *refine_records = static_cast<cuvsIvfRabitqBitplaneRecordLayout>(idx.refine_record_layout());
     });
   });
 }
@@ -664,10 +686,12 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneEstimateMemory(
     *memory          = cuvsIvfRabitqBitplaneMemory{};
     memory->n_levels = static_cast<uint32_t>(est.levels.size());
     for (size_t k = 0; k < est.levels.size(); k++) {
-      memory->level_bits[k]         = est.levels[k].bits;
-      memory->level_code_bytes[k]   = est.levels[k].code_bytes;
-      memory->level_factor_bytes[k] = est.levels[k].factor_bytes;
-      memory->level_on_device[k]    = est.levels[k].on_device;
+      memory->level_bits[k]          = est.levels[k].bits;
+      memory->level_code_bytes[k]    = est.levels[k].code_bytes;
+      memory->level_factor_bytes[k]  = est.levels[k].factor_bytes;
+      memory->level_padding_bytes[k] = est.levels[k].padding_bytes;
+      memory->level_record_bytes[k]  = est.levels[k].record_bytes;
+      memory->level_on_device[k]     = est.levels[k].on_device;
     }
     memory->device_bytes = est.device_bytes;
     memory->host_bytes   = est.host_bytes;

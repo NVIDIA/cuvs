@@ -64,6 +64,26 @@ enum class memory_placement : uint8_t {
   host = 1,
 };
 
+/**
+ * The padding of the refine-level records (the levels after the first; see `bitplane_index`).
+ *
+ * It trades the memory the records take against how fast a search reads them.
+ */
+enum class record_layout : uint8_t {
+  /**
+   * Records padded to a multiple of 32 bytes, the sector the device reads, so that a record starts
+   * one: the fastest reads. With 2-bit levels and 128 padded dimensions (65 to 128 dimensions) a
+   * record takes 64 bytes for 48 bytes of codes and factors (+33%).
+   */
+  aligned = 0,
+  /**
+   * Records padded to a multiple of 16 bytes: almost no memory over the codes and factors (48 bytes
+   * per row with 2-bit levels and 128 padded dimensions, that is 65 to 128 dimensions; 85 records
+   * to a 4 KiB block), slightly slower reads than `aligned`.
+   */
+  packed = 1,
+};
+
 /** Storage type of the level-0 correction factors. */
 enum class factor_dtype : uint8_t {
   /** 16 bytes per row. */
@@ -109,6 +129,12 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   std::vector<uint32_t> level_bits;
   /** Storage type of the level-0 factors (the ones every scanned row reads). */
   factor_dtype level0_factors = factor_dtype::float32;
+  /**
+   * The padding of the refine levels' records (see `record_layout`; `bitplane_index` gives the
+   * memory each layout takes and the speed it buys with refine levels in pinned host memory). With
+   * every level in device memory, the layout does not change the search speed (within 1%).
+   */
+  record_layout refine_records = record_layout::aligned;
   /** The number of iterations searching for k-means centers. */
   uint32_t kmeans_n_iters = 20;
   /**
@@ -415,6 +441,23 @@ struct row_file {
  * `[list_offsets()[l], list_offsets()[l + 1])`, and `indices()` maps a position to the row's index
  * in the dataset. Code levels and factors are in position order.
  *
+ * Level 0, the level every scanned row reads, stores its codes as rows of `level_row_bytes(0)`
+ * bytes and its factors apart. Every later level (a refine level, read only for the pairs the
+ * levels before it leave undecided) stores one record per row, of `level_record_bytes(k)` bytes:
+ * the level's codes (`level_row_bytes(k)` bytes), then its four fp32 factors at the next multiple
+ * of 16 bytes, then zero padding to a multiple of 32 bytes (`record_layout::aligned`, the sector
+ * the device reads, so that a record starts one) or of 16 bytes (`record_layout::packed`, see
+ * `refine_record_layout`). Records are packed whole into 4 KiB blocks (none straddles a block; the
+ * tail of a block is zero), so that a refine-level pair reads its record in one request wherever
+ * the level is kept (one page of a file); the byte offset of every row is
+ * `level_row_offset(k, pos)`.
+ *
+ * The padding of `aligned` records costs memory: with 2-bit levels and 128 padded dimensions
+ * (65 to 128 dimensions) a record takes 64 bytes for 48 bytes of codes and factors (+33%: 10^9
+ * rows with two refine levels take 128 GB instead of 96 GB; 96.4 GB with `packed` records). In
+ * exchange, with refine levels in pinned host memory, `aligned` records are the fastest to search
+ * and `packed` ones slightly slower. See `bitplane_memory` for the memory of an index.
+ *
  * The index owns its arrays, in device memory and in pinned host memory (see `memory_placement`):
  * it may outlive the resources it was built or loaded with, and be searched with others. Its
  * device arrays are freed on the stream they were allocated on, so a stream set on those resources
@@ -458,6 +501,7 @@ struct bitplane_index : cuvs::neighbors::index {
    * @param[in] level0_factors storage type of the level-0 factors
    * @param[in] device_levels the number of leading levels in device memory (0: every level)
    * @param[in] id_map placement of the position -> dataset index map
+   * @param[in] refine_records the padding of the refine levels' records
    */
   bitplane_index(raft::resources const& res,
                  cuvs::distance::DistanceType metric,
@@ -466,9 +510,10 @@ struct bitplane_index : cuvs::neighbors::index {
                  uint32_t n_lists,
                  const std::vector<uint32_t>& level_bits,
                  rotation_kind rotation,
-                 factor_dtype level0_factors = factor_dtype::float32,
-                 uint32_t device_levels      = 0,
-                 memory_placement id_map     = memory_placement::device);
+                 factor_dtype level0_factors  = factor_dtype::float32,
+                 uint32_t device_levels       = 0,
+                 memory_placement id_map      = memory_placement::device,
+                 record_layout refine_records = record_layout::aligned);
 
   /** Distance metric. */
   [[nodiscard]] auto metric() const noexcept -> cuvs::distance::DistanceType { return metric_; }
@@ -492,11 +537,39 @@ struct bitplane_index : cuvs::neighbors::index {
   {
     return static_cast<uint32_t>(level_bits_.size());
   }
-  /** Bytes of one row of level `k` (`padded_dim * level_bits()[k] / 8`). */
+  /** Bytes of the codes of one row of level `k` (`padded_dim * level_bits()[k] / 8`). */
   [[nodiscard]] auto level_row_bytes(uint32_t k) const noexcept -> uint64_t
   {
     return uint64_t{padded_dim_} * level_bits_[k] / 8;
   }
+  /**
+   * Bytes between consecutive rows of level `k` within a 4 KiB block.
+   *
+   * `level_row_bytes(0)` for level 0, the record size for a later level (the level's codes, then
+   * 16 bytes of factors at the next multiple of 16 bytes, rounded up to a multiple of 32, or of 16
+   * with `record_layout::packed`).
+   *
+   * @param[in] k the level, below `n_levels()`
+   * @return the row stride of the level in bytes
+   */
+  [[nodiscard]] auto level_record_bytes(uint32_t k) const noexcept -> uint32_t;
+  /**
+   * Byte offset of position `pos` in the array of level `k` (see `level_data`).
+   *
+   * @param[in] k the level, below `n_levels()`
+   * @param[in] pos the position, below `size()`
+   * @return the offset of the row's codes (and, for a refine level, its record) in bytes
+   */
+  [[nodiscard]] auto level_row_offset(uint32_t k, int64_t pos) const noexcept -> int64_t;
+  /**
+   * Bytes of the array of level `k`.
+   *
+   * `size() * level_row_bytes(0)` for level 0, whole 4 KiB blocks of records for a later level.
+   *
+   * @param[in] k the level, below `n_levels()`
+   * @return the size of the level's array in bytes
+   */
+  [[nodiscard]] auto level_bytes(uint32_t k) const noexcept -> int64_t;
   /** The random rotation. */
   [[nodiscard]] auto rotation() const noexcept -> rotation_kind { return rotation_; }
   /** Storage type of the level-0 factors. */
@@ -505,12 +578,22 @@ struct bitplane_index : cuvs::neighbors::index {
   [[nodiscard]] auto device_levels() const noexcept -> uint32_t { return device_levels_; }
   /** Placement of the position -> dataset index map. */
   [[nodiscard]] auto id_map_placement() const noexcept -> memory_placement { return id_map_; }
+  /** The padding of the refine levels' records. */
+  [[nodiscard]] auto refine_record_layout() const noexcept -> record_layout
+  {
+    return refine_records_;
+  }
 
   /**
-   * Device-accessible pointer to the codes of level `k` [n_rows, level_row_bytes(k)]: dimension
-   * `d` of a row at bits `[d b, d b + b)` of the row's little-endian bit stream (`b` the level's
-   * bits). The level holds bits `[B - P_k, B - P_k + b)` of every `B`-bit code, with `P_k` the
-   * bits of levels `0..k`.
+   * Device-accessible pointer to the array of level `k` (`level_bytes(k)` bytes).
+   *
+   * Level 0's codes [n_rows, level_row_bytes(0)], or a later level's records. The row at position
+   * `pos` starts at byte `level_row_offset(k, pos)`; a record holds the level's codes, then its
+   * factors. The codes of a row: dimension `d` at bits `[d b, d b + b)` of the row's little-endian
+   * bit stream (`b` the level's bits). The level holds bits `[B - P_k, B - P_k + b)` of every
+   * `B`-bit code, with `P_k` the bits of levels `0..k`. Level `k`'s code is the prefix of levels
+   * `0..k`; its factors are `(f_rescale, f_add, f_error, f_rescale * |y|)` in the score form of the
+   * metric (see the developer notes of the implementation).
    */
   [[nodiscard]] auto level_data(uint32_t k) const noexcept -> const uint8_t*
   {
@@ -518,16 +601,19 @@ struct bitplane_index : cuvs::neighbors::index {
   }
   [[nodiscard]] auto level_data(uint32_t k) noexcept -> uint8_t* { return level_ptr_[k]; }
   /**
-   * Device-accessible pointer to the fp32 factors of code level `k` [n_rows, 4] (null for level 0
-   * with fp16 factors). Level `k`'s code is the prefix of levels `0..k`; its factors are
-   * `(f_rescale, f_add, f_error, f_rescale * |y|)` in the score form of the metric (see the
-   * developer notes of the implementation).
+   * Device pointer to the fp32 factors of level 0 [n_rows, 4].
+   *
+   * Null with fp16 level-0 factors. The factors of later levels are in their records (see
+   * `level_data`).
    */
-  [[nodiscard]] auto level_factor_data(uint32_t k) const noexcept -> const float*
+  [[nodiscard]] auto level0_factor_data() const noexcept -> const float*
   {
-    return factor_ptr_[k];
+    return f0_dtype_ == factor_dtype::float32 ? factors_.data_handle() : nullptr;
   }
-  [[nodiscard]] auto level_factor_data(uint32_t k) noexcept -> float* { return factor_ptr_[k]; }
+  [[nodiscard]] auto level0_factor_data() noexcept -> float*
+  {
+    return f0_dtype_ == factor_dtype::float32 ? factors_.data_handle() : nullptr;
+  }
   /** fp16 level-0 factors [n_rows, 4] (empty unless `level0_factor_dtype()` is float16). */
   [[nodiscard]] auto level0_factors_half() const noexcept
     -> raft::device_matrix_view<const half, int64_t, raft::row_major>
@@ -555,12 +641,17 @@ struct bitplane_index : cuvs::neighbors::index {
   {
     return factor0_scales_.view();
   }
-  /** The codes of the levels in device memory, concatenated in level order. */
+  /**
+   * The arrays of the levels in device memory.
+   *
+   * The records of the refine levels there in level order (each `level_bytes(k)`, a multiple of
+   * 4 KiB), then level 0's codes.
+   */
   [[nodiscard]] auto codes() const noexcept -> raft::device_vector_view<const uint8_t, int64_t>
   {
     return raft::make_const_mdspan(codes_.view());
   }
-  /** The fp32 factors of the levels in device memory, concatenated in level order. */
+  /** The fp32 factors of level 0 [n_rows * 4] (empty with fp16 level-0 factors). */
   [[nodiscard]] auto factors() const noexcept -> raft::device_vector_view<const float, int64_t>
   {
     return raft::make_const_mdspan(factors_.view());
@@ -735,13 +826,13 @@ struct bitplane_index : cuvs::neighbors::index {
   uint32_t bits_per_dim_               = 0;
   std::vector<uint32_t> level_bits_;
   std::vector<uint8_t*> level_ptr_;
-  std::vector<float*> factor_ptr_;
-  IdxT* ids_ptr_           = nullptr;
-  rotation_kind rotation_  = rotation_kind::haar;
-  factor_dtype f0_dtype_   = factor_dtype::float32;
-  uint32_t device_levels_  = 0;
-  memory_placement id_map_ = memory_placement::device;
-  float rotation_error_    = 0;
+  IdxT* ids_ptr_                = nullptr;
+  rotation_kind rotation_       = rotation_kind::haar;
+  factor_dtype f0_dtype_        = factor_dtype::float32;
+  uint32_t device_levels_       = 0;
+  memory_placement id_map_      = memory_placement::device;
+  record_layout refine_records_ = record_layout::aligned;
+  float rotation_error_         = 0;
   raft::device_matrix<float, int64_t, raft::row_major> centers_;
   raft::device_vector<float, int64_t> center_norms_;
   raft::device_matrix<float, int64_t, raft::row_major> rotated_centers_;
@@ -777,13 +868,30 @@ struct bitplane_memory_estimate {
     uint32_t bits         = 0;  ///< code bits per dimension
     uint64_t code_bytes   = 0;  ///< n_rows * padded_dim * bits / 8
     uint64_t factor_bytes = 0;  ///< n_rows * 16 (or 8 for fp16 level-0 factors)
-    bool on_device        = true;
+    /**
+     * Levels after the first: the rest of their records (the padding of every record and the
+     * tails of the 4 KiB blocks; see `bitplane_index::level_record_bytes`). 0 for level 0. With
+     * 2-bit levels and 128 padded dimensions (65 to 128 dimensions) it is a third of the codes and
+     * factors (`n_rows * 16` bytes per level).
+     */
+    uint64_t padding_bytes = 0;
+    /**
+     * Bytes per row: `padded_dim * bits / 8` for level 0, the record size for later levels (see
+     * `bitplane_index_params::refine_records`).
+     */
+    uint32_t record_bytes = 0;
+    bool on_device        = true;  ///< in device memory (else in pinned host memory)
   };
   std::vector<level> levels;
-  /** Device memory of the index: levels and factors in device memory, lists, centroids, rotation.
+  /**
+   * Device memory of the index: levels in device memory (codes, factors and record padding),
+   * lists, centroids, rotation.
    */
   uint64_t device_bytes = 0;
-  /** Pinned host memory of the index: the levels kept in host memory (and the id map there). */
+  /**
+   * Pinned host memory of the index: the levels kept in host memory (with their record padding),
+   * and the id map there.
+   */
   uint64_t host_bytes = 0;
   /** The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). */
   uint64_t row_bytes = 0;
@@ -833,12 +941,18 @@ struct bitplane_memory_estimate {
  * Example: 10^9 rows of D = 768 in 2^16 lists, `level_bits = {1, 2, 3}`, fp16 level-0 factors,
  * level 0 in device memory and levels 1 and 2 in host memory (`device_levels = 1`):
  * - level 0: 96 GB of codes + 8 GB of factors (device);
- * - level 1: 192 GB + 16 GB; level 2: 288 GB + 16 GB (host);
+ * - level 1: 192 GB + 16 GB + 19.6 GB of record padding (224-byte records, 18 to a 4 KiB block);
+ *   level 2: 288 GB + 16 GB + 37.3 GB (320-byte records, 12 to a block) (host);
  * - lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with
  *   `id_map = memory_placement::host`);
  * - fp16 rows: 1.5 TB (attached with `update_rows`).
  *
- * @param[in] n_rows number of rows
+ * The same 10^9 rows at D = 96 with `level_bits = {2, 2, 2}`: level 0 takes 32 + 16 GB, and each
+ * refine level 32 + 16 GB of codes and factors plus 16 GB of record padding (64-byte records),
+ * 128 GB for both instead of 96 GB; with `refine_records = record_layout::packed`, 0.19 GB of
+ * padding per level (48-byte records, 85 to a 4 KiB block), 96.4 GB for both.
+ *
+ * @param[in] n_rows number of rows (at most 2^31 - 1, as for `build`)
  * @param[in] dim dimensionality
  * @param[in] params build parameters
  * @param[in] row_size bytes per element of the rows (2 for half, 4 for float)

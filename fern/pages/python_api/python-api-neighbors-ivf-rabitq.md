@@ -40,6 +40,7 @@ while it is searched.
 | `level_bits` | property |
 | `device_levels` | property |
 | `id_map` | property |
+| `refine_records` | property |
 | `has_rows` | property |
 
 ### trained
@@ -112,6 +113,14 @@ def id_map(self)
 
 Placement of the position to dataset index map.
 
+### refine_records
+
+```python
+def refine_records(self)
+```
+
+The padding of the refine levels' records.
+
 ### has_rows
 
 ```python
@@ -149,6 +158,7 @@ Every parameter left as None keeps the library default.
 | `bits_per_dim` | `int, default = 6` | The number of code bits per dimension, in [1, 8]. |
 | `level_bits` | `sequence of int, default = 2-bit levels` | The bits of every code level, most significant first, summing to ``bits_per_dim`` (the default needs an even ``bits_per_dim``). Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4 bits. |
 | `level0_factors` | `str, default = "float32"` | Storage type of the level-0 correction factors, "float32" (16 bytes per row) or "float16" (8 bytes per row; the bounds stay rigorous). |
+| `refine_records` | `str, default = "aligned"` | The padding of the records of the refine levels (the levels after the first, which store one record of codes and factors per row): "aligned" (a multiple of 32 bytes, the sector the device reads: the fastest reads) or "packed" (a multiple of 16 bytes: almost no memory over the codes and factors, slightly slower reads). With 2-bit levels and 65 to 128 dimensions a record takes 64 bytes aligned and 48 bytes packed. With the refine levels in pinned host memory aligned records search fastest and packed ones slightly slower; with every level in device memory the layout does not change the search speed (within 1%). |
 | `kmeans_n_iters` | `int, default = 20` | The number of iterations searching for k-means centers. |
 | `kmeans_type` | `str, default = "balanced"` | The k-means flavour: "balanced" (lists of equal sizes) or "lloyd" (centers that follow the clusters: on clustered data each answer lies in fewer lists, at the price of list-size skew). |
 | `max_train_points_per_cluster` | `int, default = 256` | The number of vectors per cluster used to train the k-means centers. |
@@ -162,7 +172,7 @@ Every parameter left as None keeps the library default.
 **Constructor**
 
 ```python
-def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=None, level0_factors=None, kmeans_n_iters=None, kmeans_type=None, max_train_points_per_cluster=None, rotation=None, fast_quantize=None, seed=None, device_levels=None, id_map=None, batch_size=None)
+def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=None, level0_factors=None, refine_records=None, kmeans_n_iters=None, kmeans_type=None, max_train_points_per_cluster=None, rotation=None, fast_quantize=None, seed=None, device_levels=None, id_map=None, batch_size=None)
 ```
 
 **Members**
@@ -175,6 +185,7 @@ def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=N
 | `bits_per_dim` | property |
 | `level_bits` | property |
 | `level0_factors` | property |
+| `refine_records` | property |
 | `kmeans_n_iters` | property |
 | `kmeans_type` | property |
 | `max_train_points_per_cluster` | property |
@@ -221,6 +232,12 @@ The level schedule (an empty list: 2-bit levels).
 
 ```python
 def level0_factors(self)
+```
+
+### refine_records
+
+```python
+def refine_records(self)
 ```
 
 ### kmeans_n_iters
@@ -611,7 +628,7 @@ of a range search.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `estimate` | `dict` | ``levels`` (one dict per code level: ``bits``, ``code_bytes``, ``factor_bytes``, ``on_device``), ``device_bytes`` and ``host_bytes`` (the index), ``row_bytes`` (the rows, wherever they are attached) and ``search`` (None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes`` and ``total_bytes``). |
+| `estimate` | `dict` | ``levels`` (one dict per code level: ``bits``, ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the levels after the first, the rest of their records: the padding of every record and the tails of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per row: the codes for level 0, the record for later levels) and ``on_device``), ``device_bytes`` and ``host_bytes`` (the index, with the record padding), ``row_bytes`` (the rows, wherever they are attached) and ``search`` (None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes`` and ``total_bytes``). |
 
 **Examples**
 
@@ -621,6 +638,15 @@ of a range search.
 >>> estimate = ivf_rabitq.memory_estimate(params, 10**6, 128)
 >>> [level["code_bytes"] for level in estimate["levels"]]
 [32000000, 32000000, 32000000]
+>>> [level["record_bytes"] for level in estimate["levels"]]
+[32, 64, 64]
+>>> [level["padding_bytes"] for level in estimate["levels"]]
+[0, 16000000, 16000000]
+>>> packed = ivf_rabitq.BitplaneIndexParams(level_bits=[2, 2, 2],
+...                                         refine_records="packed")
+>>> estimate = ivf_rabitq.memory_estimate(packed, 10**6, 128)
+>>> [level["record_bytes"] for level in estimate["levels"]]
+[32, 48, 48]
 >>> estimate["row_bytes"]
 256000000
 ```

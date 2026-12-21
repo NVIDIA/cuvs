@@ -113,12 +113,75 @@ inline auto resolve_level_bits(uint32_t bits_per_dim, const std::vector<uint32_t
 /** Dimensions per scan chunk: the code dimensionality is padded to a multiple of this. */
 constexpr uint32_t kChunkDim = 64;
 
+/*
+ * Refine-level records. Level 0 (the scanned level) stores its code bits as rows of
+ * padded_dim * b_0 / 8 bytes, its factors apart. Every later level stores one record per row: its
+ * code bits (padded_dim * b_k / 8 bytes, the same bit stream as a level-0 row), then the level's
+ * float4 factors at the next multiple of 16 bytes, zero-padded to a multiple of the layout's
+ * alignment: 32 bytes (record_layout::aligned, the sector the device reads, so that a record
+ * starts a sector and its codes take the fewest sectors) or 16 (record_layout::packed). Records are
+ * packed whole into blocks of kRecordBlockBytes (no record straddles a block; the tail of a block
+ * is zero), in position order: a refine-level pair reads its record in one request wherever the
+ * level lives, and one 4 KiB page of a file.
+ */
+constexpr uint32_t kRecordFactorBytes = 16;
+constexpr uint32_t kRecordBlockBytes  = 4096;
+
+/** The alignment of the records of a layout. */
+constexpr auto record_alignment(record_layout layout) -> uint32_t
+{
+  return layout == record_layout::packed ? 16u : 32u;
+}
+
+/** Offset of the factors in a record whose codes take `row_bytes` bytes. */
+__host__ __device__ constexpr auto record_factor_offset(uint32_t row_bytes) -> uint32_t
+{
+  return (row_bytes + 15) / 16 * 16;
+}
+
+/** Bytes of a record of a level of `bits` bits per dimension, aligned to `align` bytes. */
+__host__ __device__ constexpr auto record_bytes(uint32_t padded_dim, uint32_t bits, uint32_t align)
+  -> uint32_t
+{
+  const uint32_t used = record_factor_offset(padded_dim * bits / 8) + kRecordFactorBytes;
+  return (used + align - 1) / align * align;
+}
+
+/** Records per block, or 0 when the record size divides the block (the plain array). */
+__host__ __device__ constexpr auto records_per_block(uint32_t stride) -> uint32_t
+{
+  return kRecordBlockBytes % stride == 0 ? 0 : kRecordBlockBytes / stride;
+}
+
+/** Byte offset of row `pos` in a level of `stride`-byte rows, `per_block` to a block (0: plain). */
+__host__ __device__ inline auto row_offset(int64_t pos, uint32_t stride, uint32_t per_block)
+  -> int64_t
+{
+  if (per_block == 0) { return pos * stride; }
+  const auto p       = static_cast<uint32_t>(pos);  // positions are below 2^31
+  const uint32_t blk = p / per_block;
+  return int64_t{blk} * kRecordBlockBytes + int64_t{p - blk * per_block} * stride;
+}
+
+/** Bytes of a record level of `n_rows` rows: whole blocks, the last one zero-padded. */
+__host__ __device__ inline auto record_level_bytes(int64_t n_rows, uint32_t stride) -> int64_t
+{
+  const int64_t per_block = kRecordBlockBytes / stride;
+  return (n_rows + per_block - 1) / per_block * int64_t{kRecordBlockBytes};
+}
+
 /**
  * Most dimensions an index has (checked at build and at load). The level-0 scans of a range search
  * keep up to 8 int8 queries of `padded_dim` bytes in shared memory: 32 KiB at 4096 dimensions,
  * within the 48 KiB every device offers without an opt-in. It also bounds every size product.
  */
 constexpr uint32_t kMaxDim = 4096;
+
+// The largest record (kMaxDim dimensions of a 7-bit refine level: level 0 takes at least one of the
+// 8 bits) fits a block, so record_level_bytes and row_offset always have a record per block.
+static_assert(record_bytes(kMaxDim, 7, record_alignment(record_layout::aligned)) <=
+                kRecordBlockBytes,
+              "a refine-level record must fit a 4 KiB block");
 
 /** The code dimensionality of `dim` (checked: at most kMaxDim, before anything is allocated). */
 inline auto checked_padded_dim(uint32_t dim) -> uint32_t

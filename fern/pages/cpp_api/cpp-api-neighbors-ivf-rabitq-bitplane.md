@@ -46,6 +46,27 @@ enum class memory_placement : uint8_t {
 | `device` | `0` |
 | `host` | `1` |
 
+<a id="neighbors-ivf-rabitq-record-layout"></a>
+### neighbors::ivf_rabitq::record_layout
+
+The padding of the refine-level records (the levels after the first; see `bitplane_index`).
+
+It trades the memory the records take against how fast a search reads them.
+
+```cpp
+enum class record_layout : uint8_t {
+  aligned = 0,
+  packed = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `aligned` | `0` |
+| `packed` | `1` |
+
 <a id="neighbors-ivf-rabitq-factor-dtype"></a>
 ### neighbors::ivf_rabitq::factor_dtype
 
@@ -84,6 +105,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   uint32_t bits_per_dim;
   std::vector<uint32_t> level_bits;
   factor_dtype level0_factors;
+  record_layout refine_records;
   uint32_t kmeans_n_iters;
   cuvs::cluster::kmeans::kmeans_type kmeans_type;
   uint32_t max_train_points_per_cluster;
@@ -104,6 +126,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `bits_per_dim` | `uint32_t` | The number of code bits per dimension, in [1, 8]. |
 | `level_bits` | `std::vector<uint32_t>` | The bits of every code level, most significant first; they sum to `bits_per_dim`. Level 0 is the level the search scans: 1, 2 or 4 bits. Later levels: 1 to 4 bits each. Empty: 2-bit levels (e.g. \{2, 2, 2\} for 6 bits; `bits_per_dim` must then be even). A 1-bit level 0 scans the least data per row (for very large indexes); wider first levels decide more pairs at once. |
 | `level0_factors` | [`factor_dtype`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-factor-dtype) | Storage type of the level-0 factors (the ones every scanned row reads). |
+| `refine_records` | [`record_layout`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-record-layout) | The padding of the refine levels' records (see `record_layout`; `bitplane_index` gives the memory each layout takes and the speed it buys with refine levels in pinned host memory). With every level in device memory, the layout does not change the search speed (within 1%). |
 | `kmeans_n_iters` | `uint32_t` | The number of iterations searching for k-means centers. |
 | `kmeans_type` | [`cuvs::cluster::kmeans::kmeans_type`](/api-reference/cpp-api-neighbors-common#cluster-kmeans-kmeans-type) | The k-means that trains the list centers: balanced (`KMeansBalanced`, the default: lists of about equal size) or Lloyd's (`KMeans`: random initial centers from the training sample, at most `kmeans_n_iters` iterations, squared L2 distances for every metric, rows normalized for cosine; rows are then assigned to their nearest center in L2).<br /><br />A range search may prefer Lloyd's on clustered data: its centers follow the clusters, so each query's answer lies in fewer lists, the calibrated probe margins are tighter, and fewer rows are scanned for the same recall. The price is list-size skew: the work of a query depends on how large the lists it probes are, which widens the latency tail, and a batch whose queries probe the same large lists scans them in fewer, longer work units; the skew grows with the dataset, so check the list sizes (`list_sizes()`) at very large sizes. |
 | `max_train_points_per_cluster` | `uint32_t` | The number of data vectors per cluster used to train the k-means centers (at least 1). |
@@ -237,6 +260,10 @@ An IVF-RaBitQ index with its codes stored as most-significant-first code levels.
 
 Rows are stored list by list ("positions"): the rows of list `l` occupy positions `[list_offsets()[l], list_offsets()[l + 1])`, and `indices()` maps a position to the row's index in the dataset. Code levels and factors are in position order.
 
+Level 0, the level every scanned row reads, stores its codes as rows of `level_row_bytes(0)` bytes and its factors apart. Every later level (a refine level, read only for the pairs the levels before it leave undecided) stores one record per row, of `level_record_bytes(k)` bytes: the level's codes (`level_row_bytes(k)` bytes), then its four fp32 factors at the next multiple of 16 bytes, then zero padding to a multiple of 32 bytes (`record_layout::aligned`, the sector the device reads, so that a record starts one) or of 16 bytes (`record_layout::packed`, see `refine_record_layout`). Records are packed whole into 4 KiB blocks (none straddles a block; the tail of a block is zero), so that a refine-level pair reads its record in one request wherever the level is kept (one page of a file); the byte offset of every row is `level_row_offset(k, pos)`.
+
+The padding of `aligned` records costs memory: with 2-bit levels and 128 padded dimensions (65 to 128 dimensions) a record takes 64 bytes for 48 bytes of codes and factors (+33%: 10^9 rows with two refine levels take 128 GB instead of 96 GB; 96.4 GB with `packed` records). In exchange, with refine levels in pinned host memory, `aligned` records are the fastest to search and `packed` ones slightly slower. See `bitplane_memory` for the memory of an index.
+
 The index owns its arrays, in device memory and in pinned host memory (see `memory_placement`): it may outlive the resources it was built or loaded with, and be searched with others. Its device arrays are freed on the stream they were allocated on, so a stream set on those resources must outlive the index.
 
 The index does not own the rows its exact level reads: they are attached with `update_rows` (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every search, and are not serialized; the rows of a row file of `io_mode::pinned` are read into pinned memory the index owns. `update_rows` must not run while the index is searched.
@@ -277,9 +304,10 @@ uint32_t dim,
 uint32_t n_lists,
 const std::vector<uint32_t>& level_bits,
 rotation_kind rotation,
-factor_dtype level0_factors = factor_dtype::float32,
-uint32_t device_levels      = 0,
-memory_placement id_map     = memory_placement::device);
+factor_dtype level0_factors  = factor_dtype::float32,
+uint32_t device_levels       = 0,
+memory_placement id_map      = memory_placement::device,
+record_layout refine_records = record_layout::aligned);
 ```
 
 **Parameters**
@@ -296,6 +324,7 @@ memory_placement id_map     = memory_placement::device);
 | `level0_factors` | in | [`factor_dtype`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-factor-dtype) | storage type of the level-0 factors<br />Default: `factor_dtype::float32`. |
 | `device_levels` | in | `uint32_t` | the number of leading levels in device memory (0: every level)<br />Default: `0`. |
 | `id_map` | in | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | placement of the position -&gt; dataset index map<br />Default: `memory_placement::device`. |
+| `refine_records` | in | [`record_layout`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-record-layout) | the padding of the refine levels' records<br />Default: `record_layout::aligned`. |
 
 **Returns**
 
@@ -408,7 +437,7 @@ Number of code levels.
 <a id="neighbors-ivf-rabitq-bitplane-index-level-row-bytes"></a>
 ### neighbors::ivf_rabitq::bitplane_index::level_row_bytes
 
-Bytes of one row of level `k` (`padded_dim * level_bits()[k] / 8`).
+Bytes of the codes of one row of level `k` (`padded_dim * level_bits()[k] / 8`).
 
 ```cpp
 [[nodiscard]] auto level_row_bytes(uint32_t k) const noexcept -> uint64_t;
@@ -423,6 +452,74 @@ Bytes of one row of level `k` (`padded_dim * level_bits()[k] / 8`).
 **Returns**
 
 `uint64_t`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-level-record-bytes"></a>
+### neighbors::ivf_rabitq::bitplane_index::level_record_bytes
+
+Bytes between consecutive rows of level `k` within a 4 KiB block.
+
+```cpp
+[[nodiscard]] auto level_record_bytes(uint32_t k) const noexcept -> uint32_t;
+```
+
+`level_row_bytes(0)` for level 0, the record size for a later level (the level's codes, then 16 bytes of factors at the next multiple of 16 bytes, rounded up to a multiple of 32, or of 16 with `record_layout::packed`).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `k` | in | `uint32_t` | the level, below `n_levels()` |
+
+**Returns**
+
+`uint32_t`
+
+the row stride of the level in bytes
+
+<a id="neighbors-ivf-rabitq-bitplane-index-level-row-offset"></a>
+### neighbors::ivf_rabitq::bitplane_index::level_row_offset
+
+Byte offset of position `pos` in the array of level `k` (see `level_data`).
+
+```cpp
+[[nodiscard]] auto level_row_offset(uint32_t k, int64_t pos) const noexcept -> int64_t;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `k` | in | `uint32_t` | the level, below `n_levels()` |
+| `pos` | in | `int64_t` | the position, below `size()` |
+
+**Returns**
+
+`int64_t`
+
+the offset of the row's codes (and, for a refine level, its record) in bytes
+
+<a id="neighbors-ivf-rabitq-bitplane-index-level-bytes"></a>
+### neighbors::ivf_rabitq::bitplane_index::level_bytes
+
+Bytes of the array of level `k`.
+
+```cpp
+[[nodiscard]] auto level_bytes(uint32_t k) const noexcept -> int64_t;
+```
+
+`size() * level_row_bytes(0)` for level 0, whole 4 KiB blocks of records for a later level.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `k` | in | `uint32_t` | the level, below `n_levels()` |
+
+**Returns**
+
+`int64_t`
+
+the size of the level's array in bytes
 
 <a id="neighbors-ivf-rabitq-bitplane-index-rotation"></a>
 ### neighbors::ivf_rabitq::bitplane_index::rotation
@@ -476,16 +573,29 @@ Placement of the position -&gt; dataset index map.
 
 [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement)
 
+<a id="neighbors-ivf-rabitq-bitplane-index-refine-record-layout"></a>
+### neighbors::ivf_rabitq::bitplane_index::refine_record_layout
+
+The padding of the refine levels' records.
+
+```cpp
+[[nodiscard]] auto refine_record_layout() const noexcept -> record_layout;
+```
+
+**Returns**
+
+[`record_layout`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-record-layout)
+
 <a id="neighbors-ivf-rabitq-bitplane-index-level-data"></a>
 ### neighbors::ivf_rabitq::bitplane_index::level_data
 
-Device-accessible pointer to the codes of level `k` [n_rows, level_row_bytes(k)]: dimension
+Device-accessible pointer to the array of level `k` (`level_bytes(k)` bytes).
 
 ```cpp
 [[nodiscard]] auto level_data(uint32_t k) const noexcept -> const uint8_t*;
 ```
 
-`d` of a row at bits `[d b, d b + b)` of the row's little-endian bit stream (`b` the level's bits). The level holds bits `[B - P_k, B - P_k + b)` of every `B`-bit code, with `P_k` the bits of levels `0..k`.
+Level 0's codes [n_rows, level_row_bytes(0)], or a later level's records. The row at position `pos` starts at byte `level_row_offset(k, pos)`; a record holds the level's codes, then its factors. The codes of a row: dimension `d` at bits `[d b, d b + b)` of the row's little-endian bit stream (`b` the level's bits). The level holds bits `[B - P_k, B - P_k + b)` of every `B`-bit code, with `P_k` the bits of levels `0..k`. Level `k`'s code is the prefix of levels `0..k`; its factors are `(f_rescale, f_add, f_error, f_rescale * \|y\|)` in the score form of the metric (see the developer notes of the implementation).
 
 **Parameters**
 
@@ -497,22 +607,16 @@ Device-accessible pointer to the codes of level `k` [n_rows, level_row_bytes(k)]
 
 `const uint8_t*`
 
-<a id="neighbors-ivf-rabitq-bitplane-index-level-factor-data"></a>
-### neighbors::ivf_rabitq::bitplane_index::level_factor_data
+<a id="neighbors-ivf-rabitq-bitplane-index-level0-factor-data"></a>
+### neighbors::ivf_rabitq::bitplane_index::level0_factor_data
 
-Device-accessible pointer to the fp32 factors of code level `k` [n_rows, 4] (null for level 0
+Device pointer to the fp32 factors of level 0 [n_rows, 4].
 
 ```cpp
-[[nodiscard]] auto level_factor_data(uint32_t k) const noexcept -> const float*;
+[[nodiscard]] auto level0_factor_data() const noexcept -> const float*;
 ```
 
-with fp16 factors). Level `k`'s code is the prefix of levels `0..k`; its factors are `(f_rescale, f_add, f_error, f_rescale * \|y\|)` in the score form of the metric (see the developer notes of the implementation).
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `k` |  | `uint32_t` |  |
+Null with fp16 level-0 factors. The factors of later levels are in their records (see `level_data`).
 
 **Returns**
 
@@ -551,11 +655,13 @@ A stored value times its list's scale is the factor (empty unless `level0_factor
 <a id="neighbors-ivf-rabitq-bitplane-index-codes"></a>
 ### neighbors::ivf_rabitq::bitplane_index::codes
 
-The codes of the levels in device memory, concatenated in level order.
+The arrays of the levels in device memory.
 
 ```cpp
 [[nodiscard]] auto codes() const noexcept -> raft::device_vector_view<const uint8_t, int64_t>;
 ```
+
+The records of the refine levels there in level order (each `level_bytes(k)`, a multiple of 4 KiB), then level 0's codes.
 
 **Returns**
 
@@ -564,7 +670,7 @@ The codes of the levels in device memory, concatenated in level order.
 <a id="neighbors-ivf-rabitq-bitplane-index-factors"></a>
 ### neighbors::ivf_rabitq::bitplane_index::factors
 
-The fp32 factors of the levels in device memory, concatenated in level order.
+The fp32 factors of level 0 [n_rows * 4] (empty with fp16 level-0 factors).
 
 ```cpp
 [[nodiscard]] auto factors() const noexcept -> raft::device_vector_view<const float, int64_t>;
@@ -921,8 +1027,8 @@ struct bitplane_memory_estimate {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `device_bytes` | `uint64_t` | Device memory of the index: levels and factors in device memory, lists, centroids, rotation. |
-| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory (and the id map there). |
+| `device_bytes` | `uint64_t` | Device memory of the index: levels in device memory (codes, factors and record padding), lists, centroids, rotation. |
+| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory (with their record padding), and the id map there. |
 | `row_bytes` | `uint64_t` | The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). |
 | `search` | [`std::optional<search_workspace>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-search-workspace) | The search workspace, when estimated for search parameters (the second `bitplane_memory` overload). Not included: the output pairs, 16 bytes per slot of capacity while searching and 12 more while sorting them into rows. |
 | `levels` | [`std::vector<level>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-level) |  |
@@ -934,6 +1040,8 @@ One code level.
 
 ```cpp
 struct level {
+  uint64_t padding_bytes;
+  uint32_t record_bytes;
   uint32_t bits;
   uint64_t code_bytes;
   uint64_t factor_bytes;
@@ -945,6 +1053,8 @@ struct level {
 
 | Name | Type | Description |
 | --- | --- | --- |
+| `padding_bytes` | `uint64_t` | Levels after the first: the rest of their records (the padding of every record and the tails of the 4 KiB blocks; see `bitplane_index::level_record_bytes`). 0 for level 0. With 2-bit levels and 128 padded dimensions (65 to 128 dimensions) it is a third of the codes and factors (`n_rows * 16` bytes per level). |
+| `record_bytes` | `uint32_t` | Bytes per row: `padded_dim * bits / 8` for level 0, the record size for later levels (see `bitplane_index_params::refine_records`). |
 | `bits` | `uint32_t` |  |
 | `code_bytes` | `uint64_t` |  |
 | `factor_bytes` | `uint64_t` |  |
@@ -994,15 +1104,17 @@ size_t row_size = sizeof(half)) -> bitplane_memory_estimate;
 Example: 10^9 rows of D = 768 in 2^16 lists, `level_bits = {1, 2, 3}`, fp16 level-0 factors, level 0 in device memory and levels 1 and 2 in host memory (`device_levels = 1`):
 
 - level 0: 96 GB of codes + 8 GB of factors (device);
-- level 1: 192 GB + 16 GB; level 2: 288 GB + 16 GB (host);
+- level 1: 192 GB + 16 GB + 19.6 GB of record padding (224-byte records, 18 to a 4 KiB block); level 2: 288 GB + 16 GB + 37.3 GB (320-byte records, 12 to a block) (host);
 - lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with `id_map = memory_placement::host`);
 - fp16 rows: 1.5 TB (attached with `update_rows`).
+
+The same 10^9 rows at D = 96 with `level_bits = {2, 2, 2}`: level 0 takes 32 + 16 GB, and each refine level 32 + 16 GB of codes and factors plus 16 GB of record padding (64-byte records), 128 GB for both instead of 96 GB; with `refine_records = record_layout::packed`, 0.19 GB of padding per level (48-byte records, 85 to a 4 KiB block), 96.4 GB for both.
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `n_rows` | in | `int64_t` | number of rows |
+| `n_rows` | in | `int64_t` | number of rows (at most 2^31 - 1, as for `build`) |
 | `dim` | in | `uint32_t` | dimensionality |
 | `params` | in | [`const bitplane_index_params&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index-params) | build parameters |
 | `row_size` | in | `size_t` | bytes per element of the rows (2 for half, 4 for float)<br />Default: `sizeof(half)`. |
