@@ -400,6 +400,15 @@ def main():
         "dataset argument is then only used as the dataset name).",
     )
     rng.add_argument(
+        "--dataset-path",
+        type=str,
+        default=None,
+        help="The --dataset-path of the benchmark runs: the paths written to "
+        "range_dataset.yaml are relative to it. Default: the parent of the "
+        "dataset file's directory (with --range-merge, the parent of the "
+        "--output directory's parent).",
+    )
+    rng.add_argument(
         "--range-split-seed",
         type=int,
         default=5757,
@@ -413,10 +422,11 @@ def main():
     if args.range_merge:
         from .range_truth import dataset_yaml_block, merge_range_groundtruth
 
-        meta = merge_range_groundtruth(args.range_merge, args.output or ".")
-        block = dataset_yaml_block(
-            meta, os.path.basename(os.path.abspath(args.output or "."))
-        )
+        out = os.path.abspath(args.output or ".")
+        meta = merge_range_groundtruth(args.range_merge, out)
+        root = args.dataset_path or os.path.dirname(os.path.dirname(out))
+        prefix = os.path.relpath(out, os.path.abspath(root))
+        block = dataset_yaml_block(meta, prefix.replace(os.sep, "/"))
         with open(
             os.path.join(args.output or ".", "range_dataset.yaml"), "w"
         ) as f:
@@ -512,9 +522,13 @@ def main():
                 else None
             ),
         )
-        block = dataset_yaml_block(
-            meta, os.path.basename(os.path.abspath(args.output or "."))
+        root = args.dataset_path or os.path.dirname(
+            os.path.dirname(os.path.abspath(args.dataset))
         )
+        prefix = os.path.relpath(
+            os.path.abspath(args.output or "."), os.path.abspath(root)
+        )
+        block = dataset_yaml_block(meta, prefix.replace(os.sep, "/"))
         with open(
             os.path.join(args.output or ".", "range_dataset.yaml"), "w"
         ) as f:

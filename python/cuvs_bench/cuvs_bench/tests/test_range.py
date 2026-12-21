@@ -6,6 +6,7 @@
 """Tests of the range-search ground truth format, metrics and generator."""
 
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -203,6 +204,41 @@ def test_generate_range_groundtruth_matches_brute_force(tmp_path, metric):
         assert os.path.exists(
             tmp_path / r_conf["groundtruth_file"].split("/", 1)[1]
         )
+
+
+def test_range_dataset_yaml_is_relative_to_the_dataset_path(
+    tmp_path, monkeypatch
+):
+    """range_dataset.yaml's paths are relative to --dataset-path."""
+    from cuvs_bench.generate_groundtruth.__main__ import main
+
+    ds = tmp_path / "data" / "toy"
+    ds.mkdir(parents=True)
+    x = np.random.default_rng(1).standard_normal((300, 8)).astype(np.float32)
+    write_bin(str(ds / "base.fbin"), x)
+    write_bin(str(ds / "queries.fbin"), x[:40])
+    argv = ["generate_groundtruth", str(ds / "base.fbin"), "--range-radii=r=9"]
+    argv += [f"--queries={ds / 'queries.fbin'}"]
+    shards = [str(tmp_path / "shard0"), str(tmp_path / "shard1")]
+    for rows, shard in zip(("0:100", "100:300"), shards):
+        args = [f"--row-range={rows}", f"--output={shard}"]
+        monkeypatch.setattr(sys, "argv", argv + args)
+        main()
+    # Default: the parent of the dataset file's directory, and with
+    # --range-merge the parent of the output directory's parent.
+    for extra, out, root in (
+        ([], ds / "range", tmp_path / "data"),
+        ([f"--dataset-path={tmp_path}"], ds / "range", tmp_path),
+        (["--range-merge", *shards], tmp_path / "merged" / "range", tmp_path),
+    ):
+        monkeypatch.setattr(sys, "argv", argv + extra + [f"--output={out}"])
+        main()
+        text = (out / "range_dataset.yaml").read_text()
+        conf = yaml.safe_load("x:\n" + text)["x"]["range"]
+        files = [conf["query_file"], conf["tune_query_file"]]
+        files += [r["groundtruth_file"] for r in conf["radii"]]
+        for f in files:
+            assert (root / f).parent == out and (root / f).exists()
 
 
 def test_normalize_bin_and_partial_file(tmp_path):
