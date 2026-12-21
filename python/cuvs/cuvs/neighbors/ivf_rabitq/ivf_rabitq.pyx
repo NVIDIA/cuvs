@@ -407,6 +407,19 @@ cdef class RangeSearchParams:
         "best" and a cap: True prunes only accepted pairs that cannot rank
         among the best (exact counts); False also prunes undecided ones, and
         a query that loses one has a lower-bound count and is truncated.
+    exact_regroup : bool, default = False
+        Regroup the exact level's pairs by row, so that the pairs of one row
+        are decided close together. When False, a search takes the plain
+        exact level (no regroup launch and no regroup workspace; the
+        estimate's ``regroup_bytes`` is 0). It applies with rows in device
+        memory, select "any", no ``max_k`` and batches of at least 64
+        queries, as one cooperative kernel launch per batch. Enable it when
+        one search at a time runs on the device: it pays at large radii
+        (1.045-1.18x faster at about 10,000 neighbors per query with batches
+        of 128 and 1,024 queries; not measured with batches of 64); when
+        several searches share the device, it may cost about 1-2% at small
+        radii (within the noise of that measurement). The answer is the same
+        either way.
     """
 
     def __cinit__(self):
@@ -428,7 +441,8 @@ cdef class RangeSearchParams:
                  scan_group_size=None,
                  max_k=None,
                  select=None,
-                 exact_totals=None):
+                 exact_totals=None,
+                 exact_regroup=None):
         if failure_probability is not None:
             self.params.failure_probability = failure_probability
         if exact is not None:
@@ -451,6 +465,8 @@ cdef class RangeSearchParams:
                 _RANGE_SELECTS, select, "select")
         if exact_totals is not None:
             self.params.exact_totals = True if exact_totals else False
+        if exact_regroup is not None:
+            self.params.exact_regroup = True if exact_regroup else False
 
     def get_handle(self):
         return <size_t> self.params
@@ -494,6 +510,10 @@ cdef class RangeSearchParams:
     @property
     def exact_totals(self):
         return self.params.exact_totals
+
+    @property
+    def exact_regroup(self):
+        return self.params.exact_regroup
 
 
 class RowFile:
@@ -552,10 +572,11 @@ class RowFile:
         queries, about 2x fewer); :py:func:`row_positions` finds the rows of
         dataset ids in such a file.
     io_threads : int, default = 0
-        The most threads (a bounded OpenMP team of the searching thread,
-        each with one read in flight) that read the rows of one search call
-        (with "pinned": the rows of the attach); 0 picks four times the
-        hardware threads, between 16 and 64.
+        The most threads (each with one read in flight) that read the rows
+        of one search call (with "pinned": the rows of the attach): the
+        searching thread and io_threads - 1 threads of the file's reader,
+        kept with the file and shared by concurrent searches; 0 picks four
+        times the hardware threads, between 16 and 64.
     """
 
     def __init__(self, path, offset=0, io_mode="buffered", order="dataset",
@@ -619,10 +640,11 @@ class LevelFile:
         same answers. With "buffered", every reader thread reads through a
         descriptor of its own on the file, as a :py:class:`RowFile`'s do.
     io_threads : int, default = 0
-        The most threads (a bounded OpenMP team of the searching thread,
-        each with one read in flight) that read the records of one refine
-        level of a search; 0 picks four times the hardware threads, between
-        16 and 64.
+        The most threads (each with one read in flight) that read the
+        records of one refine level of a search: the searching thread and
+        io_threads - 1 threads of the file's reader, kept with the file and
+        shared by concurrent searches; 0 picks four times the hardware
+        threads, between 16 and 64.
     """
 
     def __init__(self, path, io_mode="buffered", io_threads=0):
@@ -1628,16 +1650,25 @@ def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim,
     Returns
     -------
     estimate : dict
-        ``levels`` (one dict per code level: ``bits``, ``code_bytes``,
-        ``factor_bytes``, ``padding_bytes`` (for the levels after the first,
-        the rest of their records: the padding of every record and the tails
-        of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per
-        row: the codes for level 0, the record for later levels) and
-        ``on_device``), ``device_bytes`` and ``host_bytes`` (the index, with
-        the record padding), ``row_bytes`` (the rows, wherever they are
-        attached) and ``search`` (None, or a dict of ``batch``, ``group``,
-        ``band_bytes``, ``plan_bytes``, ``query_bytes`` and
-        ``total_bytes``).
+        - ``levels``: one dict per code level, with ``bits``,
+          ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the
+          levels after the first, the rest of their records: the padding of
+          every record and the tails of the 4 KiB blocks; 0 for level 0),
+          ``record_bytes`` (bytes per row: the codes for level 0, the record
+          for later levels) and ``on_device``.
+        - ``device_bytes`` and ``host_bytes``: the index, with the record
+          padding.
+        - ``row_bytes``: the rows, wherever they are attached.
+        - ``search``: None, or a dict of ``batch``, ``group``,
+          ``band_bytes``, ``plan_bytes``, ``query_bytes``, ``regroup_bytes``
+          (the exact level's pairs regrouped by row, with ``exact_regroup``,
+          an uncapped ``any`` and batches of at least 64 queries; rows in
+          device memory and no CUDA graph capture assumed), ``total_bytes``
+          (the sum of the above) and ``owning_bytes`` (the owning form's
+          outputs, not in ``total_bytes``: those of its first search and of
+          one later search of the queries searched again, for 4 GiB of free
+          workspace; further later searches can hold more, so size the
+          workspace with headroom).
 
     Examples
     --------
@@ -1683,7 +1714,9 @@ def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim,
                   "band_bytes": m.search.band_bytes,
                   "plan_bytes": m.search.plan_bytes,
                   "query_bytes": m.search.query_bytes,
-                  "total_bytes": m.search.total_bytes}
+                  "regroup_bytes": m.search.regroup_bytes,
+                  "total_bytes": m.search.total_bytes,
+                  "owning_bytes": m.search.owning_bytes}
     return {"levels": levels,
             "device_bytes": m.device_bytes,
             "host_bytes": m.host_bytes,

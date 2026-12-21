@@ -11,17 +11,15 @@
 
 #include <raft/core/logger.hpp>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -360,6 +358,164 @@ auto read_bin_file_header(const std::string& path, size_t element_size) -> bin_f
     static_cast<unsigned long long>(size));
 }
 
+namespace {
+
+/**
+ * The threads of one file_record_reader: `workers` of them (io_threads - 1), started on the
+ * reader's first gather of several reads and joined when the reader is destroyed, so that no gather
+ * starts a thread (a team per gather would: an OpenMP team of the caller starts threads whenever a
+ * gather has more reads than the one before, as at one query per search). A gather is a job: its
+ * reads are claimed one at a time, without a lock, by the calling thread (team thread 0), which
+ * always works on its own job, and by the workers (team threads 1 to `workers`), which spread over
+ * the jobs of the gathers in progress: a worker takes the job that has the fewest workers, and
+ * takes again whenever a job starts or ends, so a small gather never waits behind a large one. No
+ * lock is held while a read runs, and the caller blocks (it does not spin) until the last read of
+ * its job is done. There is at most one job per calling thread, so the pending jobs are bounded by
+ * the callers. The pool does not use OpenMP: a gather from inside an OpenMP region is read the
+ * same way.
+ */
+class read_pool {
+ public:
+  /** One gather: `n` reads, read `run(i, t)` by team thread `t` (`run` must not throw). */
+  struct job {
+    int64_t n                                    = 0;
+    const std::function<void(int64_t, int)>* run = nullptr;
+    /** The next read to claim, and the reads done. */
+    std::atomic<int64_t> next{0}, done{0};
+    /** The workers working on the job (under the pool's mutex). */
+    int attached = 0;
+    /** Per team thread, whether it took part (under the pool's mutex; [0]: the caller). */
+    std::vector<char> joined;
+    /** The threads that took part: the caller and each worker that took the job, once. */
+    uint64_t team = 1;
+    std::condition_variable finished;
+  };
+
+  explicit read_pool(unsigned workers) : want_(workers) {}
+  read_pool(const read_pool&)                    = delete;
+  auto operator=(const read_pool&) -> read_pool& = delete;
+  ~read_pool()
+  {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    for (auto& t : threads_) {
+      t.join();
+    }
+  }
+
+  /** Start the workers (once): the number that run, fewer if the system refuses more threads. */
+  auto start() -> unsigned
+  {
+    std::call_once(started_, [this] {
+      threads_.reserve(want_);
+      for (unsigned w = 1; w <= want_; w++) {
+        try {
+          threads_.emplace_back([this, w] { work(static_cast<int>(w)); });
+        } catch (const std::exception&) {
+          break;  // the system refuses more threads: those that started serve, and the caller
+        }
+      }
+    });
+    return static_cast<unsigned>(threads_.size());
+  }
+
+  /** Read job `j`, the calling thread included, and return when its last read is done. */
+  void run(job& j)
+  {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      j.joined.assign(threads_.size() + 1, 0);
+      j.joined[0] = 1;
+      active_.push_back(&j);
+      generation_.fetch_add(1, std::memory_order_release);
+    }
+    const auto wake = std::min<int64_t>(j.n - 1, static_cast<int64_t>(threads_.size()));
+    for (int64_t i = 0; i < wake; i++) {
+      cv_.notify_one();
+    }
+    for (int64_t i = j.next.fetch_add(1); i < j.n; i = j.next.fetch_add(1)) {
+      (*j.run)(i, 0);
+      j.done.fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::unique_lock<std::mutex> lock(m_);
+    retire(j);
+    j.finished.wait(
+      lock, [&] { return j.done.load(std::memory_order_acquire) == j.n && j.attached == 0; });
+  }
+
+ private:
+  /** (Under m_.) Job `j` has no read left to claim: no worker takes it any more. */
+  void retire(job& j)
+  {
+    auto it = std::find(active_.begin(), active_.end(), &j);
+    if (it != active_.end()) {
+      active_.erase(it);
+      generation_.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  /** (Under m_.) The job with the fewest workers, the oldest of those. */
+  [[nodiscard]] auto pick() const -> job*
+  {
+    job* best = nullptr;
+    for (auto* j : active_) {
+      if (best == nullptr || j->attached < best->attached) { best = j; }
+    }
+    return best;
+  }
+
+  void work(int w)
+  {
+    std::unique_lock<std::mutex> lock(m_);
+    while (true) {
+      cv_.wait(lock, [&] { return stopping_ || !active_.empty(); });
+      if (active_.empty()) { return; }  // stopping, with no job left
+      job* j = pick();
+      j->attached++;
+      if (j->joined[w] == 0) {  // a worker that takes the job again is counted once
+        j->joined[w] = 1;
+        j->team++;
+      }
+      const uint64_t gen = generation_.load(std::memory_order_acquire);
+      lock.unlock();
+      bool exhausted = false;
+      while (true) {
+        const int64_t i = j->next.fetch_add(1);
+        if (i >= j->n) {
+          exhausted = true;
+          break;
+        }
+        (*j->run)(i, w);
+        j->done.fetch_add(1, std::memory_order_acq_rel);
+        // a job started or ended: take again (the fewest-workers rule spreads the workers anew)
+        if (generation_.load(std::memory_order_acquire) != gen) { break; }
+      }
+      lock.lock();
+      if (exhausted) { retire(*j); }
+      // the caller returns (the job ends) only when no worker is attached and every read is done
+      if (--j->attached == 0 && j->done.load(std::memory_order_acquire) == j->n) {
+        j->finished.notify_one();
+      }
+    }
+  }
+
+  unsigned want_;
+  std::once_flag started_;
+  std::vector<std::thread> threads_;
+  std::mutex m_;
+  std::condition_variable cv_;
+  /** The jobs with reads left to claim (at most one per calling thread). */
+  std::vector<job*> active_;
+  bool stopping_ = false;
+  /** Changes whenever a job starts or ends. */
+  std::atomic<uint64_t> generation_{0};
+};
+
+}  // namespace
+
 class file_record_reader::impl {
  public:
   // reads larger than this are split, so that one large extent still uses several threads
@@ -492,65 +648,33 @@ class file_record_reader::impl {
       }
       update_max(max_threads_, 1);
     } else {
-      // a bounded team of the calling thread; every read finishes before an error is rethrown
-      const auto want = static_cast<int>(std::min<int64_t>(io_threads_, n));
+      // the reader's threads and this one (team thread 0); every read finishes before an error is
+      // rethrown
       std::exception_ptr error;
       std::mutex error_mutex;
-      std::atomic<uint64_t> team{0};
-      auto run = [&](int64_t i, int fd) {
+      const std::function<void(int64_t, int)> run = [&](int64_t i, int t) {
         try {
-          read_task(tasks[i].file_offset, tasks[i].bytes, tasks[i].dst, fd);
+          read_task(tasks[i].file_offset, tasks[i].bytes, tasks[i].dst, fd_of(t));
         } catch (...) {
           std::lock_guard<std::mutex> lock(error_mutex);
           if (!error) { error = std::current_exception(); }
         }
       };
-#ifdef _OPENMP
-      // inside an OpenMP region without nested parallelism the team would have one thread
-      const bool omp_team = omp_get_active_level() < omp_get_max_active_levels();
-#else
-      const bool omp_team = false;
-#endif
-      if (omp_team) {
-#pragma omp parallel num_threads(want)
-        {
-          team.fetch_add(1, std::memory_order_relaxed);
-#ifdef _OPENMP
-          const int fd = fd_of(omp_get_thread_num());
-#else
-          const int fd = fd_of(0);
-#endif
-#pragma omp for schedule(dynamic, 1)
-          for (int64_t i = 0; i < n; i++) {
-            run(i, fd);
-          }
-        }
-      } else {
-        std::atomic<int64_t> next{0};
-        std::vector<std::thread> workers;
-        workers.reserve(want);
-        for (int t = 0; t < want; t++) {
-          workers.emplace_back([&, t]() {
-            team.fetch_add(1, std::memory_order_relaxed);
-            const int fd = fd_of(t);
-            for (int64_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) {
-              run(i, fd);
-            }
-          });
-        }
-        for (auto& w : workers) {
-          w.join();
-        }
-      }
-      update_max(max_threads_, team.load());
-      if (team.load() < static_cast<uint64_t>(want) && !small_team_warned_.exchange(true)) {
+      const unsigned workers = pool_.start();
+      if (workers + 1 < io_threads_ && !small_team_warned_.exchange(true)) {
         RAFT_LOG_WARN(
-          "file_record_reader: %s is read by %llu threads, fewer than the %d requested "
-          "(OpenMP thread limit); random reads are slower with fewer in flight",
+          "file_record_reader: %s is read by %u threads, fewer than the %u requested (the system "
+          "refused "
+          "more threads); random reads are slower with fewer in flight",
           path_.c_str(),
-          static_cast<unsigned long long>(team.load()),
-          want);
+          workers + 1,
+          io_threads_);
       }
+      read_pool::job j;
+      j.n   = n;
+      j.run = &run;
+      pool_.run(j);
+      update_max(max_threads_, j.team);  // (written under the pool's mutex, before run returned)
       if (error) { std::rethrow_exception(error); }
     }
     gathers_.fetch_add(1, std::memory_order_relaxed);
@@ -787,6 +911,8 @@ class file_record_reader::impl {
   mutable std::atomic<uint64_t> max_threads_{0};
   mutable std::atomic<uint64_t> in_flight_{0};
   mutable std::atomic<uint64_t> max_in_flight_{0};
+  // last, so destroyed first: the threads are joined before the descriptors they read through close
+  mutable read_pool pool_{io_threads_ > 1 ? io_threads_ - 1 : 0};
 };
 
 file_record_reader::file_record_reader(const std::string& path,

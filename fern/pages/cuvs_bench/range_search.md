@@ -186,7 +186,7 @@ The bit-plane index does not store its rows: the benchmark attaches the base set
 
 | Group | What it measures |
 | --- | --- |
-| `range` | Everything in GPU memory: `bits_per_dim` 2 / 4 / 6 with balanced and Lloyd lists, calibrated; calibrated and certified probing, exact off and on, CUDA graphs off and on, and the level-0 scans `auto` and `mma` (`mma` with the group size chosen, 16 or 32 queries per group). |
+| `range` | Everything in GPU memory: `bits_per_dim` 2 / 4 / 6 with balanced and Lloyd lists, calibrated; calibrated and certified probing, exact off and on, CUDA graphs off and on, the level-0 scans `auto` and `mma` (`mma` with the group size chosen, 16 or 32 queries per group), and the exact level regrouped by row and not (`exact_regroup`, batches of at least 64 queries without CUDA graphs). |
 | `range_file` | Level 0 in GPU memory, the refine levels in pinned host memory, the rows read from the base file in place (`rows: file`): an index larger than GPU memory. Lloyd and balanced lists; rows read `buffered` (cold and warm) and `direct`. |
 | `range_file_order` | The rows on file in the index's order against dataset order (`row_order: index` and `dataset`), on one index with Lloyd lists whose build also writes the index-ordered file; rows read `buffered` (cold and warm) and `direct`. |
 | `range_large` | A billion rows on one 32 GB GPU: a 1-bit level 0 with fp16 factors in GPU memory; the refine levels, their factors and the id map in pinned host memory; rows from the file or from pinned host memory. |
@@ -243,6 +243,7 @@ Search keys:
 | `max_k` | (0: no cap) | At most `max_k` pairs per query; see [Result cap](#result-cap). Not with `shards` yet. |
 | `select` | `any`, `best` (`any`) | With `max_k`: which pairs a capped row holds, any `max_k` or the `max_k` nearest; see [Result cap](#result-cap). Not with `shards` yet. |
 | `exact_totals` | (`false`) | With `max_k`: decide every candidate, so that the counts are exact. |
+| `exact_regroup` | (`false`) | Regroup the exact level's pairs by row (the same answer): with rows in device memory, no `max_k`, `select: any`, batches of at least 64 queries and no `cuda_graph`. In open-loop mode a server's batch holds the queries waiting when it starts, often fewer than `--batch-size`: its batches of fewer than 64 queries take the plain exact level (`open_loop_batches_<n>` gives their approximate sizes, in power-of-two buckets of `n` to `2n - 1` queries: the buckets below 64 are these batches). |
 
 The bit-plane parser warns about a key it does not know: a misspelt key would otherwise have no effect.
 

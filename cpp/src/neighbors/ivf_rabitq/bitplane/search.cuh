@@ -25,6 +25,7 @@
 
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
@@ -34,6 +35,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
 
+#include <cooperative_groups.h>
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -44,6 +46,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -135,6 +138,259 @@ RAFT_KERNEL pair_rows_kernel(key_source in,
     queries[i]        = q0 + q;
   }
 }
+
+/**
+ * The regroup's count and scatter blocks over a key buffer: blocks of consecutive slots of one
+ * query (x), queries (y; both loop past them), at most 1024 blocks in all whatever the buffer's
+ * capacity per query, or one per query for more than 1024 queries (65535 at most). They are
+ * virtual: the blocks of the cooperative grid take them in turn (see exact_regroup_kernel).
+ */
+inline auto regroup_grid(const key_source& in) -> dim3
+{
+  const unsigned y = std::max<unsigned>(1u, std::min<unsigned>(in.n_queries, 65535u));
+  const int64_t x  = (int64_t{in.per_query} + 8 * kExactThreads - 1) / (8 * kExactThreads);
+  return dim3(static_cast<unsigned>(std::clamp<int64_t>(x, 1, std::max<int64_t>(1, 1024 / y))), y);
+}
+
+/**
+ * Groups of 32 consecutive keys a warp of the regroup takes per step: their loads, and the
+ * scatter's atomics, are independent and in flight together, as the cooperative grid's 4 blocks per
+ * SM leave fewer warps to hide them.
+ */
+constexpr int kRegroupGroups = 4;
+
+/**
+ * Pairs per bucket of the exact level's buffer (bucket = position >> kRegroupShift), by the
+ * regroup's block (bx, by) of `g` (see regroup_grid): one atomic per bucket and warp group of 32
+ * consecutive keys of one query (the level-0 scan appends a list's pairs together, so neighboring
+ * keys mostly share a bucket), kRegroupGroups groups per warp step.
+ */
+__device__ inline void regroup_count(const key_source& in,
+                                     unsigned long long* __restrict__ counts,
+                                     uint32_t bx,
+                                     uint32_t by,
+                                     const dim3& g)
+{
+  constexpr uint32_t kNone = 0xffffffffu;  // no key's bucket (buckets are below 2^23)
+  const int lane           = threadIdx.x & 31;
+  for (uint32_t q = by; q < in.n_queries; q += g.y) {
+    const int64_t n = in.offsets[q + 1] - in.offsets[q];
+    const key_t* k  = in.keys + static_cast<int64_t>(q) * in.per_query;
+    for (int64_t w = (bx * int64_t{blockDim.x} + (threadIdx.x & ~31u)) * kRegroupGroups; w < n;
+         w += int64_t{g.x} * blockDim.x * kRegroupGroups) {
+      uint32_t bucket[kRegroupGroups];
+#pragma unroll
+      for (int j = 0; j < kRegroupGroups; j++) {
+        const int64_t i = w + j * 32 + lane;
+        bucket[j] = i < n ? static_cast<uint32_t>(key_position(k[i])) >> kRegroupShift : kNone;
+      }
+#pragma unroll
+      for (int j = 0; j < kRegroupGroups; j++) {
+        const uint32_t same = __match_any_sync(0xffffffffu, bucket[j]);
+        if (bucket[j] != kNone && lane == __ffs(same) - 1) {
+          atomicAdd(counts + bucket[j], static_cast<unsigned long long>(__popc(same)));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The pairs of the exact level's buffer by bucket, by the regroup's block (bx, by) of `g`: pair
+ * (query, position) written as `(query << 32) | position` at its bucket's cursor (`starts`,
+ * advanced), in no particular order within a bucket. One atomic per bucket and group of 32 keys,
+ * kRegroupGroups groups per warp step; the lanes of a bucket write consecutive slots.
+ */
+__device__ inline void regroup_scatter(const key_source& in,
+                                       unsigned long long* __restrict__ starts,
+                                       uint64_t* __restrict__ pairs,
+                                       uint32_t bx,
+                                       uint32_t by,
+                                       const dim3& g)
+{
+  constexpr uint32_t kNone = 0xffffffffu;  // no key's bucket (buckets are below 2^23)
+  const int lane           = threadIdx.x & 31;
+  for (uint32_t q = by; q < in.n_queries; q += g.y) {
+    const int64_t n = in.offsets[q + 1] - in.offsets[q];
+    const key_t* k  = in.keys + static_cast<int64_t>(q) * in.per_query;
+    for (int64_t w = (bx * int64_t{blockDim.x} + (threadIdx.x & ~31u)) * kRegroupGroups; w < n;
+         w += int64_t{g.x} * blockDim.x * kRegroupGroups) {
+      uint32_t pos[kRegroupGroups], same[kRegroupGroups];
+      bool valid[kRegroupGroups];
+      unsigned long long base[kRegroupGroups];
+#pragma unroll
+      for (int j = 0; j < kRegroupGroups; j++) {
+        const int64_t i = w + j * 32 + lane;
+        valid[j]        = i < n;
+        pos[j]          = valid[j] ? static_cast<uint32_t>(key_position(k[i])) : 0u;
+      }
+#pragma unroll
+      for (int j = 0; j < kRegroupGroups; j++) {
+        const uint32_t bucket = valid[j] ? pos[j] >> kRegroupShift : kNone;
+        same[j]               = __match_any_sync(0xffffffffu, bucket);
+        base[j]               = 0;
+        if (valid[j] && lane == __ffs(same[j]) - 1) {
+          base[j] = atomicAdd(starts + bucket, static_cast<unsigned long long>(__popc(same[j])));
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kRegroupGroups; j++) {
+        const unsigned long long b0 = __shfl_sync(0xffffffffu, base[j], __ffs(same[j]) - 1);
+        if (valid[j]) {
+          pairs[b0 + __popc(same[j] & ((1u << lane) - 1u))] =
+            (static_cast<uint64_t>(q) << 32) | pos[j];
+        }
+      }
+    }
+  }
+}
+
+/** The regroup's buffers (see exact_regroup_kernel and make_regroup_layout). */
+struct regroup_args {
+  int64_t n_buckets          = 0;
+  unsigned long long* counts = nullptr;  ///< pairs per bucket [n_buckets]
+  unsigned long long* starts = nullptr;  ///< first slot per bucket [n_buckets], then its cursor
+  uint64_t* pairs            = nullptr;  ///< the regrouped pairs, `flat_pairs` of the exact level
+  dim3 blocks;                           ///< the count's and the scatter's blocks (regroup_grid)
+};
+
+/**
+ * The exact level's pairs `a.in` regrouped by row, then decided (`decide`), in one cooperative
+ * grid. The regroup is a counting sort by bucket of 2^kRegroupShift positions into `r.pairs` (=
+ * `a.flat_pairs`): the counters cleared, the pairs counted per bucket, the buckets' starts scanned
+ * (block 0) and the pairs scattered, separated by grid.sync(). The exact level of the regrouped
+ * pairs (exact_pairs) then reads the pairs that share a row close together, so that a row's later
+ * reads hit the L2 cache; each pair's decision and distance do not depend on the order, so the
+ * answer is the per-query level's. Only when the pairs read at least `a.regroup_min_bytes` of rows
+ * (regroup_taken): every block reads the same count, and below it the whole grid exits at once
+ * (the per-query exact_kernel, launched after it, then decides the pairs). The test hook
+ * `a.regroup_probe` (null: none) adds the batch's exact-level pair count to [1]. At most 64
+ * registers, so that 4 blocks fit on an SM, as for exact_kernel: the regrouped pairs pay off only
+ * at the same occupancy. Launched by launch_exact_regroup only.
+ */
+template <typename T>
+RAFT_KERNEL __launch_bounds__(kExactThreads, 4)
+  exact_regroup_kernel(exact_args<T> a, regroup_args r, bool decide)
+{
+  using scan_t = cub::BlockScan<unsigned long long, kExactThreads>;
+  __shared__ typename scan_t::TempStorage scan_tmp;
+  auto grid = cooperative_groups::this_grid();
+  if (a.regroup_probe != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+    atomicAdd(a.regroup_probe + 1, static_cast<unsigned long long>(key_count(a.in)));
+  }
+  if (!regroup_taken(a.in, uint64_t{a.dim} * sizeof(T), a.regroup_min_bytes)) {
+    return;  // the whole grid: every block reads the same count
+  }
+  const int64_t thread    = blockIdx.x * int64_t{blockDim.x} + threadIdx.x;
+  const int64_t n_threads = int64_t{gridDim.x} * blockDim.x;
+  for (int64_t i = thread; i < r.n_buckets; i += n_threads) {
+    r.counts[i] = 0;
+  }
+  grid.sync();
+  const uint32_t n_blocks = r.blocks.x * r.blocks.y;
+  for (uint32_t vb = blockIdx.x; vb < n_blocks; vb += gridDim.x) {
+    regroup_count(a.in, r.counts, vb % r.blocks.x, vb / r.blocks.x, r.blocks);
+  }
+  grid.sync();
+  if (blockIdx.x == 0) {  // starts[i] = counts[0] + ... + counts[i - 1], each thread a range
+    const int64_t n        = r.n_buckets;
+    const int64_t per      = (n + kExactThreads - 1) / kExactThreads;
+    const int64_t lo       = threadIdx.x * per < n ? threadIdx.x * per : n;
+    const int64_t hi       = lo + per < n ? lo + per : n;
+    unsigned long long sum = 0;
+    for (int64_t i = lo; i < hi; i++) {
+      sum += r.counts[i];
+    }
+    unsigned long long start = 0;
+    scan_t(scan_tmp).ExclusiveSum(sum, start);
+    for (int64_t i = lo; i < hi; i++) {
+      r.starts[i] = start;
+      start += r.counts[i];
+    }
+  }
+  grid.sync();
+  for (uint32_t vb = blockIdx.x; vb < n_blocks; vb += gridDim.x) {
+    regroup_scatter(a.in, r.starts, r.pairs, vb % r.blocks.x, vb / r.blocks.x, r.blocks);
+  }
+  if (!decide) { return; }
+  grid.sync();
+  exact_pairs<T, exact_input::flat, false>(a);
+}
+
+/** Logs, once per process, that a regroup's cooperative launch failed (debug level). */
+inline void log_regroup_launch_failure(cudaError_t err)
+{
+  static std::once_flag once;
+  std::call_once(once, [err]() {
+    RAFT_LOG_DEBUG(
+      "ivf_rabitq range_search: the exact level's regroup could not be launched cooperatively "
+      "(%s); its pairs are decided query by query",
+      cudaGetErrorString(err));
+  });
+}
+
+/**
+ * The errors of a cooperative launch the device cannot take as configured (no cooperative launch, a
+ * grid larger than it holds at once, too few resources): the regroup falls back on these only.
+ */
+inline auto regroup_launch_fallback(cudaError_t err) -> bool
+{
+  return err == cudaErrorCooperativeLaunchTooLarge || err == cudaErrorNotSupported ||
+         err == cudaErrorNotPermitted || err == cudaErrorLaunchOutOfResources ||
+         err == cudaErrorInvalidConfiguration;
+}
+
+/**
+ * Launches exact_regroup_kernel for `a` and `r` (`a.flat_pairs` = `r.pairs`) cooperatively, as
+ * grid.sync() needs, on a grid of the kernel's resident blocks per SM times the SM count
+ * (persistent_grid, from the occupancy API), the most cudaLaunchCooperativeKernel takes (CUDA
+ * Runtime API). CUDA guarantees that a successful cooperative launch is atomic, the grid's blocks
+ * all launch, and that they can synchronize across the grid (CUDA 13 Programming Guide, 4.4.8.1).
+ * It does not document how the launch is scheduled beside other streams' work; that such work
+ * (another search's cooperative launch included) can only delay the grid follows from that
+ * guarantee, and the concurrent-search test exercises it. Returns false and launches nothing when
+ * the device cannot take the launch as configured (regroup_launch_fallback; `simulated`, the unit
+ * tests' hook, stands for the launch's result): the error is cleared and logged once at debug
+ * level, and the caller decides the pairs query by query. Any other error, such as an earlier
+ * launch's that the call returns, is thrown.
+ */
+template <typename T>
+auto launch_exact_regroup(raft::resources const& res,
+                          exact_args<T> a,
+                          regroup_args r,
+                          bool decide,
+                          cudaError_t simulated = cudaSuccess) -> bool
+{
+  int dev = 0, cooperative = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, dev));
+  cudaError_t err = cooperative == 0 ? cudaErrorNotSupported : simulated;
+  if (cooperative != 0 && simulated == cudaSuccess) {
+    const auto* kernel = reinterpret_cast<const void*>(exact_regroup_kernel<T>);
+    const dim3 grid(persistent_grid(kernel, kExactThreads, 0));
+    const auto stream = raft::resource::get_cuda_stream(res).get();
+    void* args[]      = {&a, &r, &decide};
+    err = cudaLaunchCooperativeKernel(kernel, grid, dim3(kExactThreads), args, 0, stream);
+    if (err == cudaSuccess) { return true; }
+  }
+  if (!regroup_launch_fallback(err)) { RAFT_CUDA_TRY(err); }
+  (void)cudaGetLastError();  // a configuration error is not sticky
+  log_regroup_launch_failure(err);
+  return false;
+}
+
+/**
+ * The regroup alone, by the library's exact_regroup_kernel<float> without the exact level (exported
+ * for the unit tests), every batch regrouped: the pairs of `in` into `pairs` by bucket
+ * (`n_buckets`, see make_regroup_layout). Returns false when the cooperative launch fell back (see
+ * launch_exact_regroup).
+ */
+CUVS_EXPORT auto regroup_exact_pairs(raft::resources const& res,
+                                     const key_source& in,
+                                     int64_t n_buckets,
+                                     unsigned long long* counts,
+                                     unsigned long long* starts,
+                                     uint64_t* pairs) -> bool;
 
 /** 1 where the sorted rows start a new row, else 0. */
 RAFT_KERNEL row_heads_kernel(const uint64_t* __restrict__ sorted,
@@ -480,20 +736,26 @@ struct event_pair {
 
 /**
  * Launch the exact level for `ea`: compiled for rows gathered from a file or not
- * (`ea.pair_bounds`), and for a sink that refuses pairs or not.
+ * (`ea.pair_bounds`), and for a sink that refuses pairs or not. With `ea.flat_pairs` (after
+ * launch_exact_regroup), the per-query level exits at once when the regroup was taken.
  */
 template <typename T>
 void launch_exact_kernel(raft::resources const& res, const exact_args<T>& ea)
 {
-  auto stream                 = raft::resource::get_cuda_stream(res);
-  constexpr int kExactThreads = 256;
-  auto launch                 = [&](auto kernel) {
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto launch = [&](auto kernel) {
     const int grid = persistent_grid(reinterpret_cast<const void*>(kernel), kExactThreads, 0);
     kernel<<<grid, kExactThreads, 0, stream.get()>>>(ea);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   };
   const bool gathered = ea.pair_bounds != nullptr, refusing = ea.accept.refusing();
-  if (gathered) {
+  if (ea.flat_pairs != nullptr) {
+    RAFT_EXPECTS(!gathered && !refusing,
+                 "ivf_rabitq range_search: the regrouped exact level takes rows in device memory "
+                 "and a sink without a cap or a bound");
+    // the device decides (regroup_taken): the regroup's kernel decided the pairs, or this does
+    launch(exact_kernel<T, false, false>);
+  } else if (gathered) {
     launch(refusing ? exact_kernel<T, true, true> : exact_kernel<T, true, false>);
   } else {
     launch(refusing ? exact_kernel<T, false, true> : exact_kernel<T, false, false>);
@@ -683,6 +945,33 @@ struct deferred_stats {
 };
 /** This thread's deferred_stats (exported for the unit tests). */
 CUVS_EXPORT auto last_deferred_stats() -> deferred_stats&;
+
+/**
+ * The regroup of the exact level's pairs by row on this thread (exported for the unit tests):
+ * `mode` -1 the gate (`range_search_params::exact_regroup`, rows in device memory, a sink without
+ * a cap or a bound, a stream that is not being captured, at least kRegroupMinQueries queries in the
+ * batch), 0 never, 1 the gate at any batch size, with or without `exact_regroup`; `min_bytes` the
+ * device-side threshold (regroup_taken; -1: kRegroupMinBytes); `simulate_oom` makes its allocation
+ * fail (rmm::bad_alloc); `simulate_launch_error` (not cudaSuccess) stands for its cooperative
+ * launch's result, without a launch (see launch_exact_regroup); `probe` (null: none) two device
+ * counters: [0] the exact-level launches that decided regrouped pairs, [1] the exact-level pairs of
+ * the batches whose regroup was launched. Counted since the tests last reset it: the batches whose
+ * regroup was launched (the device then decides), those whose regroup could not be allocated, those
+ * whose regroup could not be launched, and the bytes of the last regroup's allocation.
+ */
+struct regroup_control {
+  int mode                          = -1;
+  int64_t min_bytes                 = -1;
+  bool simulate_oom                 = false;
+  cudaError_t simulate_launch_error = cudaSuccess;
+  unsigned long long* probe         = nullptr;
+  int64_t batches                   = 0;
+  int64_t fallbacks                 = 0;
+  int64_t launch_fallbacks          = 0;
+  uint64_t bytes                    = 0;
+};
+/** This thread's regroup_control (exported for the unit tests). */
+CUVS_EXPORT auto exact_regroup_control() -> regroup_control&;
 
 /**
  * The exact level of a range-search call with file rows, deferred to the end of the call. The call
@@ -1515,6 +1804,57 @@ void search_into_sink(raft::resources const& res,
   auto launch_exact = [&]() { launch_exact_kernel(res, ea); };
   if (row_file == nullptr) {
     ea.rows = index.rows()->data_handle();
+    // the pairs regrouped by row (see exact_regroup_kernel), in a workspace allocated after every
+    // other one of the batch; without it (or outside the gate), the pairs are read per query
+    auto& rc = exact_regroup_control();
+    // params.exact_regroup off (the default): the plain exact level, no regroup launch or workspace
+    bool regroup = rc.mode != 0 &&
+                   (rc.mode == 1 || (params.exact_regroup && b >= kRegroupMinQueries)) &&
+                   !out.refusing();
+    if (regroup) {  // not while the stream is captured, and only rows in device memory
+      cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+      RAFT_CUDA_TRY(cudaStreamIsCapturing(stream.get(), &capture));
+      regroup = capture == cudaStreamCaptureStatusNone;
+    }
+    if (regroup) {
+      cudaPointerAttributes attr{};
+      RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, ea.rows));
+      regroup = attr.type == cudaMemoryTypeDevice;
+    }
+    std::optional<rmm::device_uvector<uint8_t>> regroup_ws;
+    if (regroup) {
+      const auto rl = make_regroup_layout(index.size(), per_query, b, n_bands == 0);
+      try {
+        if (rc.simulate_oom) { throw rmm::bad_alloc("simulated regroup allocation failure"); }
+        regroup_ws.emplace(rl.bytes, stream, mr);
+      } catch (const rmm::bad_alloc&) {  // rmm::out_of_memory too
+        rc.fallbacks++;                  // the per-query exact level, the same answer
+      }
+      if (regroup_ws) {
+        static_assert(sizeof(key_t) == sizeof(uint64_t));
+        // without refine levels the pairs are owned; else band 0, which the levels have consumed
+        auto* pairs = n_bands == 0 ? reinterpret_cast<uint64_t*>(regroup_ws->data() + rl.pairs)
+                                   : reinterpret_cast<uint64_t*>(bands[0].keys);
+        // the device takes the regroup only for enough rows (regroup_taken), with no host read
+        ea.flat_pairs = pairs;
+        ea.regroup_min_bytes =
+          rc.min_bytes >= 0 ? static_cast<uint64_t>(rc.min_bytes) : kRegroupMinBytes;
+        ea.regroup_probe = rc.probe;
+        const regroup_args ra{rl.n_buckets,
+                              reinterpret_cast<unsigned long long*>(regroup_ws->data() + rl.counts),
+                              reinterpret_cast<unsigned long long*>(regroup_ws->data() + rl.starts),
+                              pairs,
+                              regroup_grid(check.source())};
+        if (launch_exact_regroup(res, ea, ra, true, rc.simulate_launch_error)) {
+          rc.batches++;
+          rc.bytes = rl.bytes;
+        } else {  // the per-query exact level, the same answer
+          ea.flat_pairs    = nullptr;
+          ea.regroup_probe = nullptr;
+          rc.launch_fallbacks++;
+        }
+      }
+    }
     launch_exact();
   } else if (defer != nullptr) {
     defer->append(res, index, *row_file, check.source(), out.q0, b, ea, trace.file_rows);
@@ -1750,7 +2090,9 @@ void range_search(
     n_neighbors,
     status,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
-    best ? best_bound : nullptr);
+    best ? best_bound : nullptr,
+    true,
+    rd::radix_id_bits(index.size()));
   if (band_need != nullptr && n_queries > 0) {
     static_assert(sizeof(unsigned long long) == sizeof(int64_t));
     raft::copy(band_need,

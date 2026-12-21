@@ -744,30 +744,15 @@ void parse_search_param(
   const nlohmann::json& conf,
   typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::search_param& param)
 {
-  warn_unknown_bitplane_keys(conf,
-                             {"failure_probability",
-                              "exact",
-                              "band_capacity",
-                              "max_batch",
-                              "scan_group_size",
-                              "rows",
-                              "io_mode",
-                              "io_threads",
-                              "row_order",
-                              "levels",
-                              "levels_io_mode",
-                              "kernel",
-                              "probe_margin",
-                              "calibrated",
-                              "cuda_graph",
-                              "max_k",
-                              "exact_totals",
-                              "select",
-                              "max_k_median_multiple",
-                              "tune_median_answer",
-                              "timed_queries",
-                              "cache"},
-                             "search");
+  warn_unknown_bitplane_keys(
+    conf,
+    {"failure_probability", "exact",         "band_capacity",  "max_batch",
+     "scan_group_size",     "rows",          "io_mode",        "io_threads",
+     "row_order",           "levels",        "levels_io_mode", "kernel",
+     "probe_margin",        "calibrated",    "cuda_graph",     "max_k",
+     "exact_totals",        "exact_regroup", "select",         "max_k_median_multiple",
+     "tune_median_answer",  "timed_queries", "cache"},
+    "search");
   auto& p = param.params;
   if (conf.contains("failure_probability")) {
     p.failure_probability = conf.at("failure_probability");
@@ -781,6 +766,7 @@ void parse_search_param(
     if (p.max_k < 0) { throw std::runtime_error("max_k must not be negative (0: no cap)"); }
   }
   if (conf.contains("exact_totals")) { p.exact_totals = conf.at("exact_totals"); }
+  if (conf.contains("exact_regroup")) { p.exact_regroup = conf.at("exact_regroup"); }
   if (conf.contains("select")) {
     p.select = parse_range_select(conf.at("select").get<std::string>());
   }

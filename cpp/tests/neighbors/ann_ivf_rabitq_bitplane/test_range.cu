@@ -576,6 +576,113 @@ class IvfRabitqRangeContractTest : public ::testing::Test {
     return build(res_, ip, raft::make_const_mdspan(d_data_.view()));
   }
 
+  /** Data, queries and radii of the fixture's kind (n_ rows, nq_ queries) at another dimension. */
+  struct dim_data {
+    raft::device_matrix<float, int64_t> data;
+    raft::device_matrix<float, int64_t> queries;
+    raft::device_vector<float, int64_t> radii;
+
+    [[nodiscard]] auto qv() const { return raft::make_const_mdspan(queries.view()); }
+    [[nodiscard]] auto rv() const { return raft::make_const_mdspan(radii.view()); }
+  };
+
+  auto make_dim_data(uint32_t dim) -> dim_data
+  {
+    const auto data = test::clustered_data(n_, dim, 10, 5 + dim);
+    std::vector<float> queries(data.begin(), data.begin() + nq_ * dim);
+    for (auto& v : queries) {
+      v += 0.01f;
+    }
+    auto d_data     = test::to_device(res_, data, n_, dim);
+    auto d_queries  = test::to_device(res_, queries, nq_, dim);
+    const auto dist = rt::brute_force_distances<float>(
+      res_, d_data.data_handle(), n_, d_queries.data_handle(), nq_, dim, DistanceType::L2Expanded);
+    const auto radii = rt::kth_radii(dist, n_, nq_, DistanceType::L2Expanded, 200);
+    return dim_data{std::move(d_data), std::move(d_queries), test::to_device(res_, radii)};
+  }
+
+  /** An index of `d` (L2, 6 bits) with the level schedule `level_bits` (empty: 2-bit levels). */
+  auto build_on(const dim_data& d, const std::vector<uint32_t>& level_bits, factor_dtype f0)
+    -> bitplane_index<float, int64_t>
+  {
+    bitplane_index_params ip;
+    ip.metric         = DistanceType::L2Expanded;
+    ip.n_lists        = 32;
+    ip.bits_per_dim   = 6;
+    ip.level_bits     = level_bits;
+    ip.level0_factors = f0;
+    return build(res_, ip, raft::make_const_mdspan(d.data.view()));
+  }
+
+  /**
+   * The row of the tensor-core scan's dispatch table (plan_mma_epilogue) a search of `index` with
+   * `sp` takes in groups of `group` queries (as search.cuh sets the scan's arguments).
+   */
+  static auto table_row(const bitplane_index<float, int64_t>& index,
+                        const range_search_params& sp,
+                        bool filtered,
+                        uint32_t group) -> detail::bitplane::scan_epilogue
+  {
+    const bool best = sp.select == cuvs::neighbors::range_select::best;
+    detail::bitplane::mma_scan_search s;
+    s.level0_bits     = index.level_bits()[0];
+    s.group           = group;
+    s.padded_dim      = index.padded_dim();
+    s.fp32_factors    = index.level0_factor_dtype() == factor_dtype::float32;
+    s.filtered        = filtered;
+    s.exact           = sp.exact || best;
+    s.refine_accepted = best && sp.max_k > 0 && index.n_levels() > 1;
+    return detail::bitplane::plan_mma_epilogue(s);
+  }
+
+  /**
+   * A search of `index` with `sp` in every tensor-core group (16, 32, 64 and the automatic choice)
+   * gives the dp4a scan's answer (in groups of 8): the same rows, bit for bit, or under an `any`
+   * cap the same row sizes and untruncated rows, the truncated ones holding pairs of the uncapped
+   * answer (which pairs depends on the order the kernels stage them).
+   */
+  template <typename Filter = cuvs::neighbors::filtering::none_sample_filter>
+  void expect_scans_agree(const bitplane_index<float, int64_t>& index,
+                          raft::device_matrix_view<const float, int64_t> qv,
+                          raft::device_vector_view<const float, int64_t> rv,
+                          range_search_params sp,
+                          const Filter& filter = Filter{})
+  {
+    const bool capped_any = sp.max_k > 0 && sp.select == cuvs::neighbors::range_select::any;
+    sp.kernel             = scan_kernel::dp4a;
+    sp.scan_group_size    = 8;
+    const auto base       = owning_search(res_, sp, index, qv, rv, std::nullopt, filter);
+    rt::host_csr full;
+    if (capped_any) {
+      auto u  = sp;
+      u.max_k = 0;
+      full    = owning_search(res_, u, index, qv, rv, std::nullopt, filter);
+    }
+    for (uint32_t g : {16u, 32u, 64u, 0u}) {
+      SCOPED_TRACE(::testing::Message() << "tensor-core group " << g);
+      sp.kernel          = g == 0 ? scan_kernel::automatic : scan_kernel::mma;
+      sp.scan_group_size = g;
+      const auto got     = owning_search(res_, sp, index, qv, rv, std::nullopt, filter);
+      if (!capped_any) {
+        rt::expect_identical(got, base);
+        continue;
+      }
+      ASSERT_EQ(got.offsets, base.offsets);
+      for (int64_t q = 0; q + 1 < int64_t(got.offsets.size()); q++) {
+        const bool truncated = full.offsets[q + 1] - full.offsets[q] > sp.max_k;
+        std::map<int64_t, float> want;
+        for (int64_t i = full.offsets[q]; i < full.offsets[q + 1]; i++) {
+          want[full.indices[i]] = full.distances[i];
+        }
+        for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+          if (!truncated) { ASSERT_EQ(got.indices[i], base.indices[i]) << q; }
+          ASSERT_EQ(want.count(got.indices[i]), 1u) << q;
+          ASSERT_EQ(std::memcmp(&got.distances[i], &want[got.indices[i]], sizeof(float)), 0) << q;
+        }
+      }
+    }
+  }
+
   raft::resources res_;
   int64_t n_, nq_;
   uint32_t dim_;
@@ -890,13 +997,31 @@ TEST_F(IvfRabitqRangeContractTest, ForcedGroupSizesAgree)
       rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
     }
   }
-  range_search_params sp;
-  sp.kernel          = scan_kernel::dp4a;
-  sp.scan_group_size = 1;
-  auto base          = owning_search(res_, sp, *index_, qv, rv);
-  for (uint32_t g : {2u, 4u, 8u}) {
-    sp.scan_group_size = g;
-    rt::expect_identical(owning_search(res_, sp, *index_, qv, rv), base);
+  // the default schedule at the padded dimensions of the specialized tensor-core scan instances
+  // (128, 256 and 768; see plan_mma_epilogue): every dp4a and tensor-core group
+  auto groups_agree = [&](const bitplane_index<float, int64_t>& index,
+                          raft::device_matrix_view<const float, int64_t> q,
+                          raft::device_vector_view<const float, int64_t> r) {
+    SCOPED_TRACE(::testing::Message() << "padded dim " << index.padded_dim());
+    range_search_params sp;
+    sp.kernel          = scan_kernel::dp4a;
+    sp.scan_group_size = 1;
+    auto base          = owning_search(res_, sp, index, q, r);
+    for (uint32_t g : {2u, 4u, 8u}) {
+      sp.scan_group_size = g;
+      rt::expect_identical(owning_search(res_, sp, index, q, r), base);
+    }
+    if (!device_has_mma()) { return; }
+    sp.kernel = scan_kernel::mma;
+    for (uint32_t g : {16u, 32u, 64u}) {
+      sp.scan_group_size = g;
+      rt::expect_identical(owning_search(res_, sp, index, q, r), base);
+    }
+  };
+  groups_agree(*index_, qv, rv);
+  for (uint32_t dim : {200u, 768u}) {
+    const auto d = make_dim_data(dim);
+    groups_agree(build_on(d, {}, factor_dtype::float32), d.qv(), d.rv());
   }
 }
 
@@ -918,20 +1043,109 @@ TEST_F(IvfRabitqRangeContractTest, TensorCoreScanAgreesWithDp4a)
   for (const auto& [lb, f0] : schedules) {
     auto index = build_levels(lb, f0);
     for (bool exact : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "level 0 " << lb[0] << " bits, exact " << exact);
       range_search_params sp;
-      sp.exact           = exact;
-      sp.kernel          = scan_kernel::dp4a;
-      sp.scan_group_size = 8;
-      auto base          = owning_search(res_, sp, index, qv, rv);
-      sp.kernel          = scan_kernel::mma;
-      for (uint32_t g : {16u, 32u, 64u}) {
-        sp.scan_group_size = g;
-        rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
-      }
-      sp.kernel          = scan_kernel::automatic;
-      sp.scan_group_size = 0;
-      rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
+      sp.exact = exact;
+      expect_scans_agree(index, qv, rv, sp);
     }
+  }
+  // the padded dimensions of the specialized instances (plan_mma_epilogue: 256 and 768 here, 128
+  // above) and one without them (192), with fp32 (specialized) and fp16 (general) factors
+  for (uint32_t dim : {200u, 768u, 160u}) {
+    const auto d = make_dim_data(dim);
+    for (auto f0 : {factor_dtype::float32, factor_dtype::float16}) {
+      auto index = build_on(d, {}, f0);
+      for (bool exact : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "padded dim " << index.padded_dim() << ", f16 "
+                                          << (f0 == factor_dtype::float16) << ", exact " << exact);
+        range_search_params sp;
+        sp.exact = exact;
+        expect_scans_agree(index, d.qv(), d.rv(), sp);
+      }
+    }
+  }
+}
+
+/**
+ * Every row of the tensor-core scan's dispatch table (plan_mma_epilogue) gives the dp4a scan's
+ * answers: the specialized instances (`any` uncapped and capped, without the exact level; `exact`,
+ * uncapped and capped, and `best` without pruning) and each precondition that sends a search to the
+ * general instances (`best` pruned under a cap, i.e. refine_accepted; a sample filter; fp16 level-0
+ * factors; a padded dimension without instances; 64-query groups, in every comparison; 1- and 4-bit
+ * level 0, in TensorCoreScanAgreesWithDp4a).
+ */
+TEST_F(IvfRabitqRangeContractTest, ScanInstancesAgree)
+{
+  if (!device_has_mma()) { GTEST_SKIP() << "the tensor-core scan needs sm_80 or newer"; }
+  namespace bp  = detail::bitplane;
+  using epi     = bp::scan_epilogue;
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  // keep the rows whose index is not a multiple of 3
+  std::vector<uint32_t> words(raft::div_rounding_up_safe<int64_t>(n_, 32), 0);
+  for (int64_t i = 0; i < n_; i++) {
+    if (i % 3 != 0) { words[i / 32] |= 1u << (i % 32); }
+  }
+  cuvs::core::bitset<uint32_t, int64_t> bs(res_, n_);
+  raft::update_device(bs.data(), words.data(), words.size(), raft::resource::get_cuda_stream(res_));
+  const cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(bs.view());
+  auto mode = [](bool exact, int64_t max_k, bool best) {
+    range_search_params sp;
+    sp.exact        = exact;
+    sp.max_k        = max_k;
+    sp.exact_totals = max_k > 0;
+    if (best) { sp.select = cuvs::neighbors::range_select::best; }
+    return sp;
+  };
+  // the search's row of the table in 16- and 32-query groups, then its answers
+  auto check = [&](const bitplane_index<float, int64_t>& index,
+                   raft::device_matrix_view<const float, int64_t> q,
+                   raft::device_vector_view<const float, int64_t> r,
+                   const range_search_params& sp,
+                   bool filtered,
+                   epi want) {
+    SCOPED_TRACE(::testing::Message()
+                 << "padded dim " << index.padded_dim() << ", f16 "
+                 << (index.level0_factor_dtype() == factor_dtype::float16) << ", exact " << sp.exact
+                 << ", max_k " << sp.max_k << ", best "
+                 << (sp.select == cuvs::neighbors::range_select::best) << ", filter " << filtered);
+    EXPECT_EQ(table_row(index, sp, filtered, 16), want);
+    EXPECT_EQ(table_row(index, sp, filtered, 32), want);
+    EXPECT_EQ(table_row(index, sp, filtered, 64), epi::general);
+    if (filtered) {
+      expect_scans_agree(index, q, r, sp, filter);
+    } else {
+      expect_scans_agree(index, q, r, sp);
+    }
+  };
+  // the specialized instances
+  check(*index_, qv, rv, mode(false, 0, false), false, epi::any);
+  check(*index_, qv, rv, mode(false, 10, false), false, epi::any);  // under a cap
+  check(*index_, qv, rv, mode(true, 0, false), false, epi::exact);
+  check(*index_, qv, rv, mode(true, 10, false), false, epi::exact);
+  check(*index_, qv, rv, mode(false, 0, true), false, epi::exact);  // best, uncapped: not pruned
+  // the fallbacks to the general instances
+  check(*index_, qv, rv, mode(false, 10, true), false, epi::general);  // best pruned
+  check(*index_, qv, rv, mode(false, 0, false), true, epi::general);   // a filter
+  check(*index_, qv, rv, mode(true, 0, false), true, epi::general);
+  {
+    auto f16 = build_levels({}, factor_dtype::float16);
+    check(f16, qv, rv, mode(false, 0, false), false, epi::general);
+    check(f16, qv, rv, mode(true, 0, false), false, epi::general);
+  }
+  {
+    const auto d = make_dim_data(160);  // padded to 192
+    auto index   = build_on(d, {}, factor_dtype::float32);
+    check(index, d.qv(), d.rv(), mode(false, 0, false), false, epi::general);
+    check(index, d.qv(), d.rv(), mode(true, 0, false), false, epi::general);
+  }
+  // the other specialized padded dimensions: with the above, every specialized instance
+  for (uint32_t dim : {200u, 768u}) {
+    const auto d = make_dim_data(dim);
+    auto index   = build_on(d, {}, factor_dtype::float32);
+    check(index, d.qv(), d.rv(), mode(false, 0, false), false, epi::any);
+    check(index, d.qv(), d.rv(), mode(false, 10, false), false, epi::any);
+    check(index, d.qv(), d.rv(), mode(true, 10, false), false, epi::exact);
   }
 }
 
@@ -958,7 +1172,13 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
     const uint64_t units = (b + g - 1) / g * ((n + 127) / 128 + nl);
     EXPECT_GE(s.plan_bytes, 12 * units + 8 * b * nl);
     EXPECT_LT(s.plan_bytes, 12 * units + 8 * b * nl + (16ULL << 20));
-    EXPECT_EQ(s.total_bytes, s.band_bytes + s.plan_bytes + s.query_bytes);
+    // the exact level's regroup (`exact_regroup`, uncapped `any`, batches of 64 or more): refine
+    // levels here, so only the bucket counters (the pairs take a consumed buffer)
+    EXPECT_EQ(s.regroup_bytes,
+              sp.exact_regroup && batch >= 64 && sp.max_k == 0
+                ? 2 * ((8 * (n / 512 + 1) + 255) / 256 * 256)
+                : 0);
+    EXPECT_EQ(s.total_bytes, s.band_bytes + s.plan_bytes + s.query_bytes + s.regroup_bytes);
     // the index part is the same as without search parameters
     EXPECT_EQ(est.device_bytes, bitplane_memory(int64_t(n), 128, ip).device_bytes);
   };
@@ -972,6 +1192,9 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
     double(bitplane_memory(int64_t(n), 128, ip, sp, 100000).search->plan_bytes), 3.57e9, 0.01e9);
   check(sp, 10, 10, uint64_t{1} << 20);  // a small call is one batch
   EXPECT_EQ(bitplane_memory(int64_t(n), 128, ip, sp, 10).search->group, 16u);
+  sp.exact_regroup = true;
+  check(sp, 100000, 1024, (uint64_t{1} << 30) / (24 * 1024));
+  check(sp, 10, 10, uint64_t{1} << 20);  // fewer than 64 queries: no regroup
   sp.max_batch = 128;
   check(sp, 100000, 128, (uint64_t{1} << 30) / (24 * 128));
   EXPECT_NEAR(
@@ -1147,6 +1370,61 @@ TEST(IvfRabitqRangeScanPlanner, Heuristic)
   EXPECT_THROW(plan(ampere, 2, 768, scan_kernel::dp4a, 16), raft::logic_error);
 }
 
+/**
+ * plan_mma_epilogue sends 2-bit level-0 searches in 16- or 32-query groups at padded dimensions
+ * 128, 256 and 768, with fp32 factors, no filter and no refine-accepted pairs, to the specialized
+ * `any` or `exact` instance, and every other search to the general one.
+ */
+TEST(IvfRabitqRangeScanPlanner, EpilogueDispatchTable)
+{
+  namespace bp = detail::bitplane;
+  using epi    = bp::scan_epilogue;
+  const bp::mma_scan_search base{};  // 2-bit level 0, 16-query groups, D = 128, fp32, no filter
+  auto with = [&](auto change) {
+    auto s = base;
+    change(s);
+    return bp::plan_mma_epilogue(s);
+  };
+  EXPECT_EQ(bp::plan_mma_epilogue(base), epi::any);
+  EXPECT_EQ(with([](auto& s) { s.exact = true; }), epi::exact);
+  for (uint32_t pd : {128u, 256u, 768u}) {
+    for (uint32_t g : {16u, 32u}) {
+      for (bool exact : {false, true}) {
+        EXPECT_EQ(with([&](auto& s) {
+                    s.padded_dim = pd;
+                    s.group      = g;
+                    s.exact      = exact;
+                  }),
+                  exact ? epi::exact : epi::any)
+          << pd << " " << g;
+      }
+    }
+  }
+  // every precondition, with and without the exact level
+  for (bool exact : {false, true}) {
+    auto general = [&](auto change) {
+      return with([&](auto& s) {
+        s.exact = exact;
+        change(s);
+      });
+    };
+    EXPECT_EQ(general([](auto& s) { s.refine_accepted = true; }), epi::general);
+    EXPECT_EQ(general([](auto& s) { s.filtered = true; }), epi::general);
+    EXPECT_EQ(general([](auto& s) { s.fp32_factors = false; }), epi::general);
+    EXPECT_EQ(general([](auto& s) { s.group = 64; }), epi::general);
+    for (uint32_t bits : {1u, 4u}) {
+      EXPECT_EQ(general([&](auto& s) { s.level0_bits = bits; }), epi::general) << bits;
+    }
+    for (uint32_t pd : {64u, 192u, 320u, 512u, 1024u, 1536u, 4096u}) {
+      EXPECT_EQ(general([&](auto& s) { s.padded_dim = pd; }), epi::general) << pd;
+    }
+  }
+}
+
+/**
+ * Special L2 radii and margins: NaN and negative radii match nothing, +inf matches every row, +inf
+ * margins give the certified answer, and a host scalar radius equals a one-element device radius.
+ */
 TEST_F(IvfRabitqRangeContractTest, SpecialRadiiAndMargins)
 {
   range_search_params sp;
@@ -3055,8 +3333,9 @@ inline auto operator<<(std::ostream& os, const one_query_inputs& p) -> std::ostr
  * a filter, small candidate buffers (incomplete queries, `any` and `best`), a small workspace
  * (a small staging, owning form; not with the 768-dimension batches of 1,024), a caller-owned
  * output one slot short (overflow), float and half rows, fp16 level-0 factors, the three metrics,
- * the Haar and fht_kac rotations, rows below and above one CTA tile of pairs, and 64 or 5,000
- * lists (a plan scan of several tiles).
+ * the Haar and fht_kac rotations, rows below and above one CTA tile of pairs, 64 or 5,000 lists (a
+ * plan scan of several tiles), and the padded dimensions of the specialized tensor-core scan
+ * instances (128, 256 and 768 with fp32 factors; see plan_mma_epilogue) and others (1,024).
  */
 class IvfRabitqRangeOneQuery : public ::testing::TestWithParam<one_query_inputs> {
  protected:
@@ -3337,7 +3616,18 @@ INSTANTIATE_TEST_SUITE_P(
                      factor_dtype::float32,
                      40,
                      {2, 16, 128},
-                     rotation_kind::fht_kac}));
+                     rotation_kind::fht_kac},
+    // the specialized tensor-core scan instances of padded dimensions 256 and 768 (fp32 factors)
+    one_query_inputs{
+      20000, 200, 64, DistanceType::L2Expanded, false, factor_dtype::float32, 40, {2, 16, 128}},
+    one_query_inputs{20000,
+                     768,
+                     64,
+                     DistanceType::CosineExpanded,
+                     false,
+                     factor_dtype::float32,
+                     40,
+                     {2, 16, 128}}));
 
 /**
  * A search of one query captured into a CUDA graph (as cuvs-bench's cuda_graph option captures it)

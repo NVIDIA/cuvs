@@ -9,6 +9,7 @@
 #include "../../detail/range/sample_filter.cuh"
 #include "codes.cuh"
 #include "common.cuh"
+#include "scan_planner.hpp"
 
 #include <cuda_fp16.h>
 #include <raft/core/detail/macros.hpp>
@@ -81,6 +82,18 @@ struct key_source {
 };
 
 __device__ inline auto key_count(const key_source& s) -> int64_t { return s.offsets[s.n_queries]; }
+
+/**
+ * The regroup's decision on the device (see exact_regroup_kernel): the exact level's pairs `in`
+ * read at least `min_bytes` of rows (`row_bytes` each), so that their regroup by row pays off.
+ * The regroup's kernel and the per-query exact level evaluate it from the same count, so the
+ * call needs no host synchronization to choose.
+ */
+__device__ inline auto regroup_taken(const key_source& in, uint64_t row_bytes, uint64_t min_bytes)
+  -> bool
+{
+  return static_cast<uint64_t>(key_count(in)) * row_bytes >= min_bytes;
+}
 
 /** Stored key `w` of the flat view (list << 32 | position), and its query `q`. */
 __device__ inline auto key_at(const key_source& s, int64_t w, uint32_t& q) -> key_t
@@ -585,8 +598,14 @@ __device__ inline void stage_group(
   }
 }
 
-/** The per-pair epilogue shared by every level-0 kernel: decide, then classify into the outputs. */
-template <int MaxPerLane>
+/**
+ * The per-pair epilogue shared by every level-0 kernel: decide, then classify into the outputs.
+ * `E` drops the branches that cannot be taken by the searches plan_mma_epilogue gives it (the
+ * decision is the same): scan_epilogue::any and ::exact run without a filter or refine_accepted and
+ * with fp32 factors (e_fr = e_fa = 0, as load_factors0 gives them), `any` without the exact level
+ * (`kch` stays empty) and `exact` with it (`kin` and `din` stay empty).
+ */
+template <int MaxPerLane, scan_epilogue E = scan_epilogue::general>
 __device__ inline void scan_epilogue_one(const scan_args& a,
                                          int dot,
                                          const float4& f,
@@ -614,20 +633,38 @@ __device__ inline void scan_epilogue_one(const scan_args& a,
   float2 iv;
   const int dcs = decide(f, pt, dhi, dlo, a.eps0, extra, qpv, est, iv);
   if (dcs < 0) { return; }
-  if (a.bitset.bits != nullptr && !a.bitset.keep(a.ids[pos])) { return; }
+  if constexpr (E == scan_epilogue::general) {
+    if (a.bitset.bits != nullptr && !a.bitset.keep(a.ids[pos])) { return; }
+  }
   const key_t key = (static_cast<key_t>(q) << 32) | static_cast<key_t>(static_cast<uint32_t>(pos));
-  if (dcs > 0 && a.refine_accepted) {
-    kun[nun++] = key;
-  } else if (dcs > 0) {
-    if (a.exact) {
-      kch[nch++] = key;
-    } else {
+  if constexpr (E == scan_epilogue::general) {
+    if (dcs > 0 && a.refine_accepted) {
+      kun[nun++] = key;
+    } else if (dcs > 0) {
+      if (a.exact) {
+        kch[nch++] = key;
+      } else {
+        kin[nin] = key;
+        din[nin] = score_to_distance(a.l2, a.cosine, est);
+        nin++;
+      }
+    } else if (dcs == 0) {
+      kun[nun++] = key;
+    }
+  } else if constexpr (E == scan_epilogue::any) {  // !refine_accepted, !exact
+    if (dcs > 0) {
       kin[nin] = key;
       din[nin] = score_to_distance(a.l2, a.cosine, est);
       nin++;
+    } else {  // dcs == 0
+      kun[nun++] = key;
     }
-  } else if (dcs == 0) {
-    kun[nun++] = key;
+  } else {  // scan_epilogue::exact: !refine_accepted, exact
+    if (dcs > 0) {
+      kch[nch++] = key;
+    } else {  // dcs == 0
+      kun[nun++] = key;
+    }
   }
 }
 
@@ -1099,6 +1136,22 @@ struct exact_args {
   const int64_t* pair_slots    = nullptr;
   const uint64_t* row_offsets  = nullptr;
   int64_t slot0                = 0;
+  /**
+   * The pairs of `in` regrouped by row (rows in device memory, see exact_regroup_kernel): pair `w`
+   * is `(query << 32) | position`, for `w` in [0, key_count(in)). nullptr: `in` read per query.
+   */
+  const uint64_t* flat_pairs = nullptr;
+  /**
+   * With `flat_pairs`: the rows the pairs read at least (`regroup_taken`, row bytes `dim *
+   * sizeof(T)`) for the regrouped pairs to be decided; with fewer, the pairs of `in` are decided
+   * query by query (exact_regroup_kernel exits at once, exact_kernel decides them).
+   */
+  uint64_t regroup_min_bytes = 0;
+  /**
+   * Test hook (null: none): [0] counts the launches that decided the regrouped pairs, [1] sums
+   * the exact-level pairs of the regroup's launches (exact_regroup_kernel).
+   */
+  unsigned long long* regroup_probe = nullptr;
   const int64_t* ids;
   /**
    * The rows are in the index's order (`row_order::index`): `rows` is indexed by position, and the
@@ -1173,6 +1226,13 @@ __device__ inline auto exact_decide(int metric,
   return dcs;
 }
 
+/** Where the exact level reads its pairs (see exact_args). */
+enum class exact_input {
+  keys,      ///< `in`, query by query
+  gathered,  ///< one chunk of rows gathered from a file, the pairs sorted by row
+  flat,      ///< `flat_pairs`, `in` regrouped by row (rows in device memory)
+};
+
 /**
  * The exact level. A warp takes P consecutive pairs at a time (P = 1 to 32, from the number of
  * pairs, the same for every warp) and computes their fp32 sums one pair after the other with all
@@ -1185,13 +1245,24 @@ __device__ inline auto exact_decide(int metric,
  * With rows gathered from a file, the pairs are one chunk's, sorted by row, and come with their
  * queries and dataset ids (the id map is not read again). Cosine rows are normalized on the fly
  * (the row's norm comes from the same pass); a zero-norm row or query has no cosine and is never in
- * range (range_search.hpp). `Gathered`: a.pair_bounds != nullptr; `Refusing`: a.accept.refusing().
+ * range (range_search.hpp). A pair's decision and distance depend only on its query and row, not
+ * on the order the pairs come in (`In`). `Refusing`: a.accept.refusing().
  */
-template <typename T, bool Gathered, bool Refusing>
-RAFT_KERNEL exact_kernel(exact_args<T> a)
+template <typename T, exact_input In, bool Refusing>
+__device__ __forceinline__ void exact_pairs(const exact_args<T>& a)
 {
+  // the regroup's device-side decision: the flat pairs or the per-query keys, never both
+  if constexpr (In != exact_input::gathered) {
+    const bool flat = a.flat_pairs != nullptr &&
+                      regroup_taken(a.in, uint64_t{a.dim} * sizeof(T), a.regroup_min_bytes);
+    if (flat != (In == exact_input::flat)) { return; }
+    if (In == exact_input::flat && a.regroup_probe != nullptr && blockIdx.x == 0 &&
+        threadIdx.x == 0) {
+      atomicAdd(a.regroup_probe, 1ull);
+    }
+  }
   const int lane          = threadIdx.x & 31;
-  constexpr bool gathered = Gathered;  // a.pair_bounds != nullptr
+  constexpr bool gathered = In == exact_input::gathered;  // a.pair_bounds != nullptr
   const int64_t begin     = gathered ? a.pair_bounds[0] : 0;
   const int64_t m         = gathered ? a.pair_bounds[1] - begin : key_count(a.in);
   const int64_t warp0     = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
@@ -1219,11 +1290,17 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
         if (a.by_position) { id = a.ids[id]; }
         x = a.rows + a.row_offsets[a.pair_slots[s] - a.slot0];
       } else {
-        const key_t key   = key_at_after(a.in, w0 + pi, qc);
-        const int64_t pos = key_position(key);
-        q                 = qc;
-        id                = a.ids[pos];
-        x                 = a.rows + (a.by_position ? pos : id) * a.dim;
+        int64_t pos = 0;
+        if constexpr (In == exact_input::flat) {
+          const uint64_t pair = a.flat_pairs[w0 + pi];
+          pos                 = static_cast<uint32_t>(pair);
+          q                   = static_cast<uint32_t>(pair >> 32);
+        } else {
+          pos = key_position(key_at_after(a.in, w0 + pi, qc));
+          q   = qc;
+        }
+        id = a.ids[pos];
+        x  = a.rows + (a.by_position ? pos : id) * a.dim;
       }
       const float* qv = a.metric == 2 ? a.queries + static_cast<int64_t>(q) * a.dim
                                       : a.qs + static_cast<int64_t>(q) * a.padded_dim;
@@ -1328,5 +1405,15 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
     warp_push_any<Refusing>(mine && dcs > 0, my_q, my_id, static_cast<float>(distance), a.accept);
   }
 }
+
+/** The exact level of `in` (`Gathered` false) or of a gathered chunk (see exact_pairs). */
+template <typename T, bool Gathered, bool Refusing>
+RAFT_KERNEL exact_kernel(exact_args<T> a)
+{
+  exact_pairs<T, Gathered ? exact_input::gathered : exact_input::keys, Refusing>(a);
+}
+
+/** Threads of the exact kernels. */
+constexpr int kExactThreads = 256;
 
 }  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane

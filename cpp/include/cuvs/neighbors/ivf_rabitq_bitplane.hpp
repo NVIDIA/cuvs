@@ -289,6 +289,17 @@ struct range_search_params : cuvs::neighbors::search_params {
    * plan (about `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes,
    * with `group` the work group of the lists probed by the most queries: 32 for a batch of more
    * than 16 queries with the automatic kernel; see `bitplane_memory`).
+   *
+   * With `exact_regroup`, rows in device memory, `range_select::any` and no cap (`max_k` 0), a
+   * batch of at least 64 queries also sets up a regroup of the pairs of its exact level by row, so
+   * that the pairs of one row are decided close together and their row is read from the L2 cache:
+   * `8 * band_capacity` bytes per query of the batch when the index has no refine levels (with
+   * refine levels the regroup takes a buffer they have consumed), and 16 bytes per 512 rows of the
+   * index (see `bitplane_memory`). The device takes it only when the exact level's pairs read
+   * enough rows (below that, the regroup costs more than it saves), with no host synchronization.
+   * The answer is the same either way; a batch whose regroup cannot be allocated or launched (it is
+   * one cooperative kernel launch), and a call on a stream being captured into a CUDA graph, read
+   * the exact level's pairs query by query.
    */
   int64_t max_batch = 0;
   /**
@@ -357,6 +368,22 @@ struct range_search_params : cuvs::neighbors::search_params {
    * candidate buffers lost pairs is `incomplete` either way (they may be among its best).
    */
   bool exact_totals = false;
+  /**
+   * Regroup the exact level's pairs by row (see `max_batch`), so that the pairs of one row are
+   * decided close together and their row is read from the L2 cache. Off (the default): a search
+   * takes the plain exact level, with no regroup launch and no regroup workspace (the workspace
+   * estimate's `regroup_bytes` is 0). On, it applies where `max_batch` describes (rows in device
+   * memory, `range_select::any`, no cap, batches of at least 64 queries, a stream not being
+   * captured), as one cooperative kernel launch per batch whose device decides whether the batch's
+   * exact level reads enough rows to regroup them. Enable it when one search at a time runs on the
+   * device with batches of at least 64 queries: it pays at large radii (1.045-1.18x faster at about
+   * 10,000 neighbors per query with batches of 128 and 1,024 queries on deep-10M and wiki_all-10M;
+   * not measured with batches of 64). When several searches share the device on other streams, it
+   * may cost about 1-2% at small radii (10 neighbors per query, four concurrent searches; within
+   * the noise of that measurement), possibly because its cooperative launch needs room for every
+   * block on the device at once. The answer is the same either way.
+   */
+  bool exact_regroup = false;
   /**
    * Optional output (empty, the default: none): the number of in-range pairs of every query
    * [n_queries], on the device (a lower bound for `incomplete` queries, which may vary between
@@ -464,8 +491,10 @@ struct row_file {
   /** The order of the rows in the file (see `row_order`). */
   row_order order = row_order::dataset;
   /**
-   * The most threads (a bounded OpenMP team of the searching thread) that read the rows of one
-   * search call, each with one read in flight (with `io_mode::pinned`: the rows of the attach).
+   * The most threads that read the rows of one search call, each with one read in flight (with
+   * `io_mode::pinned`: the rows of the attach): the searching thread and `io_threads - 1` threads
+   * of the row file's reader, started on its first gather of several reads and kept with it (with
+   * `io_mode::pinned`, only during the attach). Concurrent searches share the reader's threads.
    * 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`: four times the
    * hardware threads, between 16 and 64 (an NVMe drive reaches its rate of small random reads only
    * with many in flight).
@@ -503,8 +532,10 @@ struct level_file {
   /** How the levels are read (see `io_mode`): through the page cache by default. */
   ivf_rabitq::io_mode io_mode = ivf_rabitq::io_mode::buffered;
   /**
-   * The most threads (a bounded OpenMP team of the searching thread) that read the records of one
-   * refine level of a search, each with one read in flight. 0 (the default) picks
+   * The most threads that read the records of one refine level of a search, each with one read in
+   * flight: the searching thread and `io_threads - 1` threads of the level file's reader, started
+   * on its first gather of several reads and kept with it (with `io_mode::pinned`, only during the
+   * attach), and shared by concurrent searches. 0 (the default) picks
    * `cuvs::util::file_record_reader::default_io_threads()`.
    */
   uint32_t io_threads = 0;
@@ -1072,8 +1103,9 @@ struct bitplane_memory_estimate {
     uint32_t group      = 0;  ///< queries per scan work group of the densest lists (sizes the plan)
     uint64_t band_bytes = 0;  ///< the undecided-pair buffers between the levels
     uint64_t plan_bytes = 0;  ///< the probe plan (sized for every query probing every list)
-    uint64_t query_bytes = 0;  ///< the batch's prepared queries
-    uint64_t total_bytes = 0;  ///< band_bytes + plan_bytes + query_bytes
+    uint64_t query_bytes   = 0;  ///< the batch's prepared queries
+    uint64_t regroup_bytes = 0;  ///< the exact level's pairs regrouped by row (see below)
+    uint64_t total_bytes   = 0;  ///< band_bytes + plan_bytes + query_bytes + regroup_bytes
     /**
      * The owning form's outputs, not in `total_bytes`: those of its first search over the
      * `n_queries` queries, 12 bytes per slot and 25 bytes per query (33 under a cap with
@@ -1100,8 +1132,12 @@ struct bitplane_memory_estimate {
   };
   /**
    * The search workspace, when estimated for search parameters (the second `bitplane_memory`
-   * overload). Not included: the output pairs, 16 bytes per slot of capacity while searching and
-   * 12 more while sorting them into rows.
+   * overload). Not included: the staged pairs, 16 bytes per slot while searching (at most the
+   * output capacity and half the free workspace at 20 bytes per pair; with `best`, at most
+   * `band_capacity` pairs per query, automatic or given, and half the free workspace at 32 bytes
+   * per pair, whatever the capacity) and, with `best`, 12 more per slot while sorting them into
+   * rows; the caller-owned form's output arrays are the caller's, and the owning form's outputs are
+   * its `owning_bytes`.
    */
   std::optional<search_workspace> search;
 };
@@ -1141,6 +1177,15 @@ auto bitplane_memory(int64_t n_rows,
  *
  * The default band capacity is computed for a workspace with 4 GiB free (a search with less free
  * workspace has smaller default buffers).
+ *
+ * `search_workspace::regroup_bytes` is the exact level's regroup by row (see
+ * `range_search_params::exact_regroup`): with `exact_regroup`, an uncapped `range_select::any` and
+ * batches of at least 64 queries, 8 bytes per slot of one undecided-pair buffer when the index has
+ * no refine levels (with refine levels the regroup takes a buffer they have consumed) and 16 bytes
+ * per 512 rows, rounded up to 256 bytes each; else 0. It assumes rows in device memory and a stream
+ * that is not being captured into a CUDA graph (otherwise there is no regroup). The workspace is
+ * allocated whenever these hold, also for a batch whose exact level the device then decides query
+ * by query.
  *
  * Example: 10^9 rows of D = 128 in 2^16 lists and the default search parameters: batches of
  * 1024 queries (the lists probed by more than 16 of them in groups of 32) take about 1.1 GB of

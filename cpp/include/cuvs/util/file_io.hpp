@@ -318,13 +318,17 @@ auto read_bin_file_header(const std::string& path, size_t element_size) -> bin_f
  * A gather is planned on the host (`make_plan`: the sorted, unique record ids coalesced into
  * 4 KiB-aligned extents) and executed into a host staging buffer (`read`), typically pinned memory
  * that is then copied to the device. Extents (split into reads of at most 1 MiB) are read in
- * parallel with positional reads, on a bounded OpenMP team of the calling thread (threads of its
- * own where OpenMP cannot start a team there: without OpenMP, or inside an OpenMP region without
- * nested parallelism; a warning is logged once if the team is smaller than requested). `EINTR` is
- * retried, a short read at the end of the file (an aligned extent may extend past it) is accepted,
- * the rest of any other short read is read again (through the page cache with `O_DIRECT`, whose
- * positions must stay aligned), and an error or an unexpected end of file fails. All reads of a
- * call finish before an error is rethrown, with the path, offset and length of the failed read.
+ * parallel with positional reads by the reader's team: the calling thread and `io_threads - 1`
+ * threads of the reader's own, started on its first gather of several reads and kept until it is
+ * destroyed (a gather starts no thread; a warning is logged once if the system starts fewer). The
+ * caller reads its own gather's extents too, and blocks until its last read is done. Concurrent
+ * gathers (several host threads, or a call from inside an OpenMP region at any level) share the
+ * reader's threads: each caller reads its own extents, and the reader's threads spread over the
+ * gathers in progress, so that a small gather does not wait behind a large one. `EINTR` is retried,
+ * a short read at the end of the file (an aligned extent may extend past it) is accepted, the rest
+ * of any other short read is read again (through the page cache with `O_DIRECT`, whose positions
+ * must stay aligned), and an error or an unexpected end of file fails. All reads of a call finish
+ * before an error is rethrown, with the path, offset and length of the failed read.
  *
  * Reads are positional, so one reader may serve several host threads at once. Non-copyable,
  * non-movable.
@@ -364,7 +368,9 @@ class file_record_reader {
    *   `offset + n_records * record_bytes` bytes
    * @param[in] direct_io read with `O_DIRECT` where the file system supports it (default: buffered
    *   reads)
-   * @param[in] io_threads the most threads that read one gather (see default_io_threads when 0)
+   * @param[in] io_threads the most threads that read one gather: the calling thread and
+   *   `io_threads - 1` threads of the reader, shared by concurrent gathers (see default_io_threads
+   *   when 0)
    */
   file_record_reader(const std::string& path,
                      uint64_t offset,
@@ -397,7 +403,7 @@ class file_record_reader {
   [[nodiscard]] auto record_bytes() const noexcept -> uint64_t;
   /** Number of records. */
   [[nodiscard]] auto n_records() const noexcept -> uint64_t;
-  /** The most threads that read one gather. */
+  /** The most threads that read one gather (the caller and the reader's `io_threads - 1`). */
   [[nodiscard]] auto io_threads() const noexcept -> unsigned;
 
   /**

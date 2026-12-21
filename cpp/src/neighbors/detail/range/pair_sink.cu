@@ -61,6 +61,38 @@
  * does not know the count) and return at once when it did, on the same read-only predicate; they
  * are not launched when the sink cannot hold more pairs (a staging or, without `best`, a cap of at
  * most kOneQueryPairs).
+ *
+ * Without `best`, a call of at least kRadixMinQueries queries whose key (query << id_bits | index)
+ * fits 32 bits, with a sink of at least kRadixMinPairs slots (finalize_range_output's
+ * `radix_min_pairs`; its 0, for tests, takes any call of more than one query), is sorted instead by
+ * a stable LSD radix sort of the kept pairs, whose count the kernels read on the device (the host
+ * chooses from the call's arguments only; the other calls take the buckets: on few rows or pairs,
+ * the sort's fixed cost per call is more than it saves):
+ *
+ *   R. finalize_radix_rows: one pass over the kept pairs in contiguous chunks, one per CTA (the
+ *      sort's chunks): the pairs kept per row (only when the sink overflowed), the counts of the
+ *      first digit per chunk, the largest and smallest value of every digit, and whether an index
+ *      is outside [0, 2^id_bits); then the last CTA scans the rows with the rules of
+ *      finalize_rows (row offsets, n_neighbors, statuses, totals, which rows are written or
+ *      filled). An index outside the range makes the call take the four kernels above instead
+ *      (they run only then), before the sort moves any pair.
+ *   P. one pass per 8-bit digit of the key (query << id_bits | index), from the lowest:
+ *      finalize_radix_counts (the digit's counts per chunk; the first pass has R's), then
+ *      finalize_radix_pass: every CTA places its chunk's pairs in tiles, in order, each pair after
+ *      the pairs of smaller digits, of its digit in the chunks before, and of its digit before it
+ *      in its chunk (stable). A pass whose digit has one value in every key is skipped (the order
+ *      it would give is the order it has). The first pass reads the sink's queries and indices and
+ *      writes the second buffer; the later passes alternate between the second buffer and the
+ *      sink's query and index arrays (see finalize_ws::keys for why that is safe).
+ *   S. finalize_radix_starts: the first sorted position of every row (where the query changes);
+ *   O. finalize_radix_out: every sorted pair of a written row to its slot (the row's first slot
+ *      plus its position among the row's sorted pairs), the index from the key and the distance
+ *      from the sink; the copies of one index in a row (equal keys, consecutive) by distance: in
+ *      place for a run of at most kRadixShortRun pairs, else as a bucket of finalize_sort;
+ *   4. finalize_sort: those buckets, and the rows to fill with index -1.
+ *
+ * The rows hold the same pairs in the same order as with the buckets: by index, copies of one
+ * index by their distance bits, in the total order above.
  */
 namespace cuvs::neighbors::detail::range {
 
@@ -73,6 +105,27 @@ constexpr int kWarpTile             = 32 * kSortItems;            // one warp so
 constexpr int kBlockTile            = kSortThreads * kSortItems;  // one CTA sorts up to this
 constexpr int64_t kBucketTarget     = 128;                        // pairs per bucket (about)
 constexpr int kMaxBucketsPerRowLog2 = 12;
+
+// the radix sort (see the file comment)
+constexpr int kRadixThreads  = 256;
+constexpr int kRadixWarps    = kRadixThreads / 32;
+constexpr int kRadixItems    = 8;  // per thread and tile
+constexpr int kRadixTile     = kRadixThreads * kRadixItems;
+constexpr int kRadixDigits   = 256;  // 8-bit digits
+constexpr int kRadixShortRun = 64;   // copies of one index sorted in place by finalize_radix_out
+static_assert(kRadixThreads == kRadixDigits, "a thread per digit");
+
+/** Words of finalize_ws::rflags. */
+enum radix_word : int {
+  kRadixMode      = 0,   ///< 0: the radix path did not run; kModeRadix; kModeFallback
+  kRadixMask      = 1,   ///< bit p: the pass of digit p runs
+  kRadixBad       = 2,   ///< a kept index is outside [0, 2^id_bits)
+  kRadixDigitMax  = 3,   ///< [8] the largest value of every digit
+  kRadixDigitNMin = 11,  ///< [8] 255 - the smallest value of every digit
+  kRadixFlagWords = 19
+};
+constexpr unsigned int kModeRadix    = 1;
+constexpr unsigned int kModeFallback = 2;
 
 /** A total order on float bits (numerical order, -0 before +0, NaNs by their bits). */
 __device__ __forceinline__ uint32_t float_order(float f)
@@ -192,7 +245,10 @@ struct finalize_ws {
   unsigned long long* kept;     ///< [n] pairs the sink kept, per row (only when it overflowed)
   unsigned long long* id_max;   ///< [n] largest id_key of the row
   unsigned long long* id_nmax;  ///< [n] largest complemented id_key of the row (= ~smallest)
-  unsigned int* tickets;        ///< [2] finished CTAs of finalize_rows and finalize_buckets
+  unsigned long long* kept_r;   ///< [n] as `kept`, counted by finalize_radix_rows
+  /** [3] finished CTAs of finalize_rows, finalize_buckets and finalize_radix_rows */
+  unsigned int* tickets;
+  unsigned int* rflags;  ///< [kRadixFlagWords] the radix path's state (radix_word)
   // written by the row scan
   int64_t* row_bucket0;  ///< [n] first bucket of the row
   int32_t* row_shift;    ///< [n] bucket = (id_key - smallest) >> shift; -1: not written; -2: fill
@@ -205,6 +261,26 @@ struct finalize_ws {
   unsigned long long* bucket_cursor;  ///< [bucket capacity] next output slot of the bucket
   uint32_t* bucket_row;               ///< [bucket capacity] row of the bucket
   int64_t* n_buckets;                 ///< [1]
+  int64_t bucket_capacity;
+  // the radix path
+  int grid;     ///< CTAs of finalize_radix_rows, _counts and _pass (the sort's chunks, radix_chunk)
+  int id_bits;  ///< key = query << id_bits | index
+  unsigned int* hist;  ///< [grid * kRadixDigits] a pass's digit counts per chunk (chunk-major)
+  int64_t* kstart;     ///< [n] the first sorted position of every row's kept pairs
+  /**
+   * [sink capacity] keys (uint32_t: the sort's keys have at most 32 bits) and vals (uint32_t, the
+   * pairs' sink slots): the second buffer of the sort. The first pass reads the sink's queries and
+   * indices and writes this buffer; the second writes its keys into the sink's index array and its
+   * slots into the sink's query array; and so on, alternately. That is safe: no kernel reads the
+   * sink's queries or indices after the first pass. The later passes, finalize_radix_starts and
+   * finalize_radix_out read the buffer the pass before wrote (and the sink's distances, which no
+   * pass writes); finalize_sort uses the sink's index and distance arrays only as scratch it writes
+   * before it reads (the merge of a large bucket, after finalize_radix_out); and the four kernels
+   * of the buckets, which read them, run only when finalize_radix_rows decided so, and then no pass
+   * runs. Nothing reads the sink's pairs after the finalization.
+   */
+  void* keys;
+  uint32_t* vals;
 };
 
 /** Whether this CTA is the last of the grid to get here (its writes and atomics are then done). */
@@ -273,6 +349,16 @@ __device__ __forceinline__ bool one_query_done(const pair_sink_view& sink, bool 
   if (!one_query) { return false; }
   const uint64_t total = *sink.total;
   return (total < sink.capacity ? total : sink.capacity) <= static_cast<uint64_t>(kOneQueryPairs);
+}
+
+/**
+ * Whether a kernel of the per-row buckets has nothing to do because the radix path finalizes the
+ * call: `gate` (finalize_ws::rflags, or null when the call does not take the radix path) does not
+ * say kModeFallback. Read-only, the same in every kernel (finalize_radix_rows wrote it before).
+ */
+__device__ __forceinline__ bool radix_finalizes(const unsigned int* gate)
+{
+  return gate != nullptr && gate[kRadixMode] != kModeFallback;
 }
 
 /** A row's sizes: the query's pairs, those its row holds (at most max_k), those the sink keeps. */
@@ -374,12 +460,13 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
                 bool sim,
                 bool rank_unwritten,
                 bool one_query,
+                const unsigned int* __restrict__ gate,
                 int64_t* __restrict__ row_offsets,
                 int64_t* __restrict__ n_neighbors,
                 cuvs::neighbors::range_status* __restrict__ status,
                 int64_t* __restrict__ totals)
 {
-  if (one_query_done(sink, one_query)) { return; }
+  if (one_query_done(sink, one_query) || radix_finalizes(gate)) { return; }
   const uint64_t total  = *sink.total;
   const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
   const bool overflowed = total > sink.capacity;
@@ -520,9 +607,10 @@ RAFT_KERNEL __launch_bounds__(kRowThreads) finalize_buckets(pair_sink_view sink,
                                                             const int64_t* __restrict__ row_offsets,
                                                             bool best,
                                                             bool sim,
-                                                            bool one_query)
+                                                            bool one_query,
+                                                            const unsigned int* __restrict__ gate)
 {
-  if (one_query_done(sink, one_query)) { return; }
+  if (one_query_done(sink, one_query) || radix_finalizes(gate)) { return; }
   const uint64_t total  = *sink.total;
   const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
   const uint32_t lane   = threadIdx.x % 32;
@@ -588,9 +676,10 @@ RAFT_KERNEL finalize_scatter(pair_sink_view sink,
                              float* __restrict__ distances,
                              bool best,
                              bool sim,
-                             bool one_query)
+                             bool one_query,
+                             const unsigned int* __restrict__ gate)
 {
-  if (one_query_done(sink, one_query)) { return; }
+  if (one_query_done(sink, one_query) || radix_finalizes(gate)) { return; }
   const uint64_t total  = *sink.total;
   const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
   const uint32_t lane   = threadIdx.x % 32;
@@ -950,13 +1039,19 @@ RAFT_KERNEL __launch_bounds__(kSortThreads)
                      unsigned long long* __restrict__ bounds)
 {
   __shared__ sort_storage<kDist> tmp;
+  // the radix path's state, zeroed whichever path finalizes the call (its mode word says which ran)
+  for (int i = threadIdx.x; i < kRadixFlagWords; i += blockDim.x) {
+    ws.rflags[i] = 0;
+  }
   if (!one_query_done(sink, true)) {
     if (threadIdx.x == 0) {  // the general path finalizes the call: its zeroed counters
       ws.kept[0]    = 0;
       ws.id_max[0]  = 0;
       ws.id_nmax[0] = 0;
+      ws.kept_r[0]  = 0;
       ws.tickets[0] = 0;
       ws.tickets[1] = 0;
+      ws.tickets[2] = 0;
     }
     return;
   }
@@ -1028,6 +1123,463 @@ RAFT_KERNEL __launch_bounds__(kSortThreads)
   }
 }
 
+/** The pairs [begin, end) of the sorted order that CTA `c` of `grid` places (whole tiles). */
+struct radix_chunk {
+  uint64_t begin, end;
+};
+__device__ __forceinline__ auto radix_chunk_of(uint64_t n, int grid, int c) -> radix_chunk
+{
+  const uint64_t tiles = (n + kRadixTile - 1) / kRadixTile;
+  const uint64_t per   = (tiles + grid - 1) / grid;
+  const uint64_t b     = uint64_t(c) * per * kRadixTile;
+  const uint64_t e     = b + per * kRadixTile;
+  return {b < n ? b : n, e < n ? e : n};
+}
+
+/** A kept pair's key (its index in [0, 2^id_bits)). */
+template <typename KeyT>
+__device__ __forceinline__ auto radix_key(uint32_t q, int64_t id, int id_bits) -> KeyT
+{
+  return static_cast<KeyT>((static_cast<uint64_t>(q) << id_bits) | static_cast<uint64_t>(id));
+}
+
+template <typename KeyT>
+__device__ __forceinline__ auto radix_digit(KeyT key, int pos) -> uint32_t
+{
+  return static_cast<uint32_t>((static_cast<uint64_t>(key) >> (8 * pos)) & 0xffu);
+}
+
+/**
+ * The buffers of the e-th pass that runs (see finalize_ws::keys): the first reads the sink's
+ * queries and indices; pass e writes the second buffer when e is even, else the sink's arrays.
+ */
+template <typename KeyT>
+struct radix_buffers {
+  const KeyT* src_k;
+  const uint32_t* src_v;
+  KeyT* dst_k;
+  uint32_t* dst_v;
+};
+template <typename KeyT>
+__device__ __forceinline__ auto radix_buffers_of(const pair_sink_view& sink,
+                                                 const finalize_ws& ws,
+                                                 int e) -> radix_buffers<KeyT>
+{
+  auto* ak = reinterpret_cast<KeyT*>(sink.indices);
+  auto* av = sink.queries;
+  auto* bk = static_cast<KeyT*>(ws.keys);
+  auto* bv = ws.vals;
+  return {e % 2 == 1 ? bk : ak, e % 2 == 1 ? bv : av, e % 2 == 0 ? bk : ak, e % 2 == 0 ? bv : av};
+}
+
+/** Whether the pass of digit `pos` runs, and how many passes ran before it (`e`). */
+__device__ __forceinline__ bool radix_pass_runs(const finalize_ws& ws, int pos, int& e)
+{
+  if (ws.rflags[kRadixMode] != kModeRadix) { return false; }
+  const uint32_t mask = ws.rflags[kRadixMask];
+  e                   = __popc(mask & ((1u << pos) - 1u));
+  return ((mask >> pos) & 1u) != 0;
+}
+
+/**
+ * R. The pass over the kept pairs (in the sort's chunks) and, by the last CTA, the scan of the
+ * rows (see the file comment). The row rules are finalize_rows' (row_sizes_of, row_rule_of), so
+ * the offsets, statuses, totals and the rows written or filled are the same; a row is written
+ * (row_shift 0) if it is written with pairs, filled (-2) or neither (-1).
+ */
+template <typename KeyT>
+RAFT_KERNEL __launch_bounds__(kRowThreads)
+  finalize_radix_rows(pair_sink_view sink,
+                      finalize_ws ws,
+                      int64_t n_queries,
+                      int64_t capacity,
+                      unsigned long long max_k,
+                      int positions,
+                      bool one_query,
+                      int64_t* __restrict__ row_offsets,
+                      int64_t* __restrict__ n_neighbors,
+                      cuvs::neighbors::range_status* __restrict__ status,
+                      int64_t* __restrict__ totals)
+{
+  if (one_query_done(sink, one_query)) { return; }
+  const uint64_t total  = *sink.total;
+  const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
+  const bool overflowed = total > sink.capacity;
+  __shared__ unsigned int s_hist[kRadixDigits];
+  __shared__ unsigned int s_max[8], s_nmax[8];
+  for (int t = threadIdx.x; t < kRadixDigits; t += blockDim.x) {
+    s_hist[t] = 0;
+  }
+  if (threadIdx.x < 8) {
+    s_max[threadIdx.x]  = 0;
+    s_nmax[threadIdx.x] = 0;
+  }
+  __syncthreads();
+  const radix_chunk ch    = radix_chunk_of(n_kept, ws.grid, blockIdx.x);
+  const uint64_t id_limit = uint64_t{1} << ws.id_bits;
+  const uint32_t lane     = threadIdx.x % 32;
+  const uint32_t warp     = threadIdx.x / 32;
+  const uint32_t warps    = blockDim.x / 32;
+  // byte-wise largest key byte and largest complemented key byte (= 255 - the smallest)
+  uint32_t mx_lo = 0, mx_hi = 0, nm_lo = 0, nm_hi = 0;
+  bool bad = false;
+  for (uint64_t base = ch.begin + uint64_t(warp) * 32; base < ch.end;
+       base += uint64_t(warps) * 32) {
+    const uint64_t i = base + lane;
+    const bool valid = i < ch.end;
+    const uint32_t q = valid ? sink.queries[i] : 0xffffffffu;
+    if (valid) {
+      const int64_t id = sink.indices[i];
+      if (id < 0 || static_cast<uint64_t>(id) >= id_limit) {
+        bad = true;
+      } else {
+        const auto key = static_cast<uint64_t>(radix_key<KeyT>(q, id, ws.id_bits));
+        atomicAdd(s_hist + (key & 0xffu), 1u);
+        const auto lo = static_cast<uint32_t>(key), hi = static_cast<uint32_t>(key >> 32);
+        mx_lo = __vmaxu4(mx_lo, lo);
+        mx_hi = __vmaxu4(mx_hi, hi);
+        nm_lo = __vmaxu4(nm_lo, ~lo);
+        nm_hi = __vmaxu4(nm_hi, ~hi);
+      }
+    }
+    if (overflowed) {
+      // the pairs kept per row, one atomic per run of a row's consecutive slots (as finalize_rows)
+      const uint32_t prev  = __shfl_up_sync(0xffffffffu, q, 1);
+      const uint32_t next  = __shfl_down_sync(0xffffffffu, q, 1);
+      const uint32_t heads = __ballot_sync(0xffffffffu, lane == 0 || prev != q);
+      const int head       = 31 - __clz(heads & (lane == 31 ? 0xffffffffu : (2u << lane) - 1u));
+      if (valid && (lane == 31 || next != q)) {
+        atomicAdd(ws.kept_r + q,
+                  static_cast<unsigned long long>(static_cast<int>(lane) - head + 1));
+      }
+    }
+  }
+  // the warp's byte-wise maxima (four bytes per word), then one shared atomic per digit and warp
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    mx_lo = __vmaxu4(mx_lo, __shfl_xor_sync(0xffffffffu, mx_lo, o));
+    mx_hi = __vmaxu4(mx_hi, __shfl_xor_sync(0xffffffffu, mx_hi, o));
+    nm_lo = __vmaxu4(nm_lo, __shfl_xor_sync(0xffffffffu, nm_lo, o));
+    nm_hi = __vmaxu4(nm_hi, __shfl_xor_sync(0xffffffffu, nm_hi, o));
+  }
+  if (lane < 8) {
+    const int sh = 8 * (lane % 4);
+    atomicMax(s_max + lane, ((lane < 4 ? mx_lo : mx_hi) >> sh) & 0xffu);
+    atomicMax(s_nmax + lane, ((lane < 4 ? nm_lo : nm_hi) >> sh) & 0xffu);
+  }
+  const int any_bad = __syncthreads_or(bad ? 1 : 0);
+  for (int t = threadIdx.x; t < kRadixDigits; t += blockDim.x) {
+    ws.hist[int64_t(blockIdx.x) * kRadixDigits + t] = s_hist[t];
+  }
+  if (threadIdx.x < 8) {
+    atomicMax(ws.rflags + kRadixDigitMax + threadIdx.x, s_max[threadIdx.x]);
+    atomicMax(ws.rflags + kRadixDigitNMin + threadIdx.x, s_nmax[threadIdx.x]);
+  }
+  if (threadIdx.x == 0 && any_bad != 0) { atomicOr(ws.rflags + kRadixBad, 1u); }
+  if (!last_cta(ws.tickets + 2)) { return; }
+
+  // the last CTA: an index outside the key's range makes the call take the buckets
+  if (__ldcg(ws.rflags + kRadixBad) != 0) {
+    if (threadIdx.x == 0) { ws.rflags[kRadixMode] = kModeFallback; }
+    return;
+  }
+  using scan_t = cub::BlockScan<int64_t, kRowThreads>;
+  __shared__ typename scan_t::TempStorage tmp;
+  __shared__ int64_t s_start, s_rows, s_written;
+  if (threadIdx.x == 0) {
+    s_start        = *n_neighbors;
+    s_rows         = 0;
+    s_written      = 0;
+    row_offsets[0] = s_start;
+  }
+  __syncthreads();
+  for (int64_t c0 = 0; c0 < n_queries; c0 += kRowThreads) {
+    const int64_t q   = c0 + threadIdx.x;
+    const bool in     = q < n_queries;
+    const row_sizes z = row_sizes_of(sink, q, in, max_k, false);
+    int64_t incl;
+    scan_t(tmp).InclusiveSum(z.cnt, incl);
+    const int64_t end = s_start + s_rows + incl;
+    int32_t shift     = -1;
+    if (in) {
+      row_offsets[q + 1]    = end;
+      const uint64_t kept_q = overflowed ? __ldcg(ws.kept_r + q) : static_cast<uint64_t>(z.need);
+      const row_rule r      = row_rule_of(sink, q, z, kept_q, end, capacity, max_k, false, false);
+      if (status != nullptr) { status[q] = r.status; }
+      if (totals != nullptr) { totals[q] = static_cast<int64_t>(z.found); }
+      shift = r.write && z.cnt > 0 ? 0 : (r.fill ? -2 : -1);
+    }
+    __syncthreads();  // tmp reuse
+    int64_t excl, chunk;
+    scan_t(tmp).ExclusiveSum(shift >= 0 ? z.cnt : int64_t{0}, excl, chunk);
+    if (in) {
+      ws.row_shift[q] = shift;
+      ws.row_stage[q] = s_written + excl;  // finalize_sort's merge scratch of the row
+    }
+    __syncthreads();
+    if (threadIdx.x == kRowThreads - 1) {
+      s_rows += incl;
+      s_written += chunk;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    *n_neighbors            = s_start + s_rows;
+    ws.row_stage[n_queries] = s_written;
+    *ws.n_buckets           = 0;
+    // the passes: the first always (it moves the pairs out of the sink), a later one only if its
+    // digit takes more than one value (else the order it gives is the order the pairs have)
+    uint32_t mask = 1u;
+    for (int p = 1; p < positions; p++) {
+      const uint32_t mx = __ldcg(ws.rflags + kRadixDigitMax + p);
+      const uint32_t nm = __ldcg(ws.rflags + kRadixDigitNMin + p);
+      if (n_kept > 0 && mx + nm != 255u) { mask |= 1u << p; }
+    }
+    ws.rflags[kRadixMask] = mask;
+    ws.rflags[kRadixMode] = kModeRadix;
+  }
+}
+
+/** P (counts). The counts of digit `pos` per chunk, of the pairs the pass before wrote. */
+template <typename KeyT>
+RAFT_KERNEL __launch_bounds__(kRadixThreads)
+  finalize_radix_counts(pair_sink_view sink, finalize_ws ws, int pos, bool one_query)
+{
+  if (one_query_done(sink, one_query)) { return; }
+  int e = 0;
+  if (!radix_pass_runs(ws, pos, e)) { return; }  // (e >= 1: the pass of digit 0 runs first)
+  const auto buf        = radix_buffers_of<KeyT>(sink, ws, e);
+  const uint64_t total  = *sink.total;
+  const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
+  const radix_chunk ch  = radix_chunk_of(n_kept, ws.grid, blockIdx.x);
+  __shared__ unsigned int s_hist[kRadixDigits];
+  s_hist[threadIdx.x] = 0;
+  __syncthreads();
+  for (uint64_t i = ch.begin + threadIdx.x; i < ch.end; i += kRadixThreads) {
+    atomicAdd(s_hist + radix_digit(buf.src_k[i], pos), 1u);
+  }
+  __syncthreads();
+  ws.hist[int64_t(blockIdx.x) * kRadixDigits + threadIdx.x] = s_hist[threadIdx.x];
+}
+
+/**
+ * P (placement). The stable pass of digit `pos`: CTA c places the pairs of its chunk, tile by
+ * tile in order. A pair goes after the pairs whose digit is smaller, after the pairs of its digit
+ * in the chunks before c and in the tiles before its own, and, in its tile, after the pairs of its
+ * digit before it (warp by warp, item by item, lane by lane: the tile's order).
+ */
+template <typename KeyT>
+RAFT_KERNEL __launch_bounds__(kRadixThreads)
+  finalize_radix_pass(pair_sink_view sink, finalize_ws ws, int pos, bool one_query)
+{
+  if (one_query_done(sink, one_query)) { return; }
+  int e = 0;
+  if (!radix_pass_runs(ws, pos, e)) { return; }
+  const auto buf        = radix_buffers_of<KeyT>(sink, ws, e);
+  const bool from_sink  = e == 0;
+  const uint64_t total  = *sink.total;
+  const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
+  const radix_chunk ch  = radix_chunk_of(n_kept, ws.grid, blockIdx.x);
+  using scan_t          = cub::BlockScan<unsigned int, kRadixThreads>;
+  __shared__ typename scan_t::TempStorage s_scan;
+  __shared__ unsigned int s_run[kRadixDigits];    // the next position of every digit
+  __shared__ unsigned int s_texcl[kRadixDigits];  // the tile's pairs of smaller digits
+  __shared__ unsigned int s_tcnt[kRadixDigits];   // the tile's pairs of every digit
+  __shared__ unsigned int s_wcnt[kRadixWarps][kRadixDigits];
+  __shared__ KeyT s_keys[kRadixTile];
+  __shared__ uint32_t s_vals[kRadixTile];
+  const int d    = threadIdx.x;  // the digit of this thread in the per-digit steps
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  {
+    // the first position of digit d in this chunk: the pairs of smaller digits, and of digit d
+    // in the chunks before (counts per chunk, chunk-major)
+    unsigned int before = 0, all = 0;
+    for (int c = 0; c < ws.grid; c++) {
+      const unsigned int h = ws.hist[int64_t(c) * kRadixDigits + d];
+      if (c < static_cast<int>(blockIdx.x)) { before += h; }
+      all += h;
+    }
+    unsigned int base;
+    scan_t(s_scan).ExclusiveSum(all, base);
+    s_run[d] = base + before;
+#pragma unroll
+    for (int w = 0; w < kRadixWarps; w++) {
+      s_wcnt[w][d] = 0;
+    }
+  }
+  __syncthreads();
+  for (uint64_t t0 = ch.begin; t0 < ch.end; t0 += kRadixTile) {
+    const int n_t = static_cast<int>(ch.end - t0 < kRadixTile ? ch.end - t0 : kRadixTile);
+    KeyT k[kRadixItems];
+    uint32_t v[kRadixItems];
+    uint32_t dg[kRadixItems];
+    uint32_t lr[kRadixItems];
+#pragma unroll
+    for (int j = 0; j < kRadixItems; j++) {
+      const int idx    = warp * (kRadixItems * 32) + j * 32 + lane;  // the tile's order
+      const bool valid = idx < n_t;
+      k[j]             = 0;
+      v[j]             = 0;
+      lr[j]            = 0;
+      if (valid) {
+        const uint64_t i = t0 + idx;
+        if (from_sink) {
+          k[j] = radix_key<KeyT>(sink.queries[i], sink.indices[i], ws.id_bits);
+          v[j] = static_cast<uint32_t>(i);
+        } else {
+          k[j] = buf.src_k[i];
+          v[j] = buf.src_v[i];
+        }
+      }
+      dg[j]               = valid ? radix_digit(k[j], pos) : uint32_t(kRadixDigits);
+      const uint32_t peer = __match_any_sync(0xffffffffu, dg[j]);
+      if (valid) { lr[j] = s_wcnt[warp][dg[j]] + __popc(peer & ((1u << lane) - 1u)); }
+      __syncwarp();
+      if (valid && lane == __ffs(peer) - 1) { s_wcnt[warp][dg[j]] += __popc(peer); }
+      __syncwarp();
+    }
+    __syncthreads();
+    {
+      unsigned int acc = 0;
+#pragma unroll
+      for (int w = 0; w < kRadixWarps; w++) {
+        const unsigned int c = s_wcnt[w][d];
+        s_wcnt[w][d]         = acc;  // the tile's pairs of digit d in the warps before
+        acc += c;
+      }
+      s_tcnt[d] = acc;
+      unsigned int ex;
+      scan_t(s_scan).ExclusiveSum(acc, ex);
+      s_texcl[d] = ex;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kRadixItems; j++) {
+      if (dg[j] < kRadixDigits) {
+        const uint32_t r = s_texcl[dg[j]] + s_wcnt[warp][dg[j]] + lr[j];
+        s_keys[r]        = k[j];
+        s_vals[r]        = v[j];
+      }
+    }
+    __syncthreads();
+    // the tile in its sorted order to the destination: consecutive slots of a digit go to
+    // consecutive positions
+    for (int r = threadIdx.x; r < n_t; r += kRadixThreads) {
+      const KeyT key    = s_keys[r];
+      const uint32_t dk = radix_digit(key, pos);
+      const uint32_t at = s_run[dk] + (static_cast<uint32_t>(r) - s_texcl[dk]);
+      buf.dst_k[at]     = key;
+      buf.dst_v[at]     = s_vals[r];
+    }
+    __syncthreads();
+    s_run[d] += s_tcnt[d];
+#pragma unroll
+    for (int w = 0; w < kRadixWarps; w++) {
+      s_wcnt[w][d] = 0;
+    }
+    __syncthreads();
+  }
+}
+
+/**
+ * The first sorted position of every row that has kept pairs (finalize_ws::kstart): where the
+ * query in the key changes. Counted from the sorted pairs themselves, not from the row sizes, so
+ * that a row's pairs are found wherever the counts and the kept pairs disagree (a written row keeps
+ * its pairs: they agree, see row_rule_of).
+ */
+template <typename KeyT>
+RAFT_KERNEL finalize_radix_starts(pair_sink_view sink, finalize_ws ws, int passes, bool one_query)
+{
+  if (one_query_done(sink, one_query)) { return; }
+  if (ws.rflags[kRadixMode] != kModeRadix) { return; }
+  const int ran         = __popc(ws.rflags[kRadixMask] & ((1u << passes) - 1u));
+  const KeyT* keys      = radix_buffers_of<KeyT>(sink, ws, ran).src_k;  // the last pass's output
+  const uint64_t total  = *sink.total;
+  const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
+  const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t p = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; p < n_kept; p += stride) {
+    const uint64_t q = static_cast<uint64_t>(keys[p]) >> ws.id_bits;
+    if (p == 0 || (static_cast<uint64_t>(keys[p - 1]) >> ws.id_bits) != q) {
+      ws.kstart[q] = static_cast<int64_t>(p);
+    }
+  }
+}
+
+/**
+ * O. The sorted pairs of the written rows to their slots: the row's first slot plus the pair's
+ * position among the row's sorted pairs (finalize_radix_starts; a written row's kept pairs are its
+ * pairs, see row_rule_of). With distances, the copies of one index in a row (consecutive, equal
+ * keys) are written by the first of them, then ordered by their distance bits: in place for at most
+ * kRadixShortRun copies, else by finalize_sort, as one of its buckets. Without distances they are
+ * the same output in any order.
+ */
+template <typename KeyT>
+RAFT_KERNEL finalize_radix_out(pair_sink_view sink,
+                               finalize_ws ws,
+                               int passes,
+                               const int64_t* __restrict__ row_offsets,
+                               int64_t* __restrict__ indices,
+                               float* __restrict__ distances,
+                               bool one_query)
+{
+  if (one_query_done(sink, one_query)) { return; }
+  if (ws.rflags[kRadixMode] != kModeRadix) { return; }
+  const int ran = __popc(ws.rflags[kRadixMask] & ((1u << passes) - 1u));
+  // the last pass that ran wrote the second buffer if it was the e-th with e even
+  const auto buf         = radix_buffers_of<KeyT>(sink, ws, ran);  // src_* = the last pass's output
+  const KeyT* keys       = buf.src_k;
+  const uint32_t* vals   = buf.src_v;
+  const uint64_t total   = *sink.total;
+  const uint64_t n_kept  = total < sink.capacity ? total : sink.capacity;
+  const uint64_t id_mask = (uint64_t{1} << ws.id_bits) - 1u;
+  const uint64_t stride  = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t p = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; p < n_kept; p += stride) {
+    const KeyT key = keys[p];
+    const auto q   = static_cast<uint32_t>(static_cast<uint64_t>(key) >> ws.id_bits);
+    if (ws.row_shift[q] < 0) { continue; }
+    if (distances != nullptr && p > 0 && keys[p - 1] == key) { continue; }  // a run's first writes
+    uint64_t run = 1;
+    if (distances != nullptr) {
+      while (p + run < n_kept && keys[p + run] == key) {
+        run++;
+      }
+    }
+    const int64_t slot = row_offsets[q] + (static_cast<int64_t>(p) - ws.kstart[q]);
+    const auto id      = static_cast<int64_t>(static_cast<uint64_t>(key) & id_mask);
+    for (uint64_t j = 0; j < run; j++) {
+      indices[slot + j] = id;
+      if (distances != nullptr) { distances[slot + j] = sink.distances[vals[p + j]]; }
+    }
+    if (run <= 1) { continue; }
+    if (run <= kRadixShortRun) {
+      // insertion sort of the distance bits by their order (equal orders are equal pairs), as
+      // integers: no float value is moved
+      auto* bits = reinterpret_cast<uint32_t*>(distances + slot);
+      for (uint64_t a = 1; a < run; a++) {
+        const uint32_t x  = bits[a];
+        const uint32_t ox = float_order(__uint_as_float(x));
+        uint64_t b        = a;
+        while (b > 0 && float_order(__uint_as_float(bits[b - 1])) > ox) {
+          bits[b] = bits[b - 1];
+          b--;
+        }
+        bits[b] = x;
+      }
+    } else {
+      // more than kRadixShortRun copies: at most n_kept / (kRadixShortRun + 1) such runs, fewer
+      // than the buckets (bucket_capacity > sink capacity / 64)
+      const auto k =
+        static_cast<int64_t>(atomicAdd(reinterpret_cast<unsigned long long*>(ws.n_buckets), 1ull));
+      if (k < ws.bucket_capacity) {
+        ws.bucket_count[k]  = run;
+        ws.bucket_cursor[k] = static_cast<unsigned long long>(slot) + run;
+        ws.bucket_row[k]    = q;
+      }
+    }
+  }
+}
+
 }  // namespace kernels
 
 void finalize_range_output(
@@ -1040,7 +1592,10 @@ void finalize_range_output(
   std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>> status,
   int64_t* total_neighbors,
   unsigned long long* best_bounds,
-  bool one_query_path)
+  bool one_query_path,
+  int id_bits,
+  int64_t radix_min_pairs,
+  unsigned int* path)
 {
   cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> stage("range::finalize");
   const int64_t n_queries = sink.n_queries;
@@ -1055,17 +1610,32 @@ void finalize_range_output(
                "status must have one element per query");
   RAFT_EXPECTS(!sink.best || sink.with_distances,
                "A search that keeps the best pairs must record distances");
+  RAFT_EXPECTS(id_bits >= 1 && id_bits <= 32, "id_bits must be in [1, 32]");
   auto stream     = raft::resource::get_cuda_stream(res);
   auto view       = sink.view();
   const bool best = sink.best, sim = sink.similarity;
+  const int sms = raft::resource::get_device_properties(res).multiProcessorCount;
 
   // one workspace allocation for every temporary
   const auto sink_cap = static_cast<int64_t>(sink.capacity);
   const int64_t n     = n_queries;
   const int64_t bucket_capacity =
     2 * (sink_cap / kBucketTarget + 1) + 2 * std::min<int64_t>(n, sink_cap) + 1;
+  // the radix path (see the file comment), chosen from the call's arguments only
+  int q_bits = 0;
+  while (q_bits < 63 && (int64_t{1} << q_bits) < n_queries) {
+    q_bits++;
+  }
+  const int key_bits = id_bits + q_bits;
+  bool radix = !best && n_queries > 1 && (radix_min_pairs == 0 || n_queries >= kRadixMinQueries) &&
+               key_bits <= 32 && sink_cap > 0 && sink_cap >= radix_min_pairs &&
+               static_cast<uint64_t>(sink_cap) < (uint64_t{1} << 32);
+  const int positions     = std::max(1, (key_bits + 7) / 8);
+  const int rgrid         = static_cast<int>(std::clamp<int64_t>(
+    raft::div_rounding_up_safe<int64_t>(sink_cap, kRadixTile), 1, int64_t(sms) * 2));
   auto align              = [](size_t b) { return raft::round_up_safe<size_t>(b, 16); };
-  const size_t zero_bytes = align(3 * n * sizeof(unsigned long long) + 2 * sizeof(unsigned int));
+  const size_t zero_bytes = align(4 * n * sizeof(unsigned long long) + 3 * sizeof(unsigned int) +
+                                  kRadixFlagWords * sizeof(unsigned int));
   const size_t row_bytes =
     align(n * sizeof(int64_t)) + align((n + 1) * sizeof(int64_t)) + align(n * sizeof(int32_t));
   const size_t bkt_bytes = align(bucket_capacity * sizeof(unsigned long long)) * 2 +
@@ -1076,6 +1646,22 @@ void finalize_range_output(
   rmm::device_uvector<char> buf(zero_bytes + row_bytes + bkt_bytes + copy_bytes,
                                 stream,
                                 raft::resource::get_workspace_resource_ref(res));
+  // the radix path's own allocation (chunk counts, row starts among the sorted pairs, the second
+  // buffer: 8 bytes per sink slot), only from the workspace the staging and the buckets'
+  // temporaries left (the staging budget does not count it): else the per-row buckets. A decision
+  // from sizes; a device with less memory than the workspace's free bytes also takes the buckets.
+  const size_t radix_bytes = align(size_t(rgrid) * kRadixDigits * sizeof(unsigned int)) +
+                             align(n * sizeof(int64_t)) + align(sink_cap * sizeof(uint32_t)) +
+                             align(sink_cap * sizeof(uint32_t));
+  std::optional<rmm::device_uvector<char>> rbuf;
+  if (radix && raft::resource::get_workspace_free_bytes(res) >= radix_bytes) {
+    try {
+      rbuf.emplace(radix_bytes, stream, raft::resource::get_workspace_resource_ref(res));
+    } catch (const rmm::bad_alloc&) {  // any allocation failure: the per-row buckets
+      rbuf.reset();
+    }
+  }
+  radix              = rbuf.has_value();
   int64_t* ranked_hi = nullptr;
   float* ranked_lo   = nullptr;
   finalize_ws ws;
@@ -1084,7 +1670,9 @@ void finalize_range_output(
     ws.kept    = reinterpret_cast<unsigned long long*>(p);
     ws.id_max  = ws.kept + n;
     ws.id_nmax = ws.id_max + n;
-    ws.tickets = reinterpret_cast<unsigned int*>(ws.id_nmax + n);
+    ws.kept_r  = ws.id_nmax + n;
+    ws.tickets = reinterpret_cast<unsigned int*>(ws.kept_r + n);
+    ws.rflags  = ws.tickets + 3;
     p += zero_bytes;
     ws.row_bucket0 = reinterpret_cast<int64_t*>(p);
     p += align(n * sizeof(int64_t));
@@ -1100,14 +1688,35 @@ void finalize_range_output(
     p += align(bucket_capacity * sizeof(uint32_t));
     ws.n_buckets = reinterpret_cast<int64_t*>(p);
     p += align(sizeof(int64_t));
+    ws.bucket_capacity = bucket_capacity;
     if (best) {
       ranked_hi = reinterpret_cast<int64_t*>(p);
       p += align(sink_cap * sizeof(int64_t));
       ranked_lo = reinterpret_cast<float*>(p);
+      p += align(sink_cap * sizeof(float));
+    }
+    ws.grid    = rgrid;
+    ws.id_bits = id_bits;
+    ws.hist    = nullptr;
+    ws.kstart  = nullptr;
+    ws.keys    = nullptr;
+    ws.vals    = nullptr;
+    if (radix) {
+      p       = rbuf->data();
+      ws.hist = reinterpret_cast<unsigned int*>(p);
+      p += align(size_t(rgrid) * kRadixDigits * sizeof(unsigned int));
+      ws.kstart = reinterpret_cast<int64_t*>(p);
+      p += align(n * sizeof(int64_t));
+      ws.keys = p;
+      p += align(sink_cap * sizeof(uint32_t));
+      ws.vals = reinterpret_cast<uint32_t*>(p);
     }
   }
   float* out_d         = distances.has_value() ? distances->data_handle() : nullptr;
   const bool one_query = n_queries == 1 && one_query_path;
+  if (path != nullptr) {
+    RAFT_CUDA_TRY(cudaMemsetAsync(path, 0, 2 * sizeof(unsigned int), stream.get()));
+  }
   if (one_query) {
     // one CTA finalizes a call of one query with few pairs; with more, it zeroes the counters of
     // the general path (in place of the memset) and the kernels below finalize it
@@ -1142,11 +1751,56 @@ void finalize_range_output(
     return;
   }
 
-  const int sms = raft::resource::get_device_properties(res).multiProcessorCount;
-  auto grid     = [sms](int64_t items, int64_t per_cta, int64_t max_per_sm) {
+  auto grid = [sms](int64_t items, int64_t per_cta, int64_t max_per_sm) {
     return static_cast<int>(std::clamp<int64_t>(
       raft::div_rounding_up_safe<int64_t>(items, per_cta), 1, int64_t(sms) * max_per_sm));
   };
+  // the kernels of the buckets run only when the radix path hands the call back to them
+  const unsigned int* gate = radix ? ws.rflags : nullptr;
+  if (radix) {
+    // R. rows; P. the passes; O. the sorted pairs to their slots
+    auto run = [&](auto key_tag) {
+      using KT = decltype(key_tag);
+      kernels::finalize_radix_rows<KT><<<rgrid, kRowThreads, 0, stream.get()>>>(
+        view,
+        ws,
+        n_queries,
+        capacity,
+        static_cast<unsigned long long>(sink.max_k),
+        positions,
+        one_query,
+        row_offsets.data_handle(),
+        n_neighbors.data_handle(),
+        status.has_value() ? status->data_handle() : nullptr,
+        total_neighbors);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      for (int pos = 0; pos < positions; pos++) {
+        if (pos > 0) {
+          kernels::finalize_radix_counts<KT>
+            <<<rgrid, kRadixThreads, 0, stream.get()>>>(view, ws, pos, one_query);
+          RAFT_CUDA_TRY(cudaPeekAtLastError());
+        }
+        kernels::finalize_radix_pass<KT>
+          <<<rgrid, kRadixThreads, 0, stream.get()>>>(view, ws, pos, one_query);
+        RAFT_CUDA_TRY(cudaPeekAtLastError());
+      }
+      kernels::finalize_radix_starts<KT>
+        <<<grid(sink_cap, 2048, 8), 256, 0, stream.get()>>>(view, ws, positions, one_query);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      kernels::finalize_radix_out<KT><<<grid(sink_cap, 2048, 8), 256, 0, stream.get()>>>(
+        view, ws, positions, row_offsets.data_handle(), indices.data_handle(), out_d, one_query);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    };
+    run(uint32_t{});
+    if (path != nullptr) {  // the mode and the passes' mask (adjacent words)
+      static_assert(kRadixMask == kRadixMode + 1, "path words");
+      RAFT_CUDA_TRY(cudaMemcpyAsync(path,
+                                    ws.rflags + kRadixMode,
+                                    2 * sizeof(unsigned int),
+                                    cudaMemcpyDeviceToDevice,
+                                    stream.get()));
+    }
+  }
   // 1. row offsets, statuses, buckets
   kernels::finalize_rows<<<grid(sink_cap, 4 * kRowThreads, 2), kRowThreads, 0, stream.get()>>>(
     view,
@@ -1159,6 +1813,7 @@ void finalize_range_output(
     sim,
     best && best_bounds != nullptr,
     one_query,
+    gate,
     row_offsets.data_handle(),
     n_neighbors.data_handle(),
     status.has_value() ? status->data_handle() : nullptr,
@@ -1168,7 +1823,7 @@ void finalize_range_output(
   if (sink_cap > 0) {
     // 2. bucket slots, 3. scatter to the buckets
     kernels::finalize_buckets<<<grid(sink_cap, 4 * kRowThreads, 2), kRowThreads, 0, stream.get()>>>(
-      view, ws, row_offsets.data_handle(), best, sim, one_query);
+      view, ws, row_offsets.data_handle(), best, sim, one_query, gate);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     kernels::finalize_scatter<<<grid(sink_cap, 1024, 8), 256, 0, stream.get()>>>(
       view,
@@ -1177,10 +1832,12 @@ void finalize_range_output(
       best ? ranked_lo : out_d,
       best,
       sim,
-      one_query);
+      one_query,
+      gate);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
-  // 4. sort the buckets, fill the rows that lost pairs
+  // 4. sort the buckets (with the radix path: its long runs of copies of one index), fill the
+  // rows that lost pairs
   const int sort_grid = grid(std::max(bucket_capacity, n_queries), kSortThreads / 32, 8);
   if (best) {
     // the copy's buckets (its rows start at their staging offsets); 5. its rows to the output

@@ -97,6 +97,22 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     # applies to a result cap only (max_k > 0).
     if params.get("exact_totals") and not params.get("max_k"):
         return False
+    # `exact_regroup` applies to rows in device memory, no cap, select `any`,
+    # batches of at least 64 queries and no CUDA graph (the regroup is not
+    # captured); elsewhere it is the same search as without it. In open-loop
+    # mode `batch_size` is the largest batch: smaller ones of fewer than 64
+    # queries take the plain exact level.
+    if params.get("exact_regroup"):
+        max_batch = params.get("max_batch", 0)
+        if (
+            params.get("rows", "device") != "device"
+            or params.get("max_k")
+            or params.get("select", "any") != "any"
+            or params.get("cuda_graph")
+            or batch_size < 64
+            or 0 < max_batch < 64
+        ):
+            return False
     # A warm run differs from the cold run only when a file is read through
     # the page cache (`buffered` rows or levels; O_DIRECT reads bypass it).
     levels_file = params.get("levels") == "file"

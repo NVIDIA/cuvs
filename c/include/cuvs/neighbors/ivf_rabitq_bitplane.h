@@ -280,6 +280,18 @@ struct cuvsIvfRabitqBitplaneRangeSearchParams {
    * a query that loses one has a lower-bound total (at least `max_k`) and is truncated.
    */
   bool exact_totals;
+  /**
+   * Regroup the exact level's pairs by row, so that the pairs of one row are decided close
+   * together. Default false: the plain exact level, with no regroup launch and no regroup
+   * workspace (the estimate's `regroup_bytes` is 0). It applies with rows in device memory,
+   * CUVS_RANGE_SELECT_ANY, no cap and batches of at least 64 queries. Enable it when one search at
+   * a time runs on the device: it pays at large radii (1.045-1.18x faster at about 10,000
+   * neighbors per query with batches of 128 and 1,024 queries; not measured with batches of 64);
+   * when several searches share the device, it may cost about 1-2% at small radii (within the noise
+   * of that measurement), possibly because it is one cooperative kernel launch. The answer is the
+   * same either way. See the C++ `range_search_params::exact_regroup`.
+   */
+  bool exact_regroup;
 };
 
 typedef struct cuvsIvfRabitqBitplaneRangeSearchParams* cuvsIvfRabitqBitplaneRangeSearchParams_t;
@@ -605,10 +617,11 @@ enum cuvsIvfRabitqBitplaneIoMode {
  * @param[in] io_mode how the rows are read (see cuvsIvfRabitqBitplaneIoMode):
  *            CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED is the default of the C++ API
  * @param[in] order the order of the rows in the file (see cuvsIvfRabitqBitplaneRowOrder)
- * @param[in] io_threads the most threads (a bounded OpenMP team of the searching thread, each with
- *            one read in flight) that read the rows of one search call (with
- *            CUVS_IVF_RABITQ_BITPLANE_IO_PINNED: the rows of the attach); 0 picks four times the
- *            hardware threads, between 16 and 64
+ * @param[in] io_threads the most threads (each with one read in flight) that read the rows of one
+ *            search call (with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED: the rows of the attach): the
+ *            searching thread and io_threads - 1 threads of the file's reader, kept with the file
+ *            and shared by concurrent searches; 0 picks four times the hardware threads, between
+ *            16 and 64
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t
@@ -727,9 +740,10 @@ struct cuvsIvfRabitqBitplaneLevelFile {
    */
   enum cuvsIvfRabitqBitplaneIoMode io_mode;
   /**
-   * The most threads (a bounded OpenMP team of the searching thread) that read the records of one
-   * refine level of a search, each with one read in flight; 0 picks four times the hardware
-   * threads, between 16 and 64.
+   * The most threads that read the records of one refine level of a search, each with one read in
+   * flight: the searching thread and io_threads - 1 threads of the file's reader, kept with the
+   * file and shared by concurrent searches; 0 picks four times the hardware threads, between 16
+   * and 64.
    */
   uint32_t io_threads;
 };
@@ -1043,8 +1057,25 @@ struct cuvsIvfRabitqBitplaneSearchWorkspace {
   uint64_t plan_bytes;
   /** The batch's prepared queries. */
   uint64_t query_bytes;
+  /**
+   * The exact level's pairs regrouped by row (with `exact_regroup`, an uncapped `any` and batches
+   * of at least 64 queries; rows in device memory and no CUDA graph capture assumed), else 0: see
+   * the C++ `bitplane_memory_estimate::search_workspace::regroup_bytes`.
+   */
+  uint64_t regroup_bytes;
   /** The sum of the above. */
   uint64_t total_bytes;
+  /**
+   * The owning form's outputs, not in `total_bytes`: those of its first search over the queries
+   * (12 bytes per slot; uncapped, an explicit `capacity_hint` slots, by default 65536 per query
+   * within one call's staging; under a cap `max_k` per query; 25 bytes per query, 33 under a cap
+   * with CUVS_RANGE_SELECT_BEST) and those of one later search of the queries searched again (at
+   * most one call's staging of slots, and per query those bytes, 8 more and its query, radius and
+   * margin), for 4 GiB of free workspace. While queries are searched again the rows of further
+   * later searches can be held too, beyond this: size the workspace with headroom. See the C++
+   * `bitplane_memory_estimate::search_workspace::owning_bytes`.
+   */
+  uint64_t owning_bytes;
 };
 
 /** @brief The memory of a bit-plane IVF-RaBitQ index (see cuvsIvfRabitqBitplaneEstimateMemory). */
@@ -1088,8 +1119,12 @@ struct cuvsIvfRabitqBitplaneMemory {
   /**
    * The device workspace of one internal batch of a range search.
    *
-   * Not included: the output pairs, 16 bytes per slot of capacity while searching and 12 more while
-   * sorting them into rows.
+   * Not included: the staged pairs, 16 bytes per slot while searching (at most the output
+   * capacity and half the free workspace at 20 bytes per pair; with `best`, at most
+   * `band_capacity` pairs per query, automatic or given, and half the free workspace at 32 bytes
+   * per pair, whatever the capacity) and, with `best`, 12 more per slot while sorting them into
+   * rows; the caller-owned form's output arrays are the caller's, and the owning form's outputs
+   * are its `owning_bytes`.
    */
   struct cuvsIvfRabitqBitplaneSearchWorkspace search;
 };

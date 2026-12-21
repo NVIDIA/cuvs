@@ -1543,4 +1543,55 @@ TEST(RangeIvfFlatSpecial, OwningReRunMemory)
   }
 }
 
+/**
+ * The finalization's radix sort (calls of at least kRadixMinQueries queries staging at least
+ * kRadixMinPairs pairs, with room for its second buffer) in a workspace whose staging holds only
+ * part of the answer: the owning form searches the queries that do not fit again, in calls that fit
+ * (each finalized by the radix sort or the buckets, by its staging), and returns the answer of a
+ * call with room to spare, bit for bit (rows sorted by index, distances).
+ */
+TEST(RangeIvfFlatSpecial, RadixFinalizeInSmallWorkspace)
+{
+  namespace rd = cuvs::neighbors::detail::range;
+  raft::resources res;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  const int64_t n = 200000, dim = 8, nq = std::max<int64_t>(64, 2 * rd::kRadixMinQueries);
+  auto data    = make_values<float>(n, dim, false, 51);
+  auto queries = make_queries<float>(data, n, dim, nq, false, 52);
+  auto dd      = raft::make_device_matrix<float, int64_t>(res, n, dim);
+  auto dq      = raft::make_device_matrix<float, int64_t>(res, nq, dim);
+  raft::update_device(dd.data_handle(), data.data(), data.size(), stream);
+  raft::update_device(dq.data_handle(), queries.data(), queries.size(), stream);
+  index_params ip;
+  ip.n_lists                  = 32;
+  ip.metric                   = DistanceType::L2Expanded;
+  ip.kmeans_trainset_fraction = 1.0;
+  auto idx                    = build(res, ip, raft::make_const_mdspan(dd.view()));
+  const auto dist             = rt::brute_force_distances<float>(
+    res, dd.data_handle(), n, dq.data_handle(), nq, dim, DistanceType::L2Expanded);
+  const auto radii = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 12000);
+  auto dr          = raft::make_device_vector<float, int64_t>(res, nq);
+  raft::update_device(dr.data_handle(), radii.data(), nq, stream);
+  auto owning = [&](raft::resources const& r) {
+    auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq, n);
+    range_search(r,
+                 range_search_params{},
+                 idx,
+                 raft::make_const_mdspan(dq.view()),
+                 raft::make_const_mdspan(dr.view()),
+                 std::nullopt,
+                 out);
+    return rt::to_host_csr(r, out);
+  };
+  const auto full     = owning(res);
+  const int64_t pairs = full.offsets[nq];
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, size_t{24} << 20);
+  const auto budget =
+    static_cast<int64_t>(rd::staging_capacity(small, std::numeric_limits<int64_t>::max()));
+  ASSERT_GE(budget, rd::kRadixMinPairs);
+  ASSERT_LT(budget, pairs);
+  rt::expect_identical(owning(small), full);
+}
+
 }  // namespace cuvs::neighbors::ivf_flat

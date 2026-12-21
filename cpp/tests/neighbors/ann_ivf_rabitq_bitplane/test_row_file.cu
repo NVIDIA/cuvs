@@ -24,20 +24,30 @@
 #include <cuda_fp16.h>
 #include <gtest/gtest.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -216,9 +226,12 @@ TEST(IvfRabitqRowFile, ParallelReads)
         << "record " << ids[i];
     }
     const auto st = reader.stats();
-    EXPECT_EQ(st.max_threads, uint64_t(reader.io_threads())) << threads;
+    // the caller and the reader's threads that took some of the reads (those still waking up when
+    // the reads ran out took none)
+    EXPECT_LE(st.max_threads, uint64_t(reader.io_threads())) << threads;
     EXPECT_LE(st.max_in_flight, uint64_t(reader.io_threads())) << threads;
     if (reader.io_threads() > 1 && std::thread::hardware_concurrency() > 1) {
+      EXPECT_GT(st.max_threads, 1u) << "the reader's threads must read too";
       EXPECT_GT(st.max_in_flight, 1u) << "the reads of a gather must overlap";
     }
   }
@@ -243,6 +256,300 @@ void expect_read_records(const file_record_reader& reader,
 
 }  // namespace
 
+namespace {
+
+/** The ids of this process's threads (the entries of /proc/self/task). */
+auto thread_ids() -> std::set<long>
+{
+  std::set<long> ids;
+  if (DIR* dir = ::opendir("/proc/self/task")) {
+    while (const auto* e = ::readdir(dir)) {
+      if (e->d_name[0] != '.') { ids.insert(std::strtol(e->d_name, nullptr, 10)); }
+    }
+    ::closedir(dir);
+  }
+  return ids;
+}
+
+/**
+ * This process's threads once `done(ids)` holds, or after about 2 s (a joined thread can stay in
+ * /proc/self/task for a moment after pthread_join returns).
+ */
+template <typename Done>
+auto thread_ids_once(Done done) -> std::set<long>
+{
+  auto ids = thread_ids();
+  for (int i = 0; i < 200 && !done(ids); i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ids = thread_ids();
+  }
+  return ids;
+}
+
+/** `count` record ids from `first`, `stride` apart (one extent each with a stride of 4). */
+auto every(int64_t first, int64_t stride, int64_t count) -> std::vector<int64_t>
+{
+  std::vector<int64_t> ids(count);
+  for (int64_t i = 0; i < count; i++) {
+    ids[i] = first + i * stride;
+  }
+  return ids;
+}
+
+/** Whether `out` holds records `ids` of `records` (every `rb` bytes). */
+auto same_records(const std::vector<uint8_t>& out,
+                  const std::vector<int64_t>& ids,
+                  const std::vector<uint8_t>& records,
+                  uint64_t rb) -> bool
+{
+  for (size_t i = 0; i < ids.size(); i++) {
+    if (!std::equal(
+          out.begin() + i * rb, out.begin() + (i + 1) * rb, records.begin() + ids[i] * rb)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+/**
+ * A reader's threads (io_threads - 1 of them) start on its first gather of several reads and end
+ * with it; gathers of every size in between, growing and shrinking, start and end none (a team per
+ * gather would start threads whenever a gather has more reads than the one before).
+ */
+TEST(IvfRabitqRowFile, ReaderThreadsStartOnceAndEndWithTheReader)
+{
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_threads");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  constexpr unsigned kThreads = 6;
+  const auto before           = thread_ids();
+  {
+    file_record_reader reader(f.path, 8, rb, n, false, kThreads);
+    EXPECT_EQ(thread_ids(), before) << "a reader starts no thread before its first gather";
+    expect_read_records(reader, every(5, 4, 1), records, rb);  // one read: the caller alone
+    EXPECT_EQ(thread_ids(), before) << "a gather of one read starts no thread";
+    expect_read_records(reader, every(0, 4, 512), records, rb);
+    const auto started = thread_ids();
+    EXPECT_EQ(started.size(), before.size() + kThreads - 1);
+    for (const int64_t reads : {2, 40, 3, 64, 2, 17, 1000, 5, 1, 900}) {
+      expect_read_records(reader, every(7, 4, reads), records, rb);
+      EXPECT_EQ(thread_ids(), started) << "a gather of " << reads << " reads";
+    }
+  }
+  EXPECT_EQ(thread_ids_once([&](const std::set<long>& ids) { return ids == before; }), before)
+    << "the reader's threads end with it";
+}
+
+/**
+ * Concurrent gathers on one reader (8 host threads, gathers of 1 to 600 reads) read the right
+ * records, and share the reader's threads: they start none of their own.
+ */
+TEST(IvfRabitqRowFile, ConcurrentGathersShareTheReaderThreads)
+{
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_concurrent");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  constexpr unsigned kThreads = 8;
+  file_record_reader reader(f.path, 8, rb, n, false, kThreads);
+  const auto before = thread_ids();
+  std::atomic<int64_t> wrong{0}, gathers{0};
+  std::vector<std::thread> callers;
+  for (int c = 0; c < 8; c++) {
+    callers.emplace_back([&, c] {
+      std::mt19937_64 rng(100 + c);
+      for (int g = 0; g < 30; g++) {
+        const auto stride = static_cast<int64_t>(1 + rng() % 8);
+        const auto count  = static_cast<int64_t>(1 + rng() % std::min<int64_t>(600, n / stride));
+        const auto first =
+          static_cast<int64_t>(rng() % static_cast<uint64_t>(n - (count - 1) * stride));
+        const auto ids = every(first, stride, count);
+        std::vector<uint8_t> out(ids.size() * rb);
+        reader.read_records(ids.data(), ids.size(), out.data());
+        if (!same_records(out, ids, records, rb)) { wrong++; }
+        gathers++;
+      }
+    });
+  }
+  for (auto& t : callers) {
+    t.join();
+  }
+  EXPECT_EQ(wrong.load(), 0);
+  EXPECT_EQ(gathers.load(), 240);
+  const auto after = thread_ids_once(
+    [&](const std::set<long>& ids) { return ids.size() == before.size() + kThreads - 1; });
+  EXPECT_EQ(after.size(), before.size() + kThreads - 1)
+    << "concurrent gathers start no thread of their own";
+  EXPECT_LE(reader.stats().max_threads, uint64_t{kThreads});
+}
+
+/**
+ * Gathers from inside an OpenMP region (where a nested OpenMP team would have one thread) read
+ * the right records, and the reader's threads read them too.
+ */
+TEST(IvfRabitqRowFile, GathersFromAnOpenMPRegion)
+{
+#ifndef _OPENMP
+  GTEST_SKIP() << "built without OpenMP";
+#else
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_openmp");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  file_record_reader reader(f.path, 8, rb, n, false, 4);
+  const auto ids   = every(0, 4, 1000);
+  const int levels = omp_get_max_active_levels();
+  omp_set_max_active_levels(1);
+  std::atomic<int64_t> wrong{0};
+#pragma omp parallel num_threads(2)
+  {
+    for (int trial = 0; trial < 5; trial++) {
+      std::vector<uint8_t> out(ids.size() * rb);
+      reader.read_records(ids.data(), ids.size(), out.data());
+      if (!same_records(out, ids, records, rb)) { wrong++; }
+    }
+  }
+  omp_set_max_active_levels(levels);
+  EXPECT_EQ(wrong.load(), 0);
+  if (std::thread::hardware_concurrency() > 1) {
+    EXPECT_GT(reader.stats().max_threads, 1u) << "the reader's threads read inside the region too";
+  }
+#endif
+}
+
+/**
+ * A read that fails (here past the end of a file that shrank) fails its gather once every other
+ * read of the gather is done, and the reader serves the gathers after it.
+ */
+TEST(IvfRabitqRowFile, AFailedReadFailsItsGatherAfterTheOtherReads)
+{
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_failure");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  file_record_reader reader(f.path, 8, rb, n, false, 4);
+  expect_read_records(reader, every(0, 4, 512), records, rb);  // the reader's threads start
+  // the file keeps its first half: the reads of the second half find its end
+  ASSERT_EQ(::truncate(f.path.c_str(), static_cast<off_t>(8 + (n / 2) * rb)), 0);
+  const auto across = every(0, 4, n / 4);
+  std::vector<uint8_t> out(across.size() * rb);
+  EXPECT_THROW(reader.read_records(across.data(), across.size(), out.data()), raft::logic_error);
+  expect_read_records(reader, every(1, 4, 400), records, rb);
+  EXPECT_THROW(reader.read_records(across.data(), across.size(), out.data()), raft::logic_error);
+  expect_read_records(reader, every(2, 4, 300), records, rb);
+}
+
+/**
+ * A small gather is not starved by large ones: the reader's threads read part of it while large
+ * gathers run. One host thread reads large gathers (8,192 reads of 8 KiB) back to back through a
+ * reader of 8 threads; another reads one small gather (32 extents of 1 MiB) alternately through
+ * that reader and through a reader of one thread, at least 20 times each, and the median through
+ * the first must be under 0.9 of the median through the second. Without the reader's threads both
+ * are one caller thread reading the same extents under the same load, so only the reader's threads
+ * reading some of the small gather make it faster; a reader that served it only between large
+ * gathers fails. Both medians come from the same window, so leftovers of other tests (page cache,
+ * clocks, load) move them alike. Skipped below 16 hardware threads, where nine busy threads leave
+ * the bound to other load and memory bandwidth.
+ */
+TEST(IvfRabitqRowFile, ASmallGatherIsNotStarvedByLargeOnes)
+{
+  if (std::thread::hardware_concurrency() < 16) {
+    GTEST_SKIP()
+      << "fewer than 16 hardware threads: nine busy threads leave the bound to other load "
+         "and memory bandwidth";
+  }
+  const int64_t n    = 32768;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_fairness");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  file_record_reader reader(f.path, 8, rb, n, false, 8);
+  file_record_reader alone(f.path, 8, rb, n, false, 1);
+  const auto large = every(2, 4, n / 4);
+  std::vector<int64_t> small;  // 32 runs of 256 records, 1,024 records apart
+  for (int64_t r = 0; r < 32; r++) {
+    for (int64_t i = 0; i < 256; i++) {
+      small.push_back(r * 1024 + i);
+    }
+  }
+  using clock = std::chrono::steady_clock;
+  std::vector<uint8_t> out_large(large.size() * rb), out_small(small.size() * rb);
+  auto timed =
+    [&](const file_record_reader& rd, const std::vector<int64_t>& ids, std::vector<uint8_t>& out) {
+      const auto t0 = clock::now();
+      rd.read_records(ids.data(), ids.size(), out.data());
+      return std::chrono::duration<double>(clock::now() - t0).count();
+    };
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  timed(reader, large, out_large);  // the threads start, the pages are cached
+  timed(alone, small, out_small);
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> large_done{0}, large_wrong{0};
+  // the large gathers back to back, read into one staging buffer (no copy out between them) and
+  // checked on the first, every 16th and the last: a large gather is in flight almost all the
+  // time the small ones are timed. The plan and its staging (aligned, of the plan's size) are made
+  // before the timing starts.
+  const auto plan = reader.make_plan(large.data(), large.size());
+  std::unique_ptr<char, decltype(&std::free)> staging(
+    static_cast<char*>(std::aligned_alloc(file_record_reader::kAlignment, plan.staging_bytes)),
+    &std::free);
+  ASSERT_TRUE(staging != nullptr) << "out of host memory for the large gathers' staging";
+  std::thread big([&] {
+    auto check = [&] {
+      for (size_t i = 0; i < large.size(); i++) {
+        if (std::memcmp(
+              staging.get() + plan.record_offsets[i], records.data() + large[i] * rb, rb) != 0) {
+          large_wrong++;
+          return;
+        }
+      }
+    };
+    while (!stop.load()) {
+      reader.read(plan, staging.get());
+      if (large_done.load() % 16 == 0) { check(); }
+      large_done++;
+    }
+    check();
+  });
+  // the small gather through both readers in turn, beside the large gathers; which goes first
+  // alternates, so that neither always follows the other
+  std::vector<double> beside, alone_beside;
+  int64_t small_wrong = 0;
+  for (int64_t i = 0; beside.size() < 20 || large_done.load() < 20; i++) {
+    for (int64_t k = 0; k < 2; k++) {
+      const bool pooled            = (i + k) % 2 == 0;
+      const file_record_reader& rd = pooled ? reader : alone;
+      (pooled ? beside : alone_beside).push_back(timed(rd, small, out_small));
+      if (!same_records(out_small, small, records, rb)) { small_wrong++; }
+    }
+  }
+  stop = true;
+  big.join();
+  EXPECT_EQ(large_wrong.load(), 0);
+  EXPECT_EQ(small_wrong, 0);
+  const double small_s = median(beside);
+  const double alone_s = median(alone_beside);
+  const double ratio   = small_s / alone_s;
+  EXPECT_LT(small_s, alone_s * 0.9)
+    << "a small gather beside large ones: " << small_s
+    << " s; through one thread beside them: " << alone_s << " s; ratio " << ratio << " (bound 0.9)";
+}
+
+/**
+ * Buffered reads open one descriptor per team thread (with O_NOATIME on an owned file) on the first
+ * read and none after, a team of one and O_DIRECT reads use the reader's own, and all close with
+ * the reader.
+ */
 TEST(IvfRabitqRowFile, BufferedReadsOpenADescriptorPerThread)
 {
   const int64_t n    = 4096;

@@ -246,6 +246,7 @@ ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_RANGE_TEST
   PATH neighbors/ann_ivf_rabitq_bitplane/test_range.cu
        neighbors/ann_ivf_rabitq_bitplane/test_row_file.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_exact_regroup.cu
        neighbors/ann_ivf_rabitq_bitplane/test_range_properties.cu
        neighbors/ann_ivf_rabitq_bitplane/test_best_properties.cu
   GPUS 1

@@ -45,6 +45,10 @@ name: cuvs_ivf_rabitq_bitplane
 # explicit kernel) is valid with every kernel; the search constraint keeps the
 # valid pairs, so `range` sweeps `auto` and `mma` with the size chosen, 16 or 32
 # queries per group (mma is faster at large radii).
+# `exact_regroup: true` regroups the exact level's pairs by row (the same
+# answer); it applies with rows in device memory, no `max_k`, select `any`,
+# batches of at least 64 queries and no `cuda_graph`, so the search
+# constraint keeps `true` only there (elsewhere it is the `false` search).
 constraints:
   search: cuvs_bench.config.algos.constraints.cuvs_ivf_rabitq_bitplane_search
 groups:
@@ -65,6 +69,7 @@ groups:
       cuda_graph: [false, true]
       kernel: [auto, mma]
       scan_group_size: [0, 16, 32]
+      exact_regroup: [false, true]
   # Level 0 in GPU memory, refine levels in pinned host memory, rows read from
   # the base file in place (an index larger than GPU memory). Lloyd lists (the
   # reference configuration for wiki_all 88M) and balanced lists. Rows read

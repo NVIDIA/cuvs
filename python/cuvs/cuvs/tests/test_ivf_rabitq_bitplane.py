@@ -247,7 +247,7 @@ def test_params():
     assert not s.exact and s.kernel == "auto"
     assert (s.band_capacity, s.max_batch, s.capacity_hint) == (0, 0, 0)
     assert s.scan_group_size == 0
-    assert s.max_k == 0 and not s.exact_totals
+    assert s.max_k == 0 and not s.exact_totals and not s.exact_regroup
     s = ivf_rabitq.RangeSearchParams(
         failure_probability=1e-3,
         exact=True,
@@ -258,11 +258,12 @@ def test_params():
         scan_group_size=2,
         max_k=9,
         exact_totals=True,
+        exact_regroup=True,
     )
     assert (s.failure_probability, s.exact, s.kernel) == (1e-3, True, "dp4a")
     assert (s.band_capacity, s.max_batch, s.capacity_hint) == (64, 7, 10)
     assert s.scan_group_size == 2
-    assert s.max_k == 9 and s.exact_totals
+    assert s.max_k == 9 and s.exact_totals and s.exact_regroup
     with pytest.raises(ValueError):
         ivf_rabitq.RangeSearchParams(kernel="tensor")
 
@@ -714,8 +715,38 @@ def test_memory_estimate():
     )
     s = est["search"]
     assert 0 < s["batch"] <= 1024 and s["group"] > 0
+    # no regroup without exact_regroup (the default)
+    assert s["regroup_bytes"] == 0
+    # the owning form's outputs, outside total_bytes: at least the first
+    # search's 65536 slots of 12 bytes and 25 bytes per query; an explicit
+    # capacity_hint sets those slots
+    assert s["owning_bytes"] >= 12 * 1024 * 2**16 + 25 * 1024
+    hinted = ivf_rabitq.memory_estimate(
+        p,
+        n,
+        dim,
+        search_params=ivf_rabitq.RangeSearchParams(capacity_hint=10**6),
+        n_queries=1024,
+    )["search"]
+    assert s["owning_bytes"] - hinted["owning_bytes"] == 12 * (
+        1024 * 2**16 - 10**6
+    )
+    est = ivf_rabitq.memory_estimate(
+        p,
+        n,
+        dim,
+        search_params=ivf_rabitq.RangeSearchParams(exact_regroup=True),
+        n_queries=1024,
+    )
+    s = est["search"]
+    # refine levels: the regroup adds only its bucket counters
+    buckets = n // 512 + 1
+    assert s["regroup_bytes"] == 2 * ((8 * buckets + 255) // 256 * 256)
     assert s["total_bytes"] == (
-        s["band_bytes"] + s["plan_bytes"] + s["query_bytes"]
+        s["band_bytes"]
+        + s["plan_bytes"]
+        + s["query_bytes"]
+        + s["regroup_bytes"]
     )
     small = ivf_rabitq.memory_estimate(
         p,

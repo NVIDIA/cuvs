@@ -93,6 +93,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         int64_t max_k
         cuvsRangeSelect select
         bool exact_totals
+        bool exact_regroup
 
     ctypedef cuvsIvfRabitqBitplaneRangeSearchParams* \
         cuvsIvfRabitqBitplaneRangeSearchParams_t
@@ -272,7 +273,9 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         uint64_t band_bytes
         uint64_t plan_bytes
         uint64_t query_bytes
+        uint64_t regroup_bytes
         uint64_t total_bytes
+        uint64_t owning_bytes
 
     ctypedef struct cuvsIvfRabitqBitplaneMemory:
         uint32_t n_levels

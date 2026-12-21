@@ -285,6 +285,39 @@ def test_bitplane_scan_kernel_pairs():
     assert not valid({"kernel": "auto", "scan_group_size": 16}, {}, 10, 1)
 
 
+def test_bitplane_exact_regroup_grid():
+    """`exact_regroup: true` is kept only where the regroup applies."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+
+    search = _bitplane_groups()["range"]["search"]
+    assert search["exact_regroup"] == [False, True]
+    # `true` is kept only where the regroup applies: no CUDA graph and
+    # batches of at least 64 queries; `false` everywhere.
+    for batch in (1, 64):
+        kept = [
+            c for c in expand_param_grid(search) if valid(c, {}, 10, batch)
+        ]
+        on = [c for c in kept if c["exact_regroup"]]
+        off = [c for c in kept if not c["exact_regroup"]]
+        assert off and not [c for c in on if c["cuda_graph"]]
+        assert len(on) == (0 if batch == 1 else len(off) // 2)
+    assert valid({"exact_regroup": True}, {}, 10, 64)
+    assert valid({"exact_regroup": True, "max_batch": 128}, {}, 10, 1000)
+    for other in (
+        {"rows": "host"},
+        {"rows": "file", "cache": "cold"},
+        {"max_k": 10},
+        {"cuda_graph": True},
+        {"max_batch": 16},
+    ):
+        assert not valid({"exact_regroup": True, **other}, {}, 10, 64), other
+        assert valid({"exact_regroup": False, **other}, {}, 10, 64), other
+    assert not valid({"exact_regroup": True}, {}, 10, 63)
+
+
 def test_bitplane_file_row_protocol():
     """File-reading groups state a cache protocol; `direct` has no warm."""
     from cuvs_bench.backends._utils import expand_param_grid

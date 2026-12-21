@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
 
@@ -150,6 +151,72 @@ inline auto plan_scan_kernel(scan_kernel kernel,
   return c;
 }
 
+/**
+ * The per-pair epilogue of a level-0 scan instance (see scan_epilogue_one): `general` takes every
+ * search; `any` and `exact` drop the branches of the searches the dispatch table of
+ * plan_mma_epilogue sends them, and write two outputs instead of three.
+ */
+enum class scan_epilogue : uint8_t {
+  general = 0,  ///< filter, fp32 or fp16 factors, the exact level with or without refine_accepted
+  any     = 1,  ///< accepted pairs to the sink, undecided ones to the next level
+  exact   = 2,  ///< accepted pairs to the exact level, undecided ones to the next level
+};
+
+/**
+ * The padded dimensions of the tensor-core scan instances with a compile-time dimension (see
+ * plan_mma_epilogue): deep and BigANN (96 and 128 dimensions), Text2Image (200) and wiki (768).
+ */
+using mma_scan_padded_dims = std::integer_sequence<uint32_t, 128, 256, 768>;
+
+template <uint32_t... D>
+constexpr auto in_padded_dims(std::integer_sequence<uint32_t, D...>, uint32_t padded_dim) -> bool
+{
+  return ((padded_dim == D) || ...);
+}
+
+/** What the instance of a tensor-core scan launch depends on (see plan_mma_epilogue). */
+struct mma_scan_search {
+  uint32_t level0_bits = 2;
+  uint32_t group       = 16;  ///< queries per group: 16, 32 or 64
+  uint32_t padded_dim  = 128;
+  bool fp32_factors    = true;   ///< level-0 factors stored as fp32 (factor_dtype::float32)
+  bool filtered        = false;  ///< a sample filter
+  bool exact           = false;  ///< the exact level (also every range_select::best search)
+  bool refine_accepted = false;  ///< scan_args::refine_accepted (best, capped, with refine levels)
+};
+
+/**
+ * The epilogue, and so the instance, of a tensor-core scan launch (host-only; checked per launch,
+ * the kernels do not branch on it). Dispatch table:
+ *
+ *   level-0 bits | group  | padded dim    | factors | filter | exact | refine_accepted | epilogue
+ *   -------------+--------+---------------+---------+--------+-------+-----------------+---------
+ *   2            | 16, 32 | 128, 256, 768 | fp32    | none   | no    | no              | any
+ *   2            | 16, 32 | 128, 256, 768 | fp32    | none   | yes   | no              | exact
+ *   every other search                                                                | general
+ *
+ * `any` and `exact` instances have the padded dimension at compile time and keep one chunk of
+ * codes in flight; the `general` ones read the dimension at run time and keep two. The cap and the
+ * bound (scan_args::accept.refusing()) change no row of the table: `any` is compiled for both, and
+ * `exact` writes nothing to the sink. Every instance makes the same decisions (the same integer dot
+ * products and the same epilogue arithmetic), so the answers do not depend on the table.
+ *
+ * Measured basis (sm_120, kernel times under Nsight Compute, identical outputs): the `any` kernel
+ * ran at 1.08x the general one's speed on wiki_all-10M (D = 768, 32-query groups, r1k) and at
+ * 1.11-1.15x on deep-10M (D = 128, 16- and 32-query groups, r1k and r10k); the `exact` one at 1.15x
+ * and 1.20-1.22x (r1k). 2-bit level 0 and groups of 16 and 32 (the automatic choices) are the
+ * measured cases; 64-query groups (explicit only) and 1- or 4-bit level 0 take the general
+ * instances.
+ */
+constexpr auto plan_mma_epilogue(const mma_scan_search& s) -> scan_epilogue
+{
+  const bool specialized = s.level0_bits == 2 && (s.group == 16 || s.group == 32) &&
+                           in_padded_dims(mma_scan_padded_dims{}, s.padded_dim) && s.fp32_factors &&
+                           !s.filtered && !s.refine_accepted;
+  if (!specialized) { return scan_epilogue::general; }
+  return s.exact ? scan_epilogue::exact : scan_epilogue::any;
+}
+
 /** Rows of one list per scan work unit (16 per warp). */
 constexpr uint32_t kScanWarps       = 8;
 constexpr uint32_t kRowsPerScanUnit = 16 * kScanWarps;
@@ -181,6 +248,51 @@ constexpr int64_t kMaxBandCapacity = int64_t{1} << 30;
 constexpr int64_t kBandBudget = int64_t{1} << 30;
 /** Bytes per query and unit of band capacity: three buffers of 8-byte keys. */
 constexpr int64_t kBandBytesPerPair = 24;
+
+/**
+ * The regroup of the exact level's pairs by row (range_search_params::exact_regroup, rows in device
+ * memory, see exact_regroup_kernel in search.cuh): buckets of 2^kRegroupShift consecutive positions
+ * (the rows of about one list), only for batches of at least kRegroupMinQueries queries (fewer
+ * share few rows), and only when the batch's exact level reads at least kRegroupMinBytes of rows
+ * (pairs times row bytes; decided on the device, see regroup_taken): below it the regroup costs
+ * more than the rows it saves. 512 MiB: in a sweep with the regroup on and off (two public
+ * datasets, 96 and 768 fp16 dimensions, radii of about 10 to 10,000 neighbors, batches of 64 to
+ * 1,024 queries), within 0.2% of each dataset's best threshold over all its batches.
+ */
+constexpr uint32_t kRegroupShift     = 9;
+constexpr int64_t kRegroupMinQueries = 64;
+constexpr uint64_t kRegroupMinBytes  = uint64_t{512} << 20;
+
+/**
+ * The regroup's workspace in one allocation (byte offsets, 256-byte aligned): the regrouped pairs
+ * (8 bytes per slot of the exact level's buffer, `own_pairs`: the index has no refine levels, else
+ * they take a refine buffer the levels have consumed) and two 64-bit counters per bucket.
+ */
+struct regroup_layout {
+  int64_t n_buckets = 0;
+  uint64_t pairs    = 0;  ///< offset of the pairs (when owned)
+  uint64_t counts   = 0;  ///< offset of the per-bucket counts
+  uint64_t starts   = 0;  ///< offset of the per-bucket starts (then cursors)
+  uint64_t bytes    = 0;
+};
+
+inline auto make_regroup_layout(int64_t n_rows,
+                                uint32_t per_query,
+                                int64_t n_queries,
+                                bool own_pairs) -> regroup_layout
+{
+  auto up = [](uint64_t x) { return (x + 255) / 256 * 256; };
+  regroup_layout l;
+  l.n_buckets = (std::max<int64_t>(n_rows, 0) >> kRegroupShift) + 1;
+  const uint64_t pairs =
+    own_pairs ? up(8 * uint64_t{per_query} * static_cast<uint64_t>(n_queries)) : 0;
+  const uint64_t counts = up(8 * static_cast<uint64_t>(l.n_buckets));
+  l.pairs               = 0;
+  l.counts              = pairs;
+  l.starts              = pairs + counts;
+  l.bytes               = pairs + 2 * counts;
+  return l;
+}
 
 /**
  * Workspace the band buffers of one batch may take: a quarter of `free_workspace`, and at least

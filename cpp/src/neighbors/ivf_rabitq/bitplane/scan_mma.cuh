@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "scan_planner.hpp"
 #include "search_kernels.cuh"
 
 #include <raft/core/detail/macros.hpp>
@@ -57,6 +58,21 @@ __device__ __forceinline__ auto a_fragment(const uint32_t* block_words, int p) -
   return unpack_level0<NB>(block_words[p * NB / 8], p % (8 / NB));
 }
 
+/** Threads per block of the level-0 scans (kScanWarps warps). */
+constexpr int kScanThreads = 256;
+
+/**
+ * Blocks per SM of the tensor-core scan's launch bounds (they set its register budget): 3 for
+ * 16-query groups and for the specialized 32-query instances at D = 128, 2 for the others. At 3
+ * blocks per SM (80 registers, sm_120) the specialized 32-query kernels ran 1.10x (`exact`) and
+ * 1.11x (`any`) faster at deep-10M r1k (D = 128), and 2-5% slower at wiki_all-10M (D = 768).
+ */
+constexpr auto mma_scan_min_blocks(int nt, uint32_t pd, scan_epilogue e) -> int
+{
+  if (nt == 4 && pd == 128 && e != scan_epilogue::general) { return 3; }
+  return nt >= 4 ? 2 : 3;
+}
+
 /**
  * Level-0 scan for query groups of G = 8 NT (16, 32 or 64) on integer tensor cores: per warp, 16
  * rows of a unit against the group; per 64-dimension chunk, 2 NB words per row, the A fragments
@@ -65,32 +81,42 @@ __device__ __forceinline__ auto a_fragment(const uint32_t* block_words, int p) -
  * so the decisions equal the dp4a kernel's (same epilogue). The epilogue flushes one 8-query tile
  * at a time, so its pair arrays stay small (4 per lane). `Refusing`: a.accept.refusing() (see
  * warp_accept).
+ *
+ * `PD` (0: a.padded_dim at run time) and `E` select an instance of plan_mma_epilogue's dispatch
+ * table: PD = a.padded_dim and E = scan_epilogue::any or ::exact for the searches the table gives
+ * them (the launcher checks; the kernel does not), with fp32 factors, one chunk of codes in flight
+ * instead of two, and two outputs (`exact` writes nothing to the sink).
  */
-/** Threads per block of the level-0 scans (kScanWarps warps). */
-constexpr int kScanThreads = 256;
-
-template <int NT, int NB, bool Refusing>
-RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(scan_args a)
+template <int NT, int NB, bool Refusing, uint32_t PD = 0, scan_epilogue E = scan_epilogue::general>
+RAFT_KERNEL __launch_bounds__(kScanThreads, mma_scan_min_blocks(NT, PD, E))
+  scan_mma_kernel(scan_args a)
 {
   constexpr int G      = 8 * NT;
   constexpr int kWords = 2 * NB;
+  // the specialized instances read fp32 factors and keep one chunk of codes in flight: fewer
+  // registers (114-115 instead of 124 at D = 768 in 32-query groups, sm_120), within 1.5% at
+  // D = 128 and up to 3.5% faster at D = 768 than with two; the general ones keep two
+  constexpr bool kSpecialized = E != scan_epilogue::general;
+  constexpr int kAhead        = kSpecialized ? 1 : 2;
   extern __shared__ __align__(16) unsigned char qs_smem[];  // [G][padded_dim + 16] int8
   __shared__ int sq[G];
   __shared__ query_params sqp[G];
   __shared__ pair_terms spt[G];
   __shared__ float s_scales[4];
-  const int64_t u0  = first_unit(a);
-  const int64_t nu  = max(int64_t{0}, min(int64_t{a.n_units[a.unit_bucket]}, a.unit_capacity - u0));
-  const int warp    = threadIdx.x >> 5;
-  const int lane    = threadIdx.x & 31;
-  const int gid     = lane >> 2;
-  const int tig     = lane & 3;
-  const int qstride = static_cast<int>(a.padded_dim) + 16;
-  const int n_chunks     = static_cast<int>(a.padded_dim / kChunkDim);
+  const int64_t u0 = first_unit(a);
+  const int64_t nu = max(int64_t{0}, min(int64_t{a.n_units[a.unit_bucket]}, a.unit_capacity - u0));
+  const int warp   = threadIdx.x >> 5;
+  const int lane   = threadIdx.x & 31;
+  const int gid    = lane >> 2;
+  const int tig    = lane & 3;
+  // the padded dimension is PD > 0 ? PD : a.padded_dim at each use (a local copy changes the code
+  // generated for the general instances)
+  const int qstride      = static_cast<int>(PD > 0 ? PD : a.padded_dim) + 16;
+  const int n_chunks     = static_cast<int>((PD > 0 ? PD : a.padded_dim) / kChunkDim);
   const int64_t per      = (nu + gridDim.x - 1) / gridDim.x;
   const int64_t ubeg     = u0 + blockIdx.x * per;
   const int64_t uend     = min(u0 + nu, ubeg + per);
-  const int64_t rb       = int64_t{a.padded_dim} * NB / 8;
+  const int64_t rb       = int64_t{PD > 0 ? PD : a.padded_dim} * NB / 8;
   const uint32_t qs_lane = static_cast<uint32_t>(__cvta_generic_to_shared(qs_smem)) +
                            static_cast<uint32_t>((lane & 7) * qstride + (lane >> 3) * 16);
   int prev_l = -1, prev_g0 = -1, lend = 0, gq = 0;
@@ -119,18 +145,19 @@ RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(sca
       lend    = static_cast<int>(a.list_sizes[L]);
       gq      = min(G, a.list_query_offsets[L + 1] - g0);
       stage_group<G>(a, L, g0, gq, sq, sqp, spt);
-      if (threadIdx.x < 4 && a.factor_scales != nullptr) {
+      if (!kSpecialized && threadIdx.x < 4 && a.factor_scales != nullptr) {
         s_scales[threadIdx.x] = a.factor_scales[int64_t{L} * 4 + threadIdx.x];
       }
       __syncthreads();
-      for (int i = threadIdx.x; i < G * static_cast<int>(a.padded_dim / 16); i += blockDim.x) {
-        const int qi = i / static_cast<int>(a.padded_dim / 16);
-        const int v  = i % static_cast<int>(a.padded_dim / 16);
+      for (int i = threadIdx.x; i < G * static_cast<int>((PD > 0 ? PD : a.padded_dim) / 16);
+           i += blockDim.x) {
+        const int qi = i / static_cast<int>((PD > 0 ? PD : a.padded_dim) / 16);
+        const int v  = i % static_cast<int>((PD > 0 ? PD : a.padded_dim) / 16);
         const int q  = sq[qi];
         uint4 val    = make_uint4(0, 0, 0, 0);
         if (q >= 0) {
-          val =
-            *reinterpret_cast<const uint4*>(a.q8 + static_cast<int64_t>(q) * a.padded_dim + v * 16);
+          val = *reinterpret_cast<const uint4*>(
+            a.q8 + static_cast<int64_t>(q) * (PD > 0 ? PD : a.padded_dim) + v * 16);
         }
         *reinterpret_cast<uint4*>(qs_smem + qi * qstride + v * 16) = val;
       }
@@ -161,23 +188,36 @@ RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(sca
         w[2 * i + 1]  = v.y;
       }
     };
-    // the codes two chunks ahead: chunk kc in (ca, cb), kc + 1 in (pa, pb), kc + 2 loading
-    uint32_t ca[kWords], cb[kWords], pa1[kWords], pb1[kWords];
+    // the codes kAhead chunks ahead: chunk kc in (ca, cb), (two ahead) kc + 1 in (pa1, pb1), and
+    // kc + kAhead loading
+    uint32_t ca[kWords], cb[kWords];
+    [[maybe_unused]] uint32_t pa1[kWords], pb1[kWords];
     load_chunk(row_a, ok_a, 0, ca);
     load_chunk(row_b, ok_b, 0, cb);
-    load_chunk(row_a, ok_a && n_chunks > 1, 1, pa1);
-    load_chunk(row_b, ok_b && n_chunks > 1, 1, pb1);
-    // the rows' factors, loaded with the codes (they are needed only after the products)
+    if constexpr (kAhead == 2) {
+      load_chunk(row_a, ok_a && n_chunks > 1, 1, pa1);
+      load_chunk(row_b, ok_b && n_chunks > 1, 1, pb1);
+    }
+    // the rows' factors, loaded with the codes (they are needed only after the products); the
+    // specialized instances read fp32 factors (e_fr = e_fa = 0)
     float e_fra = 0.f, e_faa = 0.f, e_frb = 0.f, e_fab = 0.f;
-    const float4 fa =
-      ok_a ? load_factors0(a, pa, s_scales, e_fra, e_faa) : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 fb =
-      ok_b ? load_factors0(a, pb, s_scales, e_frb, e_fab) : make_float4(0.f, 0.f, 0.f, 0.f);
+    auto row_factors = [&](bool ok,
+                           int64_t pos,
+                           [[maybe_unused]] float& e_fr,
+                           [[maybe_unused]] float& e_fa) -> float4 {
+      if constexpr (kSpecialized) {
+        return ok ? a.factors[pos] : make_float4(0.f, 0.f, 0.f, 0.f);
+      } else {
+        return ok ? load_factors0(a, pos, s_scales, e_fr, e_fa) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    };
+    const float4 fa = row_factors(ok_a, pa, e_fra, e_faa);
+    const float4 fb = row_factors(ok_b, pb, e_frb, e_fab);
 #pragma unroll 1
     for (int kc = 0; kc < n_chunks; kc++) {
       uint32_t na[kWords], nb[kWords];
-      load_chunk(row_a, ok_a && kc + 2 < n_chunks, kc + 2, na);
-      load_chunk(row_b, ok_b && kc + 2 < n_chunks, kc + 2, nb);
+      load_chunk(row_a, ok_a && kc + kAhead < n_chunks, kc + kAhead, na);
+      load_chunk(row_b, ok_b && kc + kAhead < n_chunks, kc + kAhead, nb);
       // n-tiles of 8 queries holding a query of the group (gq is uniform over the block: a list
       // often has fewer than G of the batch's queries)
       uint32_t bq[NT][4];
@@ -206,10 +246,15 @@ RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(sca
       }
 #pragma unroll
       for (int i = 0; i < kWords; i++) {
-        ca[i]  = pa1[i];
-        cb[i]  = pb1[i];
-        pa1[i] = na[i];
-        pb1[i] = nb[i];
+        if constexpr (kAhead == 2) {
+          ca[i]  = pa1[i];
+          cb[i]  = pb1[i];
+          pa1[i] = na[i];
+          pb1[i] = nb[i];
+        } else {
+          ca[i] = na[i];
+          cb[i] = nb[i];
+        }
       }
     }
 #pragma unroll
@@ -225,26 +270,31 @@ RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(sca
         const bool ok = hi ? ok_b : ok_a;
         const int q   = (qi < gq) ? sq[qi] : -1;
         if (!ok || q < 0) { continue; }
-        scan_epilogue_one<4>(a,
-                             acc[j][e],
-                             hi ? fb : fa,
-                             hi ? e_frb : e_fra,
-                             hi ? e_fab : e_faa,
-                             sqp[qi],
-                             spt[qi],
-                             q,
-                             hi ? pb : pa,
-                             kin,
-                             din,
-                             nin,
-                             kun,
-                             nun,
-                             kch,
-                             nch);
+        scan_epilogue_one<4, E>(a,
+                                acc[j][e],
+                                hi ? fb : fa,
+                                hi ? e_frb : e_fra,
+                                hi ? e_fab : e_faa,
+                                sqp[qi],
+                                spt[qi],
+                                q,
+                                hi ? pb : pa,
+                                kin,
+                                din,
+                                nin,
+                                kun,
+                                nun,
+                                kch,
+                                nch);
       }
-      warp_accept<4, Refusing>(kin, din, nin, a.ids, a.accept);
+      // `exact` leaves kin empty and `any` kch (see scan_epilogue_one)
+      if constexpr (E != scan_epilogue::exact) {
+        warp_accept<4, Refusing>(kin, din, nin, a.ids, a.accept);
+      }
       warp_append<4>(kun, nun, static_cast<uint32_t>(L), a.undecided, a.accept);
-      warp_append<4>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
+      if constexpr (E != scan_epilogue::any) {
+        warp_append<4>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
+      }
     }
   }
 }

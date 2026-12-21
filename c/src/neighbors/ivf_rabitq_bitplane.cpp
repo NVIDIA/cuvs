@@ -139,6 +139,7 @@ auto convert_search_params(const cuvsIvfRabitqBitplaneRangeSearchParams& p)
   out.max_k               = p.max_k;
   out.select              = cuvs::neighbors::range_c::range_select(p.select);
   out.exact_totals        = p.exact_totals;
+  out.exact_regroup       = p.exact_regroup;
   return out;
 }
 
@@ -292,7 +293,8 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneRangeSearchParamsCreate(
       .scan_group_size     = d.scan_group_size,
       .max_k               = d.max_k,
       .select              = static_cast<cuvsRangeSelect>(d.select),
-      .exact_totals        = d.exact_totals};
+      .exact_totals        = d.exact_totals,
+      .exact_regroup       = d.exact_regroup};
   });
 }
 
@@ -811,12 +813,14 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneEstimateMemory(
     memory->row_bytes    = est.row_bytes;
     memory->has_search   = est.search.has_value();
     if (est.search.has_value()) {
-      memory->search.batch       = est.search->batch;
-      memory->search.group       = est.search->group;
-      memory->search.band_bytes  = est.search->band_bytes;
-      memory->search.plan_bytes  = est.search->plan_bytes;
-      memory->search.query_bytes = est.search->query_bytes;
-      memory->search.total_bytes = est.search->total_bytes;
+      memory->search.batch         = est.search->batch;
+      memory->search.group         = est.search->group;
+      memory->search.band_bytes    = est.search->band_bytes;
+      memory->search.plan_bytes    = est.search->plan_bytes;
+      memory->search.query_bytes   = est.search->query_bytes;
+      memory->search.regroup_bytes = est.search->regroup_bytes;
+      memory->search.total_bytes   = est.search->total_bytes;
+      memory->search.owning_bytes  = est.search->owning_bytes;
     }
   });
 }

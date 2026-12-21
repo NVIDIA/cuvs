@@ -126,15 +126,59 @@ namespace {
 
 static_assert(kScanThreads == 32 * kScanWarps, "scan block size");
 
-template <int NT, int NB, bool Refusing>
-void launch_mma(raft::resources const& res, const scan_args& args)
+template <int NT, int NB, bool Refusing, uint32_t PD, scan_epilogue E>
+void launch_mma_instance(raft::resources const& res, const scan_args& args)
 {
-  auto kernel       = scan_mma_kernel<NT, NB, Refusing>;
+  auto kernel       = scan_mma_kernel<NT, NB, Refusing, PD, E>;
   const size_t smem = mma_scan_smem(8 * NT, args.padded_dim);
   const int threads = 32 * kScanWarps;
   const int grid    = persistent_grid(reinterpret_cast<const void*>(kernel), threads, smem);
   kernel<<<grid, threads, smem, raft::resource::get_cuda_stream(res).get()>>>(args);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+/** The instance of epilogue E with the compile-time padded dimension args.padded_dim. */
+template <int NT, int NB, bool Refusing, scan_epilogue E, uint32_t D, uint32_t... More>
+void launch_mma_padded(raft::resources const& res,
+                       const scan_args& args,
+                       std::integer_sequence<uint32_t, D, More...>)
+{
+  if (args.padded_dim == D) { return launch_mma_instance<NT, NB, Refusing, D, E>(res, args); }
+  if constexpr (sizeof...(More) > 0) {
+    launch_mma_padded<NT, NB, Refusing, E>(res, args, std::integer_sequence<uint32_t, More...>{});
+  } else {
+    RAFT_FAIL("ivf_rabitq range_search: no scan instance of padded dimension %u", args.padded_dim);
+  }
+}
+
+/** The tensor-core scan instance of plan_mma_epilogue's dispatch table for this search. */
+template <int NT, int NB, bool Refusing>
+void launch_mma(raft::resources const& res, const scan_args& args)
+{
+  mma_scan_search s;
+  s.level0_bits     = NB;
+  s.group           = 8 * NT;
+  s.padded_dim      = args.padded_dim;
+  s.fp32_factors    = args.factors != nullptr;
+  s.filtered        = args.bitset.bits != nullptr;
+  s.exact           = args.exact;
+  s.refine_accepted = args.refine_accepted;
+  // only the table's (level-0 bits, group) pairs have specialized instances
+  if constexpr (NB == 2 && (NT == 2 || NT == 4)) {
+    switch (plan_mma_epilogue(s)) {
+      case scan_epilogue::any:
+        return launch_mma_padded<NT, NB, Refusing, scan_epilogue::any>(
+          res, args, mma_scan_padded_dims{});
+      case scan_epilogue::exact:  // writes nothing to the sink: one instance for both
+        return launch_mma_padded<NT, NB, false, scan_epilogue::exact>(
+          res, args, mma_scan_padded_dims{});
+      case scan_epilogue::general: break;
+    }
+  } else {
+    RAFT_EXPECTS(plan_mma_epilogue(s) == scan_epilogue::general,
+                 "ivf_rabitq range_search: no specialized scan instance of this group");
+  }
+  launch_mma_instance<NT, NB, Refusing, 0, scan_epilogue::general>(res, args);
 }
 
 template <int NB, bool Refusing>
@@ -283,7 +327,14 @@ auto bitplane_memory(int64_t n_rows,
   s.query_bytes =
     ub * (uint64_t{pd} * 9 + 64) +
     (params.metric == cuvs::distance::DistanceType::CosineExpanded ? ub * dim * 4 : 0);
-  s.total_bytes = s.band_bytes + s.plan_bytes + s.query_bytes;
+  // the exact level's regroup (rows in device memory and no graph capture assumed): the pairs
+  // (when the index has no refine levels) and the bucket counters
+  const bool regroup = search.exact_regroup &&
+                       search.select == cuvs::neighbors::range_select::any && search.max_k == 0 &&
+                       b >= bp::kRegroupMinQueries;
+  const bool own_pairs = est.levels.size() <= 1;  // no refine levels
+  s.regroup_bytes      = regroup ? bp::make_regroup_layout(n_rows, pq, b, own_pairs).bytes : 0;
+  s.total_bytes        = s.band_bytes + s.plan_bytes + s.query_bytes + s.regroup_bytes;
   // the owning form's outputs (see search_workspace::owning_bytes): the slots and per-query arrays
   // of its first search, which hold its rows while the queries that lost candidates are searched
   // again, and those of one later search, with the query, radius and margin it gathers

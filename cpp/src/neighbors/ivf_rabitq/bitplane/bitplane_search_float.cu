@@ -17,6 +17,27 @@ auto last_deferred_stats() -> deferred_stats&
   return stats;
 }
 
+auto exact_regroup_control() -> regroup_control&
+{
+  thread_local regroup_control control;
+  return control;
+}
+
+auto regroup_exact_pairs(raft::resources const& res,
+                         const key_source& in,
+                         int64_t n_buckets,
+                         unsigned long long* counts,
+                         unsigned long long* starts,
+                         uint64_t* pairs) -> bool
+{
+  exact_args<float> a{};
+  a.in                = in;
+  a.flat_pairs        = pairs;
+  a.regroup_min_bytes = 0;
+  return launch_exact_regroup(
+    res, a, regroup_args{n_buckets, counts, starts, pairs, regroup_grid(in)}, false);
+}
+
 auto trace_range_search(raft::resources const& res,
                         const range_search_params& params,
                         const bitplane_index<float, int64_t>& index,

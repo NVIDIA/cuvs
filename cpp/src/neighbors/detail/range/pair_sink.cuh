@@ -395,8 +395,25 @@ struct pair_sink {
 };
 
 /**
+ * Sink capacities from which the finalization sorts the rows with the radix sort, when the free
+ * workspace also holds its second buffer (see finalize_range_output); smaller sinks take the
+ * per-row buckets, whose fewer kernels cost less than the sort's passes save on few pairs.
+ */
+constexpr int64_t kRadixMinPairs = int64_t{1} << 17;
+
+/**
+ * The fewest queries of a call (with a nonzero `radix_min_pairs`, as the call sites pass) whose
+ * rows the finalization sorts with the radix sort; on fewer rows the sort's extra kernels can cost
+ * more than they save. A call can hold fewer queries than the search's batch (the owning form's
+ * later chunks and re-runs).
+ */
+constexpr int64_t kRadixMinQueries = 64;
+
+/**
  * Workspace bytes per sink slot during a call: the sink (16 B) and the finalization's per-bucket
- * state (about 0.3 B: one bucket per ~64-128 pairs), with a margin.
+ * state (about 0.3 B: one bucket per ~64-128 pairs), with a margin. The radix sort's second buffer
+ * is not counted: the finalization takes it only from the workspace left (see
+ * finalize_range_output).
  */
 constexpr uint64_t kStagingBytesPerPair = 20;
 
@@ -573,10 +590,32 @@ inline auto make_pair_sink(raft::resources const& res,
  * @param[inout] best_bounds optional (null: none), [n_queries]
  * @param[in] one_query_path false: a call of one query takes the general kernels too, whatever its
  *            pairs (for tests; the output is the same, bit for bit)
+ * @param[in] id_bits the dataset indices the caller expects: in [0, 2^id_bits) (1 to 32; e.g.
+ *            radix_id_bits of the index's size). Only a speed hint: see below.
+ * @param[in] radix_min_pairs the sink capacity from which the rows are sorted with the radix sort;
+ *            a nonzero value also needs a call of at least kRadixMinQueries queries (for tests: 0
+ *            always, whatever the batch, a larger value than the capacity never; the output is the
+ *            same, bit for bit)
+ * @param[out] path optional (null: none), [2] on the device (for tests): first 0 if the call
+ *            took the per-row buckets (or the one-query CTA), 1 the radix sort, 2 the buckets after
+ *            the radix path found an index outside [0, 2^id_bits); then, with the radix sort, the
+ *            mask of its passes that ran (bit p: the pass of the key's digit p, 8 bits each)
  *
  * A call of one query whose sink holds at most a CTA tile of pairs is finalized by one CTA (the
  * same rules, sorts, order and writers as the general kernels, which return at once, or are not
  * launched when the sink cannot hold more pairs).
+ *
+ * Without `best`, a call of more than one query (with a nonzero `radix_min_pairs`, at least
+ * kRadixMinQueries) whose key `query << id_bits | dataset index` fits 32 bits, with a sink of at
+ * least `radix_min_pairs` (and fewer than 2^32) slots, is finalized by a stable LSD radix sort of
+ * the kept pairs on the device instead of the per-row buckets: by that key, then the copies of one
+ * index in a row by distance. The host decides from the arguments only (a call of one query, a
+ * smaller batch, or a wider key is faster with the buckets); the passes read the kept count on the
+ * device, and a pass whose digit is the same in every key is skipped. The sort's second buffer
+ * takes 8 more bytes per sink slot, from the free workspace left after the staging (which it does
+ * not change); without it, or when a kept index is outside [0, 2^id_bits) (decided on the device
+ * before the sort moves any pair), the call takes the per-row buckets. Both give the same output,
+ * bit for bit.
  *
  * Exported from libcuvs only for its unit tests (NEIGHBORS_ANN_IVF_FLAT_RANGE_TEST); not public
  * API.
@@ -591,6 +630,23 @@ CUVS_EXPORT void finalize_range_output(
   std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>> status,
   int64_t* total_neighbors        = nullptr,
   unsigned long long* best_bounds = nullptr,
-  bool one_query_path             = true);
+  bool one_query_path             = true,
+  int id_bits                     = 32,
+  int64_t radix_min_pairs         = kRadixMinPairs,
+  unsigned int* path              = nullptr);
+
+/**
+ * The id_bits hint of finalize_range_output for an index of `n_rows` rows whose dataset indices
+ * are their positions in the build (0 to n_rows - 1): the bits of n_rows - 1 (at least 1, at most
+ * 32).
+ */
+inline auto radix_id_bits(int64_t n_rows) -> int
+{
+  int bits = 1;
+  while (bits < 32 && (int64_t{1} << bits) < n_rows) {
+    bits++;
+  }
+  return bits;
+}
 
 }  // namespace cuvs::neighbors::detail::range

@@ -1758,8 +1758,10 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   EXPECT_EQ(sp->scan_group_size, ds.scan_group_size);
   EXPECT_EQ(sp->max_k, ds.max_k);
   EXPECT_EQ(sp->exact_totals, ds.exact_totals);
+  EXPECT_EQ(sp->exact_regroup, ds.exact_regroup);
   EXPECT_EQ(sp->max_k, 0);
   EXPECT_FALSE(sp->exact_totals);
+  EXPECT_FALSE(sp->exact_regroup);
 
   // 10^6 fp16 rows of D = 96 (padded 128): 2-bit levels, fp16 level-0 factors, levels 1-2 (in
   // 64-byte aligned records) and the id map in host memory
@@ -1801,7 +1803,28 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
   EXPECT_GT(m.search.band_bytes, 0u);
   EXPECT_GT(m.search.plan_bytes, 0u);
   EXPECT_GT(m.search.query_bytes, 0u);
+  EXPECT_EQ(m.search.regroup_bytes, 0u);  // no regroup without exact_regroup (the default)
   EXPECT_EQ(m.search.total_bytes, m.search.band_bytes + m.search.plan_bytes + m.search.query_bytes);
+  {  // the owning form's outputs (outside total_bytes) are the C++ estimate's
+    bp::bitplane_index_params cpp;
+    cpp.n_lists        = 1024;
+    cpp.level0_factors = bp::factor_dtype::float16;
+    cpp.device_levels  = 1;
+    cpp.id_map         = bp::memory_placement::host;
+    const auto want    = bp::bitplane_memory(n, dim, cpp, ds, 1024, sizeof(half));
+    ASSERT_TRUE(want.search.has_value());
+    EXPECT_GT(m.search.owning_bytes, 0u);
+    EXPECT_EQ(m.search.owning_bytes, want.search->owning_bytes);
+  }
+  sp->exact_regroup = true;
+  ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 1024, &m),
+            CUVS_SUCCESS)
+    << last_error();
+  // refine levels: the regroup's pairs take a consumed buffer, only the bucket counters are added
+  EXPECT_EQ(m.search.regroup_bytes, 2 * ((8 * uint64_t(n / 512 + 1) + 255) / 256 * 256));
+  EXPECT_EQ(
+    m.search.total_bytes,
+    m.search.band_bytes + m.search.plan_bytes + m.search.query_bytes + m.search.regroup_bytes);
   sp->max_batch        = 128;
   const auto big_batch = m.search.total_bytes;
   ASSERT_EQ(cuvsIvfRabitqBitplaneEstimateMemory(p, n, dim, sizeof(half), sp, 1024, &m),

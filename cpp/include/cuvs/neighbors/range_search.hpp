@@ -51,7 +51,8 @@ namespace neighbors {
  *   the answer without writing it (size, then fill).
  * - **Status (optional).** One `range_status` per query tells which rows were written. A call
  *   stages the pairs it finds in a workspace budget (about 20 bytes per pair, at most half the
- *   free workspace); rows that do not fit in it are reported as `overflow` too. When the capacity
+ *   free workspace); rows that do not fit in it are reported as `overflow` too. When the workspace
+ *   allows, sorting the pairs into rows takes 8 more bytes per staged pair. When the capacity
  *   or the budget is exceeded, which of the rows that would fit are written may vary between runs.
  *   The budget is also at most the capacity, counted from slot 0: the first free slot is on the
  *   device, so a count-only call or an append near the end of a large output still reserves

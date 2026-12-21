@@ -364,7 +364,7 @@ which never allocates them.
 | --- | --- | --- |
 | `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
 | `io_mode` | `str, default = "buffered"` | How the levels are read: "pinned" reads them into pinned host memory the index owns when the file is attached; "buffered" (through the page cache) and "direct" (O_DIRECT, where the file system supports it) keep them on the file, and a search reads the records of each refine level's undecided pairs from it. Every mode gives the same answers. With "buffered", every reader thread reads through a descriptor of its own on the file, as a RowFile's do. |
-| `io_threads` | `int, default = 0` | The most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the records of one refine level of a search; 0 picks four times the hardware threads, between 16 and 64. |
+| `io_threads` | `int, default = 0` | The most threads (each with one read in flight) that read the records of one refine level of a search: the searching thread and io_threads - 1 threads of the file's reader, kept with the file and shared by concurrent searches; 0 picks four times the hardware threads, between 16 and 64. |
 
 **Constructor**
 
@@ -403,11 +403,12 @@ Every parameter left as None keeps the library default.
 | `max_k` | `int, default = 0` | At most ``max_k`` pairs per query (0: no cap). A query with more pairs gets a row of any ``max_k`` of them (not the nearest, and not necessarily the same ones from one call to the next), sorted by index; rows of at most ``max_k`` pairs are the uncapped answer. |
 | `select` | `str, default = "any"` | Which pairs a capped row holds: "any" ``max_k`` of them, or the ``max_k`` "best": the smallest distances (the largest similarities for "inner_product"), ties broken by the smaller index, sorted from the best (every row is then sorted that way, also without a cap). The best are ranked by exact distances: with "best" the returned pairs are compared with their rows, as with ``exact``; under a cap, the pairs that cannot rank among a query's best by their code-level bounds take no row read. ``exact`` does not cover this pruning: a pruned pair is never compared with its row, and a failed bound can change which pairs rank among the best (the probability of a wrong best row grows with the pairs a query holds before the exact level, not with ``max_k``). A query whose pruning dropped one of its best pairs is searched again without pruning. Every row is ranked by exact distances only without a cap, or with an index of one code level. |
 | `exact_totals` | `bool, default = False` | With ``max_k`` and select "any": decide every candidate of a query, so that its count in the ``total_neighbors`` output of range_search is exact. When False, a query that holds ``max_k`` decided pairs after a code level stops there (no further reads for it); its row is still ``max_k`` pairs within the radius, and its count is a lower bound of at least ``max_k``. With select "best" and a cap: True prunes only accepted pairs that cannot rank among the best (exact counts); False also prunes undecided ones, and a query that loses one has a lower-bound count and is truncated. |
+| `exact_regroup` | `bool, default = False` | Regroup the exact level's pairs by row, so that the pairs of one row are decided close together. When False, a search takes the plain exact level (no regroup launch and no regroup workspace; the estimate's ``regroup_bytes`` is 0). It applies with rows in device memory, select "any", no ``max_k`` and batches of at least 64 queries, as one cooperative kernel launch per batch. Enable it when one search at a time runs on the device: it pays at large radii (1.045-1.18x faster at about 10,000 neighbors per query with batches of 128 and 1,024 queries; not measured with batches of 64); when several searches share the device, it may cost about 1-2% at small radii (within the noise of that measurement). The answer is the same either way. |
 
 **Constructor**
 
 ```python
-def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, max_batch=None, capacity_hint=None, kernel=None, scan_group_size=None, max_k=None, select=None, exact_totals=None)
+def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, max_batch=None, capacity_hint=None, kernel=None, scan_group_size=None, max_k=None, select=None, exact_totals=None, exact_regroup=None)
 ```
 
 **Members**
@@ -425,6 +426,7 @@ def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, 
 | `max_k` | property |
 | `select` | property |
 | `exact_totals` | property |
+| `exact_regroup` | property |
 
 ### get_handle
 
@@ -492,6 +494,12 @@ def select(self)
 def exact_totals(self)
 ```
 
+### exact_regroup
+
+```python
+def exact_regroup(self)
+```
+
 ## RowFile
 
 ```python
@@ -520,7 +528,7 @@ offsets, dtypes and row permutations, and every file in the wrong order.
 | `offset` | `int, default = 0` | Byte offset of the first row (a multiple of the element size). |
 | `io_mode` | `str, default = "buffered"` | How a search gets the rows: "buffered" reads the rows it needs through the page cache, "direct" bypasses the page cache (O_DIRECT, where the file system supports it), and "pinned" reads the whole range into pinned host memory the index owns when the file is attached (and then reads nothing from the file). Every mode gives the same answers; they trade RAM for latency and its predictability. "pinned" holds every row in pinned RAM, so a search takes as long cold as warm. "buffered" holds what the page cache keeps (reclaimable, shared with other processes): rows that later queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy. "direct" holds nothing: every row comes from the drive, cold or warm. With "buffered", every reader thread reads through a descriptor of its own on the same file (opened together on the reader's first buffered read, through ``/proc/self/fd``, or by path with an inode check where ``/proc`` is not mounted, with ``O_NOATIME`` where permitted), so that the threads do not contend on one open file: the file is open up to ``io_threads`` more times while it is attached (fewer near the process's limit of open descriptors or where a reopen fails, the other threads then sharing the reader's descriptor; none with one thread). |
 | `order` | `str, default = "dataset"` | The order of the rows in the file: "dataset" (row ``i`` is the dataset's row ``i``) or "index" (row ``p`` is the row at the index's position ``p``, as build_bitplane with ``row_file_path`` and reorder_rows write it). Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous and a search reads fewer pages (on Deep-100M with 192-byte rows, 2-bit levels and batches of 128 queries, about 2x fewer); row_positions finds the rows of dataset ids in such a file. |
-| `io_threads` | `int, default = 0` | The most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the rows of one search call (with "pinned": the rows of the attach); 0 picks four times the hardware threads, between 16 and 64. |
+| `io_threads` | `int, default = 0` | The most threads (each with one read in flight) that read the rows of one search call (with "pinned": the rows of the attach): the searching thread and io_threads - 1 threads of the file's reader, kept with the file and shared by concurrent searches; 0 picks four times the hardware threads, between 16 and 64. |
 
 **Constructor**
 
@@ -714,7 +722,7 @@ of a range search.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `estimate` | `dict` | ``levels`` (one dict per code level: ``bits``, ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the levels after the first, the rest of their records: the padding of every record and the tails of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per row: the codes for level 0, the record for later levels) and ``on_device``), ``device_bytes`` and ``host_bytes`` (the index, with the record padding), ``row_bytes`` (the rows, wherever they are attached) and ``search`` (None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes`` and ``total_bytes``). |
+| `estimate` | `dict` | - ``levels``: one dict per code level, with ``bits``, ``code_bytes``, ``factor_bytes``, ``padding_bytes`` (for the levels after the first, the rest of their records: the padding of every record and the tails of the 4 KiB blocks; 0 for level 0), ``record_bytes`` (bytes per row: the codes for level 0, the record for later levels) and ``on_device``.<br />- ``device_bytes`` and ``host_bytes``: the index, with the record padding.<br />- ``row_bytes``: the rows, wherever they are attached.<br />- ``search``: None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes``, ``regroup_bytes`` (the exact level's pairs regrouped by row, with ``exact_regroup``, an uncapped ``any`` and batches of at least 64 queries; rows in device memory and no CUDA graph capture assumed), ``total_bytes`` (the sum of the above) and ``owning_bytes`` (the owning form's outputs, not in ``total_bytes``: those of its first search and of one later search of the queries searched again, for 4 GiB of free workspace; further later searches can hold more, so size the workspace with headroom). |
 
 **Examples**
 

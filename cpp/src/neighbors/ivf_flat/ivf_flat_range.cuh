@@ -898,7 +898,9 @@ void range_search(raft::resources const& res,
     n_neighbors,
     query_status,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
-    best ? io.best_bound : nullptr);
+    best ? io.best_bound : nullptr,
+    true,
+    rd::radix_id_bits(idx.size()));
 }
 
 /** One radius for every query, uploaded by value (no host memory is read on the device). */
