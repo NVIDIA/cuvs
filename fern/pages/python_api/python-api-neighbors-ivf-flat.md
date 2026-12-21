@@ -148,6 +148,53 @@ def adaptive_centers(self)
 def conservative_memory_allocation(self)
 ```
 
+## RangeSearchParams
+
+```python
+cdef class RangeSearchParams
+```
+
+Supplemental parameters of an IVF-Flat range search.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `capacity_hint` | `int, default = 0` | Pairs reserved for the first search pass (0: a default from the number of queries). It does not change the result: the queries whose rows do not fit are searched again with exactly the space they need. Not used with ``max_k``. |
+| `max_k` | `int, default = 0` | At most ``max_k`` pairs per query (0: no cap). A query with more pairs gets a row of ``max_k`` of them, chosen by ``select``; rows of at most ``max_k`` pairs are the uncapped answer. IVF-Flat still scans every probed row, so the counts written to the ``total_neighbors`` output of range_search stay exact. |
+
+**Constructor**
+
+```python
+def __init__(self, *, capacity_hint=0, max_k=0)
+```
+
+**Members**
+
+| Name | Kind |
+| --- | --- |
+| `get_handle` | method |
+| `max_k` | property |
+| `capacity_hint` | property |
+
+### get_handle
+
+```python
+def get_handle(self)
+```
+
+### max_k
+
+```python
+def max_k(self)
+```
+
+### capacity_hint
+
+```python
+def capacity_hint(self)
+```
+
 ## SearchParams
 
 ```python
@@ -231,6 +278,66 @@ Build the IvfFlat index from the dataset for efficient search.
 >>> neighbors = cp.asarray(neighbors)
 ```
 
+## calibrate_range
+
+`@auto_sync_resources`
+
+```python
+def calibrate_range(Index index not None, queries, radii, *, coverage=0.995, alpha=0.008, ground_truth=None, rule=None, list_spread_quantile=0.99, resources=None)
+```
+
+Calibrate the probe margins of the index for range search.
+
+For each radius, the margin is chosen so that the scanned lists hold at
+least ``coverage`` of each tuning query's matches, for all but a share
+``alpha`` of queries distributed like the tuning queries (split-conformal
+rule). By default the margins of both probe rules are computed (the gap
+rule, and the cap rule, whose margins are multiples of each list's
+spread) and the rule that probes fewer rows for the tuning queries is
+kept; search with ``calibration=`` to apply either. Indexes with adaptive
+centers are rejected.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_flat.Index` |  |
+| `queries` | `CUDA array interface compliant matrix shape (n_queries, dim)` | Tuning queries, distributed like the queries the index will be searched with. |
+| `radii` | `sequence of float` | The calibration radii (1 to 32), spanning the radii of the searches. |
+| `coverage` | `float, default = 0.995` | Share of each tuning query's matches the scanned lists must hold. |
+| `alpha` | `float, default = 0.008` | Share of tuning queries allowed below that coverage. |
+| `ground_truth` | `Optional tuple (distances, indices, row_offsets)` | The exact matches of the tuning queries at a radius at least as loose as every calibration radius, as returned by range_search (default None: computed by a range search of every list). |
+| `rule` | `Optional str` | "gap" or "cap" to calibrate that probe rule (default None: the one that probes fewer rows). |
+| `list_spread_quantile` | `float, default = 0.99` | Quantile of the distances (angles for "inner_product" and "cosine") of each list's rows to its centroid that is the list's spread in the cap rule. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `calibration` | `cuvs.neighbors.range_calibration.RangeCalibration` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_flat, range_calibration
+>>> n_samples = 10000
+>>> n_features = 16
+>>> dataset = cp.random.random_sample((n_samples, n_features),
+...                                   dtype=cp.float32)
+>>> index = ivf_flat.build(ivf_flat.IndexParams(n_lists=64), dataset)
+>>> tuning = cp.random.random_sample((500, n_features), dtype=cp.float32)
+>>> cal = ivf_flat.calibrate_range(index, tuning, [0.4, 0.6])
+>>> cal.rule in ("gap", "cap")
+True
+>>> queries = cp.random.random_sample((10, n_features), dtype=cp.float32)
+>>> radii = cp.full(10, 0.5, dtype=cp.float32)
+>>> distances, indices, row_offsets = ivf_flat.range_search(
+...     ivf_flat.RangeSearchParams(), index, queries, radii,
+...     calibration=cal)
+```
+
 ## extend
 
 `@auto_sync_resources`
@@ -283,6 +390,30 @@ array interface compliant matrix in host memory.
 ...                                      k=10)
 ```
 
+## is_calibration_of
+
+`@auto_sync_resources`
+
+```python
+def is_calibration_of(RangeCalibration calibration not None, Index index not None, resources=None)
+```
+
+Whether a calibration was computed for this index (same metric, number
+of lists, dimension and centroids), or is a uniform calibration of its
+metric.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `calibration` | `cuvs.neighbors.range_calibration.RangeCalibration` |  |
+| `index` | `cuvs.neighbors.ivf_flat.Index` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+bool
+
 ## load
 
 `@auto_sync_resources`
@@ -309,6 +440,76 @@ version of cuvs is not guaranteed to work.
 | Name | Type | Description |
 | --- | --- | --- |
 | `index` | `Index` |  |
+
+## range_search
+
+`@auto_sync_resources`
+`@auto_convert_output`
+
+```python
+def range_search(RangeSearchParams search_params not None, Index index not None, queries, radius, *, probe_margins=None, probe_list_spreads=None, filter=None, calibration=None, total_neighbors=None, status=None, resources=None)
+```
+
+Find, for every query, every indexed vector within the query's radius.
+
+The distance must be at most the radius for the "sqeuclidean",
+"euclidean" and "cosine" metrics, and the similarity at least the radius
+for "inner_product". IVF-Flat scans the lists within the probe margins,
+or every list without margins; within the scanned lists the answer is
+exact. The result is a CSR matrix: the pairs of query ``q`` are
+``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
+index) and the matching ``distances``. With ``search_params.max_k``, a
+row holds at most ``max_k`` pairs.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `search_params` | `cuvs.neighbors.ivf_flat.RangeSearchParams` |  |
+| `index` | `cuvs.neighbors.ivf_flat.Index` | Trained IvfFlat index; metric "sqeuclidean", "euclidean", "inner_product" or "cosine". |
+| `queries` | `CUDA array interface compliant matrix shape (n_queries, dim)` | Supported dtype [float32, float16, int8, uint8], the dtype of the index (a float16 index also takes float32 queries). |
+| `radius` | `float, or array of float32 shape (n_queries,)` | One radius for all queries, or one per query. |
+| `probe_margins` | `Optional array of float32 shape (n_queries,) or (1,)` | Probe margins, e.g. from cuvs.neighbors.range_calibration.compute_probe_margins (default None: every list is scanned). |
+| `probe_list_spreads` | `Optional array of float32 shape (n_lists,)` | The list spreads of a cap-rule calibration, which its margins need (see cuvs.neighbors.range_calibration.compute_probe_margins;<br />default None: gap-rule margins). |
+| `filter` | `Optional cuvs.neighbors.cuvsFilter can be used to filter` | neighbors based on a given bitset. (default None) |
+| `calibration` | `Optional` | cuvs.neighbors.range_calibration.RangeCalibration of this index: its probe margins for the radii (and its list spreads for the cap rule) are computed here, instead of passing ``probe_margins``. |
+| `total_neighbors` | `Optional CUDA array interface compliant vector shape` | (n_queries,), dtype int64. If supplied, the number of pairs of every query is written here in place: exact, also beyond ``search_params.max_k`` (a row was truncated when its count exceeds its length). |
+| `status` | `Optional CUDA array interface compliant vector shape` | (n_queries,), dtype uint8. If supplied, the final status of every query is written here in place: ``RANGE_COMPLETE``, or ``RANGE_TRUNCATED`` when the query has more pairs than its row of ``search_params.max_k`` holds. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `distances` | `device array of float32, shape (n_pairs,)` |  |
+| `indices` | `device array of int64, shape (n_pairs,)` |  |
+| `row_offsets` | `device array of int64, shape (n_queries + 1,)` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_flat
+>>> n_samples = 10000
+>>> n_features = 16
+>>> dataset = cp.random.random_sample((n_samples, n_features),
+...                                   dtype=cp.float32)
+>>> index = ivf_flat.build(ivf_flat.IndexParams(n_lists=64), dataset)
+>>> queries = dataset[:10]
+>>> distances, indices, row_offsets = ivf_flat.range_search(
+...     ivf_flat.RangeSearchParams(), index, queries, 0.5)
+>>> offsets = cp.asnumpy(cp.asarray(row_offsets))
+>>> neighbors_of_query_0 = cp.asarray(indices)[offsets[0]:offsets[1]]
+>>> # at most 5 pairs per query, with every query's full count and status
+>>> totals = cp.empty(10, dtype=cp.int64)
+>>> status = cp.empty(10, dtype=cp.uint8)
+>>> distances, indices, row_offsets = ivf_flat.range_search(
+...     ivf_flat.RangeSearchParams(max_k=5), index, queries, 0.5,
+...     total_neighbors=totals, status=status)
+>>> truncated = status == ivf_flat.RANGE_TRUNCATED
+>>> bool((totals[truncated] > 5).all())
+True
+```
 
 ## save
 

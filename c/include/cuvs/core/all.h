@@ -27,6 +27,7 @@
 #include <cuvs/neighbors/ivf_pq.h>
 #include <cuvs/neighbors/ivf_sq.h>
 #include <cuvs/neighbors/nn_descent.h>
+#include <cuvs/neighbors/range_search.h>
 #include <cuvs/neighbors/refine.h>
 #include <cuvs/neighbors/tiered_index.h>
 #include <cuvs/neighbors/vamana.h>

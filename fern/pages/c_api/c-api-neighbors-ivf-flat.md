@@ -321,6 +321,213 @@ cuvsFilter filter);
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
+## IVF-Flat range search
+
+<a id="cuvsivfflatrangesearchparams"></a>
+### cuvsIvfFlatRangeSearchParams
+
+Parameters of an IVF-Flat range search.
+
+```c
+struct cuvsIvfFlatRangeSearchParams {
+  int64_t capacity_hint;
+  int64_t max_k;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `capacity_hint` | `int64_t` | Owning form only: pairs reserved for the first pass (0: a default from the number of queries). It does not change the result. |
+| `max_k` | `int64_t` | At most `max_k` pairs per query (0: no cap): a query with more pairs gets a row of any `max_k` of them and the status CUVS_RANGE_TRUNCATED (see "Result cap" in `cuvs/neighbors/range_search.h`). IVF-Flat still scans every probed row, so its totals stay exact. |
+
+<a id="cuvsivfflatrangesearchparamscreate"></a>
+### cuvsIvfFlatRangeSearchParamsCreate
+
+Allocate IVF-Flat range search params, and populate with default values
+
+```c
+cuvsError_t cuvsIvfFlatRangeSearchParamsCreate(cuvsIvfFlatRangeSearchParams_t* params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | out | [`cuvsIvfFlatRangeSearchParams_t*`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatrangesearchparams) | cuvsIvfFlatRangeSearchParams_t to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfflatrangesearchparamsdestroy"></a>
+### cuvsIvfFlatRangeSearchParamsDestroy
+
+De-allocate IVF-Flat range search params
+
+```c
+cuvsError_t cuvsIvfFlatRangeSearchParamsDestroy(cuvsIvfFlatRangeSearchParams_t params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsIvfFlatRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatrangesearchparams) |  |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfflatrangesearch"></a>
+### cuvsIvfFlatRangeSearch
+
+Range search of an IVF-Flat index into caller-owned buffers (no host synchronization).
+
+```c
+cuvsError_t cuvsIvfFlatRangeSearch(cuvsResources_t res,
+cuvsIvfFlatRangeSearchParams_t params,
+cuvsIvfFlatIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* radii,
+DLManagedTensor* probe_margins,
+DLManagedTensor* probe_list_spreads,
+DLManagedTensor* row_offsets,
+DLManagedTensor* indices,
+DLManagedTensor* distances,
+DLManagedTensor* n_neighbors,
+DLManagedTensor* status,
+DLManagedTensor* total_neighbors,
+cuvsFilter filter);
+```
+
+The output is a CSR matrix appended at `*n_neighbors`: on entry `n_neighbors` holds the first free slot n_in (0 for a fresh output); on exit `row_offsets[0] == n_in`, `row_offsets[q + 1] - row_offsets[q]` is the number of pairs of query q, and `n_neighbors` is n_in plus the number of pairs found. The capacity is the number of elements of `indices`, counted from slot 0. A query's row is written, sorted by increasing index, if it fits within the capacity (and in the call's staging budget, a share of the workspace); otherwise it is reported as CUVS_RANGE_OVERFLOW and its length is still exact. Slots are 64-bit. Passing a capacity equal to n_in (for example an empty `indices` with `*n_neighbors == 0`) only counts: allocate `*n_neighbors` slots and search again.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsIvfFlatRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatrangesearchparams) | cuvsIvfFlatRangeSearchParams_t |
+| `index` | in | [`cuvsIvfFlatIndex_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatindex) | IVF-Flat index |
+| `queries` | in | `DLManagedTensor*` | device tensor [n_queries, dim] |
+| `radii` | in | `DLManagedTensor*` | float32 device tensor [n_queries] or [1], or float32 host tensor [1] |
+| `probe_margins` | in | `DLManagedTensor*` | optional float32 device tensor [n_queries] or [1] (NULL: every list), see cuvsComputeProbeMargins |
+| `probe_list_spreads` | in | `DLManagedTensor*` | optional float32 device tensor [n_lists]: the list spreads of a cap-rule calibration, which its margins need (NULL: gap-rule margins), see cuvsComputeProbeMargins |
+| `row_offsets` | out | `DLManagedTensor*` | int64 device tensor [n_queries + 1] |
+| `indices` | out | `DLManagedTensor*` | int64 device tensor [capacity] |
+| `distances` | out | `DLManagedTensor*` | optional float32 device tensor [capacity] (NULL: no distances) |
+| `n_neighbors` | inout | `DLManagedTensor*` | int64 device tensor [1]: first free slot on entry and on exit |
+| `status` | out | `DLManagedTensor*` | optional uint8 device tensor [n_queries] of cuvsRangeStatus (NULL: none) |
+| `total_neighbors` | out | `DLManagedTensor*` | optional int64 device tensor [n_queries]: every query's number of pairs, exact, also beyond `params->max_k` (NULL: none) |
+| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | cuvsFilter (NO_FILTER or BITSET over the dataset indices) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfflatrangesearchalloc"></a>
+### cuvsIvfFlatRangeSearchAlloc
+
+Range search of an IVF-Flat index into a library-allocated result.
+
+```c
+cuvsError_t cuvsIvfFlatRangeSearchAlloc(cuvsResources_t res,
+cuvsIvfFlatRangeSearchParams_t params,
+cuvsIvfFlatIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* radii,
+DLManagedTensor* probe_margins,
+DLManagedTensor* probe_list_spreads,
+cuvsRangeResult_t result,
+DLManagedTensor* status,
+DLManagedTensor* total_neighbors,
+cuvsFilter filter);
+```
+
+Searches once with `params->capacity_hint` slots, then again only the queries whose rows did not fit, with exactly the space they need, and merges the rows in query order. The result is the same as one caller-owned search with enough capacity. With `params->max_k > 0` the calls hold `max_k` slots per query (the hint is not used) and no query is searched again for lack of output space. Synchronizes with the host.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsIvfFlatRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatrangesearchparams) | cuvsIvfFlatRangeSearchParams_t |
+| `index` | in | [`cuvsIvfFlatIndex_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatindex) | IVF-Flat index |
+| `queries` | in | `DLManagedTensor*` | device tensor [n_queries, dim] |
+| `radii` | in | `DLManagedTensor*` | float32 device tensor [n_queries] or [1], or float32 host tensor [1] |
+| `probe_margins` | in | `DLManagedTensor*` | optional float32 device tensor [n_queries] or [1] (NULL: every list) |
+| `probe_list_spreads` | in | `DLManagedTensor*` | optional float32 device tensor [n_lists] of a cap-rule calibration (NULL: gap-rule margins) |
+| `result` | inout | [`cuvsRangeResult_t`](/api-reference/c-api-neighbors-range-search#cuvsrangeresult-t) | a result from cuvsRangeResultCreate; its previous content is released |
+| `status` | out | `DLManagedTensor*` | optional uint8 device tensor [n_queries] of cuvsRangeStatus: every query's final status, CUVS_RANGE_COMPLETE or, under `params->max_k`, CUVS_RANGE_TRUNCATED (NULL: none) |
+| `total_neighbors` | out | `DLManagedTensor*` | optional int64 device tensor [n_queries]: every query's number of pairs, exact, also beyond `params->max_k` (NULL: none) |
+| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | cuvsFilter (NO_FILTER or BITSET over the dataset indices) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfflatcalibraterange"></a>
+### cuvsIvfFlatCalibrateRange
+
+Calibrate the probe margins of an IVF-Flat index for range search.
+
+```c
+cuvsError_t cuvsIvfFlatCalibrateRange(cuvsResources_t res,
+cuvsRangeCalibrationParams_t params,
+cuvsIvfFlatIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* gt_offsets,
+DLManagedTensor* gt_indices,
+DLManagedTensor* gt_distances,
+cuvsRangeCalibration_t calibration);
+```
+
+With ground truth (`gt_offsets`, `gt_indices` and `gt_distances` all given), the ground truth must hold every indexed vector within the least selective calibration radius of each tuning query. Without it (all three NULL), the ground truth comes from a range search of every list. With `params->rule` CUVS_RANGE_PROBE_RULE_AUTO the calibration computes the margins of both the gap and the cap rule and keeps the one that probes fewer rows for the tuning queries; a cap-rule calibration's margins must be searched with its list spreads (see cuvsComputeProbeMargins). Rejects indexes with adaptive centers. Synchronizes with the host.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsRangeCalibrationParams_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibrationparams) | cuvsRangeCalibrationParams_t (radii, coverage, alpha) |
+| `index` | in | [`cuvsIvfFlatIndex_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatindex) | IVF-Flat index |
+| `queries` | in | `DLManagedTensor*` | device tensor [n_queries, dim] of tuning queries |
+| `gt_offsets` | in | `DLManagedTensor*` | optional int64 device tensor [n_queries + 1] |
+| `gt_indices` | in | `DLManagedTensor*` | optional int64 device tensor [nnz] (dataset indices) |
+| `gt_distances` | in | `DLManagedTensor*` | optional float32 device tensor [nnz] |
+| `calibration` | inout | [`cuvsRangeCalibration_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibration-t) | a calibration from cuvsRangeCalibrationCreate, filled on success |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfflatiscalibrationof"></a>
+### cuvsIvfFlatIsCalibrationOf
+
+Whether a calibration was computed for this index (same metric, number of lists, dimension and centroids), or is a uniform calibration of its metric.
+
+```c
+cuvsError_t cuvsIvfFlatIsCalibrationOf(cuvsResources_t res,
+cuvsRangeCalibration_t calibration,
+cuvsIvfFlatIndex_t index,
+bool* is_calibration);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `calibration` | in | [`cuvsRangeCalibration_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibration-t) | the calibration |
+| `index` | in | [`cuvsIvfFlatIndex_t`](/api-reference/c-api-neighbors-ivf-flat#cuvsivfflatindex) | IVF-Flat index |
+| `is_calibration` | out | `bool*` | the answer |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
 ## IVF-Flat C-API serialize functions
 
 <a id="cuvsivfflatserialize"></a>

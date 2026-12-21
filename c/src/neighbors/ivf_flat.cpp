@@ -20,6 +20,7 @@
 
 #include "../core/exceptions.hpp"
 #include "../core/interop.hpp"
+#include "range_search.hpp"
 
 #include <fstream>
 
@@ -40,6 +41,12 @@ void convert_c_search_params(cuvsIvfFlatSearchParams params,
                              cuvs::neighbors::ivf_flat::search_params* out)
 {
   out->n_probes = params.n_probes;
+}
+void convert_c_range_search_params(cuvsIvfFlatRangeSearchParams params,
+                                   cuvs::neighbors::ivf_flat::range_search_params* out)
+{
+  out->capacity_hint = params.capacity_hint;
+  out->max_k         = params.max_k;
 }
 }  // namespace cuvs::neighbors::ivf_flat
 
@@ -150,6 +157,63 @@ void get_centers(cuvsIvfFlatIndex index, DLManagedTensor* centers)
 {
   auto index_ptr = reinterpret_cast<cuvs::neighbors::ivf_flat::index<T, IdxT>*>(index.addr);
   cuvs::core::to_dlpack(index_ptr->centers(), centers);
+}
+
+/** Calls `fn.template operator()<T>()` with the data type T of the index. */
+template <typename Fn>
+void dispatch_index_type(const cuvsIvfFlatIndex& index, Fn&& fn)
+{
+  const auto& d = index.dtype;
+  if (d.code == kDLFloat && d.bits == 32) {
+    fn.template operator()<float>();
+  } else if (d.code == kDLFloat && d.bits == 16) {
+    fn.template operator()<half>();
+  } else if (d.code == kDLInt && d.bits == 8) {
+    fn.template operator()<int8_t>();
+  } else if (d.code == kDLUInt && d.bits == 8) {
+    fn.template operator()<uint8_t>();
+  } else {
+    RAFT_FAIL("Unsupported index dtype: %d and bits: %d", d.code, d.bits);
+  }
+}
+
+/**
+ * Calls `fn.template operator()<T, Q>()` with the data type T of the index and the query type Q
+ * of a range search: Q == T, or float queries for a half index.
+ */
+template <typename Fn>
+void dispatch_range_types(const cuvsIvfFlatIndex& index, const DLDataType& q, Fn&& fn)
+{
+  const auto& d    = index.dtype;
+  const bool q_f32 = q.code == kDLFloat && q.bits == 32;
+  if (d.code == kDLFloat && d.bits == 32 && q_f32) {
+    fn.template operator()<float, float>();
+  } else if (d.code == kDLFloat && d.bits == 16 && q.code == kDLFloat && q.bits == 16) {
+    fn.template operator()<half, half>();
+  } else if (d.code == kDLFloat && d.bits == 16 && q_f32) {
+    fn.template operator()<half, float>();
+  } else if (d.code == kDLInt && d.bits == 8 && q.code == kDLInt && q.bits == 8) {
+    fn.template operator()<int8_t, int8_t>();
+  } else if (d.code == kDLUInt && d.bits == 8 && q.code == kDLUInt && q.bits == 8) {
+    fn.template operator()<uint8_t, uint8_t>();
+  } else {
+    RAFT_FAIL(
+      "Unsupported range search types: index dtype (%d, %d bits) with queries (%d, %d bits)",
+      d.code,
+      d.bits,
+      q.code,
+      q.bits);
+  }
+}
+
+template <typename Q>
+auto range_queries(DLManagedTensor* queries)
+{
+  RAFT_EXPECTS(queries != nullptr, "queries must not be NULL");
+  RAFT_EXPECTS(cuvs::core::is_dlpack_device_compatible(queries->dl_tensor),
+               "queries should have device compatible memory");
+  return cuvs::core::from_dlpack<raft::device_matrix_view<const Q, int64_t, raft::row_major>>(
+    queries);
 }
 }  // namespace
 
@@ -436,5 +500,207 @@ extern "C" cuvsError_t cuvsIvfFlatIndexGetCenters(cuvsIvfFlatIndex_t index,
     } else {
       RAFT_FAIL("Unsupported index dtype: %d and bits: %d", index->dtype.code, index->dtype.bits);
     }
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatRangeSearchParamsCreate(cuvsIvfFlatRangeSearchParams_t* params)
+{
+  return cuvs::core::translate_exceptions([=] {
+    const cuvs::neighbors::ivf_flat::range_search_params defaults;
+    *params = new cuvsIvfFlatRangeSearchParams{.capacity_hint = defaults.capacity_hint,
+                                               .max_k         = defaults.max_k};
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatRangeSearchParamsDestroy(cuvsIvfFlatRangeSearchParams_t params)
+{
+  return cuvs::core::translate_exceptions([=] { delete params; });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatRangeSearch(cuvsResources_t res,
+                                              cuvsIvfFlatRangeSearchParams_t params,
+                                              cuvsIvfFlatIndex_t index_c_ptr,
+                                              DLManagedTensor* queries_tensor,
+                                              DLManagedTensor* radii_tensor,
+                                              DLManagedTensor* probe_margins_tensor,
+                                              DLManagedTensor* probe_list_spreads_tensor,
+                                              DLManagedTensor* row_offsets_tensor,
+                                              DLManagedTensor* indices_tensor,
+                                              DLManagedTensor* distances_tensor,
+                                              DLManagedTensor* n_neighbors_tensor,
+                                              DLManagedTensor* status_tensor,
+                                              DLManagedTensor* total_neighbors_tensor,
+                                              cuvsFilter filter)
+{
+  return cuvs::core::translate_exceptions([=] {
+    namespace rc = cuvs::neighbors::range_c;
+    RAFT_EXPECTS(params != nullptr && index_c_ptr != nullptr && queries_tensor != nullptr,
+                 "params, index and queries must not be NULL");
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    cuvs::neighbors::ivf_flat::range_search_params search_params;
+    cuvs::neighbors::ivf_flat::convert_c_range_search_params(*params, &search_params);
+    if (auto spreads = rc::optional_vector<const float>(probe_list_spreads_tensor)) {
+      search_params.probe_list_spreads = *spreads;
+    }
+    dispatch_range_types(
+      *index_c_ptr, queries_tensor->dl_tensor.dtype, [&]<typename T, typename Q>() {
+        const auto& idx =
+          *reinterpret_cast<cuvs::neighbors::ivf_flat::index<T, int64_t>*>(index_c_ptr->addr);
+        auto queries     = range_queries<Q>(queries_tensor);
+        auto radii       = rc::parse_radii(radii_tensor, queries.extent(0));
+        auto margins     = rc::optional_vector<const float>(probe_margins_tensor);
+        auto row_offsets = rc::device_vector<int64_t>(row_offsets_tensor, "row_offsets");
+        auto indices     = rc::device_vector<int64_t>(indices_tensor, "indices");
+        auto distances   = rc::optional_vector<float>(distances_tensor);
+        auto n_neighbors = rc::n_neighbors_arg(n_neighbors_tensor);
+        auto status      = rc::optional_status(status_tensor);
+        search_params.total_neighbors =
+          rc::optional_totals(total_neighbors_tensor, queries.extent(0));
+        rc::with_filter(filter, idx.size(), [&](const auto& sample_filter) {
+          if (radii.device.has_value()) {
+            cuvs::neighbors::ivf_flat::range_search(*res_ptr,
+                                                    search_params,
+                                                    idx,
+                                                    queries,
+                                                    *radii.device,
+                                                    margins,
+                                                    row_offsets,
+                                                    indices,
+                                                    distances,
+                                                    n_neighbors,
+                                                    status,
+                                                    sample_filter);
+          } else {
+            cuvs::neighbors::ivf_flat::range_search(*res_ptr,
+                                                    search_params,
+                                                    idx,
+                                                    queries,
+                                                    radii.host,
+                                                    margins,
+                                                    row_offsets,
+                                                    indices,
+                                                    distances,
+                                                    n_neighbors,
+                                                    status,
+                                                    sample_filter);
+          }
+        });
+      });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatRangeSearchAlloc(cuvsResources_t res,
+                                                   cuvsIvfFlatRangeSearchParams_t params,
+                                                   cuvsIvfFlatIndex_t index_c_ptr,
+                                                   DLManagedTensor* queries_tensor,
+                                                   DLManagedTensor* radii_tensor,
+                                                   DLManagedTensor* probe_margins_tensor,
+                                                   DLManagedTensor* probe_list_spreads_tensor,
+                                                   cuvsRangeResult_t result,
+                                                   DLManagedTensor* status_tensor,
+                                                   DLManagedTensor* total_neighbors_tensor,
+                                                   cuvsFilter filter)
+{
+  return cuvs::core::translate_exceptions([=] {
+    namespace rc = cuvs::neighbors::range_c;
+    RAFT_EXPECTS(params != nullptr && index_c_ptr != nullptr && queries_tensor != nullptr &&
+                   result != nullptr,
+                 "params, index, queries and result must not be NULL");
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    cuvs::neighbors::ivf_flat::range_search_params search_params;
+    cuvs::neighbors::ivf_flat::convert_c_range_search_params(*params, &search_params);
+    if (auto spreads = rc::optional_vector<const float>(probe_list_spreads_tensor)) {
+      search_params.probe_list_spreads = *spreads;
+    }
+    result->csr.reset();
+    dispatch_range_types(
+      *index_c_ptr, queries_tensor->dl_tensor.dtype, [&]<typename T, typename Q>() {
+        const auto& idx =
+          *reinterpret_cast<cuvs::neighbors::ivf_flat::index<T, int64_t>*>(index_c_ptr->addr);
+        auto queries = range_queries<Q>(queries_tensor);
+        auto radii   = rc::parse_radii(radii_tensor, queries.extent(0));
+        auto margins = rc::optional_vector<const float>(probe_margins_tensor);
+        search_params.total_neighbors =
+          rc::optional_totals(total_neighbors_tensor, queries.extent(0));
+        search_params.query_status = rc::optional_query_status(status_tensor, queries.extent(0));
+        auto& csr                  = result->csr.emplace(
+          *res_ptr, queries.extent(0), static_cast<int64_t>(idx.size()), int64_t{0});
+        try {
+          rc::with_filter(filter, idx.size(), [&](const auto& sample_filter) {
+            if (radii.device.has_value()) {
+              cuvs::neighbors::ivf_flat::range_search(
+                *res_ptr, search_params, idx, queries, *radii.device, margins, csr, sample_filter);
+            } else {
+              cuvs::neighbors::ivf_flat::range_search(
+                *res_ptr, search_params, idx, queries, radii.host, margins, csr, sample_filter);
+            }
+          });
+        } catch (...) {
+          result->csr.reset();
+          throw;
+        }
+      });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatCalibrateRange(cuvsResources_t res,
+                                                 cuvsRangeCalibrationParams_t params,
+                                                 cuvsIvfFlatIndex_t index_c_ptr,
+                                                 DLManagedTensor* queries_tensor,
+                                                 DLManagedTensor* gt_offsets_tensor,
+                                                 DLManagedTensor* gt_indices_tensor,
+                                                 DLManagedTensor* gt_distances_tensor,
+                                                 cuvsRangeCalibration_t calibration)
+{
+  return cuvs::core::translate_exceptions([=] {
+    namespace rc = cuvs::neighbors::range_c;
+    RAFT_EXPECTS(params != nullptr && index_c_ptr != nullptr && queries_tensor != nullptr &&
+                   calibration != nullptr,
+                 "params, index, queries and calibration must not be NULL");
+    const bool no_gt = gt_offsets_tensor == nullptr && gt_indices_tensor == nullptr &&
+                       gt_distances_tensor == nullptr;
+    RAFT_EXPECTS(
+      no_gt || (gt_offsets_tensor != nullptr && gt_indices_tensor != nullptr &&
+                gt_distances_tensor != nullptr),
+      "gt_offsets, gt_indices and gt_distances must be all given or all NULL");
+    auto res_ptr     = reinterpret_cast<raft::resources*>(res);
+    const auto cal_p = rc::calibration_params(*params);
+    dispatch_range_types(
+      *index_c_ptr, queries_tensor->dl_tensor.dtype, [&]<typename T, typename Q>() {
+        const auto& idx =
+          *reinterpret_cast<cuvs::neighbors::ivf_flat::index<T, int64_t>*>(index_c_ptr->addr);
+        auto queries = range_queries<Q>(queries_tensor);
+        if (no_gt) {
+          calibration->calibration =
+            cuvs::neighbors::ivf_flat::calibrate_range(*res_ptr, cal_p, idx, queries);
+        } else {
+          calibration->calibration = cuvs::neighbors::ivf_flat::calibrate_range(
+            *res_ptr,
+            cal_p,
+            idx,
+            queries,
+            rc::device_vector<const int64_t>(gt_offsets_tensor, "gt_offsets"),
+            rc::device_vector<const int64_t>(gt_indices_tensor, "gt_indices"),
+            rc::device_vector<const float>(gt_distances_tensor, "gt_distances"));
+        }
+      });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfFlatIsCalibrationOf(cuvsResources_t res,
+                                                  cuvsRangeCalibration_t calibration,
+                                                  cuvsIvfFlatIndex_t index_c_ptr,
+                                                  bool* is_calibration)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(calibration != nullptr && index_c_ptr != nullptr && is_calibration != nullptr,
+                 "calibration, index and is_calibration must not be NULL");
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    dispatch_index_type(*index_c_ptr, [&]<typename T>() {
+      const auto& idx =
+        *reinterpret_cast<cuvs::neighbors::ivf_flat::index<T, int64_t>*>(index_c_ptr->addr);
+      *is_calibration =
+        cuvs::neighbors::ivf_flat::is_calibration_of(*res_ptr, calibration->calibration, idx);
+    });
   });
 }

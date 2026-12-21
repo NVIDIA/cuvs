@@ -1,5 +1,5 @@
 #
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # cython: language_level=3
@@ -15,7 +15,25 @@ from libcpp cimport bool, cast
 from libcpp.string cimport string
 
 from cuvs.common cimport cydlpack
+from cuvs.common.c_api cimport cuvsMatrixCopy, cuvsStreamSync
 from cuvs.distance_type cimport cuvsDistanceType
+from cuvs.neighbors.range_calibration.range_calibration cimport (
+    CUVS_RANGE_PROBE_RULE_AUTO,
+    CUVS_RANGE_PROBE_RULE_CAP,
+    CUVS_RANGE_PROBE_RULE_GAP,
+    RangeCalibration,
+    cuvsRangeCalibrationParams_t,
+    cuvsRangeCalibrationParamsCreate,
+    cuvsRangeCalibrationParamsDestroy,
+    cuvsRangeProbeRule,
+    cuvsRangeResult_t,
+    cuvsRangeResultCreate,
+    cuvsRangeResultDestroy,
+    cuvsRangeResultGetDistances,
+    cuvsRangeResultGetIndices,
+    cuvsRangeResultGetNnz,
+    cuvsRangeResultGetRowOffsets,
+)
 
 from pylibraft.common import auto_convert_output, cai_wrapper, device_ndarray
 from pylibraft.common.cai_wrapper import wrap_array
@@ -25,6 +43,7 @@ from cuvs.common.device_tensor_view import DeviceTensorView
 from cuvs.distance import DISTANCE_NAMES, DISTANCE_TYPES
 from cuvs.neighbors.common import _check_input_array
 from cuvs.neighbors.filters import no_filter
+from cuvs.neighbors.range_calibration import compute_probe_margins
 
 from libc.stdint cimport (
     int8_t,
@@ -391,6 +410,447 @@ def search(SearchParams search_params,
         ))
 
     return (distances, neighbors)
+
+
+cdef class RangeSearchParams:
+    """
+    Supplemental parameters of an IVF-Flat range search.
+
+    Parameters
+    ----------
+    capacity_hint : int, default = 0
+        Pairs reserved for the first search pass (0: a default from the
+        number of queries). It does not change the result: the queries
+        whose rows do not fit are searched again with exactly the space they
+        need. Not used with ``max_k``.
+    max_k : int, default = 0
+        At most ``max_k`` pairs per query (0: no cap). A query with more
+        pairs gets a row of ``max_k`` of them, chosen by ``select``; rows of
+        at most ``max_k`` pairs are the uncapped answer. IVF-Flat still
+        scans every probed row, so the counts written to the
+        ``total_neighbors`` output of :py:func:`range_search` stay exact.
+    """
+
+    def __cinit__(self):
+        self.params = NULL
+        check_cuvs(cuvsIvfFlatRangeSearchParamsCreate(&self.params))
+
+    def __dealloc__(self):
+        if self.params != NULL:
+            check_cuvs(cuvsIvfFlatRangeSearchParamsDestroy(self.params))
+
+    def __init__(self, *, capacity_hint=0, max_k=0):
+        self.params.capacity_hint = capacity_hint
+        self.params.max_k = max_k
+
+    def get_handle(self):
+        return <size_t> self.params
+
+    @property
+    def max_k(self):
+        return self.params.max_k
+
+    @property
+    def capacity_hint(self):
+        return self.params.capacity_hint
+
+
+def _device_float_vector(x, name):
+    """ A float32 vector on the device (host input is copied). """
+    if not hasattr(x, "__cuda_array_interface__"):
+        x = device_ndarray(
+            np.ascontiguousarray(np.asarray(x, dtype=np.float32).ravel()))
+    x_ai = wrap_array(x)
+    _check_input_array(x_ai, [np.dtype('float32')])
+    if len(x_ai.shape) != 1:
+        raise ValueError(f"{name} must be a vector")
+    return x, x_ai
+
+
+def _radius_vector(radius):
+    """
+    The radius argument of the C API: a host float32 array [1] for a scalar
+    radius, a device float32 vector for per-query radii.
+    """
+    if np.ndim(radius) == 0:
+        r = np.array([float(radius)], dtype=np.float32)
+        return r, wrap_array(r)
+    return _device_float_vector(radius, "radius")
+
+
+cdef _copy_range_result(cuvsResources_t res, cuvsRangeResult_t result,
+                        int which, out):
+    """ Copies a component of an owning range result into `out`. """
+    cdef cydlpack.DLManagedTensor view
+    if which == 0:
+        check_cuvs(cuvsRangeResultGetRowOffsets(result, &view))
+    elif which == 1:
+        check_cuvs(cuvsRangeResultGetIndices(result, &view))
+    else:
+        check_cuvs(cuvsRangeResultGetDistances(result, &view))
+    cdef cydlpack.DLManagedTensor* dst = cydlpack.dlpack_c(wrap_array(out))
+    try:
+        check_cuvs(cuvsMatrixCopy(res, &view, dst))
+    finally:
+        view.deleter(&view)
+        dst.deleter(dst)
+
+
+@auto_sync_resources
+@auto_convert_output
+def range_search(RangeSearchParams search_params not None,
+                 Index index not None,
+                 queries,
+                 radius,
+                 *,
+                 probe_margins=None,
+                 probe_list_spreads=None,
+                 filter=None,
+                 calibration=None,
+                 total_neighbors=None,
+                 status=None,
+                 resources=None):
+    """
+    Find, for every query, every indexed vector within the query's radius.
+
+    The distance must be at most the radius for the "sqeuclidean",
+    "euclidean" and "cosine" metrics, and the similarity at least the radius
+    for "inner_product". IVF-Flat scans the lists within the probe margins,
+    or every list without margins; within the scanned lists the answer is
+    exact. The result is a CSR matrix: the pairs of query ``q`` are
+    ``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
+    index) and the matching ``distances``. With ``search_params.max_k``, a
+    row holds at most ``max_k`` pairs.
+
+    Parameters
+    ----------
+    search_params : py:class:`cuvs.neighbors.ivf_flat.RangeSearchParams`
+    index : py:class:`cuvs.neighbors.ivf_flat.Index`
+        Trained IvfFlat index; metric "sqeuclidean", "euclidean",
+        "inner_product" or "cosine".
+    queries : CUDA array interface compliant matrix shape (n_queries, dim)
+        Supported dtype [float32, float16, int8, uint8], the dtype of the
+        index (a float16 index also takes float32 queries).
+    radius : float, or array of float32 shape (n_queries,)
+        One radius for all queries, or one per query.
+    probe_margins : Optional array of float32 shape (n_queries,) or (1,)
+        Probe margins, e.g. from
+        :py:func:`cuvs.neighbors.range_calibration.compute_probe_margins`
+        (default None: every list is scanned).
+    probe_list_spreads : Optional array of float32 shape (n_lists,)
+        The list spreads of a cap-rule calibration, which its margins need
+        (see :py:func:`cuvs.neighbors.range_calibration.compute_probe_margins`;
+        default None: gap-rule margins).
+    filter : Optional cuvs.neighbors.cuvsFilter can be used to filter
+        neighbors based on a given bitset. (default None)
+    calibration : Optional
+        py:class:`cuvs.neighbors.range_calibration.RangeCalibration` of this
+        index: its probe margins for the radii (and its list spreads for the
+        cap rule) are computed here, instead of passing ``probe_margins``.
+    total_neighbors : Optional CUDA array interface compliant vector shape
+        (n_queries,), dtype int64. If supplied, the number of pairs of every
+        query is written here in place: exact, also beyond
+        ``search_params.max_k`` (a row was truncated when its count exceeds
+        its length).
+    status : Optional CUDA array interface compliant vector shape
+        (n_queries,), dtype uint8. If supplied, the final status of every
+        query is written here in place: ``RANGE_COMPLETE``, or
+        ``RANGE_TRUNCATED`` when the query has more pairs than its row of
+        ``search_params.max_k`` holds.
+    {resources_docstring}
+
+    Returns
+    -------
+    distances : device array of float32, shape (n_pairs,)
+    indices : device array of int64, shape (n_pairs,)
+    row_offsets : device array of int64, shape (n_queries + 1,)
+
+    Examples
+    --------
+    >>> import cupy as cp
+    >>> from cuvs.neighbors import ivf_flat
+    >>> n_samples = 10000
+    >>> n_features = 16
+    >>> dataset = cp.random.random_sample((n_samples, n_features),
+    ...                                   dtype=cp.float32)
+    >>> index = ivf_flat.build(ivf_flat.IndexParams(n_lists=64), dataset)
+    >>> queries = dataset[:10]
+    >>> distances, indices, row_offsets = ivf_flat.range_search(
+    ...     ivf_flat.RangeSearchParams(), index, queries, 0.5)
+    >>> offsets = cp.asnumpy(cp.asarray(row_offsets))
+    >>> neighbors_of_query_0 = cp.asarray(indices)[offsets[0]:offsets[1]]
+    >>> # at most 5 pairs per query, with every query's full count and status
+    >>> totals = cp.empty(10, dtype=cp.int64)
+    >>> status = cp.empty(10, dtype=cp.uint8)
+    >>> distances, indices, row_offsets = ivf_flat.range_search(
+    ...     ivf_flat.RangeSearchParams(max_k=5), index, queries, 0.5,
+    ...     total_neighbors=totals, status=status)
+    >>> truncated = status == ivf_flat.RANGE_TRUNCATED
+    >>> bool((totals[truncated] > 5).all())
+    True
+    """
+    if not index.trained:
+        raise ValueError("Index needs to be built before calling search.")
+
+    queries_cai = wrap_array(queries)
+    _check_input_array(queries_cai, [np.dtype('float32'), np.dtype('float16'),
+                                     np.dtype('byte'), np.dtype('ubyte')])
+    cdef int64_t n_queries = queries_cai.shape[0]
+    radius, radius_ai = _radius_vector(radius)
+    if radius_ai.shape[0] not in (1, n_queries):
+        raise ValueError("radius must hold one radius, or one per query")
+    if calibration is not None:
+        if probe_margins is not None or probe_list_spreads is not None:
+            raise ValueError("pass either calibration or probe_margins and "
+                             "probe_list_spreads")
+        if calibration.rule == "cap":
+            probe_list_spreads = device_ndarray.empty(
+                (len(calibration.list_spreads),), dtype='float32')
+        probe_margins = compute_probe_margins(
+            calibration, radius, list_spreads=probe_list_spreads,
+            resources=resources)
+    margins_ai = None
+    if probe_margins is not None:
+        probe_margins, margins_ai = _device_float_vector(probe_margins,
+                                                         "probe_margins")
+        if margins_ai.shape[0] not in (1, n_queries):
+            raise ValueError(
+                "probe_margins must hold one margin, or one per query")
+    spreads_ai = None
+    if probe_list_spreads is not None:
+        probe_list_spreads, spreads_ai = _device_float_vector(
+            probe_list_spreads, "probe_list_spreads")
+    totals_ai = None
+    if total_neighbors is not None:
+        if not hasattr(total_neighbors, "__cuda_array_interface__"):
+            raise ValueError("total_neighbors must be a device array")
+        totals_ai = wrap_array(total_neighbors)
+        _check_input_array(totals_ai, [np.dtype('int64')])
+        if len(totals_ai.shape) != 1 or totals_ai.shape[0] != n_queries:
+            raise ValueError("total_neighbors must hold one count per query")
+    status_ai = None
+    if status is not None:
+        if not hasattr(status, "__cuda_array_interface__"):
+            raise ValueError("status must be a device array")
+        status_ai = wrap_array(status)
+        _check_input_array(status_ai, [np.dtype('uint8')])
+        if len(status_ai.shape) != 1 or status_ai.shape[0] != n_queries:
+            raise ValueError("status must hold one status per query")
+    if filter is None:
+        filter = no_filter()
+
+    cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
+    cdef int64_t nnz = 0
+    cdef cuvsRangeResult_t result = NULL
+    cdef cydlpack.DLManagedTensor* queries_dl = cydlpack.dlpack_c(queries_cai)
+    cdef cydlpack.DLManagedTensor* radius_dl = cydlpack.dlpack_c(radius_ai)
+    cdef cydlpack.DLManagedTensor* margins_dl = NULL
+    cdef cydlpack.DLManagedTensor* spreads_dl = NULL
+    cdef cydlpack.DLManagedTensor* totals_dl = NULL
+    cdef cydlpack.DLManagedTensor* status_dl = NULL
+    if margins_ai is not None:
+        margins_dl = cydlpack.dlpack_c(margins_ai)
+    if spreads_ai is not None:
+        spreads_dl = cydlpack.dlpack_c(spreads_ai)
+    if totals_ai is not None:
+        totals_dl = cydlpack.dlpack_c(totals_ai)
+    if status_ai is not None:
+        status_dl = cydlpack.dlpack_c(status_ai)
+    try:
+        check_cuvs(cuvsRangeResultCreate(&result))
+        with cuda_interruptible():
+            check_cuvs(cuvsIvfFlatRangeSearchAlloc(
+                res,
+                search_params.params,
+                index.index,
+                queries_dl,
+                radius_dl,
+                margins_dl,
+                spreads_dl,
+                result,
+                status_dl,
+                totals_dl,
+                filter.prefilter
+            ))
+        check_cuvs(cuvsRangeResultGetNnz(result, &nnz))
+        row_offsets = device_ndarray.empty((n_queries + 1,), dtype='int64')
+        indices = device_ndarray.empty((nnz,), dtype='int64')
+        distances = device_ndarray.empty((nnz,), dtype='float32')
+        _copy_range_result(res, result, 0, row_offsets)
+        _copy_range_result(res, result, 1, indices)
+        _copy_range_result(res, result, 2, distances)
+        # the result's memory is released below: finish the copies first
+        check_cuvs(cuvsStreamSync(res))
+    finally:
+        if result != NULL:
+            check_cuvs(cuvsRangeResultDestroy(result))
+        queries_dl.deleter(queries_dl)
+        radius_dl.deleter(radius_dl)
+        if margins_dl != NULL:
+            margins_dl.deleter(margins_dl)
+        if spreads_dl != NULL:
+            spreads_dl.deleter(spreads_dl)
+        if totals_dl != NULL:
+            totals_dl.deleter(totals_dl)
+        if status_dl != NULL:
+            status_dl.deleter(status_dl)
+
+    return (distances, indices, row_offsets)
+
+
+@auto_sync_resources
+def calibrate_range(Index index not None, queries, radii, *, coverage=0.995,
+                    alpha=0.008, ground_truth=None, rule=None,
+                    list_spread_quantile=0.99, resources=None):
+    """
+    Calibrate the probe margins of the index for range search.
+
+    For each radius, the margin is chosen so that the scanned lists hold at
+    least ``coverage`` of each tuning query's matches, for all but a share
+    ``alpha`` of queries distributed like the tuning queries (split-conformal
+    rule). By default the margins of both probe rules are computed (the gap
+    rule, and the cap rule, whose margins are multiples of each list's
+    spread) and the rule that probes fewer rows for the tuning queries is
+    kept; search with ``calibration=`` to apply either. Indexes with adaptive
+    centers are rejected.
+
+    Parameters
+    ----------
+    index : py:class:`cuvs.neighbors.ivf_flat.Index`
+    queries : CUDA array interface compliant matrix shape (n_queries, dim)
+        Tuning queries, distributed like the queries the index will be
+        searched with.
+    radii : sequence of float
+        The calibration radii (1 to 32), spanning the radii of the searches.
+    coverage : float, default = 0.995
+        Share of each tuning query's matches the scanned lists must hold.
+    alpha : float, default = 0.008
+        Share of tuning queries allowed below that coverage.
+    ground_truth : Optional tuple (distances, indices, row_offsets)
+        The exact matches of the tuning queries at a radius at least as
+        loose as every calibration radius, as returned by
+        :py:func:`range_search` (default None: computed by a range search of
+        every list).
+    rule : Optional str
+        "gap" or "cap" to calibrate that probe rule (default None: the one
+        that probes fewer rows).
+    list_spread_quantile : float, default = 0.99
+        Quantile of the distances (angles for "inner_product" and "cosine")
+        of each list's rows to its centroid that is the list's spread in the
+        cap rule.
+    {resources_docstring}
+
+    Returns
+    -------
+    calibration : py:class:`cuvs.neighbors.range_calibration.RangeCalibration`
+
+    Examples
+    --------
+    >>> import cupy as cp
+    >>> from cuvs.neighbors import ivf_flat, range_calibration
+    >>> n_samples = 10000
+    >>> n_features = 16
+    >>> dataset = cp.random.random_sample((n_samples, n_features),
+    ...                                   dtype=cp.float32)
+    >>> index = ivf_flat.build(ivf_flat.IndexParams(n_lists=64), dataset)
+    >>> tuning = cp.random.random_sample((500, n_features), dtype=cp.float32)
+    >>> cal = ivf_flat.calibrate_range(index, tuning, [0.4, 0.6])
+    >>> cal.rule in ("gap", "cap")
+    True
+    >>> queries = cp.random.random_sample((10, n_features), dtype=cp.float32)
+    >>> radii = cp.full(10, 0.5, dtype=cp.float32)
+    >>> distances, indices, row_offsets = ivf_flat.range_search(
+    ...     ivf_flat.RangeSearchParams(), index, queries, radii,
+    ...     calibration=cal)
+    """
+    if not index.trained:
+        raise ValueError("Index needs to be built before calibrating.")
+    queries_cai = wrap_array(queries)
+    _check_input_array(queries_cai, [np.dtype('float32'), np.dtype('float16'),
+                                     np.dtype('byte'), np.dtype('ubyte')])
+    radii_np = np.ascontiguousarray(
+        np.asarray(radii, dtype=np.float32).ravel())
+    rules = {None: CUVS_RANGE_PROBE_RULE_AUTO,
+             "gap": CUVS_RANGE_PROBE_RULE_GAP,
+             "cap": CUVS_RANGE_PROBE_RULE_CAP}
+    if rule not in rules:
+        raise ValueError(f"rule must be None, 'gap' or 'cap', not {rule!r}")
+
+    gt = []
+    if ground_truth is not None:
+        gt_distances, gt_indices, gt_offsets = ground_truth
+        for x, dt in ((gt_offsets, 'int64'), (gt_indices, 'int64'),
+                      (gt_distances, 'float32')):
+            if not hasattr(x, "__cuda_array_interface__"):
+                x = device_ndarray(np.ascontiguousarray(x, dtype=dt))
+            x_ai = wrap_array(x)
+            _check_input_array(x_ai, [np.dtype(dt)])
+            gt.append((x, x_ai))
+        if gt[0][1].shape[0] != queries_cai.shape[0] + 1:
+            raise ValueError("ground_truth row_offsets must have "
+                             "n_queries + 1 elements")
+
+    cdef RangeCalibration cal = RangeCalibration()
+    cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
+    cdef cuvsRangeCalibrationParams_t params = NULL
+    cdef cydlpack.DLManagedTensor* queries_dl = cydlpack.dlpack_c(queries_cai)
+    cdef cydlpack.DLManagedTensor* gt_dl[3]
+    cdef int i
+    gt_dl[0] = gt_dl[1] = gt_dl[2] = NULL
+    try:
+        for i in range(len(gt)):
+            gt_dl[i] = cydlpack.dlpack_c(gt[i][1])
+        check_cuvs(cuvsRangeCalibrationParamsCreate(&params))
+        params.radii = <const float*><uintptr_t>radii_np.ctypes.data
+        params.n_radii = radii_np.shape[0]
+        params.coverage = coverage
+        params.alpha = alpha
+        params.list_spread_quantile = list_spread_quantile
+        params.rule = <cuvsRangeProbeRule><int>rules[rule]
+        with cuda_interruptible():
+            check_cuvs(cuvsIvfFlatCalibrateRange(
+                res,
+                params,
+                index.index,
+                queries_dl,
+                gt_dl[0],
+                gt_dl[1],
+                gt_dl[2],
+                cal.calibration
+            ))
+    finally:
+        if params != NULL:
+            check_cuvs(cuvsRangeCalibrationParamsDestroy(params))
+        queries_dl.deleter(queries_dl)
+        for i in range(3):
+            if gt_dl[i] != NULL:
+                gt_dl[i].deleter(gt_dl[i])
+    return cal
+
+
+@auto_sync_resources
+def is_calibration_of(RangeCalibration calibration not None,
+                      Index index not None, resources=None):
+    """
+    Whether a calibration was computed for this index (same metric, number
+    of lists, dimension and centroids), or is a uniform calibration of its
+    metric.
+
+    Parameters
+    ----------
+    calibration : py:class:`cuvs.neighbors.range_calibration.RangeCalibration`
+    index : py:class:`cuvs.neighbors.ivf_flat.Index`
+    {resources_docstring}
+
+    Returns
+    -------
+    bool
+    """
+    cdef bool out = False
+    cdef cuvsResources_t res = <cuvsResources_t>resources.get_c_obj()
+    check_cuvs(cuvsIvfFlatIsCalibrationOf(res, calibration.calibration,
+                                          index.index, &out))
+    return out
 
 
 @auto_sync_resources

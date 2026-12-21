@@ -36,6 +36,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [IVF PQ](/api-reference/c-api-neighbors-ivf-pq)
 - [IVF SQ](/api-reference/c-api-neighbors-ivf-sq)
 - [NN Descent](/api-reference/c-api-neighbors-nn-descent)
+- [Range Search](/api-reference/c-api-neighbors-range-search)
 - [Refine](/api-reference/c-api-neighbors-refine)
 - [Tiered Index](/api-reference/c-api-neighbors-tiered-index)
 - [Vamana](/api-reference/c-api-neighbors-vamana)
