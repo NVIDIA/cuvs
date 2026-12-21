@@ -46,24 +46,26 @@ the Sonatype snapshot repository
 publisher picks that destination itself for any build that is not a release
 tag, and it accepts only versions ending in `-SNAPSHOT`.
 
-The checked-in POMs carry the plain release version, so
-`java/ci/use_snapshot_version.sh` appends `-SNAPSHOT` to every
-`CUVS_JAVA#VERSION_UPDATE_MARKER` section and to the `VERSION=` lines of
-`java/build.sh` and `java/cuvs-lucene/build.sh` in the checkout. Only the job
-that builds cuvs-java decides: `ci/build_java.sh` stamps in GitHub Actions on
-anything but a release build (a release tag, or `build_type: release-candidate`,
-the rule `rapids-is-release-build` applies). Pull-request builds are stamped too,
-so they cover the snapshot build even though they do not publish. Run locally,
-the script changes nothing unless given `--force`.
+The Java and Lucene POMs' version is `${revision}${changelist}`: `revision`
+holds the release version (`ci/release/update-version.sh` maintains it) and
+`changelist` is empty, so a plain local build gets the release version. Only the
+job that builds cuvs-java decides: `ci/build_java.sh` exports
+`MAVEN_ARGS=-Dchangelist=-SNAPSHOT` (Maven reads `MAVEN_ARGS` on every
+invocation) on anything but a release build (`rapids-is-release-build`: a release
+tag, or `build_type: release-candidate`), and the empty changelist on release
+builds. Pull-request builds get `-SNAPSHOT` too, so they cover the snapshot build
+even though they do not publish. The published POMs are flattened, so they carry
+the resolved version rather than the expression.
 
 The jobs that consume that cuvs-java artifact (`ci/build_lucene.sh`,
-`ci/test_java.sh`, `ci/test_lucene.sh`) run the script with `--match` and the
-artifact's `pom.xml`, and stamp exactly when it is a `-SNAPSHOT`. They must not
-decide for themselves: a test job downloads the artifacts of the newest
-`build.yaml` run for its branch and commit, whatever that run's build type, and
-a CI job reproduced locally has no `GITHUB_ACTIONS`. A new script that builds or
-tests the Java modules against a downloaded cuvs-java artifact must do the same;
-scripts that run Maven only for formatting (`ci/checks/run_spotless.sh`) need not.
+`ci/test_java.sh`, `ci/test_lucene.sh`) set the artifact's changelist instead,
+read from its `pom.xml` by `java/ci/artifact_changelist.sh`. They must not decide
+for themselves: a test job downloads the artifacts of the newest `build.yaml` run
+for its branch and commit, whatever that run's build type. A new script that
+builds or tests the Java modules against a downloaded cuvs-java artifact must do
+the same; scripts that run Maven only for formatting (`ci/checks/run_spotless.sh`)
+need not. A script that forgets builds the plain version, which then fails to
+match the artifacts it uses, or the `--snapshot` check before publishing.
 
 A snapshot upload reports no `deployment-state`, so Lucene publication waits only
 for the Java publisher job to succeed. Snapshot runs upload their Maven trees as

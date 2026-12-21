@@ -208,7 +208,7 @@ jobs:
       group: ${{ github.workflow }}-prep-java-maven-gather-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'branch' }}-${{ matrix.module }}
       cancel-in-progress: ${{ github.ref_type == 'tag' }}
     # Release tags publish to Maven Central. Nightlies of main and release/*
-    # publish -SNAPSHOT versions (java/ci/use_snapshot_version.sh) to the
+    # publish -SNAPSHOT versions (-Dchangelist=-SNAPSHOT, ci/build_java.sh) to the
     # Sonatype snapshot repository; a manual dispatch of any other ref, which
     # also defaults to build_type nightly, does not publish.
     if: >-

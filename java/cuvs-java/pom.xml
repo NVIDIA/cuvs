@@ -8,8 +8,7 @@ SPDX-License-Identifier: Apache-2.0
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.nvidia.cuvs</groupId>
     <artifactId>cuvs-java</artifactId>
-    <!-- NOTE: The version automatically gets updated when ci/release/update-version.sh is invoked. -->
-    <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+    <version>${revision}${changelist}</version>
     <name>cuvs-java</name>
     <description>
         This project provides Java bindings for cuVS, enabling approximate nearest neighbors search and clustering
@@ -45,6 +44,12 @@ SPDX-License-Identifier: Apache-2.0
     <packaging>jar</packaging>
 
     <properties>
+        <!--
+            The project version is revision followed by changelist. ci/release/update-version.sh maintains
+            revision; CI builds other than releases pass -Dchangelist=-SNAPSHOT (see java/ci/RELEASE.md).
+        -->
+        <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><revision>27.02.0</revision><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+        <changelist></changelist>
         <maven.compiler.target>22</maven.compiler.target>
         <maven.compiler.source>22</maven.compiler.source>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -139,6 +144,30 @@ SPDX-License-Identifier: Apache-2.0
 
     <build>
         <plugins>
+            <plugin>
+                <!--
+                    Writes this pom to target/pom.xml with only the revision and changelist properties resolved, and
+                    installs that one: the CI artifact, and the pom published from it, must carry the
+                    real version.
+                -->
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>flatten-maven-plugin</artifactId>
+                <version>1.8.0</version>
+                <configuration>
+                    <flattenMode>resolveCiFriendliesOnly</flattenMode>
+                    <outputDirectory>${project.build.directory}</outputDirectory>
+                    <flattenedPomFilename>pom.xml</flattenedPomFilename>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>flatten</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>flatten</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
