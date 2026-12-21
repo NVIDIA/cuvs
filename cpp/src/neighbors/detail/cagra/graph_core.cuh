@@ -827,8 +827,7 @@ void check_duplicates_and_out_of_range(
     num_oor == 0, "%lu out-of-range index node(s) are found in the generated CAGRA graph", num_oor);
 }
 
-// Union-find with parent[v] <= v, so that every root is the smallest id of its component. Path
-// compression with plain stores is safe under concurrent hooking (ECL-CC).
+// FInds the root of x (the smallest id in its component).
 template <typename IdxT>
 __device__ auto uf_find(IdxT* parent, IdxT x) -> IdxT
 {
@@ -845,6 +844,7 @@ __device__ auto uf_find(IdxT* parent, IdxT x) -> IdxT
   return cur;
 }
 
+// Merges the components of a and b. The smaller root becomes the common root.
 template <typename IdxT>
 __device__ void uf_unite(IdxT* parent, IdxT a, IdxT b)
 {
@@ -863,20 +863,23 @@ __device__ void uf_unite(IdxT* parent, IdxT a, IdxT b)
   }
 }
 
-// Unites the endpoints of every edge in a batch of graph rows starting at node `row_offset`.
+// For each edge u -> v: merge the components of u and v, and optionally count v's in-edges.
 template <typename IdxT, class GraphView>
-__global__ void kern_union_edges(GraphView graph_batch,  // [batch_size, degree]
-                                 uint64_t row_offset,
-                                 raft::device_vector_view<IdxT, int64_t> parent)  // [graph_size]
+__global__ void kern_merge_components(
+  GraphView graph_batch,  // [batch_size, degree]
+  uint64_t row_offset,
+  raft::device_vector_view<IdxT, int64_t> parent,  // [graph_size]
+  uint32_t* in_degree)                             // [graph_size] or nullptr
 {
   const uint64_t degree = graph_batch.extent(1);
   const uint64_t tid    = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   if (tid >= graph_batch.extent(0) * degree) { return; }
   const uint64_t row = tid / degree;
-  const uint64_t src = row_offset + row;
-  const uint64_t dst = graph_batch(row, tid % degree);
-  if (dst >= static_cast<uint64_t>(parent.extent(0)) || dst == src) { return; }
-  uf_unite(parent.data_handle(), static_cast<IdxT>(src), static_cast<IdxT>(dst));
+  const IdxT u       = row_offset + row;
+  const IdxT v       = graph_batch(row, tid % degree);
+  if (v >= parent.size() || v == u) { return; }
+  uf_unite(parent.data_handle(), u, v);
+  if (in_degree != nullptr) { atomicAdd(in_degree + v, 1u); }
 }
 
 // Writes the number of components to stats[0] and the size of the largest one to stats[1]; `sizes`
@@ -1027,10 +1030,11 @@ void merge_graph_gpu(
     raft::launch_kernel(res,
                         blocks_union,
                         threads_union,
-                        kern_union_edges<IdxT>,
+                        kern_merge_components<IdxT>,
                         output_view,
                         static_cast<uint64_t>(batch_size) * i_batch,
-                        d_uf_parent);
+                        d_uf_parent,
+                        static_cast<uint32_t*>(nullptr));
 
     d_output_graph.prefetch_next_batch();
     d_mst_graph.prefetch_next_batch();
