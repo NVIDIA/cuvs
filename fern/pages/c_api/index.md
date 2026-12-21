@@ -11,6 +11,7 @@ These pages are generated from the documented public headers in the cuVS source 
 
 - [C API](/api-reference/c-api-core-c-api)
 - [Dataset](/api-reference/c-api-core-dataset)
+- [Filter](/api-reference/c-api-core-filter)
 
 ## Distance
 
@@ -29,7 +30,6 @@ These pages are generated from the documented public headers in the cuVS source 
 - [All Neighbors](/api-reference/c-api-neighbors-all-neighbors)
 - [Brute Force](/api-reference/c-api-neighbors-brute-force)
 - [Cagra](/api-reference/c-api-neighbors-cagra)
-- [Common](/api-reference/c-api-neighbors-common)
 - [HNSW](/api-reference/c-api-neighbors-hnsw)
 - [IVF Flat](/api-reference/c-api-neighbors-ivf-flat)
 - [IVF PQ](/api-reference/c-api-neighbors-ivf-pq)

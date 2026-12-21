@@ -316,7 +316,6 @@ dependencies:
         packages:
           - *rapids_build_backend
           - &setuptools setuptools>=77.0.0
-          - &wheel wheel
   build_py_cuvs:
     common:
       - output_types: [conda]
@@ -578,6 +577,10 @@ dependencies:
       - output_types: [conda]
         packages:
           - nodejs>=22
+          # fern/scripts/java_source.py; the fern-api-reference pre-commit hook pins these too.
+          - tree_sitter>=0.25
+          - tree-sitter-java>=0.23.5
+          - *pytest
   rust:
     common:
       - output_types: [conda]
@@ -595,7 +598,6 @@ dependencies:
     common:
       - output_types: [requirements, constraints, pyproject]
         packages:
-          - *wheel
           - *setuptools
   py_version:
     specific:
