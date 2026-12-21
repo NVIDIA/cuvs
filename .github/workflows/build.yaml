@@ -246,6 +246,11 @@ jobs:
           SHA: ${{ inputs.sha || github.sha }}
           BRANCH: ${{ github.ref_name }}
         run: |
+          # The job's if: compares refs case-insensitively, as GitHub expressions do; this does not.
+          if [[ "${BRANCH}" != main && "${BRANCH}" != release/* ]]; then
+            echo "::error::Snapshots are published only from main and release/*, not ${BRANCH}"
+            exit 1
+          fi
           if ! git merge-base --is-ancestor "${SHA}" "refs/remotes/origin/${BRANCH}"; then
             echo "::error::${SHA} is not on ${BRANCH}; refusing to publish it as a snapshot"
             exit 1

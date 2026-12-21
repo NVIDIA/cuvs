@@ -111,9 +111,10 @@ SPDX-License-Identifier: Apache-2.0
       </plugin>
       <plugin>
         <!--
-            Writes this pom to target/pom.xml with only the revision and changelist properties resolved, like the other
-            modules' flattened poms, so that the CI artifact holds everything needed to publish it, and
-            installs that one.
+            Writes this pom to target/pom.xml with only the revision and changelist properties resolved,
+            like the other modules' flattened poms, so that the CI artifact holds everything needed to
+            publish it. updatePomFile installs that one too: for pom packaging it is off by default, and
+            the source pom would install with an empty changelist.
         -->
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>flatten-maven-plugin</artifactId>
@@ -122,6 +123,7 @@ SPDX-License-Identifier: Apache-2.0
           <flattenMode>resolveCiFriendliesOnly</flattenMode>
           <outputDirectory>${project.build.directory}</outputDirectory>
           <flattenedPomFilename>pom.xml</flattenedPomFilename>
+          <updatePomFile>true</updatePomFile>
         </configuration>
         <executions>
           <execution>

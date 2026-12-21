@@ -85,13 +85,17 @@ by the shared publisher. Known limitations, all accepted for snapshots:
 - Snapshots are published when the build succeeds, before `test.yaml` runs the
   Java and Lucene test suites, as the nightly conda packages are.
 - Between cutting `release/YY.MM` and the version bump on `main`, both branches
-  carry the same `VERSION`, so both nightlies publish `YY.MM.0-SNAPSHOT` and the
-  last one to finish wins.
+  carry the same `VERSION`, so both nightlies publish `YY.MM.0-SNAPSHOT`. Their
+  uploads can interleave, so the latest cuvs-java and Lucene modules may come
+  from different runs even when both succeed.
 - The snapshot publisher deploys coordinates one at a time, cuvs-java first. A
   nightly that is cancelled or fails after that (a Sonatype error on one Lucene
   coordinate, say) leaves a newer cuvs-java next to older Lucene modules, which
   depend on the floating `-SNAPSHOT` of cuvs-java, until the next nightly
-  publishes successfully. Pin a dated snapshot build if that matters.
+  publishes successfully.
+
+If a matching pair matters, pin dated snapshot builds of both cuvs-java and the
+Lucene module: pinning only Lucene leaves its cuvs-java dependency floating.
 
 The Sonatype namespaces must have
 snapshot publishing enabled in the Central Publisher Portal. To consume them,
