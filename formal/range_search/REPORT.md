@@ -95,6 +95,40 @@ and models by reading, and where named with a simulation of its own; none change
   staging below the floor included). The product stays below 2^62 (n_queries < 2^32, a capacity of
   at most 2^30). The unit tests' staging control (`best_staging_test_control`) is not modeled.
   Targets 3 and 6.
+- `bitplane_index.cu`, `level_file.cuh`, `serialize.cuh`, `bitplane_build.cu`, `bitplane_scan.cu`
+  and `ivf_rabitq_bitplane.hpp`: the refine levels past `device_levels` are placed in level order,
+  the next `level_file::host_levels` in pinned host memory and the rest read from the level file
+  while searching (`host_levels = n_levels - device_levels` keeps every refine level pinned; a level
+  file is read with `io_mode::buffered` or `io_mode::direct` only). Before the index changes,
+  `update_levels` checks the header, the sampled records of every level past `device_levels` (the
+  levels it pins included, through a reader of its own) and that the pinned levels' bytes equal
+  their extent in the file; it then drops the levels it held (an attached file and the pinned
+  array), allocates an array of exactly those bytes, reads the pinned levels into it, and opens the
+  file's source with `first_level = device_levels + host_levels`. A failed allocation or read leaves
+  no level past `device_levels` attached. `set_pointers` gives an array pointer to the pinned levels
+  only. The search reads level `l` from the file iff `l >= first_level`, and the refine kernel takes
+  each level's pointer, block layout and slots on its own, so pinned and gathered levels mix in one
+  launch. `sim/level_gather_check.py` draws `first_level` independently of `device_levels`.
+  `serialize` refuses an index with a level on a file or a level past `device_levels` not in
+  memory. The pinned array, a prefix of the levels, stays within `HostArith.pinned_alloc_sizes`; the
+  estimate places each level on the device, in host memory or on the file, at its per-level bytes
+  (target 8). Targets 6 and 9.
+- `common.cuh` (`kMaxIndexRows`, `id_map_t`), `bitplane_index.cu`, `ivf_rabitq_bitplane.hpp`,
+  `build.cuh`, `bitplane_build.cu`, `serialize.cuh`, `row_order.cuh`, `search.cuh` and
+  `search_kernels.cuh`: the id map is stored as uint32 (`bitplane_index::id_map_type`), 4 bytes per
+  row, in device or pinned host memory and in the serialized index. A static_assert ties the type
+  to `kMaxIndexRows` (2^31 - 1), which the index's constructor (before any allocation), the build,
+  the estimate and both loaders check: the host arithmetic's documented bound n_rows < 2^31
+  (target 6). The build stores `first + i` < n_rows. Every read widens the entry to int64 before any
+  arithmetic or output: the sink's indices, the sample filter, the exact level's dataset row
+  (`id * dim`), the gathered pair rows, the order witnesses, `row_positions`, the index-ordered
+  writers and `reorder_rows`, whose inverse (8 bytes per row) checks that the map is a permutation.
+  The deserializer checks every entry is below n_rows (an unsigned entry cannot be negative). The
+  best-first keys hold positions and the sink holds int64 indices, so the keys, the finalization and
+  the radix gate do not depend on the map's type; `sim/row_order_check.py` and
+  `sim/warp_aggregate_check.py` pass. The estimate counts 4 bytes per row for the id map
+  (`HostArith.pinned_alloc_sizes` covers the codes and factors only).
+  Targets 6 and 9.
 
 **Findings:** [FINDINGS.md](FINDINGS.md) lists nineteen:
 - BK-1 (critical), SZ-1 (major) and CA-1 (major), all fixed and re-verified;
