@@ -22,7 +22,7 @@ The published numbers were measured on NVIDIA RTX PRO 4500 Blackwell GPUs (32 GB
 
 The remaining packages (`rmm`, `pylibraft`, `ucxx`, the compilers, CMake, Ninja and Python) came from the same channels on the same day.
 
-Nightly packages move: these nightly builds may no longer be on the channel, and a later nightly of the same release can perform differently. On another host, a build with the CUDA 13.4 environment (`bench_ann_cuda-134_arch-x86_64.yaml`) reproduced the headline values of section 4 within about 5%, with identical answers. To pin an environment, create it from the file, fix the versions that matter (while the channel still has them), and record what you measured with:
+Nightly packages move: these nightly builds may no longer be on the channel, and a later nightly of the same release can perform differently. On another host, a build with the CUDA 13.4 environment (`bench_ann_cuda-134_arch-x86_64.yaml`) reproduced the headline values of section 4 within about 5%, with identical answers. On one host, on deep-10M at about 10 matches per query, the queries per second of the CUDA 13.4 build over those of the CUDA 12.9 build (12 runs of each in ABBA order, 95% confidence intervals, the same recall in both) are 1.040 [1.036, 1.044] uncapped at batch size 1 and 0.984 [0.983, 0.986] at batch size 128; capped at the median answer, at batch size 128, 1.016 [1.015, 1.017] with `select: any` and 0.972 [0.971, 0.973] with `select: best`, so `best` runs at 0.752 of `any` with CUDA 13.4 and at 0.786 with CUDA 12.9. At batch size 128 the difference is in the exact level, whose kernel takes about 1.21 times as long per launch with CUDA 13.4 at the same register count, while the scan kernels run faster; at batch size 1 the kernels take 1.9% less time per query, and the rest of the gain is outside them (launch and runtime overhead). To pin an environment, create it from the file, fix the versions that matter (while the channel still has them), and record what you measured with:
 
 ```bash
 conda env create -n cuvs_bench -f conda/environments/bench_ann_cuda-129_arch-x86_64.yaml
@@ -140,7 +140,7 @@ $G $D/wiki_all_88M-inner/base.f16bin --queries=$D/wiki_all_88M-inner/queries.fbi
 
 A 10M set takes a few minutes on one GPU (deep-10M: about 5 minutes); wiki_all 88M streams its 134.5 GB of rows once.
 
-The packaged `datasets.yaml` already holds the `range` blocks of these datasets. Each run also writes `range_dataset.yaml` into its `--output` directory: the `range` block for a new dataset, with paths relative to the dataset's directory (`range/queries.test.fbin`). The paths of `datasets.yaml` are relative to `--dataset-path`, so prefix each with the dataset's directory name when pasting the block (`deep-10M-inner/range/queries.test.fbin`).
+The packaged `datasets.yaml` already holds the `range` blocks of these datasets. Each run also writes `range_dataset.yaml` into its `--output` directory: the `range` block for a new dataset, with its paths relative to the benchmark's `--dataset-path` (`deep-10M-inner/range/queries.test.fbin`), as the paths of `datasets.yaml` are, so the block pastes into `datasets.yaml` as it is. `generate_groundtruth --dataset-path` sets that directory; by default it is the parent of the dataset file's directory, `D` for the commands above.
 
 ## 4. Headline numbers in about 45 minutes
 

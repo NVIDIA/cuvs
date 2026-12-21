@@ -43,7 +43,7 @@ python -m cuvs_bench.run --dataset wiki_all_10M-inner --dataset-path datasets/ \
 | `tune_query_file`, `tune_groundtruth_file` | Tuning queries and their ground truth at the loosest radius, for algorithms that calibrate their probe margins when the index is built. Keep them disjoint from the queries that are evaluated. |
 | `radii` | Named radii: a fixed `radius`, or a `radii_file` with one radius per query (a `[n_queries, 1]` float32 `.fbin`), and the `groundtruth_file` of the queries at that radius. |
 
-`cuvs_bench.generate_groundtruth` writes this block for the files it generates to `range_dataset.yaml` in its `--output` directory. Its paths are relative to the dataset's directory (`range/queries.test.fbin`), and the paths of `datasets.yaml` are relative to `--dataset-path`: prefix each with the dataset's directory name when adding the block (`wiki_all_10M-inner/range/queries.test.fbin`).
+`cuvs_bench.generate_groundtruth` writes this block for the files it generates to `range_dataset.yaml` in its `--output` directory. Its paths are relative to the benchmark's `--dataset-path`, as the paths of `datasets.yaml` are (`wiki_all_10M-inner/range/queries.test.fbin`), so the block can be added to `datasets.yaml` as it is; the generator's `--dataset-path` option gives that directory (see its options below).
 
 The radius uses the dataset's distance: the inner product for `inner_product` (a pair is in range when its inner product is at least the radius), the squared distance for `euclidean` (in range when at most the radius).
 
@@ -116,6 +116,7 @@ python -m cuvs_bench.generate_groundtruth datasets/wiki_all_10M-inner/base.f16bi
 | `--range-tune-fraction`, `--range-split-seed` | The tune / test split of the queries (default half, seed 5757; `0` disables the split). |
 | `--row-range START:END` | Scan only these rows (ids stay global), to shard the ground truth of a large dataset over GPUs or hosts. Needs fixed radii (`--range-radii`). |
 | `--range-merge SHARD_DIR ...` | Merge the outputs of `--row-range` runs into `--output`. A range answer is the union of its answers on the row ranges, so the merged files are the files of one run over every row. |
+| `--dataset-path` | The `--dataset-path` of the benchmark runs: the paths written to `range_dataset.yaml` are relative to it. Default: the parent of the dataset file's directory, which is the `<dataset-path>/<name>/` layout of cuvs-bench; with `--range-merge`, the parent of the `--output` directory's parent. |
 
 It scans the whole dataset with float32 products, keeps every pair whose float32 distance can be within the loosest bound given its rounding error, and re-scores in float64 every pair whose float32 distance is that close to a decision bound, so the in-range decisions are exact for the float32 radii. It writes the ground truth of every radius for all queries and for each split, the split query files, the per-query radii, a `range_groundtruth.json` with the answer-size statistics, and a `range_dataset.yaml` with the `range` block to add to `datasets.yaml`.
 
