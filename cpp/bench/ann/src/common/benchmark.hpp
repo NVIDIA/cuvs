@@ -8,6 +8,7 @@
 #include "conf.hpp"
 #include "dataset.hpp"
 #include "nvtx_stats.hpp"
+#include "range_groundtruth.hpp"
 #include "util.hpp"
 
 #include <benchmark/benchmark.h>
@@ -17,8 +18,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -429,6 +432,691 @@ void bench_search(::benchmark::State& state,
   }
 }
 
+/** Device-side inputs of the range-search mode, released before the CUDA resources go away. */
+struct range_inputs_base {
+  virtual ~range_inputs_base() = default;
+  virtual void release()       = 0;
+};
+
+namespace detail {
+inline std::vector<std::shared_ptr<range_inputs_base>> range_inputs_registry;
+
+/** Per-thread scratch of the range mode's top-k path (candidates, scores, flags, counts). */
+inline std::vector<std::unique_ptr<ws_buffer>> topk_scratch_pool;
+inline std::mutex topk_scratch_mutex;
+
+inline auto get_topk_scratch(size_t size) -> ws_buffer&
+{
+  auto stream = get_stream_from_global_pool();
+  std::lock_guard guard(topk_scratch_mutex);
+  if (static_cast<int>(topk_scratch_pool.size()) < benchmark_n_threads) {
+    topk_scratch_pool.resize(benchmark_n_threads);
+  }
+  auto& b = topk_scratch_pool[benchmark_thread_id];
+  if (!b || b->size() < size) { b = std::make_unique<ws_buffer>(size, stream); }
+  return *b;
+}
+
+inline void copy_to_host(void* dst, const void* src, size_t bytes)
+{
+  if (bytes == 0) { return; }
+#ifndef BUILD_CPU_ONLY
+  cudaMemcpy(dst, src, bytes, cudaMemcpyDefault);
+#else
+  std::memcpy(dst, src, bytes);
+#endif
+}
+
+inline void copy_to_device(void* dst, const void* src, size_t bytes)
+{
+  if (bytes == 0) { return; }
+#ifndef BUILD_CPU_ONLY
+  cudaMemcpy(dst, src, bytes, cudaMemcpyDefault);
+#else
+  std::memcpy(dst, src, bytes);
+#endif
+}
+
+inline void sync_stream([[maybe_unused]] cudaStream_t stream)
+{
+#ifndef BUILD_CPU_ONLY
+  cudaStreamSynchronize(stream);
+#endif
+}
+}  // namespace detail
+
+/**
+ * Inputs of the range-search mode for one radius: the queries (in the range query type of the
+ * dataset), the radius of each query, and the ground truth.
+ */
+template <typename QT>
+struct range_inputs : public range_inputs_base {
+  std::string radius_name;
+  std::shared_ptr<const range_groundtruth> groundtruth;
+  size_t n_queries = 0;
+  size_t dim       = 0;
+  std::unique_ptr<ws_buffer> queries;
+  std::unique_ptr<ws_buffer> radii;
+  /** The queries in the dataset type, on the device (input of the top-k path's search). */
+  mutable std::unique_ptr<ws_buffer> base_type_queries_;
+
+  void release() override
+  {
+    queries.reset();
+    radii.reset();
+    base_type_queries_.reset();
+  }
+
+  /** The queries in the dataset type `T` on the device (converted once). */
+  template <typename T>
+  [[nodiscard]] auto base_type_queries() const -> const T*
+  {
+    if constexpr (std::is_same_v<T, QT>) {
+      return query_data(MemoryType::kDevice);
+    } else {
+#ifndef BUILD_CPU_ONLY
+      if (!base_type_queries_) {
+        auto stream        = get_stream_from_global_pool();
+        base_type_queries_ = std::make_unique<ws_buffer>(n_queries * dim * sizeof(T), stream);
+        topk_range_ops_instance<T>.convert_queries(
+          query_data(MemoryType::kDevice),
+          reinterpret_cast<T*>(base_type_queries_->data(MemoryType::kDevice)),
+          n_queries * dim,
+          stream);
+        detail::sync_stream(stream);
+      }
+      return reinterpret_cast<const T*>(base_type_queries_->data(MemoryType::kDevice));
+#else
+      throw std::runtime_error("the top-k path of the range mode needs a GPU build");
+#endif
+    }
+  }
+
+  /** Queries in the given memory type. */
+  [[nodiscard]] auto query_data(MemoryType mem) const -> const QT*
+  {
+    if (mem == MemoryType::kDevice) {
+      queries->transfer_data(MemoryType::kDevice, MemoryType::kHost);
+    }
+    return reinterpret_cast<const QT*>(queries->data(mem));
+  }
+  /** Radii in the given memory type. */
+  [[nodiscard]] auto radii_data(MemoryType mem) const -> const float*
+  {
+    if (mem == MemoryType::kDevice) {
+      radii->transfer_data(MemoryType::kDevice, MemoryType::kHost);
+    }
+    return reinterpret_cast<const float*>(radii->data(mem));
+  }
+};
+
+template <typename QT>
+auto make_range_inputs(const configuration::dataset_conf& dataset_conf,
+                       const std::string& radius_name) -> std::shared_ptr<range_inputs<QT>>
+{
+  if (!dataset_conf.range.has_value()) {
+    throw std::runtime_error("dataset '" + dataset_conf.name + "' has no range configuration");
+  }
+  const auto& rc = *dataset_conf.range;
+  auto it        = std::find_if(
+    rc.radii.begin(), rc.radii.end(), [&](const auto& r) { return r.name == radius_name; });
+  if (it == rc.radii.end()) {
+    throw std::runtime_error("dataset '" + dataset_conf.name + "' has no radius '" + radius_name +
+                             "'");
+  }
+  auto in         = std::make_shared<range_inputs<QT>>();
+  in->radius_name = radius_name;
+  in->groundtruth = std::make_shared<range_groundtruth>(it->groundtruth_file,
+                                                        dataset_conf.distance == "inner_product",
+                                                        rc.tie_tolerance,
+                                                        it->radius,
+                                                        it->radii_file);
+  size_t n_rows = 0, n_cols = 0;
+  auto host_queries =
+    read_range_queries<QT>(rc.query_file.value_or(dataset_conf.query_file), n_rows, n_cols);
+  if (n_rows != in->groundtruth->n_queries()) {
+    throw std::runtime_error("the range ground truth of radius '" + radius_name + "' has " +
+                             std::to_string(in->groundtruth->n_queries()) +
+                             " queries, the query file " + std::to_string(n_rows));
+  }
+  in->n_queries = n_rows;
+  in->dim       = n_cols;
+  auto stream   = get_stream_from_global_pool();
+  in->queries   = std::make_unique<ws_buffer>(host_queries.size() * sizeof(QT), stream);
+  std::memcpy(
+    in->queries->data(MemoryType::kHost), host_queries.data(), host_queries.size() * sizeof(QT));
+  const auto& radii = in->groundtruth->radii();
+  in->radii         = std::make_unique<ws_buffer>(radii.size() * sizeof(float), stream);
+  std::memcpy(in->radii->data(MemoryType::kHost), radii.data(), radii.size() * sizeof(float));
+  detail::range_inputs_registry.push_back(in);
+  return in;
+}
+
+/** Percentile (nearest rank) of a sample. */
+inline auto percentile(std::vector<double> v, double p) -> double
+{
+  if (v.empty()) { return 0.0; }
+  std::sort(v.begin(), v.end());
+  auto rank = static_cast<size_t>(std::ceil(p / 100.0 * static_cast<double>(v.size())));
+  rank      = std::min(std::max<size_t>(rank, 1), v.size());
+  return v[rank - 1];
+}
+
+/**
+ * Turns the factor of an algorithm's distances into scores: +1 if its top-k distances are ordered
+ * best first in the direction of the metric, -1 if they are negated (e.g. a negated inner product).
+ */
+inline auto detect_distance_sign(const std::vector<int64_t>& ids,
+                                 const std::vector<float>& distances,
+                                 int64_t n_queries,
+                                 int64_t k,
+                                 int64_t n_rows,
+                                 bool larger_is_better) -> float
+{
+  for (int64_t q = 0; q < n_queries; q++) {
+    int64_t first = -1, last = -1;
+    for (int64_t j = 0; j < k; j++) {
+      auto id = ids[q * k + j];
+      if (id < 0 || id >= n_rows) { continue; }
+      if (first < 0) { first = j; }
+      last = j;
+    }
+    if (first < 0 || last == first) { continue; }
+    auto d0 = distances[q * k + first];
+    auto d1 = distances[q * k + last];
+    if (d0 == d1) { continue; }
+    return (larger_is_better ? d0 > d1 : d0 < d1) ? 1.0f : -1.0f;
+  }
+  return 1.0f;
+}
+
+template <typename T>
+void bench_range_search(::benchmark::State& state,
+                        const configuration::index& index,
+                        std::size_t search_param_ix,
+                        std::shared_ptr<const dataset<T>> dataset,
+                        std::shared_ptr<const range_inputs<range_query_t<T>>> inputs,
+                        bool no_lap_sync,
+                        std::string latency_log)
+{
+  using QT                         = range_query_t<T>;
+  cuvs::bench::benchmark_thread_id = state.thread_index();
+  cuvs::bench::benchmark_n_threads = state.threads();
+  std::size_t queries_processed    = 0;
+
+  // A sticky CUDA error (a kernel fault such as an illegal address) makes every later CUDA call of
+  // the process fail. The first one is recorded once: when the configuration that caused it ends
+  // skipped (`poison_guard`), or at the entry of the next run, before any work of its own. Found at
+  // the entry of the configuration that ran last (`last_config`, whose previous run ended
+  // unskipped with the fault pending), it is that configuration's own error; found at any other
+  // entry, it was left by an earlier benchmark or by unsynchronized work. From then on, every run
+  // of the configuration that owns it fails with "CUDA error <error> in an earlier run of this
+  // configuration (...)", and every other configuration of the process, including the finder of a
+  // fault that is not its own, is not run: "not run: context poisoned by <error>, config <name>"
+  // (or ", found at the entry of <name>", which names the finder; the source is likely the
+  // benchmark that ran just before it, unless an untracked k-NN benchmark ran in between). A
+  // benchmark process runs one dataset type and starts clean.
+  static std::mutex poisoned_mutex;
+  static std::string poisoned_error, poisoned_where, poisoned_config, last_config;
+  auto sticky_error = []() -> std::string {
+#ifndef BUILD_CPU_ONLY
+    (void)cudaGetLastError();                 // clears a non-sticky error (a failed allocation)
+    cudaError_t e = cudaDeviceSynchronize();  // reports a fault still in flight
+    if (e == cudaSuccess) { e = cudaPeekAtLastError(); }
+    if (e != cudaSuccess) {
+      return std::string(cudaGetErrorName(e)) + " (" + cudaGetErrorString(e) + ")";
+    }
+#endif
+    return {};
+  };
+  {
+    std::lock_guard<std::mutex> lock(poisoned_mutex);
+    if (poisoned_error.empty()) {
+      poisoned_error = sticky_error();
+      if (!poisoned_error.empty()) { poisoned_where = "found at the entry of " + state.name(); }
+      // found after a run of this same configuration that did not end skipped: its own fault
+      if (!poisoned_error.empty() && last_config == state.name()) {
+        poisoned_where  = "config " + state.name();
+        poisoned_config = state.name();
+      }
+    }
+    last_config = state.name();
+    if (!poisoned_error.empty() && poisoned_config == state.name()) {
+      state.SkipWithError(
+        "CUDA error " + poisoned_error +
+        " in an earlier run of this configuration (its warm-up or an earlier repetition)");
+      return;
+    }
+    if (!poisoned_error.empty()) {
+      state.SkipWithError("not run: context poisoned by " + poisoned_error + ", " + poisoned_where);
+      return;
+    }
+  }
+  struct poison_check {
+    ::benchmark::State& state;
+    decltype(sticky_error)& check;
+    ~poison_check()
+    {
+      if (!state.skipped()) { return; }
+      auto e = check();
+      if (e.empty()) { return; }
+      std::lock_guard<std::mutex> lock(poisoned_mutex);
+      if (poisoned_error.empty()) {
+        poisoned_error  = e;
+        poisoned_where  = "config " + state.name();
+        poisoned_config = state.name();
+      }
+    }
+  } poison_guard{state, sticky_error};
+
+  const auto& sp_json = index.search_params[search_param_ix];
+  if (state.thread_index() == 0) { dump_parameters(state, sp_json); }
+
+  // The top-k path: any top-k algorithm answers a range search as "search the `topk` nearest
+  // candidates, optionally score them exactly against the dataset (`refine`), keep those within
+  // the radius". Without `topk`, the algorithm's own range search is used.
+  const bool topk_path        = sp_json.contains("topk");
+  const int64_t topk          = topk_path ? sp_json.at("topk").get<int64_t>() : 0;
+  const bool refine           = topk_path && sp_json.value("refine", false);
+  const bool larger_is_better = dataset->distance() == "inner_product";
+
+  const std::size_t n_queries      = sp_json["n_queries"];
+  const std::size_t query_set_size = (inputs->n_queries / n_queries) * n_queries;
+  if (inputs->n_queries < n_queries) {
+    state.SkipWithError("Not enough queries in the range query set. Expected " +
+                        std::to_string(n_queries) + ", actual " +
+                        std::to_string(inputs->n_queries));
+    return;
+  }
+  if (!file_exists(index.file)) {
+    state.SkipWithError("Index file is missing. Run the benchmark in the build mode first.");
+    return;
+  }
+  if (topk_path) {
+    if (topk <= 0) {
+      state.SkipWithError("topk must be positive");
+      return;
+    }
+    if (topk_range_ops_instance<T>.count == nullptr) {
+      state.SkipWithError("The top-k path of the range mode needs a GPU benchmark executable.");
+      return;
+    }
+    if (refine && !std::is_same_v<QT, float>) {
+      state.SkipWithError("refine needs float queries (float or half datasets).");
+      return;
+    }
+  }
+
+  std::ptrdiff_t batch_offset   = (state.thread_index() * n_queries) % query_set_size;
+  std::ptrdiff_t queries_stride = state.threads() * n_queries;
+
+  progress_barrier load_barrier{};
+  if (load_barrier.arrive(1) == 0) {
+    static std::string index_file = "";
+    if (index.file != index_file) {
+      current_algo.reset();
+      index_file = index.file;
+    }
+    std::unique_ptr<typename algo<T>::search_param> search_param;
+    algo<T>* a;
+    try {
+      if (!current_algo || (a = dynamic_cast<algo<T>*>(current_algo.get())) == nullptr) {
+        auto ualgo =
+          create_algo<T>(index.algo, dataset->distance(), dataset->dim(), index.build_param);
+        a = ualgo.get();
+        a->load(index_file);
+        current_algo = std::move(ualgo);
+      }
+      search_param = create_search_param<T>(index.algo, sp_json);
+    } catch (const std::exception& e) {
+      state.SkipWithError("Failed to create an algo: " + std::string(e.what()));
+      return;
+    }
+    if (!topk_path && !a->supports_range_search()) {
+      state.SkipWithError("The algorithm '" + index.algo +
+                          "' has no range search; set `topk` to use its top-k search.");
+      return;
+    }
+    current_algo_props =
+      std::make_unique<algo_property>(std::move(parse_algo_property(a->get_preference(), sp_json)));
+    if (topk_path && (current_algo_props->query_memory_type != MemoryType::kDevice ||
+                      dynamic_cast<algo_gpu*>(a) == nullptr)) {
+      state.SkipWithError("The top-k path of the range mode needs a GPU algorithm.");
+      return;
+    }
+    if (search_param->needs_dataset()) {
+      try {
+        a->set_search_dataset(dataset->base_set(current_algo_props->dataset_memory_type),
+                              dataset->base_set_size());
+      } catch (const std::exception& ex) {
+        state.SkipWithError(
+          "The algorithm '" + index.name +
+          "' requires the base set, but it's not available. Exception: " + std::string(ex.what()));
+        return;
+      }
+    }
+    try {
+      a->set_search_param(*search_param,
+                          dataset->filter_bitset(current_algo_props->dataset_memory_type));
+    } catch (const std::exception& ex) {
+      state.SkipWithError("An error occurred setting search parameters: " + std::string(ex.what()));
+      return;
+    }
+    // Make the device copies of the inputs once, before the threads read them.
+    try {
+      (void)inputs->query_data(current_algo_props->query_memory_type);
+      (void)inputs->radii_data(current_algo_props->query_memory_type);
+      if (topk_path) {
+        (void)inputs->template base_type_queries<T>();
+        if (refine) { (void)dataset->base_set(MemoryType::kDevice); }
+      }
+    } catch (const std::exception& ex) {
+      state.SkipWithError("Preparing the range inputs: " + std::string(ex.what()));
+      return;
+    }
+    load_barrier.arrive(state.threads());
+  } else {
+    load_barrier.wait(state.threads() * 2);
+  }
+  if (state.skipped()) { return; }
+  const auto mem     = current_algo_props->query_memory_type;
+  const auto dim     = inputs->dim;
+  const QT* queries  = reinterpret_cast<const QT*>(inputs->queries->data(mem));
+  const float* radii = reinterpret_cast<const float*>(inputs->radii->data(mem));
+
+  // Output capacity: the largest answer of any batch in the ground truth (which holds the pairs
+  // within the radius widened by the tie tolerance), with some room for false positives.
+  // An algorithm whose answer does not fit searches again into its own storage; the top-k path
+  // grows the buffer (its answer has at most n_queries * topk pairs).
+  const auto& gt  = *inputs->groundtruth;
+  size_t capacity = 0;
+  for (size_t b = 0; b < query_set_size; b += n_queries) {
+    size_t c = 0;
+    for (size_t q = b; q < b + n_queries; q++) {
+      c += gt.n_stored(q);
+    }
+    capacity = std::max(capacity, c);
+  }
+  capacity += capacity / 8 + 1024;
+  if (topk_path) { capacity = std::min(capacity, n_queries * static_cast<size_t>(topk)); }
+
+  constexpr size_t kAlign = 64;
+  auto align              = [](size_t x) { return ((x + kAlign - 1) / kAlign) * kAlign; };
+  int64_t* indices_ptr    = nullptr;
+  float* distances_ptr    = nullptr;
+  int64_t* offsets_ptr    = nullptr;
+  auto acquire_output     = [&](size_t cap) {
+    const size_t idx_bytes  = align(cap * sizeof(int64_t));
+    const size_t dist_bytes = align(cap * sizeof(float));
+    const size_t off_bytes  = (n_queries + 1) * sizeof(int64_t);
+    auto& out_buf  = get_result_buffer_from_global_pool(idx_bytes + dist_bytes + off_bytes);
+    auto* out_base = reinterpret_cast<uint8_t*>(out_buf.data(mem));
+    indices_ptr    = reinterpret_cast<int64_t*>(out_base);
+    distances_ptr  = reinterpret_cast<float*>(out_base + idx_bytes);
+    offsets_ptr    = reinterpret_cast<int64_t*>(out_base + idx_bytes + dist_bytes);
+    capacity       = cap;
+  };
+  acquire_output(capacity);
+
+  // Scratch of the top-k path: candidates and their distances / scores, flags, counts.
+  int64_t* cand_ids     = nullptr;
+  float* cand_dists     = nullptr;
+  uint8_t* cand_flags   = nullptr;
+  int64_t* cand_counts  = nullptr;
+  const T* queries_base = nullptr;
+  const T* dataset_rows = nullptr;
+  float distance_sign   = 1.0f;
+  if (topk_path) {
+    const size_t nk        = n_queries * static_cast<size_t>(topk);
+    const size_t ids_bytes = align(nk * sizeof(int64_t));
+    const size_t d_bytes   = align(nk * sizeof(float));
+    const size_t f_bytes   = align(nk);
+    auto& scratch = detail::get_topk_scratch(ids_bytes + d_bytes + f_bytes + n_queries * 8);
+    auto* base    = reinterpret_cast<uint8_t*>(scratch.data(MemoryType::kDevice));
+    cand_ids      = reinterpret_cast<int64_t*>(base);
+    cand_dists    = reinterpret_cast<float*>(base + ids_bytes);
+    cand_flags    = base + ids_bytes + d_bytes;
+    cand_counts   = reinterpret_cast<int64_t*>(base + ids_bytes + d_bytes + f_bytes);
+    queries_base  = inputs->template base_type_queries<T>();
+    if (refine) { dataset_rows = dataset->base_set(MemoryType::kDevice); }
+  }
+
+  // One batch: the algorithm's range search, or top-k + optional refine + cut.
+  auto run_batch = [&](const algo<T>& alg, size_t offset, bool timed) -> range_search_output {
+    if (!topk_path) {
+      return alg.range_search(queries + offset * dim,
+                              n_queries,
+                              radii + offset,
+                              offsets_ptr,
+                              indices_ptr,
+                              distances_ptr,
+                              static_cast<int64_t>(capacity));
+    }
+    alg.search(queries_base + offset * dim, n_queries, topk, cand_ids, cand_dists);
+    topk_cut_args<T> args;
+    args.n_queries        = n_queries;
+    args.k                = topk;
+    args.dim              = dim;
+    args.neighbors        = cand_ids;
+    args.distances        = cand_dists;
+    args.radii            = radii + offset;
+    args.larger_is_better = larger_is_better;
+    args.distance_sign    = distance_sign;
+    args.refine           = refine;
+    args.inner_product    = larger_is_better;
+    args.dataset          = dataset_rows;
+    args.n_rows           = static_cast<int64_t>(dataset->base_set_size());
+    if constexpr (std::is_same_v<QT, float>) { args.queries = queries + offset * dim; }
+    args.scores      = cand_dists;
+    args.flags       = cand_flags;
+    args.counts      = cand_counts;
+    args.row_offsets = offsets_ptr;
+    args.capacity    = static_cast<int64_t>(capacity);
+    args.stream      = dynamic_cast<const algo_gpu&>(alg).get_sync_stream();
+    auto total       = topk_range_ops_instance<T>.count(args);
+    int64_t reruns   = 0;
+    if (total > args.capacity) {
+      // Grow the output (rare: only false positives exceed the ground-truth based capacity).
+      std::vector<int64_t> h_offsets(n_queries + 1);
+      detail::copy_to_host(h_offsets.data(), offsets_ptr, h_offsets.size() * sizeof(int64_t));
+      acquire_output(static_cast<size_t>(total + total / 8));
+      detail::copy_to_device(offsets_ptr, h_offsets.data(), h_offsets.size() * sizeof(int64_t));
+      args.row_offsets = offsets_ptr;
+      args.capacity    = static_cast<int64_t>(capacity);
+      reruns           = timed ? 1 : 0;
+    }
+    args.indices       = indices_ptr;
+    args.out_distances = distances_ptr;
+    topk_range_ops_instance<T>.compact(args);
+    range_search_output out;
+    out.row_offsets     = offsets_ptr;
+    out.indices         = indices_ptr;
+    out.distances       = distances_ptr;
+    out.n_neighbors     = total;
+    out.n_rerun_queries = reruns;
+    return out;
+  };
+
+  int64_t n_rerun_queries = 0;
+  std::vector<double> latencies;
+
+  {
+    nvtx_stats nvtx_stats{state};
+    nvtx_case nvtx{state.name()};
+    std::unique_ptr<algo<T>> a{nullptr};
+    try {
+      dynamic_cast<algo<T>*>(current_algo.get())->copy().swap(a);
+    } catch (const std::exception& e) {
+      state.SkipWithError("Algo::copy: " + std::string(e.what()));
+      return;
+    }
+    if (topk_path && !refine) {
+      // The direction of the algorithm's distances, from one untimed search of the first batch.
+      try {
+        const size_t nk = n_queries * static_cast<size_t>(topk);
+        a->search(queries_base, n_queries, topk, cand_ids, cand_dists);
+        detail::sync_stream(dynamic_cast<const algo_gpu&>(*a).get_sync_stream());
+        std::vector<int64_t> h_ids(nk);
+        std::vector<float> h_dists(nk);
+        detail::copy_to_host(h_ids.data(), cand_ids, nk * sizeof(int64_t));
+        detail::copy_to_host(h_dists.data(), cand_dists, nk * sizeof(float));
+        distance_sign = detect_distance_sign(h_ids,
+                                             h_dists,
+                                             n_queries,
+                                             topk,
+                                             static_cast<int64_t>(dataset->base_set_size()),
+                                             larger_is_better);
+      } catch (const std::exception& e) {
+        state.SkipWithError("Top-k search: " + std::string(e.what()));
+        return;
+      }
+    }
+    cuda_timer gpu_timer{a};
+    auto start = std::chrono::high_resolution_clock::now();
+    {
+      [[maybe_unused]] auto gpu_all = gpu_timer.lap(no_lap_sync);
+      for (auto _ : state) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        {
+          [[maybe_unused]] auto ntx_lap = nvtx.lap();
+          [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
+          try {
+            auto out = run_batch(*a, batch_offset, true);
+            n_rerun_queries += out.n_rerun_queries;
+          } catch (const std::exception& e) {
+            state.SkipWithError("Benchmark loop: " + std::string(e.what()));
+            break;
+          }
+        }
+        latencies.push_back(std::chrono::duration_cast<std::chrono::duration<double>>(
+                              std::chrono::high_resolution_clock::now() - t0)
+                              .count());
+        batch_offset = (batch_offset + queries_stride) % query_set_size;
+        queries_processed += n_queries;
+      }
+    }
+    auto end      = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::duration<double>>(end - start).count();
+    if (state.thread_index() == 0) { state.counters.insert({{"end_to_end", duration}}); }
+    state.counters.insert({"Latency", {duration, benchmark::Counter::kAvgIterations}});
+    if (gpu_timer.active()) {
+      state.counters.insert({"GPU", {gpu_timer.total_time(), benchmark::Counter::kAvgIterations}});
+    }
+  }
+  state.SetItemsProcessed(queries_processed);
+  state.counters.insert({{"total_queries", queries_processed}});
+  state.counters.insert({{"rerun_queries", static_cast<double>(n_rerun_queries)}});
+  if (state.skipped()) { return; }
+
+  // Per-batch latencies (one batch per iteration; meaningful with the per-iteration sync, which is
+  // the default).
+  if (state.thread_index() == 0) {
+    state.counters.insert({{"Latency_p50", percentile(latencies, 50.0)}});
+    state.counters.insert({{"Latency_p99", percentile(latencies, 99.0)}});
+    if (!latency_log.empty()) {
+      static std::mutex log_mutex;
+      std::lock_guard<std::mutex> guard(log_mutex);
+      std::ofstream log(latency_log, std::ios::app);
+      nlohmann::json j;
+      j["name"]        = state.name();
+      j["radius"]      = inputs->radius_name;
+      j["n_queries"]   = n_queries;
+      j["threads"]     = state.threads();
+      j["iterations"]  = state.iterations();
+      j["latencies_s"] = latencies;
+      log << j.dump() << "\n";
+    }
+  }
+
+  // The quality of the answers, from one untimed pass over all full batches. The answers do not
+  // depend on the batch a query is searched in, so this pass sees what the timed loop returned.
+  // Google Benchmark calls this function once per trial (growing the iteration count); the pass
+  // runs in the first trial only and later trials report its counters.
+  if (state.thread_index() != 0) { return; }
+  static std::map<std::string, std::vector<std::pair<std::string, double>>> eval_cache;
+  const auto eval_key = state.name() + "#" + inputs->radius_name + "#" + std::to_string(n_queries);
+  if (auto it = eval_cache.find(eval_key); it != eval_cache.end()) {
+    for (const auto& [name, value] : it->second) {
+      state.counters.insert({{name, value}});
+    }
+    return;
+  }
+  std::unique_ptr<algo<T>> a{nullptr};
+  dynamic_cast<algo<T>*>(current_algo.get())->copy().swap(a);
+  range_metrics metrics;
+  size_t n_truncated  = 0;
+  size_t n_returned   = 0;
+  size_t n_duplicates = 0;
+  std::vector<int64_t> row;
+  std::vector<int64_t> h_offsets(n_queries + 1);
+  std::vector<int64_t> h_indices;
+  for (size_t b = 0; b < query_set_size; b += n_queries) {
+    range_search_output out;
+    try {
+      out = run_batch(*a, b, false);
+    } catch (const std::exception& e) {
+      state.SkipWithError("Recall evaluation: " + std::string(e.what()));
+      return;
+    }
+    detail::copy_to_host(h_offsets.data(), out.row_offsets, h_offsets.size() * sizeof(int64_t));
+    h_indices.resize(out.n_neighbors);
+    detail::copy_to_host(h_indices.data(), out.indices, h_indices.size() * sizeof(int64_t));
+    for (size_t i = 0; i < n_queries; i++) {
+      const auto row_begin = h_offsets[i] - h_offsets[0];
+      const auto row_len   = h_offsets[i + 1] - h_offsets[i];
+      // Pairs returned twice count once (and are reported as duplicates).
+      row.assign(h_indices.begin() + row_begin, h_indices.begin() + row_begin + row_len);
+      std::sort(row.begin(), row.end());
+      const auto n_unique = std::unique(row.begin(), row.end()) - row.begin();
+      n_returned += row_len;
+      n_duplicates += row_len - n_unique;
+      metrics.add(gt.compare(b + i, row.data(), n_unique));
+      // Every one of the top-k candidates is in range: the answer may be cut short at k.
+      if (topk_path && row_len >= topk) { n_truncated++; }
+    }
+  }
+  const double nq = static_cast<double>(std::max<size_t>(metrics.n_queries, 1));
+  state.counters.insert({{"Recall", metrics.pair_recall()}});
+  state.counters.insert({{"recall_mean", metrics.recall_mean()}});
+  state.counters.insert({{"recall_p01", metrics.recall_quantile(0.01)}});
+  state.counters.insert({{"share_q_recall_ge_0.99", metrics.share_ge_0_99()}});
+  state.counters.insert({{"meets_target", metrics.share_ge_0_99() >= 0.99 ? 1.0 : 0.0}});
+  state.counters.insert({{"precision", metrics.precision()}});
+  state.counters.insert({{"pair_recall_strict", metrics.pair_recall_strict()}});
+  state.counters.insert({{"precision_strict", metrics.precision_strict()}});
+  state.counters.insert({{"answer_mean", static_cast<double>(metrics.n_true) / nq}});
+  state.counters.insert({{"answer_max", static_cast<double>(metrics.answer_max)}});
+  state.counters.insert({{"returned_mean", static_cast<double>(metrics.returned) / nq}});
+  state.counters.insert({{"evaluated_queries", static_cast<double>(metrics.n_queries)}});
+  state.counters.insert(
+    {{"duplicate_share",
+      static_cast<double>(n_duplicates) / static_cast<double>(std::max<size_t>(n_returned, 1))}});
+  if (topk_path) {
+    state.counters.insert({{"truncated_share", static_cast<double>(n_truncated) / nq}});
+    state.counters.insert({{"distance_sign", static_cast<double>(distance_sign)}});
+  }
+  auto& cached = eval_cache[eval_key];
+  for (const auto& name : {"Recall",
+                           "recall_mean",
+                           "recall_p01",
+                           "share_q_recall_ge_0.99",
+                           "meets_target",
+                           "precision",
+                           "pair_recall_strict",
+                           "precision_strict",
+                           "answer_mean",
+                           "answer_max",
+                           "returned_mean",
+                           "evaluated_queries",
+                           "duplicate_share",
+                           "truncated_share",
+                           "distance_sign"}) {
+    if (auto c = state.counters.find(name); c != state.counters.end()) {
+      cached.emplace_back(name, c->second.value);
+    }
+  }
+}
+
 inline void printf_usage()
 {
   ::benchmark::PrintDefaultHelp();
@@ -442,6 +1130,7 @@ inline void printf_usage()
     "          [--mode=<latency|throughput>\n"
     "          [--threads=min[:max]]\n"
     "          [--no-lap-sync]\n"
+    "          [--latency_log=<file>]\n"
     "          <conf>.json\n"
     "\n"
     "Note the non-standard benchmark parameters:\n"
@@ -469,7 +1158,14 @@ inline void printf_usage()
     "  --no-lap-sync disable CUDA event synchronization between benchmark iterations. If a GPU"
     " algorithm has no sync with CPU, this can make the GPU processing significantly lag behind the"
     " CPU scheduling. Then this also hides the scheduling latencies and thus improves the measured"
-    " throughput (QPS). Note there's a sync at the end of the benchmark loop in any case.\n");
+    " throughput (QPS). Note there's a sync at the end of the benchmark loop in any case.\n"
+    "  --latency_log=<file> range search mode: append the per-batch latencies of every benchmark to"
+    " <file> as JSON lines (inputs for serving simulations).\n"
+    "\n"
+    "Range search mode: when the configuration's search_basic_param has a \"radius\" entry, the"
+    " search benchmarks run range search with that radius of the dataset's \"range\" block and "
+    "report"
+    " tie-tolerant range metrics instead of the top-k recall.\n");
 }
 
 template <typename T>
@@ -523,6 +1219,35 @@ void register_search(std::shared_ptr<const dataset<T>> dataset,
 }
 
 template <typename T>
+void register_range_search(std::shared_ptr<const dataset<T>> dataset,
+                           std::shared_ptr<const range_inputs<range_query_t<T>>> inputs,
+                           std::vector<configuration::index>& indices,
+                           Mode metric_objective,
+                           const std::vector<int>& threads,
+                           bool no_lap_sync,
+                           const std::string& latency_log)
+{
+  for (auto& index : indices) {
+    for (std::size_t i = 0; i < index.search_params.size(); i++) {
+      auto suf = static_cast<std::string>(index.search_params[i]["override_suffix"]);
+      index.search_params[i].erase("override_suffix");
+      auto* b = ::benchmark::RegisterBenchmark(index.name + suf,
+                                               bench_range_search<T>,
+                                               index,
+                                               i,
+                                               dataset,
+                                               inputs,
+                                               no_lap_sync,
+                                               latency_log)
+                  ->Unit(benchmark::kMillisecond)
+                  ->MeasureProcessCPUTime()
+                  ->UseRealTime();
+      if (metric_objective == Mode::kThroughput) { b->ThreadRange(threads[0], threads[1]); }
+    }
+  }
+}
+
+template <typename T>
 void dispatch_benchmark(std::string cmdline,
                         configuration& conf,
                         bool force_overwrite,
@@ -531,7 +1256,8 @@ void dispatch_benchmark(std::string cmdline,
                         kv_series override_kv,
                         Mode metric_objective,
                         const std::vector<int>& threads,
-                        bool no_lap_sync)
+                        bool no_lap_sync,
+                        const std::string& latency_log)
 {
   ::benchmark::AddCustomContext("command_line", cmdline);
   for (auto [key, value] : host_info()) {
@@ -604,7 +1330,17 @@ void dispatch_benchmark(std::string cmdline,
     for (auto& index : indices) {
       index.search_params = apply_overrides(index.search_params, override_kv);
     }
-    register_search<T>(dataset, indices, metric_objective, threads, no_lap_sync);
+    const auto range_radius = indices.empty() ? std::nullopt : indices.front().range_radius;
+    if (range_radius.has_value()) {
+      ::benchmark::AddCustomContext("range_radius", *range_radius);
+      auto inputs = make_range_inputs<range_query_t<T>>(dataset_conf, *range_radius);
+      log_info(
+        "Range search with radius '%s' over %zu queries", range_radius->c_str(), inputs->n_queries);
+      register_range_search<T>(
+        dataset, inputs, indices, metric_objective, threads, no_lap_sync, latency_log);
+    } else {
+      register_search<T>(dataset, indices, metric_objective, threads, no_lap_sync);
+    }
   }
 }
 
@@ -638,6 +1374,7 @@ inline auto run_main(int argc, char** argv) -> int
   std::string new_override_kv = "";
   std::string mode            = "latency";
   std::string threads_arg_txt = "";
+  std::string latency_log     = "";
   std::vector<int> threads    = {1, -1};  // min_thread, max_thread
   kv_series override_kv{};
 
@@ -669,7 +1406,8 @@ inline auto run_main(int argc, char** argv) -> int
         parse_string_flag(argv[i], "--index_prefix", index_prefix) ||
         parse_string_flag(argv[i], "--mode", mode) ||
         parse_string_flag(argv[i], "--override_kv", new_override_kv) ||
-        parse_string_flag(argv[i], "--threads", threads_arg_txt)) {
+        parse_string_flag(argv[i], "--threads", threads_arg_txt) ||
+        parse_string_flag(argv[i], "--latency_log", latency_log)) {
       if (!threads_arg_txt.empty()) {
         auto threads_arg = split(threads_arg_txt, ':');
         threads[0]       = std::stoi(threads_arg[0]);
@@ -739,7 +1477,8 @@ inline auto run_main(int argc, char** argv) -> int
                               override_kv,
                               metric_objective,
                               threads,
-                              no_lap_sync);
+                              no_lap_sync,
+                              latency_log);
   } else if (dtype == "half") {
     dispatch_benchmark<half>(cmdline,
                              conf,
@@ -749,7 +1488,8 @@ inline auto run_main(int argc, char** argv) -> int
                              override_kv,
                              metric_objective,
                              threads,
-                             no_lap_sync);
+                             no_lap_sync,
+                             latency_log);
   } else if (dtype == "uint8") {
     dispatch_benchmark<std::uint8_t>(cmdline,
                                      conf,
@@ -759,7 +1499,8 @@ inline auto run_main(int argc, char** argv) -> int
                                      override_kv,
                                      metric_objective,
                                      threads,
-                                     no_lap_sync);
+                                     no_lap_sync,
+                                     latency_log);
   } else if (dtype == "int8") {
     dispatch_benchmark<std::int8_t>(cmdline,
                                     conf,
@@ -769,7 +1510,8 @@ inline auto run_main(int argc, char** argv) -> int
                                     override_kv,
                                     metric_objective,
                                     threads,
-                                    no_lap_sync);
+                                    no_lap_sync,
+                                    latency_log);
   } else {
     log_error("datatype '%s' is not supported", dtype.c_str());
     return -1;
@@ -783,6 +1525,11 @@ inline auto run_main(int argc, char** argv) -> int
   // to a shared library it depends on (dynamic benchmark executable).
   current_algo.reset();
   current_algo_props.reset();
+  for (auto& inputs : detail::range_inputs_registry) {
+    inputs->release();
+  }
+  detail::range_inputs_registry.clear();
+  detail::topk_scratch_pool.clear();
   reset_global_device_resources();
   return 0;
 }

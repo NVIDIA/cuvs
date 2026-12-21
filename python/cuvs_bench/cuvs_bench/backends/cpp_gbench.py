@@ -162,6 +162,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 "distance": dataset.distance_metric,
             }
             # groundtruth_neighbors_file is optional in C++
+            if dataset.metadata.get("range"):
+                dataset_config["range"] = dataset.metadata["range"]
             if dataset.groundtruth_neighbors_file:
                 dataset_config["groundtruth_neighbors_file"] = (
                     dataset.groundtruth_neighbors_file
@@ -410,6 +412,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 "distance": dataset.distance_metric,
             }
             # groundtruth_neighbors_file is optional in C++, but needed for recall calculation
+            if dataset.metadata.get("range"):
+                dataset_config["range"] = dataset.metadata["range"]
             if dataset.groundtruth_neighbors_file:
                 dataset_config["groundtruth_neighbors_file"] = (
                     dataset.groundtruth_neighbors_file
@@ -427,9 +431,12 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 for idx in indexes
             ]
 
+            search_basic_param = {"k": k, "batch_size": batch_size}
+            if self.config.get("range_radius"):
+                search_basic_param["radius"] = self.config["range_radius"]
             config = {
                 "dataset": dataset_config,
-                "search_basic_param": {"k": k, "batch_size": batch_size},
+                "search_basic_param": search_basic_param,
                 "index": index_list,
             }
             json.dump(config, f, indent=2)
@@ -463,6 +470,14 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             cmd.append("--force")
         if search_threads:
             cmd.append(f"--threads={search_threads}")
+        if self.config.get("range_radius"):
+            # Per-batch latencies of the range search (serving-simulation
+            # inputs), next to the search results.
+            latency_log = (
+                output_dir / f"{self.output_filename[1]}.latencies.jsonl"
+            )
+            latency_log.unlink(missing_ok=True)
+            cmd.append(f"--latency_log={latency_log}")
 
         cmd.append(temp_config_path)
 

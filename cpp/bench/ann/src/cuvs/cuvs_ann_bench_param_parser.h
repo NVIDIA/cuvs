@@ -12,6 +12,7 @@
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
 #include "cuvs_ivf_flat_wrapper.h"
 extern template class cuvs::bench::cuvs_ivf_flat<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_flat<half, int64_t>;
 extern template class cuvs::bench::cuvs_ivf_flat<uint8_t, int64_t>;
 extern template class cuvs::bench::cuvs_ivf_flat<int8_t, int64_t>;
 #endif
@@ -29,6 +30,7 @@ extern template class cuvs::bench::cuvs_ivf_pq<int8_t, int64_t>;
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
 extern template class cuvs::bench::cuvs_ivf_rabitq<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq<half, int64_t>;
 #endif
 #if defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA) || defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB) || \
   defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA_DISKANN)
@@ -93,7 +95,9 @@ template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_ivf_flat<T, IdxT>::search_param& param)
 {
-  param.ivf_flat_params.n_probes = conf.at("nprobe");
+  // Range search probes by margin, not by count: `nprobe` is only needed by top-k search.
+  if (conf.contains("nprobe")) { param.ivf_flat_params.n_probes = conf.at("nprobe"); }
+  if (conf.contains("probe_margin")) { param.probe_margin = conf.at("probe_margin").get<float>(); }
 }
 #endif
 

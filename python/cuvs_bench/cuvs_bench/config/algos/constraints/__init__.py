@@ -71,6 +71,8 @@ def cuvs_ivf_pq_search(params, build_params, k, batch_size):
 
 
 def cuvs_cagra_search(params, build_params, k, batch_size):
+    # In the range mode's top-k path, `topk` is the number of candidates.
+    k = params.get("topk", k)
     if "itopk" in params:
         return params["itopk"] >= k
     return True

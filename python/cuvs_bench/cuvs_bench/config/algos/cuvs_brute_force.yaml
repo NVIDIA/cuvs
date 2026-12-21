@@ -3,3 +3,9 @@ groups:
   base:
     build:
     search:
+  # Range search (--range-radius) through the top-k path: exact top-k, cut at
+  # the radius. Only `topk` limits the answer.
+  range_topk:
+    build:
+    search:
+      topk: [1024, 16384, 262144]

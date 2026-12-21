@@ -113,6 +113,9 @@ class DatasetConfig:
         Vector dimensions
     subset_size : Optional[int]
         Subset size for testing
+    range : Optional[dict]
+        The dataset's ``range`` block (range-search mode), with resolved
+        file paths
     """
 
     name: str
@@ -123,6 +126,25 @@ class DatasetConfig:
     distance: str = "euclidean"
     dims: Optional[int] = None
     subset_size: Optional[int] = None
+    range: Optional[Dict[str, Any]] = None
+
+
+def _resolve_range(range_conf, resolve):
+    """Copy of a dataset ``range`` block with its file paths resolved."""
+    if not range_conf:
+        return None
+    out = dict(range_conf)
+    for key in ("query_file", "tune_query_file", "tune_groundtruth_file"):
+        if key in out:
+            out[key] = resolve(out[key])
+    out["radii"] = []
+    for r in range_conf.get("radii", []):
+        r = dict(r)
+        for key in ("groundtruth_file", "radii_file"):
+            if key in r:
+                r[key] = resolve(r[key])
+        out["radii"].append(r)
+    return out
 
 
 class ConfigLoader(ABC):
@@ -295,6 +317,7 @@ class ConfigLoader(ABC):
             distance=dataset_conf.get("distance", "euclidean"),
             dims=dataset_conf.get("dims"),
             subset_size=subset_size,
+            range=_resolve_range(dataset_conf.get("range"), _resolve),
         )
 
     def load_yaml_file(self, file_path: str) -> dict:
@@ -441,6 +464,7 @@ class CppGBenchConfigLoader(ConfigLoader):
         batch_size = kwargs.get("batch_size", 10000)
         executable_dir = kwargs.get("executable_dir")
         search_device = kwargs.get("search_device")
+        range_radius = kwargs.get("range_radius")
 
         config_path = self.config_path
 
@@ -497,6 +521,7 @@ class CppGBenchConfigLoader(ConfigLoader):
                             batch_size,
                             executable_dir,
                             executable_algo=run_algo,
+                            range_radius=range_radius,
                         )
                     )
                 except FileNotFoundError:
@@ -513,10 +538,15 @@ class CppGBenchConfigLoader(ConfigLoader):
                     "algos_conf": algos_conf,
                     "conf_file": {
                         "dataset": dataset_conf,
-                        "search_basic_param": {
-                            "k": count,
-                            "batch_size": batch_size,
-                        },
+                        "search_basic_param": dict(
+                            k=count,
+                            batch_size=batch_size,
+                            **(
+                                {"radius": range_radius}
+                                if range_radius
+                                else {}
+                            ),
+                        ),
                     },
                 }
                 result.append((algo, group, group_conf, group_meta))
@@ -623,6 +653,7 @@ class CppGBenchConfigLoader(ConfigLoader):
                     "dataset": data["dataset"],
                     "output_filename": file_name,
                     "algo": index_configs[0].algo if index_configs else "",
+                    "range_radius": kwargs.get("range_radius"),
                 },
             )
             benchmark_configs.append(config)
@@ -726,6 +757,7 @@ class CppGBenchConfigLoader(ConfigLoader):
         batch_size: int,
         executable_dir: Optional[str] = None,
         executable_algo: Optional[str] = None,
+        range_radius: Optional[str] = None,
     ) -> Tuple[str, str, Tuple[str, str]]:
         """
         Find the executable for the given algorithm and group.
@@ -747,6 +779,9 @@ class CppGBenchConfigLoader(ConfigLoader):
         executable_algo : Optional[str]
             Algorithm whose executable runs, if not ``algo``. The result file
             names still use ``algo``.
+        range_radius : Optional[str]
+            Range-search mode: the name of the dataset radius, which replaces
+            ``k`` in the search result file name.
 
         Returns
         -------
@@ -755,7 +790,11 @@ class CppGBenchConfigLoader(ConfigLoader):
             and the file name.
         """
         executable = algos_conf[executable_algo or algo]["executable"]
-        file_name = (f"{algo},{group}", f"{algo},{group},k{k},bs{batch_size}")
+        size_key = range_radius if range_radius else f"k{k}"
+        file_name = (
+            f"{algo},{group}",
+            f"{algo},{group},{size_key},bs{batch_size}",
+        )
         build_path = self.get_build_path(executable, executable_dir)
         if build_path:
             return executable, build_path, file_name

@@ -140,3 +140,130 @@
   query_file: deep-100M/query.public.10K.fbin
   groundtruth_neighbors_file: deep-100M/groundtruth.public.10K.ibin
   distance: euclidean
+
+# Unit-normalized copies for range search (inner product = cosine).
+# Prepared, with their range ground truth, as in the cuvs-bench page "Reproducing the Range Search
+# Benchmarks".
+# Top-k mode reads the float16 queries; range mode reads the float32 test queries.
+- name: deep-10M-inner
+  dims: 96
+  base_file: deep-10M-inner/base.f16bin
+  query_file: deep-10M-inner/queries.f16bin
+  distance: inner_product
+  range:
+    tie_tolerance: 0.0001
+    query_file: deep-10M-inner/range/queries.test.fbin
+    tune_query_file: deep-10M-inner/range/queries.tune.fbin
+    tune_groundtruth_file: deep-10M-inner/range/groundtruth.range.r10k.tune.bin
+    radii:
+      - name: r10
+        radius: 0.7989
+        groundtruth_file: deep-10M-inner/range/groundtruth.range.r10.test.bin
+      - name: r100
+        radius: 0.7553
+        groundtruth_file: deep-10M-inner/range/groundtruth.range.r100.test.bin
+      - name: r1k
+        radius: 0.6974
+        groundtruth_file: deep-10M-inner/range/groundtruth.range.r1k.test.bin
+      - name: r10k
+        radius: 0.612
+        groundtruth_file: deep-10M-inner/range/groundtruth.range.r10k.test.bin
+
+- name: bigann-10M-inner
+  dims: 128
+  base_file: bigann-10M-inner/base.f16bin
+  query_file: bigann-10M-inner/queries.f16bin
+  distance: inner_product
+  range:
+    tie_tolerance: 0.0001
+    query_file: bigann-10M-inner/range/queries.test.fbin
+    tune_query_file: bigann-10M-inner/range/queries.tune.fbin
+    tune_groundtruth_file: bigann-10M-inner/range/groundtruth.range.r10k.tune.bin
+    radii:
+      - name: r10
+        radius: 0.8886
+        groundtruth_file: bigann-10M-inner/range/groundtruth.range.r10.test.bin
+      - name: r100
+        radius: 0.8623
+        groundtruth_file: bigann-10M-inner/range/groundtruth.range.r100.test.bin
+      - name: r1k
+        radius: 0.8283
+        groundtruth_file: bigann-10M-inner/range/groundtruth.range.r1k.test.bin
+      - name: r10k
+        radius: 0.7816
+        groundtruth_file: bigann-10M-inner/range/groundtruth.range.r10k.test.bin
+
+- name: text2image-10M-inner
+  dims: 200
+  base_file: text2image-10M-inner/base.f16bin
+  query_file: text2image-10M-inner/queries.f16bin
+  distance: inner_product
+  range:
+    tie_tolerance: 0.0001
+    query_file: text2image-10M-inner/range/queries.test.fbin
+    tune_query_file: text2image-10M-inner/range/queries.tune.fbin
+    tune_groundtruth_file: text2image-10M-inner/range/groundtruth.range.r10k.tune.bin
+    radii:
+      - name: r10
+        radius: 0.515
+        groundtruth_file: text2image-10M-inner/range/groundtruth.range.r10.test.bin
+      - name: r100
+        radius: 0.4846
+        groundtruth_file: text2image-10M-inner/range/groundtruth.range.r100.test.bin
+      - name: r1k
+        radius: 0.4444
+        groundtruth_file: text2image-10M-inner/range/groundtruth.range.r1k.test.bin
+      - name: r10k
+        radius: 0.3895
+        groundtruth_file: text2image-10M-inner/range/groundtruth.range.r10k.test.bin
+
+- name: wiki_all_10M-inner
+  dims: 768
+  base_file: wiki_all_10M-inner/base.f16bin
+  query_file: wiki_all_10M-inner/queries.f16bin
+  distance: inner_product
+  range:
+    tie_tolerance: 0.0001
+    query_file: wiki_all_10M-inner/range/queries.test.fbin
+    tune_query_file: wiki_all_10M-inner/range/queries.tune.fbin
+    tune_groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.r10k.tune.bin
+    radii:
+      - name: r10
+        radius: 0.6824
+        groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.r10.test.bin
+      - name: r100
+        radius: 0.6252
+        groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.r100.test.bin
+      - name: r1k
+        radius: 0.5593
+        groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.r1k.test.bin
+      - name: r10k
+        radius: 0.4785
+        groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.r10k.test.bin
+      - name: knn100
+        radii_file: wiki_all_10M-inner/range/radii.knn100.test.fbin
+        groundtruth_file: wiki_all_10M-inner/range/groundtruth.range.knn100.test.bin
+
+- name: wiki_all_88M-inner
+  dims: 768
+  base_file: wiki_all_88M-inner/base.f16bin
+  query_file: wiki_all_88M-inner/queries.f16bin
+  distance: inner_product
+  range:
+    tie_tolerance: 0.0001
+    query_file: wiki_all_88M-inner/range/queries.test.fbin
+    tune_query_file: wiki_all_88M-inner/range/queries.tune.fbin
+    tune_groundtruth_file: wiki_all_88M-inner/range/groundtruth.range.r10k.tune.bin
+    radii:
+      - name: r10
+        radius: 0.76
+        groundtruth_file: wiki_all_88M-inner/range/groundtruth.range.r10.test.bin
+      - name: knn100eq
+        radius: 0.6945
+        groundtruth_file: wiki_all_88M-inner/range/groundtruth.range.knn100eq.test.bin
+      - name: r1k
+        radius: 0.63
+        groundtruth_file: wiki_all_88M-inner/range/groundtruth.range.r1k.test.bin
+      - name: r10k
+        radius: 0.56
+        groundtruth_file: wiki_all_88M-inner/range/groundtruth.range.r10k.test.bin

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -25,6 +25,37 @@ class configuration {
     int batch_size;
     int k;
     std::vector<nlohmann::json> search_params;
+    /** Range mode: the name of the dataset radius to search with (search_basic_param.radius). */
+    std::optional<std::string> range_radius{std::nullopt};
+  };
+
+  /** One named radius of a range-search dataset. */
+  struct range_radius_conf {
+    std::string name;
+    /** The radius of every query, or empty if `radii_file` gives one per query. */
+    std::optional<float> radius{std::nullopt};
+    /** A [n_queries, 1] float32 .fbin with the radius of each query. */
+    std::optional<std::string> radii_file{std::nullopt};
+    /** The range ground truth of the queries at this radius (big-ann-benchmarks range format). */
+    std::string groundtruth_file;
+  };
+
+  /** The `range` block of a dataset: what the range-search mode needs. */
+  struct range_conf {
+    /**
+     * Pairs whose distance is within this tolerance of the radius count either way: a pair is a
+     * miss only if it is inside the radius by more than the tolerance, and a false positive only
+     * if it is outside by more than the tolerance.
+     */
+    double tie_tolerance{0.0};
+    /** Queries of the range mode, if not the dataset's query file (e.g. float queries for a half
+     * base set). */
+    std::optional<std::string> query_file{std::nullopt};
+    std::vector<range_radius_conf> radii;
+    /** Tuning queries and their ground truth at the loosest radius, for algorithms that
+     * calibrate at build time. */
+    std::optional<std::string> tune_query_file{std::nullopt};
+    std::optional<std::string> tune_groundtruth_file{std::nullopt};
   };
 
   struct dataset_conf {
@@ -44,6 +75,8 @@ class configuration {
     std::string dtype;
 
     std::optional<double> filtering_rate{std::nullopt};
+
+    std::optional<range_conf> range{std::nullopt};
   };
 
   [[nodiscard]] inline auto get_dataset_conf() const -> const dataset_conf&
@@ -94,6 +127,7 @@ class configuration {
       dataset_conf_.groundtruth_neighbors_file =
         combine_path(data_prefix, conf.at("groundtruth_neighbors_file"));
     }
+    if (conf.contains("range")) { parse_range(conf.at("range"), data_prefix); }
     if (conf.contains("subset_first_row")) {
       dataset_conf_.subset_first_row = conf.at("subset_first_row");
     }
@@ -119,21 +153,52 @@ class configuration {
       }
     }
   }
+  inline void parse_range(const nlohmann::json& conf, const std::string& data_prefix)
+  {
+    range_conf r;
+    if (conf.contains("tie_tolerance")) { r.tie_tolerance = conf.at("tie_tolerance"); }
+    if (conf.contains("query_file")) {
+      r.query_file = combine_path(data_prefix, conf.at("query_file"));
+    }
+    if (conf.contains("tune_query_file")) {
+      r.tune_query_file = combine_path(data_prefix, conf.at("tune_query_file"));
+    }
+    if (conf.contains("tune_groundtruth_file")) {
+      r.tune_groundtruth_file = combine_path(data_prefix, conf.at("tune_groundtruth_file"));
+    }
+    for (const auto& rc : conf.at("radii")) {
+      range_radius_conf c;
+      c.name             = rc.at("name");
+      c.groundtruth_file = combine_path(data_prefix, rc.at("groundtruth_file"));
+      if (rc.contains("radius")) { c.radius = rc.at("radius").get<float>(); }
+      if (rc.contains("radii_file")) {
+        c.radii_file = combine_path(data_prefix, rc.at("radii_file"));
+      }
+      r.radii.push_back(std::move(c));
+    }
+    dataset_conf_.range = std::move(r);
+  }
+
   inline void parse_index(const nlohmann::json& index_conf,
                           const nlohmann::json& search_basic_conf,
                           std::string index_prefix)
   {
     const int batch_size = search_basic_conf.at("batch_size");
     const int k          = search_basic_conf.at("k");
+    std::optional<std::string> range_radius{std::nullopt};
+    if (search_basic_conf.contains("radius")) {
+      range_radius = search_basic_conf.at("radius").get<std::string>();
+    }
 
     for (const auto& conf : index_conf) {
       index index;
-      index.name        = conf.at("name");
-      index.algo        = conf.at("algo");
-      index.build_param = conf.at("build_param");
-      index.file        = combine_path(index_prefix, conf.at("file"));
-      index.batch_size  = batch_size;
-      index.k           = k;
+      index.name         = conf.at("name");
+      index.algo         = conf.at("algo");
+      index.build_param  = conf.at("build_param");
+      index.file         = combine_path(index_prefix, conf.at("file"));
+      index.batch_size   = batch_size;
+      index.k            = k;
+      index.range_radius = range_radius;
 
       for (auto param : conf.at("search_params")) {
         /*  ### Special parameters for backward compatibility ###

@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "../common/ann_types.hpp"
 #include "cuvs_ann_bench_param_parser.h"
+#include "cuvs_range_topk.cuh"
 
 #include <rmm/mr/per_device_resource.hpp>
 
@@ -17,6 +18,12 @@
 #include <utility>
 
 namespace cuvs::bench {
+
+// The range mode's top-k path (top-k search, optional exact re-score, cut at the radius) for
+// every algorithm of this executable.
+[[maybe_unused]] static const bool topk_range_installed =
+  topk_range::install<float>() && topk_range::install<half>() && topk_range::install<uint8_t>() &&
+  topk_range::install<int8_t>();
 
 #ifdef CUVS_ANN_BENCH_USE_CUVS_MG
 void add_distribution_mode(cuvs::neighbors::distribution_mode* dist_mode,
@@ -64,7 +71,7 @@ auto create_algo(const std::string& algo_name,
   [[maybe_unused]] cuvs::bench::Metric metric = parse_metric(distance);
   std::unique_ptr<cuvs::bench::algo<T>> a;
 
-  if constexpr (std::is_same_v<T, float>) {
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
 #ifdef CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE
     if (algo_name == "raft_brute_force" || algo_name == "cuvs_brute_force") {
       a = std::make_unique<cuvs::bench::cuvs_gpu<T>>(metric, dim);
@@ -75,7 +82,7 @@ auto create_algo(const std::string& algo_name,
   if constexpr (std::is_same_v<T, uint8_t>) {}
 
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
-  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, uint8_t> ||
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> || std::is_same_v<T, uint8_t> ||
                 std::is_same_v<T, int8_t>) {
     if (algo_name == "raft_ivf_flat" || algo_name == "cuvs_ivf_flat") {
       typename cuvs::bench::cuvs_ivf_flat<T, int64_t>::build_param param;
@@ -101,7 +108,7 @@ auto create_algo(const std::string& algo_name,
   }
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
-  if constexpr (std::is_same_v<T, float>) {
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
     if (algo_name == "cuvs_ivf_rabitq") {
       typename cuvs::bench::cuvs_ivf_rabitq<T, int64_t>::build_param param;
       parse_build_param<T, int64_t>(conf, param);
@@ -159,7 +166,7 @@ auto create_search_param(const std::string& algo_name, const nlohmann::json& con
   }
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
-  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, uint8_t> ||
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half> || std::is_same_v<T, uint8_t> ||
                 std::is_same_v<T, int8_t>) {
     if (algo_name == "raft_ivf_flat" || algo_name == "cuvs_ivf_flat") {
       auto param =
@@ -186,7 +193,7 @@ auto create_search_param(const std::string& algo_name, const nlohmann::json& con
   }
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
-  if constexpr (std::is_same_v<T, float>) {
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
     if (algo_name == "cuvs_ivf_rabitq") {
       auto param =
         std::make_unique<typename cuvs::bench::cuvs_ivf_rabitq<T, int64_t>::search_param>();

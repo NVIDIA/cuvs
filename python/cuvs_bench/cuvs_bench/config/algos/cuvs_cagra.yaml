@@ -78,3 +78,14 @@ groups:
     search:
       itopk: [64]
       search_width: [1, 4, 16]
+  # Range search (--range-radius) through the top-k path (see cuvs_ivf_pq).
+  range_topk:
+    build:
+      graph_degree: [64]
+      intermediate_graph_degree: [128]
+      graph_build_algo: ["NN_DESCENT"]
+    search:
+      itopk: [256, 1024]
+      search_width: [4]
+      topk: [256, 1024]
+      refine: [false, true]

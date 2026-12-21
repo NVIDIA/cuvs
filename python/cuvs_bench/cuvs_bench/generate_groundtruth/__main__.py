@@ -268,6 +268,14 @@ def main():
     # Jittered queries (following the logic of cuvs_bench.synthesize_dataset)
     python -m cuvs_bench.generate_groundtruth /dataset/base.fbin \
 --output=groundtruth_dir --queries=random-jitter --n_queries=10000
+
+    # Range-search ground truth: radii at the median 10th / 1000th neighbor
+    # of the tuning half of the queries, plus a fixed radius, with a
+    # tune / test split of the queries
+    python -m cuvs_bench.generate_groundtruth /dataset/base.f16bin \
+--queries=/dataset/queries.fbin --output=groundtruth_dir \
+--metric=inner_product --range-radii-from-k=r10=10,r1k=1000 \
+--range-radii=t07=0.7
     """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -336,10 +344,93 @@ def main():
         " commonly used with cuVS are 'sqeuclidean' and 'inner_product'",
     )
 
+    rng = parser.add_argument_group(
+        "range search",
+        "Write range-search ground truth (big-ann-benchmarks range format) "
+        "instead of k-NN ground truth. Radii are named NAME=VALUE pairs.",
+    )
+    rng.add_argument(
+        "--range-radii",
+        type=str,
+        default=None,
+        help="Fixed radii, e.g. 'r1=0.8,r2=0.7' (distances of --metric: "
+        "inner products, or squared euclidean distances).",
+    )
+    rng.add_argument(
+        "--range-radii-from-k",
+        type=str,
+        default=None,
+        help="Radii at the median, over the tuning queries, of the k-th "
+        "neighbor's distance, rounded to 4 decimals, e.g. 'r10=10,r1k=1000'.",
+    )
+    rng.add_argument(
+        "--range-per-query-k",
+        type=str,
+        default=None,
+        help="Per-query radii at each query's exact k-th neighbor distance, "
+        "e.g. 'knn100=100'.",
+    )
+    rng.add_argument(
+        "--range-tie-tolerance",
+        type=float,
+        default=1e-4,
+        help="Pairs within this distance of the radius count either way; "
+        "the ground truth stores pairs this far past the radius.",
+    )
+    rng.add_argument(
+        "--range-tune-fraction",
+        type=float,
+        default=0.5,
+        help="Share of the queries split off for tuning (0: no split).",
+    )
+    rng.add_argument(
+        "--row-range",
+        type=str,
+        default=None,
+        help="START:END. Scan only these rows (ids stay global), for ground "
+        "truth sharded over GPUs; merge the shards with --range-merge. Needs "
+        "--range-radii.",
+    )
+    rng.add_argument(
+        "--range-merge",
+        nargs="+",
+        default=None,
+        metavar="SHARD_DIR",
+        help="Merge the outputs of --row-range runs into --output (the "
+        "dataset argument is then only used as the dataset name).",
+    )
+    rng.add_argument(
+        "--range-split-seed",
+        type=int,
+        default=5757,
+        help="Seed of the tune / test split.",
+    )
+
     if len(sys.argv) == 1:
         parser.print_help()
         sys.exit(1)
     args = parser.parse_args()
+    if args.range_merge:
+        from .range_truth import dataset_yaml_block, merge_range_groundtruth
+
+        meta = merge_range_groundtruth(args.range_merge, args.output or ".")
+        block = dataset_yaml_block(
+            meta, os.path.basename(os.path.abspath(args.output or "."))
+        )
+        with open(
+            os.path.join(args.output or ".", "range_dataset.yaml"), "w"
+        ) as f:
+            f.write(block)
+        print(block)
+        return
+    range_mode = any(
+        v is not None
+        for v in (
+            args.range_radii,
+            args.range_radii_from_k,
+            args.range_per_query_k,
+        )
+    )
 
     if args.rows is not None:
         print("Reading subset of the data, nrows=", args.rows)
@@ -387,7 +478,50 @@ def main():
         write_bin(queries_filename, queries)
     else:
         print("Reading queries from file", args.queries)
-        queries = memmap_bin_file(args.queries, dtype)
+        # Range queries keep their own precision (e.g. float32 queries
+        # against a float16 base set): the file extension decides.
+        queries = memmap_bin_file(args.queries, None if range_mode else dtype)
+
+    if range_mode:
+        from .range_truth import dataset_yaml_block, generate_range_groundtruth
+
+        def named(text, conv):
+            if not text:
+                return None
+            out = {}
+            for item in text.split(","):
+                name, value = item.split("=")
+                out[name.strip()] = conv(value)
+            return out
+
+        metric = "sqeuclidean" if args.metric == "euclidean" else args.metric
+        meta = generate_range_groundtruth(
+            dataset,
+            queries,
+            args.output or ".",
+            metric=metric,
+            radii=named(args.range_radii, float),
+            radii_from_k=named(args.range_radii_from_k, int),
+            per_query_k=named(args.range_per_query_k, int),
+            tie_tolerance=args.range_tie_tolerance,
+            tune_fraction=args.range_tune_fraction,
+            split_seed=args.range_split_seed,
+            row_range=(
+                tuple(int(x) for x in args.row_range.split(":"))
+                if args.row_range
+                else None
+            ),
+        )
+        block = dataset_yaml_block(
+            meta, os.path.basename(os.path.abspath(args.output or "."))
+        )
+        with open(
+            os.path.join(args.output or ".", "range_dataset.yaml"), "w"
+        ) as f:
+            f.write(block)
+        print("datasets.yaml range block (also in range_dataset.yaml):")
+        print(block)
+        return
 
     print("Calculating true nearest neighbors")
     distances, indices = calc_truth(dataset, queries, args.k, args.metric)

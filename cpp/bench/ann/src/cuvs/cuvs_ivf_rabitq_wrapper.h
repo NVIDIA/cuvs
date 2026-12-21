@@ -20,6 +20,7 @@
 #include <raft/util/cudart_utils.hpp>
 
 #include <type_traits>
+#include <vector>
 
 namespace cuvs::bench {
 
@@ -97,7 +98,19 @@ void cuvs_ivf_rabitq<T, IdxT>::load(const std::string& file)
 template <typename T, typename IdxT>
 void cuvs_ivf_rabitq<T, IdxT>::build(const T* dataset, size_t nrow)
 {
-  auto dataset_v = raft::make_device_matrix_view<const T, IdxT>(dataset, IdxT(nrow), dim_);
+  // The index is built from float rows: half rows are converted (exactly) on the host first.
+  std::vector<float> converted;
+  const float* rows = nullptr;
+  if constexpr (std::is_same_v<T, half>) {
+    converted.resize(nrow * size_t(dim_));
+    for (size_t i = 0; i < converted.size(); i++) {
+      converted[i] = static_cast<float>(dataset[i]);
+    }
+    rows = converted.data();
+  } else {
+    rows = dataset;
+  }
+  auto dataset_v = raft::make_device_matrix_view<const float, IdxT>(rows, IdxT(nrow), dim_);
   std::make_shared<cuvs::neighbors::ivf_rabitq::index<IdxT>>(
     std::move(cuvs::neighbors::ivf_rabitq::build(handle_, index_params_, dataset_v)))
     .swap(index_);
@@ -143,8 +156,23 @@ void cuvs_ivf_rabitq<T, IdxT>::search(
     neighbors_idx = neighbors_storage->data();
   }
 
+  // Half queries are converted to float (the index searches float queries).
+  const float* queries_f = nullptr;
+  std::optional<rmm::device_uvector<float>> queries_storage{std::nullopt};
+  if constexpr (std::is_same_v<T, half>) {
+    queries_storage.emplace(size_t(batch_size) * dimension_,
+                            raft::resource::get_cuda_stream(handle_));
+    raft::linalg::unaryOp(queries_storage->data(),
+                          queries,
+                          size_t(batch_size) * dimension_,
+                          raft::cast_op<float>(),
+                          raft::resource::get_cuda_stream(handle_).get());
+    queries_f = queries_storage->data();
+  } else {
+    queries_f = queries;
+  }
   auto queries_view =
-    raft::make_device_matrix_view<const T, int64_t>(queries, batch_size, dimension_);
+    raft::make_device_matrix_view<const float, int64_t>(queries_f, batch_size, dimension_);
   auto neighbors_view = raft::make_device_matrix_view<IdxT, int64_t>(neighbors_idx, batch_size, k);
   auto distances_view = raft::make_device_matrix_view<float, int64_t>(distances, batch_size, k);
 

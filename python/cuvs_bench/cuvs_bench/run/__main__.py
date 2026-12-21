@@ -189,6 +189,14 @@ from ..orchestrator import BenchmarkOrchestrator
     "type (e.g., 'opensearch', 'elastic'). All other fields are "
     "passed as backend-specific parameters.",
 )
+@click.option(
+    "--range-radius",
+    default=None,
+    help="Run range search with this named radius of the dataset's "
+    "'range' block instead of top-k search. Results are written as "
+    "<algo>,<group>,<radius>,bs<batch-size> files, with per-batch "
+    "latencies in a .latencies.jsonl file next to them.",
+)
 def main(
     subset_size: Optional[int],
     count: int,
@@ -213,6 +221,7 @@ def main(
     constraints: Optional[str],
     n_trials: Optional[int],
     backend_config: Optional[str],
+    range_radius: Optional[str],
 ) -> None:
     """
     Main function to run the benchmark with the provided options.
@@ -262,6 +271,8 @@ def main(
         Tune mode constraints as JSON string.
     n_trials : Optional[int]
         Number of Optuna trials for tune mode.
+    range_radius : Optional[str]
+        Range-search mode: the named radius of the dataset to search with.
     backend_config : Optional[str]
         Path to YAML config for non-C++ backends. If not provided,
         defaults to the C++ Google Benchmark backend. The YAML file
@@ -303,6 +314,9 @@ def main(
         backend_type = cfg.pop("backend")
         backend_kwargs = cfg
 
+    if range_radius and backend_type != "cpp_gbench":
+        raise click.UsageError("--range-radius needs the C++ backend")
+
     orchestrator = BenchmarkOrchestrator(backend_type=backend_type)
     results = orchestrator.run_benchmark(
         mode=mode,
@@ -326,6 +340,7 @@ def main(
         subset_size=subset_size,
         executable_dir=executable_dir,
         search_device=search_device,
+        range_radius=range_radius,
         **backend_kwargs,
     )
 

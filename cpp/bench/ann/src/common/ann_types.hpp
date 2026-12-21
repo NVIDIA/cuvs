@@ -12,6 +12,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace cuvs::bench {
@@ -90,6 +92,87 @@ struct work_estimate {
   std::optional<size_t> bytes;
 };
 
+/**
+ * Query type of a range search on a dataset of type `T`: half datasets are searched with float
+ * queries (the distances are accumulated in fp32 against the stored half rows).
+ */
+template <typename T>
+using range_query_t = std::conditional_t<std::is_same_v<T, half>, float, T>;
+
+/**
+ * Output of one range search call: a CSR matrix with one row per query, in the algorithm's query
+ * memory type. The pointers stay valid until the next range search call on the same algo object.
+ */
+struct range_search_output {
+  /** [batch_size + 1] row offsets, starting at 0. */
+  const int64_t* row_offsets = nullptr;
+  /** [n_neighbors] dataset ids (the order within a row is up to the algorithm). */
+  const int64_t* indices = nullptr;
+  /** [n_neighbors] distances, or nullptr if the algorithm does not return them. */
+  const float* distances = nullptr;
+  /** Number of pairs in the output. */
+  int64_t n_neighbors = 0;
+  /** Queries searched a second time because an output or internal buffer was too small. */
+  int64_t n_rerun_queries = 0;
+};
+
+/**
+ * One batch of the range mode's top-k path, which answers a range search with any top-k
+ * algorithm: search the `k` nearest candidates, optionally score them exactly against the dataset
+ * rows ("refine"), and keep the candidates within each query's radius. All pointers are in device
+ * memory.
+ */
+template <typename T>
+struct topk_cut_args {
+  int64_t n_queries = 0;
+  int64_t k         = 0;
+  int64_t dim       = 0;
+  /** [n_queries, k] top-k ids and distances of `algo::search`. */
+  const int64_t* neighbors = nullptr;
+  const float* distances   = nullptr;
+  /** [n_queries] radii. */
+  const float* radii = nullptr;
+  /** Whether a larger score is closer (inner product). */
+  bool larger_is_better = false;
+  /** Factor that turns the algorithm's distances into scores (-1 if it reports negated scores). */
+  float distance_sign = 1.0f;
+  /** Score the candidates exactly (fp32 accumulation) against `dataset` with `queries`. */
+  bool refine = false;
+  /** The exact score: inner product, or squared L2 distance. */
+  bool inner_product = false;
+  /** [n_rows, dim] dataset rows and [n_queries, dim] float queries (refine only). */
+  const T* dataset     = nullptr;
+  int64_t n_rows       = 0;
+  const float* queries = nullptr;
+  /** Scratch: [n_queries, k] scores and flags, [n_queries] counts. */
+  float* scores   = nullptr;
+  uint8_t* flags  = nullptr;
+  int64_t* counts = nullptr;
+  /** Output CSR: [n_queries + 1] row offsets, [capacity] ids and scores. */
+  int64_t* row_offsets = nullptr;
+  int64_t* indices     = nullptr;
+  float* out_distances = nullptr;
+  int64_t capacity     = 0;
+  cudaStream_t stream  = nullptr;
+};
+
+/**
+ * Device helpers of the top-k path, provided by the GPU benchmark executables (empty otherwise).
+ */
+template <typename T>
+struct topk_range_ops {
+  /** Convert [n] float values to T. */
+  void (*convert_queries)(const float* in, T* out, size_t n, cudaStream_t stream) = nullptr;
+  /** Score and count the candidates in range, fill `row_offsets` and return the number of pairs
+   * (synchronizes the stream). */
+  int64_t (*count)(const topk_cut_args<T>& args) = nullptr;
+  /** Write the pairs in range, in candidate order (synchronizes the stream). */
+  void (*compact)(const topk_cut_args<T>& args) = nullptr;
+};
+
+template <typename T>
+inline topk_range_ops<T> topk_range_ops_instance{};
+
 class algo_base {
  public:
   using index_type = int64_t;
@@ -166,6 +249,42 @@ class algo : public algo_base {
   [[nodiscard]] virtual auto estimate_work(int /*n_queries*/, int /*k*/) const -> work_estimate
   {
     return {};
+  }
+
+  /** Whether the algorithm implements range_search(). */
+  [[nodiscard]] virtual auto supports_range_search() const -> bool { return false; }
+  /** Extra counters of the algorithm's range search (for example its probe rule). */
+  [[nodiscard]] virtual auto range_counters() const -> std::vector<std::pair<std::string, double>>
+  {
+    return {};
+  }
+
+  /**
+   * Range search: for every query, every indexed row within its radius (`distance >= radius` for
+   * inner product, `distance <= radius` for the squared euclidean distance).
+   *
+   * The output buffers are allocated by the benchmark in the algorithm's query memory type and
+   * sized from the ground truth; an algorithm whose answer does not fit may search again into its
+   * own storage and return pointers to it.
+   *
+   * @param[in] queries [batch_size, dim] queries
+   * @param[in] batch_size number of queries
+   * @param[in] radii [batch_size] radius of each query
+   * @param[out] row_offsets [batch_size + 1]
+   * @param[out] indices [capacity]
+   * @param[out] distances [capacity]
+   * @param[in] capacity number of pairs the output buffers can hold
+   * @return where the answer is
+   */
+  virtual auto range_search(const range_query_t<T>* /*queries*/,
+                            int /*batch_size*/,
+                            const float* /*radii*/,
+                            int64_t* /*row_offsets*/,
+                            algo_base::index_type* /*indices*/,
+                            float* /*distances*/,
+                            int64_t /*capacity*/) const -> range_search_output
+  {
+    throw std::runtime_error("this algorithm does not support range search");
   }
 
   // Some algorithms don't save the building dataset in their indices.
