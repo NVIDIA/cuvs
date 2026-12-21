@@ -409,37 +409,59 @@ def test_bitplane_row_order():
 
 
 def test_bitplane_level_file():
-    """`levels: file` needs a build that writes the level file."""
+    """`host_levels` below the refine levels needs the build's level file."""
     from cuvs_bench.backends._utils import expand_param_grid
     from cuvs_bench.config.algos.constraints import (
         cuvs_ivf_rabitq_bitplane_search as valid,
     )
 
     groups = _bitplane_groups()
-    # `levels: file` reads the build's level file, which holds the levels
-    # past device_levels: one file per build, none with shards.
+    # `host_levels` below the refine levels past device_levels reads the
+    # build's level file, which holds the levels past device_levels: one file
+    # per build, none with shards.
     for name, group in groups.items():
         build, search = group["build"], group["search"]
-        if "file" in search.get("levels", []):
+        assert "levels" not in search, name
+        if "host_levels" in search:
             assert build.get("level_file_path"), name
         if "level_file_path" in build:
             assert len(expand_param_grid(build)) == 1, name
             assert "shards" not in build, name
             assert min(build["device_levels"]) >= 1, name
-    # Pinned host levels; the level file read through the page cache cold and
-    # warm, and with O_DIRECT (no warm run); each uncapped and at max_k 100.
+    # The refine levels all pinned; level 1 pinned with level 2 on the file;
+    # all on the file. The file read through the page cache cold and warm, and
+    # with O_DIRECT (no warm run); each uncapped and at max_k 100.
+    build = expand_param_grid(groups["range_levels_file"]["build"])[0]
     kept = [
-        (c["levels"], c["levels_io_mode"], c["cache"])
+        (c["host_levels"], c["levels_io_mode"], c["cache"])
         for c in expand_param_grid(groups["range_levels_file"]["search"])
-        if valid(c, {}, 10, 1)
+        if valid(c, build, 10, 1)
     ]
     assert sorted(set(kept)) == [
-        ("file", "buffered", "cold"),
-        ("file", "buffered", "warm"),
-        ("file", "direct", "cold"),
-        ("host", "buffered", "cold"),
+        (0, "buffered", "cold"),
+        (0, "buffered", "warm"),
+        (0, "direct", "cold"),
+        (1, "buffered", "cold"),
+        (1, "buffered", "warm"),
+        (1, "direct", "cold"),
+        (2, "buffered", "cold"),
     ]
-    assert len(kept) == 12
+    assert len(kept) == 21
+    # The refine levels past device_levels come from the build: `level_bits`,
+    # else 2-bit levels of `bits_per_dim`; none with every level in GPU memory.
+    on_file = {"host_levels": 2, "levels_io_mode": "direct"}
+    assert valid(on_file, {"level_bits": "1,1,2,2", "device_levels": 1}, 10, 1)
+    assert valid(
+        on_file, {"level_bits": [1, 1, 2, 2], "device_levels": 1}, 10, 1
+    )
+    assert valid(on_file, {"bits_per_dim": 8, "device_levels": 1}, 10, 1)
+    for build in (
+        {"level_bits": "1,3,2", "device_levels": 1},
+        {"bits_per_dim": 6, "device_levels": 1},
+        {"level_bits": "1,1,2,2", "device_levels": 0},
+        {},
+    ):
+        assert not valid(on_file, build, 10, 1), build
 
 
 def test_bitplane_build_files_are_not_base_files():

@@ -1432,12 +1432,12 @@ void bench_range_search(::benchmark::State& state,
                  rows_fallback_reason.c_str());
       }
     }
-    // The page-cache protocol of the files the search reads (`rows: file` or `levels: file`, read
-    // `buffered` or `direct`). `cache: cold` evicts them before every timed call and every call of
-    // the quality pass (outside the timing; files read with O_DIRECT once, before the timed loop),
-    // and once before an open-loop experiment; `cache: warm` searches every timed query once before
-    // the timed loop. `page_cache_share_start`: the share of the files' pages in the page cache
-    // when the timing starts.
+    // The page-cache protocol of the files the search reads (`rows: file`, or refine levels on the
+    // level file, read `buffered` or `direct`). `cache: cold` evicts them before every timed call
+    // and every call of the quality pass (outside the timing; files read with O_DIRECT once, before
+    // the timed loop), and once before an open-loop experiment; `cache: warm` searches every timed
+    // query once before the timed loop. `page_cache_share_start`: the share of the files' pages in
+    // the page cache when the timing starts.
     detail::page_cache cache;
     double dropped_s   = 0;  // eviction time inside the timed loop, taken out of its latency
     bool drop_per_call = false;

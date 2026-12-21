@@ -30,21 +30,23 @@ name: cuvs_ivf_rabitq_bitplane
 # cudaDevAttrHostRegisterReadOnlySupported, else use `host`). With `rows:
 # file`, `row_order: index` reads the build's `row_file_path` instead of the
 # base file (`dataset`, the default): a list's rows are contiguous there, so
-# the rows a batch takes from a list share pages. `levels: file` reads the
-# refine levels from the build's level file by `levels_io_mode` (`pinned`,
-# `buffered`, the default, or `direct`) instead of pinned host memory (`host`,
-# the default). A search that reads a file (`buffered`, `direct`) states its
-# page-cache protocol, `cache: cold` (the file's pages evicted before every
-# timed call) or `cache: warm` (every timed query searched once first); it is
-# ignored for the other rows, so give one value where a group also has them.
-# `cuda_graph: true` replays each batch size's call from a CUDA graph (not with
-# `rows: file` or `levels: file`). `kernel` (auto, dp4a, mma) and
-# `scan_group_size` select the level-0 scan; every choice returns the same
-# answer. A non-zero group size belongs to its kernel (1, 2, 4, 8: dp4a; 16, 32,
-# 64: mma) and 0 (chosen per list with `auto`, from the batch size with an
-# explicit kernel) is valid with every kernel; the search constraint keeps the
-# valid pairs, so `range` sweeps `auto` and `mma` with the size chosen, 16 or 32
-# queries per group (mma is faster at large radii).
+# the rows a batch takes from a list share pages. `host_levels` keeps that
+# many refine levels past `device_levels` in pinned host memory (all of them
+# by default, as built) and reads the others from the build's level file by
+# `levels_io_mode` (`buffered`, the default, or `direct`): 0 reads every
+# refine level from the file. A search that reads a file (`buffered`,
+# `direct`) states its page-cache protocol, `cache: cold` (the file's pages
+# evicted before every timed call) or `cache: warm` (every timed query
+# searched once first); it is ignored for the other rows, so give one value
+# where a group also has them. `cuda_graph: true` replays each batch size's
+# call from a CUDA graph (not with `rows: file` or refine levels on the level
+# file). `kernel` (auto, dp4a, mma) and `scan_group_size` select the level-0
+# scan; every choice returns the same answer. A non-zero group size belongs to
+# its kernel (1, 2, 4, 8: dp4a; 16, 32, 64: mma) and 0 (chosen per list with
+# `auto`, from the batch size with an explicit kernel) is valid with every
+# kernel; the search constraint keeps the valid pairs, so `range` sweeps `auto`
+# and `mma` with the size chosen, 16 or 32 queries per group (mma is faster at
+# large radii).
 # `exact_regroup: true` regroups the exact level's pairs by row (the same
 # answer); it applies with rows in device memory, no `max_k`, select `any`,
 # batches of at least 64 queries and no `cuda_graph`, so the search
@@ -120,9 +122,10 @@ groups:
   # The refine levels on a level file against pinned host memory, on one index
   # (Lloyd lists, device_levels 1) whose build writes the index-ordered row file
   # and the level file; the rows read from the index-ordered file with O_DIRECT
-  # in every configuration. Levels in pinned host memory, or read from the level
-  # file with O_DIRECT or through the page cache (cold and warm); uncapped and at
-  # max_k 100 (any 100 pairs and the 100 nearest).
+  # in every configuration. The refine levels all pinned (host_levels 2),
+  # level 1 pinned with level 2 on the file (1), or all on the file (0), the
+  # file read with O_DIRECT or through the page cache (cold and warm); uncapped
+  # and at max_k 100 (any 100 pairs and the 100 nearest).
   range_levels_file:
     build:
       nlist: [16384]
@@ -143,7 +146,7 @@ groups:
       rows: ["file"]
       row_order: ["index"]
       io_mode: ["direct"]
-      levels: ["host", "file"]
+      host_levels: [2, 1, 0]
       levels_io_mode: ["buffered", "direct"]
       cache: ["cold", "warm"]
       max_k: [0, 100]

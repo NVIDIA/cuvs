@@ -141,7 +141,8 @@ void log_list_sizes(raft::resources const& res, const IndexT& index, const std::
  * Log the `bitplane_memory()` estimate of an index next to the memory measured around its load:
  * device memory (the growth of the memory pool, so up to its initial size less, plus the load's
  * temporaries) and resident host memory (0 for a shard: the shards load concurrently, and their
- * total is logged once).
+ * total is logged once). `host_levels`: the refine levels past `device_levels` the load kept in
+ * pinned host memory (the others on a level file); default: all of them.
  */
 template <typename T>
 void log_bitplane_memory(const std::string& what,
@@ -149,12 +150,14 @@ void log_bitplane_memory(const std::string& what,
                          uint32_t dim,
                          const cuvs::neighbors::ivf_rabitq::bitplane_index_params& params,
                          int64_t device_delta,
-                         int64_t host_delta)
+                         int64_t host_delta,
+                         std::optional<uint32_t> host_levels = std::nullopt)
 {
-  const auto e = cuvs::neighbors::ivf_rabitq::bitplane_memory(n_rows, dim, params, sizeof(T));
+  using cuvs::neighbors::ivf_rabitq::level_placement;
+  const auto e =
+    cuvs::neighbors::ivf_rabitq::bitplane_memory(n_rows, dim, params, sizeof(T), host_levels);
   std::string levels;
   for (const auto& l : e.levels) {
-    const bool on_device = l.placement == cuvs::neighbors::ivf_rabitq::level_placement::device;
     char buf[64];
     snprintf(buf,
              sizeof(buf),
@@ -162,7 +165,9 @@ void log_bitplane_memory(const std::string& what,
              l.bits,
              l.code_bytes / 1e9,
              l.factor_bytes / 1e9,
-             on_device ? "device" : "host");
+             l.placement == level_placement::device ? "device"
+             : l.placement == level_placement::host ? "host"
+                                                    : "file");
     levels += buf;
   }
   log_info(
@@ -192,8 +197,6 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
 
   /** Where the rows the exact level reads come from. */
   enum class rows_source { device, host, file, mapped };
-  /** Where the refine levels past `device_levels` come from. */
-  enum class levels_source { host, file };
 
   struct search_param : public search_param_base {
     cuvs::neighbors::ivf_rabitq::range_search_params params;
@@ -220,11 +223,14 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
     cuvs::neighbors::ivf_rabitq::row_order row_order =
       cuvs::neighbors::ivf_rabitq::row_order::dataset;
     /**
-     * The refine levels past `device_levels`: in pinned host memory (`host`), or read from the
-     * build's level file (`file`, `level_file_path`) by `levels_io_mode` (`pinned`: read into
-     * pinned memory when attached; `buffered`, `direct`: read while searching), with `io_threads`.
+     * The refine levels past `device_levels` kept in pinned host memory, in [0, n_levels -
+     * device_levels] (empty: all of them, as built); the levels after them are read from the
+     * build's level file (`level_file_path`) while searching, by `levels_io_mode` (`buffered` or
+     * `direct`), with `io_threads`. With a level file, the pinned levels are read from it when the
+     * search attaches them (again when `host_levels`, or for the levels on the file
+     * `levels_io_mode` or `io_threads`, changes).
      */
-    levels_source levels = levels_source::host;
+    std::optional<uint32_t> host_levels{std::nullopt};
     cuvs::neighbors::ivf_rabitq::io_mode levels_io_mode =
       cuvs::neighbors::ivf_rabitq::io_mode::buffered;
     /** The probe margin of every query; empty probes by the certified rule. */
@@ -274,7 +280,7 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
     const bool rows   = reads_row_file();
     const bool levels = reads_level_file();
     return (rows || levels) && (!rows || attached_io_mode_ == io_mode::direct) &&
-           (!levels || *attached_levels_mode_ == io_mode::direct) &&
+           (!levels || attached_levels_->io_mode == io_mode::direct) &&
            o_direct_takes_effect(search_files());
   }
   [[nodiscard]] auto range_counters() const -> std::vector<std::pair<std::string, double>> override
@@ -285,8 +291,8 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   }
   /**
    * The files read `buffered` or `direct` (`pinned` reads them at attach): with `rows: file` the
-   * base file, or the index-ordered file with `row_order: index`; with `levels: file` the level
-   * file.
+   * base file, or the index-ordered file with `row_order: index`; with refine levels on the level
+   * file (`host_levels` below the refine levels past `device_levels`) the level file.
    */
   [[nodiscard]] auto search_files() const -> std::vector<std::string> override
   {
@@ -347,9 +353,9 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   cuvs::neighbors::ivf_rabitq::row_order attached_order_ =
     cuvs::neighbors::ivf_rabitq::row_order::dataset;
   std::string attached_file_;
-  // The level file's attached mode; empty while the refine levels are in memory as built.
-  std::optional<cuvs::neighbors::ivf_rabitq::io_mode> attached_levels_mode_{};
-  uint32_t attached_levels_threads_ = 0;
+  // The level file attached (its `host_levels` and reader options); empty while the refine levels
+  // are in memory as built, and an empty path after a failed attach.
+  std::optional<cuvs::neighbors::ivf_rabitq::level_file> attached_levels_{};
   std::shared_ptr<raft::device_matrix<T, int64_t, raft::row_major>> device_rows_;
   std::shared_ptr<T> pinned_rows_;
   std::shared_ptr<void> registered_rows_;
@@ -361,10 +367,15 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
     return attached_source_ == rows_source::file &&
            attached_io_mode_ != cuvs::neighbors::ivf_rabitq::io_mode::pinned;
   }
+  /** The refine levels past `device_levels`. */
+  [[nodiscard]] auto refine_levels() const -> uint32_t
+  {
+    return index_->n_levels() - index_->device_levels();
+  }
   [[nodiscard]] auto reads_level_file() const -> bool
   {
-    return attached_levels_mode_.has_value() &&
-           *attached_levels_mode_ != cuvs::neighbors::ivf_rabitq::io_mode::pinned;
+    return attached_levels_.has_value() && !attached_levels_->path.empty() &&
+           attached_levels_->host_levels < refine_levels();
   }
 
   search_param search_param_;
@@ -581,32 +592,37 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
 template <typename T, typename IdxT>
 void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_levels()
 {
-  using cuvs::neighbors::ivf_rabitq::io_mode;
-  const bool from_file = search_param_.levels == levels_source::file;
+  const uint32_t n_off = refine_levels();
+  const uint32_t h     = search_param_.host_levels.value_or(n_off);
+  if (h > n_off) {
+    throw std::runtime_error("host_levels (" + std::to_string(h) + ") is more than the " +
+                             std::to_string(n_off) + " refine levels past device_levels");
+  }
   if (index_params_.level_file_path.empty()) {
-    if (from_file) {
+    if (h < n_off) {
       throw std::runtime_error(
-        "levels: file reads the build's level file: build with level_file_path");
+        "host_levels below the refine levels past device_levels reads the others from the build's "
+        "level file: build with level_file_path");
     }
     return;  // the refine levels are in memory, as built
   }
-  // `levels: host` keeps them in pinned memory: as built, or read from the level file (`pinned`).
-  if (!from_file && !attached_levels_mode_.has_value()) { return; }
-  const auto mode = from_file ? search_param_.levels_io_mode : io_mode::pinned;
-  if (attached_levels_mode_ == mode && attached_levels_threads_ == search_param_.io_threads) {
-    return;
-  }
-  // `pinned` keeps every refine level past device_levels in pinned host memory (host_levels)
-  const bool pin = mode == io_mode::pinned;
+  // Every refine level pinned, as built: the level file is not read.
+  if (h == n_off && !attached_levels_.has_value()) { return; }
   cuvs::neighbors::ivf_rabitq::level_file file;
   file.path        = bitplane_file_path(index_params_.level_file_path);
-  file.io_mode     = pin ? io_mode::buffered : mode;
+  file.io_mode     = search_param_.levels_io_mode;
   file.io_threads  = search_param_.io_threads;
-  file.host_levels = pin ? index_->n_levels() - index_->device_levels() : 0;
+  file.host_levels = h;
+  // The attach key: the pinned levels and, for levels on the file, the reader options.
+  const auto& a = attached_levels_;
+  if (a.has_value() && a->path == file.path && a->host_levels == h &&
+      (h == n_off || (a->io_mode == file.io_mode && a->io_threads == file.io_threads))) {
+    return;
+  }
+  attached_levels_.emplace();  // a failed attach drops the levels: the next search attaches again
   index_->update_levels(handle_, file);
   raft::resource::sync_stream(handle_);
-  attached_levels_mode_    = mode;
-  attached_levels_threads_ = search_param_.io_threads;
+  attached_levels_ = file;
 }
 
 template <typename T, typename IdxT>
@@ -616,12 +632,12 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::set_search_param(const search_param_base
   if (filter_bitset != nullptr) {
     throw std::runtime_error("the IVF-RaBitQ bit-plane index does not support filters");
   }
-  search_param_ = dynamic_cast<const search_param&>(param);
-  if (search_param_.cuda_graph &&
-      (search_param_.rows == rows_source::file || search_param_.levels == levels_source::file)) {
+  search_param_             = dynamic_cast<const search_param&>(param);
+  const bool levels_on_file = search_param_.host_levels.value_or(refine_levels()) < refine_levels();
+  if (search_param_.cuda_graph && (search_param_.rows == rows_source::file || levels_on_file)) {
     throw std::runtime_error(
-      "cuda_graph cannot be used with rows: file or levels: file (a file gather synchronizes the "
-      "stream)");
+      "cuda_graph cannot be used with rows: file or refine levels on the level file (host_levels "
+      "below the refine levels past device_levels): a file gather synchronizes the stream");
   }
   if (search_param_.row_order == cuvs::neighbors::ivf_rabitq::row_order::index) {
     if (search_param_.rows != rows_source::file) {
@@ -669,7 +685,7 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
   const auto host_before   = host_bytes_resident();
   index_                   = std::make_shared<index_type>(handle_);
   // With a level file, the refine levels past device_levels stay on it: the load allocates no
-  // memory for them (`levels: host` reads them into pinned memory when a search attaches them).
+  // memory for them (a search reads its `host_levels` into pinned memory when it attaches them).
   std::optional<cuvs::neighbors::ivf_rabitq::level_file> levels;
   if (!index_params_.level_file_path.empty()) {
     levels.emplace();
@@ -682,9 +698,7 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
                                            std::make_optional(index_params_.id_map),
                                            levels);
   raft::resource::sync_stream(handle_);
-  attached_levels_mode_.reset();
-  if (levels.has_value()) { attached_levels_mode_ = levels->io_mode; }
-  attached_levels_threads_ = 0;
+  attached_levels_ = levels;
   log_info("bitplane index: %.3f GB of pinned host memory%s",
            static_cast<double>(index_->pinned_bytes()) / 1e9,
            levels.has_value() ? " (refine levels on the level file)" : "");
@@ -693,7 +707,8 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
                          dimension_,
                          index_params_,
                          device_bytes_in_use() - device_before,
-                         host_bytes_resident() - host_before);
+                         host_bytes_resident() - host_before,
+                         levels.has_value() ? std::optional<uint32_t>{0} : std::nullopt);
   log_list_sizes(handle_, *index_, "index");
   attached_rows_ = nullptr;
   attached_source_.reset();

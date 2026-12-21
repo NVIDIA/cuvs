@@ -748,7 +748,7 @@ void parse_search_param(
     conf,
     {"failure_probability", "exact",         "band_capacity",  "max_batch",
      "scan_group_size",     "rows",          "io_mode",        "io_threads",
-     "row_order",           "levels",        "levels_io_mode", "kernel",
+     "row_order",           "host_levels",   "levels_io_mode", "kernel",
      "probe_margin",        "calibrated",    "cuda_graph",     "max_k",
      "exact_totals",        "exact_regroup", "select",         "max_k_median_multiple",
      "tune_median_answer",  "timed_queries", "cache"},
@@ -789,20 +789,21 @@ void parse_search_param(
     param.io_mode = parse_bitplane_io_mode(conf.at("io_mode").get<std::string>(), "io_mode");
   }
   if (conf.contains("io_threads")) { param.io_threads = conf.at("io_threads"); }
-  if (conf.contains("levels")) {
-    using ls            = typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::levels_source;
-    const std::string l = conf.at("levels");
-    if (l == "host") {
-      param.levels = ls::host;
-    } else if (l == "file") {
-      param.levels = ls::file;
-    } else {
-      throw std::runtime_error("invalid levels: '" + l + "' (host or file)");
+  if (conf.contains("host_levels")) {
+    const int64_t h = conf.at("host_levels").get<int64_t>();
+    if (h < 0) {
+      throw std::runtime_error("host_levels must not be negative (0: every refine level on file)");
     }
+    param.host_levels = static_cast<uint32_t>(h);
   }
   if (conf.contains("levels_io_mode")) {
     param.levels_io_mode =
       parse_bitplane_io_mode(conf.at("levels_io_mode").get<std::string>(), "levels_io_mode");
+    if (param.levels_io_mode == cuvs::neighbors::ivf_rabitq::io_mode::pinned) {
+      throw std::runtime_error(
+        "levels_io_mode is buffered or direct: host_levels gives the refine levels kept in pinned "
+        "host memory");
+    }
   }
   if (conf.contains("row_order")) {
     const std::string o = conf.at("row_order");

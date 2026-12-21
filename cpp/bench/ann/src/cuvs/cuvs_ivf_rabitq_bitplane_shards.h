@@ -701,8 +701,8 @@ void cuvs_ivf_rabitq_bitplane_shards<T, IdxT>::set_search_param(const search_par
   if (search_param_.row_order != cuvs::neighbors::ivf_rabitq::row_order::dataset) {
     throw std::runtime_error("shards: row_order: index is not supported");
   }
-  if (search_param_.levels != single::levels_source::host) {
-    throw std::runtime_error("shards: levels: file is not supported");
+  if (search_param_.host_levels.has_value()) {
+    throw std::runtime_error("shards: host_levels is not supported (no level files)");
   }
   // The attach key: the placement and, for file rows, the reader options.
   const bool same_reader =

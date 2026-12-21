@@ -88,6 +88,26 @@ def cuvs_ivf_flat_search(params, build_params, k, batch_size):
     return range_select_valid(params)
 
 
+def bitplane_levels_on_file(params, build_params):
+    # A bit-plane search reads refine levels from the build's level file when
+    # `host_levels` is below the refine levels past `device_levels` (the
+    # levels of `level_bits`, or 2-bit levels of `bits_per_dim`; 0
+    # `device_levels` keeps every level in GPU memory). A `host_levels` above
+    # them fails when the search runs.
+    if "host_levels" not in params:
+        return False
+    level_bits = build_params.get("level_bits")
+    if isinstance(level_bits, str):
+        n_levels = len(level_bits.split(","))
+    elif level_bits:
+        n_levels = len(level_bits)
+    else:
+        n_levels = build_params.get("bits_per_dim", 6) // 2
+    device_levels = build_params.get("device_levels", 0)
+    refine = n_levels - device_levels if 0 < device_levels < n_levels else 0
+    return params["host_levels"] < refine
+
+
 def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     # A non-zero level-0 scan group size belongs to one kernel (1, 2, 4 or 8
     # queries: dp4a; 16, 32 or 64: mma); 0 (chosen per list with `auto`,
@@ -115,7 +135,7 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
             return False
     # A warm run differs from the cold run only when a file is read through
     # the page cache (`buffered` rows or levels; O_DIRECT reads bypass it).
-    levels_file = params.get("levels") == "file"
+    levels_file = bitplane_levels_on_file(params, build_params)
     buffered = (
         params.get("rows") == "file"
         and params.get("io_mode", "buffered") == "buffered"
@@ -124,7 +144,8 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     )
     if params.get("cache") == "warm" and not buffered:
         return False
-    # `levels_io_mode` applies to `levels: file`: one value without it.
+    # `levels_io_mode` applies to refine levels on the level file: one value
+    # without them.
     if (
         not levels_file
         and params.get("levels_io_mode", "buffered") != "buffered"
