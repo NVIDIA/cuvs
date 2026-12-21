@@ -1,0 +1,770 @@
+---
+slug: api-reference/python-api-neighbors-ivf-rabitq
+---
+
+# IVF Rabitq
+
+_Python module: `cuvs.neighbors.ivf_rabitq`_
+
+## BitplaneIndex
+
+```python
+cdef class BitplaneIndex
+```
+
+A bit-plane IVF-RaBitQ index (see BitplaneIndexParams).
+
+The index does not own the rows its exact level reads: they are
+attached with update_rows (a build from device memory
+attaches its dataset), are referenced by the index while attached, and
+are not saved. The index owns its arrays and may outlive the resources
+it was built or loaded with; it keeps a reference to them only so that
+their stream, on which its device arrays are freed, stays valid while
+it lives (a stream passed as ``Resources(stream=...)`` remains the
+caller's to keep alive).
+
+Searches of one index may run at once from several threads, each with
+its own resources; building, loading or attaching rows must not run
+while it is searched.
+
+**Members**
+
+| Name | Kind |
+| --- | --- |
+| `trained` | property |
+| `size` | property |
+| `dim` | property |
+| `n_lists` | property |
+| `metric` | property |
+| `dtype` | property |
+| `level_bits` | property |
+| `device_levels` | property |
+| `id_map` | property |
+| `has_rows` | property |
+
+### trained
+
+```python
+def trained(self)
+```
+
+### size
+
+```python
+def size(self)
+```
+
+The number of indexed rows.
+
+### dim
+
+```python
+def dim(self)
+```
+
+The dimensionality of the rows.
+
+### n_lists
+
+```python
+def n_lists(self)
+```
+
+The number of inverted lists.
+
+### metric
+
+```python
+def metric(self)
+```
+
+The distance metric.
+
+### dtype
+
+```python
+def dtype(self)
+```
+
+The dtype of the rows (float32 or float16).
+
+### level_bits
+
+```python
+def level_bits(self)
+```
+
+The bits of every code level, most significant first.
+
+### device_levels
+
+```python
+def device_levels(self)
+```
+
+The number of leading code levels in device memory.
+
+### id_map
+
+```python
+def id_map(self)
+```
+
+Placement of the position to dataset index map.
+
+### has_rows
+
+```python
+def has_rows(self)
+```
+
+Whether rows are attached (in memory or as a file).
+
+## BitplaneIndexParams
+
+```python
+cdef class BitplaneIndexParams
+```
+
+Parameters to build a bit-plane IVF-RaBitQ index for range search.
+
+A bit-plane index stores the RaBitQ codes of every vector (a
+``bits_per_dim``-bit code per dimension of the randomly rotated residual
+to its IVF list centroid) most significant bits first, split into code
+levels: level ``k`` holds the next ``level_bits[k]`` bits of every
+dimension, and levels ``0..k`` together are a valid shorter code with its
+own correction factors. A range search scans level 0 of the probed
+lists, reads further levels only for the pairs a shorter code cannot
+decide, and reads the vector itself (the index's rows, see
+update_rows) only for the pairs no code level decides.
+
+Every parameter left as None keeps the library default.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `n_lists` | `int, default = 1024` | The number of inverted lists (clusters). |
+| `metric` | `str, default = "sqeuclidean"` | One of "sqeuclidean", "inner_product" or "cosine" (``1 - cos``; vectors are normalized before clustering and quantization). |
+| `bits_per_dim` | `int, default = 6` | The number of code bits per dimension, in [1, 8]. |
+| `level_bits` | `sequence of int, default = 2-bit levels` | The bits of every code level, most significant first, summing to ``bits_per_dim`` (the default needs an even ``bits_per_dim``). Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4 bits. |
+| `level0_factors` | `str, default = "float32"` | Storage type of the level-0 correction factors, "float32" (16 bytes per row) or "float16" (8 bytes per row; the bounds stay rigorous). |
+| `kmeans_n_iters` | `int, default = 20` | The number of iterations searching for k-means centers. |
+| `kmeans_type` | `str, default = "balanced"` | The k-means flavour: "balanced" (lists of equal sizes) or "lloyd" (centers that follow the clusters: on clustered data each answer lies in fewer lists, at the price of list-size skew). |
+| `max_train_points_per_cluster` | `int, default = 256` | The number of vectors per cluster used to train the k-means centers. |
+| `rotation` | `str, default = "haar"` | "haar" (a Haar-random orthogonal matrix, for which the failure probabilities of a search hold) or "fht_kac" (a fast Hadamard transform with Kac's walk: cheaper, not Haar distributed). |
+| `fast_quantize` | `bool, default = True` | Quantize every vector with one pre-estimated scaling factor; False searches a scaling factor per vector (slightly tighter codes). |
+| `seed` | `int, default = 12345` | Seed of the random rotation. |
+| `device_levels` | `int, default = 0` | The number of leading code levels kept in device memory (0: all); the others go to pinned host memory. Level 0 is always in device memory. |
+| `id_map` | `str, default = "device"` | Placement of the position to dataset index map (8 bytes per row), "device" or "host". |
+| `batch_size` | `int, default = 65536` | The number of rows encoded per batch of the build. |
+
+**Constructor**
+
+```python
+def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=None, level0_factors=None, kmeans_n_iters=None, kmeans_type=None, max_train_points_per_cluster=None, rotation=None, fast_quantize=None, seed=None, device_levels=None, id_map=None, batch_size=None)
+```
+
+**Members**
+
+| Name | Kind |
+| --- | --- |
+| `get_handle` | method |
+| `n_lists` | property |
+| `metric` | property |
+| `bits_per_dim` | property |
+| `level_bits` | property |
+| `level0_factors` | property |
+| `kmeans_n_iters` | property |
+| `kmeans_type` | property |
+| `max_train_points_per_cluster` | property |
+| `rotation` | property |
+| `fast_quantize` | property |
+| `seed` | property |
+| `device_levels` | property |
+| `id_map` | property |
+| `batch_size` | property |
+
+### get_handle
+
+```python
+def get_handle(self)
+```
+
+### n_lists
+
+```python
+def n_lists(self)
+```
+
+### metric
+
+```python
+def metric(self)
+```
+
+### bits_per_dim
+
+```python
+def bits_per_dim(self)
+```
+
+### level_bits
+
+```python
+def level_bits(self)
+```
+
+The level schedule (an empty list: 2-bit levels).
+
+### level0_factors
+
+```python
+def level0_factors(self)
+```
+
+### kmeans_n_iters
+
+```python
+def kmeans_n_iters(self)
+```
+
+### kmeans_type
+
+```python
+def kmeans_type(self)
+```
+
+### max_train_points_per_cluster
+
+```python
+def max_train_points_per_cluster(self)
+```
+
+### rotation
+
+```python
+def rotation(self)
+```
+
+### fast_quantize
+
+```python
+def fast_quantize(self)
+```
+
+### seed
+
+```python
+def seed(self)
+```
+
+### device_levels
+
+```python
+def device_levels(self)
+```
+
+### id_map
+
+```python
+def id_map(self)
+```
+
+### batch_size
+
+```python
+def batch_size(self)
+```
+
+## RangeSearchParams
+
+```python
+cdef class RangeSearchParams
+```
+
+Parameters of a bit-plane IVF-RaBitQ range search.
+
+Every (query, row) pair of a probed list is decided in code levels, then
+by an exact comparison with the index's row for the pairs no code level
+decides. With a Haar rotation, a code level decides a given pair on the
+wrong side of the radius with probability at most
+``failure_probability / n_levels`` per decision side (over the rotation
+drawn at build time).
+
+Every parameter left as None keeps the library default.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `failure_probability` | `float, default = 1e-5` | Failure probability per pair and per decision side, split over the code levels. |
+| `exact` | `bool, default = False` | Compare every pair accepted by a code level with its row: every returned pair is then within the radius, and the distances are computed from the rows (otherwise they are code estimates). |
+| `band_capacity` | `int, default = 0` | Capacity per query of the buffers of undecided pairs between the levels (0: automatic). Queries that overflow them are searched again with larger buffers. |
+| `max_batch` | `int, default = 0` | The most queries planned and scanned at once (0: automatic). The answer does not depend on it. |
+| `capacity_hint` | `int, default = 0` | Pairs reserved for the first search pass (0: a default from the number of queries). It does not change the result. Not used with ``max_k``. |
+| `kernel` | `str, default = "auto"` | The kernel of the level-0 scan, "auto", "dp4a" or "mma" (the answer is the same). "auto": chosen per list by the number of the batch's queries probing it: dp4a up to 4 queries, 16-query tensor-core groups up to 16, 32-query groups above when the batch has more than 16 queries (the tensor cores on sm_80 and newer, while their query block fits in shared memory). An explicit kernel or group applies to every list. |
+| `scan_group_size` | `int, default = 0` | Queries per work group of the level-0 scan: 1, 2, 4 or 8 for "dp4a"; 16, 32 or 64 for "mma". 0: chosen per list with the automatic kernel (see above), from the batch size with an explicit kernel. |
+| `max_k` | `int, default = 0` | At most ``max_k`` pairs per query (0: no cap). A query with more pairs gets a row of any ``max_k`` of them (not the nearest, and not necessarily the same ones from one call to the next), sorted by index; rows of at most ``max_k`` pairs are the uncapped answer. |
+| `exact_totals` | `bool, default = False` | With ``max_k``: decide every candidate of a query, so that its count in the ``total_neighbors`` output of range_search is exact. When False, a query that holds ``max_k`` decided pairs after a code level stops there (no further reads for it); its row is still ``max_k`` pairs within the radius, and its count is a lower bound of at least ``max_k``. |
+
+**Constructor**
+
+```python
+def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, max_batch=None, capacity_hint=None, kernel=None, scan_group_size=None, max_k=None, exact_totals=None)
+```
+
+**Members**
+
+| Name | Kind |
+| --- | --- |
+| `get_handle` | method |
+| `failure_probability` | property |
+| `exact` | property |
+| `band_capacity` | property |
+| `max_batch` | property |
+| `capacity_hint` | property |
+| `kernel` | property |
+| `scan_group_size` | property |
+| `max_k` | property |
+| `exact_totals` | property |
+
+### get_handle
+
+```python
+def get_handle(self)
+```
+
+### failure_probability
+
+```python
+def failure_probability(self)
+```
+
+### exact
+
+```python
+def exact(self)
+```
+
+### band_capacity
+
+```python
+def band_capacity(self)
+```
+
+### max_batch
+
+```python
+def max_batch(self)
+```
+
+### capacity_hint
+
+```python
+def capacity_hint(self)
+```
+
+### kernel
+
+```python
+def kernel(self)
+```
+
+### scan_group_size
+
+```python
+def scan_group_size(self)
+```
+
+### max_k
+
+```python
+def max_k(self)
+```
+
+### exact_totals
+
+```python
+def exact_totals(self)
+```
+
+## RowFile
+
+```python
+class RowFile
+```
+
+A file holding the rows of a bit-plane index, for update_rows.
+
+The file holds the dataset rows the index was built from, raw,
+row-major, in build order, with the index's dtype: ``size * dim``
+contiguous elements from byte ``offset`` on. The file may hold other data
+before and after them, so an index built from a range of rows of a larger
+file reads them in place (rows ``[r0, r0 + n)`` of a ``.fbin`` or
+``.f16bin`` file with a header of two uint32 values start at
+``offset = 8 + r0 * dim * itemsize``). When attached, the file must hold
+at least ``offset + size * dim * itemsize`` bytes, and sampled rows must
+match the hashes the build recorded, which catches a wrong offset,
+dtype or row order.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
+| `offset` | `int, default = 0` | Byte offset of the first row (a multiple of the element size). |
+| `io_mode` | `str, default = "buffered"` | How a search gets the rows: "buffered" reads the rows it needs through the page cache, "direct" bypasses the page cache (O_DIRECT, where the file system supports it), and "pinned" reads the whole range into pinned host memory the index owns when the file is attached (and then reads nothing from the file). The modes trade RAM for latency and its predictability: "pinned" holds the whole data in pinned RAM, and a search takes as long cold as warm; "buffered" holds what the page cache keeps (reclaimable, shared with every other process), so rows that repeated or overlapping queries need again come from RAM, a warm cache is much faster than a cold one, and every row read costs one more copy; "direct" holds nothing, and every row comes from the drive, cold or warm. A measurement of "buffered" is cold or warm and should say which (drop the page cache before a cold run); "direct" is the drive's worst case. Every mode gives the same answers. |
+| `io_threads` | `int, default = 0` | The most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the rows of one search call (with "pinned": the rows of the attach); 0 picks four times the hardware threads, between 16 and 64. |
+
+**Constructor**
+
+```python
+def __init__(self, path, offset=0, io_mode="buffered", io_threads=0)
+```
+
+## build_bitplane
+
+`@auto_sync_resources`
+
+```python
+def build_bitplane(BitplaneIndexParams index_params not None, dataset, resources=None)
+```
+
+Build a bit-plane IVF-RaBitQ index for range search.
+
+A dataset in device memory is also attached as the index's rows, and
+the index keeps a reference to it. A dataset in host memory (a numpy
+array, for example a memory map) is streamed in batches and no rows
+are attached: attach them with update_rows before searching.
+Row ``i`` of the dataset has index ``i``.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index_params` | `cuvs.neighbors.ivf_rabitq.BitplaneIndexParams` |  |
+| `dataset` | `CUDA array interface compliant matrix or a host array, shape (n_samples, dim). Supported dtype [float32, float16]` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> params = ivf_rabitq.BitplaneIndexParams(n_lists=64)
+>>> index = ivf_rabitq.build_bitplane(params, dataset)
+>>> index.level_bits
+[2, 2, 2]
+>>> index.has_rows
+True
+```
+
+## calibrate_range
+
+`@auto_sync_resources`
+
+```python
+def calibrate_range(BitplaneIndex index not None, queries, radii, *, ground_truth, coverage=0.995, alpha=0.008, resources=None)
+```
+
+Calibrate the probe margins of the index for range search.
+
+For each radius, the margin is chosen so that the probed lists hold at
+least ``coverage`` of each tuning query's matches, for all but a share
+``alpha`` of queries distributed like the tuning queries (split-conformal
+rule).
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `queries` | `CUDA array interface compliant matrix shape (n_queries, dim)` | Tuning queries (float32), distributed like the queries the index will be searched with. |
+| `radii` | `sequence of float` | The calibration radii (1 to 32), spanning the radii of the searches. |
+| `ground_truth` | `tuple (distances, indices, row_offsets)` | The exact matches of the tuning queries at a radius at least as loose as every calibration radius, in the form range_search returns (for example from cuvs.neighbors.ivf_flat.range_search over every list). |
+| `coverage` | `float, default = 0.995` | Share of each tuning query's matches the probed lists must hold. |
+| `alpha` | `float, default = 0.008` | Share of tuning queries allowed below that coverage. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `calibration` | `cuvs.neighbors.range_calibration.RangeCalibration` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_flat, ivf_rabitq, range_calibration
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> index = ivf_rabitq.build_bitplane(
+...     ivf_rabitq.BitplaneIndexParams(n_lists=64), dataset)
+>>> tuning = cp.random.random_sample((300, 64), dtype=cp.float32)
+>>> exact_index = ivf_flat.build(ivf_flat.IndexParams(n_lists=1), dataset)
+>>> gt = ivf_flat.range_search(
+...     ivf_flat.RangeSearchParams(), exact_index, tuning, 7.0)
+>>> cal = ivf_rabitq.calibrate_range(
+...     index, tuning, [6.0, 7.0], ground_truth=gt)
+>>> ivf_rabitq.is_calibration_of(cal, index)
+True
+>>> queries = cp.random.random_sample((10, 64), dtype=cp.float32)
+>>> radii = cp.full(10, 6.5, dtype=cp.float32)
+>>> margins = range_calibration.compute_probe_margins(cal, radii)
+>>> distances, indices, row_offsets = ivf_rabitq.range_search(
+...     ivf_rabitq.RangeSearchParams(), index, queries, radii,
+...     probe_margins=margins)
+>>> same = ivf_rabitq.range_search(
+...     ivf_rabitq.RangeSearchParams(), index, queries, radii,
+...     calibration=cal)
+```
+
+## is_calibration_of
+
+`@auto_sync_resources`
+
+```python
+def is_calibration_of(RangeCalibration calibration not None, BitplaneIndex index not None, resources=None)
+```
+
+Whether a calibration was computed for this index (same metric, number
+of lists, dimension and centroids), or is a uniform calibration of its
+metric.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `calibration` | `cuvs.neighbors.range_calibration.RangeCalibration` |  |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+bool
+
+## load_bitplane
+
+`@auto_sync_resources`
+
+```python
+def load_bitplane(filename, device_levels=None, id_map=None, resources=None)
+```
+
+Loads a bit-plane index from a file written by save_bitplane.
+
+The index has no rows: attach them with update_rows before
+searching.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `filename` | `str, bytes or os.PathLike` | Name of the file. |
+| `device_levels` | `Optional int` | The number of leading code levels to keep in device memory (0: all; the others in pinned host memory). Default: as saved. |
+| `id_map` | `Optional str` | Placement of the id map, "device" or "host". Default: as saved. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+
+## memory_estimate
+
+```python
+def memory_estimate(BitplaneIndexParams index_params not None, n_rows, dim, dtype=np.float16, RangeSearchParams search_params=None, n_queries=None)
+```
+
+The memory a bit-plane index takes, and optionally the device workspace
+of a range search.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index_params` | `cuvs.neighbors.ivf_rabitq.BitplaneIndexParams` |  |
+| `n_rows` | `int` | The number of rows (at most 2**31 - 1, as for a build). |
+| `dim` | `int` | The dimensionality. |
+| `dtype` | `numpy dtype, default = float16` | The dtype of the rows. |
+| `search_params` | `Optional` | cuvs.neighbors.ivf_rabitq.RangeSearchParams: also estimate the device workspace of one internal batch of a search. |
+| `n_queries` | `Optional int` | Queries per search call (required with ``search_params``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `estimate` | `dict` | ``levels`` (one dict per code level: ``bits``, ``code_bytes``, ``factor_bytes``, ``on_device``), ``device_bytes`` and ``host_bytes`` (the index), ``row_bytes`` (the rows, wherever they are attached) and ``search`` (None, or a dict of ``batch``, ``group``, ``band_bytes``, ``plan_bytes``, ``query_bytes`` and ``total_bytes``). |
+
+**Examples**
+
+```python
+>>> from cuvs.neighbors import ivf_rabitq
+>>> params = ivf_rabitq.BitplaneIndexParams(level_bits=[2, 2, 2])
+>>> estimate = ivf_rabitq.memory_estimate(params, 10**6, 128)
+>>> [level["code_bytes"] for level in estimate["levels"]]
+[32000000, 32000000, 32000000]
+>>> estimate["row_bytes"]
+256000000
+```
+
+## range_search
+
+`@auto_sync_resources`
+`@auto_convert_output`
+
+```python
+def range_search(RangeSearchParams search_params not None, BitplaneIndex index not None, queries, radius, *, probe_margins=None, filter=None, calibration=None, total_neighbors=None, status=None, resources=None)
+```
+
+Find, for every query, every indexed vector within the query's radius.
+
+The distance must be at most the radius for the "sqeuclidean" and
+"cosine" metrics, and the similarity at least the radius for
+"inner_product". Without probe margins, the certified probe rule scans
+exactly the lists that can hold a vector within the radius; with them,
+the lists within the margins (see calibrate_range). Code
+decisions follow ``search_params.failure_probability``; with
+``search_params.exact`` every returned pair is within the radius. The
+result is a CSR matrix: the pairs of query ``q`` are
+``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
+index) and the matching ``distances``. With ``search_params.max_k``, a
+row holds at most ``max_k`` pairs. The index must have rows attached.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `search_params` | `cuvs.neighbors.ivf_rabitq.RangeSearchParams` |  |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `queries` | `CUDA array interface compliant matrix shape (n_queries, dim)` | Supported dtype [float32] |
+| `radius` | `float, or array of float32 shape (n_queries,)` | One radius for all queries, or one per query. |
+| `probe_margins` | `Optional array of float32 shape (n_queries,) or (1,)` | Probe margins, e.g. from cuvs.neighbors.range_calibration.compute_probe_margins (default None: the certified probe rule). |
+| `filter` | `Optional cuvs.neighbors.cuvsFilter can be used to filter` | neighbors based on a given bitset. (default None) |
+| `calibration` | `Optional` | cuvs.neighbors.range_calibration.RangeCalibration of this index (see calibrate_range): its probe margins for the radii are computed here, instead of passing ``probe_margins``. |
+| `total_neighbors` | `Optional CUDA array interface compliant vector shape` | (n_queries,), dtype int64. If supplied, the number of pairs of every query is written here in place, also beyond ``search_params.max_k`` (a row was truncated when its count exceeds its length): exact, or, for a truncated query without ``search_params.exact_totals``, a lower bound of at least ``max_k``. |
+| `status` | `Optional CUDA array interface compliant vector shape` | (n_queries,), dtype uint8. If supplied, the final status of every query is written here in place: ``RANGE_COMPLETE``, or ``RANGE_TRUNCATED`` when its row of ``search_params.max_k`` pairs may not hold all of its pairs (``truncated = status == RANGE_TRUNCATED``). Without ``search_params.exact_totals``, a query that stopped deciding its candidates with ``max_k`` pairs is truncated with a count of ``max_k``: the status tells it from a complete row of ``max_k`` pairs. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `distances` | `device array of float32, shape (n_pairs,)` |  |
+| `indices` | `device array of int64, shape (n_pairs,)` |  |
+| `row_offsets` | `device array of int64, shape (n_queries + 1,)` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> index = ivf_rabitq.build_bitplane(
+...     ivf_rabitq.BitplaneIndexParams(n_lists=64), dataset)
+>>> queries = dataset[:10]
+>>> distances, indices, row_offsets = ivf_rabitq.range_search(
+...     ivf_rabitq.RangeSearchParams(exact=True), index, queries, 6.0)
+>>> offsets = cp.asnumpy(cp.asarray(row_offsets))
+>>> neighbors_of_query_0 = cp.asarray(indices)[offsets[0]:offsets[1]]
+>>> bool((neighbors_of_query_0 == 0).any())
+True
+>>> # at most 5 pairs per query, with every query's exact count and status
+>>> totals = cp.empty(10, dtype=cp.int64)
+>>> status = cp.empty(10, dtype=cp.uint8)
+>>> distances, indices, row_offsets = ivf_rabitq.range_search(
+...     ivf_rabitq.RangeSearchParams(exact=True, max_k=5,
+...                                  exact_totals=True),
+...     index, queries, 6.0, total_neighbors=totals, status=status)
+>>> truncated = status == ivf_rabitq.RANGE_TRUNCATED
+>>> bool((totals[truncated] > 5).all())
+True
+```
+
+## save_bitplane
+
+`@auto_sync_resources`
+
+```python
+def save_bitplane(filename, BitplaneIndex index not None, resources=None)
+```
+
+Saves a bit-plane index to a file. The attached rows are not saved.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `filename` | `str, bytes or os.PathLike` | Name of the file. |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> index = ivf_rabitq.build_bitplane(
+...     ivf_rabitq.BitplaneIndexParams(n_lists=64), dataset)
+>>> ivf_rabitq.save_bitplane("my_bitplane_index.bin", index)
+>>> loaded = ivf_rabitq.load_bitplane("my_bitplane_index.bin")
+>>> loaded.has_rows
+False
+>>> ivf_rabitq.update_rows(loaded, dataset)
+```
+
+## update_rows
+
+`@auto_sync_resources`
+
+```python
+def update_rows(BitplaneIndex index not None, rows, resources=None)
+```
+
+Attach the rows the exact level of a range search reads.
+
+The rows are the dataset the index was built from, in the same order
+and with the index's dtype: a device array, a host array the device can
+access (pinned memory, e.g. from ``cupyx.empty_pinned``), or a
+RowFile. Arrays are referenced by the index (not copied)
+while attached; they replace any rows attached before.
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `rows` | `CUDA array interface compliant matrix, pinned host array, or` | RowFile |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> params = ivf_rabitq.BitplaneIndexParams(n_lists=64)
+>>> index = ivf_rabitq.build_bitplane(params, cp.asnumpy(dataset))
+>>> index.has_rows
+False
+>>> ivf_rabitq.update_rows(index, dataset)
+>>> index.has_rows
+True
+>>> # or from a file of raw rows, read into pinned memory when attached
+>>> import os, tempfile
+>>> with tempfile.TemporaryDirectory() as tmp:
+...     path = os.path.join(tmp, "rows.bin")
+...     cp.asnumpy(dataset).tofile(path)
+...     ivf_rabitq.update_rows(
+...         index, ivf_rabitq.RowFile(path, io_mode="pinned"))
+```

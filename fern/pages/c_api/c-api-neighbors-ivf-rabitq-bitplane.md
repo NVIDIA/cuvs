@@ -1,0 +1,916 @@
+---
+slug: api-reference/c-api-neighbors-ivf-rabitq-bitplane
+---
+
+# IVF Rabitq Bitplane
+
+_Source header: `cuvs/neighbors/ivf_rabitq_bitplane.h`_
+
+## IVF-RaBitQ bit-plane index build parameters
+
+<a id="cuvsivfrabitqbitplanerotation"></a>
+### cuvsIvfRabitqBitplaneRotation
+
+The random rotation applied before quantization.
+
+```c
+enum cuvsIvfRabitqBitplaneRotation {
+  CUVS_IVF_RABITQ_BITPLANE_ROTATION_HAAR = 0,
+  CUVS_IVF_RABITQ_BITPLANE_ROTATION_FHT_KAC = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_ROTATION_HAAR` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_ROTATION_FHT_KAC` | `1` |
+
+<a id="cuvsivfrabitqbitplaneplacement"></a>
+### cuvsIvfRabitqBitplanePlacement
+
+Where an array of the index lives.
+
+```c
+enum cuvsIvfRabitqBitplanePlacement {
+  CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE = 0,
+  CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_DEVICE` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST` | `1` |
+
+<a id="cuvsivfrabitqbitplanefactordtype"></a>
+### cuvsIvfRabitqBitplaneFactorDtype
+
+Storage type of the level-0 correction factors.
+
+```c
+enum cuvsIvfRabitqBitplaneFactorDtype {
+  CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32 = 0,
+  CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16 = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT32` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_FACTOR_FLOAT16` | `1` |
+
+<a id="cuvsivfrabitqbitplaneindexparams"></a>
+### cuvsIvfRabitqBitplaneIndexParams
+
+Parameters to build a bit-plane IVF-RaBitQ index.
+
+```c
+struct cuvsIvfRabitqBitplaneIndexParams {
+  cuvsDistanceType metric;
+  uint32_t n_lists;
+  uint32_t bits_per_dim;
+  uint32_t n_levels;
+  uint32_t level_bits;
+  enum cuvsIvfRabitqBitplaneFactorDtype level0_factors;
+  uint32_t kmeans_n_iters;
+  cuvsKMeansType kmeans_type;
+  uint32_t max_train_points_per_cluster;
+  enum cuvsIvfRabitqBitplaneRotation rotation;
+  bool fast_quantize;
+  uint64_t seed;
+  uint32_t device_levels;
+  enum cuvsIvfRabitqBitplanePlacement id_map;
+  int64_t batch_size;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `metric` | [`cuvsDistanceType`](/api-reference/c-api-distance-distance#cuvsdistancetype) | Distance type: L2Expanded, InnerProduct or CosineExpanded. |
+| `n_lists` | `uint32_t` | The number of inverted lists (clusters). |
+| `bits_per_dim` | `uint32_t` | The number of code bits per dimension, in [1, 8]. |
+| `n_levels` | `uint32_t` | The number of code levels in `level_bits` (at most CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS); 0 uses 2-bit levels (`bits_per_dim` must then be even). |
+| `level_bits` | `uint32_t` | The bits of every code level, most significant first (the first `n_levels` entries); they sum to `bits_per_dim`. Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4 bits. |
+| `level0_factors` | [`enum cuvsIvfRabitqBitplaneFactorDtype`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanefactordtype) | Storage type of the level-0 factors. |
+| `kmeans_n_iters` | `uint32_t` | The number of iterations searching for k-means centers. |
+| `kmeans_type` | [`cuvsKMeansType`](/api-reference/c-api-cluster-kmeans#cuvskmeanstype) | The k-means flavour of the coarse quantizer: balanced (equal-sized lists) or Lloyd's (centers that follow the clusters: fewer lists per answer on clustered data, more list-size skew). |
+| `max_train_points_per_cluster` | `uint32_t` | The number of data vectors per cluster used to train the k-means centers (at least 1). |
+| `rotation` | [`enum cuvsIvfRabitqBitplaneRotation`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerotation) | The random rotation applied before quantization. |
+| `fast_quantize` | `bool` | Quantize every vector with one pre-estimated scaling factor (faster build); false searches a rescale factor per vector (slightly tighter codes). |
+| `seed` | `uint64_t` | Seed of the random rotation. |
+| `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory; the others go to pinned host memory. |
+| `id_map` | [`enum cuvsIvfRabitqBitplanePlacement`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneplacement) | Placement of the position -&gt; dataset index map (8 bytes per row). |
+| `batch_size` | `int64_t` | The number of rows encoded per batch of the build. |
+
+<a id="cuvsivfrabitqbitplaneindexparamscreate"></a>
+### cuvsIvfRabitqBitplaneIndexParamsCreate
+
+Allocate bit-plane IVF-RaBitQ index params, and populate with default values
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneIndexParamsCreate(cuvsIvfRabitqBitplaneIndexParams_t* params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | out | [`cuvsIvfRabitqBitplaneIndexParams_t*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindexparams) | cuvsIvfRabitqBitplaneIndexParams_t to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexparamsdestroy"></a>
+### cuvsIvfRabitqBitplaneIndexParamsDestroy
+
+De-allocate bit-plane IVF-RaBitQ index params
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneIndexParamsDestroy(cuvsIvfRabitqBitplaneIndexParams_t params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsIvfRabitqBitplaneIndexParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindexparams) |  |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane range search parameters
+
+<a id="cuvsivfrabitqbitplanescankernel"></a>
+### cuvsIvfRabitqBitplaneScanKernel
+
+The kernel of the level-0 scan of a range search (every choice gives the same answer).
+
+```c
+enum cuvsIvfRabitqBitplaneScanKernel {
+  CUVS_IVF_RABITQ_BITPLANE_SCAN_AUTO = 0,
+  CUVS_IVF_RABITQ_BITPLANE_SCAN_DP4A = 1,
+  CUVS_IVF_RABITQ_BITPLANE_SCAN_MMA = 2
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_SCAN_AUTO` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_SCAN_DP4A` | `1` |
+| `CUVS_IVF_RABITQ_BITPLANE_SCAN_MMA` | `2` |
+
+<a id="cuvsivfrabitqbitplanerangesearchparams"></a>
+### cuvsIvfRabitqBitplaneRangeSearchParams
+
+Parameters of a bit-plane IVF-RaBitQ range search.
+
+Every (query, row) pair of a probed list is decided in code levels, then, for the pairs no code level decides, by an exact comparison with the attached row. With a Haar rotation, a code level decides a given pair on the wrong side of the radius with probability at most `failure_probability / n_levels` per decision side (over the rotation drawn at build time).
+
+```c
+struct cuvsIvfRabitqBitplaneRangeSearchParams {
+  double failure_probability;
+  bool exact;
+  int64_t band_capacity;
+  int64_t max_batch;
+  int64_t capacity_hint;
+  enum cuvsIvfRabitqBitplaneScanKernel kernel;
+  uint32_t scan_group_size;
+  int64_t max_k;
+  bool exact_totals;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `failure_probability` | `double` | Failure probability per pair and per decision side, split over the code levels. |
+| `exact` | `bool` | Compare every pair accepted by a code level with its row: every returned pair is then within the radius, and the distances are computed from the rows. |
+| `band_capacity` | `int64_t` | Capacity per query of the buffers of undecided pairs between the levels (0: automatic). |
+| `max_batch` | `int64_t` | The most queries planned and scanned at once (0: automatic); the answer does not change. |
+| `capacity_hint` | `int64_t` | Owning form only: pairs reserved for the first pass (0: a default from the queries). |
+| `kernel` | [`enum cuvsIvfRabitqBitplaneScanKernel`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanescankernel) | The kernel of the level-0 scan (see cuvsIvfRabitqBitplaneScanKernel); an explicit kernel or group applies to every list. |
+| `scan_group_size` | `uint32_t` | Queries per work group of the level-0 scan: 1, 2, 4 or 8 for dp4a; 16, 32 or 64 for MMA. 0: chosen per list with the automatic kernel (see above), from the batch size with an explicit kernel. |
+| `max_k` | `int64_t` | At most `max_k` pairs per query (0: no cap): a query with more pairs gets a row of any `max_k` of them and the status CUVS_RANGE_TRUNCATED (see "Result cap" in `cuvs/neighbors/range_search.h`). |
+| `exact_totals` | `bool` | With `max_k > 0`: decide every candidate of a query, so that its total is exact. When false, a query that holds `max_k` decided pairs after a code level stops there (no further code-level reads, exact-level comparisons or file rows for it): its row is still `max_k` pairs within the radius, and its total is a lower bound of at least `max_k`. |
+
+<a id="cuvsivfrabitqbitplanerangesearchparamscreate"></a>
+### cuvsIvfRabitqBitplaneRangeSearchParamsCreate
+
+Allocate bit-plane IVF-RaBitQ range search params, and populate with default values
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneRangeSearchParamsCreate(cuvsIvfRabitqBitplaneRangeSearchParams_t* params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | out | [`cuvsIvfRabitqBitplaneRangeSearchParams_t*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerangesearchparams) | cuvsIvfRabitqBitplaneRangeSearchParams_t to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanerangesearchparamsdestroy"></a>
+### cuvsIvfRabitqBitplaneRangeSearchParamsDestroy
+
+De-allocate bit-plane IVF-RaBitQ range search params
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneRangeSearchParamsDestroy(cuvsIvfRabitqBitplaneRangeSearchParams_t params);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsIvfRabitqBitplaneRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerangesearchparams) |  |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane index
+
+<a id="cuvsivfrabitqbitplaneindex-t"></a>
+### cuvsIvfRabitqBitplaneIndex_t
+
+Opaque handle of a bit-plane IVF-RaBitQ index (empty until built or deserialized).
+
+```c
+typedef struct cuvsIvfRabitqBitplaneIndex* cuvsIvfRabitqBitplaneIndex_t;
+```
+
+<a id="cuvsivfrabitqbitplaneindexcreate"></a>
+### cuvsIvfRabitqBitplaneIndexCreate
+
+Allocate an empty bit-plane IVF-RaBitQ index
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexCreate(cuvsIvfRabitqBitplaneIndex_t* index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | out | [`cuvsIvfRabitqBitplaneIndex_t*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | cuvsIvfRabitqBitplaneIndex_t to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexdestroy"></a>
+### cuvsIvfRabitqBitplaneIndexDestroy
+
+De-allocate a bit-plane IVF-RaBitQ index and its memory
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexDestroy(cuvsIvfRabitqBitplaneIndex_t index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | cuvsIvfRabitqBitplaneIndex_t to de-allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetdtype"></a>
+### cuvsIvfRabitqBitplaneIndexGetDtype
+
+The data type of the index's rows (float32 or float16); `code == 0, bits == 0` for an empty index.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetDtype(cuvsIvfRabitqBitplaneIndex_t index,
+DLDataType* dtype);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `dtype` | out | `DLDataType*` | the row data type |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetmetric"></a>
+### cuvsIvfRabitqBitplaneIndexGetMetric
+
+The distance metric of a built index
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetMetric(cuvsIvfRabitqBitplaneIndex_t index,
+cuvsDistanceType* metric);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `metric` | out | [`cuvsDistanceType*`](/api-reference/c-api-distance-distance#cuvsdistancetype) | the metric |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetsize"></a>
+### cuvsIvfRabitqBitplaneIndexGetSize
+
+The number of indexed rows
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetSize(cuvsIvfRabitqBitplaneIndex_t index,
+int64_t* size);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `size` | out | `int64_t*` | the number of rows |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetdim"></a>
+### cuvsIvfRabitqBitplaneIndexGetDim
+
+The dimensionality of the indexed rows
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetDim(cuvsIvfRabitqBitplaneIndex_t index,
+int64_t* dim);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `dim` | out | `int64_t*` | the dimensionality |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetnlists"></a>
+### cuvsIvfRabitqBitplaneIndexGetNLists
+
+The number of IVF lists
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetNLists(cuvsIvfRabitqBitplaneIndex_t index,
+int64_t* n_lists);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `n_lists` | out | `int64_t*` | the number of lists |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetlevelbits"></a>
+### cuvsIvfRabitqBitplaneIndexGetLevelBits
+
+The code level schedule of a built index
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetLevelBits(cuvsIvfRabitqBitplaneIndex_t index,
+uint32_t* n_levels,
+uint32_t* level_bits);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `n_levels` | out | `uint32_t*` | the number of code levels |
+| `level_bits` | out | `uint32_t*` | optional (NULL: not written) host array of CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS elements: the bits of every level |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetplacement"></a>
+### cuvsIvfRabitqBitplaneIndexGetPlacement
+
+The memory placement of a built index; any output may be NULL
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneIndexGetPlacement(cuvsIvfRabitqBitplaneIndex_t index,
+uint32_t* device_levels,
+enum cuvsIvfRabitqBitplanePlacement* id_map);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `device_levels` | out | `uint32_t*` | the number of leading levels in device memory (the others are in pinned host memory) |
+| `id_map` | out | [`enum cuvsIvfRabitqBitplanePlacement*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneplacement) | placement of the position -&gt; dataset index map |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexhasrows"></a>
+### cuvsIvfRabitqBitplaneIndexHasRows
+
+Whether rows are attached to the index (in memory or as a file), as a search needs
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexHasRows(cuvsIvfRabitqBitplaneIndex_t index,
+bool* has_rows);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `has_rows` | out | `bool*` | the answer |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane index build
+
+<a id="cuvsivfrabitqbitplanebuild"></a>
+### cuvsIvfRabitqBitplaneBuild
+
+Build a bit-plane IVF-RaBitQ index.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneBuild(cuvsResources_t res,
+cuvsIvfRabitqBitplaneIndexParams_t params,
+DLManagedTensor* dataset,
+cuvsIvfRabitqBitplaneIndex_t index);
+```
+
+The dataset is float32 or float16, row-major [n_rows, dim]:
+
+- in device memory (`kDLCUDA`, `kDLCUDAManaged`): the dataset is also attached as the index's rows, so it must outlive the index's searches (or be replaced with cuvsIvfRabitqBitplaneUpdateRows);
+- in host memory (`kDLCPU`, `kDLCUDAHost`, e.g. a memory-mapped file): it is streamed in batches through pinned buffers and no rows are attached; attach them before searching.
+
+Row `i` of the dataset has index `i`.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsIvfRabitqBitplaneIndexParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindexparams) | cuvsIvfRabitqBitplaneIndexParams_t |
+| `dataset` | in | `DLManagedTensor*` | float32 or float16 tensor [n_rows, dim], on the device or the host |
+| `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | an index from cuvsIvfRabitqBitplaneIndexCreate; its previous content is released when the build starts. A call that fails before then (a NULL argument, or `params` with an unknown enum value or more than CUVS_IVF_RABITQ_BITPLANE_MAX_LEVELS levels) leaves it unchanged; a later failure leaves it empty |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneupdaterows"></a>
+### cuvsIvfRabitqBitplaneUpdateRows
+
+Attach the rows the exact level of a search reads (non-owning).
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(cuvsResources_t res,
+cuvsIvfRabitqBitplaneIndex_t index,
+DLManagedTensor* rows);
+```
+
+The rows are the dataset the index was built from, in the same order, with the index's dtype: on the device, or in host memory the device can access (pinned or managed). They must outlive every search; they replace any rows attached before.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `rows` | in | `DLManagedTensor*` | tensor [n_rows, dim] of the index's dtype |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneiomode"></a>
+### cuvsIvfRabitqBitplaneIoMode
+
+How a search reads the exact level's rows attached from a file (see cuvsIvfRabitqBitplaneUpdateRowsFromFile).
+
+The modes trade RAM for latency and its predictability. PINNED holds the whole data in pinned RAM, and a search takes as long cold as warm. BUFFERED holds what the page cache keeps (reclaimable, shared with every other process): rows that repeated or overlapping queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy, from the page cache to the staging buffer. DIRECT holds nothing: every row comes from the drive, cold or warm. A measurement of BUFFERED is cold or warm and should say which (drop the page cache before a cold run); DIRECT is the drive's worst case. Every mode gives the same answers.
+
+```c
+enum cuvsIvfRabitqBitplaneIoMode {
+  CUVS_IVF_RABITQ_BITPLANE_IO_PINNED = 0,
+  CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED = 1,
+  CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT = 2
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_IO_PINNED` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED` | `1` |
+| `CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT` | `2` |
+
+<a id="cuvsivfrabitqbitplaneupdaterowsfromfile"></a>
+### cuvsIvfRabitqBitplaneUpdateRowsFromFile
+
+Read the rows the exact level of a search needs from a file.
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneUpdateRowsFromFile(cuvsResources_t res,
+cuvsIvfRabitqBitplaneIndex_t index,
+const char* path,
+uint64_t offset,
+enum cuvsIvfRabitqBitplaneIoMode io_mode,
+uint32_t io_threads);
+```
+
+The file holds the dataset rows the index was built from, raw, row-major, in build order: `size * dim` contiguous elements of the index's dtype from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place (for rows `[r0, r0 + n)` of a `.fbin` / `.f16bin` file with a 2 x uint32 header, `offset` is `8 + r0 * dim * element size`). The file is opened when attached (read-only) and checked: it must hold at least `offset + size * dim * element size` bytes, and sampled rows must match the hashes the build recorded (16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place). The path is never written into a serialized index. With CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED (the recommended default) or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT the index keeps the descriptor for its lifetime, and a search gathers the rows of its exact-level pairs from the file through pinned staging buffers and synchronizes its stream to do so; with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED the rows are read into pinned host memory the index owns (`size * dim * element size` bytes, plus less than 12 KiB) and the file is closed.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `path` | in | `const char*` | the file |
+| `offset` | in | `uint64_t` | byte offset of the first row (a multiple of the element size) |
+| `io_mode` | in | [`enum cuvsIvfRabitqBitplaneIoMode`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneiomode) | how the rows are read (see cuvsIvfRabitqBitplaneIoMode): CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED is the default of the C++ API |
+| `io_threads` | in | `uint32_t` | the most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the rows of one search call (with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED: the rows of the attach); 0 picks four times the hardware threads, between 16 and 64 |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane range search
+
+<a id="cuvsivfrabitqbitplanerangesearch"></a>
+### cuvsIvfRabitqBitplaneRangeSearch
+
+Range search of a bit-plane IVF-RaBitQ index into caller-owned buffers.
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneRangeSearch(cuvsResources_t res,
+cuvsIvfRabitqBitplaneRangeSearchParams_t params,
+cuvsIvfRabitqBitplaneIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* radii,
+DLManagedTensor* probe_margins,
+DLManagedTensor* row_offsets,
+DLManagedTensor* indices,
+DLManagedTensor* distances,
+DLManagedTensor* n_neighbors,
+DLManagedTensor* status,
+DLManagedTensor* total_neighbors,
+cuvsFilter filter);
+```
+
+The output protocol is the one of cuvsIvfFlatRangeSearch: the CSR rows are appended at `*n_neighbors` (the first free slot on entry, the next one on exit), a query whose row does not fit is reported as CUVS_RANGE_OVERFLOW with an exact length, and a capacity equal to the first free slot only counts. A query whose undecided pairs overflow the index's internal buffers is reported as CUVS_RANGE_INCOMPLETE (not written; its length is a lower bound, which may vary between runs); the owning form searches such queries again. No host synchronization, unless a search reads rows or refine levels from a file (CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsIvfRabitqBitplaneRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerangesearchparams) | cuvsIvfRabitqBitplaneRangeSearchParams_t |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index, with rows attached |
+| `queries` | in | `DLManagedTensor*` | float32 device tensor [n_queries, dim] |
+| `radii` | in | `DLManagedTensor*` | float32 device tensor [n_queries] or [1], or float32 host tensor [1] |
+| `probe_margins` | in | `DLManagedTensor*` | optional float32 device tensor [n_queries] or [1] (NULL: the certified probe rule), see cuvsComputeProbeMargins |
+| `row_offsets` | out | `DLManagedTensor*` | int64 device tensor [n_queries + 1] |
+| `indices` | out | `DLManagedTensor*` | int64 device tensor [capacity] |
+| `distances` | out | `DLManagedTensor*` | optional float32 device tensor [capacity] (NULL: no distances) |
+| `n_neighbors` | inout | `DLManagedTensor*` | int64 device tensor [1]: first free slot on entry and on exit |
+| `status` | out | `DLManagedTensor*` | optional uint8 device tensor [n_queries] of cuvsRangeStatus (NULL: none) |
+| `total_neighbors` | out | `DLManagedTensor*` | optional int64 device tensor [n_queries]: every query's number of pairs, also beyond `params->max_k` (a lower bound, which may vary between runs, for incomplete queries, and, without `params->exact_totals`, for truncated ones and for the overflow rows of such queries; NULL: none) |
+| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | cuvsFilter (NO_FILTER or BITSET over the dataset indices) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanerangesearchalloc"></a>
+### cuvsIvfRabitqBitplaneRangeSearchAlloc
+
+Range search of a bit-plane IVF-RaBitQ index into a library-allocated result.
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneRangeSearchAlloc(cuvsResources_t res,
+cuvsIvfRabitqBitplaneRangeSearchParams_t params,
+cuvsIvfRabitqBitplaneIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* radii,
+DLManagedTensor* probe_margins,
+cuvsRangeResult_t result,
+DLManagedTensor* status,
+DLManagedTensor* total_neighbors,
+cuvsFilter filter);
+```
+
+Searches once with `params->capacity_hint` slots, then again only the queries whose rows did not fit (with exactly the space they need) and the incomplete queries (with the buffer capacity they reported needing, as often as that capacity grows; a query whose buffers do not fit in the workspace, or need more than 2^30 pairs, is an error), and merges the rows in query order. With `params->max_k > 0` the calls hold `max_k` slots per query (the hint is not used) and only incomplete queries are searched again. Synchronizes with the host.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsIvfRabitqBitplaneRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerangesearchparams) | cuvsIvfRabitqBitplaneRangeSearchParams_t |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index, with rows attached |
+| `queries` | in | `DLManagedTensor*` | float32 device tensor [n_queries, dim] |
+| `radii` | in | `DLManagedTensor*` | float32 device tensor [n_queries] or [1], or float32 host tensor [1] |
+| `probe_margins` | in | `DLManagedTensor*` | optional float32 device tensor [n_queries] or [1] (NULL: the certified probe rule) |
+| `result` | inout | [`cuvsRangeResult_t`](/api-reference/c-api-neighbors-range-search#cuvsrangeresult-t) | a result from cuvsRangeResultCreate; its previous content is released |
+| `status` | out | `DLManagedTensor*` | optional uint8 device tensor [n_queries] of cuvsRangeStatus: every query's final status, CUVS_RANGE_COMPLETE or, under `params->max_k`, CUVS_RANGE_TRUNCATED (NULL: none). Without `params->exact_totals` a truncated query's total may be exactly `max_k`: the status tells it from a complete row of `max_k` pairs |
+| `total_neighbors` | out | `DLManagedTensor*` | optional int64 device tensor [n_queries]: every query's number of pairs, also beyond `params->max_k` (a lower bound for truncated queries without `params->exact_totals`; NULL: none) |
+| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | cuvsFilter (NO_FILTER or BITSET over the dataset indices) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanecalibraterange"></a>
+### cuvsIvfRabitqBitplaneCalibrateRange
+
+Calibrate the probe margins of a bit-plane IVF-RaBitQ index for range search.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneCalibrateRange(cuvsResources_t res,
+cuvsRangeCalibrationParams_t params,
+cuvsIvfRabitqBitplaneIndex_t index,
+DLManagedTensor* queries,
+DLManagedTensor* gt_offsets,
+DLManagedTensor* gt_indices,
+DLManagedTensor* gt_distances,
+cuvsRangeCalibration_t calibration);
+```
+
+The ground truth holds every tuning query's true neighbors within the least selective calibration radius (or beyond), as CSR rows with distances (for example the owning result of an exact range search). Synchronizes with the host.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `params` | in | [`cuvsRangeCalibrationParams_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibrationparams) | cuvsRangeCalibrationParams_t (radii, coverage, alpha) |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `queries` | in | `DLManagedTensor*` | float32 device tensor [n_queries, dim] of tuning queries |
+| `gt_offsets` | in | `DLManagedTensor*` | int64 device tensor [n_queries + 1] |
+| `gt_indices` | in | `DLManagedTensor*` | int64 device tensor [nnz] (dataset indices) |
+| `gt_distances` | in | `DLManagedTensor*` | float32 device tensor [nnz] |
+| `calibration` | inout | [`cuvsRangeCalibration_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibration-t) | a calibration from cuvsRangeCalibrationCreate, filled on success |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneiscalibrationof"></a>
+### cuvsIvfRabitqBitplaneIsCalibrationOf
+
+Whether a calibration was computed for this index (same metric, number of lists, dimension and centroids), or is a uniform calibration of its metric.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIsCalibrationOf(cuvsResources_t res,
+cuvsRangeCalibration_t calibration,
+cuvsIvfRabitqBitplaneIndex_t index,
+bool* is_calibration);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `calibration` | in | [`cuvsRangeCalibration_t`](/api-reference/c-api-neighbors-range-search#cuvsrangecalibration-t) | the calibration |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `is_calibration` | out | `bool*` | the answer |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane index serialize
+
+<a id="cuvsivfrabitqbitplaneserialize"></a>
+### cuvsIvfRabitqBitplaneSerialize
+
+Save the index to a file. The attached rows (or row file) are not written.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneSerialize(cuvsResources_t res,
+const char* filename,
+cuvsIvfRabitqBitplaneIndex_t index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `filename` | in | `const char*` | the file name for saving the index |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanedeserialize"></a>
+### cuvsIvfRabitqBitplaneDeserialize
+
+Load an index from a file written by cuvsIvfRabitqBitplaneSerialize, with its serialized memory placement. Attach its rows before searching.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneDeserialize(cuvsResources_t res,
+const char* filename,
+cuvsIvfRabitqBitplaneIndex_t index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `filename` | in | `const char*` | the name of the file that stores the index |
+| `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | an index from cuvsIvfRabitqBitplaneIndexCreate; its previous content is released when the load starts. A call that fails before then (a NULL argument, or a file that cannot be opened or does not start with a supported row type) leaves it unchanged; a later failure leaves it empty |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanedeserializewithplacement"></a>
+### cuvsIvfRabitqBitplaneDeserializeWithPlacement
+
+Load an index from a file, overriding its serialized memory placement.
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneDeserializeWithPlacement(cuvsResources_t res,
+const char* filename,
+const uint32_t* device_levels,
+const enum cuvsIvfRabitqBitplanePlacement* id_map,
+cuvsIvfRabitqBitplaneIndex_t index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `filename` | in | `const char*` | the name of the file that stores the index |
+| `device_levels` | in | `const uint32_t*` | optional (NULL: as serialized): the number of leading code levels to keep in device memory, the others in pinned host memory (0: every level on device) |
+| `id_map` | in | [`const enum cuvsIvfRabitqBitplanePlacement*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneplacement) | optional (NULL: as serialized): placement of the id map |
+| `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | an index from cuvsIvfRabitqBitplaneIndexCreate; its previous content is released when the load starts. A call that fails before then (a NULL argument, an unknown `id_map` or level file io mode, a level file with a NULL path, or a file that cannot be opened or does not start with a supported row type) leaves it unchanged; a later failure leaves it empty |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+## IVF-RaBitQ bit-plane index memory estimate
+
+<a id="cuvsivfrabitqbitplanesearchworkspace"></a>
+### cuvsIvfRabitqBitplaneSearchWorkspace
+
+The device workspace of one internal batch of a range search.
+
+```c
+struct cuvsIvfRabitqBitplaneSearchWorkspace {
+  int64_t batch;
+  uint32_t group;
+  uint64_t band_bytes;
+  uint64_t plan_bytes;
+  uint64_t query_bytes;
+  uint64_t total_bytes;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `batch` | `int64_t` | Queries per internal batch. |
+| `group` | `uint32_t` | Queries per scan work group of the densest lists (sizes the plan). |
+| `band_bytes` | `uint64_t` | The buffers of undecided pairs between the levels. |
+| `plan_bytes` | `uint64_t` | The probe plan (sized for every query probing every list). |
+| `query_bytes` | `uint64_t` | The batch's prepared queries. |
+| `total_bytes` | `uint64_t` | The sum of the above. |
+
+<a id="cuvsivfrabitqbitplanememory"></a>
+### cuvsIvfRabitqBitplaneMemory
+
+The memory of a bit-plane IVF-RaBitQ index (see cuvsIvfRabitqBitplaneEstimateMemory).
+
+```c
+struct cuvsIvfRabitqBitplaneMemory {
+  uint32_t n_levels;
+  uint32_t level_bits;
+  uint64_t level_code_bytes;
+  uint64_t level_factor_bytes;
+  bool level_on_device;
+  uint64_t device_bytes;
+  uint64_t host_bytes;
+  uint64_t row_bytes;
+  bool has_search;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `n_levels` | `uint32_t` | The number of code levels. |
+| `level_bits` | `uint32_t` | Code bits per dimension of every level (the first `n_levels` entries). |
+| `level_code_bytes` | `uint64_t` | Code bytes of every level. |
+| `level_factor_bytes` | `uint64_t` | Factor bytes of every level. |
+| `level_on_device` | `bool` | Whether every level (and its factors) is in device memory. |
+| `device_bytes` | `uint64_t` | Device memory of the index: device levels and factors, lists, centroids, rotation. |
+| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels in host memory (and the id map there). |
+| `row_bytes` | `uint64_t` | The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). |
+| `has_search` | `bool` | Whether `search` is filled (search parameters were given). |
+
+<a id="cuvsivfrabitqbitplanememory-cuvsivfrabitqbitplanesearchworkspace"></a>
+### cuvsIvfRabitqBitplaneMemory::cuvsIvfRabitqBitplaneSearchWorkspace
+
+The device workspace of one internal batch of a range search.
+
+Not included: the output pairs, 16 bytes per slot of capacity while searching and 12 more while sorting them into rows.
+
+```c
+struct cuvsIvfRabitqBitplaneSearchWorkspace search;
+```
+
+<a id="cuvsivfrabitqbitplaneestimatememory"></a>
+### cuvsIvfRabitqBitplaneEstimateMemory
+
+The memory a bit-plane IVF-RaBitQ index of `n_rows` rows of `dim` dimensions takes when built with `params`, and optionally the device workspace of a range search.
+
+```c
+cuvsError_t
+cuvsIvfRabitqBitplaneEstimateMemory(cuvsIvfRabitqBitplaneIndexParams_t params,
+int64_t n_rows,
+int64_t dim,
+size_t row_size,
+cuvsIvfRabitqBitplaneRangeSearchParams_t search_params,
+int64_t n_queries,
+struct cuvsIvfRabitqBitplaneMemory* memory);
+```
+
+The search workspace assumes the tensor-core scan (sm_80 or newer) and 4 GiB of free workspace for the default band capacity (a search with less free workspace has smaller default buffers).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsIvfRabitqBitplaneIndexParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindexparams) | cuvsIvfRabitqBitplaneIndexParams_t |
+| `n_rows` | in | `int64_t` | number of rows (at most 2^31 - 1, as for the build) |
+| `dim` | in | `int64_t` | dimensionality, in [1, 2^32) |
+| `row_size` | in | `size_t` | bytes per element of the rows: 2 (float16) or 4 (float32) |
+| `search_params` | in | [`cuvsIvfRabitqBitplaneRangeSearchParams_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanerangesearchparams) | optional cuvsIvfRabitqBitplaneRangeSearchParams_t (NULL: no search workspace estimate) |
+| `n_queries` | in | `int64_t` | queries per search call (with `search_params`, at least 1) |
+| `memory` | out | [`struct cuvsIvfRabitqBitplaneMemory*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplanememory) | the estimate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)

@@ -34,6 +34,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [HNSW](/api-reference/c-api-neighbors-hnsw)
 - [IVF Flat](/api-reference/c-api-neighbors-ivf-flat)
 - [IVF PQ](/api-reference/c-api-neighbors-ivf-pq)
+- [IVF Rabitq Bitplane](/api-reference/c-api-neighbors-ivf-rabitq-bitplane)
 - [IVF SQ](/api-reference/c-api-neighbors-ivf-sq)
 - [NN Descent](/api-reference/c-api-neighbors-nn-descent)
 - [Range Search](/api-reference/c-api-neighbors-range-search)

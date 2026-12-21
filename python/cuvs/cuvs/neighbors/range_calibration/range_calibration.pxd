@@ -117,3 +117,10 @@ cdef extern from "cuvs/neighbors/range_search.h" nogil:
 
 cdef class RangeCalibration:
     cdef cuvsRangeCalibration_t calibration
+
+
+# Shared by the range-search bindings of the indexes: copies component
+# `which` (0: row offsets, 1: indices, 2: distances) of an owning result into
+# the device array `out` (stream-ordered).
+cdef _copy_range_result(cuvsResources_t res, cuvsRangeResult_t result,
+                        int which, out)

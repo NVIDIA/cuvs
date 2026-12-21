@@ -12,7 +12,7 @@ from libc.stdint cimport int64_t, uint32_t, uintptr_t
 from libcpp.string cimport string
 
 from cuvs.common cimport cydlpack
-from cuvs.common.c_api cimport cuvsResources_t
+from cuvs.common.c_api cimport cuvsMatrixCopy, cuvsResources_t
 from cuvs.distance_type cimport cuvsDistanceType
 
 from pylibraft.common import auto_convert_output, device_ndarray
@@ -21,6 +21,49 @@ from pylibraft.common.cai_wrapper import wrap_array
 from cuvs.common.exceptions import check_cuvs
 from cuvs.distance import DISTANCE_NAMES, DISTANCE_TYPES
 from cuvs.neighbors.common import _check_input_array
+
+
+# Argument and result helpers shared by the range-search bindings of the
+# indexes.
+def _device_float_vector(x, name):
+    """ A float32 vector on the device (host input is copied). """
+    if not hasattr(x, "__cuda_array_interface__"):
+        x = device_ndarray(
+            np.ascontiguousarray(np.asarray(x, dtype=np.float32).ravel()))
+    x_ai = wrap_array(x)
+    _check_input_array(x_ai, [np.dtype('float32')])
+    if len(x_ai.shape) != 1:
+        raise ValueError(f"{name} must be a vector")
+    return x, x_ai
+
+
+def _radius_vector(radius):
+    """
+    The radius argument of the C API: a host float32 array [1] for a scalar
+    radius, a device float32 vector for per-query radii.
+    """
+    if np.ndim(radius) == 0:
+        r = np.array([float(radius)], dtype=np.float32)
+        return r, wrap_array(r)
+    return _device_float_vector(radius, "radius")
+
+
+cdef _copy_range_result(cuvsResources_t res, cuvsRangeResult_t result,
+                        int which, out):
+    """ Copies a component of an owning range result into `out`. """
+    cdef cydlpack.DLManagedTensor view
+    if which == 0:
+        check_cuvs(cuvsRangeResultGetRowOffsets(result, &view))
+    elif which == 1:
+        check_cuvs(cuvsRangeResultGetIndices(result, &view))
+    else:
+        check_cuvs(cuvsRangeResultGetDistances(result, &view))
+    cdef cydlpack.DLManagedTensor* dst = cydlpack.dlpack_c(wrap_array(out))
+    try:
+        check_cuvs(cuvsMatrixCopy(res, &view, dst))
+    finally:
+        view.deleter(&view)
+        dst.deleter(dst)
 
 
 cdef class RangeCalibration:
