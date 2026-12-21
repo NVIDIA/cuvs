@@ -52,6 +52,9 @@ option(CUVS_ANN_BENCH_SINGLE_EXE
 )
 option(CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE "Include cuVS brute force knn in benchmark" ON)
 option(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ "Include cuVS ivf RaBitQ algorithm in benchmark" ON)
+option(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+       "Include the cuVS IVF-RaBitQ bit-plane index (range search) in benchmark" ON
+)
 
 # ##################################################################################################
 # * Process options ----------------------------------------------------------
@@ -90,6 +93,7 @@ if(BUILD_CPU_ONLY)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_SQ OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ OFF)
+  set(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_CAGRA OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE OFF)
   set(CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB OFF)
@@ -108,6 +112,7 @@ if(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_SQ
    OR CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
+   OR CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
    OR CUVS_ANN_BENCH_USE_CUVS_CAGRA
    OR CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB
    OR CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE
@@ -259,6 +264,13 @@ endif()
 if(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ)
   ConfigureAnnBench(
     NAME CUVS_IVF_RABITQ PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_rabitq.cu LINKS cuvs
+  )
+endif()
+
+if(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE)
+  ConfigureAnnBench(
+    NAME CUVS_IVF_RABITQ_BITPLANE PATH src/cuvs/cuvs_benchmark.cu
+    src/cuvs/cuvs_ivf_rabitq_bitplane.cu LINKS cuvs
   )
 endif()
 

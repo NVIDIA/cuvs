@@ -120,6 +120,20 @@ auto create_algo(const std::string& algo_name,
     }
   }
 #endif
+#ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    if (algo_name == "cuvs_ivf_rabitq_bitplane") {
+      typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>::build_param param;
+      parse_build_param<T, int64_t>(conf, param);
+      auto bp =
+        std::make_unique<cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>>(metric, dim, param);
+      if (auto calibration = parse_range_calibration_params(conf)) {
+        bp->set_range_calibration_params(*calibration);
+      }
+      a = std::move(bp);
+    }
+  }
+#endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_CAGRA
   if (algo_name == "raft_cagra" || algo_name == "cuvs_cagra") {
     typename cuvs::bench::cuvs_cagra<T, uint32_t>::build_param param;
@@ -201,6 +215,16 @@ auto create_search_param(const std::string& algo_name, const nlohmann::json& con
     if (algo_name == "cuvs_ivf_rabitq") {
       auto param =
         std::make_unique<typename cuvs::bench::cuvs_ivf_rabitq<T, int64_t>::search_param>();
+      parse_search_param<T, int64_t>(conf, *param);
+      return param;
+    }
+  }
+#endif
+#ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    if (algo_name == "cuvs_ivf_rabitq_bitplane") {
+      auto param = std::make_unique<
+        typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>::search_param>();
       parse_search_param<T, int64_t>(conf, *param);
       return param;
     }

@@ -93,6 +93,70 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. (Levels in host memory are not supported yet: 0 or the number of levels.) |
 | `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index, `n_rows * 24` bytes of labels and permutations, and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes). |
 
+## IVF-RaBitQ range search parameters
+
+<a id="neighbors-ivf-rabitq-scan-kernel"></a>
+### neighbors::ivf_rabitq::scan_kernel
+
+The kernel of the level-0 scan of a range search.
+
+```cpp
+enum class scan_kernel : uint8_t {
+  automatic = 0,
+  dp4a = 1,
+  mma = 2
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `automatic` | `0` |
+| `dp4a` | `1` |
+| `mma` | `2` |
+
+<a id="neighbors-ivf-rabitq-range-search-params"></a>
+### neighbors::ivf_rabitq::range_search_params
+
+Search parameters of `ivf_rabitq::range_search`.
+
+Every (query, row) pair of a probed list is decided in code levels: a scan of level 0, one refine level per further level for the pairs still undecided, then an exact comparison with the row (see `bitplane_index::update_rows`) for the pairs no code level decides. A search uses `L = n_levels` code levels. At each one, a pair whose estimate misses the radius by more than its error bound is out of range, and one whose estimate is within the radius by more than the bound is in range. With a Haar rotation, the bound of a level fails for a given pair with probability at most `failure_probability / L` per decision side (see `helpers::range_failure_probability`; it is an upper bound because the bound drops the factor sqrt(1 - &lt;o, q&gt;^2)). The probability is over the rotation drawn at build time: for a given index, the pairs whose bounds fail are fixed and may be correlated.
+
+With `exact = true`, every pair accepted by a code level is also compared with its row: every returned pair is then in range by the exact rule (an fp32 pass with a rigorous rounding margin, fp64 near the radius), and only the pairs a code level rejects remain subject to `failure_probability`. The returned distances are fp32 values computed from the stored rows (fp64 ones for the pairs within the fp32 margin of the radius). Without `exact`, the distances of pairs accepted by a code level are the code estimates.
+
+```cpp
+struct range_search_params : cuvs::neighbors::search_params {
+  double failure_probability;
+  bool exact;
+  int64_t band_capacity;
+  int64_t max_batch;
+  int64_t capacity_hint;
+  scan_kernel kernel;
+  uint32_t scan_group_size;
+  int64_t max_k;
+  bool exact_totals;
+  raft::device_vector_view<int64_t, int64_t> total_neighbors;
+  raft::device_vector_view<cuvs::neighbors::range_status, int64_t> query_status;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `failure_probability` | `double` | Probability, over the rotation, that a code level decides a given pair on the wrong side of the radius, per decision side; split evenly over the `L` code levels of the search. |
+| `exact` | `bool` | Compare every pair accepted by a code level with its row (see above). |
+| `band_capacity` | `int64_t` | Capacity, per query and per buffer, of the buffers of undecided pairs between the levels, at most 2^30. Each of the (at most three) buffers takes 8 bytes per pair, i.e. `24 * band_capacity` bytes per query of a batch; only their per-query counters are initialized. 0 (the default) gives each query of a full batch (`max_batch` queries, at most the call's) an equal share of a quarter of the free workspace, between 2^14 and 2^20 pairs: with 8 GiB free (the default workspace of a 32 GiB GPU), 87381 for batches of 1024 queries, 699050 for 128 and 2^20 for 85 or fewer. A full batch then fits; when the free workspace cannot hold one at 2^14 pairs per query, the call is searched in smaller batches. An explicit `band_capacity` is used as given (the batches are as large as a quarter of the free workspace holds). A query whose pairs overflow one of its buffers is reported `range_status::incomplete` and its row is not written; the counters keep counting past the capacity, and the owning form searches such queries again with the capacity they need. |
+| `max_batch` | `int64_t` | The most queries planned and scanned at once (0: automatic). A call is split into batches; the answer does not depend on the batch size. Smaller batches take less workspace: the band buffers (`24 * band_capacity` bytes per query, with an explicit `band_capacity`) and the probe plan (about `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes). |
+| `capacity_hint` | `int64_t` | Pairs to reserve for the first round of the owning form (0: 65536 per query, at most what one call can stage); the rows past it are searched again with their exact counts. |
+| `kernel` | [`scan_kernel`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-scan-kernel) | The kernel of the level-0 scan (a tuning knob for benchmarks; every choice returns the same answer). |
+| `scan_group_size` | `uint32_t` | Queries per work group of the level-0 scan (0: chosen from the batch size): 1, 2, 4 or 8 for `scan_kernel::dp4a`; 16, 32 or 64 for `scan_kernel::mma`. |
+| `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them and the status `range_status::truncated`. |
+| `exact_totals` | `bool` | With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is exact. When false (the default), a query that holds `max_k` decided pairs after a code level stops there: its undecided candidates take no refine-level reads and no exact level, its row is still `max_k` in-range pairs, and its count is a lower bound (at least `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided at its row, so only the output is saved. |
+| `total_neighbors` | `raft::device_vector_view<int64_t, int64_t>` | Optional output (empty, the default: none): the number of in-range pairs of every query [n_queries], on the device (a lower bound for `incomplete` queries, and for truncated ones without `exact_totals`). The view must outlive the call; both the caller-owned and the owning forms fill it. |
+| `query_status` | [`raft::device_vector_view<cuvs::neighbors::range_status, int64_t>`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-status) | Optional output of the owning form (empty, the default: none): the status of every query [n_queries], on the device: `complete`, or `truncated` under a cap (see "Owning output" in `cuvs/neighbors/range_search.hpp`; without `exact_totals`, a truncated query's count may be exactly `max_k`). The view must outlive the call. The caller-owned form takes its statuses as an argument, and rejects this field. |
+
 ## IVF-RaBitQ bit-plane index
 
 <a id="neighbors-ivf-rabitq-bitplane-index"></a>
@@ -679,6 +743,7 @@ struct bitplane_memory_estimate {
   uint64_t device_bytes;
   uint64_t host_bytes;
   uint64_t row_bytes;
+  std::optional<search_workspace> search;
   std::vector<level> levels;
 };
 ```
@@ -690,6 +755,7 @@ struct bitplane_memory_estimate {
 | `device_bytes` | `uint64_t` | Device memory of the index: levels and factors in device memory, lists, centroids, rotation. |
 | `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory. |
 | `row_bytes` | `uint64_t` | The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). |
+| `search` | [`std::optional<search_workspace>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-search-workspace) | The search workspace, when estimated for search parameters (the second `bitplane_memory` overload). Not included: the output pairs, 16 bytes per slot of capacity while searching and 12 more while sorting them into rows. |
 | `levels` | [`std::vector<level>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-level) |  |
 
 <a id="neighbors-ivf-rabitq-bitplane-memory-estimate-level"></a>
@@ -714,6 +780,33 @@ struct level {
 | `code_bytes` | `uint64_t` |  |
 | `factor_bytes` | `uint64_t` |  |
 | `on_device` | `bool` |  |
+
+<a id="neighbors-ivf-rabitq-bitplane-memory-estimate-search-workspace"></a>
+### neighbors::ivf_rabitq::bitplane_memory_estimate::search_workspace
+
+Device workspace of one internal batch of a range search.
+
+```cpp
+struct search_workspace {
+  int64_t batch;
+  uint32_t group;
+  uint64_t band_bytes;
+  uint64_t plan_bytes;
+  uint64_t query_bytes;
+  uint64_t total_bytes;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `batch` | `int64_t` |  |
+| `group` | `uint32_t` |  |
+| `band_bytes` | `uint64_t` |  |
+| `plan_bytes` | `uint64_t` |  |
+| `query_bytes` | `uint64_t` |  |
+| `total_bytes` | `uint64_t` |  |
 
 <a id="neighbors-ivf-rabitq-bitplane-memory"></a>
 ### neighbors::ivf_rabitq::bitplane_memory
@@ -741,6 +834,38 @@ Example: 10^9 rows of D = 768 in 2^16 lists, `level_bits = {1, 2, 3}`, fp16 leve
 | `n_rows` | in | `int64_t` | number of rows |
 | `dim` | in | `uint32_t` | dimensionality |
 | `params` | in | [`const bitplane_index_params&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index-params) | build parameters |
+| `row_size` | in | `size_t` | bytes per element of the rows (2 for half, 4 for float)<br />Default: `sizeof(half)`. |
+
+**Returns**
+
+[`bitplane_memory_estimate`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate)
+
+**Additional overload:** `neighbors::ivf_rabitq::bitplane_memory`
+
+The memory of a bit-plane index (see the other overload) and the device workspace of one internal batch of a range search with `search` over `n_queries` queries (assuming a GPU with the tensor-core scan, i.e. sm_80 or newer).
+
+```cpp
+auto bitplane_memory(int64_t n_rows,
+uint32_t dim,
+const bitplane_index_params& params,
+const range_search_params& search,
+int64_t n_queries,
+size_t row_size = sizeof(half)) -> bitplane_memory_estimate;
+```
+
+The default band capacity is computed for a workspace with at least 2 GiB free (a search with less free workspace has smaller default buffers).
+
+Example: 10^9 rows of D = 128 in 2^16 lists and the default search parameters: batches of 1024 queries in groups of 32 take about 1.1 GB of band buffers and 3.6 GB of probe plan; with `max_batch = 128`, 0.27 GB and 0.45 GB.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `n_rows` | in | `int64_t` | number of rows |
+| `dim` | in | `uint32_t` | dimensionality |
+| `params` | in | [`const bitplane_index_params&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index-params) | build parameters |
+| `search` | in | [`const range_search_params&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-range-search-params) | search parameters |
+| `n_queries` | in | `int64_t` | queries per call |
 | `row_size` | in | `size_t` | bytes per element of the rows (2 for half, 4 for float)<br />Default: `sizeof(half)`. |
 
 **Returns**
@@ -1026,6 +1151,122 @@ cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
 
 `void`
 
+## IVF-RaBitQ bit-plane range search
+
+<a id="neighbors-ivf-rabitq-calibrate-range"></a>
+### neighbors::ivf_rabitq::calibrate_range
+
+Calibrate the probe margins of a bit-plane index on tuning queries.
+
+```cpp
+auto calibrate_range(raft::resources const& res,
+const cuvs::neighbors::range_calibration_params& params,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+See `cuvs::neighbors::range_calibration_params` for the rule (a split-conformal margin per calibration radius, for a share-of-queries recall target, not a per-query guarantee). The ground truth holds every tuning query's true neighbors within the least selective calibration radius (or beyond), as CSR rows with distances.
+
+Memory: besides 4 B per row of the index (the list of every row) and buffers of the queries (centroid scores of up to 1024 queries at a time), the device workspace (`raft::resource::get_workspace_resource`) the calibration takes does not grow with the number of ground-truth pairs: it walks the tuning queries in chunks whose pairs fit half of the workspace still free, at 20 B per pair (the pair's list, its distance and gaps); a query with more pairs than a chunk holds is processed alone in several chunks. The ground truth itself may stay in device-accessible host memory (pinned or managed, e.g. when it does not fit on the device next to the index): the views below may point to it, and every chunk is read from it in place. The result does not depend on the workspace size. Host memory: 8 B per tuning query, and 4 B per tuning query and calibration point (the per-query margins); none per pair.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `params` | in | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) | calibration parameters |
+| `index` | in | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the bit-plane index |
+| `queries` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | tuning queries [n_queries, dim] on device |
+| `gt_offsets` | in | `raft::device_vector_view<const int64_t, int64_t>` | ground-truth CSR row offsets [n_queries + 1], on the device or in device-accessible host memory |
+| `gt_indices` | in | `raft::device_vector_view<const int64_t, int64_t>` | ground-truth dataset indices [gt_offsets[n_queries]], on the device or in device-accessible host memory |
+| `gt_distances` | in | `raft::device_vector_view<const float, int64_t>` | ground-truth distances [gt_offsets[n_queries]], on the device or in device-accessible host memory |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_rabitq::calibrate_range`
+
+Calibrate the probe margins of a bit-plane index with half-precision rows.
+
+```cpp
+auto calibrate_range(raft::resources const& res,
+const cuvs::neighbors::range_calibration_params& params,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `queries` |  | `raft::device_matrix_view<const float, int64_t, raft::row_major>` |  |
+| `gt_offsets` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_indices` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_distances` |  | `raft::device_vector_view<const float, int64_t>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+<a id="neighbors-ivf-rabitq-is-calibration-of"></a>
+### neighbors::ivf_rabitq::is_calibration_of
+
+Whether a calibration was computed for this index (same metric, lists, dimension and centroids; a calibration with a zero fingerprint fits any index). Reduces over the centroids and synchronizes the stream.
+
+```cpp
+bool is_calibration_of(raft::resources const& res,
+const cuvs::neighbors::range_calibration& calibration,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `calibration` | in | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) | the calibration (see `calibrate_range`) |
+| `index` | in | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the bit-plane index |
+
+**Returns**
+
+`bool`
+
+whether `calibration` fits `index`
+
+**Additional overload:** `neighbors::ivf_rabitq::is_calibration_of`
+
+Whether a calibration was computed for this index (half-precision rows).
+
+```cpp
+bool is_calibration_of(raft::resources const& res,
+const cuvs::neighbors::range_calibration& calibration,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>& index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `calibration` |  | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) |  |
+| `index` |  | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+
+**Returns**
+
+`bool`
+
 ## IVF-RaBitQ bit-plane index helpers
 
 <a id="neighbors-ivf-rabitq-helpers-bitplane-codepacker-pack"></a>
@@ -1081,3 +1322,49 @@ raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes);
 **Returns**
 
 `void`
+
+<a id="neighbors-ivf-rabitq-helpers-range-failure-probability"></a>
+### neighbors::ivf_rabitq::helpers::range_failure_probability
+
+One-sided failure probability of a code-level decision at error multiplier `eps0`, under a Haar-random rotation.
+
+```cpp
+auto range_failure_probability(double eps0, int64_t padded_dim) -> double;
+```
+
+The estimation error of a pair divided by its bound term is at most `sqrt(D - 1) * z`, where `z` is one coordinate of a uniformly random unit vector in `R^(D - 1)`. This returns `P(sqrt(D - 1) z > eps0) = I_{1 - eps0^2 / (D - 1)}((D - 2) / 2, 1 / 2) / 2` (a regularized incomplete beta function).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `eps0` | in | `double` | error multiplier |
+| `padded_dim` | in | `int64_t` | code dimensionality D |
+
+**Returns**
+
+`double`
+
+the probability
+
+<a id="neighbors-ivf-rabitq-helpers-range-error-multiplier"></a>
+### neighbors::ivf_rabitq::helpers::range_error_multiplier
+
+The smallest error multiplier whose one-sided failure probability is at most `probability` (the inverse of `range_failure_probability`, rounded up to 1e-3).
+
+```cpp
+auto range_error_multiplier(double probability, int64_t padded_dim) -> double;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `probability` | in | `double` | failure probability per decision side, in (0, 0.5) |
+| `padded_dim` | in | `int64_t` | code dimensionality D |
+
+**Returns**
+
+`double`
+
+eps0

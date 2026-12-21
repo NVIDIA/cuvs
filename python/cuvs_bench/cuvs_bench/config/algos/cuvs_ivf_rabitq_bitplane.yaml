@@ -1,0 +1,47 @@
+name: cuvs_ivf_rabitq_bitplane
+# The IVF-RaBitQ bit-plane index supports range search only (--range-radius).
+#
+# Build: the codes have `bits_per_dim` bits per padded dimension, stored most
+# significant first as code levels of `level_bits` bits each (they sum to
+# `bits_per_dim`; level 0 is the scanned level: 1, 2 or 4 bits).
+# `level0_factors: float16` halves the level-0 factors. With `calibrate: true`
+# the probe margins are calibrated at build time from the dataset's tuning
+# queries and its radii.
+#
+# Search: `calibrated: true` probes by those margins; without margins, the
+# certified rule probes every list whose bound can reach the radius. `exact:
+# true` also compares every pair accepted from its codes with its row, so every
+# returned pair is in range. `rows` places the rows the exact level reads:
+# `device` or `host` (pinned). `cuda_graph: true` replays each batch size's
+# call from a CUDA graph. `kernel` (auto, dp4a, mma) and `scan_group_size`
+# select the level-0 scan; every choice returns the same answer.
+groups:
+  # Everything in GPU memory.
+  range:
+    build:
+      nlist: [16384]
+      bits_per_dim: [4, 6]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true, false]
+      exact: [false, true]
+      failure_probability: [1.0e-5]
+      cuda_graph: [false, true]
+  # The level-0 scan kernels against each other (a 1-bit and a 2-bit level 0).
+  range_scan_kernels:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["1,3,2", "2,2,2"]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      kernel: ["dp4a", "mma"]

@@ -1,0 +1,199 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "common.cuh"
+#include "failure_budget.hpp"
+#include "launch.cuh"
+#include "scan_planner.hpp"
+#include "search_kernels.cuh"
+
+#include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
+#include <raft/util/integer_utils.hpp>
+
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <utility>
+
+namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
+
+auto sm_count() -> int
+{
+  int dev = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  static std::mutex mutex;
+  static std::map<int, int> counts;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = counts.find(dev);
+  if (it != counts.end()) { return it->second; }
+  int n = 0;
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
+  counts[dev] = n;
+  return n;
+}
+
+auto cached_error_multiplier(double probability, int64_t padded_dim) -> double
+{
+  static std::mutex mutex;
+  static std::map<std::pair<double, int64_t>, double> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto key = std::make_pair(probability, padded_dim);
+  auto it        = cache.find(key);
+  if (it != cache.end()) { return it->second; }
+  const double e = error_multiplier(probability, padded_dim);
+  cache[key]     = e;
+  return e;
+}
+
+auto current_scan_device() -> scan_device
+{
+  int dev = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  static std::mutex mutex;
+  static std::map<int, scan_device> devices;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = devices.find(dev);
+  if (it != devices.end()) { return it->second; }
+  int major = 0, minor = 0, smem = 0;
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  scan_device d;
+  d.compute_capability = 10 * major + minor;
+  d.max_dynamic_smem   = static_cast<size_t>(smem);
+  devices[dev]         = d;
+  return d;
+}
+
+auto choose_scan(const range_search_params& params, int64_t n_queries, uint32_t padded_dim)
+  -> scan_choice
+{
+  return plan_scan_kernel(
+    params.kernel, params.scan_group_size, n_queries, padded_dim, current_scan_device());
+}
+
+namespace {
+
+template <int G, int NB>
+void launch_dp4a(raft::resources const& res, const scan_args& args)
+{
+  auto kernel       = scan_dp4a_kernel<G, NB>;
+  const size_t smem = static_cast<size_t>(G) * args.padded_dim;  // int8 queries
+  const int threads = 32 * kScanWarps;
+  if (smem > 48 * 1024) {
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+  }
+  int per_sm = 0;
+  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
+  const int grid = std::max(1, per_sm) * sm_count();
+  kernel<<<grid, threads, smem, raft::resource::get_cuda_stream(res).get()>>>(args);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template <int NB>
+void launch_dp4a_group(raft::resources const& res, const scan_args& args, uint32_t group)
+{
+  switch (group) {
+    case 1: return launch_dp4a<1, NB>(res, args);
+    case 2: return launch_dp4a<2, NB>(res, args);
+    case 4: return launch_dp4a<4, NB>(res, args);
+    case 8: return launch_dp4a<8, NB>(res, args);
+    default: RAFT_FAIL("ivf_rabitq range_search: unsupported dp4a group size %u", group);
+  }
+}
+
+template <int NB>
+void launch_scan_nb(raft::resources const& res, const scan_args& args, const scan_choice& choice)
+{
+  launch_dp4a_group<NB>(res, args, choice.group);
+}
+
+}  // namespace
+
+void launch_scan(raft::resources const& res,
+                 const scan_args& args,
+                 const scan_choice& choice,
+                 uint32_t level0_bits)
+{
+  switch (level0_bits) {
+    case 1: return launch_scan_nb<1>(res, args, choice);
+    case 2: return launch_scan_nb<2>(res, args, choice);
+    case 4: return launch_scan_nb<4>(res, args, choice);
+    default: RAFT_FAIL("ivf_rabitq range_search: level 0 must have 1, 2 or 4 bits");
+  }
+}
+
+void launch_refine(raft::resources const& res, const refine_args& args)
+{
+  constexpr int kThreads = 256;
+  int per_sm             = 0;
+  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, refine_kernel, kThreads, 0));
+  const int grid = std::max(1, per_sm) * sm_count();
+  refine_kernel<<<grid, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(args);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+}  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane
+
+namespace cuvs::neighbors::ivf_rabitq {
+
+auto bitplane_memory(int64_t n_rows,
+                     uint32_t dim,
+                     const bitplane_index_params& params,
+                     const range_search_params& search,
+                     int64_t n_queries,
+                     size_t row_size) -> bitplane_memory_estimate
+{
+  namespace bp = detail::bitplane;
+  auto est     = bitplane_memory(n_rows, dim, params, row_size);
+  RAFT_EXPECTS(n_queries > 0, "bitplane_memory: n_queries must be positive");
+  const uint32_t pd = raft::round_up_safe<uint32_t>(dim, bp::kChunkDim);
+  const uint64_t nl = params.n_lists;
+  const bp::scan_device dev{80, 227 * 1024};  // a GPU with the tensor-core scan
+  // the band budget of a workspace with 4 GiB free
+  const uint32_t pq = bp::band_per_query(search, n_queries, bp::kBandBudget);
+  const int64_t b   = std::min(
+    n_queries, bp::plan_batch(search, n_rows, params.n_lists, pd, pq, bp::kBandBudget, dev));
+  const auto choice     = bp::plan_scan_kernel(search.kernel, search.scan_group_size, b, pd, dev);
+  const uint64_t ub     = static_cast<uint64_t>(b);
+  const uint64_t groups = (ub + choice.group - 1) / choice.group;
+  const uint64_t units =
+    groups *
+    ((static_cast<uint64_t>(n_rows) + bp::kRowsPerScanUnit - 1) / bp::kRowsPerScanUnit + nl);
+  bitplane_memory_estimate::search_workspace s;
+  s.batch = b;
+  s.group = choice.group;
+  // three key buffers (8 bytes per pair) with their 64-bit counts and offsets
+  s.band_bytes = ub * (3 * 8 * uint64_t{pq} + 3 * 16);
+  // unit arrays, centroid scores, the list -> query map, probe bits
+  s.plan_bytes = 12 * units + ub * nl * 8 + ub * ((nl + 31) / 32) * 4 + nl * 16;
+  // fp32, rotated and int8 queries, per-query constants (and the normalized queries for cosine)
+  s.query_bytes =
+    ub * (uint64_t{pd} * 9 + 64) +
+    (params.metric == cuvs::distance::DistanceType::CosineExpanded ? ub * dim * 4 : 0);
+  s.total_bytes = s.band_bytes + s.plan_bytes + s.query_bytes;
+  est.search    = s;
+  return est;
+}
+
+}  // namespace cuvs::neighbors::ivf_rabitq
+
+namespace cuvs::neighbors::ivf_rabitq::helpers {
+
+auto range_failure_probability(double eps0, int64_t padded_dim) -> double
+{
+  return detail::bitplane::failure_probability(eps0, padded_dim);
+}
+
+auto range_error_multiplier(double probability, int64_t padded_dim) -> double
+{
+  return detail::bitplane::error_multiplier(probability, padded_dim);
+}
+
+}  // namespace cuvs::neighbors::ivf_rabitq::helpers

@@ -1,0 +1,1827 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "../../../src/neighbors/ivf_rabitq/bitplane/rotation.cuh"
+#include "../../../src/neighbors/ivf_rabitq/bitplane/scan_planner.hpp"
+#include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
+#include "../range_test_utils.cuh"
+#include "bitplane_test_data.cuh"
+
+#include <cuvs/core/bitset.hpp>
+#include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+
+#include <raft/core/device_csr_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
+
+#include <rmm/mr/cuda_async_memory_resource.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+
+#include <cuda/stream_ref>
+
+#include <cuda_fp16.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <tuple>
+#include <vector>
+
+namespace cuvs::neighbors::ivf_rabitq {
+
+namespace rt = cuvs::neighbors::range_test;
+using cuvs::distance::DistanceType;
+
+/** range_failure_probability matches reference values; range_error_multiplier is its inverse. */
+TEST(IvfRabitqRangeFailureBudget, ExactTail)
+{
+  // P(sqrt(D - 1) z > eps0), z a coordinate of a uniform unit vector in R^(D - 1); reference values
+  // from independent numerical integration of the density
+  EXPECT_NEAR(helpers::range_failure_probability(4.26, 768), 9.2887e-6, 1e-9);
+  EXPECT_NEAR(helpers::range_failure_probability(4.26, 64), 2.41873e-6, 1e-10);
+  EXPECT_NEAR(helpers::range_failure_probability(4.75, 768), 8.7290e-7, 1e-10);
+  EXPECT_EQ(helpers::range_failure_probability(30.0, 768), 0.0);
+  EXPECT_NEAR(helpers::range_failure_probability(0.0, 768), 0.5, 1e-12);
+  // the inverse, rounded up to 1e-3; three code levels at a budget of 1e-5 give eps0 = 4.479
+  EXPECT_NEAR(helpers::range_error_multiplier(1e-5, 768), 4.244, 1e-9);
+  EXPECT_NEAR(helpers::range_error_multiplier(1e-5 / 3, 768), 4.479, 1e-9);
+  for (int64_t d : {64, 128, 192, 256, 1024}) {
+    for (double p : {1e-2, 1e-5, 1e-7}) {
+      const double e = helpers::range_error_multiplier(p, d);
+      EXPECT_LE(helpers::range_failure_probability(e, d), p);
+      EXPECT_GT(helpers::range_failure_probability(e - 1e-3, d), p);
+    }
+  }
+}
+
+struct range_inputs {
+  int64_t n_rows;
+  int64_t n_queries;
+  uint32_t dim;
+  uint32_t n_lists;
+  uint32_t bits;
+  std::vector<uint32_t> level_bits;
+  factor_dtype level0_factors;
+  DistanceType metric;
+  rotation_kind rotation;
+  bool half_rows;
+  cuvs::cluster::kmeans::kmeans_type kmeans = cuvs::cluster::kmeans::kmeans_type::KMeansBalanced;
+};
+
+inline auto operator<<(std::ostream& os, const range_inputs& p) -> std::ostream&
+{
+  os << "{n=" << p.n_rows << ", nq=" << p.n_queries << ", dim=" << p.dim << ", lists=" << p.n_lists
+     << ", bits=" << p.bits << ", levels={";
+  for (size_t k = 0; k < p.level_bits.size(); k++) {
+    os << (k ? "," : "") << p.level_bits[k];
+  }
+  return os << "}, f16=" << (p.level0_factors == factor_dtype::float16)
+            << ", metric=" << static_cast<int>(p.metric) << ", rot=" << static_cast<int>(p.rotation)
+            << ", half=" << p.half_rows << ", kmeans=" << static_cast<int>(p.kmeans) << "}";
+}
+
+/** Owning search of a whole batch, returned on the host. */
+template <typename T>
+auto owning_search(
+  raft::resources const& res,
+  const range_search_params& sp,
+  const bitplane_index<T, int64_t>& index,
+  raft::device_matrix_view<const float, int64_t> queries,
+  raft::device_vector_view<const float, int64_t> radii,
+  std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt,
+  const cuvs::neighbors::filtering::base_filter& filter =
+    cuvs::neighbors::filtering::none_sample_filter{}) -> rt::host_csr
+{
+  auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
+    res, queries.extent(0), index.size());
+  range_search(res, sp, index, queries, radii, margins, csr, filter);
+  return rt::to_host_csr(res, csr);
+}
+
+/**
+ * Pairs whose returned distance is further from the fp64 distance than from the radius. A pair
+ * accepted by a code level has its whole interval (estimate +- half-width) inside the radius, so
+ * |estimate - distance| <= half-width <= |radius - estimate| unless its bound failed; pairs decided
+ * by the exact level have fp32 distances.
+ */
+inline auto estimate_violations(const rt::host_csr& got,
+                                const std::vector<double>& dist,
+                                int64_t n,
+                                const std::vector<float>& radii) -> int64_t
+{
+  int64_t bad = 0;
+  for (int64_t q = 0; q + 1 < int64_t(got.offsets.size()); q++) {
+    const double r = radii[radii.size() == 1 ? 0 : q];
+    for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+      const double t = dist[q * n + got.indices[i]];
+      const double e = got.distances[i];
+      bad += std::abs(e - t) > std::abs(r - e) + 1e-4 * std::max(1.0, std::abs(t));
+    }
+  }
+  return bad;
+}
+
+class IvfRabitqRangeTest : public ::testing::TestWithParam<range_inputs> {
+ protected:
+  void SetUp() override
+  {
+    p_    = GetParam();
+    data_ = test::clustered_data(p_.n_rows, p_.dim, 12, 1234 + p_.dim);
+    // queries: perturbed dataset rows (dense neighborhoods) and fresh points
+    std::mt19937_64 rng(99);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    queries_.resize(p_.n_queries * p_.dim);
+    for (int64_t q = 0; q < p_.n_queries; q++) {
+      const int64_t src = static_cast<int64_t>(rng() % p_.n_rows);
+      for (uint32_t d = 0; d < p_.dim; d++) {
+        queries_[q * p_.dim + d] =
+          q % 4 == 3 ? 1.5f * normal(rng) : data_[src * p_.dim + d] + 0.15f * normal(rng);
+      }
+    }
+    if (p_.half_rows) {
+      // the reference is computed on the rounded rows: half -> float is exact
+      for (auto& v : data_) {
+        v = __half2float(__float2half(v));
+      }
+    }
+    d_queries_ = test::to_device(res_, queries_, p_.n_queries, p_.dim);
+    dist_      = rt::brute_force_distances<float>(
+      res_,
+      test::to_device(res_, data_, p_.n_rows, p_.dim).data_handle(),
+      p_.n_rows,
+      d_queries_.data_handle(),
+      p_.n_queries,
+      p_.dim,
+      p_.metric,
+      &bounds_);
+    // about 40 neighbors per query, a few with empty answers (radius beyond the nearest row)
+    radii_ = rt::kth_radii(dist_, p_.n_rows, p_.n_queries, p_.metric, 40);
+    for (int64_t q = 0; q < p_.n_queries; q += 17) {
+      const float tiny = p_.metric == DistanceType::InnerProduct ? 1e30f : -1.0f;
+      radii_[q]        = tiny;
+    }
+    d_radii_           = test::to_device(res_, radii_);
+    ip_.metric         = p_.metric;
+    ip_.n_lists        = p_.n_lists;
+    ip_.bits_per_dim   = p_.bits;
+    ip_.level_bits     = p_.level_bits;
+    ip_.level0_factors = p_.level0_factors;
+    ip_.rotation       = p_.rotation;
+    ip_.kmeans_type    = p_.kmeans;
+  }
+
+  template <typename T>
+  void run()
+  {
+    auto d_rows_f = test::to_device(res_, data_, p_.n_rows, p_.dim);
+    std::vector<T> rows_t(data_.size());
+    for (size_t i = 0; i < data_.size(); i++) {
+      rows_t[i] = static_cast<T>(data_[i]);
+    }
+    auto d_rows   = test::to_device(res_, rows_t, p_.n_rows, p_.dim);
+    auto index    = build(res_, ip_, raft::make_const_mdspan(d_rows.view()));
+    const auto qv = raft::make_const_mdspan(d_queries_.view());
+    const auto rv = raft::make_const_mdspan(d_radii_.view());
+    // exact reference, the per-pair fp32 error bounds as the tie band (and distance tolerance)
+    auto ref =
+      rt::make_reference(dist_, p_.n_rows, p_.n_queries, p_.metric, radii_, 0, nullptr, &bounds_);
+    // the same answer set with a vanishing tie band, for the code estimates (no distance check)
+    auto ref_codes = rt::make_reference(dist_, p_.n_rows, p_.n_queries, p_.metric, radii_, 1e-9);
+
+    range_search_params sp;
+    sp.exact   = true;
+    auto exact = owning_search(res_, sp, index, qv, rv);
+    auto qe    = rt::check_answer(exact, ref, {}, 1e-5);
+    EXPECT_EQ(qe.false_pairs, 0) << "exact mode returned a pair outside the radius";
+    EXPECT_GE(qe.pair_recall, 0.999);
+    EXPECT_GT(ref.total_sure(), 0);
+
+    sp.exact    = false;
+    auto approx = owning_search(res_, sp, index, qv, rv);
+    // the code estimates are checked against their half-widths below, not against a tolerance
+    auto qa = rt::check_answer(approx, ref_codes, {}, std::numeric_limits<double>::infinity());
+    EXPECT_LE(qa.false_pairs, std::max<int64_t>(2, ref.total_sure() / 1000));
+    EXPECT_GE(qa.pair_recall, 0.999);
+    EXPECT_LE(estimate_violations(approx, dist_, p_.n_rows, radii_),
+              std::max<int64_t>(2, ref.total_sure() / 1000))
+      << "code estimates outside their half-width";
+
+    // small internal batches, and every scan kernel, give the same bytes
+    for (bool exact_mode : {false, true}) {
+      sp.exact     = exact_mode;
+      sp.max_batch = 5;
+      rt::expect_identical(owning_search(res_, sp, index, qv, rv), exact_mode ? exact : approx);
+      sp.max_batch       = 0;
+      sp.kernel          = scan_kernel::dp4a;
+      sp.scan_group_size = 8;
+      rt::expect_identical(owning_search(res_, sp, index, qv, rv), exact_mode ? exact : approx);
+      sp.kernel          = scan_kernel::automatic;
+      sp.scan_group_size = 0;
+    }
+
+    // batch invariance and determinism: chunks of 1, 7 and 33 queries give the same bytes
+    for (int64_t chunk : {int64_t{1}, int64_t{7}, int64_t{33}}) {
+      for (bool exact_mode : {false, true}) {
+        sp.exact = exact_mode;
+        rt::host_csr joined;
+        joined.offsets.push_back(0);
+        for (int64_t first = 0; first < p_.n_queries; first += chunk) {
+          const int64_t m = std::min(chunk, p_.n_queries - first);
+          auto part       = owning_search(
+            res_,
+            sp,
+            index,
+            raft::make_device_matrix_view<const float, int64_t>(
+              d_queries_.data_handle() + first * p_.dim, m, p_.dim),
+            raft::make_device_vector_view<const float, int64_t>(d_radii_.data_handle() + first, m));
+          for (int64_t q = 0; q < m; q++) {
+            for (int64_t i = part.offsets[q]; i < part.offsets[q + 1]; i++) {
+              joined.indices.push_back(part.indices[i]);
+              joined.distances.push_back(part.distances[i]);
+            }
+            joined.offsets.push_back(int64_t(joined.indices.size()));
+          }
+        }
+        rt::expect_identical(joined, exact_mode ? exact : approx);
+      }
+    }
+  }
+
+  raft::resources res_;
+  range_inputs p_;
+  bitplane_index_params ip_;
+  std::vector<float> data_, queries_;
+  std::vector<double> dist_, bounds_;
+  std::vector<float> radii_;
+  raft::device_matrix<float, int64_t> d_queries_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_vector<float, int64_t> d_radii_ = raft::make_device_vector<float, int64_t>(res_, 0);
+};
+
+/**
+ * Exact and code-decided answers match brute force (code estimates within their half-widths), and
+ * batching, scan kernels and the placements of levels, id map and rows keep the answer.
+ */
+TEST_P(IvfRabitqRangeTest, AgainstBruteForce)
+{
+  if (p_.half_rows) {
+    run<half>();
+  } else {
+    run<float>();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IvfRabitqRange,
+                         IvfRabitqRangeTest,
+                         ::testing::Values(range_inputs{4000,
+                                                        64,
+                                                        64,
+                                                        16,
+                                                        6,
+                                                        {},
+                                                        factor_dtype::float32,
+                                                        DistanceType::InnerProduct,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           range_inputs{4000,
+                                                        64,
+                                                        64,
+                                                        16,
+                                                        6,
+                                                        {1, 2, 3},
+                                                        factor_dtype::float16,
+                                                        DistanceType::L2Expanded,
+                                                        rotation_kind::haar,
+                                                        true},
+                                           range_inputs{4000,
+                                                        64,
+                                                        96,
+                                                        16,
+                                                        4,
+                                                        {},
+                                                        factor_dtype::float32,
+                                                        DistanceType::CosineExpanded,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           range_inputs{4000,
+                                                        64,
+                                                        100,
+                                                        16,
+                                                        2,
+                                                        {},
+                                                        factor_dtype::float16,
+                                                        DistanceType::L2Expanded,
+                                                        rotation_kind::fht_kac,
+                                                        false},
+                                           range_inputs{4000,
+                                                        64,
+                                                        128,
+                                                        16,
+                                                        6,
+                                                        {2, 4},
+                                                        factor_dtype::float32,
+                                                        DistanceType::CosineExpanded,
+                                                        rotation_kind::fht_kac,
+                                                        true},
+                                           range_inputs{4000,
+                                                        48,
+                                                        192,
+                                                        16,
+                                                        6,
+                                                        {1, 1, 2, 2},
+                                                        factor_dtype::float32,
+                                                        DistanceType::InnerProduct,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           range_inputs{4000,
+                                                        48,
+                                                        192,
+                                                        16,
+                                                        4,
+                                                        {4},
+                                                        factor_dtype::float16,
+                                                        DistanceType::L2Expanded,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           range_inputs{3000,
+                                                        48,
+                                                        320,
+                                                        16,
+                                                        6,
+                                                        {1, 2, 3},
+                                                        factor_dtype::float16,
+                                                        DistanceType::CosineExpanded,
+                                                        rotation_kind::haar,
+                                                        true},
+                                           range_inputs{3000,
+                                                        48,
+                                                        320,
+                                                        16,
+                                                        6,
+                                                        {},
+                                                        factor_dtype::float32,
+                                                        DistanceType::InnerProduct,
+                                                        rotation_kind::fht_kac,
+                                                        false},
+                                           range_inputs{3000,
+                                                        32,
+                                                        768,
+                                                        8,
+                                                        6,
+                                                        {1, 2, 3},
+                                                        factor_dtype::float16,
+                                                        DistanceType::CosineExpanded,
+                                                        rotation_kind::haar,
+                                                        true},
+                                           range_inputs{3000,
+                                                        32,
+                                                        768,
+                                                        8,
+                                                        8,
+                                                        {4, 4},
+                                                        factor_dtype::float32,
+                                                        DistanceType::L2Expanded,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           range_inputs{20000,
+                                                        96,
+                                                        128,
+                                                        64,
+                                                        6,
+                                                        {},
+                                                        factor_dtype::float32,
+                                                        DistanceType::InnerProduct,
+                                                        rotation_kind::haar,
+                                                        false},
+                                           // Lloyd's k-means lists
+                                           range_inputs{4000,
+                                                        64,
+                                                        128,
+                                                        16,
+                                                        6,
+                                                        {},
+                                                        factor_dtype::float32,
+                                                        DistanceType::L2Expanded,
+                                                        rotation_kind::haar,
+                                                        false,
+                                                        cuvs::cluster::kmeans::kmeans_type::KMeans},
+                                           range_inputs{4000,
+                                                        64,
+                                                        96,
+                                                        16,
+                                                        6,
+                                                        {1, 2, 3},
+                                                        factor_dtype::float16,
+                                                        DistanceType::InnerProduct,
+                                                        rotation_kind::haar,
+                                                        true,
+                                                        cuvs::cluster::kmeans::kmeans_type::KMeans},
+                                           range_inputs{
+                                             3000,
+                                             48,
+                                             192,
+                                             16,
+                                             4,
+                                             {2, 2},
+                                             factor_dtype::float32,
+                                             DistanceType::CosineExpanded,
+                                             rotation_kind::fht_kac,
+                                             false,
+                                             cuvs::cluster::kmeans::kmeans_type::KMeans}));
+
+/**
+ * An L2 index of 6,000 clustered rows (D = 96, 32 lists, 6 bits) and 40 queries next to its rows,
+ * with radii at about 200 neighbors, for the tests of the search contract.
+ */
+class IvfRabitqRangeContractTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    n_       = 6000;
+    nq_      = 40;
+    dim_     = 96;
+    data_    = test::clustered_data(n_, dim_, 10, 5);
+    queries_ = std::vector<float>(data_.begin(), data_.begin() + nq_ * dim_);
+    for (auto& v : queries_) {
+      v += 0.01f;
+    }
+    d_data_    = test::to_device(res_, data_, n_, dim_);
+    d_queries_ = test::to_device(res_, queries_, nq_, dim_);
+    dist_      = rt::brute_force_distances<float>(res_,
+                                             d_data_.data_handle(),
+                                             n_,
+                                             d_queries_.data_handle(),
+                                             nq_,
+                                             dim_,
+                                             DistanceType::L2Expanded,
+                                             &bounds_);
+    radii_     = rt::kth_radii(dist_, n_, nq_, DistanceType::L2Expanded, 200);
+    d_radii_   = test::to_device(res_, radii_);
+    bitplane_index_params ip;
+    ip.metric       = DistanceType::L2Expanded;
+    ip.n_lists      = 32;
+    ip.bits_per_dim = 6;
+    index_.emplace(build(res_, ip, raft::make_const_mdspan(d_data_.view())));
+  }
+
+  /** The fixture's data with another level schedule (L2, 6 bits). */
+  auto build_levels(const std::vector<uint32_t>& level_bits, factor_dtype f0)
+    -> bitplane_index<float, int64_t>
+  {
+    bitplane_index_params ip;
+    ip.metric         = DistanceType::L2Expanded;
+    ip.n_lists        = 32;
+    ip.bits_per_dim   = 6;
+    ip.level_bits     = level_bits;
+    ip.level0_factors = f0;
+    return build(res_, ip, raft::make_const_mdspan(d_data_.view()));
+  }
+
+  raft::resources res_;
+  int64_t n_, nq_;
+  uint32_t dim_;
+  std::vector<float> data_, queries_, radii_;
+  std::vector<double> dist_, bounds_;
+  raft::device_matrix<float, int64_t> d_data_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_matrix<float, int64_t> d_queries_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_vector<float, int64_t> d_radii_ = raft::make_device_vector<float, int64_t>(res_, 0);
+  std::optional<bitplane_index<float, int64_t>> index_;
+};
+
+/**
+ * The caller-owned form keeps exact row offsets under output overflow (count-only, and a third of
+ * the capacity) and marks the rows of incomplete queries with -1 slots; the owning form searches
+ * overflowed and incomplete queries again and returns the full answer.
+ */
+TEST_F(IvfRabitqRangeContractTest, OverflowCountOnlyAndOwningRerun)
+{
+  range_search_params sp;
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  // query 5 has an empty answer
+  std::vector<float> radii = radii_;
+  radii[5]                 = -1.0f;
+  auto d_r                 = test::to_device(res_, radii);
+  const auto rv            = raft::make_const_mdspan(d_r.view());
+  auto full                = owning_search(res_, sp, *index_, qv, rv);
+  const int64_t total      = full.offsets.back();
+  ASSERT_GT(total, 1000);
+  ASSERT_EQ(full.offsets[6], full.offsets[5]);
+
+  auto caller_owned = [&](const range_search_params& p, int64_t capacity) {
+    auto offs   = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+    auto inds   = raft::make_device_vector<int64_t, int64_t>(res_, capacity);
+    auto dists  = raft::make_device_vector<float, int64_t>(res_, capacity);
+    auto nn     = raft::make_device_scalar<int64_t>(res_, 0);
+    auto status = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+    range_search(res_,
+                 p,
+                 *index_,
+                 qv,
+                 rv,
+                 std::nullopt,
+                 offs.view(),
+                 inds.view(),
+                 std::make_optional(dists.view()),
+                 nn.view(),
+                 std::make_optional(status.view()));
+    return std::make_tuple(test::to_host(res_, offs.view()),
+                           test::to_host(res_, inds.view()),
+                           test::to_host(res_, status.view()));
+  };
+
+  // a count-only pass (capacity 0) and a pass with a third of the capacity
+  for (int64_t capacity : {int64_t{0}, total / 3}) {
+    auto [h_offs, h_inds, h_status] = caller_owned(sp, capacity);
+    EXPECT_EQ(h_offs, full.offsets) << "row offsets must be exact under overflow";
+    EXPECT_EQ(h_status[5], range_status::complete) << "an empty row is complete";
+    for (int64_t q = 0; q < nq_; q++) {
+      if (h_status[q] == range_status::complete) {
+        // complete rows fit, wherever an empty one sits
+        ASSERT_TRUE(h_offs[q + 1] <= capacity || h_offs[q + 1] == h_offs[q]) << "query " << q;
+        for (int64_t i = h_offs[q]; i < h_offs[q + 1]; i++) {
+          ASSERT_EQ(h_inds[i], full.indices[i]);
+        }
+      } else {
+        EXPECT_EQ(h_status[q], range_status::overflow);
+      }
+    }
+  }
+
+  // tiny band buffers: some queries are incomplete; their rows are not written (a written row is
+  // complete), and their counts are lower bounds
+  {
+    auto p                          = sp;
+    p.band_capacity                 = 64;
+    auto [h_offs, h_inds, h_status] = caller_owned(p, total);
+    int64_t incomplete              = 0;
+    for (int64_t q = 0; q < nq_; q++) {
+      const std::set<int64_t> want(full.indices.begin() + full.offsets[q],
+                                   full.indices.begin() + full.offsets[q + 1]);
+      const std::set<int64_t> got(h_inds.begin() + h_offs[q], h_inds.begin() + h_offs[q + 1]);
+      if (h_status[q] == range_status::incomplete) {
+        incomplete++;
+        EXPECT_LE(h_offs[q + 1] - h_offs[q], full.offsets[q + 1] - full.offsets[q])
+          << "query " << q;
+        ASSERT_LE(h_offs[q + 1], total);
+        for (int64_t i = h_offs[q]; i < h_offs[q + 1]; i++) {
+          ASSERT_EQ(h_inds[i], -1) << "query " << q << " slot " << i;
+        }
+      } else {
+        EXPECT_EQ(h_status[q], range_status::complete);
+        EXPECT_EQ(got, want) << "query " << q;
+      }
+    }
+    EXPECT_GT(incomplete, 0) << "a band capacity of 64 must make some query incomplete";
+  }
+
+  // the owning form with a tiny first-round capacity re-runs the overflowed rows
+  sp.capacity_hint = 10;
+  rt::expect_identical(owning_search(res_, sp, *index_, qv, rv), full);
+  // and with tiny band buffers it re-runs the incomplete queries with larger ones
+  sp.capacity_hint = 0;
+  sp.band_capacity = 64;
+  rt::expect_identical(owning_search(res_, sp, *index_, qv, rv), full);
+  // small internal batches
+  sp.band_capacity = 0;
+  sp.max_batch     = 3;
+  rt::expect_identical(owning_search(res_, sp, *index_, qv, rv), full);
+}
+
+/**
+ * The default band capacity comes from the free workspace: under a small one it is the floor
+ * (2^14 pairs per query) and a call is searched in smaller batches, with the same answer.
+ */
+TEST_F(IvfRabitqRangeContractTest, DefaultBandFromTheFreeWorkspace)
+{
+  namespace bp  = cuvs::neighbors::ivf_rabitq::detail::bitplane;
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  raft::resource::sync_stream(res_);
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, size_t{24} << 20);
+  range_search_params sp;
+  const int64_t budget = bp::band_budget(raft::resource::get_workspace_free_bytes(small));
+  EXPECT_LE(budget, int64_t{6} << 20);
+  EXPECT_EQ(bp::band_per_query(sp, nq_, budget), uint32_t{1} << 14);
+  EXPECT_LT(budget / (24 * (int64_t{1} << 14)), nq_);  // the call is split
+  // the fixture's workspace holds a full batch at the default capacity
+  const int64_t large = bp::band_budget(raft::resource::get_workspace_free_bytes(res_));
+  EXPECT_GT(bp::band_per_query(sp, nq_, large), uint32_t{1} << 14);
+  for (bool exact : {false, true}) {
+    sp.exact = exact;
+    rt::expect_identical(owning_search(small, sp, *index_, qv, rv),
+                         owning_search(res_, sp, *index_, qv, rv));
+  }
+}
+
+TEST_F(IvfRabitqRangeContractTest, ForcedGroupSizesAgree)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  for (const auto& lb : {std::vector<uint32_t>{1, 2, 3}, std::vector<uint32_t>{4, 2}}) {
+    auto index = build_levels(lb, factor_dtype::float32);
+    range_search_params sp;
+    sp.kernel          = scan_kernel::dp4a;
+    sp.scan_group_size = 1;
+    auto base          = owning_search(res_, sp, index, qv, rv);
+    for (uint32_t g : {2u, 4u, 8u}) {
+      sp.scan_group_size = g;
+      rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
+    }
+  }
+  range_search_params sp;
+  sp.kernel          = scan_kernel::dp4a;
+  sp.scan_group_size = 1;
+  auto base          = owning_search(res_, sp, *index_, qv, rv);
+  for (uint32_t g : {2u, 4u, 8u}) {
+    sp.scan_group_size = g;
+    rt::expect_identical(owning_search(res_, sp, *index_, qv, rv), base);
+  }
+}
+
+/**
+ * The search workspace estimate (bands, probe plan, regroup counters, owning outputs) and the band
+ * budget follow their formulas (10^9 rows, D = 128, 2^16 lists).
+ */
+TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
+{
+  bitplane_index_params ip;
+  ip.n_lists        = 1 << 16;
+  ip.bits_per_dim   = 6;
+  ip.level_bits     = {1, 2, 3};
+  ip.level0_factors = factor_dtype::float16;
+  const uint64_t n = 1'000'000'000ULL, nl = 1 << 16;
+  auto check = [&](const range_search_params& sp, int64_t n_queries, int64_t batch, uint64_t pq) {
+    const auto est = bitplane_memory(int64_t(n), 128, ip, sp, n_queries);
+    ASSERT_TRUE(est.search.has_value());
+    const auto& s = *est.search;
+    EXPECT_EQ(s.batch, batch);
+    const uint64_t b = uint64_t(batch), g = s.group;
+    EXPECT_EQ(s.band_bytes, b * (3 * 8 * pq + 48));
+    // the probe plan: 12 bytes per possible work unit, the per-(query, list) arrays
+    const uint64_t units = (b + g - 1) / g * ((n + 127) / 128 + nl);
+    EXPECT_GE(s.plan_bytes, 12 * units + 8 * b * nl);
+    EXPECT_LT(s.plan_bytes, 12 * units + 8 * b * nl + (16ULL << 20));
+    EXPECT_EQ(s.total_bytes, s.band_bytes + s.plan_bytes + s.query_bytes);
+    // the index part is the same as without search parameters
+    EXPECT_EQ(est.device_bytes, bitplane_memory(int64_t(n), 128, ip).device_bytes);
+  };
+  // the default band capacity: the band budget (1 GiB here) over a full batch, in [2^14, 2^20]
+  range_search_params sp;
+  check(sp, 100000, 1024, (uint64_t{1} << 30) / (24 * 1024));
+  check(sp, 10, 10, uint64_t{1} << 20);  // a small call is one batch
+  sp.max_batch = 128;
+  check(sp, 100000, 128, (uint64_t{1} << 30) / (24 * 128));
+  sp.band_capacity = 16384;
+  check(sp, 100000, 128, 16384);
+  // the band budget: a quarter of the free workspace, and at least one query of 2^14 pairs
+  namespace bp = detail::bitplane;
+  EXPECT_EQ(bp::band_budget(uint64_t{64} << 20), int64_t{16} << 20);
+  EXPECT_EQ(bp::band_budget(uint64_t{64} << 30), int64_t{16} << 30);
+  EXPECT_EQ(bp::band_budget(0), 24 * 16384);
+  // a small free workspace: the floor, and smaller batches
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 1024, bp::band_budget(uint64_t{64} << 20)),
+            16384u);
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 512, bp::kBandBudget),
+            (uint64_t{1} << 30) / (24 * 512));
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 8, bp::band_budget(uint64_t{64} << 20)),
+            (uint64_t{16} << 20) / (24 * 8));
+  // 8 GiB free (the default workspace of a 32 GiB GPU): 87381 at 1024 queries, 699050 at 128
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 1024, bp::band_budget(uint64_t{8} << 30)),
+            87381u);
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 128, bp::band_budget(uint64_t{8} << 30)),
+            699050u);
+  EXPECT_EQ(bp::band_per_query(range_search_params{}, 85, bp::band_budget(uint64_t{8} << 30)),
+            uint32_t{1} << 20);
+  sp.band_capacity = 1 << 20;  // the band budget (1 GiB) limits the batch
+  sp.max_batch     = 0;
+  const auto est   = bitplane_memory(int64_t(n), 128, ip, sp, 100000);
+  EXPECT_EQ(est.search->batch, (int64_t{1} << 30) / (24 * (int64_t{1} << 20)));
+}
+
+TEST_F(IvfRabitqRangeContractTest, SpecialRadiiAndMargins)
+{
+  range_search_params sp;
+  sp.exact      = true;
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  // NaN and negative radii match nothing; +inf matches every row of every probed list
+  std::vector<float> r(nq_, std::nanf(""));
+  for (int64_t q = 1; q < nq_; q += 3) {
+    r[q] = -1.0f;
+  }
+  r[2]     = std::numeric_limits<float>::infinity();
+  auto d_r = test::to_device(res_, r);
+  auto ans = owning_search(res_, sp, *index_, qv, raft::make_const_mdspan(d_r.view()));
+  for (int64_t q = 0; q < nq_; q++) {
+    const int64_t len = ans.offsets[q + 1] - ans.offsets[q];
+    EXPECT_EQ(len, q == 2 ? n_ : 0) << "query " << q;
+  }
+  // +inf margins probe every list: the same answer as the certified rule in exact mode
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  std::vector<float> inf_margin{std::numeric_limits<float>::infinity()};
+  auto d_m       = test::to_device(res_, inf_margin);
+  auto with_inf  = owning_search(res_, sp, *index_, qv, rv, raft::make_const_mdspan(d_m.view()));
+  auto certified = owning_search(res_, sp, *index_, qv, rv);
+  rt::expect_identical(with_inf, certified);
+  // a host scalar radius equals a one-element device radius
+  auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, nq_, n_);
+  range_search(res_, sp, *index_, qv, radii_[0], std::nullopt, csr);
+  std::vector<float> one{radii_[0]};
+  auto d_one = test::to_device(res_, one);
+  rt::expect_identical(rt::to_host_csr(res_, csr),
+                       owning_search(res_, sp, *index_, qv, raft::make_const_mdspan(d_one.view())));
+}
+
+/**
+ * Special radii under the inner product (in range when <x, q> >= radius) and cosine (1 - cos in
+ * [0, 2]): NaN matches nothing, and the infinities and the ends of each metric's range match
+ * nothing or every row.
+ */
+TEST_F(IvfRabitqRangeContractTest, SpecialRadiiInnerProductAndCosine)
+{
+  range_search_params sp;
+  sp.exact        = true;
+  const auto qv   = raft::make_const_mdspan(d_queries_.view());
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::nanf("");
+  auto counts     = [&](const bitplane_index<float, int64_t>& index, float r) {
+    std::vector<float> one{r};
+    auto d_one = test::to_device(res_, one);
+    auto ans   = owning_search(res_, sp, index, qv, raft::make_const_mdspan(d_one.view()));
+    std::vector<int64_t> c(nq_);
+    for (int64_t q = 0; q < nq_; q++) {
+      c[q] = ans.offsets[q + 1] - ans.offsets[q];
+    }
+    return c;
+  };
+  const std::vector<int64_t> none(nq_, 0), all(nq_, n_);
+  for (auto metric : {DistanceType::InnerProduct, DistanceType::CosineExpanded}) {
+    bitplane_index_params ip;
+    ip.metric  = metric;
+    ip.n_lists = 32;
+    auto index = build(res_, ip, raft::make_const_mdspan(d_data_.view()));
+    EXPECT_EQ(counts(index, nan), none);
+    if (metric == DistanceType::InnerProduct) {
+      // similarity: in range when <x, q> >= radius
+      EXPECT_EQ(counts(index, inf), none);
+      EXPECT_EQ(counts(index, -inf), all);
+      EXPECT_EQ(counts(index, std::numeric_limits<float>::max()), none);
+    } else {
+      // 1 - cos lies in [0, 2]
+      EXPECT_EQ(counts(index, -0.5f), none);
+      EXPECT_EQ(counts(index, -inf), none);
+      EXPECT_EQ(counts(index, 2.0f), all);
+      EXPECT_EQ(counts(index, 3.0f), all);
+      EXPECT_EQ(counts(index, inf), all);
+    }
+  }
+}
+
+/** Under the cosine metric a zero-norm query or row is never in range, whatever the radius. */
+TEST_F(IvfRabitqRangeContractTest, CosineZeroVectors)
+{
+  std::vector<float> data = data_;
+  std::fill(data.begin(), data.begin() + dim_, 0.0f);  // row 0
+  std::vector<float> queries(queries_.begin() + dim_, queries_.begin() + 6 * dim_);
+  std::fill(queries.begin(), queries.begin() + dim_, 0.0f);  // query 0
+  const int64_t nq = 5;
+  auto d_data      = test::to_device(res_, data, n_, dim_);
+  auto d_q         = test::to_device(res_, queries, nq, dim_);
+  bitplane_index_params ip;
+  ip.metric  = DistanceType::CosineExpanded;
+  ip.n_lists = 32;
+  auto index = build(res_, ip, raft::make_const_mdspan(d_data.view()));
+  for (bool exact : {false, true}) {
+    range_search_params sp;
+    sp.exact = exact;
+    for (float r : {0.5f, 1.0f, 2.0f, std::numeric_limits<float>::infinity()}) {
+      std::vector<float> one{r};
+      auto d_one = test::to_device(res_, one);
+      auto ans   = owning_search(res_,
+                               sp,
+                               index,
+                               raft::make_const_mdspan(d_q.view()),
+                               raft::make_const_mdspan(d_one.view()));
+      EXPECT_EQ(ans.offsets[1] - ans.offsets[0], 0) << "zero query, radius " << r;
+      for (int64_t q = 1; q < nq; q++) {
+        const bool has_zero_row = ans.offsets[q + 1] > ans.offsets[q] &&
+                                  ans.indices[ans.offsets[q]] == 0;  // rows are sorted by index
+        EXPECT_FALSE(has_zero_row) << "query " << q << ", radius " << r << ", exact " << exact;
+        if (r >= 2.0f) {
+          EXPECT_EQ(ans.offsets[q + 1] - ans.offsets[q], n_ - 1) << "every non-zero row";
+        }
+      }
+    }
+  }
+}
+
+/**
+ * A sample filter removes exactly the filtered rows from the answer (also with 8- and 64-bit
+ * bitset words, and with a bitset shorter than the index); a host radius in the caller-owned form
+ * equals a one-element device radius.
+ */
+TEST_F(IvfRabitqRangeContractTest, SampleFilterAndHostRadius)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  // keep the rows whose index is not a multiple of 3
+  std::vector<bool> keep(n_);
+  std::vector<uint32_t> words(raft::div_rounding_up_safe<int64_t>(n_, 32), 0);
+  for (int64_t i = 0; i < n_; i++) {
+    keep[i] = i % 3 != 0;
+    if (keep[i]) { words[i / 32] |= 1u << (i % 32); }
+  }
+  cuvs::core::bitset<uint32_t, int64_t> bs(res_, n_);
+  raft::update_device(bs.data(), words.data(), words.size(), raft::resource::get_cuda_stream(res_));
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(bs.view());
+  for (bool exact : {false, true}) {
+    range_search_params sp;
+    sp.exact    = exact;
+    auto got    = owning_search(res_, sp, *index_, qv, rv, std::nullopt, filter);
+    auto unfilt = owning_search(res_, sp, *index_, qv, rv);
+    // the filtered answer is the unfiltered one without the removed rows
+    rt::host_csr want;
+    want.offsets.push_back(0);
+    for (int64_t q = 0; q < nq_; q++) {
+      for (int64_t i = unfilt.offsets[q]; i < unfilt.offsets[q + 1]; i++) {
+        if (keep[unfilt.indices[i]]) {
+          want.indices.push_back(unfilt.indices[i]);
+          want.distances.push_back(unfilt.distances[i]);
+        }
+      }
+      want.offsets.push_back(int64_t(want.indices.size()));
+    }
+    rt::expect_identical(got, want);
+    auto ref =
+      exact
+        ? rt::make_reference(dist_, n_, nq_, DistanceType::L2Expanded, radii_, 0, &keep, &bounds_)
+        : rt::make_reference(dist_, n_, nq_, DistanceType::L2Expanded, radii_, 1e-9, &keep);
+    auto qy =
+      rt::check_answer(got, ref, {}, exact ? 1e-5 : std::numeric_limits<double>::infinity());
+    EXPECT_GE(qy.pair_recall, 0.999);
+    // the bit test of the search filter, which honours original_nbits: the same keep set as 8-bit
+    // words read as 32-bit words (64-bit words too; an original_nbits that is not a power of two
+    // is rejected), and a bitset shorter than the index (the rows past it are filtered out)
+    {
+      std::vector<uint8_t> bytes(raft::div_rounding_up_safe<int64_t>(n_, 8), 0);
+      for (int64_t i = 0; i < n_; i++) {
+        if (keep[i]) { bytes[i / 8] |= uint8_t(1u << (i % 8)); }
+      }
+      cuvs::core::bitset<uint32_t, int64_t> bs8(res_, n_, false);
+      raft::update_device(reinterpret_cast<uint8_t*>(bs8.data()),
+                          bytes.data(),
+                          bytes.size(),
+                          raft::resource::get_cuda_stream(res_));
+      auto view8 = bs8.view();
+      view8.set_original_nbits(8);
+      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter8(view8);
+      rt::expect_identical(owning_search(res_, sp, *index_, qv, rv, std::nullopt, filter8), got);
+      view8.set_original_nbits(64);
+      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter64(view8);
+      rt::expect_identical(owning_search(res_, sp, *index_, qv, rv, std::nullopt, filter64), got);
+      view8.set_original_nbits(12);
+      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter12(view8);
+      EXPECT_THROW(owning_search(res_, sp, *index_, qv, rv, std::nullopt, filter12),
+                   raft::logic_error);
+      const int64_t short_n = n_ / 2;
+      cuvs::core::bitset<uint32_t, int64_t> bs_short(res_, short_n, true);
+      cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter_short(bs_short.view());
+      auto part = owning_search(res_, sp, *index_, qv, rv, std::nullopt, filter_short);
+      rt::host_csr want_short;
+      want_short.offsets.push_back(0);
+      for (int64_t q = 0; q < nq_; q++) {
+        for (int64_t i = unfilt.offsets[q]; i < unfilt.offsets[q + 1]; i++) {
+          if (unfilt.indices[i] < short_n) {
+            want_short.indices.push_back(unfilt.indices[i]);
+            want_short.distances.push_back(unfilt.distances[i]);
+          }
+        }
+        want_short.offsets.push_back(int64_t(want_short.indices.size()));
+      }
+      rt::expect_identical(part, want_short);
+    }
+  }
+  // a host radius in the caller-owned form equals a one-element device radius
+  range_search_params sp;
+  sp.exact          = true;
+  const int64_t cap = int64_t{1} << 18;
+  auto run          = [&](bool host_radius) {
+    auto offs = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+    auto inds = raft::make_device_vector<int64_t, int64_t>(res_, cap);
+    auto dsts = raft::make_device_vector<float, int64_t>(res_, cap);
+    auto nn   = raft::make_device_scalar<int64_t>(res_, 0);
+    if (host_radius) {
+      range_search(res_,
+                   sp,
+                   *index_,
+                   qv,
+                   radii_[0],
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::make_optional(dsts.view()),
+                   nn.view(),
+                   std::nullopt,
+                   filter);
+    } else {
+      range_search(res_,
+                   sp,
+                   *index_,
+                   qv,
+                   raft::make_device_vector_view<const float, int64_t>(d_radii_.data_handle(), 1),
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::make_optional(dsts.view()),
+                   nn.view(),
+                   std::nullopt,
+                   filter);
+    }
+    return rt::to_host_csr(res_, offs.data_handle(), nq_, inds.data_handle(), dsts.data_handle());
+  };
+  rt::expect_identical(run(true), run(false));
+}
+
+/** The caller-owned form is stream-ordered: it can be captured into a CUDA graph and replayed. */
+TEST_F(IvfRabitqRangeContractTest, CallerOwnedFormIsGraphCapturable)
+{
+  raft::resource::sync_stream(res_);
+  cudaStream_t s;
+  RAFT_CUDA_TRY(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  {
+    raft::resources r2;
+    raft::resource::set_cuda_stream(r2, cuda::stream_ref(s));
+    // a stream-ordered workspace: the captured call's allocations become graph memory nodes
+    raft::resource::set_workspace_resource(
+      r2, rmm::mr::cuda_async_memory_resource{}, size_t{1} << 30);
+    const auto qv     = raft::make_const_mdspan(d_queries_.view());
+    const auto rv     = raft::make_const_mdspan(d_radii_.view());
+    const int64_t cap = int64_t{1} << 18;
+    for (bool exact : {false, true}) {
+      range_search_params sp;
+      sp.exact      = exact;
+      auto a_offs   = raft::make_device_vector<int64_t, int64_t>(r2, nq_ + 1);
+      auto a_inds   = raft::make_device_vector<int64_t, int64_t>(r2, cap);
+      auto a_dsts   = raft::make_device_vector<float, int64_t>(r2, cap);
+      auto a_nn     = raft::make_device_scalar<int64_t>(r2, 0);
+      auto a_status = raft::make_device_vector<range_status, int64_t>(r2, nq_);
+      auto b_offs   = raft::make_device_vector<int64_t, int64_t>(r2, nq_ + 1);
+      auto b_inds   = raft::make_device_vector<int64_t, int64_t>(r2, cap);
+      auto b_dsts   = raft::make_device_vector<float, int64_t>(r2, cap);
+      auto b_nn     = raft::make_device_scalar<int64_t>(r2, 0);
+      auto b_status = raft::make_device_vector<range_status, int64_t>(r2, nq_);
+      // also warms the workspace pool and the per-device caches
+      range_search(r2,
+                   sp,
+                   *index_,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   a_offs.view(),
+                   a_inds.view(),
+                   std::make_optional(a_dsts.view()),
+                   a_nn.view(),
+                   std::make_optional(a_status.view()));
+      raft::resource::sync_stream(r2);
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      RAFT_CUDA_TRY(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+      range_search(r2,
+                   sp,
+                   *index_,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   b_offs.view(),
+                   b_inds.view(),
+                   std::make_optional(b_dsts.view()),
+                   b_nn.view(),
+                   std::make_optional(b_status.view()));
+      RAFT_CUDA_TRY(cudaStreamEndCapture(s, &graph));
+      RAFT_CUDA_TRY(cudaGraphInstantiate(&exec, graph, 0));
+      RAFT_CUDA_TRY(cudaGraphLaunch(exec, s));
+      RAFT_CUDA_TRY(cudaStreamSynchronize(s));
+      rt::expect_identical(
+        rt::to_host_csr(r2, a_offs.data_handle(), nq_, a_inds.data_handle(), a_dsts.data_handle()),
+        rt::to_host_csr(r2, b_offs.data_handle(), nq_, b_inds.data_handle(), b_dsts.data_handle()));
+      EXPECT_EQ(test::to_host(r2, a_status.view()), test::to_host(r2, b_status.view()));
+      RAFT_CUDA_TRY(cudaGraphExecDestroy(exec));
+      RAFT_CUDA_TRY(cudaGraphDestroy(graph));
+    }
+  }
+  RAFT_CUDA_TRY(cudaStreamDestroy(s));
+}
+
+/** Writes `n` keys of query `q` into a band (one thread per key). */
+RAFT_KERNEL append_keys_kernel(detail::bitplane::key_sink sink,
+                               detail::bitplane::accept_sink out,
+                               uint32_t q,
+                               uint32_t n)
+{
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) { detail::bitplane::append_one((uint64_t{q} << 32) | i, sink, out); }
+}
+
+/**
+ * The per-query counters of the undecided-pair buffers are 64-bit: a count past 2^32 keeps
+ * dropping keys and marking its query incomplete instead of wrapping to the start of the buffer,
+ * and the query's reported need is its final count.
+ */
+TEST(IvfRabitqRangeBand, CountersDoNotWrap)
+{
+  namespace bp = cuvs::neighbors::ivf_rabitq::detail::bitplane;
+  namespace rd = cuvs::neighbors::detail::range;
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto mr     = raft::resource::get_workspace_resource_ref(res);
+  bp::band b(res, 2, 4);
+  b.reset(stream.get());
+  const unsigned long long start = (1ull << 32) - 2;
+  raft::copy(b.counts.data(), &start, 1, stream);
+  rd::pair_sink sink(res, 2, 16, false, mr);
+  sink.reset(res);
+  const bp::accept_sink out{sink.view(), 0};
+  append_keys_kernel<<<1, 32, 0, stream.get()>>>(b.sink(), out, 0, 4);
+  append_keys_kernel<<<1, 32, 0, stream.get()>>>(b.sink(), out, 1, 3);
+  b.finish(stream.get());
+  std::vector<unsigned long long> counts(2);
+  std::vector<int64_t> offsets(3);
+  raft::copy(counts.data(), b.counts.data(), 2, stream);
+  raft::copy(offsets.data(), b.offsets.data(), 3, stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(counts[0], (1ull << 32) + 2);
+  EXPECT_EQ(counts[1], 3u);
+  EXPECT_EQ(offsets, (std::vector<int64_t>{0, 4, 7}));
+  std::vector<bp::key_t> keys(8);
+  raft::copy(keys.data(), b.keys.data(), 8, stream);
+  auto offs   = raft::make_device_vector<int64_t, int64_t>(res, 3);
+  auto inds   = raft::make_device_vector<int64_t, int64_t>(res, 16);
+  auto nn     = raft::make_device_scalar<int64_t>(res, 0);
+  auto status = raft::make_device_vector<range_status, int64_t>(res, 2);
+  rd::finalize_range_output(res,
+                            sink,
+                            offs.view(),
+                            inds.view(),
+                            std::nullopt,
+                            nn.view(),
+                            std::make_optional(status.view()));
+  const auto h_status = test::to_host(res, status.view());
+  EXPECT_EQ(h_status[0], range_status::incomplete);
+  EXPECT_EQ(h_status[1], range_status::complete);
+  std::vector<unsigned long long> need(2);
+  raft::copy(need.data(), sink.incomplete.data(), 2, stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(need[0], (1ull << 32) + 2);
+  EXPECT_EQ(need[1], 0u);
+  std::set<bp::key_t> q1(keys.begin() + 4, keys.begin() + 7);
+  EXPECT_EQ(q1, (std::set<bp::key_t>{(1ull << 32) | 0, (1ull << 32) | 1, (1ull << 32) | 2}));
+}
+
+/**
+ * Heavy-tailed answers: near-duplicate clusters give one query more than 2^21 pairs (int64
+ * offsets) and others 10^5 to 10^6, a shell of rows at the radius gives a query 1.5 * 10^5
+ * undecided pairs, and the other queries have one pair or none. With tiny undecided-pair buffers
+ * (and with the default ones) the owning form re-runs the incomplete queries with the capacity
+ * they report and returns the answer of buffers large enough for every query, with and without
+ * the exact level.
+ */
+TEST(IvfRabitqRangeOwning, HeavyTailedAnswers)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, size_t{3} << 30);
+  constexpr uint32_t dim = 32;
+  std::mt19937_64 rng(77);
+  std::normal_distribution<float> normal(0.f, 1.f);
+  std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+  auto point = [&](float scale) {
+    std::vector<float> v(dim);
+    for (auto& x : v) {
+      x = scale * normal(rng);
+    }
+    return v;
+  };
+  const auto ca = point(4.f), cb = point(4.f), cc = point(4.f);
+  const int64_t n_bg = 20000, n_a = (int64_t{1} << 21) + 30000, n_b = 150000, n_c = 120000;
+  const int64_t n   = n_bg + n_a + n_b + n_c;
+  const float shell = 1.f;  // squared radius of the shell around cb
+  std::vector<float> data(n * dim);
+  int64_t row = 0;
+  auto put    = [&](const std::vector<float>& v) {
+    std::copy(v.begin(), v.end(), data.begin() + row++ * dim);
+  };
+  auto near = [&](const std::vector<float>& c, float sigma) {
+    auto v = c;
+    for (auto& x : v) {
+      x += sigma * normal(rng);
+    }
+    return v;
+  };
+  for (int64_t i = 0; i < n_bg; i++) {
+    put(point(1.f));
+  }
+  for (int64_t i = 0; i < n_a; i++) {
+    put(near(ca, 0.01f));
+  }
+  for (int64_t i = 0; i < n_b; i++) {
+    auto u   = point(1.f);
+    float uu = 0;
+    for (auto x : u) {
+      uu += x * x;
+    }
+    const float scale = std::sqrt(shell * (1.f + 1e-4f * uniform(rng)) / uu);
+    auto v            = cb;
+    for (uint32_t d = 0; d < dim; d++) {
+      v[d] += scale * u[d];
+    }
+    put(v);
+  }
+  for (int64_t i = 0; i < n_c; i++) {
+    put(near(cc, 0.01f));
+  }
+  // squared L2 radii: the whole cluster of ca (about 0.0032 from its center), half of it, half of
+  // the shell, the whole cluster of cc, then background rows (one pair each) and fresh points
+  // (none)
+  std::vector<float> queries, radii;
+  auto query = [&](const std::vector<float>& q, float r) {
+    queries.insert(queries.end(), q.begin(), q.end());
+    radii.push_back(r);
+  };
+  query(ca, 0.05f);
+  query(ca, 0.0032f);
+  query(cb, shell);
+  query(cc, 0.05f);
+  for (int i = 0; i < 20; i++) {
+    query(near(std::vector<float>(data.begin() + i * 97 * dim, data.begin() + (i * 97 + 1) * dim),
+               1e-3f),
+          0.01f);
+    query(point(1.f), 0.01f);
+  }
+  const int64_t nq = int64_t(radii.size());
+  auto d_data      = test::to_device(res, data, n, dim);
+  auto d_queries   = test::to_device(res, queries, nq, dim);
+  auto d_radii     = test::to_device(res, radii);
+  bitplane_index_params ip;
+  ip.metric        = DistanceType::L2Expanded;
+  ip.n_lists       = 16;
+  ip.bits_per_dim  = 6;
+  const auto index = build(res, ip, raft::make_const_mdspan(d_data.view()));
+  const auto qv    = raft::make_const_mdspan(d_queries.view());
+  const auto rv    = raft::make_const_mdspan(d_radii.view());
+  // brute force (fp64 on the GPU, one query at a time), the per-pair fp32 error bounds as the tie
+  // band
+  rt::reference truth;
+  truth.sure.resize(nq);
+  truth.maybe.resize(nq);
+  truth.sure_tol.resize(nq);
+  for (int64_t q = 0; q < nq; q++) {
+    std::vector<double> bounds;
+    const auto dist = rt::brute_force_distances<float>(res,
+                                                       d_data.data_handle(),
+                                                       n,
+                                                       d_queries.data_handle() + q * dim,
+                                                       1,
+                                                       dim,
+                                                       DistanceType::L2Expanded,
+                                                       &bounds);
+    auto r =
+      rt::make_reference(dist, n, 1, DistanceType::L2Expanded, {radii[q]}, 0, nullptr, &bounds);
+    truth.sure[q]     = std::move(r.sure[0]);
+    truth.maybe[q]    = std::move(r.maybe[0]);
+    truth.sure_tol[q] = std::move(r.sure_tol[0]);
+  }
+  ASSERT_GE(int64_t(truth.sure[0].size()), int64_t{1} << 21);
+
+  for (bool exact : {false, true}) {
+    range_search_params sp;
+    sp.exact = exact;
+    // the reference: buffers large enough for every query, small batches
+    rt::host_csr want;
+    {
+      auto p                 = sp;
+      p.band_capacity        = int64_t{1} << 22;
+      p.max_batch            = 4;
+      const int64_t capacity = int64_t{6} << 20;
+      auto offs              = raft::make_device_vector<int64_t, int64_t>(res, nq + 1);
+      auto inds              = raft::make_device_vector<int64_t, int64_t>(res, capacity);
+      auto dists             = raft::make_device_vector<float, int64_t>(res, capacity);
+      auto nn                = raft::make_device_scalar<int64_t>(res, 0);
+      auto status            = raft::make_device_vector<range_status, int64_t>(res, nq);
+      range_search(res,
+                   p,
+                   index,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::make_optional(dists.view()),
+                   nn.view(),
+                   std::make_optional(status.view()));
+      for (auto s : test::to_host(res, status.view())) {
+        ASSERT_EQ(s, range_status::complete);
+      }
+      want = rt::to_host_csr(res, offs.data_handle(), nq, inds.data_handle(), dists.data_handle());
+    }
+    auto row = [&](int64_t q) { return want.offsets[q + 1] - want.offsets[q]; };
+    ASSERT_GE(row(0), int64_t{1} << 21) << "exact " << exact;
+    EXPECT_GT(row(1), 300000);
+    EXPECT_GT(row(2), 30000);
+    EXPECT_GE(row(3), n_c);
+    for (int i = 0; i < 20; i++) {
+      EXPECT_EQ(row(4 + 2 * i), 1) << i;
+      EXPECT_EQ(row(5 + 2 * i), 0) << i;
+    }
+    // against brute force; without the exact level, the distances are code estimates (unchecked)
+    auto got = want;
+    if (!exact) { got.distances.clear(); }
+    const auto qy = rt::check_answer(got, truth, {}, 1e-5);
+    if (exact) {
+      EXPECT_EQ(qy.false_pairs, 0) << "exact mode returned a pair outside the radius";
+    } else {
+      EXPECT_LE(qy.false_pairs, std::max<int64_t>(2, truth.total_sure() / 1000));
+    }
+    EXPECT_GE(qy.pair_recall, 0.999) << "exact " << exact;
+    EXPECT_GE(qy.min_recall, 0.99) << "exact " << exact;
+    // tiny buffers: the large queries are incomplete in the first round and re-run until complete
+    for (int64_t band : {int64_t{64}, int64_t{0}}) {
+      auto p          = sp;
+      p.band_capacity = band;
+      rt::expect_identical(owning_search(res, p, index, qv, rv), want);
+    }
+    // a cap of 1000 pairs per query: rows of the answer, the exact counts of the heavy rows
+    {
+      auto p            = sp;
+      p.max_k           = 1000;
+      p.exact_totals    = true;
+      auto tot          = raft::make_device_vector<int64_t, int64_t>(res, nq);
+      p.total_neighbors = tot.view();
+      auto got          = owning_search(res, p, index, qv, rv);
+      auto ht           = test::to_host(res, tot.view());
+      for (int64_t q = 0; q < nq; q++) {
+        ASSERT_EQ(got.offsets[q + 1] - got.offsets[q], std::min<int64_t>(row(q), 1000)) << q;
+        EXPECT_EQ(ht[q], row(q)) << q;
+        for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+          ASSERT_TRUE(std::binary_search(want.indices.begin() + want.offsets[q],
+                                         want.indices.begin() + want.offsets[q + 1],
+                                         got.indices[i]))
+            << q;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(IvfRabitqRangeContractTest, CalibratedMarginsKeepRecall)
+{
+  // ground truth of the tuning queries at the loosest radius
+  const float loose = *std::max_element(radii_.begin(), radii_.end());
+  std::vector<int64_t> off{0}, idx;
+  std::vector<float> dst;
+  for (int64_t q = 0; q < nq_; q++) {
+    for (int64_t x = 0; x < n_; x++) {
+      if (dist_[q * n_ + x] <= loose) {
+        idx.push_back(x);
+        dst.push_back(static_cast<float>(dist_[q * n_ + x]));
+      }
+    }
+    off.push_back(int64_t(idx.size()));
+  }
+  auto d_off = test::to_device(res_, off);
+  auto d_idx = test::to_device(res_, idx);
+  auto d_dst = test::to_device(res_, dst);
+  cuvs::neighbors::range_calibration_params cp;
+  cp.radii = {loose};
+  auto cal = calibrate_range(res_,
+                             cp,
+                             *index_,
+                             raft::make_const_mdspan(d_queries_.view()),
+                             raft::make_const_mdspan(d_off.view()),
+                             raft::make_const_mdspan(d_idx.view()),
+                             raft::make_const_mdspan(d_dst.view()));
+  ASSERT_EQ(cal.margins.size(), 1u);
+  auto margins = raft::make_device_vector<float, int64_t>(res_, nq_);
+  cuvs::neighbors::compute_probe_margins(
+    res_, cal, raft::make_const_mdspan(d_radii_.view()), margins.view());
+  range_search_params sp;
+  sp.exact = true;
+  auto ans = owning_search(res_,
+                           sp,
+                           *index_,
+                           raft::make_const_mdspan(d_queries_.view()),
+                           raft::make_const_mdspan(d_radii_.view()),
+                           raft::make_const_mdspan(margins.view()));
+  auto ref =
+    rt::make_reference(dist_, n_, nq_, DistanceType::L2Expanded, radii_, 0, nullptr, &bounds_);
+  auto qy = rt::check_answer(ans, ref, {}, 1e-5);
+  EXPECT_EQ(qy.false_pairs, 0);
+  EXPECT_GE(qy.share_ge_99, 0.9);  // the tuning queries themselves: coverage 0.995 per query
+}
+
+/**
+ * The per-query cap (max_k): rows of min(count, max_k) pairs of the uncapped answer (sorted, the
+ * same distances); exact counts with exact_totals, lower bounds of at least max_k for truncated
+ * rows without; without exact_totals a query that holds max_k decided pairs stops: fewer pairs
+ * reach the refine and exact levels (the trace of the levels), and lost candidates do not make it
+ * incomplete.
+ */
+TEST_F(IvfRabitqRangeContractTest, MaxK)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  range_search_params base;
+  const auto full = owning_search(res_, base, *index_, qv, rv);
+  auto count      = [&](int64_t q) { return full.offsets[q + 1] - full.offsets[q]; };
+  auto totals     = raft::make_device_vector<int64_t, int64_t>(res_, nq_);
+  for (bool exact_totals : {true, false}) {
+    for (int64_t k : {int64_t{1}, int64_t{17}}) {
+      SCOPED_TRACE(::testing::Message() << "max_k " << k << " exact_totals " << exact_totals);
+      auto p            = base;
+      p.max_k           = k;
+      p.exact_totals    = exact_totals;
+      p.total_neighbors = totals.view();
+      auto qs           = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+      p.query_status    = qs.view();
+      auto got          = owning_search(res_, p, *index_, qv, rv);
+      p.query_status    = {};
+      auto ht           = test::to_host(res_, totals.view());
+      auto hqs          = test::to_host(res_, qs.view());
+      for (int64_t q = 0; q < nq_; q++) {
+        ASSERT_EQ(got.offsets[q + 1] - got.offsets[q], std::min(count(q), k)) << q;
+        // the owning form's statuses: a complete row is the whole answer
+        EXPECT_EQ(hqs[q], count(q) > k ? range_status::truncated : range_status::complete) << q;
+        std::map<int64_t, float> want;
+        for (int64_t i = full.offsets[q]; i < full.offsets[q + 1]; i++) {
+          want[full.indices[i]] = full.distances[i];
+        }
+        for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+          ASSERT_EQ(want.count(got.indices[i]), 1u) << q;
+          EXPECT_EQ(got.distances[i], want[got.indices[i]]) << q;
+          if (i > got.offsets[q]) { ASSERT_LT(got.indices[i - 1], got.indices[i]) << q; }
+        }
+        if (exact_totals || count(q) < k) {
+          EXPECT_EQ(ht[q], count(q)) << q;
+        } else {
+          EXPECT_GE(ht[q], k) << q;
+          EXPECT_LE(ht[q], count(q)) << q;
+        }
+      }
+      // the caller-owned form: n_queries * max_k slots always suffice
+      const int64_t cap = nq_ * k;
+      auto offs         = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+      auto inds         = raft::make_device_vector<int64_t, int64_t>(res_, cap);
+      auto nn           = raft::make_device_scalar<int64_t>(res_, 0);
+      auto status       = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+      range_search(res_,
+                   p,
+                   *index_,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::nullopt,
+                   nn.view(),
+                   std::make_optional(status.view()));
+      auto hs = test::to_host(res_, status.view());
+      for (int64_t q = 0; q < nq_; q++) {
+        if (count(q) > k) {
+          EXPECT_EQ(hs[q], range_status::truncated) << q;
+        } else if (count(q) < k || exact_totals) {
+          EXPECT_EQ(hs[q], range_status::complete) << q;
+        } else {
+          EXPECT_TRUE(hs[q] == range_status::complete || hs[q] == range_status::truncated) << q;
+        }
+      }
+    }
+  }
+  // batch invariance: smaller internal batches give the same counts, statuses and full rows
+  {
+    auto p            = base;
+    p.max_k           = 17;
+    p.total_neighbors = totals.view();
+    auto one          = owning_search(res_, p, *index_, qv, rv);
+    auto t1           = test::to_host(res_, totals.view());
+    p.max_batch       = 7;
+    auto split        = owning_search(res_, p, *index_, qv, rv);
+    EXPECT_EQ(test::to_host(res_, totals.view()), t1);
+    ASSERT_EQ(split.offsets, one.offsets);
+    for (int64_t q = 0; q < nq_; q++) {
+      if (count(q) > 17) { continue; }  // which pairs a truncated row holds may vary
+      for (int64_t i = one.offsets[q]; i < one.offsets[q + 1]; i++) {
+        ASSERT_EQ(split.indices[i], one.indices[i]) << q;
+        ASSERT_EQ(split.distances[i], one.distances[i]) << q;
+      }
+    }
+  }
+  // the levels: with exact totals every pair is decided as without a cap; without, the queries
+  // that hold max_k decided pairs leave the later levels
+  auto p         = base;
+  p.max_k        = 1;
+  auto all       = detail::bitplane::trace_range_search(res_, base, *index_, qv, rv);
+  p.exact_totals = true;
+  auto exact     = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  p.exact_totals = false;
+  auto stopped   = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  ASSERT_EQ(all.level_counts.size(), index_->n_levels());
+  EXPECT_EQ(exact.level_counts, all.level_counts);
+  ASSERT_GT(all.level_counts.back(), 0);
+  for (size_t l = 0; l < all.level_counts.size(); l++) {
+    EXPECT_LE(stopped.level_counts[l], all.level_counts[l]) << l;
+  }
+  EXPECT_LT(stopped.level_counts.back(), all.level_counts.back() / 2)
+    << "the queries with a decided pair do not reach the exact level";
+  // tiny candidate buffers: queries with max_k decided pairs are truncated, not incomplete
+  auto statuses = [&](const range_search_params& sp) {
+    const int64_t cap = int64_t{1} << 18;
+    auto offs         = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+    auto inds         = raft::make_device_vector<int64_t, int64_t>(res_, cap);
+    auto nn           = raft::make_device_scalar<int64_t>(res_, 0);
+    auto status       = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+    range_search(res_,
+                 sp,
+                 *index_,
+                 qv,
+                 rv,
+                 std::nullopt,
+                 offs.view(),
+                 inds.view(),
+                 std::nullopt,
+                 nn.view(),
+                 std::make_optional(status.view()));
+    auto hs = test::to_host(res_, status.view());
+    return std::count(hs.begin(), hs.end(), range_status::incomplete);
+  };
+  auto tiny          = base;
+  tiny.band_capacity = 64;
+  const auto lost    = statuses(tiny);
+  ASSERT_GT(lost, 0) << "a band capacity of 64 must make some query incomplete";
+  tiny.max_k = 1;
+  EXPECT_LT(statuses(tiny), lost);
+  // and the owning form returns valid capped rows with them
+  auto got = owning_search(res_, tiny, *index_, qv, rv);
+  for (int64_t q = 0; q < nq_; q++) {
+    ASSERT_EQ(got.offsets[q + 1] - got.offsets[q], std::min<int64_t>(count(q), 1)) << q;
+  }
+}
+
+template <typename T>
+struct pinned_copy {
+  explicit pinned_copy(const std::vector<T>& h)
+  {
+    RAFT_CUDA_TRY(cudaMallocHost(&ptr, std::max<size_t>(h.size(), 1) * sizeof(T)));
+    std::copy(h.begin(), h.end(), ptr);
+  }
+  ~pinned_copy() { RAFT_CUDA_TRY_NO_THROW(cudaFreeHost(ptr)); }
+  pinned_copy(const pinned_copy&)            = delete;
+  pinned_copy& operator=(const pinned_copy&) = delete;
+  T* ptr                                     = nullptr;
+};
+
+/**
+ * A capped device for a calibration: a limiting adaptor of `limit` bytes over CUDA (with a pool
+ * over it when `pool`) as the current device resource, and the workspace of `res` on top of it. The
+ * current device resource it replaces is restored after `res` is gone.
+ */
+struct capped_device {
+  capped_device(size_t limit, bool pool)
+    : cap(rmm::mr::cuda_memory_resource{}, limit),
+      pool_mr(cuda::mr::any_device_resource{cap}, 0, limit / 256 * 256),
+      guard{pool ? rmm::mr::set_current_device_resource(pool_mr)
+                 : rmm::mr::set_current_device_resource(cap)}
+  {
+    raft::resource::set_workspace_to_global_resource(res, limit);
+  }
+
+  rmm::mr::limiting_resource_adaptor cap;
+  rmm::mr::pool_memory_resource pool_mr;
+  struct restore {
+    cuda::mr::any_device_resource prev;
+    ~restore() { rmm::mr::set_current_device_resource(prev); }
+  } guard;
+  raft::resources res;
+
+  capped_device(const capped_device&)            = delete;
+  capped_device& operator=(const capped_device&) = delete;
+};
+
+/**
+ * In small workspaces the calibration walks the ground truth in several chunks and splits the
+ * queries across chunks; the calibration is the same, bit for bit, as in the default workspace,
+ * also with the ground truth in pinned host memory. The small workspace is a limit on the workspace
+ * alone, or a limiting adaptor (with or without a pool over it) as the current device resource with
+ * the workspace on top: nothing the calibration allocates grows with the pairs.
+ */
+TEST_F(IvfRabitqRangeContractTest, CalibrationInBoundedWorkspace)
+{
+  namespace rd = cuvs::neighbors::detail::range;
+  auto loosest = [&](int k) {
+    auto r = rt::kth_radii(dist_, n_, nq_, DistanceType::L2Expanded, k);
+    return *std::max_element(r.begin(), r.end());
+  };
+  // ground truth at a loose radius: thousands of pairs per query
+  cuvs::neighbors::range_calibration_params cp;
+  cp.radii       = {loosest(100), loosest(1000), loosest(3000)};
+  cp.coverage    = 0.9;
+  cp.alpha       = 0.1;
+  const float lr = cp.radii[2];
+  std::vector<int64_t> off{0}, idx;
+  std::vector<float> dst;
+  int64_t smallest = std::numeric_limits<int64_t>::max();
+  for (int64_t q = 0; q < nq_; q++) {
+    for (int64_t x = 0; x < n_; x++) {
+      if (dist_[q * n_ + x] <= lr) {
+        idx.push_back(x);
+        dst.push_back(static_cast<float>(dist_[q * n_ + x]));
+      }
+    }
+    off.push_back(int64_t(idx.size()));
+    smallest = std::min(smallest, off[q + 1] - off[q]);
+  }
+  const auto nnz = int64_t(idx.size());
+  auto d_off     = test::to_device(res_, off);
+  auto d_idx     = test::to_device(res_, idx);
+  auto d_dst     = test::to_device(res_, dst);
+  pinned_copy<int64_t> p_off(off), p_idx(idx);
+  pinned_copy<float> p_dst(dst);
+  const auto qv  = raft::make_const_mdspan(d_queries_.view());
+  auto calibrate = [&](
+                     raft::resources const& r, const int64_t* o, const int64_t* i, const float* d) {
+    return calibrate_range(r,
+                           cp,
+                           *index_,
+                           qv,
+                           raft::make_device_vector_view<const int64_t, int64_t>(o, nq_ + 1),
+                           raft::make_device_vector_view<const int64_t, int64_t>(i, nnz),
+                           raft::make_device_vector_view<const float, int64_t>(d, nnz));
+  };
+  auto ref = calibrate(res_, d_off.data_handle(), d_idx.data_handle(), d_dst.data_handle());
+  ASSERT_EQ(ref.margins.size(), 3u);
+  ASSERT_EQ(ref.rule, cuvs::neighbors::range_probe_rule::gap);
+  auto bits = [](const std::vector<float>& v) {
+    std::vector<uint32_t> u(v.size());
+    if (!v.empty()) { std::memcpy(u.data(), v.data(), v.size() * sizeof(float)); }
+    return u;
+  };
+  for (size_t limit : {size_t{64} << 10, size_t{1} << 20}) {
+    // a chunk holds at most limit / (2 kCalibrationMinBytesPerPair) pairs: several chunks, and in
+    // the smaller workspace every query spans several (the lists of all the pairs alone would not
+    // fit)
+    const auto chunk = int64_t(limit / (2 * rd::kCalibrationMinBytesPerPair));
+    ASSERT_GT(nnz, 2 * chunk);
+    if (limit < (size_t{1} << 20)) {
+      ASSERT_GT(nnz * int64_t(sizeof(int32_t)), int64_t(limit));
+      ASSERT_GT(smallest, chunk);
+    }
+    auto check = [&](raft::resources const& r, const char* how) {
+      for (bool pinned : {false, true}) {
+        auto cal = pinned
+                     ? calibrate(r, p_off.ptr, p_idx.ptr, p_dst.ptr)
+                     : calibrate(r, d_off.data_handle(), d_idx.data_handle(), d_dst.data_handle());
+        SCOPED_TRACE(::testing::Message() << "workspace " << limit << how
+                                          << (pinned ? ", pinned" : ", device") << " ground truth");
+        EXPECT_EQ(cal.rule, ref.rule);
+        EXPECT_EQ(bits(cal.radii), bits(ref.radii));
+        EXPECT_EQ(bits(cal.margins), bits(ref.margins));
+        EXPECT_EQ(cal.n_queries, ref.n_queries);
+        EXPECT_EQ(cal.n_lists, ref.n_lists);
+        EXPECT_EQ(cal.dim, ref.dim);
+        EXPECT_EQ(cal.centroid_checksum, ref.centroid_checksum);
+      }
+    };
+    {
+      raft::resources small;
+      raft::resource::set_workspace_to_global_resource(small, limit);
+      check(small, "");
+    }
+    for (bool pool : {false, true}) {
+      capped_device cd(limit, pool);
+      check(cd.res, pool ? ", pool over a capped device" : ", capped device");
+    }
+  }
+}
+
+/**
+ * The per-pair error bound of a code level, measured: at a large failure probability, the share
+ * of (query, row) pairs whose estimate errs by more than its half-width (eps0 f_error |q - c|, plus
+ * the rounding of fp16 level-0 factors) on each side, for every level, against the Haar-model
+ * probability, over several rotation seeds (see below). Every metric's factor form is covered, at
+ * a padded dimension (D = 100 -> 128) and with fp16 level-0 factors.
+ */
+TEST(IvfRabitqRangeBound, EmpiricalViolationRate)
+{
+  raft::resources res;
+  const int64_t n = 4000, nq = 60;
+  const std::vector<double> probs{0.05, 0.2};
+  struct bound_case {
+    DistanceType metric;
+    uint32_t dim;
+    std::vector<uint32_t> level_bits;
+    factor_dtype f0;
+    rotation_kind rotation;
+    bool haar_bound;  // the Haar model's rate; fht_kac (no such guarantee): a loose check
+  };
+  const std::vector<bound_case> cases{
+    {DistanceType::InnerProduct, 128, {2, 2, 2}, factor_dtype::float32, rotation_kind::haar, true},
+    {DistanceType::InnerProduct,
+     128,
+     {2, 2, 2},
+     factor_dtype::float32,
+     rotation_kind::fht_kac,
+     false},
+    {DistanceType::L2Expanded, 100, {1, 2, 3}, factor_dtype::float32, rotation_kind::haar, true},
+    {DistanceType::CosineExpanded,
+     100,
+     {2, 2, 2},
+     factor_dtype::float16,
+     rotation_kind::haar,
+     true}};
+  for (const auto& bc : cases) {
+    const uint32_t dim = bc.dim;
+    const bool l2      = bc.metric == DistanceType::L2Expanded;
+    const bool cosine  = bc.metric == DistanceType::CosineExpanded;
+    std::map<std::pair<uint32_t, size_t>, std::pair<std::vector<double>, std::vector<double>>>
+      rates;
+    uint32_t pd = 0;
+    for (uint64_t seed : {11ULL, 23ULL, 47ULL, 59ULL, 71ULL, 83ULL, 97ULL, 101ULL}) {
+      auto data = test::clustered_data(n, dim, 8, seed);
+      if (bc.metric == DistanceType::InnerProduct) { test::normalize_rows(data, n, dim); }
+      std::vector<float> queries(data.begin() + 100 * dim, data.begin() + (100 + nq) * dim);
+      for (auto& v : queries) {
+        v += 0.05f;
+      }
+      auto d_data = test::to_device(res, data, n, dim);
+      bitplane_index_params ip;
+      ip.metric         = bc.metric;
+      ip.n_lists        = 8;
+      ip.bits_per_dim   = 6;
+      ip.level_bits     = bc.level_bits;
+      ip.level0_factors = bc.f0;
+      ip.rotation       = bc.rotation;
+      ip.seed           = seed;
+      auto index        = build(res, ip, raft::make_const_mdspan(d_data.view()));
+      pd                = index.padded_dim();
+      // the vectors the scores use: normalized for the cosine metric
+      std::vector<float> x = data, qs = queries;
+      if (cosine) {
+        test::normalize_rows(x, n, dim);
+        test::normalize_rows(qs, nq, dim);
+      }
+      // rotated queries, as the search computes them
+      std::vector<float> qpad(nq * pd, 0.0f);
+      for (int64_t q = 0; q < nq; q++) {
+        std::copy(qs.begin() + q * dim, qs.begin() + (q + 1) * dim, qpad.begin() + q * pd);
+      }
+      auto d_qpad = test::to_device(res, qpad, nq, pd);
+      auto d_u    = raft::make_device_matrix<float, int64_t>(res, nq, pd);
+      detail::bitplane::rotate_rows(res, index, d_qpad.data_handle(), d_u.data_handle(), nq);
+      auto u            = test::to_host(res, d_u.view());
+      auto offsets      = test::to_host(res, index.list_offsets());
+      auto ids          = test::to_host(res, index.indices());
+      auto centers      = test::to_host(res, index.centers());
+      const uint32_t nl = index.n_levels();
+      std::vector<std::vector<uint8_t>> levels(nl);
+      for (uint32_t k = 0; k < nl; k++) {
+        levels[k] = test::level_to_host(res, index, k);
+      }
+      std::vector<half> h0;
+      std::vector<float> s0;
+      if (bc.f0 == factor_dtype::float16) {
+        h0 = test::to_host(res, index.level0_factors_half());
+        s0 = test::to_host(res, index.level0_factor_scales());
+      }
+      std::vector<double> eps0(probs.size());
+      for (size_t k = 0; k < probs.size(); k++) {
+        eps0[k] = helpers::range_error_multiplier(probs[k], pd);
+      }
+      std::vector<uint32_t> prefix(pd);
+      std::vector<double> y(pd);
+      for (uint32_t level = 0; level < nl; level++) {
+        const auto factors = test::factors_to_host(res, index, level);
+        uint32_t pbits     = 0;
+        for (uint32_t k = 0; k <= level; k++) {
+          pbits += bc.level_bits[k];
+        }
+        std::vector<int64_t> over(probs.size(), 0), under(probs.size(), 0);
+        int64_t pairs = 0;
+        for (uint32_t l = 0; l < index.n_lists(); l++) {
+          for (int64_t pos = offsets[l]; pos < offsets[l + 1]; pos++) {
+            const float* f = factors.data() + pos * 4;
+            if (!std::isfinite(f[2])) { continue; }
+            // the rounding of fp16 level-0 factors (as the decision adds it)
+            double e_fr = 0, e_fa = 0;
+            if (level == 0 && bc.f0 == factor_dtype::float16) {
+              e_fr =
+                (std::ldexp(std::fabs(__half2float(h0[pos * 4 + 0])), -10) + std::ldexp(1.0, -24)) *
+                s0[l * 4 + 0];
+              e_fa =
+                (std::ldexp(std::fabs(__half2float(h0[pos * 4 + 1])), -10) + std::ldexp(1.0, -24)) *
+                s0[l * 4 + 1];
+            }
+            for (uint32_t d = 0; d < pd; d++) {
+              uint32_t v = 0;
+              for (uint32_t k = 0; k <= level; k++) {
+                const uint32_t b = bc.level_bits[k];
+                v = (v << b) | test::level_value(levels[k], pos, index.level_row_bytes(k), d, b);
+              }
+              y[d] = double(v) - 0.5 * double((1u << pbits) - 1u);
+            }
+            const float* xr = x.data() + ids[pos] * dim;
+            const float* c  = centers.data() + int64_t(l) * dim;
+            for (int64_t q = 0; q < nq; q++) {
+              double yu = 0;
+              for (uint32_t d = 0; d < pd; d++) {
+                yu += y[d] * u[q * pd + d];
+              }
+              const float* qq = qs.data() + q * dim;
+              double cq = 0, xq = 0, d2 = 0, x2 = 0;
+              for (uint32_t d = 0; d < dim; d++) {
+                cq += double(c[d]) * qq[d];
+                xq += double(xr[d]) * qq[d];
+                d2 += (double(qq[d]) - c[d]) * (double(qq[d]) - c[d]);
+                x2 += (double(xr[d]) - qq[d]) * (double(xr[d]) - qq[d]);
+              }
+              // score form: <x, q> (inner product, cosine) or -|x - q|^2 (L2)
+              const double a     = l2 ? -d2 : cq;
+              const double truth = l2 ? -x2 : xq;
+              const double err   = (a + f[1] + f[0] * yu) - truth;
+              const double extra = e_fr * std::fabs(yu) + e_fa;
+              const double term  = f[2] * std::sqrt(d2);
+              pairs++;
+              for (size_t k = 0; k < probs.size(); k++) {
+                over[k] += err > eps0[k] * term + extra;
+                under[k] += -err > eps0[k] * term + extra;
+              }
+            }
+          }
+        }
+        for (size_t k = 0; k < probs.size(); k++) {
+          const double r_over = double(over[k]) / pairs, r_under = double(under[k]) / pairs;
+          rates[{level, k}].first.push_back(r_over);
+          rates[{level, k}].second.push_back(r_under);
+        }
+      }
+    }
+    // The randomness is the rotation, drawn once per index: the pairs of one index share it (and
+    // rows share codes), so they are not independent draws and a binomial interval over pairs is
+    // far too narrow (the per-seed rates spread several binomial errors). The seeds are independent
+    // replicates: test the mean over seeds against delta with the standard error across seeds,
+    // from above (the bound holds) and from below (it is not loose by mistake).
+    for (const auto& [key, rr] : rates) {
+      const auto [level, k] = key;
+      const double delta =
+        helpers::range_failure_probability(helpers::range_error_multiplier(probs[k], pd), pd);
+      for (int side = 0; side < 2; side++) {
+        const auto& v = side == 0 ? rr.first : rr.second;
+        double m = 0, m2 = 0;
+        for (double x : v) {
+          m += x;
+          m2 += x * x;
+        }
+        m /= v.size();
+        const double se = std::sqrt(std::max(0.0, m2 / v.size() - m * m) / (v.size() - 1));
+        std::printf(
+          "[bound] metric=%d D=%u f16=%d rotation=%d level=%u p=%.2f delta=%.4f %s mean=%.4f "
+          "se=%.4f ratio=%.3f\n",
+          static_cast<int>(bc.metric),
+          dim,
+          static_cast<int>(bc.f0 == factor_dtype::float16),
+          static_cast<int>(bc.rotation),
+          level,
+          probs[k],
+          delta,
+          side == 0 ? "over " : "under",
+          m,
+          se,
+          m / delta);
+        if (bc.haar_bound) {
+          EXPECT_LE(m, delta + 3 * se + 1e-3);
+          EXPECT_GE(m, 0.7 * delta - 3 * se);
+        } else {
+          // fht_kac: its rates on these seeds are within 3% of delta; this loose window catches a
+          // gross change, and does not claim the Haar model's bound for it
+          EXPECT_LE(m, 1.5 * delta + 3 * se + 1e-3);
+          EXPECT_GE(m, 0.5 * delta - 3 * se);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace cuvs::neighbors::ivf_rabitq

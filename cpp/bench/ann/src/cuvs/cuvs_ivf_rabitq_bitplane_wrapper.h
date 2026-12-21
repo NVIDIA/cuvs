@@ -1,0 +1,525 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "../common/ann_types.hpp"
+#include "../common/conf.hpp"
+#include "../common/range_groundtruth.hpp"
+#include "cuvs_ann_bench_utils.h"
+#include "cuvs_range_utils.hpp"
+
+#include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+#include <cuvs/neighbors/range_search.hpp>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_csr_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/host_mdspan.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+
+#include <cuda_runtime_api.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace cuvs::bench {
+
+/** Device memory in use on the current device (for differences around an allocation). */
+inline auto device_bytes_in_use() -> int64_t
+{
+  size_t free = 0, total = 0;
+  RAFT_CUDA_TRY(cudaMemGetInfo(&free, &total));
+  return static_cast<int64_t>(total - free);
+}
+
+/** Resident host memory of the process (pinned memory counts once written). */
+inline auto host_bytes_resident() -> int64_t
+{
+  std::ifstream statm("/proc/self/statm");
+  int64_t pages = 0, resident = 0;
+  statm >> pages >> resident;
+  return resident * static_cast<int64_t>(sysconf(_SC_PAGESIZE));
+}
+
+/** Log the list-size skew of a bit-plane index (min, median, p99, max rows per list). */
+template <typename IndexT>
+void log_list_sizes(raft::resources const& res, const IndexT& index, const std::string& what)
+{
+  std::vector<uint32_t> sizes(index.n_lists());
+  raft::copy(sizes.data(),
+             index.list_sizes().data_handle(),
+             sizes.size(),
+             raft::resource::get_cuda_stream(res));
+  raft::resource::sync_stream(res);
+  if (sizes.empty()) { return; }
+  std::sort(sizes.begin(), sizes.end());
+  const double mean = double(index.size()) / double(sizes.size());
+  log_info(
+    "bitplane lists %s: %zu lists; rows per list min %u, median %u, p99 %u, max %u (max/mean %.2f)",
+    what.c_str(),
+    sizes.size(),
+    sizes.front(),
+    sizes[sizes.size() / 2],
+    sizes[std::min(sizes.size() - 1, sizes.size() * 99 / 100)],
+    sizes.back(),
+    sizes.back() / mean);
+}
+
+/**
+ * Log the `bitplane_memory()` estimate of an index next to the memory measured around its load:
+ * device memory (the growth of the memory pool, so up to its initial size less, plus the load's
+ * temporaries) and resident host memory (0 for a shard: the shards load concurrently, and their
+ * total is logged once).
+ */
+template <typename T>
+void log_bitplane_memory(const std::string& what,
+                         int64_t n_rows,
+                         uint32_t dim,
+                         const cuvs::neighbors::ivf_rabitq::bitplane_index_params& params,
+                         int64_t device_delta,
+                         int64_t host_delta)
+{
+  const auto e = cuvs::neighbors::ivf_rabitq::bitplane_memory(n_rows, dim, params, sizeof(T));
+  std::string levels;
+  for (const auto& l : e.levels) {
+    char buf[64];
+    snprintf(buf,
+             sizeof(buf),
+             " %u-bit %.3f+%.3f GB (%s)",
+             l.bits,
+             l.code_bytes / 1e9,
+             l.factor_bytes / 1e9,
+             l.on_device ? "device" : "host");
+    levels += buf;
+  }
+  log_info(
+    "bitplane memory %s: %ld rows; estimate: device %.3f GB, pinned host %.3f GB, rows %.3f GB; "
+    "levels:%s; measured: device %+.3f GB, host resident %+.3f GB",
+    what.c_str(),
+    n_rows,
+    e.device_bytes / 1e9,
+    e.host_bytes / 1e9,
+    e.row_bytes / 1e9,
+    levels.c_str(),
+    device_delta / 1e9,
+    host_delta / 1e9);
+}
+
+/**
+ * The IVF-RaBitQ bit-plane index, which supports range search only: it is benchmarked in the
+ * range-search mode of cuvs-bench.
+ */
+template <typename T, typename IdxT>
+class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
+ public:
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, half>);
+  static_assert(std::is_same_v<IdxT, int64_t>);
+  using search_param_base = typename algo<T>::search_param;
+  using index_type        = cuvs::neighbors::ivf_rabitq::bitplane_index<T, int64_t>;
+
+  /** Where the rows the exact level reads come from. */
+  enum class rows_source { device, host };
+
+  struct search_param : public search_param_base {
+    cuvs::neighbors::ivf_rabitq::range_search_params params;
+    /**
+     * The rows of the exact level: the dataset copied to device memory, or the dataset in pinned
+     * host memory (read over PCIe).
+     */
+    rows_source rows = rows_source::device;
+    /** The probe margin of every query; empty probes by the certified rule. */
+    std::optional<float> probe_margin{std::nullopt};
+    /** Probe by the margins calibrated when the index was built. */
+    bool calibrated = false;
+    /** Replay each batch size's call from a CUDA graph (captured on first use). */
+    bool cuda_graph = false;
+    /** The exact level reads the rows: the benchmark passes them to the index. */
+    [[nodiscard]] auto needs_dataset() const -> bool override { return true; }
+  };
+
+  using build_param = cuvs::neighbors::ivf_rabitq::bitplane_index_params;
+
+  cuvs_ivf_rabitq_bitplane(Metric metric, int dim, const build_param& param)
+    : algo<T>(metric, dim), index_params_(param), dimension_(dim)
+  {
+    index_params_.metric = parse_metric_type(metric);
+  }
+
+  void build(const T* dataset, size_t nrow) final;
+  void set_search_param(const search_param_base& param, const void* filter_bitset) override;
+  void set_search_dataset(const T* dataset, size_t nrow) override;
+
+  void search(const T*, int, int, algo_base::index_type*, float*) const override
+  {
+    throw std::runtime_error("the IVF-RaBitQ bit-plane index supports range search only");
+  }
+
+  [[nodiscard]] auto supports_range_search() const -> bool override { return true; }
+
+  auto range_search(const range_query_t<T>* queries,
+                    int batch_size,
+                    const float* radii,
+                    int64_t* row_offsets,
+                    algo_base::index_type* indices,
+                    float* distances,
+                    int64_t capacity) const -> range_search_output override;
+
+  /** Calibrate the probe margins after the build (see cuvs_ivf_flat). */
+  void set_range_calibration_params(cuvs::neighbors::range_calibration_params params)
+  {
+    range_calibration_params_ = std::move(params);
+  }
+
+  [[nodiscard]] auto get_sync_stream() const noexcept -> cudaStream_t override
+  {
+    return handle_.get_sync_stream().get();
+  }
+
+  [[nodiscard]] auto get_preference() const -> algo_property override
+  {
+    algo_property property;
+    // The build streams the rows from host memory; the rows the exact level reads are attached
+    // for search in the placement the search parameters ask for (device or pinned host).
+    property.dataset_memory_type = MemoryType::kHostMmap;
+    property.query_memory_type   = MemoryType::kDevice;
+    return property;
+  }
+
+  void save(const std::string& file) const override;
+  void load(const std::string& file) override;
+  std::unique_ptr<algo<T>> copy() override;
+
+ private:
+  // handle_ must go first to make sure it dies last and all memory allocated in pool
+  configured_raft_resources handle_{};
+  build_param index_params_;
+  int dimension_;
+  std::shared_ptr<index_type> index_;
+  // Rows the exact level reads: the benchmark's base set (set_search_dataset), attached in the
+  // placement the search parameters ask for (set_search_param).
+  const T* dataset_       = nullptr;
+  size_t dataset_rows_    = 0;
+  const T* attached_rows_ = nullptr;
+  std::optional<rows_source> attached_source_{};
+  std::shared_ptr<raft::device_matrix<T, int64_t, raft::row_major>> device_rows_;
+  std::shared_ptr<T> pinned_rows_;
+
+  void attach_rows(rows_source source);
+
+  search_param search_param_;
+  std::shared_ptr<rmm::device_uvector<float>> probe_margin_;
+  std::optional<cuvs::neighbors::range_calibration_params> range_calibration_params_;
+  std::optional<cuvs::neighbors::range_calibration> range_calibration_;
+
+  using csr_type = raft::device_csr_matrix<float, int64_t, int64_t, int64_t>;
+  mutable std::shared_ptr<csr_type> range_fallback_;
+  mutable std::shared_ptr<range_call_state<range_query_t<T>>> range_state_;
+
+  void calibrate_range();
+};
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::build(const T* dataset, size_t nrow)
+{
+  index_ = std::make_shared<index_type>(cuvs::neighbors::ivf_rabitq::build(
+    handle_,
+    index_params_,
+    raft::make_host_matrix_view<const T, int64_t>(dataset, nrow, dimension_)));
+  if (range_calibration_params_.has_value()) {
+    // A failed calibration (for example out of device memory next to a large index) must not lose
+    // the build: the index is saved without margins, and a calibrated search reports them missing.
+    try {
+      calibrate_range();
+    } catch (const std::exception& e) {
+      range_calibration_.reset();
+      log_error("range calibration failed; the index is saved without margins: %s", e.what());
+    }
+  }
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::calibrate_range()
+{
+  const auto& ds = configuration::singleton().get_dataset_conf();
+  if (!ds.range.has_value() || !ds.range->tune_query_file.has_value() ||
+      !ds.range->tune_groundtruth_file.has_value()) {
+    throw std::runtime_error(
+      "range calibration needs the dataset's range.tune_query_file and "
+      "range.tune_groundtruth_file");
+  }
+  auto params = *range_calibration_params_;
+  if (params.radii.empty()) {
+    for (const auto& r : ds.range->radii) {
+      if (r.radius.has_value()) { params.radii.push_back(*r.radius); }
+    }
+  }
+  size_t nq = 0, dim = 0;
+  auto h_queries = read_range_queries<float>(*ds.range->tune_query_file, nq, dim);
+  auto gt        = read_range_csr(*ds.range->tune_groundtruth_file);
+  if (gt.offsets.size() != nq + 1) {
+    throw std::runtime_error(
+      "range calibration: the tuning ground truth does not match the queries");
+  }
+  auto stream  = raft::resource::get_cuda_stream(handle_);
+  auto queries = raft::make_device_matrix<float, int64_t>(handle_, nq, dim);
+  raft::copy(queries.data_handle(), h_queries.data(), h_queries.size(), stream);
+  // The ground truth stays in pinned host memory: the calibration reads it in place, chunk by
+  // chunk (it may not fit on the device next to a large index).
+  auto pinned_copy = [](const auto& src) {
+    using V = typename std::decay_t<decltype(src)>::value_type;
+    V* p    = nullptr;
+    RAFT_CUDA_TRY(cudaMallocHost(&p, std::max<size_t>(1, src.size()) * sizeof(V)));
+    std::shared_ptr<V> host(p, [](V* q) { cudaFreeHost(q); });
+    std::copy(src.begin(), src.end(), p);
+    void* d = nullptr;
+    RAFT_CUDA_TRY(cudaHostGetDevicePointer(&d, p, 0));
+    return std::make_pair(
+      host, raft::make_device_vector_view<const V, int64_t>(static_cast<const V*>(d), src.size()));
+  };
+  const auto offsets   = pinned_copy(gt.offsets);
+  const auto ids       = pinned_copy(gt.ids);
+  const auto distances = pinned_copy(gt.distances);
+  range_calibration_ =
+    cuvs::neighbors::ivf_rabitq::calibrate_range(handle_,
+                                                 params,
+                                                 *index_,
+                                                 raft::make_const_mdspan(queries.view()),
+                                                 offsets.second,
+                                                 ids.second,
+                                                 distances.second);
+  raft::resource::sync_stream(handle_);
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
+{
+  // Attached in set_search_param, once the placement of the rows is known.
+  dataset_      = dataset;
+  dataset_rows_ = nrow;
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
+{
+  if (dataset_ == nullptr) {
+    throw std::runtime_error("the bit-plane index needs its dataset rows");
+  }
+  if (attached_source_ == source && attached_rows_ == dataset_) { return; }
+  auto stream  = raft::resource::get_cuda_stream(handle_);
+  const auto n = static_cast<int64_t>(dataset_rows_);
+  device_rows_.reset();
+  pinned_rows_.reset();
+  cudaPointerAttributes attr{};
+  RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, dataset_));
+  const bool on_device = attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+  const bool pinned    = attr.type == cudaMemoryTypeHost;
+  const T* rows        = dataset_;
+  if (source == rows_source::device && !on_device) {
+    device_rows_ = std::make_shared<raft::device_matrix<T, int64_t, raft::row_major>>(
+      raft::make_device_matrix<T, int64_t>(handle_, n, dimension_));
+    raft::copy(device_rows_->data_handle(), dataset_, n * dimension_, stream);
+    rows = device_rows_->data_handle();
+  } else if (source == rows_source::host && !pinned && !on_device) {
+    T* p = nullptr;
+    RAFT_CUDA_TRY(cudaMallocHost(&p, sizeof(T) * n * dimension_));
+    pinned_rows_ = std::shared_ptr<T>(p, [](T* q) { cudaFreeHost(q); });
+    // Parallel copy: the base set may be a memory-mapped file of hundreds of GB.
+    const size_t total = static_cast<size_t>(n) * dimension_;
+    const size_t n_threads =
+      std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+    const size_t step = (total + n_threads - 1) / n_threads;
+    std::vector<std::thread> workers;
+    for (size_t t = 0; t < n_threads; t++) {
+      const size_t b = std::min(total, t * step), e = std::min(total, b + step);
+      workers.emplace_back([=, this] { std::copy(dataset_ + b, dataset_ + e, p + b); });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    rows = p;
+  }
+  if (source == rows_source::device || on_device) {
+    index_->update_rows(handle_,
+                        raft::make_device_matrix_view<const T, int64_t>(rows, n, dimension_));
+  } else {
+    index_->update_rows(handle_,
+                        raft::make_host_matrix_view<const T, int64_t>(rows, n, dimension_));
+  }
+  raft::resource::sync_stream(handle_);
+  attached_rows_   = dataset_;
+  attached_source_ = source;
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::set_search_param(const search_param_base& param,
+                                                         const void* filter_bitset)
+{
+  if (filter_bitset != nullptr) {
+    throw std::runtime_error("the IVF-RaBitQ bit-plane index does not support filters");
+  }
+  search_param_ = dynamic_cast<const search_param&>(param);
+  attach_rows(search_param_.rows);
+  if (search_param_.calibrated && search_param_.probe_margin.has_value()) {
+    throw std::runtime_error("give either probe_margin or calibrated, not both");
+  }
+  if (search_param_.calibrated && !range_calibration_.has_value()) {
+    throw std::runtime_error(
+      "the index has no range calibration: build it with the calibrate build parameter");
+  }
+  probe_margin_.reset();
+  if (search_param_.probe_margin.has_value()) {
+    auto stream   = raft::resource::get_cuda_stream(handle_);
+    probe_margin_ = std::make_shared<rmm::device_uvector<float>>(1, stream);
+    raft::copy(probe_margin_->data(), &search_param_.probe_margin.value(), 1, stream);
+    raft::resource::sync_stream(handle_);
+  }
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::save(const std::string& file) const
+{
+  cuvs::neighbors::ivf_rabitq::serialize(handle_, file, *index_);
+  if (range_calibration_.has_value()) {
+    std::ofstream os(file + ".range_calibration", std::ios::binary);
+    cuvs::neighbors::serialize_range_calibration(handle_, os, *range_calibration_);
+  }
+}
+
+template <typename T, typename IdxT>
+void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
+{
+  index_.reset();
+  const auto device_before = device_bytes_in_use();
+  const auto host_before   = host_bytes_resident();
+  index_                   = std::make_shared<index_type>(handle_);
+  cuvs::neighbors::ivf_rabitq::deserialize(handle_, file, index_.get());
+  raft::resource::sync_stream(handle_);
+  log_bitplane_memory<T>("index",
+                         index_->size(),
+                         dimension_,
+                         index_params_,
+                         device_bytes_in_use() - device_before,
+                         host_bytes_resident() - host_before);
+  log_list_sizes(handle_, *index_, "index");
+  attached_rows_ = nullptr;
+  attached_source_.reset();
+  device_rows_.reset();
+  pinned_rows_.reset();
+  range_calibration_.reset();
+  std::ifstream is(file + ".range_calibration", std::ios::binary);
+  if (is) {
+    range_calibration_.emplace();
+    cuvs::neighbors::deserialize_range_calibration(handle_, is, &*range_calibration_);
+  }
+}
+
+template <typename T, typename IdxT>
+std::unique_ptr<algo<T>> cuvs_ivf_rabitq_bitplane<T, IdxT>::copy()
+{
+  auto c = std::make_unique<cuvs_ivf_rabitq_bitplane<T, IdxT>>(*this);
+  c->range_fallback_.reset();  // per-copy range output storage
+  c->range_state_.reset();
+  return c;
+}
+
+template <typename T, typename IdxT>
+auto cuvs_ivf_rabitq_bitplane<T, IdxT>::range_search(const range_query_t<T>* queries,
+                                                     int batch_size,
+                                                     const float* radii,
+                                                     int64_t* row_offsets,
+                                                     algo_base::index_type* indices,
+                                                     float* distances,
+                                                     int64_t capacity) const -> range_search_output
+{
+  auto stream = raft::resource::get_cuda_stream(handle_);
+  auto q = raft::make_device_matrix_view<const float, int64_t>(queries, batch_size, index_->dim());
+  auto r = raft::make_device_vector_view<const float, int64_t>(radii, batch_size);
+  if (!range_state_) { range_state_ = std::make_shared<range_call_state<float>>(); }
+  const float* m_ptr = nullptr;
+  int64_t n_m        = 0;
+  if (probe_margin_) {
+    m_ptr = probe_margin_->data();
+    n_m   = 1;
+  } else if (search_param_.calibrated) {
+    m_ptr = range_state_->margins(radii, batch_size, stream.get(), [&](float* out) {
+      cuvs::neighbors::compute_probe_margins(
+        handle_,
+        *range_calibration_,
+        r,
+        raft::make_device_vector_view<float, int64_t>(out, batch_size));
+    });
+    n_m   = batch_size;
+  }
+  auto params = search_param_.params;
+  auto& res   = const_cast<raft::resources&>(static_cast<const raft::resources&>(handle_));
+  auto call   = range_state_->call(
+    res,
+    search_param_.cuda_graph,
+    queries,
+    batch_size,
+    index_->dim(),
+    radii,
+    m_ptr,
+    n_m,
+    row_offsets,
+    indices,
+    distances,
+    capacity,
+    [&](const float* qp, const float* rp, const float* mp, int64_t* d_n, auto* d_status) {
+      std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt;
+      if (mp != nullptr) { margins = raft::make_device_vector_view<const float, int64_t>(mp, n_m); }
+      cuvs::neighbors::ivf_rabitq::range_search(
+        res,
+        params,
+        *index_,
+        raft::make_device_matrix_view<const float, int64_t>(qp, batch_size, index_->dim()),
+        raft::make_device_vector_view<const float, int64_t>(rp, batch_size),
+        margins,
+        raft::make_device_vector_view<int64_t, int64_t>(row_offsets, batch_size + 1),
+        raft::make_device_vector_view<int64_t, int64_t>(indices, capacity),
+        std::make_optional(raft::make_device_vector_view<float, int64_t>(distances, capacity)),
+        raft::make_device_scalar_view<int64_t>(d_n),
+        std::make_optional(raft::make_device_vector_view<cuvs::neighbors::range_status, int64_t>(
+          d_status, batch_size)));
+    });
+  const int64_t n       = call.n_neighbors;
+  const int64_t n_rerun = call.n_incomplete;
+  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0}; }
+  std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt;
+  if (m_ptr != nullptr) {
+    margins = raft::make_device_vector_view<const float, int64_t>(m_ptr, n_m);
+  }
+
+  // Some rows did not fit: the owning form searches those again and merges the answer.
+  if (!range_fallback_) {
+    range_fallback_ =
+      std::make_shared<csr_type>(raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
+        handle_, int64_t{batch_size}, static_cast<int64_t>(index_->size())));
+  }
+  params.capacity_hint = std::max(n, capacity);
+  cuvs::neighbors::ivf_rabitq::range_search(
+    handle_, params, *index_, q, r, margins, *range_fallback_);
+  auto structure = range_fallback_->structure_view();
+  raft::resource::sync_stream(handle_);
+  return {structure.get_indptr().data(),
+          structure.get_indices().data(),
+          range_fallback_->get_elements().data(),
+          structure.get_nnz(),
+          static_cast<int64_t>(n_rerun),
+          call.n_overflow,
+          call.n_band};
+}
+
+}  // namespace cuvs::bench

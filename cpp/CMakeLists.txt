@@ -1573,6 +1573,9 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
     src/neighbors/ivf_rabitq/bitplane/bitplane_build.cu
     src/neighbors/ivf_rabitq/bitplane/bitplane_index.cu
+    src/neighbors/ivf_rabitq/bitplane/bitplane_scan.cu
+    src/neighbors/ivf_rabitq/bitplane/bitplane_search_float.cu
+    src/neighbors/ivf_rabitq/bitplane/bitplane_search_half.cu
     src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
     src/neighbors/ivf_sq_index.cpp
     src/neighbors/ivf_sq/ivf_sq_build_extend_float_uint8_t_int64_t.cu
