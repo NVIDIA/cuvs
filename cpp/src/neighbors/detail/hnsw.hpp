@@ -291,7 +291,10 @@ struct index_impl : index<T> {
   [[nodiscard]] bool can_copy_file() const noexcept { return file_is_current_; }
   void mark_modified() noexcept { file_is_current_ = false; }
 
-  [[nodiscard]] int backing_fd() const noexcept { return hnsw_fd_ ? hnsw_fd_->get() : -1; }
+  auto file_descriptor() const -> const std::optional<cuvs::util::file_descriptor>&
+  {
+    return hnsw_fd_;
+  }
 
   /**
   @brief Get file path for disk-backed index
@@ -2564,45 +2567,101 @@ void write_hnsw_fd(cuvs::util::file_descriptor fd, hnswlib::HierarchicalNSW<Dist
 }
 
 template <typename DistT>
+void reserve_hnsw_checkpoint(int fd,
+                             off_t previous_size,
+                             const char* filename,
+                             hnswlib::HierarchicalNSW<DistT>& graph)
+{
+  // Count the serializer's writes without copying the graph or duplicating its layout.
+  // Reserve the entire image before changing checkpoint data, including hard-link aliases.
+  struct size_buffer : std::streambuf {
+    std::streamsize xsputn(const char*, std::streamsize size) override
+    {
+      bytes += size;
+      return size;
+    }
+    off_t bytes = 0;
+  } count;
+  std::ostream measure(&count);
+  measure.exceptions(std::ios::failbit | std::ios::badbit);
+  graph.saveIndex(measure);
+  const int error = ::posix_fallocate(fd, 0, count.bytes);
+  if (error != 0) {
+    // An emulated allocation may have extended the file before running out of space.
+    struct stat current{};
+    if (::fstat(fd, &current) == 0 && current.st_size > previous_size) {
+      (void)::ftruncate(fd, previous_size);
+    }
+    RAFT_FAIL("Cannot reserve space for HNSW destination %s: %s", filename, strerror(error));
+  }
+  if (previous_size > count.bytes) {
+    RAFT_EXPECTS(::ftruncate(fd, count.bytes) == 0,
+                 "Cannot truncate HNSW destination %s: %s",
+                 filename,
+                 strerror(errno));
+  }
+}
+
+template <typename DistT>
 void save_extended_index(const std::string& filename,
-                         int backing_fd,
+                         const cuvs::util::file_descriptor& backing,
                          hnswlib::HierarchicalNSW<DistT>& graph)
 {
   using cuvs::util::file_descriptor;
+  auto same_file = [](const struct stat& a, const struct stat& b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  };
+
   // Open without truncating or blocking on a FIFO. Validate and write the same inode.
   file_descriptor dest(::open(filename.c_str(), O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
   if (dest.is_valid()) {
     struct stat source{}, target{};
-    RAFT_EXPECTS(::fstat(backing_fd, &source) == 0 && ::fstat(dest.get(), &target) == 0,
+    RAFT_EXPECTS(::fstat(backing.get(), &source) == 0 && ::fstat(dest.get(), &target) == 0,
                  "Cannot stat HNSW files: %s",
                  strerror(errno));
     RAFT_EXPECTS(
       S_ISREG(target.st_mode), "HNSW destination must be a regular file: %s", filename.c_str());
-    RAFT_EXPECTS(source.st_dev != target.st_dev || source.st_ino != target.st_ino,
-                 "Cannot overwrite the HNSW backing file: %s",
-                 filename.c_str());
-    RAFT_EXPECTS(::ftruncate(dest.get(), 0) == 0,
-                 "Cannot truncate HNSW destination %s: %s",
-                 filename.c_str(),
-                 strerror(errno));
+    // Protect both the open backing inode and any successor installed at its recorded path.
+    RAFT_EXPECTS(
+      !same_file(source, target), "Cannot overwrite the HNSW backing file: %s", filename.c_str());
+    const auto path = backing.get_path();
+    if (::stat(path.c_str(), &source) == 0) {
+      RAFT_EXPECTS(!same_file(source, target),
+                   "Cannot overwrite the current HNSW backing file: %s",
+                   filename.c_str());
+    } else {
+      RAFT_EXPECTS(
+        errno == ENOENT, "Cannot stat HNSW backing path %s: %s", path.c_str(), strerror(errno));
+    }
+
+    reserve_hnsw_checkpoint(dest.get(), target.st_size, filename.c_str(), graph);
     write_hnsw_fd(std::move(dest), graph);
     return;
   }
   RAFT_EXPECTS(
     errno == ENOENT, "Cannot open HNSW destination %s: %s", filename.c_str(), strerror(errno));
 
+  // Pin the parent through staging, publication and any fallback cleanup.
+  const std::filesystem::path path(filename);
+  const auto name   = path.filename();
+  const auto parent = path.has_parent_path() ? path.parent_path() : ".";
+#ifdef O_PATH
+  constexpr int access = O_PATH;  // Creating a file does not require directory read permission.
+#else
+  constexpr int access = O_RDONLY;
+#endif
+  file_descriptor dir(parent.string(), access | O_DIRECTORY | O_CLOEXEC);
+
 #ifdef O_TMPFILE
   // An unnamed file has no staging name to substitute and needs no filename suffix.
-  auto parent = std::filesystem::path(filename).parent_path();
-  if (parent.empty()) { parent = "."; }
-  file_descriptor staged(::open(parent.c_str(), O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
+  file_descriptor staged(::openat(dir.get(), ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
   if (staged.is_valid()) {
     file_descriptor writer(::fcntl(staged.get(), F_DUPFD_CLOEXEC, 0));
     RAFT_EXPECTS(writer.is_valid(), "Cannot duplicate HNSW output descriptor: %s", strerror(errno));
     write_hnsw_fd(std::move(writer), graph);
     // Use procfs to link the open inode without requiring CAP_DAC_READ_SEARCH.
     auto source = "/proc/self/fd/" + std::to_string(staged.get());
-    if (::linkat(AT_FDCWD, source.c_str(), AT_FDCWD, filename.c_str(), AT_SYMLINK_FOLLOW) == 0) {
+    if (::linkat(AT_FDCWD, source.c_str(), dir.get(), name.c_str(), AT_SYMLINK_FOLLOW) == 0) {
       return;
     }
     // Only fall back when linking the anonymous file is unavailable.
@@ -2618,7 +2677,26 @@ void save_extended_index(const std::string& filename,
 
   // Filesystems without anonymous files or hard links still support private, exclusive
   // creation. Never follow or overwrite a name that appeared during the save.
-  write_hnsw_fd(file_descriptor(filename, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600), graph);
+  file_descriptor created(
+    ::openat(dir.get(), name.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+  RAFT_EXPECTS(
+    created.is_valid(), "Cannot create HNSW destination %s: %s", filename.c_str(), strerror(errno));
+  struct stat output{};
+  RAFT_EXPECTS(::fstat(created.get(), &output) == 0,
+               "Cannot stat HNSW destination %s: %s",
+               filename.c_str(),
+               strerror(errno));
+  try {
+    write_hnsw_fd(std::move(created), graph);
+  } catch (...) {
+    // Only clean up if the name still identifies the file we created.
+    struct stat current{};
+    if (::fstatat(dir.get(), name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        same_file(output, current)) {
+      (void)::unlinkat(dir.get(), name.c_str(), 0);
+    }
+    throw;
+  }
 }
 
 template <typename T>
@@ -2651,8 +2729,8 @@ void serialize(raft::resources const& res, const std::string& filename, const in
 
   auto* hnswlib_index = reinterpret_cast<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>*>(
     const_cast<void*>(idx.get_index()));
-  if (idx_impl && idx_impl->backing_fd() >= 0) {
-    save_extended_index(filename, idx_impl->backing_fd(), *hnswlib_index);
+  if (idx_impl && idx_impl->file_descriptor().has_value()) {
+    save_extended_index(filename, *idx_impl->file_descriptor(), *hnswlib_index);
   } else {
     hnswlib_index->saveIndex(filename);
   }

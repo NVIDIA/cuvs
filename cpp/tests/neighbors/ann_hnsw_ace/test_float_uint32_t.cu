@@ -79,6 +79,15 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
   EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
 
+  // A replacement at the recorded path and the original inode are both protected.
+  const auto successor = workspace.path() / "successor.bin";
+  std::filesystem::copy_file(original, successor);
+  std::filesystem::rename(successor, original);
+  ASSERT_FALSE(std::filesystem::equivalent(original, hard_link));
+  EXPECT_THROW(hnsw::serialize(res, original, *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, symlink.string(), *index), raft::logic_error);
+  EXPECT_THROW(hnsw::serialize(res, hard_link.string(), *index), raft::logic_error);
+
   // Saving a fresh index must not require room for a suffix on the requested filename.
   const auto name_max = ::pathconf(workspace.path().c_str(), _PC_NAME_MAX);
   ASSERT_GT(name_max, 0);
