@@ -577,6 +577,10 @@ distances, neighbors = ivf_flat.search(
 </Tab>
 </Tabs>
 
+## Range search
+
+`ivf_flat::range_search` returns every vector within each query's radius instead of the `k` nearest, with exact distances, from the probed lists: every list by default, or the lists within a per-query probe margin. See [Range search](/user-guide/api-guides/indexing-guide/range-search).
+
 ## Configuration parameters
 
 ### Build parameters

@@ -37,6 +37,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
         - executable_path: str - Path to C++ benchmark executable
         - data_prefix: str - Prefix for dataset paths (default: "")
         - warmup_time: float - Warmup time in seconds (default: 1.0)
+        - timeout_per_index: float - Seconds a run of the executable may
+          take for each index of the run (default: 3600; 0: no limit)
 
     Examples
     --------
@@ -61,11 +63,24 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
         self.dataset_name = config.get("dataset", "")
         # Tuple: (build_name, search_name) e.g., ("cuvs_ivf_flat,test", "cuvs_ivf_flat,test,k10,bs1000")
         self.output_filename = config.get("output_filename", ("", ""))
+        self.timeout_per_index = config.get("timeout_per_index")
+        if self.timeout_per_index is None:
+            self.timeout_per_index = 3600
+        if self.timeout_per_index < 0:
+            raise ValueError("timeout_per_index must be >= 0 (0: no limit)")
 
         if not self.executable_path.exists():
             raise FileNotFoundError(
                 f"C++ benchmark executable not found: {self.executable_path}"
             )
+
+    def _timeout(self, n_indexes: int) -> Optional[float]:
+        """Seconds a run of the executable over n_indexes indexes may take
+        (None: no limit).
+        """
+        if self.timeout_per_index == 0:
+            return None
+        return self.timeout_per_index * n_indexes
 
     def build(
         self,
@@ -236,7 +251,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 cmd,
                 check=True,
                 # Scale timeout with number of indexes
-                timeout=3600 * len(indexes),
+                timeout=self._timeout(len(indexes)),
             )
             elapsed_time = time.perf_counter() - start_time
 
@@ -458,7 +473,6 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             "--search",
             f"--data_prefix={self.data_prefix}",
             f"--mode={mode}",
-            f"--benchmark_min_warmup_time={self.warmup_time}",
             f"--override_kv=k:{k}",
             f"--override_kv=n_queries:{batch_size}",
             "--benchmark_out_format=json",
@@ -466,10 +480,21 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             f"--benchmark_out={temp_output_json}",
         ]
 
+        open_loop = self.config.get("open_loop")
+        if not open_loop:
+            # Google Benchmark's warm-up; an open-loop experiment runs once
+            # (the mode has its own --warmup).
+            cmd.insert(4, f"--benchmark_min_warmup_time={self.warmup_time}")
         if force:
             cmd.append("--force")
         if search_threads:
             cmd.append(f"--threads={search_threads}")
+        if open_loop:
+            # Open-loop serving (range search): Poisson arrivals at this rate.
+            cmd.append(f"--arrival_rate={open_loop['arrival_rate']}")
+            for key in ("duration", "warmup", "seed"):
+                if open_loop.get(key) is not None:
+                    cmd.append(f"--{key}={open_loop[key]}")
         if self.config.get("range_radius"):
             # Per-batch latencies of the range search (serving-simulation
             # inputs), next to the search results.
@@ -478,6 +503,13 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             )
             latency_log.unlink(missing_ok=True)
             cmd.append(f"--latency_log={latency_log}")
+            if self.config.get("range_query_log"):
+                # Per-query quality, rewritten by every run.
+                query_log = (
+                    output_dir / f"{self.output_filename[1]}.queries.jsonl"
+                )
+                query_log.unlink(missing_ok=True)
+                cmd.append(f"--range_query_log={query_log}")
 
         cmd.append(temp_config_path)
 
@@ -516,7 +548,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 cmd,
                 check=True,
                 # Scale timeout with number of indexes
-                timeout=3600 * len(indexes),
+                timeout=self._timeout(len(indexes)),
             )
             elapsed_time = time.perf_counter() - start_time
 

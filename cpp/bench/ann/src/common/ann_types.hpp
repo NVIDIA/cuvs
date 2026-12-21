@@ -118,6 +118,10 @@ struct range_search_output {
    * did not fit (`incomplete`). */
   int64_t n_rerun_overflow   = 0;
   int64_t n_rerun_incomplete = 0;
+  /** With a result cap (`max_k`): the queries truncated at the cap, and of those the queries whose
+   * total count is a lower bound (the bit-plane index without `exact_totals`). */
+  int64_t n_truncated         = 0;
+  int64_t n_total_lower_bound = 0;
 };
 
 /**
@@ -262,6 +266,18 @@ class algo : public algo_base {
   {
     return {};
   }
+  /**
+   * The files the range search reads while it searches, with the current search parameters (the
+   * page-cache protocol, `cache: cold | warm`, acts on them); empty if it reads none.
+   */
+  [[nodiscard]] virtual auto search_files() const -> std::vector<std::string> { return {}; }
+  /**
+   * Whether the search reads every file of `search_files()` with O_DIRECT, around the page cache,
+   * as it takes effect (not only as configured: without O_DIRECT support the reads fall back to the
+   * page cache): `cache: cold` then evicts them once before the timed loop instead of before every
+   * call.
+   */
+  [[nodiscard]] virtual auto search_files_direct() const -> bool { return false; }
 
   /**
    * Range search: for every query, every indexed row within its radius (`distance >= radius` for

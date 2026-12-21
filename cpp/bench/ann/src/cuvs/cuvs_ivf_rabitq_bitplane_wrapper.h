@@ -78,6 +78,19 @@ inline auto register_rows_read_only(const void* rows, size_t bytes) -> std::shar
   return std::shared_ptr<void>(p, [](void* q) { cudaHostUnregister(q); });
 }
 
+/**
+ * Whether every file is read with O_DIRECT here: the decision the library's file readers make when
+ * they open it (`cuvs::util::file_record_reader::direct_io`). Where the file system does not
+ * support O_DIRECT they read through the page cache instead.
+ */
+inline auto o_direct_takes_effect(const std::vector<std::string>& files) -> bool
+{
+  for (const auto& f : files) {
+    if (!cuvs::util::file_record_reader(f, 0, 1, 1, true, 1).direct_io()) { return false; }
+  }
+  return !files.empty();
+}
+
 /** Log the list-size skew of a bit-plane index (min, median, p99, max rows per list). */
 template <typename IndexT>
 void log_list_sizes(raft::resources const& res, const IndexT& index, const std::string& what)
@@ -202,6 +215,28 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   }
 
   [[nodiscard]] auto supports_range_search() const -> bool override { return true; }
+  /** File rows read `direct`, where O_DIRECT takes effect, bypass the page cache. */
+  [[nodiscard]] auto search_files_direct() const -> bool override
+  {
+    return attached_source_ == rows_source::file &&
+           attached_io_mode_ == cuvs::neighbors::ivf_rabitq::io_mode::direct &&
+           o_direct_takes_effect(search_files());
+  }
+  [[nodiscard]] auto range_counters() const -> std::vector<std::pair<std::string, double>> override
+  {
+    // Calibrated margins of the bit-plane index always use the gap rule.
+    if (search_param_.calibrated) { return {{"probe_rule", 0.0}}; }
+    return {};
+  }
+  /** The base file with `rows: file` read `buffered` or `direct` (`pinned` reads it at attach). */
+  [[nodiscard]] auto search_files() const -> std::vector<std::string> override
+  {
+    if (attached_source_ != rows_source::file ||
+        attached_io_mode_ == cuvs::neighbors::ivf_rabitq::io_mode::pinned) {
+      return {};
+    }
+    return {configuration::singleton().get_dataset_conf().base_file};
+  }
 
   auto range_search(const range_query_t<T>* queries,
                     int batch_size,
@@ -517,8 +552,7 @@ auto cuvs_ivf_rabitq_bitplane<T, IdxT>::range_search(const range_query_t<T>* que
                                                      int64_t capacity) const -> range_search_output
 {
   auto stream = raft::resource::get_cuda_stream(handle_);
-  auto q = raft::make_device_matrix_view<const float, int64_t>(queries, batch_size, index_->dim());
-  auto r = raft::make_device_vector_view<const float, int64_t>(radii, batch_size);
+  auto r      = raft::make_device_vector_view<const float, int64_t>(radii, batch_size);
   if (!range_state_) { range_state_ = std::make_shared<range_call_state<float>>(); }
   const float* m_ptr = nullptr;
   int64_t n_m        = 0;
@@ -535,9 +569,12 @@ auto cuvs_ivf_rabitq_bitplane<T, IdxT>::range_search(const range_query_t<T>* que
     });
     n_m   = batch_size;
   }
-  auto params = search_param_.params;
-  auto& res   = const_cast<raft::resources&>(static_cast<const raft::resources&>(handle_));
-  auto call   = range_state_->call(
+  auto params         = search_param_.params;
+  range_state_->max_k = params.max_k;
+  // With a result cap and without exact totals, a truncated query's count is a lower bound.
+  const bool lower_bound_totals = params.max_k > 0 && !params.exact_totals;
+  auto& res = const_cast<raft::resources&>(static_cast<const raft::resources&>(handle_));
+  auto call = range_state_->call(
     res,
     search_param_.cuda_graph,
     queries,
@@ -569,30 +606,59 @@ auto cuvs_ivf_rabitq_bitplane<T, IdxT>::range_search(const range_query_t<T>* que
     });
   const int64_t n       = call.n_neighbors;
   const int64_t n_rerun = call.n_incomplete;
-  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0}; }
-  std::optional<raft::device_vector_view<const float, int64_t>> margins = std::nullopt;
-  if (m_ptr != nullptr) {
-    margins = raft::make_device_vector_view<const float, int64_t>(m_ptr, n_m);
+  if (n_rerun == 0) {
+    return {row_offsets,
+            indices,
+            distances,
+            n,
+            0,
+            0,
+            0,
+            call.n_truncated,
+            lower_bound_totals ? call.n_truncated : 0};
   }
-
-  // Some rows did not fit: the owning form searches those again and merges the answer.
-  if (!range_fallback_) {
-    range_fallback_ =
-      std::make_shared<csr_type>(raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
-        handle_, int64_t{batch_size}, static_cast<int64_t>(index_->size())));
-  }
-  params.capacity_hint = std::max(n, capacity);
-  cuvs::neighbors::ivf_rabitq::range_search(
-    handle_, params, *index_, q, r, margins, *range_fallback_);
-  auto structure = range_fallback_->structure_view();
-  raft::resource::sync_stream(handle_);
-  return {structure.get_indptr().data(),
-          structure.get_indices().data(),
-          range_fallback_->get_elements().data(),
-          structure.get_nnz(),
+  // Some queries did not complete: search only those again (owning form, on the sub-batch) and
+  // merge their rows with the others.
+  auto merged = range_state_->search_incomplete(
+    res,
+    batch_size,
+    index_->dim(),
+    queries,
+    radii,
+    m_ptr,
+    n_m,
+    row_offsets,
+    indices,
+    distances,
+    [&](const float* qs, const float* rs, const float* ms, int64_t n_sub) {
+      std::optional<raft::device_vector_view<const float, int64_t>> sub_margins = std::nullopt;
+      if (ms != nullptr) {
+        sub_margins = raft::make_device_vector_view<const float, int64_t>(ms, n_m == 1 ? 1 : n_sub);
+      }
+      range_fallback_ =
+        std::make_shared<csr_type>(raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(
+          handle_, n_sub, static_cast<int64_t>(index_->size())));
+      auto q_sub = raft::make_device_matrix_view<const float, int64_t>(qs, n_sub, index_->dim());
+      auto r_sub = raft::make_device_vector_view<const float, int64_t>(rs, n_sub);
+      cuvs::neighbors::ivf_rabitq::range_search(
+        handle_, params, *index_, q_sub, r_sub, sub_margins, *range_fallback_);
+      auto structure = range_fallback_->structure_view();
+      typename range_call_state<float>::csr_rows out;
+      out.row_offsets = structure.get_indptr().data();
+      out.indices     = structure.get_indices().data();
+      out.distances   = range_fallback_->get_elements().data();
+      out.n_neighbors = structure.get_nnz();
+      return out;
+    });
+  return {merged.row_offsets,
+          merged.indices,
+          merged.distances,
+          merged.n_neighbors,
           static_cast<int64_t>(n_rerun),
           call.n_overflow,
-          call.n_band};
+          call.n_band,
+          call.n_truncated + merged.n_truncated,
+          lower_bound_totals ? call.n_truncated + merged.n_truncated : 0};
 }
 
 }  // namespace cuvs::bench

@@ -249,6 +249,7 @@ class range_groundtruth {
     size_t tp         = 0;  // returned pairs within the radius
     size_t tp_hard    = 0;  // returned pairs within the tightened radius
     size_t in_relaxed = 0;  // returned pairs within the radius widened by the tie tolerance
+    size_t n_relaxed  = 0;  // ground-truth pairs within the widened radius (those stored)
   };
 
   /**
@@ -269,6 +270,7 @@ class range_groundtruth {
     for (auto e = begin; e < end; e++) {
       if (within(dist_[e], r, 0.0)) { c.n_true++; }
       if (within(dist_[e], r, -tol)) { c.n_hard++; }
+      if (within(dist_[e], r, tol)) { c.n_relaxed++; }
     }
     const auto* first = ids_.data() + begin;
     const auto* last  = ids_.data() + end;
@@ -412,6 +414,52 @@ struct range_metrics {
   [[nodiscard]] auto precision_strict() const -> double
   {
     return returned > 0 ? double(tp) / double(returned) : 1.0;
+  }
+};
+
+/**
+ * Quality of a capped answer (at most `k` pairs per query: a result cap `max_k`, or the top-k path
+ * at `topk = k`), against the full answer. A query whose stored ground truth (the pairs within the
+ * radius widened by the tie tolerance) has at most `k` pairs must return its full answer, and is
+ * scored as without a cap (tie-tolerant recall). Any other query may return any `k` of its pairs:
+ * its recall is min(returned pairs within the widened radius, d) / d, with d = min(k, pairs within
+ * the tightened radius), i.e. |returned ∩ truth| / min(k, |truth|) with the tie tolerance.
+ */
+struct capped_metrics {
+  size_t n_queries       = 0;
+  size_t found           = 0;  // the numerators, summed
+  size_t wanted          = 0;  // the denominators, summed
+  size_t queries_ge_0_99 = 0;
+  double recall_sum      = 0;
+
+  void add(const range_groundtruth::query_counts& c, size_t k)
+  {
+    size_t num = 0, den = 0;
+    if (c.n_relaxed <= k) {
+      num = c.tp_hard;
+      den = c.n_hard;
+    } else {
+      den = std::min(k, c.n_hard);
+      num = std::min(c.in_relaxed, den);
+    }
+    n_queries++;
+    found += num;
+    wanted += den;
+    const double r = den > 0 ? double(num) / double(den) : 1.0;
+    recall_sum += r;
+    if (r >= 0.99 - 1e-12) { queries_ge_0_99++; }
+  }
+  [[nodiscard]] auto recall() const -> double
+  {
+    return wanted > 0 ? double(found) / double(wanted) : 1.0;
+  }
+  [[nodiscard]] auto recall_mean() const -> double
+  {
+    return n_queries > 0 ? recall_sum / double(n_queries) : 1.0;
+  }
+  [[nodiscard]] auto share_ge_0_99() const -> double
+  {
+    return n_queries > 0 ? double(queries_ge_0_99) / double(n_queries) : 1.0;
   }
 };
 

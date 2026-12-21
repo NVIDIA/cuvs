@@ -49,6 +49,8 @@ class cuvs_ivf_flat : public algo<T>, public algo_gpu {
     bool calibrated = false;
     /** Range search: replay each batch size's call from a CUDA graph (captured on first use). */
     bool cuda_graph = false;
+    /** Range search: at most `max_k` pairs per query (0: no cap; see "Result cap"). */
+    int64_t max_k = 0;
   };
 
   using build_param = cuvs::neighbors::ivf_flat::index_params;
@@ -138,7 +140,8 @@ class cuvs_ivf_flat : public algo<T>, public algo_gpu {
   mutable std::shared_ptr<csr_type> range_fallback_;
   // Per-list spreads of a cap-rule calibration, on the device.
   mutable std::shared_ptr<rmm::device_uvector<float>> list_spreads_;
-  bool range_graph_ = false;
+  bool range_graph_    = false;
+  int64_t range_max_k_ = 0;  // result cap of the range searches (0: none)
   mutable std::shared_ptr<range_call_state<range_query_t<T>>> range_state_;
 };
 
@@ -212,6 +215,8 @@ void cuvs_ivf_flat<T, IdxT>::set_search_param(const search_param_base& param,
   probe_margin_.reset();
   use_range_calibration_ = sp.calibrated;
   range_graph_           = sp.cuda_graph;
+  if (sp.max_k < 0) { throw std::runtime_error("max_k must not be negative (0: no cap)"); }
+  range_max_k_ = sp.max_k;
   if (sp.calibrated && sp.probe_margin.has_value()) {
     throw std::runtime_error("give either probe_margin or calibrated, not both");
   }
@@ -371,6 +376,8 @@ auto cuvs_ivf_flat<T, IdxT>::range_search(const range_query_t<T>* queries,
     n_m   = batch_size;
   }
   cuvs::neighbors::ivf_flat::range_search_params params;
+  params.max_k        = range_max_k_;
+  range_state_->max_k = range_max_k_;
   if (use_range_calibration_ && list_spreads_ &&
       range_calibration_->rule == cuvs::neighbors::range_probe_rule::cap) {
     params.probe_list_spreads = raft::make_device_vector_view<const float, int64_t>(
@@ -410,7 +417,7 @@ auto cuvs_ivf_flat<T, IdxT>::range_search(const range_query_t<T>* queries,
     });
   const int64_t n       = call.n_neighbors;
   const int64_t n_rerun = call.n_incomplete;
-  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0}; }
+  if (n_rerun == 0) { return {row_offsets, indices, distances, n, 0, 0, 0, call.n_truncated, 0}; }
   // Some queries did not complete: search only those again (owning form, on the sub-batch) and
   // merge their rows with the others.
   auto merged = range_state_->search_incomplete(
@@ -451,6 +458,8 @@ auto cuvs_ivf_flat<T, IdxT>::range_search(const range_query_t<T>* queries,
           merged.n_neighbors,
           static_cast<int64_t>(n_rerun),
           call.n_overflow,
-          call.n_band};
+          call.n_band,
+          call.n_truncated + merged.n_truncated,
+          0};  // IVF-Flat totals are exact
 }
 }  // namespace cuvs::bench

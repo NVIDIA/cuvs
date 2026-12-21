@@ -6,9 +6,10 @@ name: cuvs_ivf_rabitq_bitplane
 # `bits_per_dim`; level 0 is the scanned level: 1, 2 or 4 bits). `device_levels`
 # keeps the leading levels in GPU memory (0: all) and the rest in pinned host
 # memory; `id_map: host` keeps the position -> id map in pinned host memory;
-# `level0_factors: float16` halves the level-0 factors. With `calibrate: true`
-# the probe margins are calibrated at build time from the dataset's tuning
-# queries and its radii.
+# `level0_factors: float16` halves the level-0 factors. `kmeans_type` trains
+# the lists with the balanced k-means (`balanced`, the default) or Lloyd's
+# (`lloyd`). With `calibrate: true` the probe margins are calibrated at build
+# time from the dataset's tuning queries and its radii.
 #
 # Search: `calibrated: true` probes by those margins; without margins, the
 # certified rule probes every list whose bound can reach the radius. `exact:
@@ -18,17 +19,29 @@ name: cuvs_ivf_rabitq_bitplane
 # loads it into pinned memory, `buffered` reads it through the page cache, the
 # default, and `direct` with O_DIRECT) or `mapped` (the bench's read-only file
 # mapping registered with CUDA, no copy; needs a GPU and driver with
-# cudaDevAttrHostRegisterReadOnlySupported, else use `host`). `cuda_graph: true`
+# cudaDevAttrHostRegisterReadOnlySupported, else use `host`). A search that
+# reads the file (`buffered`, `direct`) states its page-cache protocol, `cache:
+# cold` (the file's pages evicted before every timed call) or `cache: warm`
+# (every timed query searched once first); it is ignored for the other rows,
+# so give one value where a group also has them. `cuda_graph: true`
 # replays each batch
 # size's call from a CUDA graph (not with `rows: file`). `kernel` (auto, dp4a,
 # mma) and `scan_group_size` select the level-0 scan; every choice returns the
-# same answer.
+# same answer. A non-zero group size belongs to its kernel (1, 2, 4, 8: dp4a;
+# 16, 32, 64: mma) and 0 (chosen per list with `auto`, from the batch size
+# with an explicit kernel) is valid with every
+# kernel; the search constraint keeps the valid pairs, so `range` sweeps `auto`
+# and `mma` with the size chosen, 16 or 32 queries per group (mma is faster at
+# large radii).
+constraints:
+  search: cuvs_bench.config.algos.constraints.cuvs_ivf_rabitq_bitplane_search
 groups:
   # Everything in GPU memory.
   range:
     build:
       nlist: [16384]
-      bits_per_dim: [4, 6]
+      bits_per_dim: [2, 4, 6]
+      kmeans_type: [balanced, lloyd]
       niter: [20]
       calibrate: [true]
       calib_coverage: [0.995]
@@ -38,14 +51,20 @@ groups:
       exact: [false, true]
       failure_probability: [1.0e-5]
       cuda_graph: [false, true]
+      kernel: [auto, mma]
+      scan_group_size: [0, 16, 32]
   # Level 0 in GPU memory, refine levels in pinned host memory, rows read from
-  # the base file in place (an index larger than GPU memory).
+  # the base file in place (an index larger than GPU memory). Lloyd lists (the
+  # reference configuration for wiki_all 88M) and balanced lists. Rows read
+  # through the page cache (`buffered`) and with O_DIRECT (`direct`, the same
+  # cold and warm), cold and warm.
   range_file:
     build:
       nlist: [16384]
       bits_per_dim: [6]
       level_bits: ["2,2,2"]
       device_levels: [1]
+      kmeans_type: [lloyd, balanced]
       niter: [20]
       calibrate: [true]
       calib_coverage: [0.995]
@@ -55,6 +74,8 @@ groups:
       exact: [false]
       failure_probability: [1.0e-5]
       rows: ["file"]
+      io_mode: ["buffered", "direct"]
+      cache: ["cold", "warm"]
   # One 32 GB GPU at a billion rows: a 1-bit level 0 with fp16 factors in GPU
   # memory; the refine levels, their factors and the id map in pinned host
   # memory; rows from the file (or pinned host memory where it fits).
@@ -76,6 +97,7 @@ groups:
       failure_probability: [1.0e-5]
       max_batch: [128]
       rows: ["file", "host"]
+      cache: ["cold"]
   # The level-0 scan kernels against each other (a 1-bit and a 2-bit level 0).
   range_scan_kernels:
     build:
@@ -91,3 +113,61 @@ groups:
       exact: [false]
       failure_probability: [1.0e-5]
       kernel: ["dp4a", "mma"]
+  # One index per GPU over row ranges (`shards`: the number of GPUs used), each
+  # calibrated at alpha / shards; each query's answer is the concatenation of
+  # the shards' answers. A benchmark option, not a library feature.
+  range_shards:
+    build:
+      shards: [4]
+      nlist: [65536]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      max_batch: [128]
+      rows: ["file", "host"]
+      cache: ["cold"]
+  # Result cap (`max_k`): the in-GPU index with Lloyd lists, without a cap (0) and capped at 1,
+  # 10 and 100 times the tuning queries' median answer size at the run's radius (`median_x<N>`,
+  # resolved at run time), with and without exact totals.
+  range_cap:
+    build:
+      nlist: [16384]
+      bits_per_dim: [2]
+      kmeans_type: [lloyd]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      max_k: [0, median_x1, median_x10, median_x100]
+      exact_totals: [false, true]
+  # The same caps with the rows read from the base file (`range_file`'s Lloyd index): the cap saves
+  # file reads unless the totals are exact.
+  range_file_cap:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      kmeans_type: [lloyd]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      rows: ["file"]
+      cache: ["cold"]
+      max_k: [0, median_x1, median_x10, median_x100]
+      exact_totals: [false, true]

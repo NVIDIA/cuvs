@@ -89,3 +89,17 @@ groups:
       search_width: [4]
       topk: [256, 1024]
       refine: [false, true]
+  # The top-k path at topk = 1, 10 and 100 times the tuning queries' median answer size
+  # (`median_x<N>`, resolved at run time): a baseline of the range searches' result cap. No
+  # `itopk` is given: the range mode sets it to `topk` when `topk` is above CAGRA's default (64),
+  # so that no cap is dropped by the itopk >= topk constraint. The graph is built with IVF-PQ,
+  # which also fits 768-dimension 10M-row sets on a 32 GB GPU.
+  range_topk_cap:
+    build:
+      graph_degree: [64]
+      intermediate_graph_degree: [128]
+      graph_build_algo: ["IVF_PQ"]
+    search:
+      search_width: [4]
+      topk: [median_x1, median_x10, median_x100]
+      refine: [false, true]

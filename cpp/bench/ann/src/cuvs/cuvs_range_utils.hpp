@@ -52,9 +52,10 @@ inline int64_t range_live_graphs = 0;
 /** Result of one caller-owned range search call. */
 struct range_call_result {
   int64_t n_neighbors  = 0;
-  int64_t n_incomplete = 0;  // queries whose status is not `complete`
+  int64_t n_incomplete = 0;  // queries to search again: `overflow` or `incomplete`
   int64_t n_overflow   = 0;  // of which `overflow` (the output did not fit)
   int64_t n_band       = 0;  // of which `incomplete` (an internal buffer did not fit)
+  int64_t n_truncated  = 0;  // queries `truncated` at the result cap (written, not searched again)
 };
 
 /**
@@ -66,7 +67,9 @@ class range_call_state {
  public:
   using status_t = cuvs::neighbors::range_status;
 
-  range_call_state()                                           = default;
+  range_call_state() = default;
+  /** The result cap of the searches (`max_k`, 0: none), for the rows searched again. */
+  int64_t max_k                                                = 0;
   range_call_state(const range_call_state&)                    = delete;
   auto operator=(const range_call_state&) -> range_call_state& = delete;
   ~range_call_state()
@@ -182,11 +185,18 @@ class range_call_state {
     std::memcpy(&out.n_neighbors, h_nst_, sizeof(int64_t));
     const auto* h_status = reinterpret_cast<const status_t*>(h_nst_ + sizeof(int64_t));
     for (int64_t i = 0; i < batch; i++) {
-      if (h_status[i] != status_t::complete) { out.n_incomplete++; }
       if (h_status[i] == status_t::overflow) { out.n_overflow++; }
       if (h_status[i] == status_t::incomplete) { out.n_band++; }
+      if (h_status[i] == status_t::truncated) { out.n_truncated++; }
     }
+    out.n_incomplete = out.n_overflow + out.n_band;
     return out;
+  }
+
+  /** The per-query statuses of the last `call` (host memory, valid until the next call). */
+  [[nodiscard]] auto last_status() const -> const status_t*
+  {
+    return reinterpret_cast<const status_t*>(h_nst_ + sizeof(int64_t));
   }
 
   /** A CSR answer on the device. */
@@ -195,6 +205,7 @@ class range_call_state {
     const int64_t* indices     = nullptr;
     const float* distances     = nullptr;
     int64_t n_neighbors        = 0;
+    int64_t n_truncated        = 0;  // rows searched again that hold `max_k` pairs
   };
 
   /**
@@ -217,10 +228,12 @@ class range_call_state {
                          Owning&& owning) -> csr_rows
   {
     auto stream          = raft::resource::get_cuda_stream(res).get();
-    const auto* h_status = reinterpret_cast<const status_t*>(h_nst_ + sizeof(int64_t));
+    const auto* h_status = last_status();
     std::vector<int64_t> redo;
     for (int64_t i = 0; i < batch; i++) {
-      if (h_status[i] != status_t::complete) { redo.push_back(i); }
+      if (h_status[i] == status_t::overflow || h_status[i] == status_t::incomplete) {
+        redo.push_back(i);
+      }
     }
     const auto n_redo = static_cast<int64_t>(redo.size());
     // Gather the queries, radii and margins of those queries (runs of consecutive rows).
@@ -258,10 +271,12 @@ class range_call_state {
                                   cudaMemcpyDeviceToHost,
                                   stream));
     RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+    int64_t n_capped = 0;  // rows searched again at the cap (their statuses are not returned)
     for (int64_t i = 0, k = 0; i < batch; i++) {
       int64_t len = 0;
       if (k < n_redo && redo[k] == i) {
         len = h_sub[k + 1] - h_sub[k];
+        if (max_k > 0 && len >= max_k) { n_capped++; }
         k++;
       } else {
         len = h_off[i + 1] - h_off[i];
@@ -301,7 +316,7 @@ class range_call_state {
       }
     }
     RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
-    return {m_off_->data(), m_idx_->data(), m_dist_->data(), total};
+    return {m_off_->data(), m_idx_->data(), m_dist_->data(), total, n_capped};
   }
 
  private:

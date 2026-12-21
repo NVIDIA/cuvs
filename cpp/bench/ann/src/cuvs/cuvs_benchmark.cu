@@ -125,12 +125,24 @@ auto create_algo(const std::string& algo_name,
     if (algo_name == "cuvs_ivf_rabitq_bitplane") {
       typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>::build_param param;
       parse_build_param<T, int64_t>(conf, param);
-      auto bp =
-        std::make_unique<cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>>(metric, dim, param);
-      if (auto calibration = parse_range_calibration_params(conf)) {
-        bp->set_range_calibration_params(*calibration);
+      const int shards = conf.value("shards", 1);
+      if (shards < 1) { throw std::runtime_error("shards: at least 1 (1: a single index)"); }
+      if (shards > 1) {
+        // One index per GPU over row ranges (see cuvs_ivf_rabitq_bitplane_shards.h).
+        auto bp = std::make_unique<cuvs::bench::cuvs_ivf_rabitq_bitplane_shards<T, int64_t>>(
+          metric, dim, param, shards);
+        if (auto calibration = parse_range_calibration_params(conf)) {
+          bp->set_range_calibration_params(*calibration);
+        }
+        a = std::move(bp);
+      } else {
+        auto bp =
+          std::make_unique<cuvs::bench::cuvs_ivf_rabitq_bitplane<T, int64_t>>(metric, dim, param);
+        if (auto calibration = parse_range_calibration_params(conf)) {
+          bp->set_range_calibration_params(*calibration);
+        }
+        a = std::move(bp);
       }
-      a = std::move(bp);
     }
   }
 #endif

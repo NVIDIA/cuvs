@@ -352,6 +352,11 @@ def convert_json_to_csv_search(dataset, dataset_path):
             )
             algo_name = clean_algo_name(algo_name)
             df["name"] = df["name"].str.split("/").str[0]
+            if "Recall" not in df.columns:
+                # Open-loop serving results have no quality counters: only
+                # the raw table is written.
+                df.to_csv(file.replace(".json", ",raw.csv"), index=False)
+                continue
             write = pd.DataFrame(
                 {
                     "algo_name": [algo_name] * len(df),

@@ -175,6 +175,8 @@ navigation:
                 path: "./pages/neighbors/multi_gpu.md"
               - page: "NN-Descent"
                 path: "./pages/neighbors/nn_descent.md"
+              - page: "Range Search"
+                path: "./pages/neighbors/range_search.md"
               - page: "ScaNN"
                 path: "./pages/neighbors/scann.md"
               - page: "Vamana"
@@ -221,6 +223,11 @@ navigation:
                 path: "./pages/cuvs_bench/synthesize_dataset.md"
               - page: "Backends"
                 path: "./pages/cuvs_bench/pluggable_backend.md"
+              - page: "Range Search"
+                path: "./pages/cuvs_bench/range_search.md"
+              - page: "Reproducing the Range Search Benchmarks"
+                hidden: true
+                path: "./pages/cuvs_bench/range_reproduce.md"
               - page: "cuVS Bench Parameter Tuning Guide"
                 hidden: true
                 path: "./pages/cuvs_bench/param_tuning.md"

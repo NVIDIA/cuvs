@@ -29,9 +29,12 @@ extern template class cuvs::bench::cuvs_ivf_pq<int8_t, int64_t>;
 #include "cuvs_ivf_rabitq_wrapper.h"
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+#include "cuvs_ivf_rabitq_bitplane_shards.h"
 #include "cuvs_ivf_rabitq_bitplane_wrapper.h"
 extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane<float, int64_t>;
 extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane<half, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane_shards<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane_shards<half, int64_t>;
 #endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
 extern template class cuvs::bench::cuvs_ivf_rabitq<float, int64_t>;
@@ -127,6 +130,7 @@ void parse_search_param(const nlohmann::json& conf,
   if (conf.contains("probe_margin")) { param.probe_margin = conf.at("probe_margin").get<float>(); }
   if (conf.contains("calibrated")) { param.calibrated = conf.at("calibrated"); }
   param.cuda_graph = conf.value("cuda_graph", false);
+  param.max_k      = conf.value("max_k", int64_t{0});
 }
 #endif
 
@@ -716,7 +720,12 @@ void parse_search_param(
                               "probe_margin",
                               "calibrated",
                               "cuda_graph",
-                              "timed_queries"},
+                              "max_k",
+                              "exact_totals",
+                              "max_k_median_multiple",
+                              "tune_median_answer",
+                              "timed_queries",
+                              "cache"},
                              "search");
   auto& p = param.params;
   if (conf.contains("failure_probability")) {
@@ -726,6 +735,11 @@ void parse_search_param(
   if (conf.contains("band_capacity")) { p.band_capacity = conf.at("band_capacity"); }
   if (conf.contains("max_batch")) { p.max_batch = conf.at("max_batch"); }
   if (conf.contains("scan_group_size")) { p.scan_group_size = conf.at("scan_group_size"); }
+  if (conf.contains("max_k")) {
+    p.max_k = conf.at("max_k");
+    if (p.max_k < 0) { throw std::runtime_error("max_k must not be negative (0: no cap)"); }
+  }
+  if (conf.contains("exact_totals")) { p.exact_totals = conf.at("exact_totals"); }
   if (conf.contains("rows")) {
     using rs            = typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::rows_source;
     const std::string r = conf.at("rows");

@@ -56,3 +56,26 @@ groups:
       nprobe: [64, 256, 1024]
       topk: [1024, 16384, 262144]
       refine: [false, true]
+  # Result cap (`max_k`) of the calibrated range search: without a cap (0) and capped at 1, 10 and
+  # 100 times the tuning queries' median answer size (`median_x<N>`, resolved at run time).
+  range_cap:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      max_k: [0, median_x1, median_x10, median_x100]
+  # The top-k path at topk = the same caps: the stock baseline of `range_cap`.
+  range_topk_cap:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+    search:
+      nprobe: [256, 1024]
+      topk: [median_x1, median_x10, median_x100]
+      refine: [true]

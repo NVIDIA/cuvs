@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from ..backends._utils import expand_param_grid, get_index_filename
+from .cap_grid import resolve_cap_grid
 
 
 @dataclass
@@ -129,6 +130,48 @@ class DatasetConfig:
     range: Optional[Dict[str, Any]] = None
 
 
+def range_result_key(range_radius, open_loop=None):
+    """
+    The radius field of a range result's file name.
+
+    ``<radius>`` for the latency and throughput modes, and
+    ``<radius>-open<rate>x<servers>`` for an open-loop run, so that its
+    results are kept apart.
+    """
+    if range_radius and open_loop:
+        return (
+            f"{range_radius}-open{open_loop['arrival_rate']:g}"
+            f"x{open_loop.get('servers', 1)}"
+        )
+    return range_radius
+
+
+# CAGRA's default internal top-k (``cagra::search_params::itopk_size``).
+_CAGRA_DEFAULT_ITOPK = 64
+
+
+def range_topk_itopk(algo_name, search_combos):
+    """
+    CAGRA in the range mode's top-k path: without an explicit ``itopk``, the
+    internal top-k is raised to ``topk`` when ``topk`` exceeds CAGRA's default
+    (64), so that the search can return the ``topk`` candidates. It is applied
+    to range runs only; the top-k runs keep CAGRA's own behaviour.
+    """
+    if algo_name != "cuvs_cagra":
+        return search_combos
+    out = []
+    for combo in search_combos:
+        topk = combo.get("topk")
+        if (
+            "itopk" not in combo
+            and isinstance(topk, int)
+            and topk > _CAGRA_DEFAULT_ITOPK
+        ):
+            combo = dict(combo, itopk=topk)
+        out.append(combo)
+    return out
+
+
 def _resolve_range(range_conf, resolve):
     """Copy of a dataset ``range`` block with its file paths resolved."""
     if not range_conf:
@@ -201,10 +244,32 @@ class ConfigLoader(ABC):
             ds_conf, dataset, dataset_path, **kwargs
         )
 
+        range_radius = kwargs.get("range_radius")
+        range_conf = None
+        if range_radius and ds_conf.get("range"):
+
+            def _resolve(rel):
+                if rel and dataset_path and not os.path.isabs(rel):
+                    return os.path.join(dataset_path, rel)
+                return rel
+
+            range_conf = _resolve_range(ds_conf["range"], _resolve)
         expanded_groups = []
         for algo_name, group_name, group_conf, group_meta in algo_groups:
             build_combos = expand_param_grid(group_conf.get("build", {}))
             search_combos = expand_param_grid(group_conf.get("search", {}))
+            # Result caps given as multiples of the median answer size.
+            search_combos, _ = resolve_cap_grid(
+                search_combos,
+                range_conf,
+                range_radius,
+                ds_conf.get("distance") == "inner_product",
+                record_dir=os.path.join(
+                    dataset_path or "", dataset, "result", "search"
+                ),
+            )
+            if range_radius:
+                search_combos = range_topk_itopk(algo_name, search_combos)
             expanded_groups.append(
                 (
                     algo_name,
@@ -465,6 +530,7 @@ class CppGBenchConfigLoader(ConfigLoader):
         executable_dir = kwargs.get("executable_dir")
         search_device = kwargs.get("search_device")
         range_radius = kwargs.get("range_radius")
+        name_key = range_result_key(range_radius, kwargs.get("open_loop"))
 
         config_path = self.config_path
 
@@ -521,7 +587,7 @@ class CppGBenchConfigLoader(ConfigLoader):
                             batch_size,
                             executable_dir,
                             executable_algo=run_algo,
-                            range_radius=range_radius,
+                            range_radius=name_key,
                         )
                     )
                 except FileNotFoundError:
@@ -654,6 +720,9 @@ class CppGBenchConfigLoader(ConfigLoader):
                     "output_filename": file_name,
                     "algo": index_configs[0].algo if index_configs else "",
                     "range_radius": kwargs.get("range_radius"),
+                    "open_loop": kwargs.get("open_loop"),
+                    "range_query_log": kwargs.get("range_query_log", False),
+                    "timeout_per_index": kwargs.get("timeout_per_index"),
                 },
             )
             benchmark_configs.append(config)
@@ -780,8 +849,8 @@ class CppGBenchConfigLoader(ConfigLoader):
             Algorithm whose executable runs, if not ``algo``. The result file
             names still use ``algo``.
         range_radius : Optional[str]
-            Range-search mode: the name of the dataset radius, which replaces
-            ``k`` in the search result file name.
+            Range-search mode: the radius field of the search result file
+            name (see :func:`range_result_key`), which replaces ``k``.
 
         Returns
         -------

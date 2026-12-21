@@ -12,11 +12,16 @@
 #include "util.hpp"
 
 #include <benchmark/benchmark.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -25,8 +30,10 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -441,6 +448,20 @@ struct range_inputs_base {
 namespace detail {
 inline std::vector<std::shared_ptr<range_inputs_base>> range_inputs_registry;
 
+/** Open-loop serving mode of the range benchmarks (`--mode=open_loop`). */
+struct open_loop_conf {
+  bool enabled        = false;
+  double arrival_rate = 0;   // queries per second (Poisson)
+  double duration     = 10;  // measured seconds
+  double warmup       = 2;   // seconds at the start that are not measured
+  int servers         = 1;   // server threads (batches in flight)
+  uint64_t seed       = 7;   // seed of the arrival process
+  /** The most arrivals of one experiment (rate x (warm-up + duration)); larger runs are rejected.
+   */
+  static constexpr double kMaxArrivals = double{1 << 24};
+};
+inline open_loop_conf open_loop{};
+
 /** Per-thread scratch of the range mode's top-k path (candidates, scores, flags, counts). */
 inline std::vector<std::unique_ptr<ws_buffer>> topk_scratch_pool;
 inline std::mutex topk_scratch_mutex;
@@ -682,6 +703,117 @@ inline auto detect_distance_sign(const std::vector<int64_t>& ids,
   return 1.0f;
 }
 
+namespace detail {
+/** The read calls and storage bytes of this process so far (Linux `/proc/self/io`; 0 elsewhere). */
+struct io_counts {
+  uint64_t reads = 0;
+  uint64_t bytes = 0;
+};
+inline auto process_io() -> io_counts
+{
+  io_counts c;
+  std::ifstream f("/proc/self/io");
+  std::string key;
+  uint64_t value = 0;
+  while (f >> key >> value) {
+    if (key == "syscr:") { c.reads = value; }
+    if (key == "read_bytes:") { c.bytes = value; }
+  }
+  return c;
+}
+
+/** The per-query quality log of the range mode (`--range_query_log=<file>`; empty: none). */
+inline std::string range_query_log;  // NOLINT
+
+/**
+ * The page-cache protocol of the files a range search reads while it searches (`cache: cold |
+ * warm`). Cold evicts the files' pages from the page cache with
+ * `posix_fadvise(POSIX_FADV_DONTNEED)`: only these files' clean pages, no privileges needed and no
+ * other file touched. A search that reads files must state the protocol; for one that reads none,
+ * it does not apply.
+ */
+class page_cache {
+ public:
+  page_cache() = default;
+  page_cache(const std::vector<std::string>& files, const std::string& mode)
+  {
+    if (files.empty()) { return; }
+    if (mode != "cold" && mode != "warm") {
+      throw std::runtime_error(mode.empty()
+                                 ? "this search reads files: give `cache: cold` or `cache: warm`"
+                                 : "invalid cache: '" + mode + "' (cold or warm)");
+    }
+    cold_ = mode == "cold";
+    for (const auto& f : files) {
+      const int fd = ::open(f.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) { throw std::runtime_error("cache: cannot open '" + f + "'"); }
+      fds_.push_back(fd);
+    }
+  }
+  page_cache(const page_cache&)                    = delete;
+  auto operator=(const page_cache&) -> page_cache& = delete;
+  page_cache(page_cache&& o) noexcept : fds_(std::move(o.fds_)), cold_(o.cold_) { o.fds_.clear(); }
+  auto operator=(page_cache&& o) noexcept -> page_cache&
+  {
+    std::swap(fds_, o.fds_);
+    std::swap(cold_, o.cold_);
+    return *this;
+  }
+  ~page_cache() noexcept
+  {
+    for (int fd : fds_) {
+      ::close(fd);
+    }
+  }
+  [[nodiscard]] auto active() const -> bool { return !fds_.empty(); }
+  [[nodiscard]] auto cold() const -> bool { return active() && cold_; }
+  [[nodiscard]] auto warm() const -> bool { return active() && !cold_; }
+  /** Evicts the files' pages; returns the seconds it took. */
+  auto drop() const -> double
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int fd : fds_) {
+      if (const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); rc != 0) {
+        throw std::runtime_error(std::string("cache: cold: posix_fadvise: ") + std::strerror(rc));
+      }
+    }
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  }
+  /** The share of the files' pages in the page cache (mincore over read-only mappings). */
+  [[nodiscard]] auto resident_share() const -> double
+  {
+    const auto page   = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+    uint64_t resident = 0;
+    uint64_t total    = 0;
+    std::vector<unsigned char> in_core;
+    for (int fd : fds_) {
+      struct stat st{};
+      if (::fstat(fd, &st) != 0 || st.st_size <= 0) { continue; }
+      const auto size           = static_cast<uint64_t>(st.st_size);
+      constexpr uint64_t kChunk = uint64_t{1} << 30;  // a multiple of the page size
+      for (uint64_t off = 0; off < size; off += kChunk) {
+        const uint64_t len = std::min(kChunk, size - off);
+        void* p = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(off));
+        if (p == MAP_FAILED) { return std::numeric_limits<double>::quiet_NaN(); }
+        in_core.assign((len + page - 1) / page, 0);
+        if (::mincore(p, len, in_core.data()) == 0) {
+          for (auto v : in_core) {
+            resident += v & 1;
+          }
+        }
+        ::munmap(p, len);
+        total += in_core.size();
+      }
+    }
+    return total == 0 ? 0.0 : static_cast<double>(resident) / static_cast<double>(total);
+  }
+
+ private:
+  std::vector<int> fds_;
+  bool cold_ = true;
+};
+}  // namespace detail
+
 template <typename T>
 void bench_range_search(::benchmark::State& state,
                         const configuration::index& index,
@@ -771,6 +903,10 @@ void bench_range_search(::benchmark::State& state,
   const int64_t topk          = topk_path ? sp_json.at("topk").get<int64_t>() : 0;
   const bool refine           = topk_path && sp_json.value("refine", false);
   const bool larger_is_better = dataset->distance() == "inner_product";
+  // A result cap (`max_k`, the algorithm's own range search) or the top-k path's `topk` bounds
+  // the pairs of a query: the quality is then also measured against the capped truth.
+  const int64_t max_k = sp_json.value("max_k", int64_t{0});
+  const int64_t cap_k = max_k > 0 ? max_k : topk;
 
   const std::size_t n_queries      = sp_json["n_queries"];
   const std::size_t query_set_size = (inputs->n_queries / n_queries) * n_queries;
@@ -782,6 +918,16 @@ void bench_range_search(::benchmark::State& state,
   }
   if (!file_exists(index.file)) {
     state.SkipWithError("Index file is missing. Run the benchmark in the build mode first.");
+    return;
+  }
+  if (max_k < 0) {
+    state.SkipWithError("max_k must not be negative (0: no cap)");
+    return;
+  }
+  if (topk_path && max_k > 0) {
+    state.SkipWithError(
+      "max_k caps the algorithm's own range search; the top-k path is capped by "
+      "topk (a capped run at k = topk)");
     return;
   }
   if (topk_path) {
@@ -901,63 +1047,77 @@ void bench_range_search(::benchmark::State& state,
 
   constexpr size_t kAlign = 64;
   auto align              = [](size_t x) { return ((x + kAlign - 1) / kAlign) * kAlign; };
-  int64_t* indices_ptr    = nullptr;
-  float* distances_ptr    = nullptr;
-  int64_t* offsets_ptr    = nullptr;
-  auto acquire_output     = [&](size_t cap) {
+  const T* queries_base   = nullptr;
+  const T* dataset_rows   = nullptr;
+  float distance_sign     = 1.0f;
+  if (topk_path) {
+    queries_base = inputs->template base_type_queries<T>();
+    if (refine) { dataset_rows = dataset->base_set(MemoryType::kDevice); }
+  }
+
+  // Buffers of one caller of the range search (the benchmark thread, or one server of the
+  // open-loop mode): the CSR output and, for the top-k path, the candidates and their scores.
+  // They come from the per-thread pools of the calling thread.
+  struct range_ctx {
+    int64_t* indices     = nullptr;
+    float* distances     = nullptr;
+    int64_t* offsets     = nullptr;
+    size_t capacity      = 0;
+    int64_t* cand_ids    = nullptr;
+    float* cand_dists    = nullptr;
+    uint8_t* cand_flags  = nullptr;
+    int64_t* cand_counts = nullptr;
+  };
+  auto acquire_output = [&](range_ctx& c, size_t cap) {
     const size_t idx_bytes  = align(cap * sizeof(int64_t));
     const size_t dist_bytes = align(cap * sizeof(float));
     const size_t off_bytes  = (n_queries + 1) * sizeof(int64_t);
     auto& out_buf  = get_result_buffer_from_global_pool(idx_bytes + dist_bytes + off_bytes);
     auto* out_base = reinterpret_cast<uint8_t*>(out_buf.data(mem));
-    indices_ptr    = reinterpret_cast<int64_t*>(out_base);
-    distances_ptr  = reinterpret_cast<float*>(out_base + idx_bytes);
-    offsets_ptr    = reinterpret_cast<int64_t*>(out_base + idx_bytes + dist_bytes);
-    capacity       = cap;
+    c.indices      = reinterpret_cast<int64_t*>(out_base);
+    c.distances    = reinterpret_cast<float*>(out_base + idx_bytes);
+    c.offsets      = reinterpret_cast<int64_t*>(out_base + idx_bytes + dist_bytes);
+    c.capacity     = cap;
   };
-  acquire_output(capacity);
+  auto make_ctx = [&](size_t cap) -> range_ctx {
+    range_ctx c;
+    acquire_output(c, cap);
+    if (topk_path) {
+      const size_t nk        = n_queries * static_cast<size_t>(topk);
+      const size_t ids_bytes = align(nk * sizeof(int64_t));
+      const size_t d_bytes   = align(nk * sizeof(float));
+      const size_t f_bytes   = align(nk);
+      auto& scratch = detail::get_topk_scratch(ids_bytes + d_bytes + f_bytes + n_queries * 8);
+      auto* base    = reinterpret_cast<uint8_t*>(scratch.data(MemoryType::kDevice));
+      c.cand_ids    = reinterpret_cast<int64_t*>(base);
+      c.cand_dists  = reinterpret_cast<float*>(base + ids_bytes);
+      c.cand_flags  = base + ids_bytes + d_bytes;
+      c.cand_counts = reinterpret_cast<int64_t*>(base + ids_bytes + d_bytes + f_bytes);
+    }
+    return c;
+  };
+  range_ctx ctx = make_ctx(capacity);
 
-  // Scratch of the top-k path: candidates and their distances / scores, flags, counts.
-  int64_t* cand_ids     = nullptr;
-  float* cand_dists     = nullptr;
-  uint8_t* cand_flags   = nullptr;
-  int64_t* cand_counts  = nullptr;
-  const T* queries_base = nullptr;
-  const T* dataset_rows = nullptr;
-  float distance_sign   = 1.0f;
-  if (topk_path) {
-    const size_t nk        = n_queries * static_cast<size_t>(topk);
-    const size_t ids_bytes = align(nk * sizeof(int64_t));
-    const size_t d_bytes   = align(nk * sizeof(float));
-    const size_t f_bytes   = align(nk);
-    auto& scratch = detail::get_topk_scratch(ids_bytes + d_bytes + f_bytes + n_queries * 8);
-    auto* base    = reinterpret_cast<uint8_t*>(scratch.data(MemoryType::kDevice));
-    cand_ids      = reinterpret_cast<int64_t*>(base);
-    cand_dists    = reinterpret_cast<float*>(base + ids_bytes);
-    cand_flags    = base + ids_bytes + d_bytes;
-    cand_counts   = reinterpret_cast<int64_t*>(base + ids_bytes + d_bytes + f_bytes);
-    queries_base  = inputs->template base_type_queries<T>();
-    if (refine) { dataset_rows = dataset->base_set(MemoryType::kDevice); }
-  }
-
-  // One batch: the algorithm's range search, or top-k + optional refine + cut.
-  auto run_batch = [&](const algo<T>& alg, size_t offset, bool timed) -> range_search_output {
+  // One call: `m` (at most n_queries) queries from `offset`, through the algorithm's range search
+  // or top-k + optional refine + cut.
+  auto run_batch = [&](const algo<T>& alg, range_ctx& c, size_t offset, size_t m, bool timed)
+    -> range_search_output {
     if (!topk_path) {
       return alg.range_search(queries + offset * dim,
-                              n_queries,
+                              static_cast<int>(m),
                               radii + offset,
-                              offsets_ptr,
-                              indices_ptr,
-                              distances_ptr,
-                              static_cast<int64_t>(capacity));
+                              c.offsets,
+                              c.indices,
+                              c.distances,
+                              static_cast<int64_t>(c.capacity));
     }
-    alg.search(queries_base + offset * dim, n_queries, topk, cand_ids, cand_dists);
+    alg.search(queries_base + offset * dim, static_cast<int>(m), topk, c.cand_ids, c.cand_dists);
     topk_cut_args<T> args;
-    args.n_queries        = n_queries;
+    args.n_queries        = static_cast<int64_t>(m);
     args.k                = topk;
     args.dim              = dim;
-    args.neighbors        = cand_ids;
-    args.distances        = cand_dists;
+    args.neighbors        = c.cand_ids;
+    args.distances        = c.cand_dists;
     args.radii            = radii + offset;
     args.larger_is_better = larger_is_better;
     args.distance_sign    = distance_sign;
@@ -966,31 +1126,31 @@ void bench_range_search(::benchmark::State& state,
     args.dataset          = dataset_rows;
     args.n_rows           = static_cast<int64_t>(dataset->base_set_size());
     if constexpr (std::is_same_v<QT, float>) { args.queries = queries + offset * dim; }
-    args.scores      = cand_dists;
-    args.flags       = cand_flags;
-    args.counts      = cand_counts;
-    args.row_offsets = offsets_ptr;
-    args.capacity    = static_cast<int64_t>(capacity);
+    args.scores      = c.cand_dists;
+    args.flags       = c.cand_flags;
+    args.counts      = c.cand_counts;
+    args.row_offsets = c.offsets;
+    args.capacity    = static_cast<int64_t>(c.capacity);
     args.stream      = dynamic_cast<const algo_gpu&>(alg).get_sync_stream();
     auto total       = topk_range_ops_instance<T>.count(args);
     int64_t reruns   = 0;
     if (total > args.capacity) {
       // Grow the output (rare: only false positives exceed the ground-truth based capacity).
-      std::vector<int64_t> h_offsets(n_queries + 1);
-      detail::copy_to_host(h_offsets.data(), offsets_ptr, h_offsets.size() * sizeof(int64_t));
-      acquire_output(static_cast<size_t>(total + total / 8));
-      detail::copy_to_device(offsets_ptr, h_offsets.data(), h_offsets.size() * sizeof(int64_t));
-      args.row_offsets = offsets_ptr;
-      args.capacity    = static_cast<int64_t>(capacity);
+      std::vector<int64_t> h_offsets(m + 1);
+      detail::copy_to_host(h_offsets.data(), c.offsets, h_offsets.size() * sizeof(int64_t));
+      acquire_output(c, static_cast<size_t>(total + total / 8));
+      detail::copy_to_device(c.offsets, h_offsets.data(), h_offsets.size() * sizeof(int64_t));
+      args.row_offsets = c.offsets;
+      args.capacity    = static_cast<int64_t>(c.capacity);
       reruns           = timed ? 1 : 0;
     }
-    args.indices       = indices_ptr;
-    args.out_distances = distances_ptr;
+    args.indices       = c.indices;
+    args.out_distances = c.distances;
     topk_range_ops_instance<T>.compact(args);
     range_search_output out;
-    out.row_offsets     = offsets_ptr;
-    out.indices         = indices_ptr;
-    out.distances       = distances_ptr;
+    out.row_offsets     = c.offsets;
+    out.indices         = c.indices;
+    out.distances       = c.distances;
     out.n_neighbors     = total;
     out.n_rerun_queries = reruns;
     return out;
@@ -1016,12 +1176,12 @@ void bench_range_search(::benchmark::State& state,
       // The direction of the algorithm's distances, from one untimed search of the first batch.
       try {
         const size_t nk = n_queries * static_cast<size_t>(topk);
-        a->search(queries_base, n_queries, topk, cand_ids, cand_dists);
+        a->search(queries_base, n_queries, topk, ctx.cand_ids, ctx.cand_dists);
         detail::sync_stream(dynamic_cast<const algo_gpu&>(*a).get_sync_stream());
         std::vector<int64_t> h_ids(nk);
         std::vector<float> h_dists(nk);
-        detail::copy_to_host(h_ids.data(), cand_ids, nk * sizeof(int64_t));
-        detail::copy_to_host(h_dists.data(), cand_dists, nk * sizeof(float));
+        detail::copy_to_host(h_ids.data(), ctx.cand_ids, nk * sizeof(int64_t));
+        detail::copy_to_host(h_dists.data(), ctx.cand_dists, nk * sizeof(float));
         distance_sign = detect_distance_sign(h_ids,
                                              h_dists,
                                              n_queries,
@@ -1033,6 +1193,284 @@ void bench_range_search(::benchmark::State& state,
         return;
       }
     }
+    // The page-cache protocol of the files the search reads (`rows: file` or `levels: file`, read
+    // `buffered` or `direct`). `cache: cold` evicts them before every timed call and every call of
+    // the quality pass (outside the timing; files read with O_DIRECT once, before the timed loop),
+    // and once before an open-loop experiment; `cache: warm` searches every timed query once before
+    // the timed loop. `page_cache_share_start`: the share of the files' pages in the page cache
+    // when the timing starts.
+    detail::page_cache cache;
+    double dropped_s   = 0;  // eviction time inside the timed loop, taken out of its latency
+    bool drop_per_call = false;
+    try {
+      cache = detail::page_cache(a->search_files(), sp_json.value("cache", std::string{}));
+      // Cold evicts the files read through the page cache before every timed call. With several
+      // search threads, one thread's eviction would drop pages another is reading mid-call, so it
+      // needs one thread. Files read with O_DIRECT bypass the page cache: they are evicted once,
+      // here (before every thread starts timing), with any number of threads.
+      const bool direct = cache.active() && a->search_files_direct();
+      drop_per_call     = cache.cold() && !direct;
+      if (drop_per_call && state.threads() > 1) {
+        throw std::runtime_error(
+          "cache: cold evicts the files before every call, which would drop pages another search "
+          "thread is reading: use one search thread, cache: warm or io_mode: direct (on a file "
+          "system with O_DIRECT)");
+      }
+      if (drop_per_call && no_lap_sync) {
+        throw std::runtime_error("cache: cold needs the per-batch sync (no --no-lap-sync)");
+      }
+      if (cache.warm()) {
+        for (size_t b = 0; b < timed_set_size; b += n_queries) {
+          (void)run_batch(*a, ctx, b, n_queries, false);
+        }
+      }
+      if (cache.cold()) { (void)cache.drop(); }
+      if (cache.active() && state.thread_index() == 0) {
+        state.counters.insert({{"page_cache_share_start", cache.resident_share()}});
+        state.counters.insert({{"files_o_direct", direct ? 1.0 : 0.0}});
+      }
+    } catch (const std::exception& e) {
+      state.SkipWithError("Page cache: " + std::string(e.what()));
+      return;
+    }
+    if (detail::open_loop.enabled) {
+      // Open-loop serving: Poisson arrivals of single queries (in query order, wrapping around),
+      // served by `servers` threads that each take every query waiting, up to n_queries, as one
+      // batch (a contiguous slice of the queries). Latency: from arrival to the end of its batch.
+      const auto& ol      = detail::open_loop;
+      const int n_servers = std::max(ol.servers, 1);
+      const auto nq_all   = static_cast<int64_t>(inputs->n_queries);
+      const auto bmax     = static_cast<int64_t>(n_queries);
+      // Output capacity of any slice of up to bmax consecutive queries.
+      std::vector<size_t> prefix(nq_all + 1, 0);
+      for (int64_t q = 0; q < nq_all; q++) {
+        prefix[q + 1] = prefix[q] + gt.n_stored(q);
+      }
+      size_t win_cap = 0;
+      for (int64_t q = 0; q < nq_all; q++) {
+        win_cap = std::max(win_cap, prefix[std::min(q + bmax, nq_all)] - prefix[q]);
+      }
+      win_cap += win_cap / 8 + 1024;
+      if (topk_path) { win_cap = std::min(win_cap, n_queries * static_cast<size_t>(topk)); }
+      using clk        = std::chrono::steady_clock;
+      const auto total = static_cast<int64_t>(ol.arrival_rate * (ol.warmup + ol.duration));
+      // Arrival times are the scheduled times (not the generator's wake-up times), so that a late
+      // generator does not hide queueing delay (coordinated omission); its lag is reported.
+      std::vector<clk::time_point> arrive(total), done(total, clk::time_point::min());
+      std::vector<int64_t> batch_of(total, 0);
+      std::vector<float> lag(total, 0.0f);
+      std::mutex mu;
+      std::condition_variable cv;
+      int64_t arrived = 0, head = 0, max_backlog = 0, unserved = 0;
+      int64_t backlog_meas = -1, backlog_end = 0;  // waiting queries when the window opens / ends
+      bool finished       = false;
+      auto drain_deadline = clk::time_point::max();
+      std::atomic<int> ready{0};
+      std::atomic<bool> failed{false};
+      std::string fail_msg;
+      std::vector<std::thread> servers;
+      for (int w = 0; w < n_servers; w++) {
+        servers.emplace_back([&, w] {
+          // Each server has its own algorithm copy (resources, stream) and buffers.
+          cuvs::bench::benchmark_thread_id = w;
+          cuvs::bench::benchmark_n_threads = n_servers;
+          std::unique_ptr<algo<T>> alg;
+          range_ctx c;
+          try {
+            dynamic_cast<algo<T>*>(current_algo.get())->copy().swap(alg);
+            c = make_ctx(win_cap);
+            // Warm-up: at the largest and smallest batch, and at every batch size when the calls
+            // are replayed from CUDA graphs (one graph per batch size, captured on first use), so
+            // that no capture falls in the measured window.
+            run_batch(*alg, c, 0, n_queries, false);
+            run_batch(*alg, c, 0, 1, false);
+            if (sp_json.value("cuda_graph", false)) {
+              for (size_t b = 2; b < n_queries; b++) {
+                run_batch(*alg, c, 0, b, false);
+              }
+            }
+          } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(mu);
+            failed   = true;
+            fail_msg = e.what();
+          }
+          ready++;
+          for (;;) {
+            int64_t i0 = 0, m = 0;
+            {
+              std::unique_lock<std::mutex> lk(mu);
+              cv.wait(lk, [&] { return head < arrived || finished; });
+              if (head >= arrived && finished) { break; }
+              if (finished && clk::now() >= drain_deadline) {
+                // Past the drain deadline: the queries still waiting are not served.
+                unserved += arrived - head;
+                head = arrived;
+                break;
+              }
+              i0 = head;
+              m  = std::min(arrived - head, bmax);
+              m  = std::min(m, nq_all - i0 % nq_all);  // a slice does not wrap around
+              head += m;
+            }
+            if (!failed) {
+              try {
+                run_batch(*alg, c, static_cast<size_t>(i0 % nq_all), static_cast<size_t>(m), true);
+              } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(mu);
+                failed   = true;
+                fail_msg = e.what();
+              }
+            }
+            const auto t = clk::now();
+            for (int64_t i = i0; i < i0 + m; i++) {
+              done[i]     = t;
+              batch_of[i] = m;
+            }
+          }
+        });
+      }
+      while (ready.load() < n_servers) {
+        std::this_thread::yield();
+      }
+      if (cache.cold()) { (void)cache.drop(); }
+      std::mt19937_64 rng(ol.seed);
+      std::exponential_distribution<double> gap(ol.arrival_rate);
+      int64_t n_iter = 0;
+      const auto t0  = clk::now();
+      const auto t_meas0 =
+        t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(ol.warmup));
+      for (auto _ : state) {
+        double t_next = 0;
+        for (int64_t i = 0; i < total && !failed; i++) {
+          t_next += gap(rng);
+          const auto when =
+            t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(t_next));
+          // Sleep until shortly before the arrival, then spin.
+          constexpr auto kSpin = std::chrono::microseconds(200);
+          if (when - clk::now() > 2 * kSpin) { std::this_thread::sleep_until(when - kSpin); }
+          while (clk::now() < when) {}
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto now = clk::now();
+            arrive[i]      = when;
+            lag[i]         = std::chrono::duration<float>(now - when).count();
+            if (backlog_meas < 0 && when >= t_meas0) { backlog_meas = arrived - head; }
+            arrived     = i + 1;
+            max_backlog = std::max(max_backlog, arrived - head);
+          }
+          cv.notify_one();
+        }
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          finished    = true;
+          backlog_end = arrived - head;
+          // The servers drain the backlog for at most max(1 s, the measured duration).
+          drain_deadline =
+            clk::now() + std::chrono::duration_cast<clk::duration>(
+                           std::chrono::duration<double>(std::max(1.0, ol.duration)));
+        }
+        cv.notify_all();
+        for (auto& th : servers) {
+          th.join();
+        }
+        n_iter++;
+      }
+      cuvs::bench::benchmark_thread_id = 0;
+      cuvs::bench::benchmark_n_threads = 1;
+      if (failed) {
+        state.SkipWithError("Open-loop serving: " + fail_msg);
+        return;
+      }
+      // Statistics over the queries arriving after the warm-up.
+      const auto t_meas =
+        t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(ol.warmup));
+      std::vector<double> lat;
+      std::vector<double> lags;
+      std::map<int64_t, int64_t> batch_hist;  // batches by size, power-of-two buckets
+      clk::time_point first = clk::time_point::max(), last = clk::time_point::min();
+      int64_t unserved_meas = 0;
+      for (int64_t i = 0; i < arrived; i++) {
+        if (arrive[i] < t_meas) { continue; }
+        lags.push_back(lag[i]);
+        if (done[i] == clk::time_point::min()) {
+          unserved_meas++;
+          continue;
+        }
+        lat.push_back(std::chrono::duration<double>(done[i] - arrive[i]).count());
+        first = std::min(first, arrive[i]);
+        last  = std::max(last, done[i]);
+      }
+      for (int64_t i = 0; i < arrived;) {
+        const auto m = std::max<int64_t>(batch_of[i], 1);
+        if (arrive[i] >= t_meas && done[i] != clk::time_point::min()) {
+          int64_t bucket = 1;
+          while (bucket * 2 <= m) {
+            bucket *= 2;
+          }
+          batch_hist[bucket]++;
+        }
+        i += m;
+      }
+      const double offered = ol.arrival_rate;
+      const double span = lat.empty() ? 0.0 : std::chrono::duration<double>(last - first).count();
+      const double achieved = span > 0 ? static_cast<double>(lat.size()) / span : 0.0;
+      // Overloaded: the backlog grew over the measured window by more than the servers take in one
+      // round plus three standard deviations of the Poisson arrival count, or queries were left
+      // unserved at the drain deadline. A stable system keeps a bounded backlog; an overloaded one
+      // adds (offered - served rate) x duration.
+      const double growth = static_cast<double>(backlog_end - std::max<int64_t>(backlog_meas, 0));
+      const double tolerance = static_cast<double>(n_servers * bmax) +
+                               3.0 * std::sqrt(std::max(1.0, offered * ol.duration));
+      const bool overloaded = growth > tolerance || unserved > 0;
+      state.SetItemsProcessed(static_cast<int64_t>(lat.size()) * std::max<int64_t>(n_iter, 1));
+      state.counters.insert({{"open_loop_offered_qps", offered}});
+      state.counters.insert({{"open_loop_achieved_qps", achieved}});
+      state.counters.insert({{"open_loop_servers", static_cast<double>(n_servers)}});
+      state.counters.insert({{"open_loop_max_batch", static_cast<double>(bmax)}});
+      state.counters.insert({{"open_loop_queries", static_cast<double>(lat.size())}});
+      state.counters.insert({{"open_loop_max_backlog", static_cast<double>(max_backlog)}});
+      state.counters.insert({{"open_loop_overloaded", overloaded ? 1.0 : 0.0}});
+      state.counters.insert({{"open_loop_backlog_growth", growth}});
+      state.counters.insert({{"open_loop_unserved", static_cast<double>(unserved_meas)}});
+      if (!lags.empty()) {
+        state.counters.insert({{"open_loop_generator_lag_p99", percentile(lags, 99.0)}});
+        state.counters.insert(
+          {{"open_loop_generator_lag_max", *std::max_element(lags.begin(), lags.end())}});
+      }
+      for (const auto& [bucket, count] : batch_hist) {
+        state.counters.insert(
+          {{"open_loop_batches_" + std::to_string(bucket), static_cast<double>(count)}});
+      }
+      // The percentiles are always reported; with `open_loop_overloaded` they describe a run whose
+      // queue grew, i.e. mostly the waiting time.
+      if (!lat.empty()) {
+        double sum = 0;
+        for (auto x : lat) {
+          sum += x;
+        }
+        state.counters.insert({{"Latency", sum / static_cast<double>(lat.size())}});
+        state.counters.insert({{"Latency_p50", percentile(lat, 50.0)}});
+        state.counters.insert({{"Latency_p99", percentile(lat, 99.0)}});
+        state.counters.insert({{"Latency_p999", percentile(lat, 99.9)}});
+      }
+      if (!latency_log.empty()) {
+        static std::mutex log_mutex;
+        std::lock_guard<std::mutex> guard(log_mutex);
+        std::ofstream log(latency_log, std::ios::app);
+        nlohmann::json j;
+        j["name"]            = state.name();
+        j["radius"]          = inputs->radius_name;
+        j["mode"]            = "open_loop";
+        j["offered_qps"]     = offered;
+        j["servers"]         = n_servers;
+        j["max_batch"]       = bmax;
+        j["overloaded"]      = overloaded;
+        j["unserved"]        = unserved_meas;
+        j["query_latency_s"] = lat;
+        log << j.dump() << "\n";
+      }
+      return;
+    }
     cuda_timer gpu_timer{a};
     // Per-batch GPU time: events on the algorithm's stream around each call (the calls return a
     // complete answer, so the stop event has completed when they return).
@@ -1041,13 +1479,27 @@ void bench_range_search(::benchmark::State& state,
     {
       [[maybe_unused]] auto gpu_all = gpu_timer.lap(no_lap_sync);
       for (auto _ : state) {
+        if (drop_per_call) {
+          std::string error;
+          state.PauseTiming();
+          try {
+            dropped_s += cache.drop();
+          } catch (const std::exception& e) {
+            error = e.what();
+          }
+          state.ResumeTiming();
+          if (!error.empty()) {
+            state.SkipWithError("Page cache: " + error);
+            break;
+          }
+        }
         auto t0 = std::chrono::high_resolution_clock::now();
         {
           [[maybe_unused]] auto ntx_lap = nvtx.lap();
           [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
           try {
             events.start();
-            auto out = run_batch(*a, batch_offset, true);
+            auto out = run_batch(*a, ctx, batch_offset, n_queries, true);
             events.stop();
             n_rerun_queries += out.n_rerun_queries;
             n_rerun_overflow += out.n_rerun_overflow;
@@ -1064,8 +1516,9 @@ void bench_range_search(::benchmark::State& state,
         queries_processed += n_queries;
       }
     }
-    auto end      = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::duration<double>>(end - start).count();
+    auto end = std::chrono::high_resolution_clock::now();
+    auto duration =
+      std::chrono::duration_cast<std::chrono::duration<double>>(end - start).count() - dropped_s;
     if (state.thread_index() == 0) { state.counters.insert({{"end_to_end", duration}}); }
     state.counters.insert({"Latency", {duration, benchmark::Counter::kAvgIterations}});
     if (gpu_timer.active()) {
@@ -1121,26 +1574,51 @@ void bench_range_search(::benchmark::State& state,
   std::unique_ptr<algo<T>> a{nullptr};
   dynamic_cast<algo<T>*>(current_algo.get())->copy().swap(a);
   range_metrics metrics;
-  size_t n_truncated  = 0;
-  size_t n_returned   = 0;
-  size_t n_duplicates = 0;
+  capped_metrics capped;
+  size_t n_truncated   = 0;
+  size_t n_lower_bound = 0;  // truncated queries whose total is a lower bound
+  size_t n_returned    = 0;
+  size_t n_duplicates  = 0;
   std::vector<int64_t> row;
   std::vector<int64_t> h_offsets(n_queries + 1);
   std::vector<int64_t> h_indices;
+  // Optional per-query quality log (`--range_query_log=<file>`, one JSON line per benchmark): for
+  // every query of the quality pass, its index, its true answer size (strict and tie-tolerant), the
+  // pairs returned (with and without duplicates), the tie-tolerant true positives and its recall.
+  const bool query_log = !detail::range_query_log.empty();
+  std::vector<int64_t> q_index, q_true, q_hard, q_tp_hard, q_returned, q_unique;
   // The quality pass also times every batch once: the latency over all queries.
   std::vector<double> all_latencies;
   std::vector<double> all_answers;  // true pairs per query, averaged over each batch
   detail::batch_events all_events{dynamic_cast<const algo_gpu*>(a.get())};
+  // Rows read from a file: the process's read calls and storage bytes over the pass (one read per
+  // row; O_DIRECT reads count their whole blocks).
+  const bool file_rows = sp_json.value("rows", std::string{}) == "file";
+  const auto io_before = file_rows ? detail::process_io() : detail::io_counts{};
+  // The timed loop's page-cache protocol also holds for this pass (cold: evicted before each call).
+  detail::page_cache cache;
+  try {
+    cache = detail::page_cache(a->search_files(), sp_json.value("cache", std::string{}));
+  } catch (const std::exception& e) {
+    state.SkipWithError("Page cache: " + std::string(e.what()));
+    return;
+  }
+  const bool files_direct = cache.active() && a->search_files_direct();
   for (size_t b = 0; b < query_set_size; b += n_queries) {
     range_search_output out;
     try {
+      if (cache.cold() && (b == 0 || !files_direct)) { (void)cache.drop(); }
       auto t0 = std::chrono::high_resolution_clock::now();
       all_events.start();
-      out = run_batch(*a, b, false);
+      out = run_batch(*a, ctx, b, n_queries, false);
       all_events.stop();
       all_latencies.push_back(std::chrono::duration_cast<std::chrono::duration<double>>(
                                 std::chrono::high_resolution_clock::now() - t0)
                                 .count());
+      if (!topk_path) {
+        n_truncated += static_cast<size_t>(out.n_truncated);
+        n_lower_bound += static_cast<size_t>(out.n_total_lower_bound);
+      }
       size_t answer = 0;
       for (size_t q = b; q < b + n_queries; q++) {
         answer += gt.n_true(q);
@@ -1162,10 +1640,38 @@ void bench_range_search(::benchmark::State& state,
       const auto n_unique = std::unique(row.begin(), row.end()) - row.begin();
       n_returned += row_len;
       n_duplicates += row_len - n_unique;
-      metrics.add(gt.compare(b + i, row.data(), n_unique));
+      const auto counts = gt.compare(b + i, row.data(), n_unique);
+      metrics.add(counts);
+      if (cap_k > 0) { capped.add(counts, static_cast<size_t>(cap_k)); }
+      if (query_log) {
+        q_index.push_back(static_cast<int64_t>(b + i));
+        q_true.push_back(static_cast<int64_t>(counts.n_true));
+        q_hard.push_back(static_cast<int64_t>(counts.n_hard));
+        q_tp_hard.push_back(static_cast<int64_t>(counts.tp_hard));
+        q_returned.push_back(row_len);
+        q_unique.push_back(n_unique);
+      }
       // Every one of the top-k candidates is in range: the answer may be cut short at k.
       if (topk_path && row_len >= topk) { n_truncated++; }
     }
+  }
+  if (query_log) {
+    static std::mutex query_log_mutex;
+    std::lock_guard<std::mutex> guard(query_log_mutex);
+    std::ofstream log(detail::range_query_log, std::ios::app);
+    nlohmann::json j;
+    j["name"]       = state.name();
+    j["radius"]     = inputs->radius_name;
+    j["batch_size"] = n_queries;
+    j["n_queries"]  = q_index.size();  // the queries of the quality pass (whole batches)
+    j["query"]      = q_index;         // index in the query set
+    j["n_true"]     = q_true;          // pairs within the radius
+    j["n_hard"]     = q_hard;          // pairs within the radius tightened by the tie tolerance
+    j["tp_hard"]    = q_tp_hard;       // returned pairs within the tightened radius
+    j["returned"]   = q_returned;      // pairs returned, duplicates included
+    j["unique"]     = q_unique;        // distinct pairs returned
+    j["recall"]     = metrics.recall;  // tp_hard / n_hard (1 when n_hard is 0)
+    log << j.dump() << "\n";
   }
   const double nq = static_cast<double>(std::max<size_t>(metrics.n_queries, 1));
   state.counters.insert({{"Recall", metrics.pair_recall()}});
@@ -1196,9 +1702,25 @@ void bench_range_search(::benchmark::State& state,
   state.counters.insert(
     {{"duplicate_share",
       static_cast<double>(n_duplicates) / static_cast<double>(std::max<size_t>(n_returned, 1))}});
-  if (topk_path) {
+  if (topk_path) { state.counters.insert({{"distance_sign", static_cast<double>(distance_sign)}}); }
+  if (cap_k > 0) {
+    // Truncated: the top-k path's rows that hold topk pairs, or the queries the algorithm reports
+    // `truncated` at its cap.
     state.counters.insert({{"truncated_share", static_cast<double>(n_truncated) / nq}});
-    state.counters.insert({{"distance_sign", static_cast<double>(distance_sign)}});
+    state.counters.insert({{"capped_recall", capped.recall()}});
+    state.counters.insert({{"capped_recall_mean", capped.recall_mean()}});
+    state.counters.insert({{"capped_share_q_recall_ge_0.99", capped.share_ge_0_99()}});
+    state.counters.insert({{"capped_meets_target", capped.share_ge_0_99() >= 0.99 ? 1.0 : 0.0}});
+  }
+  if (max_k > 0) {
+    state.counters.insert({{"total_lower_bound_share", static_cast<double>(n_lower_bound) / nq}});
+  }
+  if (file_rows) {
+    const auto io = detail::process_io();
+    state.counters.insert(
+      {{"file_reads_per_query", static_cast<double>(io.reads - io_before.reads) / nq}});
+    state.counters.insert(
+      {{"file_bytes_per_query", static_cast<double>(io.bytes - io_before.bytes) / nq}});
   }
   std::vector<std::string> extra_names;
   // Latency of the quality pass by answer size (true pairs per query of the batch), so that the
@@ -1238,12 +1760,33 @@ void bench_range_search(::benchmark::State& state,
   for (const auto& name : extra_names) {
     cached.emplace_back(name, state.counters.at(name).value);
   }
-  for (const auto& name :
-       {"Recall",           "recall_mean",     "recall_p01",         "share_q_recall_ge_0.99",
-        "meets_target",     "precision",       "pair_recall_strict", "precision_strict",
-        "answer_mean",      "answer_max",      "returned_mean",      "evaluated_queries",
-        "Latency_all_mean", "Latency_all_p50", "Latency_all_p99",    "GPU_all_p50",
-        "GPU_all_p99",      "duplicate_share", "truncated_share",    "distance_sign"}) {
+  for (const auto& name : {"Recall",
+                           "recall_mean",
+                           "recall_p01",
+                           "share_q_recall_ge_0.99",
+                           "meets_target",
+                           "precision",
+                           "pair_recall_strict",
+                           "precision_strict",
+                           "answer_mean",
+                           "answer_max",
+                           "returned_mean",
+                           "evaluated_queries",
+                           "Latency_all_mean",
+                           "Latency_all_p50",
+                           "Latency_all_p99",
+                           "GPU_all_p50",
+                           "GPU_all_p99",
+                           "duplicate_share",
+                           "truncated_share",
+                           "distance_sign",
+                           "capped_recall",
+                           "capped_recall_mean",
+                           "capped_share_q_recall_ge_0.99",
+                           "capped_meets_target",
+                           "total_lower_bound_share",
+                           "file_reads_per_query",
+                           "file_bytes_per_query"}) {
     if (auto c = state.counters.find(name); c != state.counters.end()) {
       cached.emplace_back(name, c->second.value);
     }
@@ -1260,10 +1803,12 @@ inline void printf_usage()
     "          [--data_prefix=<prefix>]\n"
     "          [--index_prefix=<prefix>]\n"
     "          [--override_kv=<key:value1:value2:...:valueN>]\n"
-    "          [--mode=<latency|throughput>\n"
+    "          [--mode=<latency|throughput|open_loop>\n"
     "          [--threads=min[:max]]\n"
     "          [--no-lap-sync]\n"
+    "          [--range_query_log=<file>]\n"
     "          [--latency_log=<file>]\n"
+    "          [--arrival_rate=<qps> --duration=<s> --warmup=<s> --seed=<n>] (open_loop)\n"
     "          <conf>.json\n"
     "\n"
     "Note the non-standard benchmark parameters:\n"
@@ -1281,9 +1826,17 @@ inline void printf_usage()
     " override a build/search key one or more times multiplying the number of configurations;"
     " you can use this parameter multiple times to get the Cartesian product of benchmark"
     " configs.\n"
-    "  --mode=<latency|throughput>"
+    "  --mode=<latency|throughput|open_loop>"
     " run the benchmarks in latency (accumulate times spent in each batch) or "
     " throughput (pipeline batches and measure end-to-end) mode\n"
+    "  --mode=open_loop (range search: the configuration's search radius): Poisson arrivals of\n"
+    "    single queries at --arrival_rate queries/s (> 0) for --warmup (>= 0) + --duration (> 0)\n"
+    "    seconds (default 2 + 10, --seed=7; at most 2^24 arrivals), served by --threads servers;\n"
+    "    each takes every waiting query, up to n_queries, as one batch. Reports the achieved "
+    "rate,\n"
+    "    the latency from each query's scheduled arrival to the end of its batch, and\n"
+    "    open_loop_overloaded when the backlog grew. The experiment runs once\n"
+    "    (--benchmark_min_warmup_time is ignored).\n"
     "  --threads=min[:max] specify the number threads to use for throughput benchmark."
     " Power of 2 values between 'min' and 'max' will be used. If only 'min' is specified,"
     " then a single test is run with 'min' threads. By default min=1, max=<num hyper"
@@ -1294,6 +1847,9 @@ inline void printf_usage()
     " throughput (QPS). Note there's a sync at the end of the benchmark loop in any case.\n"
     "  --latency_log=<file> range search mode: append the per-batch latencies of every benchmark to"
     " <file> as JSON lines (inputs for serving simulations).\n"
+    "  --range_query_log=<file> range search mode: append, per benchmark, every query's index,\n"
+    "    answer sizes (n_true, n_hard), pairs returned (returned, unique), tp_hard and recall as\n"
+    "    one JSON line.\n"
     "\n"
     "Range search mode: when the configuration's search_basic_param has a \"radius\" entry, the"
     " search benchmarks run range search with that radius of the dataset's \"range\" block and "
@@ -1375,7 +1931,12 @@ void register_range_search(std::shared_ptr<const dataset<T>> dataset,
                   ->Unit(benchmark::kMillisecond)
                   ->MeasureProcessCPUTime()
                   ->UseRealTime();
-      if (metric_objective == Mode::kThroughput) { b->ThreadRange(threads[0], threads[1]); }
+      if (detail::open_loop.enabled) {
+        // One open-loop experiment per benchmark: no warm-up run, no iteration search.
+        b->Iterations(1)->MinWarmUpTime(0.0);
+      } else if (metric_objective == Mode::kThroughput) {
+        b->ThreadRange(threads[0], threads[1]);
+      }
     }
   }
 }
@@ -1508,6 +2069,10 @@ inline auto run_main(int argc, char** argv) -> int
   std::string mode            = "latency";
   std::string threads_arg_txt = "";
   std::string latency_log     = "";
+  std::string arrival_rate    = "";
+  std::string ol_duration     = "";
+  std::string ol_warmup       = "";
+  std::string ol_seed         = "";
   std::vector<int> threads    = {1, -1};  // min_thread, max_thread
   kv_series override_kv{};
 
@@ -1530,6 +2095,17 @@ inline auto run_main(int argc, char** argv) -> int
   char* conf_path = argv[--argc];
   std::ifstream conf_stream(conf_path);
 
+  // --range_query_log=<file>: the per-query quality log of the range mode.
+  for (int i = 1; i < argc; i++) {
+    if (parse_string_flag(argv[i], "--range_query_log", detail::range_query_log)) {
+      for (int j = i; j < argc - 1; j++) {
+        argv[j] = argv[j + 1];
+      }
+      argc--;
+      i--;
+    }
+  }
+
   for (int i = 1; i < argc; i++) {
     if (parse_bool_flag(argv[i], "--force", force_overwrite) ||
         parse_bool_flag(argv[i], "--build", build_mode) ||
@@ -1540,7 +2116,11 @@ inline auto run_main(int argc, char** argv) -> int
         parse_string_flag(argv[i], "--mode", mode) ||
         parse_string_flag(argv[i], "--override_kv", new_override_kv) ||
         parse_string_flag(argv[i], "--threads", threads_arg_txt) ||
-        parse_string_flag(argv[i], "--latency_log", latency_log)) {
+        parse_string_flag(argv[i], "--latency_log", latency_log) ||
+        parse_string_flag(argv[i], "--arrival_rate", arrival_rate) ||
+        parse_string_flag(argv[i], "--duration", ol_duration) ||
+        parse_string_flag(argv[i], "--warmup", ol_warmup) ||
+        parse_string_flag(argv[i], "--seed", ol_seed)) {
       if (!threads_arg_txt.empty()) {
         auto threads_arg = split(threads_arg_txt, ':');
         threads[0]       = std::stoi(threads_arg[0]);
@@ -1571,6 +2151,49 @@ inline auto run_main(int argc, char** argv) -> int
 
   Mode metric_objective = Mode::kLatency;
   if (mode == "throughput") { metric_objective = Mode::kThroughput; }
+  if (mode == "open_loop") {
+    // Range search only: one benchmark thread offers the load, --threads servers take it.
+    auto& ol   = detail::open_loop;
+    ol.enabled = true;
+    if (arrival_rate.empty()) {
+      log_error("--mode=open_loop needs --arrival_rate=<queries per second>");
+      return -1;
+    }
+    ol.arrival_rate = std::stod(arrival_rate);
+    if (!ol_duration.empty()) { ol.duration = std::stod(ol_duration); }
+    if (!ol_warmup.empty()) { ol.warmup = std::stod(ol_warmup); }
+    if (!ol_seed.empty()) { ol.seed = std::stoull(ol_seed); }
+    if (!(ol.arrival_rate > 0) || !(ol.duration > 0) || !(ol.warmup >= 0) ||
+        !std::isfinite(ol.arrival_rate * (ol.warmup + ol.duration))) {
+      log_error("--mode=open_loop needs --arrival_rate > 0, --duration > 0 and --warmup >= 0");
+      return -1;
+    }
+    if (ol.arrival_rate * (ol.warmup + ol.duration) > detail::open_loop_conf::kMaxArrivals) {
+      log_error(
+        "--mode=open_loop: at most %.0f arrivals per experiment (arrival rate x (warm-up + "
+        "duration))",
+        detail::open_loop_conf::kMaxArrivals);
+      return -1;
+    }
+    ol.servers = std::max(threads[1] > 0 ? threads[1] : threads[0], 1);
+    threads    = {1, 1};
+    // One experiment per benchmark: Google Benchmark's own warm-up would run it twice, and a
+    // per-benchmark warm-up of 0 does not override the flag, so the flag is dropped here.
+    for (int i = 1; i < argc; i++) {
+      if (std::string_view(argv[i]).rfind("--benchmark_min_warmup_time", 0) == 0) {
+        log_info("--mode=open_loop: %s ignored (the mode's own --warmup applies)", argv[i]);
+        for (int j = i; j < argc - 1; j++) {
+          argv[j] = argv[j + 1];
+        }
+        argc--;
+        i--;
+      }
+    }
+  } else if (!arrival_rate.empty() || !ol_duration.empty() || !ol_warmup.empty() ||
+             !ol_seed.empty()) {
+    log_error("--arrival_rate, --duration, --warmup and --seed apply to --mode=open_loop only");
+    return -1;
+  }
 
   int max_threads =
     (metric_objective == Mode::kThroughput) ? std::thread::hardware_concurrency() : 1;
@@ -1600,6 +2223,13 @@ inline auto run_main(int argc, char** argv) -> int
 
   auto& conf        = bench::configuration::initialize(conf_stream, data_prefix, index_prefix);
   std::string dtype = conf.get_dataset_conf().dtype;
+  if (detail::open_loop.enabled &&
+      (conf.get_indices().empty() || !conf.get_indices().front().range_radius.has_value())) {
+    log_error(
+      "--mode=open_loop is a range-search mode: the configuration needs a range radius "
+      "(search_basic_param.radius; --range-radius in cuvs_bench.run)");
+    return -1;
+  }
 
   if (dtype == "float") {
     dispatch_benchmark<float>(cmdline,

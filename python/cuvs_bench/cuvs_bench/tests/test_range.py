@@ -254,6 +254,70 @@ def test_resolve_range_paths():
     assert _resolve_range(None, str) is None
 
 
+def test_bitplane_scan_kernel_pairs():
+    """The constraint keeps each non-zero scan group size with its kernel."""
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+
+    path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "config",
+        "algos",
+        "cuvs_ivf_rabitq_bitplane.yaml",
+    )
+    with open(path) as f:
+        conf = yaml.safe_load(f)
+    assert conf["constraints"]["search"].endswith(valid.__name__)
+    search = conf["groups"]["range"]["search"]
+    pairs = {
+        (k, g)
+        for k in search["kernel"]
+        for g in search["scan_group_size"]
+        if valid({"kernel": k, "scan_group_size": g}, {}, 10, 1)
+    }
+    assert pairs == {("auto", 0), ("mma", 0), ("mma", 16), ("mma", 32)}
+    assert valid({"kernel": "mma"}, {}, 10, 1)  # the library chooses
+    assert valid({"kernel": "dp4a", "scan_group_size": 0}, {}, 10, 1)
+    assert valid({"kernel": "dp4a", "scan_group_size": 8}, {}, 10, 1)
+    assert not valid({"kernel": "dp4a", "scan_group_size": 16}, {}, 10, 1)
+    assert not valid({"kernel": "auto", "scan_group_size": 16}, {}, 10, 1)
+
+
+def test_bitplane_file_row_protocol():
+    """File-reading groups state a cache protocol; `direct` has no warm."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+
+    path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "config",
+        "algos",
+        "cuvs_ivf_rabitq_bitplane.yaml",
+    )
+    with open(path) as f:
+        groups = yaml.safe_load(f)["groups"]
+    # Every packaged group that reads the base file states its page-cache
+    # protocol; `direct` (O_DIRECT) has no warm variant.
+    for name, group in groups.items():
+        if "file" in group["search"].get("rows", []):
+            assert group["search"].get("cache"), name
+    combos = [
+        (c["io_mode"], c["cache"])
+        for c in expand_param_grid(groups["range_file"]["search"])
+        if valid(c, {}, 10, 1)
+    ]
+    assert combos == [
+        ("buffered", "cold"),
+        ("buffered", "warm"),
+        ("direct", "cold"),
+    ]
+
+
 def _range_result(tmp_path, rows):
     """Write a range-mode search result (gbench JSON) for the export."""
     import json
@@ -383,3 +447,273 @@ def test_row_range_shards_merge_to_the_same_files(tmp_path):
             radii_from_k={"k": 5},
             metric="inner_product",
         )
+
+
+def test_open_loop_cli_validation():
+    """The CLI rejects incomplete or invalid open-loop options."""
+    from click.testing import CliRunner
+
+    from cuvs_bench.run.__main__ import main
+
+    args = [
+        "--dataset",
+        "ds",
+        "--dataset-path",
+        "/nonexistent",
+        "-k",
+        "10",
+        "-bs",
+        "1",
+        "--algorithms",
+        "a",
+        "--groups",
+        "g",
+        "--search",
+        "--search-mode",
+        "open_loop",
+    ]
+    res = CliRunner().invoke(main, args + ["--range-radius", "r10"])
+    assert res.exit_code != 0 and "--arrival-rate" in res.output
+    res = CliRunner().invoke(main, args + ["--arrival-rate", "300"])
+    assert res.exit_code != 0 and "--range-radius" in res.output
+    ok = args + ["--range-radius", "r10"]
+    for bad in (
+        ["--arrival-rate", "0"],
+        ["--arrival-rate", "-5"],
+        ["--arrival-rate", "300", "--duration", "0"],
+        ["--arrival-rate", "300", "--warmup", "-1"],
+        [
+            "--arrival-rate",
+            "1e9",
+            "--duration",
+            "10",
+        ],  # more than 2^24 arrivals
+    ):
+        res = CliRunner().invoke(main, ok + bad)
+        assert res.exit_code != 0, bad
+    # The open-loop options are rejected outside the open-loop mode.
+    latency = [a if a != "open_loop" else "latency" for a in args]
+    res = CliRunner().invoke(main, latency + ["--duration", "5"])
+    assert res.exit_code != 0 and "open_loop mode only" in res.output
+
+
+def test_open_loop_result_names_and_command(tmp_path, capsys):
+    """Open-loop runs get their own result names and command flags."""
+    from cuvs_bench.backends import CppGoogleBenchmarkBackend
+    from cuvs_bench.orchestrator.config_loaders import (
+        IndexConfig,
+        range_result_key,
+    )
+
+    open_loop = {
+        "arrival_rate": 300.0,
+        "duration": 5.0,
+        "warmup": 1.0,
+        "seed": 3,
+        "servers": 2,
+    }
+    assert range_result_key("r10") == "r10"
+    assert range_result_key("r10", open_loop) == "r10-open300x2"
+    assert range_result_key(None, open_loop) is None
+
+    exe = tmp_path / "bench"
+    exe.write_text("")
+    exe.chmod(0o755)
+
+    def command(mode, extra):
+        backend = CppGoogleBenchmarkBackend(
+            {
+                "name": "b",
+                "executable_path": str(exe),
+                "data_prefix": str(tmp_path),
+                "dataset": "ds",
+                "output_filename": ("a,g", "a,g,r10,bs128"),
+                "range_radius": "r10",
+                **extra,
+            }
+        )
+        from cuvs_bench.backends.base import Dataset
+
+        dataset = Dataset(
+            name="ds",
+            training_vectors=np.empty((0, 0)),
+            query_vectors=np.empty((0, 0)),
+            base_file="ds/base.fbin",
+            query_file="ds/query.fbin",
+        )
+        index = IndexConfig(
+            name="a.x",
+            algo="a",
+            build_param={},
+            search_params=[{}],
+            file=str(tmp_path / "ds" / "index" / "a.x"),
+        )
+        backend.search(
+            dataset=dataset,
+            indexes=[index],
+            k=10,
+            batch_size=128,
+            mode=mode,
+            dry_run=True,
+        )
+        out = capsys.readouterr().out
+        return next(line for line in out.splitlines() if str(exe) in line)
+
+    cmd = command("open_loop", {"open_loop": open_loop})
+    for flag in (
+        "--mode=open_loop",
+        "--arrival_rate=300.0",
+        "--duration=5.0",
+        "--warmup=1.0",
+        "--seed=3",
+    ):
+        assert flag in cmd.split(), (flag, cmd)
+    assert "--benchmark_min_warmup_time" not in cmd  # the experiment runs once
+    cmd = command("latency", {})
+    assert any(
+        f.startswith("--benchmark_min_warmup_time=") for f in cmd.split()
+    )
+    assert "--arrival_rate" not in cmd
+    assert "--range_query_log" not in cmd
+    # The per-query quality log is a flag; a stale log is removed first.
+    stale = (
+        tmp_path / "ds" / "result" / "search" / "a,g,r10,bs128.queries.jsonl"
+    )
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("old\n")
+    cmd = command("latency", {"range_query_log": True})
+    assert f"--range_query_log={stale}" in cmd.split()
+    assert not stale.exists()
+
+
+def test_open_loop_results_export_raw_only(tmp_path):
+    """Open-loop results without quality counters export raw only."""
+    import json
+
+    from cuvs_bench.run.data_export import convert_json_to_csv_search
+
+    search = tmp_path / "ds" / "result" / "search"
+    search.mkdir(parents=True)
+    bench = {
+        "name": "cuvs_ivf_flat_range.x/process_time/real_time",
+        "real_time": 5000.0,
+        "items_per_second": 299.0,
+        "open_loop_offered_qps": 300.0,
+        "open_loop_achieved_qps": 299.0,
+        "open_loop_overloaded": 0.0,
+        "Latency": 0.001,
+        "Latency_p99": 0.002,
+    }
+    stem = "cuvs_ivf_flat,range,r10-open300x2,bs128"
+    (search / f"{stem}.json").write_text(json.dumps({"benchmarks": [bench]}))
+    convert_json_to_csv_search("ds", str(tmp_path))
+    files = sorted(p.name for p in search.iterdir())
+    assert f"{stem},raw.csv" in files
+    # No quality counters: no Pareto frontiers.
+    assert not [
+        f for f in files if f.endswith(("throughput.csv", "_share.csv"))
+    ]
+
+
+def test_cap_grid_from_the_tuning_median(tmp_path):
+    """`median_x<N>` caps resolve to k; no-op and repeated caps drop."""
+    from cuvs_bench._range_format import write_range_groundtruth
+    from cuvs_bench.config.algos.constraints import (
+        cuvs_ivf_rabitq_bitplane_search as valid,
+    )
+    from cuvs_bench.orchestrator.cap_grid import answer_sizes, resolve_cap_grid
+
+    def gt(path, sizes, inside):
+        # Every query gets `inside` pairs within the radius 1.0 (L2) and the
+        # rest at 2.0 (only within the larger tuning radius).
+        rows = [
+            np.array([1.0] * inside[q] + [2.0] * (sizes[q] - inside[q]))
+            for q in range(len(sizes))
+        ]
+        offsets = np.concatenate([[0], np.cumsum([len(r) for r in rows])])
+        ids = np.concatenate([np.arange(len(r)) for r in rows]).astype(
+            np.int64
+        )
+        write_range_groundtruth(
+            path,
+            offsets.astype(np.int64),
+            ids,
+            np.concatenate(rows).astype(np.float32),
+        )
+
+    tune, test = str(tmp_path / "tune.bin"), str(tmp_path / "test.bin")
+    gt(tune, [10, 10, 10, 10, 10], [2, 4, 4, 6, 9])  # median 4 at radius 1
+    gt(test, [30, 3], [30, 3])  # largest answer 30
+    assert answer_sizes(tune, 1.0, False).tolist() == [2, 4, 4, 6, 9]
+    assert answer_sizes(tune, 2.5, False).tolist() == [10] * 5
+    range_conf = {
+        "tune_groundtruth_file": tune,
+        "radii": [{"name": "r", "radius": 1.0, "groundtruth_file": test}],
+    }
+    combos = [
+        {"max_k": v, "exact_totals": e}
+        for v in [0, "median_x1", "median_x10", "median_x100"]
+        for e in (False, True)
+    ]
+    out, record = resolve_cap_grid(
+        combos, range_conf, "r", False, record_dir=str(tmp_path)
+    )
+    # x1 -> 4, x10 -> 40 > 30 and x100 -> 400 are dropped.
+    assert (
+        record["tune_median_answer"] == 4 and record["test_max_answer"] == 30
+    )
+    assert record["values"] == {
+        "median_x1": 4,
+        "median_x10": 40,
+        "median_x100": 400,
+    }
+    assert len(record["dropped"]) == 4
+    assert [(c["max_k"], c["exact_totals"]) for c in out] == [
+        (0, False),
+        (0, True),
+        (4, False),
+        (4, True),
+    ]
+    assert (
+        out[2]["max_k_median_multiple"] == 1
+        and out[2]["tune_median_answer"] == 4
+    )
+    # exact_totals applies to a cap only.
+    assert [valid(c, {}, 10, 1) for c in out] == [True, False, True, True]
+    assert (tmp_path / "cap_grid,r.json").exists()
+    # The top-k path's topk resolves the same way; no symbolic value: unchanged.
+    out, _ = resolve_cap_grid([{"topk": "median_x1"}], range_conf, "r", False)
+    assert out[0]["topk"] == 4
+    same, record = resolve_cap_grid([{"topk": 10}], None, None, False)
+    assert same == [{"topk": 10}] and record is None
+    # A repeated k (tiny medians round up to 1) runs once.
+    gt(tune, [10] * 3, [0, 0, 1])  # median 0 -> k = 1 for every multiple
+    out, record = resolve_cap_grid(
+        [{"max_k": "median_x1"}, {"max_k": "median_x10"}],
+        range_conf,
+        "r",
+        False,
+    )
+    assert [c["max_k"] for c in out] == [1] and len(record["dropped"]) == 1
+
+
+def test_cagra_range_topk_itopk():
+    """Range top-k raises CAGRA's itopk to topk only when it must."""
+    from cuvs_bench.config.algos.constraints import cuvs_cagra_search
+    from cuvs_bench.orchestrator.config_loaders import range_topk_itopk
+
+    combos = [{"topk": 10}, {"topk": 1000}, {"topk": 1000, "itopk": 256}]
+    out = range_topk_itopk("cuvs_cagra", combos)
+    # Raised only above the default internal top-k and only without itopk.
+    assert out == [
+        {"topk": 10},
+        {"topk": 1000, "itopk": 1000},
+        {"topk": 1000, "itopk": 256},
+    ]
+    assert [cuvs_cagra_search(c, {}, 10, 1) for c in out] == [
+        True,
+        True,
+        False,
+    ]
+    assert combos[1] == {"topk": 1000}
+    assert range_topk_itopk("cuvs_ivf_pq", combos) is combos

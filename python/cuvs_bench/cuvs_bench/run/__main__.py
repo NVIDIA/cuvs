@@ -124,12 +124,16 @@ from ..orchestrator import BenchmarkOrchestrator
 @click.option(
     "-m",
     "--search-mode",
-    type=click.Choice(["latency", "throughput"], case_sensitive=False),
+    type=click.Choice(
+        ["latency", "throughput", "open_loop"], case_sensitive=False
+    ),
     default="latency",
     show_default=True,
-    prompt='Enter the search mode ("latency" or "throughput")',
+    prompt='Enter the search mode ("latency", "throughput" or "open_loop")',
     help="Run search in 'latency' (measure individual batches) or "
-    "'throughput' (pipeline batches and measure end-to-end) mode.",
+    "'throughput' (pipeline batches and measure end-to-end) mode, or "
+    "(range search) 'open_loop': Poisson arrivals at --arrival-rate served "
+    "by --search-threads servers in batches of at most --batch-size.",
 )
 @click.option(
     "-t",
@@ -152,6 +156,14 @@ from ..orchestrator import BenchmarkOrchestrator
     "by the lower-level c++ binaries and then print the command to "
     "run execute the benchmarks but will not actually execute "
     "the command.",
+)
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0),
+    default=None,
+    help="Seconds a build or search run of a C++ benchmark executable may "
+    "take for each index of the run before it is stopped [default: 3600]; "
+    "0: no limit. Long out-of-core runs may need more.",
 )
 @click.option(
     "--data-export",
@@ -190,12 +202,45 @@ from ..orchestrator import BenchmarkOrchestrator
     "passed as backend-specific parameters.",
 )
 @click.option(
+    "--arrival-rate",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="open_loop mode: offered load in queries per second (Poisson "
+    "arrivals of single queries).",
+)
+@click.option(
+    "--duration",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="open_loop mode: measured seconds [default: 10].",
+)
+@click.option(
+    "--warmup",
+    type=click.FloatRange(min=0),
+    default=None,
+    help="open_loop mode: seconds at the start that are not measured "
+    "[default: 2].",
+)
+@click.option(
+    "--arrival-seed",
+    type=int,
+    default=None,
+    help="open_loop mode: seed of the arrival process [default: 7].",
+)
+@click.option(
     "--range-radius",
     default=None,
     help="Run range search with this named radius of the dataset's "
     "'range' block instead of top-k search. Results are written as "
     "<algo>,<group>,<radius>,bs<batch-size> files, with per-batch "
     "latencies in a .latencies.jsonl file next to them.",
+)
+@click.option(
+    "--range-query-log",
+    is_flag=True,
+    help="Range-search mode: also write every query's quality (answer "
+    "sizes, pairs returned, recall) per benchmark to a .queries.jsonl file "
+    "next to the results (rewritten by every run).",
 )
 def main(
     subset_size: Optional[int],
@@ -216,12 +261,18 @@ def main(
     search_mode: str,
     search_threads: Optional[str],
     dry_run: bool,
+    timeout: Optional[float],
     data_export: bool,
     mode: str,
     constraints: Optional[str],
     n_trials: Optional[int],
     backend_config: Optional[str],
+    arrival_rate: Optional[float],
+    duration: Optional[float],
+    warmup: Optional[float],
+    arrival_seed: Optional[int],
     range_radius: Optional[str],
+    range_query_log: bool,
 ) -> None:
     """
     Main function to run the benchmark with the provided options.
@@ -263,6 +314,9 @@ def main(
         The number of threads to use for throughput benchmark.
     dry_run : bool
         Whether to perform a dry run without actual execution.
+    timeout : Optional[float]
+        Seconds a run of a C++ benchmark executable may take for each index
+        of the run (None: 3600; 0: no limit).
     data_export : bool
         Deprecated option for converting existing C++ JSON results to CSV.
     mode : str
@@ -271,8 +325,20 @@ def main(
         Tune mode constraints as JSON string.
     n_trials : Optional[int]
         Number of Optuna trials for tune mode.
+    arrival_rate : Optional[float]
+        open_loop mode: the offered load in queries per second.
+    duration : Optional[float]
+        open_loop mode: measured seconds (default 10).
+    warmup : Optional[float]
+        open_loop mode: seconds at the start that are not measured
+        (default 2).
+    arrival_seed : Optional[int]
+        open_loop mode: seed of the arrival process (default 7).
     range_radius : Optional[str]
         Range-search mode: the named radius of the dataset to search with.
+    range_query_log : bool
+        Range-search mode: write the per-query quality log next to the
+        results.
     backend_config : Optional[str]
         Path to YAML config for non-C++ backends. If not provided,
         defaults to the C++ Google Benchmark backend. The YAML file
@@ -316,6 +382,47 @@ def main(
 
     if range_radius and backend_type != "cpp_gbench":
         raise click.UsageError("--range-radius needs the C++ backend")
+    if timeout is not None and backend_type != "cpp_gbench":
+        raise click.UsageError("--timeout needs the C++ backend")
+    if range_query_log and not range_radius:
+        raise click.UsageError("--range-query-log needs --range-radius")
+    open_loop = None
+    open_loop_options = {
+        "--arrival-rate": arrival_rate,
+        "--duration": duration,
+        "--warmup": warmup,
+        "--arrival-seed": arrival_seed,
+    }
+    if search_mode != "open_loop":
+        given = [k for k, v in open_loop_options.items() if v is not None]
+        if given:
+            raise click.UsageError(
+                f"{', '.join(given)}: open_loop mode only "
+                "(--search-mode open_loop)"
+            )
+    else:
+        if not range_radius or arrival_rate is None:
+            raise click.UsageError(
+                "--search-mode open_loop needs --range-radius and --arrival-rate"
+            )
+        duration = 10.0 if duration is None else duration
+        warmup = 2.0 if warmup is None else warmup
+        arrival_seed = 7 if arrival_seed is None else arrival_seed
+        if arrival_rate * (warmup + duration) > 2**24:
+            raise click.UsageError(
+                "open_loop: at most 2^24 arrivals per experiment "
+                "(--arrival-rate x (--warmup + --duration))"
+            )
+        servers = (
+            int(str(search_threads).split(":")[-1]) if search_threads else 1
+        )
+        open_loop = {
+            "arrival_rate": arrival_rate,
+            "duration": duration,
+            "warmup": warmup,
+            "seed": arrival_seed,
+            "servers": servers,
+        }
 
     orchestrator = BenchmarkOrchestrator(backend_type=backend_type)
     results = orchestrator.run_benchmark(
@@ -341,6 +448,9 @@ def main(
         executable_dir=executable_dir,
         search_device=search_device,
         range_radius=range_radius,
+        open_loop=open_loop,
+        range_query_log=range_query_log,
+        timeout_per_index=timeout,
         **backend_kwargs,
     )
 
