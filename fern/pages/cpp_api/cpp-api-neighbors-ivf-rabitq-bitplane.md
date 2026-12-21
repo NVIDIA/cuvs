@@ -27,6 +27,25 @@ enum class rotation_kind : uint8_t {
 | `haar` | `0` |
 | `fht_kac` | `1` |
 
+<a id="neighbors-ivf-rabitq-memory-placement"></a>
+### neighbors::ivf_rabitq::memory_placement
+
+Where an array of the index lives.
+
+```cpp
+enum class memory_placement : uint8_t {
+  device = 0,
+  host = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `device` | `0` |
+| `host` | `1` |
+
 <a id="neighbors-ivf-rabitq-factor-dtype"></a>
 ### neighbors::ivf_rabitq::factor_dtype
 
@@ -72,6 +91,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   bool fast_quantize;
   uint64_t seed;
   uint32_t device_levels;
+  memory_placement id_map;
   int64_t batch_size;
 };
 ```
@@ -90,8 +110,9 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `rotation` | [`rotation_kind`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-rotation-kind) | The random rotation applied before quantization. |
 | `fast_quantize` | `bool` | Quantize every vector with one pre-estimated scaling factor (faster build). When false, each vector's code is found by a rescale search, which gives slightly tighter codes. See `cuvs::preprocessing::quantize::rabitq::params::use_fast`. |
 | `seed` | `uint64_t` | Seed of the random rotation. The rotation is stored in the index, so searches do not depend on the GPU; a rebuild from the same data and seed can differ, though, on another GPU type (the Gaussian draw depends on the launch geometry) and in the last bits of the k-means centers (which accumulate with atomics). |
-| `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. (Levels in host memory are not supported yet: 0 or the number of levels.) |
-| `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index, `n_rows * 24` bytes of labels and permutations, and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes). |
+| `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. The other levels and their factors go to pinned host memory, which the refine levels read through unified addressing: they read only the rows of the pairs a level leaves undecided, a small share of the scanned rows. |
+| `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it only for the pairs it returns (and, with a sample filter, for the pairs level 0 does not reject), one 8-byte PCIe read each. |
+| `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in pinned host memory, and the dataset is read two times (three with fp16 level-0 factors). |
 
 ## IVF-RaBitQ range search parameters
 
@@ -166,6 +187,8 @@ An IVF-RaBitQ index with its codes stored as most-significant-first code levels.
 
 Rows are stored list by list ("positions"): the rows of list `l` occupy positions `[list_offsets()[l], list_offsets()[l + 1])`, and `indices()` maps a position to the row's index in the dataset. Code levels and factors are in position order.
 
+The index owns its arrays, in device memory and in pinned host memory (see `memory_placement`): it may outlive the resources it was built or loaded with, and be searched with others. Its device arrays are freed on the stream they were allocated on, so a stream set on those resources must outlive the index.
+
 The index does not own the rows its exact level reads: they are attached with `update_rows` (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every search, and are not serialized.
 
 ```cpp
@@ -205,7 +228,8 @@ uint32_t n_lists,
 const std::vector<uint32_t>& level_bits,
 rotation_kind rotation,
 factor_dtype level0_factors = factor_dtype::float32,
-uint32_t device_levels      = 0);
+uint32_t device_levels      = 0,
+memory_placement id_map     = memory_placement::device);
 ```
 
 **Parameters**
@@ -221,6 +245,7 @@ uint32_t device_levels      = 0);
 | `rotation` | in | [`rotation_kind`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-rotation-kind) | the random rotation |
 | `level0_factors` | in | [`factor_dtype`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-factor-dtype) | storage type of the level-0 factors<br />Default: `factor_dtype::float32`. |
 | `device_levels` | in | `uint32_t` | the number of leading levels in device memory (0: every level)<br />Default: `0`. |
+| `id_map` | in | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | placement of the position -&gt; dataset index map<br />Default: `memory_placement::device`. |
 
 **Returns**
 
@@ -378,7 +403,7 @@ Storage type of the level-0 factors.
 <a id="neighbors-ivf-rabitq-bitplane-index-device-levels"></a>
 ### neighbors::ivf_rabitq::bitplane_index::device_levels
 
-The number of leading levels kept in device memory.
+The number of leading levels kept in device memory (the others are in pinned host memory).
 
 ```cpp
 [[nodiscard]] auto device_levels() const noexcept -> uint32_t;
@@ -387,6 +412,19 @@ The number of leading levels kept in device memory.
 **Returns**
 
 `uint32_t`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-id-map-placement"></a>
+### neighbors::ivf_rabitq::bitplane_index::id_map_placement
+
+Placement of the position -&gt; dataset index map.
+
+```cpp
+[[nodiscard]] auto id_map_placement() const noexcept -> memory_placement;
+```
+
+**Returns**
+
+[`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement)
 
 <a id="neighbors-ivf-rabitq-bitplane-index-level-data"></a>
 ### neighbors::ivf_rabitq::bitplane_index::level_data
@@ -463,7 +501,7 @@ A stored value times its list's scale is the factor (empty unless `level0_factor
 <a id="neighbors-ivf-rabitq-bitplane-index-codes"></a>
 ### neighbors::ivf_rabitq::bitplane_index::codes
 
-Every level's codes, concatenated in level order.
+The codes of the levels in device memory, concatenated in level order.
 
 ```cpp
 [[nodiscard]] auto codes() const noexcept -> raft::device_vector_view<const uint8_t, int64_t>;
@@ -476,7 +514,7 @@ Every level's codes, concatenated in level order.
 <a id="neighbors-ivf-rabitq-bitplane-index-factors"></a>
 ### neighbors::ivf_rabitq::bitplane_index::factors
 
-Every fp32 factor, concatenated in level order ([n_levels or n_levels - 1, n_rows, 4]).
+The fp32 factors of the levels in device memory, concatenated in level order.
 
 ```cpp
 [[nodiscard]] auto factors() const noexcept -> raft::device_vector_view<const float, int64_t>;
@@ -574,6 +612,8 @@ Dataset index of the row at every position [n_rows].
 ```cpp
 [[nodiscard]] auto indices() noexcept -> raft::device_vector_view<IdxT, int64_t>;
 ```
+
+In device memory or (see `id_map_placement`) device-accessible pinned host memory.
 
 **Returns**
 
@@ -753,7 +793,7 @@ struct bitplane_memory_estimate {
 | Name | Type | Description |
 | --- | --- | --- |
 | `device_bytes` | `uint64_t` | Device memory of the index: levels and factors in device memory, lists, centroids, rotation. |
-| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory. |
+| `host_bytes` | `uint64_t` | Pinned host memory of the index: the levels kept in host memory (and the id map there). |
 | `row_bytes` | `uint64_t` | The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). |
 | `search` | [`std::optional<search_workspace>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-search-workspace) | The search workspace, when estimated for search parameters (the second `bitplane_memory` overload). Not included: the output pairs, 16 bytes per slot of capacity while searching and 12 more while sorting them into rows. |
 | `levels` | [`std::vector<level>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-memory-estimate-level) |  |
@@ -824,7 +864,7 @@ Example: 10^9 rows of D = 768 in 2^16 lists, `level_bits = {1, 2, 3}`, fp16 leve
 
 - level 0: 96 GB of codes + 8 GB of factors (device);
 - level 1: 192 GB + 16 GB; level 2: 288 GB + 16 GB (host);
-- ids, lists and centroids: about 8.4 GB (device);
+- lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with `id_map = memory_placement::host`);
 - fp16 rows: 1.5 TB (attached with `update_rows`).
 
 **Parameters**
@@ -1070,7 +1110,9 @@ Read a bit-plane index from a stream written by `serialize`. Attach its rows wit
 ```cpp
 void deserialize(raft::resources const& res,
 std::istream& is,
-cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
+cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
+std::optional<uint32_t> device_levels  = std::nullopt,
+std::optional<memory_placement> id_map = std::nullopt);
 ```
 
 **Parameters**
@@ -1080,6 +1122,8 @@ cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
 | `res` | in | `raft::resources const&` | raft resources |
 | `is` | in | `std::istream&` | the input stream |
 | `index` | out | [`cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
+| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory); default: as serialized<br />Default: `std::nullopt`. |
+| `id_map` | in | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | optional: placement of the id map; default: as serialized<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1092,7 +1136,9 @@ Read a bit-plane index with half-precision rows from a stream.
 ```cpp
 void deserialize(raft::resources const& res,
 std::istream& is,
-cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
+cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
+std::optional<uint32_t> device_levels  = std::nullopt,
+std::optional<memory_placement> id_map = std::nullopt);
 ```
 
 **Parameters**
@@ -1102,6 +1148,8 @@ cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
 | `res` |  | `raft::resources const&` |  |
 | `is` |  | `std::istream&` |  |
 | `index` |  | [`cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `device_levels` |  | `std::optional<uint32_t>` | Default: `std::nullopt`. |
+| `id_map` |  | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1114,7 +1162,9 @@ Read a bit-plane index from a file written by `serialize`.
 ```cpp
 void deserialize(raft::resources const& res,
 const std::string& filename,
-cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
+cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
+std::optional<uint32_t> device_levels  = std::nullopt,
+std::optional<memory_placement> id_map = std::nullopt);
 ```
 
 **Parameters**
@@ -1124,6 +1174,8 @@ cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
 | `res` | in | `raft::resources const&` | raft resources |
 | `filename` | in | `const std::string&` | the file to read |
 | `index` | out | [`cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
+| `device_levels` | in | `std::optional<uint32_t>` | optional: the number of leading levels to keep in device memory (the others in pinned host memory); default: as serialized<br />Default: `std::nullopt`. |
+| `id_map` | in | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | optional: placement of the id map; default: as serialized<br />Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1136,7 +1188,9 @@ Read a bit-plane index with half-precision rows from a file.
 ```cpp
 void deserialize(raft::resources const& res,
 const std::string& filename,
-cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
+cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
+std::optional<uint32_t> device_levels  = std::nullopt,
+std::optional<memory_placement> id_map = std::nullopt);
 ```
 
 **Parameters**
@@ -1146,6 +1200,8 @@ cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
 | `res` |  | `raft::resources const&` |  |
 | `filename` |  | `const std::string&` |  |
 | `index` |  | [`cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `device_levels` |  | `std::optional<uint32_t>` | Default: `std::nullopt`. |
+| `id_map` |  | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Default: `std::nullopt`. |
 
 **Returns**
 

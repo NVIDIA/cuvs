@@ -3,7 +3,9 @@ name: cuvs_ivf_rabitq_bitplane
 #
 # Build: the codes have `bits_per_dim` bits per padded dimension, stored most
 # significant first as code levels of `level_bits` bits each (they sum to
-# `bits_per_dim`; level 0 is the scanned level: 1, 2 or 4 bits).
+# `bits_per_dim`; level 0 is the scanned level: 1, 2 or 4 bits). `device_levels`
+# keeps the leading levels in GPU memory (0: all) and the rest in pinned host
+# memory; `id_map: host` keeps the position -> id map in pinned host memory;
 # `level0_factors: float16` halves the level-0 factors. With `calibrate: true`
 # the probe margins are calibrated at build time from the dataset's tuning
 # queries and its radii.

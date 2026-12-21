@@ -13,44 +13,116 @@
 
 #include <raft/core/memory_type.hpp>
 
+#include <rmm/mr/pinned_host_memory_resource.hpp>
+
+#include <exception>
+#include <utility>
+#include <vector>
+
 namespace cuvs::neighbors::ivf_rabitq {
 
 namespace {
-/** The code dimensionality of `dim` (checked: at most kMaxDim, before anything is allocated). */
-auto padded(uint32_t dim) -> uint32_t
-{
-  RAFT_EXPECTS(dim <= detail::bitplane::kMaxDim,
-               "ivf_rabitq bit-plane index: at most %u dimensions are supported, got %u",
-               detail::bitplane::kMaxDim,
-               dim);
-  return raft::round_up_safe<uint32_t>(dim, detail::bitplane::kChunkDim);
-}
+/** The code dimensionality of `dim` (checked, see checked_padded_dim). */
+auto padded(uint32_t dim) -> uint32_t { return detail::bitplane::checked_padded_dim(dim); }
 
-/**
- * The number of rows (checked: below 2^48, so that with at most kMaxDim dimensions of at most 8
- * bits every size product of the index, n_rows * padded_dim * bits included, stays below 2^63). The
- * supported number of rows is smaller; the build and the loader check it.
- */
-auto checked_rows(int64_t n_rows) -> int64_t
-{
-  RAFT_EXPECTS(n_rows >= 0 && n_rows < (int64_t{1} << 48),
-               "ivf_rabitq bit-plane index: invalid number of rows %ld",
-               static_cast<long>(n_rows));
-  return n_rows;
-}
+/** The number of rows (checked, see checked_n_rows). */
+auto checked_rows(int64_t n_rows) -> int64_t { return detail::bitplane::checked_n_rows(n_rows); }
+
 }  // namespace
 
 namespace {
-auto code_bytes(int64_t n_rows, uint32_t padded_dim, const std::vector<uint32_t>& level_bits)
-  -> int64_t
+/**
+ * Bytes of the codes of levels [first, last) (no overflow: the constructor checks the rows and the
+ * dimension first, so n_rows * padded_dim * 8 < 2^63).
+ */
+auto code_bytes(int64_t n_rows,
+                uint32_t padded_dim,
+                const std::vector<uint32_t>& level_bits,
+                uint32_t first,
+                uint32_t last) -> int64_t
 {
   int64_t total = 0;
-  for (auto b : level_bits) {
-    total += n_rows * padded_dim * b / 8;
+  for (uint32_t k = first; k < last; k++) {
+    total += n_rows * padded_dim * level_bits[k] / 8;
   }
   return total;
 }
+
+/** Number of fp32 factor levels among [first, last). */
+auto fp32_factor_levels(uint32_t first, uint32_t last, factor_dtype level0) -> int64_t
+{
+  int64_t n = 0;
+  for (uint32_t k = first; k < last; k++) {
+    n += (k == 0 && level0 == factor_dtype::float16) ? 0 : 1;
+  }
+  return n;
+}
+
+auto resolve_device_levels(uint32_t device_levels, size_t n_levels) -> uint32_t
+{
+  return device_levels == 0 ? static_cast<uint32_t>(n_levels) : device_levels;
+}
+
+/** The device pointer of pinned host memory (checked). */
+template <typename V>
+auto device_pointer(V* p) -> V*
+{
+  if (p == nullptr) { return nullptr; }
+  const auto info = raft::get_pointer_memory_info(p);
+  RAFT_EXPECTS(info.type != raft::memory_type::host && info.device_pointer != nullptr,
+               "ivf_rabitq bit-plane index: the pinned memory resource returned memory the "
+               "device cannot access");
+  return static_cast<V*>(info.device_pointer);
+}
 }  // namespace
+
+/**
+ * The pinned host arrays of an index (the levels kept in host memory, their factors, a host id
+ * map) and the pinned memory resource they come from, owned together. They do not come from the
+ * resources the index is built or loaded with, so the index does not depend on their lifetime (a
+ * pinned vector of those resources frees itself through their pinned memory resource).
+ */
+template <typename T, typename IdxT>
+struct bitplane_index<T, IdxT>::pinned_arrays {
+  pinned_arrays()                                        = default;
+  pinned_arrays(const pinned_arrays&)                    = delete;
+  auto operator=(const pinned_arrays&) -> pinned_arrays& = delete;
+  ~pinned_arrays()
+  {
+    for (const auto& [p, bytes] : blocks_) {
+      mr_.deallocate_sync(p, bytes);
+    }
+  }
+
+  /** `n` elements of pinned host memory (none for 0), with a clear message on failure. */
+  template <typename V>
+  auto allocate(int64_t n, const char* what) -> V*
+  {
+    if (n == 0) { return nullptr; }
+    const auto bytes = static_cast<size_t>(n) * sizeof(V);
+    void* p          = nullptr;
+    try {
+      p = mr_.allocate_sync(bytes);  // aligned to 256 bytes
+    } catch (const std::exception& e) {
+      RAFT_FAIL(
+        "ivf_rabitq bit-plane index: cannot allocate %zu bytes of pinned host memory for %s: %s. "
+        "Keep more in device memory (device_levels, id_map).",
+        bytes,
+        what,
+        e.what());
+    }
+    blocks_.emplace_back(p, bytes);
+    return static_cast<V*>(p);
+  }
+
+  uint8_t* codes = nullptr;  ///< the codes of the host levels
+  float* factors = nullptr;  ///< their fp32 factors
+  IdxT* ids      = nullptr;  ///< the id map, when it is in host memory
+
+ private:
+  rmm::mr::pinned_host_memory_resource mr_;
+  std::vector<std::pair<void*, size_t>> blocks_;
+};
 
 template <typename T, typename IdxT>
 bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res)
@@ -79,7 +151,8 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
                                         const std::vector<uint32_t>& level_bits,
                                         rotation_kind rotation,
                                         factor_dtype level0_factors,
-                                        uint32_t device_levels)
+                                        uint32_t device_levels,
+                                        memory_placement id_map)
   : metric_(metric),
     n_rows_(checked_rows(n_rows)),
     dim_(dim),
@@ -88,21 +161,18 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
     level_bits_(level_bits),
     rotation_(rotation),
     f0_dtype_(level0_factors),
-    device_levels_(device_levels == 0 ? static_cast<uint32_t>(level_bits.size()) : device_levels),
+    device_levels_(resolve_device_levels(device_levels, level_bits.size())),
+    id_map_(id_map),
     centers_(raft::make_device_matrix<float, int64_t>(res, n_lists, dim)),
     center_norms_(raft::make_device_vector<float, int64_t>(res, n_lists)),
     rotated_centers_(raft::make_device_matrix<float, int64_t>(res, n_lists, padded(dim))),
     list_offsets_(raft::make_device_vector<int64_t, int64_t>(res, int64_t{n_lists} + 1)),
     list_sizes_(raft::make_device_vector<uint32_t, int64_t>(res, n_lists)),
     max_residual_norms_(raft::make_device_vector<float, int64_t>(res, n_lists)),
-    indices_(raft::make_device_vector<IdxT, int64_t>(res, n_rows)),
-    codes_(
-      raft::make_device_vector<uint8_t, int64_t>(res, code_bytes(n_rows, padded(dim), level_bits))),
-    factors_(
-      raft::make_device_vector<float, int64_t>(res,
-                                               (static_cast<int64_t>(level_bits.size()) -
-                                                (level0_factors == factor_dtype::float16 ? 1 : 0)) *
-                                                 n_rows * 4)),
+    indices_(raft::make_device_vector<IdxT, int64_t>(
+      res, id_map == memory_placement::device ? n_rows : 0)),
+    codes_(raft::make_device_vector<uint8_t, int64_t>(res, 0)),
+    factors_(raft::make_device_vector<float, int64_t>(res, 0)),
     factors0_half_(raft::make_device_matrix<half, int64_t>(
       res, level0_factors == factor_dtype::float16 ? n_rows : 0, 4)),
     factor0_scales_(raft::make_device_matrix<float, int64_t>(
@@ -118,14 +188,51 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
   bits_per_dim_     = layout.total_bits;
   RAFT_EXPECTS(level_bits[0] == 1 || level_bits[0] == 2 || level_bits[0] == 4,
                "ivf_rabitq bit-plane index: level 0 must have 1, 2 or 4 bits");
-  RAFT_EXPECTS(device_levels_ == n_levels(),
-               "ivf_rabitq bit-plane index: levels in host memory are not supported yet "
-               "(device_levels must keep every level in device memory)");
-  int64_t offset = 0;
-  for (auto b : level_bits) {
-    level_code_offsets_.push_back(offset);
-    offset += n_rows * padded_dim_ * b / 8;
+  RAFT_EXPECTS(device_levels_ >= 1 && device_levels_ <= n_levels(),
+               "ivf_rabitq bit-plane index: device_levels must be in [1, number of levels] (or 0)");
+  RAFT_EXPECTS(id_map == memory_placement::device || id_map == memory_placement::host,
+               "ivf_rabitq bit-plane index: invalid id map placement");
+  const uint32_t nl = n_levels();
+  codes_            = raft::make_device_vector<uint8_t, int64_t>(
+    res, code_bytes(n_rows, padded_dim_, level_bits, 0, device_levels_));
+  factors_ = raft::make_device_vector<float, int64_t>(
+    res, fp32_factor_levels(0, device_levels_, f0_dtype_) * n_rows * 4);
+  if (device_levels_ < nl || id_map == memory_placement::host) {
+    pinned_ = std::make_shared<pinned_arrays>();
+    if (device_levels_ < nl) {
+      pinned_->codes = pinned_->template allocate<uint8_t>(
+        code_bytes(n_rows, padded_dim_, level_bits, device_levels_, nl), "the host code levels");
+      pinned_->factors = pinned_->template allocate<float>(
+        fp32_factor_levels(device_levels_, nl, f0_dtype_) * n_rows * 4, "their factors");
+    }
+    if (id_map == memory_placement::host) {
+      pinned_->ids = pinned_->template allocate<IdxT>(n_rows, "the id map");
+    }
   }
+  set_pointers();
+}
+
+template <typename T, typename IdxT>
+void bitplane_index<T, IdxT>::set_pointers()
+{
+  const uint32_t nl = n_levels();
+  level_ptr_.assign(nl, nullptr);
+  factor_ptr_.assign(nl, nullptr);
+  uint8_t* hc      = device_pointer(pinned_ ? pinned_->codes : nullptr);
+  float* hf        = device_pointer(pinned_ ? pinned_->factors : nullptr);
+  int64_t code_off = 0, factor_off = 0;
+  for (uint32_t k = 0; k < nl; k++) {
+    if (k == device_levels_) { code_off = factor_off = 0; }
+    const bool dev = k < device_levels_;
+    level_ptr_[k]  = (dev ? codes_.data_handle() : hc) + code_off;
+    code_off += n_rows_ * padded_dim_ * level_bits_[k] / 8;
+    if (!(k == 0 && f0_dtype_ == factor_dtype::float16)) {
+      factor_ptr_[k] = (dev ? factors_.data_handle() : hf) + factor_off;
+      factor_off += n_rows_ * 4;
+    }
+  }
+  ids_ptr_ = id_map_ == memory_placement::device ? indices_.data_handle()
+                                                 : device_pointer(pinned_ ? pinned_->ids : nullptr);
 }
 
 template <typename T, typename IdxT>
@@ -200,13 +307,13 @@ auto bitplane_index<T, IdxT>::max_residual_norms() const noexcept
 template <typename T, typename IdxT>
 auto bitplane_index<T, IdxT>::indices() noexcept -> raft::device_vector_view<IdxT, int64_t>
 {
-  return indices_.view();
+  return raft::make_device_vector_view<IdxT, int64_t>(ids_ptr_, n_rows_);
 }
 template <typename T, typename IdxT>
 auto bitplane_index<T, IdxT>::indices() const noexcept
   -> raft::device_vector_view<const IdxT, int64_t>
 {
-  return raft::make_const_mdspan(indices_.view());
+  return raft::make_device_vector_view<const IdxT, int64_t>(ids_ptr_, n_rows_);
 }
 template <typename T, typename IdxT>
 auto bitplane_index<T, IdxT>::rotation_matrix() noexcept

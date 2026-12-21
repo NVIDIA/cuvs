@@ -16,6 +16,7 @@
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
+#include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
@@ -48,6 +49,18 @@ enum class rotation_kind : uint8_t {
    * failure probabilities are then the Haar-model values, not guarantees.
    */
   fht_kac = 1,
+};
+
+/** Where an array of the index lives. */
+enum class memory_placement : uint8_t {
+  /** Device memory. */
+  device = 0,
+  /**
+   * Pinned host memory, which the index allocates and owns (not from the resources' pinned memory
+   * resource), read by the kernels through unified addressing: no device memory, one PCIe read per
+   * element accessed.
+   */
+  host = 1,
 };
 
 /** Storage type of the level-0 correction factors. */
@@ -131,17 +144,26 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   uint64_t seed = 12345ULL;
   /**
    * The number of leading code levels (and their factors) kept in device memory; 0 keeps every
-   * level there. Level 0 is always in device memory. (Levels in host memory are not supported
-   * yet: 0 or the number of levels.)
+   * level there. Level 0 is always in device memory. The other levels and their factors go to
+   * pinned host memory, which the refine levels read through unified addressing: they read only
+   * the rows of the pairs a level leaves undecided, a small share of the scanned rows.
    */
   uint32_t device_levels = 0;
   /**
+   * Placement of the position -> dataset index map (8 bytes per row). On the host, a search reads
+   * it only for the pairs it returns (and, with a sample filter, for the pairs level 0 does not
+   * reject), one 8-byte PCIe read each.
+   */
+  memory_placement id_map = memory_placement::device;
+  /**
    * The number of rows encoded per batch. The dataset is read in order, batch by batch (a host
    * dataset through two pinned staging buffers), and each batch's codes are written to their list
-   * positions. A batch needs about `batch_size * (9 * padded_dim + 64)` bytes of device memory
-   * (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of
-   * the index, `n_rows * 24` bytes of labels and permutations, and the k-means trainset
-   * (`max_train_points_per_cluster * n_lists * dim * 4` bytes).
+   * positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)`
+   * bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row
+   * scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster *
+   * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps
+   * in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in
+   * pinned host memory, and the dataset is read two times (three with fp16 level-0 factors).
    */
   int64_t batch_size = int64_t{1} << 16;
 };
@@ -281,6 +303,11 @@ static_assert(std::is_aggregate_v<range_search_params>);
  * `[list_offsets()[l], list_offsets()[l + 1])`, and `indices()` maps a position to the row's index
  * in the dataset. Code levels and factors are in position order.
  *
+ * The index owns its arrays, in device memory and in pinned host memory (see `memory_placement`):
+ * it may outlive the resources it was built or loaded with, and be searched with others. Its
+ * device arrays are freed on the stream they were allocated on, so a stream set on those resources
+ * must outlive the index.
+ *
  * The index does not own the rows its exact level reads: they are attached with `update_rows`
  * (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every
  * search, and are not serialized.
@@ -317,6 +344,7 @@ struct bitplane_index : cuvs::neighbors::index {
    * @param[in] rotation the random rotation
    * @param[in] level0_factors storage type of the level-0 factors
    * @param[in] device_levels the number of leading levels in device memory (0: every level)
+   * @param[in] id_map placement of the position -> dataset index map
    */
   bitplane_index(raft::resources const& res,
                  cuvs::distance::DistanceType metric,
@@ -326,7 +354,8 @@ struct bitplane_index : cuvs::neighbors::index {
                  const std::vector<uint32_t>& level_bits,
                  rotation_kind rotation,
                  factor_dtype level0_factors = factor_dtype::float32,
-                 uint32_t device_levels      = 0);
+                 uint32_t device_levels      = 0,
+                 memory_placement id_map     = memory_placement::device);
 
   /** Distance metric. */
   [[nodiscard]] auto metric() const noexcept -> cuvs::distance::DistanceType { return metric_; }
@@ -359,8 +388,10 @@ struct bitplane_index : cuvs::neighbors::index {
   [[nodiscard]] auto rotation() const noexcept -> rotation_kind { return rotation_; }
   /** Storage type of the level-0 factors. */
   [[nodiscard]] auto level0_factor_dtype() const noexcept -> factor_dtype { return f0_dtype_; }
-  /** The number of leading levels kept in device memory. */
+  /** The number of leading levels kept in device memory (the others are in pinned host memory). */
   [[nodiscard]] auto device_levels() const noexcept -> uint32_t { return device_levels_; }
+  /** Placement of the position -> dataset index map. */
+  [[nodiscard]] auto id_map_placement() const noexcept -> memory_placement { return id_map_; }
 
   /**
    * Device-accessible pointer to the codes of level `k` [n_rows, level_row_bytes(k)]: dimension
@@ -370,12 +401,9 @@ struct bitplane_index : cuvs::neighbors::index {
    */
   [[nodiscard]] auto level_data(uint32_t k) const noexcept -> const uint8_t*
   {
-    return codes_.data_handle() + level_code_offsets_[k];
+    return level_ptr_[k];
   }
-  [[nodiscard]] auto level_data(uint32_t k) noexcept -> uint8_t*
-  {
-    return codes_.data_handle() + level_code_offsets_[k];
-  }
+  [[nodiscard]] auto level_data(uint32_t k) noexcept -> uint8_t* { return level_ptr_[k]; }
   /**
    * Device-accessible pointer to the fp32 factors of code level `k` [n_rows, 4] (null for level 0
    * with fp16 factors). Level `k`'s code is the prefix of levels `0..k`; its factors are
@@ -384,14 +412,9 @@ struct bitplane_index : cuvs::neighbors::index {
    */
   [[nodiscard]] auto level_factor_data(uint32_t k) const noexcept -> const float*
   {
-    if (k == 0 && f0_dtype_ == factor_dtype::float16) { return nullptr; }
-    return factors_.data_handle() + (static_cast<int64_t>(k) - factor_level_shift()) * n_rows_ * 4;
+    return factor_ptr_[k];
   }
-  [[nodiscard]] auto level_factor_data(uint32_t k) noexcept -> float*
-  {
-    if (k == 0 && f0_dtype_ == factor_dtype::float16) { return nullptr; }
-    return factors_.data_handle() + (static_cast<int64_t>(k) - factor_level_shift()) * n_rows_ * 4;
-  }
+  [[nodiscard]] auto level_factor_data(uint32_t k) noexcept -> float* { return factor_ptr_[k]; }
   /** fp16 level-0 factors [n_rows, 4] (empty unless `level0_factor_dtype()` is float16). */
   [[nodiscard]] auto level0_factors_half() const noexcept
     -> raft::device_matrix_view<const half, int64_t, raft::row_major>
@@ -419,12 +442,12 @@ struct bitplane_index : cuvs::neighbors::index {
   {
     return factor0_scales_.view();
   }
-  /** Every level's codes, concatenated in level order. */
+  /** The codes of the levels in device memory, concatenated in level order. */
   [[nodiscard]] auto codes() const noexcept -> raft::device_vector_view<const uint8_t, int64_t>
   {
     return raft::make_const_mdspan(codes_.view());
   }
-  /** Every fp32 factor, concatenated in level order ([n_levels or n_levels - 1, n_rows, 4]). */
+  /** The fp32 factors of the levels in device memory, concatenated in level order. */
   [[nodiscard]] auto factors() const noexcept -> raft::device_vector_view<const float, int64_t>
   {
     return raft::make_const_mdspan(factors_.view());
@@ -456,7 +479,11 @@ struct bitplane_index : cuvs::neighbors::index {
   [[nodiscard]] auto max_residual_norms() noexcept -> raft::device_vector_view<float, int64_t>;
   [[nodiscard]] auto max_residual_norms() const noexcept
     -> raft::device_vector_view<const float, int64_t>;
-  /** Dataset index of the row at every position [n_rows]. */
+  /**
+   * Dataset index of the row at every position [n_rows].
+   *
+   * In device memory or (see `id_map_placement`) device-accessible pinned host memory.
+   */
   [[nodiscard]] auto indices() noexcept -> raft::device_vector_view<IdxT, int64_t>;
   [[nodiscard]] auto indices() const noexcept -> raft::device_vector_view<const IdxT, int64_t>;
   /** The Haar rotation matrix [padded_dim, padded_dim] (empty for `rotation_kind::fht_kac`). */
@@ -517,10 +544,10 @@ struct bitplane_index : cuvs::neighbors::index {
                    raft::host_matrix_view<const T, int64_t, raft::row_major> rows);
 
  private:
-  [[nodiscard]] auto factor_level_shift() const noexcept -> int64_t
-  {
-    return f0_dtype_ == factor_dtype::float16 ? 1 : 0;
-  }
+  /** Device-accessible base pointers of every level's codes and factors and of the id map. */
+  void set_pointers();
+  /** The pinned host arrays and the pinned memory resource they come from, owned together. */
+  struct pinned_arrays;
 
   cuvs::distance::DistanceType metric_ = cuvs::distance::DistanceType::L2Expanded;
   int64_t n_rows_                      = 0;
@@ -529,11 +556,14 @@ struct bitplane_index : cuvs::neighbors::index {
   uint32_t n_lists_                    = 0;
   uint32_t bits_per_dim_               = 0;
   std::vector<uint32_t> level_bits_;
-  std::vector<int64_t> level_code_offsets_;
-  rotation_kind rotation_ = rotation_kind::haar;
-  factor_dtype f0_dtype_  = factor_dtype::float32;
-  uint32_t device_levels_ = 0;
-  float rotation_error_   = 0;
+  std::vector<uint8_t*> level_ptr_;
+  std::vector<float*> factor_ptr_;
+  IdxT* ids_ptr_           = nullptr;
+  rotation_kind rotation_  = rotation_kind::haar;
+  factor_dtype f0_dtype_   = factor_dtype::float32;
+  uint32_t device_levels_  = 0;
+  memory_placement id_map_ = memory_placement::device;
+  float rotation_error_    = 0;
   raft::device_matrix<float, int64_t, raft::row_major> centers_;
   raft::device_vector<float, int64_t> center_norms_;
   raft::device_matrix<float, int64_t, raft::row_major> rotated_centers_;
@@ -543,6 +573,7 @@ struct bitplane_index : cuvs::neighbors::index {
   raft::device_vector<IdxT, int64_t> indices_;
   raft::device_vector<uint8_t, int64_t> codes_;
   raft::device_vector<float, int64_t> factors_;
+  std::shared_ptr<pinned_arrays> pinned_;
   raft::device_matrix<half, int64_t, raft::row_major> factors0_half_;
   raft::device_matrix<float, int64_t, raft::row_major> factor0_scales_;
   raft::device_matrix<float, int64_t, raft::row_major> rotation_matrix_;
@@ -571,7 +602,7 @@ struct bitplane_memory_estimate {
   /** Device memory of the index: levels and factors in device memory, lists, centroids, rotation.
    */
   uint64_t device_bytes = 0;
-  /** Pinned host memory of the index: the levels kept in host memory. */
+  /** Pinned host memory of the index: the levels kept in host memory (and the id map there). */
   uint64_t host_bytes = 0;
   /** The rows the exact level reads, wherever they are attached (`n_rows * dim * row_size`). */
   uint64_t row_bytes = 0;
@@ -599,7 +630,8 @@ struct bitplane_memory_estimate {
  * level 0 in device memory and levels 1 and 2 in host memory (`device_levels = 1`):
  * - level 0: 96 GB of codes + 8 GB of factors (device);
  * - level 1: 192 GB + 16 GB; level 2: 288 GB + 16 GB (host);
- * - ids, lists and centroids: about 8.4 GB (device);
+ * - lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with
+ *   `id_map = memory_placement::host`);
  * - fp16 rows: 1.5 TB (attached with `update_rows`).
  *
  * @param[in] n_rows number of rows
@@ -744,28 +776,42 @@ void serialize(raft::resources const& res,
  * @param[in] res raft resources
  * @param[in] is the input stream
  * @param[out] index the index
+ * @param[in] device_levels optional: the number of leading levels to keep in device memory (the
+ *   others in pinned host memory); default: as serialized
+ * @param[in] id_map optional: placement of the id map; default: as serialized
  */
 void deserialize(raft::resources const& res,
                  std::istream& is,
-                 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
+                 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
+                 std::optional<uint32_t> device_levels  = std::nullopt,
+                 std::optional<memory_placement> id_map = std::nullopt);
 /** @brief Read a bit-plane index with half-precision rows from a stream. */
 void deserialize(raft::resources const& res,
                  std::istream& is,
-                 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
+                 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
+                 std::optional<uint32_t> device_levels  = std::nullopt,
+                 std::optional<memory_placement> id_map = std::nullopt);
 /**
  * @brief Read a bit-plane index from a file written by `serialize`.
  *
  * @param[in] res raft resources
  * @param[in] filename the file to read
  * @param[out] index the index
+ * @param[in] device_levels optional: the number of leading levels to keep in device memory (the
+ *   others in pinned host memory); default: as serialized
+ * @param[in] id_map optional: placement of the id map; default: as serialized
  */
 void deserialize(raft::resources const& res,
                  const std::string& filename,
-                 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index);
+                 cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>* index,
+                 std::optional<uint32_t> device_levels  = std::nullopt,
+                 std::optional<memory_placement> id_map = std::nullopt);
 /** @brief Read a bit-plane index with half-precision rows from a file. */
 void deserialize(raft::resources const& res,
                  const std::string& filename,
-                 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index);
+                 cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>* index,
+                 std::optional<uint32_t> device_levels  = std::nullopt,
+                 std::optional<memory_placement> id_map = std::nullopt);
 /**
  * @}
  */

@@ -14,6 +14,7 @@
 
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/memory_type.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
@@ -39,6 +40,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <tuple>
 #include <vector>
 
@@ -246,6 +248,30 @@ class IvfRabitqRangeTest : public ::testing::TestWithParam<range_inputs> {
       }
       sp.kernel          = scan_kernel::automatic;
       sp.scan_group_size = 0;
+    }
+
+    // the same index with its refine levels and id map in pinned host memory: identical answers
+    {
+      std::stringstream ss;
+      serialize(res_, ss, index);
+      bitplane_index<T, int64_t> h(res_);
+      deserialize(res_, ss, &h, 1u, memory_placement::host);
+      h.update_rows(res_, raft::make_const_mdspan(d_rows.view()));
+      for (bool exact_mode : {false, true}) {
+        sp.exact = exact_mode;
+        rt::expect_identical(owning_search(res_, sp, h, qv, rv), exact_mode ? exact : approx);
+      }
+    }
+    // an index built straight into host placements answers as well
+    {
+      auto ih          = ip_;
+      ih.device_levels = 1;
+      ih.id_map        = memory_placement::host;
+      auto h           = build(res_, ih, raft::make_const_mdspan(d_rows.view()));
+      sp.exact         = true;
+      auto qh          = rt::check_answer(owning_search(res_, sp, h, qv, rv), ref, {}, 1e-5);
+      EXPECT_EQ(qh.false_pairs, 0);
+      EXPECT_GE(qh.pair_recall, 0.999);
     }
 
     // batch invariance and determinism: chunks of 1, 7 and 33 queries give the same bytes
@@ -1371,6 +1397,82 @@ TEST(IvfRabitqRangeOwning, HeavyTailedAnswers)
   }
 }
 
+/**
+ * An index owns its memory: built, and loaded, with its refine levels and id map in pinned host
+ * memory under resources destroyed right after, it is searched with other resources (the same
+ * answer as the index it was serialized from, the brute-force answer for the build) and destroyed
+ * last.
+ */
+TEST(IvfRabitqRangeOwning, IndexOutlivesItsResources)
+{
+  raft::resources res;
+  const int64_t n = 4000, nq = 24;
+  const uint32_t dim = 64;
+  auto data          = test::clustered_data(n, dim, 8, 21);
+  std::vector<float> queries(data.begin(), data.begin() + nq * dim);
+  auto d_data    = test::to_device(res, data, n, dim);
+  auto d_queries = test::to_device(res, queries, nq, dim);
+  std::vector<double> bounds;
+  const auto dist  = rt::brute_force_distances<float>(res,
+                                                     d_data.data_handle(),
+                                                     n,
+                                                     d_queries.data_handle(),
+                                                     nq,
+                                                     dim,
+                                                     DistanceType::L2Expanded,
+                                                     &bounds);
+  const auto radii = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 30);
+  auto d_radii     = test::to_device(res, radii);
+  const auto qv    = raft::make_const_mdspan(d_queries.view());
+  const auto rv    = raft::make_const_mdspan(d_radii.view());
+  bitplane_index_params ip;
+  ip.n_lists       = 16;
+  ip.device_levels = 1;
+  ip.id_map        = memory_placement::host;
+  range_search_params sp;
+  sp.exact = true;
+
+  std::stringstream ss;
+  rt::host_csr want;
+  {
+    auto source = build(res, ip, raft::make_const_mdspan(d_data.view()));
+    want        = owning_search(res, sp, source, qv, rv);
+    serialize(res, ss, source);
+  }
+  std::optional<bitplane_index<float, int64_t>> built, loaded;
+  {
+    raft::resources tmp;
+    built.emplace(build(tmp, ip, raft::make_const_mdspan(d_data.view())));
+  }
+  {
+    raft::resources tmp;
+    loaded.emplace(tmp);
+    deserialize(tmp, ss, &*loaded);
+    loaded->update_rows(tmp, raft::make_const_mdspan(d_data.view()));
+  }
+  for (const auto* x : {&*built, &*loaded}) {
+    ASSERT_EQ(x->device_levels(), 1u);
+    ASSERT_EQ(x->id_map_placement(), memory_placement::host);
+    EXPECT_NE(raft::get_pointer_memory_info(x->indices().data_handle()).type,
+              raft::memory_type::device);
+    EXPECT_NE(raft::get_pointer_memory_info(x->level_data(x->n_levels() - 1)).type,
+              raft::memory_type::device);
+  }
+  rt::expect_identical(owning_search(res, sp, *loaded, qv, rv), want);
+  const auto ref =
+    rt::make_reference(dist, n, nq, DistanceType::L2Expanded, radii, 0, nullptr, &bounds);
+  const auto qy = rt::check_answer(owning_search(res, sp, *built, qv, rv), ref, {}, 1e-5);
+  EXPECT_EQ(qy.false_pairs, 0);
+  EXPECT_GE(qy.pair_recall, 0.999);
+  built.reset();
+  loaded.reset();
+  raft::resource::sync_stream(res);
+}
+
+/**
+ * Probe margins calibrated on the queries' ground truth at the loosest radius keep exact-mode
+ * answers free of false pairs, with a recall of at least 0.99 for 90% of the queries.
+ */
 TEST_F(IvfRabitqRangeContractTest, CalibratedMarginsKeepRecall)
 {
   // ground truth of the tuning queries at the loosest radius

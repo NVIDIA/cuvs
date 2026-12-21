@@ -11,44 +11,50 @@
 
 namespace cuvs::neighbors::ivf_rabitq {
 
-#define CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(T)                                                  \
-  auto build(raft::resources const& res,                                                        \
-             const bitplane_index_params& params,                                               \
-             raft::device_matrix_view<const T, int64_t, raft::row_major> dataset)               \
-    -> bitplane_index<T, int64_t>                                                               \
-  {                                                                                             \
-    return detail::bitplane::build<T>(                                                          \
-      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), false);         \
-  }                                                                                             \
-  auto build(raft::resources const& res,                                                        \
-             const bitplane_index_params& params,                                               \
-             raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)                 \
-    -> bitplane_index<T, int64_t>                                                               \
-  {                                                                                             \
-    return detail::bitplane::build<T>(                                                          \
-      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), true);          \
-  }                                                                                             \
-  void serialize(raft::resources const& res,                                                    \
-                 const std::string& filename,                                                   \
-                 const bitplane_index<T, int64_t>& index)                                       \
-  {                                                                                             \
-    detail::bitplane::serialize<T>(res, filename, index);                                       \
-  }                                                                                             \
-  void serialize(                                                                               \
-    raft::resources const& res, std::ostream& os, const bitplane_index<T, int64_t>& index)      \
-  {                                                                                             \
-    detail::bitplane::serialize<T>(res, os, index);                                             \
-  }                                                                                             \
-  void deserialize(                                                                             \
-    raft::resources const& res, const std::string& filename, bitplane_index<T, int64_t>* index) \
-  {                                                                                             \
-    cuvs::util::kvikio_file_reader reader(filename);                                            \
-    *index = detail::bitplane::deserialize_impl<T>(res, reader);                                \
-  }                                                                                             \
-  void deserialize(                                                                             \
-    raft::resources const& res, std::istream& is, bitplane_index<T, int64_t>* index)            \
-  {                                                                                             \
-    *index = detail::bitplane::deserialize_impl<T>(res, is);                                    \
+#define CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(T)                                             \
+  auto build(raft::resources const& res,                                                   \
+             const bitplane_index_params& params,                                          \
+             raft::device_matrix_view<const T, int64_t, raft::row_major> dataset)          \
+    -> bitplane_index<T, int64_t>                                                          \
+  {                                                                                        \
+    return detail::bitplane::build<T>(                                                     \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), false);    \
+  }                                                                                        \
+  auto build(raft::resources const& res,                                                   \
+             const bitplane_index_params& params,                                          \
+             raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)            \
+    -> bitplane_index<T, int64_t>                                                          \
+  {                                                                                        \
+    return detail::bitplane::build<T>(                                                     \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1), true);     \
+  }                                                                                        \
+  void serialize(raft::resources const& res,                                               \
+                 const std::string& filename,                                              \
+                 const bitplane_index<T, int64_t>& index)                                  \
+  {                                                                                        \
+    detail::bitplane::serialize<T>(res, filename, index);                                  \
+  }                                                                                        \
+  void serialize(                                                                          \
+    raft::resources const& res, std::ostream& os, const bitplane_index<T, int64_t>& index) \
+  {                                                                                        \
+    detail::bitplane::serialize<T>(res, os, index);                                        \
+  }                                                                                        \
+  void deserialize(raft::resources const& res,                                             \
+                   const std::string& filename,                                            \
+                   bitplane_index<T, int64_t>* index,                                      \
+                   std::optional<uint32_t> device_levels,                                  \
+                   std::optional<memory_placement> id_map)                                 \
+  {                                                                                        \
+    cuvs::util::kvikio_file_reader reader(filename);                                       \
+    *index = detail::bitplane::deserialize_impl<T>(res, reader, device_levels, id_map);    \
+  }                                                                                        \
+  void deserialize(raft::resources const& res,                                             \
+                   std::istream& is,                                                       \
+                   bitplane_index<T, int64_t>* index,                                      \
+                   std::optional<uint32_t> device_levels,                                  \
+                   std::optional<memory_placement> id_map)                                 \
+  {                                                                                        \
+    *index = detail::bitplane::deserialize_impl<T>(res, is, device_levels, id_map);        \
   }
 
 CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(float)
@@ -133,8 +139,11 @@ auto bitplane_memory(int64_t n_rows,
 {
   const auto level_bits =
     detail::bitplane::resolve_level_bits(params.bits_per_dim, params.level_bits);
-  const uint64_t n  = static_cast<uint64_t>(n_rows);
-  const uint64_t pd = raft::round_up_safe<uint32_t>(dim, detail::bitplane::kChunkDim);
+  // the shape checks of the index constructor, and the build's row limit
+  const uint64_t n = static_cast<uint64_t>(detail::bitplane::checked_n_rows(n_rows));
+  RAFT_EXPECTS(n_rows < (int64_t{1} << 31),
+               "ivf_rabitq bit-plane index: at most 2^31 - 1 rows are supported");
+  const uint64_t pd = detail::bitplane::checked_padded_dim(dim);
   const uint32_t device_levels =
     params.device_levels == 0 ? static_cast<uint32_t>(level_bits.size()) : params.device_levels;
   bitplane_memory_estimate est;
@@ -149,7 +158,8 @@ auto bitplane_memory(int64_t n_rows,
   }
   const uint64_t nl = params.n_lists;
   // ids, lists (offsets, sizes, residual norms), centroids (plain and rotated, norms), rotation
-  est.device_bytes += n * 8 + nl * (8 + 4 + 4) + 8 + nl * (dim + pd + 1) * 4 +
+  (params.id_map == memory_placement::host ? est.host_bytes : est.device_bytes) += n * 8;
+  est.device_bytes += nl * (8 + 4 + 4) + 8 + nl * (dim + pd + 1) * 4 +
                       (params.rotation == rotation_kind::haar ? pd * pd * 4 : pd);
   if (params.level0_factors == factor_dtype::float16) { est.device_bytes += nl * 16; }
   est.row_bytes = n * dim * row_size;

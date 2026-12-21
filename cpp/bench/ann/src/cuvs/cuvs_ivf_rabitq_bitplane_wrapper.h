@@ -404,7 +404,11 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
   const auto device_before = device_bytes_in_use();
   const auto host_before   = host_bytes_resident();
   index_                   = std::make_shared<index_type>(handle_);
-  cuvs::neighbors::ivf_rabitq::deserialize(handle_, file, index_.get());
+  cuvs::neighbors::ivf_rabitq::deserialize(handle_,
+                                           file,
+                                           index_.get(),
+                                           std::make_optional(index_params_.device_levels),
+                                           std::make_optional(index_params_.id_map));
   raft::resource::sync_stream(handle_);
   log_bitplane_memory<T>("index",
                          index_->size(),

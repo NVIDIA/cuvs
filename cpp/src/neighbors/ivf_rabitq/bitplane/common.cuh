@@ -120,6 +120,29 @@ constexpr uint32_t kChunkDim = 64;
  */
 constexpr uint32_t kMaxDim = 4096;
 
+/** The code dimensionality of `dim` (checked: at most kMaxDim, before anything is allocated). */
+inline auto checked_padded_dim(uint32_t dim) -> uint32_t
+{
+  RAFT_EXPECTS(dim <= kMaxDim,
+               "ivf_rabitq bit-plane index: at most %u dimensions are supported, got %u",
+               kMaxDim,
+               dim);
+  return (dim + kChunkDim - 1) / kChunkDim * kChunkDim;
+}
+
+/**
+ * The number of rows (checked: below 2^48, so that with at most kMaxDim dimensions of at most 8
+ * bits every size product of the index, n_rows * padded_dim * bits included, stays below 2^63). The
+ * supported number of rows is smaller; the build and the loader check it.
+ */
+inline auto checked_n_rows(int64_t n_rows) -> int64_t
+{
+  RAFT_EXPECTS(n_rows >= 0 && n_rows < (int64_t{1} << 48),
+               "ivf_rabitq bit-plane index: invalid number of rows %ld",
+               static_cast<long>(n_rows));
+  return n_rows;
+}
+
 /** Whether the score form of `metric` is squared L2 (else inner product). */
 inline auto is_l2_score(cuvs::distance::DistanceType metric) -> bool
 {

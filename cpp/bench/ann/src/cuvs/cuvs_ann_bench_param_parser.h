@@ -674,6 +674,27 @@ void parse_build_param(const nlohmann::json& conf,
       throw std::runtime_error("invalid level0_factors: '" + f + "'");
     }
   }
+  if (conf.contains("device_levels")) { param.device_levels = conf.at("device_levels"); }
+  if (conf.contains("kmeans_type")) {
+    const std::string k = conf.at("kmeans_type");
+    if (k == "balanced") {
+      param.kmeans_type = cuvs::cluster::kmeans::kmeans_type::KMeansBalanced;
+    } else if (k == "lloyd") {
+      param.kmeans_type = cuvs::cluster::kmeans::kmeans_type::KMeans;
+    } else {
+      throw std::runtime_error("invalid kmeans_type: '" + k + "' (balanced or lloyd)");
+    }
+  }
+  if (conf.contains("id_map")) {
+    const std::string m = conf.at("id_map");
+    if (m == "device") {
+      param.id_map = cuvs::neighbors::ivf_rabitq::memory_placement::device;
+    } else if (m == "host") {
+      param.id_map = cuvs::neighbors::ivf_rabitq::memory_placement::host;
+    } else {
+      throw std::runtime_error("invalid id_map: '" + m + "'");
+    }
+  }
   if (conf.contains("encode_batch_size")) { param.batch_size = conf.at("encode_batch_size"); }
 }
 

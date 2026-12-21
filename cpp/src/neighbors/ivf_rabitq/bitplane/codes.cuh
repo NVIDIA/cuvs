@@ -265,11 +265,11 @@ RAFT_KERNEL level_factors_kernel(const float* __restrict__ residuals,
         } else {
           fa = rc - fr * yc[l];
         }
-        const float4 f    = make_float4(static_cast<float>(fr),
+        const float4 f = make_float4(static_cast<float>(fr),
                                      static_cast<float>(fa),
                                      __double2float_ru(fe),
                                      __double2float_ru(fw));
-        factors.p[l][pos] = f;
+        if (factors.p[l] != nullptr) { factors.p[l][pos] = f; }
         if (l == 0 && max_level0 != nullptr) {
           float* m = max_level0 + int64_t{list} * 4;
           atomic_max_nonneg(m + 0, fabsf(f.x));
@@ -300,28 +300,19 @@ RAFT_KERNEL factor_scales_kernel(float* __restrict__ scales, int64_t n)
   }
 }
 
-/** fp32 level-0 factors (by position) to fp16, with the per-list scales. */
+/** fp32 level-0 factors of a batch (by batch row) to fp16 at their positions, per-list scales. */
 RAFT_KERNEL factors_to_half_kernel(const float4* __restrict__ in,
-                                   const int64_t* __restrict__ list_offsets,
-                                   uint32_t n_lists,
+                                   const uint32_t* __restrict__ labels,
+                                   const int64_t* __restrict__ positions,
                                    const float* __restrict__ scales,
-                                   int64_t n_rows,
+                                   int64_t n,
                                    half* __restrict__ out)
 {
-  for (int64_t pos = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; pos < n_rows;
-       pos += int64_t{gridDim.x} * blockDim.x) {
-    uint32_t lo = 0, hi = n_lists;  // the list of this position
-    while (hi - lo > 1) {
-      const uint32_t mid = (lo + hi) >> 1;
-      if (list_offsets[mid] <= pos) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-    const float* s = scales + int64_t{lo} * 4;
-    const float4 f = in[pos];
-    half* o        = out + pos * 4;
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < n;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    const float* s = scales + int64_t{labels[i]} * 4;
+    const float4 f = in[i];
+    half* o        = out + positions[i] * 4;
     o[0]           = __float2half_rn(__fdiv_rn(f.x, s[0]));
     o[1]           = __float2half_rn(__fdiv_rn(f.y, s[1]));
     o[2] = isfinite(f.z) ? __float2half_ru(__fdiv_ru(f.z, s[2])) : __float2half_ru(INFINITY);

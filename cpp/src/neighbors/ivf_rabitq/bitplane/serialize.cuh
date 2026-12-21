@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -75,8 +76,8 @@ void serialize(raft::resources const& res, Output& os, const bitplane_index<T, i
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.rotation()));
   raft::serialize_scalar(res, os, index.device_levels());
   raft::serialize_scalar(res, os, index.rotation_error());
-  // the id map (in device memory) and the row fingerprint (none: rows are attached in memory)
-  raft::serialize_scalar(res, os, uint8_t{0});
+  // the id map's placement and the row fingerprint (none: rows are attached in memory)
+  raft::serialize_scalar(res, os, static_cast<uint8_t>(index.id_map_placement()));
   raft::serialize_scalar(res, os, uint32_t{0});
 
   const auto& e = index.encoder();
@@ -136,7 +137,10 @@ void serialize(raft::resources const& res,
 }
 
 template <typename T, typename Input>
-auto deserialize_impl(raft::resources const& res, Input& input) -> bitplane_index<T, int64_t>
+auto deserialize_impl(raft::resources const& res,
+                      Input& input,
+                      std::optional<uint32_t> device_levels_override,
+                      std::optional<memory_placement> id_map_override) -> bitplane_index<T, int64_t>
 {
   auto& is = cuvs::util::detail::input_stream(input);
   char dtype_string[4];
@@ -166,18 +170,18 @@ auto deserialize_impl(raft::resources const& res, Input& input) -> bitplane_inde
     b = raft::deserialize_scalar<uint8_t>(res, is);
     bits += b;
   }
-  const auto f0            = static_cast<factor_dtype>(raft::deserialize_scalar<uint8_t>(res, is));
-  const auto rotation      = static_cast<rotation_kind>(raft::deserialize_scalar<uint8_t>(res, is));
-  const auto device_levels = raft::deserialize_scalar<uint32_t>(res, is);
-  const auto rot_err       = raft::deserialize_scalar<float>(res, is);
+  const auto f0       = static_cast<factor_dtype>(raft::deserialize_scalar<uint8_t>(res, is));
+  const auto rotation = static_cast<rotation_kind>(raft::deserialize_scalar<uint8_t>(res, is));
+  auto device_levels  = raft::deserialize_scalar<uint32_t>(res, is);
+  const auto rot_err  = raft::deserialize_scalar<float>(res, is);
   RAFT_EXPECTS(cuvs::util::is_valid_distance_type(metric),
                "ivf_rabitq::deserialize: invalid metric value %d",
                static_cast<int>(metric));
   check_metric(metric);
-  const auto id_map   = raft::deserialize_scalar<uint8_t>(res, is);
+  auto id_map         = static_cast<memory_placement>(raft::deserialize_scalar<uint8_t>(res, is));
   const auto n_hashes = raft::deserialize_scalar<uint32_t>(res, is);
-  RAFT_EXPECTS(id_map == 0,
-               "ivf_rabitq::deserialize: an id map in host memory is not supported yet");
+  RAFT_EXPECTS(id_map == memory_placement::device || id_map == memory_placement::host,
+               "ivf_rabitq::deserialize: invalid id map placement");
   RAFT_EXPECTS(n_hashes <= kMaxRowHashes, "ivf_rabitq::deserialize: invalid row fingerprint");
   for (uint32_t i = 0; i < n_hashes; i++) {  // they check rows read from a file: none here
     (void)raft::deserialize_scalar<uint64_t>(res, is);
@@ -208,8 +212,14 @@ auto deserialize_impl(raft::resources const& res, Input& input) -> bitplane_inde
                  e.params_quantizer.ex_bits + 1 == bits && std::isfinite(e.const_scaling_factor),
                "ivf_rabitq::deserialize: invalid encoder header");
 
+  if (device_levels_override.has_value()) {
+    RAFT_EXPECTS(*device_levels_override <= n_levels,
+                 "ivf_rabitq::deserialize: device_levels must be at most the number of levels");
+    device_levels = *device_levels_override == 0 ? n_levels : *device_levels_override;
+  }
+  if (id_map_override.has_value()) { id_map = *id_map_override; }
   bitplane_index<T, int64_t> index(
-    res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels);
+    res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels, id_map);
   index.set_rotation_error(rot_err);
   index.set_encoder(e);
   if (rotation == rotation_kind::haar) {
