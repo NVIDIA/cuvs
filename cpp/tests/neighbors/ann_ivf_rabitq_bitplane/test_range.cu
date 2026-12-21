@@ -712,6 +712,32 @@ TEST_F(IvfRabitqRangeContractTest, DefaultBandFromTheFreeWorkspace)
   }
 }
 
+/**
+ * A workspace whose limit is above the memory it can allocate (as on a device that holds a large
+ * index): the default bands of a batch fail to allocate before the batch pushes a pair, their
+ * share is halved until they fit, and the answer is the one of an unconstrained workspace.
+ */
+TEST_F(IvfRabitqRangeContractTest, BandsShrinkWhenTheirAllocationFails)
+{
+  const auto qv   = raft::make_const_mdspan(d_queries_.view());
+  const auto rv   = raft::make_const_mdspan(d_radii_.view());
+  const auto want = owning_search(res_, range_search_params{}, *index_, qv, rv);
+  raft::resource::sync_stream(res_);
+  {
+    // 256 MiB of real memory under a 4 GiB workspace limit: the first bands (a quarter of 4 GiB)
+    // cannot be allocated
+    rmm::mr::limiting_resource_adaptor cap(rmm::mr::cuda_memory_resource{}, size_t{256} << 20);
+    struct restore {
+      cuda::mr::any_device_resource prev;
+      ~restore() { rmm::mr::set_current_device_resource(prev); }
+    } guard{rmm::mr::set_current_device_resource(cap)};
+    raft::resources small;
+    raft::resource::set_workspace_to_global_resource(small, size_t{4} << 30);
+    ASSERT_GE(raft::resource::get_workspace_free_bytes(small), size_t{4} << 30);
+    rt::expect_identical(owning_search(small, range_search_params{}, *index_, qv, rv), want);
+  }
+}
+
 TEST_F(IvfRabitqRangeContractTest, ForcedGroupSizesAgree)
 {
   const auto qv = raft::make_const_mdspan(d_queries_.view());
@@ -802,9 +828,17 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
   // the default band capacity: the band budget (1 GiB here) over a full batch, in [2^14, 2^20]
   range_search_params sp;
   check(sp, 100000, 1024, (uint64_t{1} << 30) / (24 * 1024));
+  // the probe plan of the header's example: about 3.6 GB (the lists probed by more than 16
+  // queries in groups of 32)
+  EXPECT_EQ(bitplane_memory(int64_t(n), 128, ip, sp, 100000).search->group, 32u);
+  EXPECT_NEAR(
+    double(bitplane_memory(int64_t(n), 128, ip, sp, 100000).search->plan_bytes), 3.57e9, 0.01e9);
   check(sp, 10, 10, uint64_t{1} << 20);  // a small call is one batch
+  EXPECT_EQ(bitplane_memory(int64_t(n), 128, ip, sp, 10).search->group, 16u);
   sp.max_batch = 128;
   check(sp, 100000, 128, (uint64_t{1} << 30) / (24 * 128));
+  EXPECT_NEAR(
+    double(bitplane_memory(int64_t(n), 128, ip, sp, 100000).search->plan_bytes), 0.447e9, 0.01e9);
   sp.band_capacity = 16384;
   check(sp, 100000, 128, 16384);
   // the band budget: a quarter of the free workspace, and at least one query of 2^14 pairs
@@ -832,6 +866,46 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
   EXPECT_EQ(est.search->batch, (int64_t{1} << 30) / (24 * (int64_t{1} << 20)));
 }
 
+/**
+ * The plan of a batch with three buckets: its unit arrays hold the most query groups of one list
+ * (ceil(b / 32): the lists of the earlier buckets have one group each), and the estimate is the
+ * storage of the plan the search allocates.
+ */
+TEST(IvfRabitqRangeScanPlanner, PlanEstimateIsThePlan)
+{
+  namespace bp = detail::bitplane;
+  namespace rd = cuvs::neighbors::detail::range;
+  raft::resources res;
+  bitplane_index_params ip;
+  ip.n_lists         = 4096;
+  const int64_t n    = 10'000'000;
+  const uint32_t dim = 128;
+  const bp::scan_device dev{80, 227 * 1024};  // as bitplane_memory
+  for (int64_t b : {32, 128, 1024}) {
+    SCOPED_TRACE(::testing::Message() << "b " << b);
+    range_search_params sp;
+    sp.max_batch   = b;
+    const auto est = bitplane_memory(n, dim, ip, sp, b);
+    ASSERT_EQ(est.search->batch, b);
+    const auto choice = bp::plan_scan_kernel(scan_kernel::automatic, 0, b, dim, dev);
+    ASSERT_EQ(choice.bucket_group[0], 16u);
+    ASSERT_EQ(choice.bucket_group[1], 32u);
+    const auto pp = bp::plan_params(choice);
+    EXPECT_EQ(pp.max_list_groups(b), (b + 31) / 32);
+    EXPECT_EQ(est.search->group, 32u);
+    rd::probe_plan plan(res, b, ip.n_lists, n, pp, raft::resource::get_workspace_resource_ref(res));
+    const int64_t per_grp = (n + bp::kRowsPerScanUnit - 1) / bp::kRowsPerScanUnit + ip.n_lists;
+    EXPECT_EQ(plan.unit_capacity, (b + 31) / 32 * per_grp);
+    EXPECT_EQ(est.search->plan_bytes, plan.storage.size());
+    EXPECT_EQ(est.search->plan_bytes, rd::probe_plan::storage_bytes(b, ip.n_lists, n, pp));
+  }
+}
+
+/**
+ * The scan planner picks dp4a or 16- and 32-query tensor-core buckets from the batch, dimension,
+ * architecture and shared memory; explicit kernels and groups apply to every list (dp4a before
+ * sm_80), and a group that does not suit its kernel is rejected.
+ */
 TEST(IvfRabitqRangeScanPlanner, Heuristic)
 {
   namespace bp = cuvs::neighbors::ivf_rabitq::detail::bitplane;
@@ -842,22 +916,48 @@ TEST(IvfRabitqRangeScanPlanner, Heuristic)
                  uint32_t dim,
                  scan_kernel k = scan_kernel::automatic,
                  uint32_t g    = 0) { return bp::plan_scan_kernel(k, g, b, dim, dev); };
+  // the tensor-core groups of the further buckets, and their thresholds: {16 above 4, 32 above 16}
+  auto buckets = [](const bp::scan_choice& c) {
+    return std::vector<int64_t>{
+      c.bucket_group[0], c.bucket_above[0], c.bucket_group[1], c.bucket_above[1]};
+  };
+  const std::vector<int64_t> none{0, 0, 0, 0}, two{16, 4, 0, 0}, three{16, 4, 32, 16};
   EXPECT_EQ(plan(ampere, 1, 768).kernel, scan_kernel::dp4a);
   EXPECT_EQ(plan(ampere, 1, 768).group, 1u);
+  EXPECT_EQ(buckets(plan(ampere, 1, 768)), none);
   EXPECT_EQ(plan(ampere, 3, 768).group, 4u);
-  EXPECT_EQ(plan(ampere, 8, 768).kernel, scan_kernel::dp4a);
-  EXPECT_EQ(plan(ampere, 16, 768).kernel, scan_kernel::mma);
-  EXPECT_EQ(plan(ampere, 16, 768).group, 16u);
-  EXPECT_EQ(plan(ampere, 128, 768).group, 32u);
-  EXPECT_EQ(plan(ampere, 1024, 768).group, 32u);
+  // automatic: dp4a for every list while no list can be probed by more than 4 queries; else dp4a
+  // for the lists probed by at most 4, 16-query tensor-core groups up to 16 queries, 32 above
+  EXPECT_EQ(buckets(plan(ampere, 4, 768)), none);
+  EXPECT_EQ(buckets(plan(ampere, 4, 128)), none);
+  EXPECT_EQ(plan(ampere, 5, 768).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(ampere, 5, 768).group, 8u);
+  EXPECT_EQ(buckets(plan(ampere, 5, 768)), two);
+  EXPECT_EQ(buckets(plan(ampere, 8, 128)), two);
+  EXPECT_EQ(buckets(plan(ampere, 16, 128)), two);
+  EXPECT_EQ(buckets(plan(ampere, 17, 128)), three);
+  EXPECT_EQ(plan(ampere, 128, 128).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(ampere, 128, 128).group, 8u);
+  EXPECT_EQ(buckets(plan(ampere, 128, 768)), three);
+  EXPECT_EQ(plan(ampere, 1024, 768).group, 8u);
+  EXPECT_EQ(buckets(plan(ampere, 1024, 128)), three);
+  // explicit kernels and groups apply to every list
+  EXPECT_EQ(plan(ampere, 256, 128, scan_kernel::mma).group, 16u);
+  EXPECT_EQ(buckets(plan(ampere, 256, 128, scan_kernel::mma)), none);
+  EXPECT_EQ(plan(ampere, 128, 768, scan_kernel::mma).group, 32u);
+  EXPECT_EQ(buckets(plan(ampere, 128, 128, scan_kernel::dp4a)), none);
   EXPECT_EQ(plan(ampere, 1024, 768, scan_kernel::mma, 64).group, 64u);
   // no tensor-core scan before sm_80, even when requested
   EXPECT_EQ(plan(turing, 1024, 768).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(buckets(plan(turing, 1024, 768)), none);
   EXPECT_EQ(plan(turing, 1024, 768, scan_kernel::mma, 32).kernel, scan_kernel::dp4a);
   EXPECT_EQ(plan(turing, 1024, 768, scan_kernel::mma, 32).group, 8u);
-  // the query block must fit in shared memory
+  // the query block must fit in shared memory: a bucket's group fits, or the bucket is not used
   EXPECT_EQ(plan(ampere, 1024, 4096, scan_kernel::mma, 64).group, 32u);
   EXPECT_EQ(plan(bp::scan_device{80, 48 * 1024}, 1024, 4096).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(buckets(plan(bp::scan_device{80, 48 * 1024}, 1024, 4096)), none);
+  EXPECT_EQ(buckets(plan(bp::scan_device{80, 96 * 1024}, 1024, 4096)), two);
+  EXPECT_EQ(buckets(plan(ampere, 1024, 4096)), three);
   // explicit choices
   EXPECT_EQ(plan(ampere, 1024, 768, scan_kernel::dp4a).group, 8u);
   EXPECT_EQ(plan(ampere, 2, 768, scan_kernel::mma).group, 16u);
@@ -1186,7 +1286,8 @@ RAFT_KERNEL append_keys_kernel(detail::bitplane::key_sink sink,
                                uint32_t n)
 {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) { detail::bitplane::append_one((uint64_t{q} << 32) | i, sink, out); }
+  // stored keys are (list << 32) | position; the list here is q
+  if (i < n) { detail::bitplane::append_one(q, (uint64_t{q} << 32) | i, sink, out); }
 }
 
 /**
@@ -1201,10 +1302,13 @@ TEST(IvfRabitqRangeBand, CountersDoNotWrap)
   raft::resources res;
   auto stream = raft::resource::get_cuda_stream(res);
   auto mr     = raft::resource::get_workspace_resource_ref(res);
-  bp::band b(res, 2, 4);
+  bp::carve_layout layout;
+  bp::band b(layout, 2, 4);
+  rmm::device_uvector<uint8_t> work(layout.bytes, stream, mr);
+  b.attach(work.data());
   b.reset(stream.get());
   const unsigned long long start = (1ull << 32) - 2;
-  raft::copy(b.counts.data(), &start, 1, stream);
+  raft::copy(b.counts, &start, 1, stream);
   rd::pair_sink sink(res, 2, 16, false, mr);
   sink.reset(res);
   const bp::accept_sink out{sink.view(), 0};
@@ -1213,14 +1317,14 @@ TEST(IvfRabitqRangeBand, CountersDoNotWrap)
   b.finish(stream.get());
   std::vector<unsigned long long> counts(2);
   std::vector<int64_t> offsets(3);
-  raft::copy(counts.data(), b.counts.data(), 2, stream);
-  raft::copy(offsets.data(), b.offsets.data(), 3, stream);
+  raft::copy(counts.data(), b.counts, 2, stream);
+  raft::copy(offsets.data(), b.offsets, 3, stream);
   raft::resource::sync_stream(res);
   EXPECT_EQ(counts[0], (1ull << 32) + 2);
   EXPECT_EQ(counts[1], 3u);
   EXPECT_EQ(offsets, (std::vector<int64_t>{0, 4, 7}));
-  std::vector<bp::key_t> keys(8);
-  raft::copy(keys.data(), b.keys.data(), 8, stream);
+  std::vector<bp::key_t> keys(3);  // query 1's keys (query 0 stored none)
+  raft::copy(keys.data(), b.keys + 4, 3, stream);
   auto offs   = raft::make_device_vector<int64_t, int64_t>(res, 3);
   auto inds   = raft::make_device_vector<int64_t, int64_t>(res, 16);
   auto nn     = raft::make_device_scalar<int64_t>(res, 0);
@@ -1240,8 +1344,75 @@ TEST(IvfRabitqRangeBand, CountersDoNotWrap)
   raft::resource::sync_stream(res);
   EXPECT_EQ(need[0], (1ull << 32) + 2);
   EXPECT_EQ(need[1], 0u);
-  std::set<bp::key_t> q1(keys.begin() + 4, keys.begin() + 7);
+  std::set<bp::key_t> q1(keys.begin(), keys.end());
   EXPECT_EQ(q1, (std::set<bp::key_t>{(1ull << 32) | 0, (1ull << 32) | 1, (1ull << 32) | 2}));
+}
+
+/** Lane l appends l % 5 pairs through warp_append: pair j of query (l + 7 j) % n_q, at 4 l + j. */
+RAFT_KERNEL warp_append_kernel(detail::bitplane::key_sink sink,
+                               detail::bitplane::accept_sink out,
+                               uint32_t n_q,
+                               uint32_t list)
+{
+  const uint32_t l = threadIdx.x;
+  detail::bitplane::key_t keys[4];
+  for (uint32_t j = 0; j < 4; j++) {
+    keys[j] = (uint64_t{(l + 7 * j) % n_q} << 32) | (4 * l + j);
+  }
+  detail::bitplane::warp_append<4>(keys, static_cast<int>(l % 5), list, sink, out);
+}
+
+/**
+ * warp_append takes the slots of the lanes appending to one query with one atomic per round: every
+ * pair is counted, a query's buffer holds exactly its pairs when they fit (query 0: 20 of 20) and
+ * distinct ones of them when they do not (query 1: 21), and a full query reports its final count as
+ * its need, also past 2^32 (query 2).
+ */
+TEST(IvfRabitqRangeBand, WarpAppendCountsEveryPair)
+{
+  namespace bp = cuvs::neighbors::ivf_rabitq::detail::bitplane;
+  namespace rd = cuvs::neighbors::detail::range;
+  raft::resources res;
+  auto stream            = raft::resource::get_cuda_stream(res);
+  auto mr                = raft::resource::get_workspace_resource_ref(res);
+  constexpr uint32_t n_q = 3, per_query = 20, list = 9;
+  bp::carve_layout layout;
+  bp::band b(layout, n_q, per_query);
+  rmm::device_uvector<uint8_t> work(layout.bytes, stream, mr);
+  b.attach(work.data());
+  b.reset(stream.get());
+  const unsigned long long start = (1ull << 32) - 2;
+  raft::copy(b.counts + 2, &start, 1, stream);
+  rd::pair_sink sink(res, n_q, 16, false, mr);
+  sink.reset(res);
+  const bp::accept_sink out{sink.view(), 0};
+  warp_append_kernel<<<1, 32, 0, stream.get()>>>(b.sink(), out, n_q, list);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  std::vector<std::set<bp::key_t>> want(n_q);
+  for (uint32_t l = 0; l < 32; l++) {
+    for (uint32_t j = 0; j < l % 5; j++) {
+      want[(l + 7 * j) % n_q].insert((uint64_t{list} << 32) | (4 * l + j));
+    }
+  }
+  ASSERT_EQ(want[0].size(), 20u);
+  ASSERT_EQ(want[1].size(), 21u);
+  std::vector<unsigned long long> counts(n_q), need(n_q);
+  raft::copy(counts.data(), b.counts, n_q, stream);
+  raft::copy(need.data(), sink.incomplete.data(), n_q, stream);
+  std::vector<bp::key_t> keys(2 * per_query);  // queries 0 and 1 fill their buffers; 2 stores none
+  raft::copy(keys.data(), b.keys, 2 * per_query, stream);
+  raft::resource::sync_stream(res);
+  EXPECT_EQ(counts[0], 20u);
+  EXPECT_EQ(counts[1], 21u);
+  EXPECT_EQ(counts[2], start + want[2].size());
+  EXPECT_EQ(need[0], 0u);
+  EXPECT_EQ(need[1], 21u);
+  EXPECT_EQ(need[2], start + want[2].size());
+  const std::set<bp::key_t> got0(keys.begin(), keys.begin() + per_query);
+  const std::set<bp::key_t> got1(keys.begin() + per_query, keys.end());
+  EXPECT_EQ(got0, want[0]);
+  EXPECT_EQ(got1.size(), size_t{per_query});
+  EXPECT_TRUE(std::includes(want[1].begin(), want[1].end(), got1.begin(), got1.end()));
 }
 
 /**

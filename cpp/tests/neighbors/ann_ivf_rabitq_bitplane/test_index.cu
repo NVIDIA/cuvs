@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <sstream>
 #include <vector>
 
@@ -888,6 +889,63 @@ TEST(IvfRabitqBitplaneHaar, SignCorrectedQrIsGramSchmidt)
         worst = std::max(worst, std::fabs(mh[e] - q[e]));
       }
       EXPECT_LT(worst, 1e-5) << "n=" << n << " seed=" << seed;
+    }
+  }
+}
+
+// The skinny fixed-order product (small batches of queries) equals the tiled one bit for bit, for
+// any number of rows: a query's rotation does not depend on the batch it is in.
+TEST(IvfRabitqBitplaneFixedOrderGemm, SkinnyEqualsTiled)
+{
+  raft::resources res;
+  auto stream = raft::resource::get_cuda_stream(res);
+  struct shape {
+    int64_t m, n, k;
+  };
+  for (auto sh : {shape{1, 128, 128},
+                  shape{2, 64, 64},
+                  shape{3, 128, 128},
+                  shape{7, 192, 192},
+                  shape{16, 768, 768},
+                  shape{33, 320, 320},
+                  shape{130, 128, 128},
+                  shape{5, 100, 36}}) {
+    std::vector<float> x(sh.m * sh.k), w(sh.n * sh.k);
+    std::mt19937 gen(uint32_t(sh.m * 7919 + sh.k));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> ex(-20, 20);
+    // wide magnitudes, so that the rounding of every step matters
+    for (auto& v : x) {
+      v = std::ldexp(nd(gen), ex(gen));
+    }
+    for (auto& v : w) {
+      v = nd(gen);
+    }
+    auto dx = raft::make_device_matrix<float, int64_t>(res, sh.m, sh.k);
+    auto dw = raft::make_device_matrix<float, int64_t>(res, sh.n, sh.k);
+    auto o1 = raft::make_device_matrix<float, int64_t>(res, sh.m, sh.n);
+    auto o2 = raft::make_device_matrix<float, int64_t>(res, sh.m, sh.n);
+    raft::copy(dx.data_handle(), x.data(), x.size(), stream);
+    raft::copy(dw.data_handle(), w.data(), w.size(), stream);
+    for (bool compensated : {true, false}) {
+      const float* px = dx.data_handle();
+      const float* pw = dw.data_handle();
+      if (compensated) {
+        detail::bitplane::fixed_order_xwt_tiled<true>(
+          res, px, sh.k, pw, sh.k, o1.data_handle(), sh.n, sh.m, sh.n, sh.k);
+        detail::bitplane::fixed_order_xwt_skinny<true>(
+          res, px, sh.k, pw, sh.k, o2.data_handle(), sh.n, sh.m, sh.n, sh.k);
+      } else {
+        detail::bitplane::fixed_order_xwt_tiled<false>(
+          res, px, sh.k, pw, sh.k, o1.data_handle(), sh.n, sh.m, sh.n, sh.k);
+        detail::bitplane::fixed_order_xwt_skinny<false>(
+          res, px, sh.k, pw, sh.k, o2.data_handle(), sh.n, sh.m, sh.n, sh.k);
+      }
+      const auto a = test::to_host(res, o1.view());
+      const auto b = test::to_host(res, o2.view());
+      ASSERT_EQ(a.size(), b.size());
+      EXPECT_EQ(0, std::memcmp(a.data(), b.data(), a.size() * sizeof(float)))
+        << "m=" << sh.m << " n=" << sh.n << " k=" << sh.k << " compensated=" << compensated;
     }
   }
 }

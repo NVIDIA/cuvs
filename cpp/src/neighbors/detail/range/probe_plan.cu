@@ -324,13 +324,88 @@ RAFT_KERNEL plan_probe(const float* __restrict__ centroid_scores,
 constexpr int kScanThreads = 512;
 constexpr int kScanItems   = 16;  // lists per thread and pass: 8192 lists per pass
 
-struct scan_pair {
-  int64_t queries, units;
-};
-struct scan_pair_sum {
-  __device__ __forceinline__ scan_pair operator()(const scan_pair& a, const scan_pair& b) const
+/** The buckets of a plan's lists (see probe_plan_params), passed by value to the plan kernels. */
+struct plan_buckets {
+  int n                      = 1;   ///< buckets in use
+  int qpu[kMaxPlanBuckets]   = {};  ///< queries per unit of each bucket
+  int above[kMaxPlanBuckets] = {};  ///< bucket k > 0: lists probed by more than above[k]
+  int shift[kMaxPlanBuckets] = {};  ///< log2(qpu[k]), or -1
+
+  /** The bucket of a list probed by `count` queries. */
+  [[nodiscard]] __device__ __forceinline__ auto of(int32_t count) const -> int
   {
-    return {a.queries + b.queries, a.units + b.units};
+    int k = 0;
+#pragma unroll
+    for (int j = 1; j < kMaxPlanBuckets; j++) {
+      k += (j < n && count > above[j]) ? 1 : 0;
+    }
+    return k;
+  }
+  /** Queries per unit of bucket `k` (selected, not indexed: the struct stays in registers). */
+  [[nodiscard]] __device__ __forceinline__ auto qpu_of(int k) const -> int
+  {
+    int v = qpu[0];
+#pragma unroll
+    for (int j = 1; j < kMaxPlanBuckets; j++) {
+      v = k == j ? qpu[j] : v;
+    }
+    return v;
+  }
+  /** log2 of the queries per unit of bucket `k`, or -1 (selected, as qpu_of). */
+  [[nodiscard]] __device__ __forceinline__ auto shift_of(int k) const -> int
+  {
+    int v = shift[0];
+#pragma unroll
+    for (int j = 1; j < kMaxPlanBuckets; j++) {
+      v = k == j ? shift[j] : v;
+    }
+    return v;
+  }
+};
+
+/** The buckets of a plan's parameters. */
+inline auto buckets_of(const probe_plan_params& p) -> plan_buckets
+{
+  auto log2_or = [](uint32_t v) { return v > 0 && (v & (v - 1)) == 0 ? __builtin_ctz(v) : -1; };
+  plan_buckets b;
+  b.qpu[0]   = static_cast<int>(p.queries_per_unit);
+  b.shift[0] = log2_or(p.queries_per_unit);
+  for (int k = 0; k + 1 < kMaxPlanBuckets && p.bucket_queries_per_unit[k] > 0; k++) {
+    b.qpu[b.n]   = static_cast<int>(p.bucket_queries_per_unit[k]);
+    b.above[b.n] = p.bucket_above[k];
+    b.shift[b.n] = log2_or(p.bucket_queries_per_unit[k]);
+    b.n++;
+  }
+  return b;
+}
+
+/** Running sums of the list scan: probing queries, and the units of each of NB buckets. */
+template <int NB>
+struct scan_pair {
+  int64_t queries;
+  int64_t units[NB];
+};
+template <int NB>
+__device__ __forceinline__ auto add(const scan_pair<NB>& a, const scan_pair<NB>& b) -> scan_pair<NB>
+{
+  scan_pair<NB> r{a.queries + b.queries, {}};
+#pragma unroll
+  for (int k = 0; k < NB; k++) {
+    r.units[k] = a.units[k] + b.units[k];
+  }
+  return r;
+}
+
+static_assert(kMaxPlanBuckets <= 3, "the plan scan takes its counters two at a time, in two scans");
+
+/** Two running sums: the block scans take the counters two at a time (the shape of one scan). */
+struct scan2 {
+  int64_t a, b;
+};
+struct scan2_sum {
+  __device__ __forceinline__ scan2 operator()(const scan2& x, const scan2& y) const
+  {
+    return {x.a + y.a, x.b + y.b};
   }
 };
 
@@ -358,29 +433,30 @@ __device__ __forceinline__ void load_run(const T* __restrict__ p,
 
 /**
  * One CTA of kScanThreads threads: exclusive scans over the lists of the probing-query counts (list
- * -> queries offsets) and of the unit counts (unit offsets), plus the totals and statistics. Each
- * thread takes `kScanItems` consecutive lists per pass (coalesced 16-byte loads and stores, all
- * issued at once).
+ * -> queries offsets) and of the unit counts of each bucket (unit offsets within the bucket), plus
+ * the totals and statistics. Each thread takes `kScanItems` consecutive lists per pass (coalesced
+ * 16-byte loads and stores, all issued at once).
  */
+template <int NB>
 RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict__ list_query_counts,
                                                       const uint32_t* __restrict__ list_sizes,
                                                       int n_lists,
                                                       int rows_per_unit,
-                                                      int queries_per_unit,
+                                                      plan_buckets buckets,
                                                       int32_t* __restrict__ list_query_offsets,
                                                       int64_t* __restrict__ list_unit_offsets,
                                                       int32_t* __restrict__ n_units,
                                                       int64_t* __restrict__ stats)
 {
-  using scan_t      = cub::BlockScan<scan_pair, kScanThreads>;
+  using scan_t      = cub::BlockScan<scan2, kScanThreads>;
   using reduce_t    = cub::BlockReduce<int64_t, kScanThreads>;
-  auto log2_or      = [](int v) { return (v & (v - 1)) == 0 ? __ffs(v) - 1 : -1; };
-  const int q_shift = log2_or(queries_per_unit), r_shift = log2_or(rows_per_unit);
+  auto log2_or      = [](int v) { return v > 0 && (v & (v - 1)) == 0 ? __ffs(v) - 1 : -1; };
+  const int r_shift = log2_or(rows_per_unit);
   __shared__ union {
     typename scan_t::TempStorage scan;
     typename reduce_t::TempStorage reduce;
   } tmp;
-  scan_pair carry{0, 0};
+  scan_pair<NB> carry{};
   int64_t rows = 0, streamed = 0;
   for (int64_t p0 = 0; p0 < n_lists; p0 += int64_t(kScanThreads) * kScanItems) {
     const int64_t l0 = p0 + int64_t(threadIdx.x) * kScanItems;
@@ -389,36 +465,69 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
     load_run(list_query_counts, l0, n_lists, c);
     load_run(list_sizes, l0, n_lists, size);
     int32_t units[kScanItems];
-    scan_pair own{0, 0};
+    scan_pair<NB> own{};
 #pragma unroll
     for (int j = 0; j < kScanItems; j++) {
-      // the unit shape is a power of two in practice: shifts instead of integer divisions
-      const int32_t g = q_shift >= 0 ? (c[j] + queries_per_unit - 1) >> q_shift
-                                     : raft::div_rounding_up_safe(c[j], queries_per_unit);
+      // the unit shape is a power of two in practice: shifts instead of integer divisions; the
+      // bucket is recomputed from the count where needed (fewer live registers than an array)
+      const int bucket = NB == 1 ? 0 : buckets.of(c[j]);
+      const int qpu    = buckets.qpu_of(bucket);
+      const int shift  = buckets.shift_of(bucket);
+      const int32_t g =
+        shift >= 0 ? (c[j] + qpu - 1) >> shift : raft::div_rounding_up_safe(c[j], qpu);
       const int32_t tiles =
         r_shift >= 0
           ? static_cast<int32_t>((size[j] + uint32_t(rows_per_unit) - 1) >> r_shift)
           : static_cast<int32_t>(raft::div_rounding_up_safe<uint32_t>(size[j], rows_per_unit));
       units[j] = g * tiles;
       own.queries += c[j];
-      own.units += units[j];
+#pragma unroll
+      for (int k = 0; k < NB; k++) {
+        own.units[k] += bucket == k ? units[j] : 0;
+      }
       rows += int64_t(c[j]) * size[j];
       streamed += int64_t(g) * size[j];
     }
-    scan_pair excl, total;
-    scan_t(tmp.scan).ExclusiveScan(own, excl, scan_pair{0, 0}, scan_pair_sum{}, total);
-    __syncthreads();
+    // scan (queries, bucket 0), then (bucket 1, bucket 2) if the plan has buckets
+    scan_pair<NB> excl, total;
+    {
+      scan2 e, t;
+      scan_t(tmp.scan).ExclusiveScan(scan2{own.queries, own.units[0]}, e, scan2{}, scan2_sum{}, t);
+      __syncthreads();
+      excl.queries   = e.a;
+      excl.units[0]  = e.b;
+      total.queries  = t.a;
+      total.units[0] = t.b;
+    }
+    if constexpr (NB > 1) {
+      scan2 e, t;
+      const scan2 v{own.units[1], NB > 2 ? own.units[NB > 2 ? 2 : 1] : 0};
+      scan_t(tmp.scan).ExclusiveScan(v, e, scan2{}, scan2_sum{}, t);
+      __syncthreads();
+      excl.units[1]  = e.a;
+      total.units[1] = t.a;
+      if constexpr (NB > 2) {
+        excl.units[2]  = e.b;
+        total.units[2] = t.b;
+      }
+    }
     // c becomes the exclusive query offsets (int32: at most n_queries * n_lists, checked by the
-    // plan), and the unit offsets are 64-bit
-    int64_t bq = carry.queries + excl.queries, bu = carry.units + excl.units;
+    // plan), and the unit offsets (64-bit) count within each bucket
+    scan_pair<NB> run = add(carry, excl);
     int64_t ou[kScanItems];
 #pragma unroll
     for (int j = 0; j < kScanItems; j++) {
       const int32_t cj = c[j];
-      c[j]             = static_cast<int32_t>(bq);
-      ou[j]            = bu;
-      bq += cj;
-      bu += units[j];
+      const int bucket = NB == 1 ? 0 : buckets.of(cj);
+      c[j]             = static_cast<int32_t>(run.queries);
+      run.queries += cj;
+#pragma unroll
+      for (int k = 0; k < NB; k++) {
+        if (bucket == k) {
+          ou[j] = run.units[k];
+          run.units[k] += units[j];
+        }
+      }
     }
     if (l0 + kScanItems <= n_lists &&
         reinterpret_cast<uintptr_t>(list_query_offsets + l0) % 16 == 0 &&
@@ -444,27 +553,33 @@ RAFT_KERNEL __launch_bounds__(kScanThreads) plan_scan(const int32_t* __restrict_
         }
       }
     }
-    carry = scan_pair_sum{}(carry, total);
+    carry = add(carry, total);
   }
   const int64_t r = reduce_t(tmp.reduce).Sum(rows);
   __syncthreads();
   const int64_t st = reduce_t(tmp.reduce).Sum(streamed);
   if (threadIdx.x == 0) {
+    constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
+    int64_t units          = 0;
+    for (int k = 0; k < NB; k++) {
+      units += carry.units[k];
+      n_units[k] = static_cast<int32_t>(carry.units[k] < kMax ? carry.units[k] : kMax);
+    }
+    for (int k = NB; k < kMaxPlanBuckets; k++) {
+      n_units[k] = 0;
+    }
     list_query_offsets[n_lists] = static_cast<int32_t>(carry.queries);
-    list_unit_offsets[n_lists]  = carry.units;
-    *n_units             = static_cast<int32_t>(carry.units < std::numeric_limits<int32_t>::max()
-                                      ? carry.units
-                                      : std::numeric_limits<int32_t>::max());
-    stats[kProbedPairs]  = carry.queries;
-    stats[kUnits]        = carry.units;
-    stats[kScannedRows]  = r;
-    stats[kStreamedRows] = st;
+    list_unit_offsets[n_lists]  = units;
+    stats[kProbedPairs]         = carry.queries;
+    stats[kUnits]               = units;
+    stats[kScannedRows]         = r;
+    stats[kStreamedRows]        = st;
   }
 }
 
 /**
  * Warps over the lists (grid-stride): the list -> queries CSR (ascending queries) and the list's
- * work units.
+ * work units (those of a list in bucket k after every unit of the buckets before it).
  */
 RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
                       const uint32_t* __restrict__ list_sizes,
@@ -473,7 +588,8 @@ RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
                       int n_queries,
                       int n_lists,
                       int rows_per_unit,
-                      int queries_per_unit,
+                      plan_buckets buckets,
+                      const int32_t* __restrict__ n_units,
                       bool tile_major,
                       int32_t* __restrict__ list_queries,
                       int32_t* __restrict__ unit_list,
@@ -498,11 +614,17 @@ RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
       if (bit) { list_queries[pos + __popc(bits & ((1u << lane) - 1u))] = q; }
       pos += __popc(bits);
     }
-    const int32_t tiles  = raft::div_rounding_up_safe<uint32_t>(list_sizes[list], rows_per_unit);
-    const int32_t groups = raft::div_rounding_up_safe(count, queries_per_unit);
-    const int32_t units  = groups * tiles;
-    const int64_t first  = list_unit_offsets[list];
     if (unit_capacity == 0) { continue; }  // the scans decode the units (plan_unit_at)
+    // the units of a list in bucket k follow every unit of the buckets before it
+    const int bucket     = buckets.of(count);
+    const int qpu        = buckets.qpu_of(bucket);
+    const int32_t tiles  = raft::div_rounding_up_safe<uint32_t>(list_sizes[list], rows_per_unit);
+    const int32_t groups = raft::div_rounding_up_safe(count, qpu);
+    const int32_t units  = groups * tiles;
+    int64_t first        = list_unit_offsets[list];
+    for (int k = 0; k < bucket; k++) {
+      first += n_units[k];
+    }
     for (int32_t k = lane; k < units; k += 32) {
       const int64_t u = int64_t(first) + k;
       if (u < unit_capacity) {
@@ -510,7 +632,7 @@ RAFT_KERNEL plan_fill(const uint32_t* __restrict__ probe_mask,
         const int32_t group = tile_major ? k % groups : k / tiles;
         unit_list[u]        = list;
         unit_row0[u]        = rows_per_unit * tile;
-        unit_query0[u]      = begin + queries_per_unit * group;
+        unit_query0[u]      = begin + qpu * group;
       }
     }
   }
@@ -742,7 +864,8 @@ void make_probe_plan(raft::resources const& res,
   if (n_queries == 0) {
     RAFT_CUDA_TRY(cudaMemsetAsync(
       plan.list_query_offsets.data(), 0, sizeof(int32_t) * (n_lists + 1), stream.get()));
-    RAFT_CUDA_TRY(cudaMemsetAsync(plan.n_units.data(), 0, sizeof(int32_t), stream.get()));
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(plan.n_units.data(), 0, kMaxPlanBuckets * sizeof(int32_t), stream.get()));
     RAFT_CUDA_TRY(
       cudaMemsetAsync(plan.stats.data(), 0, sizeof(int64_t) * kNumPlanStats, stream.get()));
     return;
@@ -783,13 +906,18 @@ void make_plan_units(raft::resources const& res,
   const int64_t n_lists = plan.n_lists;
   RAFT_EXPECTS(list_sizes.extent(0) == n_lists, "One list size per list");
   RAFT_EXPECTS(n_queries <= plan.n_queries, "The probe plan is too small for this batch");
-  auto stream = raft::resource::get_cuda_stream(res);
-  kernels::plan_scan<<<1, kernels::kScanThreads, 0, stream.get()>>>(
+  auto stream        = raft::resource::get_cuda_stream(res);
+  const auto buckets = kernels::buckets_of(plan.params);
+  // a plan without buckets scans one unit counter (its scan is on the path of every batch); one
+  // with two takes the three-counter scan, which measured faster than a two-counter one
+  const auto plan_scan =
+    buckets.n == 1 ? kernels::plan_scan<1> : kernels::plan_scan<kMaxPlanBuckets>;
+  plan_scan<<<1, kernels::kScanThreads, 0, stream.get()>>>(
     plan.list_query_counts.data(),
     list_sizes.data_handle(),
     static_cast<int>(n_lists),
     static_cast<int>(plan.params.rows_per_unit),
-    static_cast<int>(plan.params.queries_per_unit),
+    buckets,
     plan.list_query_offsets.data(),
     plan.list_unit_offsets.data(),
     plan.n_units.data(),
@@ -809,7 +937,8 @@ void make_plan_units(raft::resources const& res,
                                          static_cast<int>(n_queries),
                                          static_cast<int>(n_lists),
                                          static_cast<int>(plan.params.rows_per_unit),
-                                         static_cast<int>(plan.params.queries_per_unit),
+                                         buckets,
+                                         plan.n_units.data(),
                                          plan.params.tile_major,
                                          plan.list_queries.data(),
                                          plan.unit_list.data(),

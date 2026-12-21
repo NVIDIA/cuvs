@@ -65,8 +65,11 @@ __device__ __forceinline__ auto a_fragment(const uint32_t* block_words, int p) -
  * so the decisions equal the dp4a kernel's (same epilogue). The epilogue flushes one 8-query tile
  * at a time, so its pair arrays stay small (4 per lane).
  */
+/** Threads per block of the level-0 scans (kScanWarps warps). */
+constexpr int kScanThreads = 256;
+
 template <int NT, int NB>
-RAFT_KERNEL scan_mma_kernel(scan_args a)
+RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(scan_args a)
 {
   constexpr int G      = 8 * NT;
   constexpr int kWords = 2 * NB;
@@ -75,24 +78,38 @@ RAFT_KERNEL scan_mma_kernel(scan_args a)
   __shared__ query_params sqp[G];
   __shared__ pair_terms spt[G];
   __shared__ float s_scales[4];
-  const int64_t nu       = min(static_cast<int64_t>(*a.n_units), a.unit_capacity);
-  const int warp         = threadIdx.x >> 5;
-  const int lane         = threadIdx.x & 31;
-  const int gid          = lane >> 2;
-  const int tig          = lane & 3;
-  const int qstride      = static_cast<int>(a.padded_dim) + 16;
+  const int64_t u0  = first_unit(a);
+  const int64_t nu  = max(int64_t{0}, min(int64_t{a.n_units[a.unit_bucket]}, a.unit_capacity - u0));
+  const int warp    = threadIdx.x >> 5;
+  const int lane    = threadIdx.x & 31;
+  const int gid     = lane >> 2;
+  const int tig     = lane & 3;
+  const int qstride = static_cast<int>(a.padded_dim) + 16;
   const int n_chunks     = static_cast<int>(a.padded_dim / kChunkDim);
   const int64_t per      = (nu + gridDim.x - 1) / gridDim.x;
-  const int64_t ubeg     = blockIdx.x * per;
-  const int64_t uend     = min(nu, ubeg + per);
+  const int64_t ubeg     = u0 + blockIdx.x * per;
+  const int64_t uend     = min(u0 + nu, ubeg + per);
   const int64_t rb       = int64_t{a.padded_dim} * NB / 8;
   const uint32_t qs_lane = static_cast<uint32_t>(__cvta_generic_to_shared(qs_smem)) +
                            static_cast<uint32_t>((lane & 7) * qstride + (lane >> 3) * 16);
   int prev_l = -1, prev_g0 = -1, lend = 0, gq = 0;
   int64_t lbeg = 0;
+  // the next unit's description, loaded one unit ahead
+  int next_l = 0, next_g0 = 0, next_r0 = 0;
+  if (ubeg < uend) {
+    next_l  = a.unit_list[ubeg];
+    next_g0 = a.unit_q0[ubeg];
+    next_r0 = a.unit_row0[ubeg];
+  }
   for (int64_t u = ubeg; u < uend; u++) {
-    const int L  = a.unit_list[u];
-    const int g0 = a.unit_q0[u];
+    const int L       = next_l;
+    const int g0      = next_g0;
+    const int unit_r0 = next_r0;
+    if (u + 1 < uend) {
+      next_l  = a.unit_list[u + 1];
+      next_g0 = a.unit_q0[u + 1];
+      next_r0 = a.unit_row0[u + 1];
+    }
     if (L != prev_l || g0 != prev_g0) {
       __syncthreads();
       prev_l  = L;
@@ -118,7 +135,7 @@ RAFT_KERNEL scan_mma_kernel(scan_args a)
       }
       __syncthreads();
     }
-    const int r0      = a.unit_row0[u] + warp * 16;
+    const int r0      = unit_r0 + warp * 16;
     const int ra      = r0 + gid;
     const int rbw     = r0 + gid + 8;
     const bool ok_a   = ra < lend;
@@ -143,25 +160,36 @@ RAFT_KERNEL scan_mma_kernel(scan_args a)
         w[2 * i + 1]  = v.y;
       }
     };
-    uint32_t ca[kWords], cb[kWords];
+    // the codes two chunks ahead: chunk kc in (ca, cb), kc + 1 in (pa, pb), kc + 2 loading
+    uint32_t ca[kWords], cb[kWords], pa1[kWords], pb1[kWords];
     load_chunk(row_a, ok_a, 0, ca);
     load_chunk(row_b, ok_b, 0, cb);
+    load_chunk(row_a, ok_a && n_chunks > 1, 1, pa1);
+    load_chunk(row_b, ok_b && n_chunks > 1, 1, pb1);
+    // the rows' factors, loaded with the codes (they are needed only after the products)
+    float e_fra = 0.f, e_faa = 0.f, e_frb = 0.f, e_fab = 0.f;
+    const float4 fa =
+      ok_a ? load_factors0(a, pa, s_scales, e_fra, e_faa) : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 fb =
+      ok_b ? load_factors0(a, pb, s_scales, e_frb, e_fab) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll 1
     for (int kc = 0; kc < n_chunks; kc++) {
       uint32_t na[kWords], nb[kWords];
-      if (kc + 1 < n_chunks) {
-        load_chunk(row_a, ok_a, kc + 1, na);
-        load_chunk(row_b, ok_b, kc + 1, nb);
-      }
+      load_chunk(row_a, ok_a && kc + 2 < n_chunks, kc + 2, na);
+      load_chunk(row_b, ok_b && kc + 2 < n_chunks, kc + 2, nb);
+      // n-tiles of 8 queries holding a query of the group (gq is uniform over the block: a list
+      // often has fewer than G of the batch's queries)
       uint32_t bq[NT][4];
 #pragma unroll
       for (int j = 0; j < NT; j++) {
-        ldmatrix_x4(
-          bq[j][0],
-          bq[j][1],
-          bq[j][2],
-          bq[j][3],
-          qs_lane + static_cast<uint32_t>(j * 8 * qstride + kc * static_cast<int>(kChunkDim)));
+        if (8 * j < gq) {
+          ldmatrix_x4(
+            bq[j][0],
+            bq[j][1],
+            bq[j][2],
+            bq[j][3],
+            qs_lane + static_cast<uint32_t>(j * 8 * qstride + kc * static_cast<int>(kChunkDim)));
+        }
       }
 #pragma unroll
       for (int h = 0; h < 2; h++) {
@@ -172,24 +200,20 @@ RAFT_KERNEL scan_mma_kernel(scan_args a)
         const uint32_t x3 = a_fragment<NB>(cb + h * NB, 4 + tig);
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-          mma_s8_16832(acc[j], x0, x1, x2, x3, bq[j][2 * h], bq[j][2 * h + 1]);
+          if (8 * j < gq) { mma_s8_16832(acc[j], x0, x1, x2, x3, bq[j][2 * h], bq[j][2 * h + 1]); }
         }
       }
-      if (kc + 1 < n_chunks) {
 #pragma unroll
-        for (int i = 0; i < kWords; i++) {
-          ca[i] = na[i];
-          cb[i] = nb[i];
-        }
+      for (int i = 0; i < kWords; i++) {
+        ca[i]  = pa1[i];
+        cb[i]  = pb1[i];
+        pa1[i] = na[i];
+        pb1[i] = nb[i];
       }
     }
-    float e_fra = 0.f, e_faa = 0.f, e_frb = 0.f, e_fab = 0.f;
-    const float4 fa =
-      ok_a ? load_factors0(a, pa, s_scales, e_fra, e_faa) : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 fb =
-      ok_b ? load_factors0(a, pb, s_scales, e_frb, e_fab) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int j = 0; j < NT; j++) {
+      if (8 * j >= gq) { break; }  // uniform over the block
       key_t kin[4], kun[4], kch[4];
       float din[4];
       int nin = 0, nun = 0, nch = 0;
@@ -218,8 +242,8 @@ RAFT_KERNEL scan_mma_kernel(scan_args a)
                              nch);
       }
       warp_accept<4>(kin, din, nin, a.ids, a.accept);
-      warp_append<4>(kun, nun, a.undecided, a.accept);
-      warp_append<4>(kch, nch, a.check, a.accept);
+      warp_append<4>(kun, nun, static_cast<uint32_t>(L), a.undecided, a.accept);
+      warp_append<4>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
     }
   }
 }

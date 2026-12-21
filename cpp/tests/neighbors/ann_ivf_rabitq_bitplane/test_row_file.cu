@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../src/neighbors/ivf_rabitq/bitplane/row_file.hpp"
+#include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
 #include "../range_test_utils.cuh"
 #include "bitplane_test_data.cuh"
 #include "row_file_test_utils.cuh"
-
-#include "../../../src/neighbors/ivf_rabitq/bitplane/row_file.hpp"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 #include <cuvs/util/file_io.hpp>
@@ -15,6 +15,7 @@
 #include <raft/core/copy.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cuda_fp16.h>
@@ -634,6 +635,42 @@ TEST_F(IvfRabitqRowFileIndexTest, FileRowsMatchDeviceRows)
   rt::expect_identical(search(res_, true), exact);
 }
 
+/**
+ * With rows in a file, a cap without exact counts reads fewer rows: a query that holds max_k
+ * decided pairs takes no rows from the file, and the capped rows are pairs of the answer.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, MaxKReadsFewerFileRows)
+{
+  const auto full = search(res_, false);
+  index_->update_rows(res_, row_file{file_.path, 8});
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  range_search_params p;
+  auto all = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  p.max_k  = 1;
+  auto cut = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  ASSERT_GT(all.file_rows, 0);
+  EXPECT_LT(cut.file_rows, all.file_rows / 2);
+  p.exact_totals = true;
+  EXPECT_EQ(detail::bitplane::trace_range_search(res_, p, *index_, qv, rv).file_rows,
+            all.file_rows);
+  p.exact_totals = false;
+  auto csr       = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, nq_, n_);
+  range_search(res_, p, *index_, qv, rv, std::nullopt, csr);
+  auto got = rt::to_host_csr(res_, csr);
+  for (int64_t q = 0; q < nq_; q++) {
+    const int64_t total = full.offsets[q + 1] - full.offsets[q];
+    ASSERT_EQ(got.offsets[q + 1] - got.offsets[q], std::min<int64_t>(total, 1)) << q;
+    if (total > 0) {
+      const auto id = got.indices[got.offsets[q]];
+      EXPECT_TRUE(std::find(full.indices.begin() + full.offsets[q],
+                            full.indices.begin() + full.offsets[q + 1],
+                            id) != full.indices.begin() + full.offsets[q + 1])
+        << q;
+    }
+  }
+}
+
 TEST_F(IvfRabitqRowFileIndexTest, RejectsWrongFiles)
 {
   // every mode checks the size and the fingerprint (pinned reads the rows first)
@@ -772,6 +809,121 @@ TEST_F(IvfRabitqRowFileIndexTest, RowsOfALargerFile)
                raft::logic_error);
   EXPECT_THROW(index_->update_rows(res_, row_file{larger.path, offset + dim_ * sizeof(float)}),
                raft::logic_error);
+}
+
+/**
+ * The exact level reads the file rows of a batch in chunks bounded by the free workspace: with a
+ * small workspace (several chunks per batch) the answer is the same bytes as with a large one.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, ChunkedRowsUnderASmallWorkspace)
+{
+  index_->update_rows(res_, row_file{file_.path, 8});
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, size_t{24} << 20);
+  for (bool exact : {false, true}) {
+    range_search_params sp;
+    sp.exact     = exact;
+    sp.max_batch = 4;  // the same batches under both workspaces
+    auto run     = [&](raft::resources const& r) {
+      auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq_, n_);
+      range_search(r,
+                   sp,
+                   *index_,
+                   raft::make_const_mdspan(d_queries_.view()),
+                   raft::make_const_mdspan(d_radii_.view()),
+                   std::nullopt,
+                   csr);
+      return rt::to_host_csr(r, csr);
+    };
+    const auto& reader = index_->row_file_data()->reader;
+    const auto g0      = reader.stats().gathers;
+    const auto big     = run(res_);
+    const auto g1      = reader.stats().gathers;
+    const auto got     = run(small);
+    const auto g2      = reader.stats().gathers;
+    rt::expect_identical(got, big);
+    if (exact) { EXPECT_GT(g2 - g1, g1 - g0) << "the small workspace must read in more chunks"; }
+  }
+}
+
+/**
+ * A row larger than the chunk limit: every chunk holds one row (one gather per distinct row), with
+ * the same answer. The pinned pool stays within its cap.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, OneRowPerChunk)
+{
+  const auto approx = search(res_, false);
+  const auto exact  = search(res_, true);
+  index_->update_rows(res_, row_file{file_.path, 8});
+  const auto file = index_->row_file_data();
+  file->set_chunk_bytes_limit(1);
+  const auto s0 = file->reader.stats();
+  rt::expect_identical(search(res_, false), approx);
+  rt::expect_identical(search(res_, true), exact);
+  const auto s1 = file->reader.stats();
+  EXPECT_GT(s1.records, s0.records);
+  EXPECT_EQ(s1.gathers - s0.gathers, s1.records - s0.records) << "one row per chunk";
+  EXPECT_GT(file->pooled_bytes(), 0u);
+  EXPECT_LE(file->pooled_bytes(), detail::bitplane::row_file_source::kMaxPooledBytes);
+}
+
+/**
+ * Half rows with the cosine metric (the exact level normalizes the rows on the fly) and a host id
+ * map: file rows in one chunk and one row per chunk give the answer of device rows.
+ */
+TEST(IvfRabitqRowFileHalf, CosineHalfRowsMatchDeviceRows)
+{
+  raft::resources res;
+  const int64_t n = 4000, nq = 24;
+  const uint32_t dim = 64;
+  auto data          = test::clustered_data(n, dim, 8, 11);
+  std::vector<half> rows(data.size());
+  for (size_t i = 0; i < data.size(); i++) {
+    rows[i] = __float2half(data[i]);
+    data[i] = __half2float(rows[i]);  // the reference is computed on the rounded rows
+  }
+  std::vector<float> queries(data.begin(), data.begin() + nq * dim);
+  for (auto& v : queries) {
+    v += 0.01f;
+  }
+  auto d_rows     = test::to_device(res, rows, n, dim);
+  auto d_data     = test::to_device(res, data, n, dim);
+  auto d_queries  = test::to_device(res, queries, nq, dim);
+  const auto dist = rt::brute_force_distances<float>(
+    res, d_data.data_handle(), n, d_queries.data_handle(), nq, dim, DistanceType::CosineExpanded);
+  auto radii   = rt::kth_radii(dist, n, nq, DistanceType::CosineExpanded, 60);
+  auto d_radii = test::to_device(res, radii);
+  bitplane_index_params ip;
+  ip.metric        = DistanceType::CosineExpanded;
+  ip.n_lists       = 16;
+  ip.bits_per_dim  = 6;
+  ip.device_levels = 1;
+  ip.id_map        = memory_placement::host;
+  auto index       = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+  auto search      = [&](bool exact) {
+    range_search_params sp;
+    sp.exact = exact;
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq, n);
+    range_search(res,
+                 sp,
+                 index,
+                 raft::make_const_mdspan(d_queries.view()),
+                 raft::make_const_mdspan(d_radii.view()),
+                 std::nullopt,
+                 csr);
+    return rt::to_host_csr(res, csr);
+  };
+  const auto approx = search(false);
+  const auto exact  = search(true);
+  EXPECT_GT(exact.offsets.back(), 0);
+  test::temp_file file("ivf_rabitq_row_file_half");
+  test::write_bin_file(file.path, rows.data(), n, dim, sizeof(half), 8);
+  index.update_rows(res, row_file{file.path, 8});
+  rt::expect_identical(search(false), approx);
+  rt::expect_identical(search(true), exact);
+  index.row_file_data()->set_chunk_bytes_limit(1);
+  rt::expect_identical(search(false), approx);
+  rt::expect_identical(search(true), exact);
 }
 
 /** Two host threads, each with its own resources, search one index with file rows at once. */

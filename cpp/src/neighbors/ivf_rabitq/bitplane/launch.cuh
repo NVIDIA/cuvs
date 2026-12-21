@@ -45,4 +45,12 @@ auto cached_error_multiplier(double probability, int64_t padded_dim) -> double;
 /** Number of SMs of the current device (cached per device). */
 auto sm_count() -> int;
 
+/**
+ * Grid of a persistent kernel on the current device: its resident blocks per SM at `threads`
+ * threads and `smem` bytes of dynamic shared memory, times the SM count (at least one block).
+ * Cached per (device, kernel, threads, smem); with `smem` above the default limit, the kernel's
+ * dynamic shared memory limit is raised first (once).
+ */
+auto persistent_grid(const void* kernel, int threads, size_t smem) -> int;
+
 }  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane

@@ -23,6 +23,7 @@
 
 #include <cuda/memory_resource>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -42,8 +43,10 @@
  *
  * A work unit is (list, first row within the list, first index into the list's queries): a tile
  * of at most `rows_per_unit` rows of one list, against a group of at most `queries_per_unit` of
- * the queries probing it. Nothing is copied to the host: the scan kernels read the number of
- * units from device memory.
+ * the queries probing it. With further buckets (`bucket_queries_per_unit`), the lists probed by
+ * more queries take larger groups, and the units of each bucket follow those of the buckets before
+ * it, so that a scan of each bucket takes a contiguous range. Nothing is copied to the host: the
+ * scan kernels read the number of units from device memory.
  *
  * The kernels and the functions below are compiled once, in probe_plan.cu, instead of in every
  * TU of the indexes that use them.
@@ -57,23 +60,67 @@ namespace cuvs::neighbors::detail::range {
  */
 constexpr int64_t kSkinnyMaxQueries = 16;
 
+/** The most buckets of a plan's lists by number of probing queries (see probe_plan_params). */
+constexpr int kMaxPlanBuckets = 3;
+
 /** Shape of the work units of a probe plan. */
 struct probe_plan_params {
   /** Rows of one list per work unit (a multiple of 32). */
   uint32_t rows_per_unit = 1024;
-  /** Queries per work unit (at most). */
+  /** Queries per work unit (at most), of the lists in bucket 0. */
   uint32_t queries_per_unit = 32;
+  /**
+   * Further buckets of lists (0: none from this entry on): bucket k + 1 holds the lists probed by
+   * more than `bucket_above[k]` queries (and by at most `bucket_above[k + 1]`), in groups of
+   * `bucket_queries_per_unit[k]` queries; bucket 0 holds the others. The thresholds increase, and
+   * the groups do not decrease from `queries_per_unit` on. Buckets need materialized units.
+   */
+  uint32_t bucket_queries_per_unit[kMaxPlanBuckets - 1] = {};
+  int32_t bucket_above[kMaxPlanBuckets - 1]             = {};
   /** Order units tile by tile (all query groups of a tile, then the next tile) instead of group
    * by group. */
   bool tile_major = false;
   /**
    * Write every unit to `unit_list` / `unit_row0` / `unit_query0` (sized from a host bound of
-   * ceil(n_queries / queries_per_unit) * (ceil(total_rows / rows_per_unit) + n_lists) units, which
-   * must stay below 2^31). Without, a scan decodes unit u on the device with plan_unit_at from the
+   * max_list_groups(n_queries) * (ceil(total_rows / rows_per_unit) + n_lists) units, which must
+   * stay below 2^31). Without, a scan decodes unit u on the device with plan_unit_at from the
    * per-list unit offsets, and the plan holds no per-unit array: its size grows with the batch and
    * the lists, not with the row tiles.
    */
   bool materialize_units = true;
+
+  /** Buckets in use (1 without further buckets). */
+  [[nodiscard]] auto n_buckets() const -> int
+  {
+    int n = 1;
+    while (n < kMaxPlanBuckets && bucket_queries_per_unit[n - 1] > 0) {
+      n++;
+    }
+    return n;
+  }
+  /** Queries per unit of the last bucket: the only one whose lists any number of queries probe. */
+  [[nodiscard]] auto last_queries_per_unit() const -> uint32_t
+  {
+    const int n = n_buckets();
+    return n == 1 ? queries_per_unit : bucket_queries_per_unit[n - 2];
+  }
+  /**
+   * The most query groups of one list in a plan of `n_queries` queries: the lists of bucket k are
+   * probed by at most bucket_above[k] queries (those of the last bucket by `n_queries`), in groups
+   * of the bucket's size. The unit arrays hold this many groups per row tile of every list (see
+   * probe_plan::checked_unit_capacity).
+   */
+  [[nodiscard]] auto max_list_groups(int64_t n_queries) const -> int64_t
+  {
+    const int n    = n_buckets();
+    int64_t groups = 0;
+    for (int k = 0; k < n; k++) {
+      const uint32_t qpu = k == 0 ? queries_per_unit : bucket_queries_per_unit[k - 1];
+      const int64_t most = k + 1 < n ? std::min<int64_t>(n_queries, bucket_above[k]) : n_queries;
+      groups             = std::max(groups, raft::div_rounding_up_safe<int64_t>(most, qpu));
+    }
+    return groups;
+  }
 };
 
 /** Indices of the statistics a plan records (device, `int64_t`). */
@@ -114,13 +161,20 @@ struct probe_plan {
   device_array<int32_t> list_query_offsets;
   /** list -> queries CSR values (query indices, ascending within a list) [n_queries * n_lists]. */
   device_array<int32_t> list_queries;
-  /** First unit of each list [n_lists + 1] (64-bit; the last element is the number of units). */
+  /**
+   * First unit of each list within its bucket [n_lists + 1] (64-bit; the last element is the number
+   * of units); a list's units in bucket k start after the n_units[0] + ... + n_units[k - 1] units
+   * of the buckets before it.
+   */
   device_array<int64_t> list_unit_offsets;
   /** Work units: list, first row within the list, first index into `list_queries`. */
   device_array<int32_t> unit_list;
   device_array<int32_t> unit_row0;
   device_array<int32_t> unit_query0;
-  /** Number of units [1] (with materialized units; else min(units, 2^31 - 1), see stats). */
+  /**
+   * Number of units of each bucket [kMaxPlanBuckets] (0 for the unused ones). With materialized
+   * units; else min(units, 2^31 - 1) in bucket 0, see stats.
+   */
   device_array<int32_t> n_units;
   /** plan_stat counters [kNumPlanStats]. */
   device_array<int64_t> stats;
@@ -134,13 +188,30 @@ struct probe_plan {
     RAFT_EXPECTS(params.rows_per_unit > 0 && params.rows_per_unit % 32 == 0,
                  "rows_per_unit must be a positive multiple of 32");
     RAFT_EXPECTS(params.queries_per_unit > 0, "queries_per_unit must be positive");
+    for (int k = 0; k + 1 < kMaxPlanBuckets; k++) {
+      const uint32_t qpu = params.bucket_queries_per_unit[k];
+      if (qpu == 0) {
+        RAFT_EXPECTS(k + 2 >= kMaxPlanBuckets || params.bucket_queries_per_unit[k + 1] == 0,
+                     "The buckets of a plan are a prefix of bucket_queries_per_unit");
+        continue;
+      }
+      const uint32_t prev_qpu =
+        k == 0 ? params.queries_per_unit : params.bucket_queries_per_unit[k - 1];
+      const int32_t prev_above = k == 0 ? -1 : params.bucket_above[k - 1];
+      RAFT_EXPECTS(
+        params.materialize_units && qpu >= prev_qpu && params.bucket_above[k] > prev_above,
+        "A bucket needs materialized units, a group at least as large as the bucket's "
+        "before it, and a larger threshold");
+    }
     RAFT_EXPECTS(n_queries >= 0 && n_lists >= 0 && total_rows >= 0, "Negative plan sizes");
     // the list -> queries CSR has int32 offsets: n_queries * n_lists probes at most
     RAFT_EXPECTS(n_lists == 0 || n_queries <= std::numeric_limits<int32_t>::max() / n_lists,
                  "Too many queries in one range-search batch for this many lists");
     if (!params.materialize_units) { return 0; }
+    // a list of `size` rows probed by `c` queries has ceil(size / rows_per_unit) <= size /
+    // rows_per_unit + 1 tiles in at most max_list_groups(n_queries) groups
     const int64_t capacity =
-      raft::div_rounding_up_safe<int64_t>(n_queries, params.queries_per_unit) *
+      params.max_list_groups(n_queries) *
       (raft::div_rounding_up_safe<int64_t>(total_rows, params.rows_per_unit) + n_lists);
     RAFT_EXPECTS(capacity <= std::numeric_limits<int32_t>::max(),
                  "Too many queries in one range-search batch for this many lists");
@@ -157,14 +228,30 @@ struct probe_plan {
       n_lists(n_lists),
       params(params),
       unit_capacity(checked_unit_capacity(n_queries, n_lists, total_rows, params)),
-      storage(layout(nullptr).bytes, raft::resource::get_cuda_stream(res), mr)
+      storage(layout(n_queries, n_lists, unit_capacity, nullptr).bytes,
+              raft::resource::get_cuda_stream(res),
+              mr)
   {
-    layout(this);
+    layout(n_queries, n_lists, unit_capacity, this);
+  }
+
+  /** The bytes of the storage of a plan with these sizes and parameters (allocates nothing). */
+  static auto storage_bytes(int64_t n_queries,
+                            int64_t n_lists,
+                            int64_t total_rows,
+                            const probe_plan_params& params) -> size_t
+  {
+    return layout(n_queries,
+                  n_lists,
+                  checked_unit_capacity(n_queries, n_lists, total_rows, params),
+                  nullptr)
+      .bytes;
   }
 
  private:
   /** Sizes the arrays; with a plan, also points its arrays into its storage. */
-  auto layout(probe_plan* p) const -> buffer_layout
+  static auto layout(int64_t n_queries, int64_t n_lists, int64_t unit_capacity, probe_plan* p)
+    -> buffer_layout
   {
     buffer_layout l;
     const auto nq = static_cast<size_t>(n_queries), nl = static_cast<size_t>(n_lists);
@@ -175,7 +262,7 @@ struct probe_plan {
     const size_t o_lo = l.add<int32_t>(nl + 1), o_lq = l.add<int32_t>(nq * nl);
     const size_t o_lu = l.add<int64_t>(nl + 1), o_ul = l.add<int32_t>(nu),
                  o_ur = l.add<int32_t>(nu);
-    const size_t o_uq = l.add<int32_t>(nu), o_nu = l.add<int32_t>(1);
+    const size_t o_uq = l.add<int32_t>(nu), o_nu = l.add<int32_t>(kMaxPlanBuckets);
     const size_t o_st = l.add<int64_t>(kNumPlanStats);
     if (p != nullptr) {
       void* b               = p->storage.data();
@@ -190,7 +277,7 @@ struct probe_plan {
       p->unit_list          = buffer_layout::carve<int32_t>(b, o_ul, nu);
       p->unit_row0          = buffer_layout::carve<int32_t>(b, o_ur, nu);
       p->unit_query0        = buffer_layout::carve<int32_t>(b, o_uq, nu);
-      p->n_units            = buffer_layout::carve<int32_t>(b, o_nu, 1);
+      p->n_units            = buffer_layout::carve<int32_t>(b, o_nu, kMaxPlanBuckets);
       p->stats              = buffer_layout::carve<int64_t>(b, o_st, kNumPlanStats);
     }
     return l;

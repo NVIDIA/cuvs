@@ -29,14 +29,20 @@
 #include <raft/core/resources.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/error.hpp>
 
 #include <cub/block/block_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -100,28 +106,81 @@ inline auto filter_bits(const cuvs::neighbors::filtering::base_filter& f) -> rd:
   return b;
 }
 
-/** Dataset ids of the pairs of a key buffer. */
-RAFT_KERNEL pair_ids_kernel(key_source in,
-                            int64_t m,
-                            const int64_t* __restrict__ ids,
-                            int64_t* __restrict__ out)
+/** The dataset id (as unsigned) and the query of every pair of a key buffer. */
+RAFT_KERNEL pair_rows_kernel(key_source in,
+                             int64_t m,
+                             const int64_t* __restrict__ ids,
+                             uint64_t* __restrict__ rows,
+                             uint32_t* __restrict__ queries)
 {
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
        i += int64_t{gridDim.x} * blockDim.x) {
-    out[i] = ids[static_cast<uint32_t>(key_at(in, i))];
+    uint32_t q = 0;
+    rows[i]    = static_cast<uint64_t>(ids[key_position(key_at(in, i, q))]);
+    queries[i] = q;
+  }
+}
+
+/** 1 where the sorted rows start a new row, else 0. */
+RAFT_KERNEL row_heads_kernel(const uint64_t* __restrict__ sorted,
+                             int64_t m,
+                             int64_t* __restrict__ heads)
+{
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    heads[i] = (i == 0 || sorted[i] != sorted[i - 1]) ? 1 : 0;
+  }
+}
+
+/** The distinct rows of the sorted rows, by their slots (1 + the row's index among them). */
+RAFT_KERNEL distinct_rows_kernel(const uint64_t* __restrict__ sorted,
+                                 const int64_t* __restrict__ slots,
+                                 int64_t m,
+                                 int64_t* __restrict__ distinct)
+{
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    if (i == 0 || sorted[i] != sorted[i - 1]) {
+      distinct[slots[i] - 1] = static_cast<int64_t>(sorted[i]);
+    }
   }
 }
 
 /**
- * Optional device-side counters of a search, for benchmarks and diagnostics (not part of the
- * public API): `plan_stats` receives the probe plan's statistics (`rd::plan_stat`), and
- * `level_counts` the number of pairs each code level passed on (index l for level l; the last
- * level's count is the pairs the exact level received, with the accepted pairs in exact mode).
- * Copied asynchronously at the end of a batch (the last batch, when there are several).
+ * bounds[c] = the first sorted pair whose row is in chunk c (the distinct rows
+ * [c * rows_per_chunk, (c + 1) * rows_per_chunk)), for c = 0 .. n_chunks (bounds[n_chunks] = m).
+ */
+RAFT_KERNEL chunk_bounds_kernel(const int64_t* __restrict__ slots,
+                                int64_t m,
+                                int64_t rows_per_chunk,
+                                int64_t n_chunks,
+                                int64_t* __restrict__ bounds)
+{
+  const int64_t c = blockIdx.x * int64_t{blockDim.x} + threadIdx.x;
+  if (c > n_chunks) { return; }
+  const int64_t first = c * rows_per_chunk + 1;  // the chunk's first slot
+  int64_t lo = 0, hi = m;                        // the first pair with slots >= first
+  while (lo < hi) {
+    const int64_t mid = (lo + hi) / 2;
+    if (slots[mid] < first) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  bounds[c] = c == n_chunks ? m : lo;
+}
+
+/**
+ * Optional device-side counters of a search, for the unit tests (see trace_range_search; not part
+ * of the public API): `level_counts` receives the number of pairs each code level passed on (index
+ * l for level l; the last level's count is the pairs the exact level received, with the accepted
+ * pairs in exact mode), copied asynchronously by every batch (so the last batch's, when there are
+ * several). `file_rows` (host) is increased by the rows the exact level reads from a row file.
  */
 struct search_trace {
-  int64_t* plan_stats   = nullptr;  ///< [rd::kNumPlanStats]
   int64_t* level_counts = nullptr;  ///< [n_levels]
+  int64_t* file_rows    = nullptr;  ///< host, [1]
 };
 
 /** One block: offsets[i] = sum of min(counts[j], per_query) for j < i, for i = 0..n. */
@@ -151,42 +210,63 @@ RAFT_KERNEL __launch_bounds__(kBandScanThreads)
   if (threadIdx.x == 0) { offsets[n] = carry; }
 }
 
+/**
+ * Sub-arrays of one workspace allocation: `add` reserves an aligned range of `n` elements and
+ * returns its byte offset; `at` gives its address once the allocation exists. A search takes its
+ * per-batch arrays from one allocation (one workspace call instead of one per array).
+ */
+struct carve_layout {
+  static constexpr size_t kAlign = 256;
+  size_t bytes                   = 0;
+  template <typename T>
+  auto add(size_t n) -> size_t
+  {
+    const size_t off = bytes;
+    bytes            = (bytes + n * sizeof(T) + kAlign - 1) / kAlign * kAlign;
+    return off;
+  }
+  template <typename T>
+  static auto at(uint8_t* base, size_t off) -> T*
+  {
+    return reinterpret_cast<T*>(base + off);
+  }
+};
+
 /** One per-query buffer of pair keys between levels (see key_sink / key_source). */
 struct band {
-  band(raft::resources const& res, int64_t n_queries, uint32_t per_query)
-    : keys(static_cast<size_t>(n_queries) * per_query,
-           raft::resource::get_cuda_stream(res),
-           raft::resource::get_workspace_resource_ref(res)),
-      counts(n_queries,
-             raft::resource::get_cuda_stream(res),
-             raft::resource::get_workspace_resource_ref(res)),
-      offsets(n_queries + 1,
-              raft::resource::get_cuda_stream(res),
-              raft::resource::get_workspace_resource_ref(res)),
-      n(static_cast<uint32_t>(n_queries)),
-      pq(per_query)
+  key_t* keys                = nullptr;
+  unsigned long long* counts = nullptr;
+  int64_t* offsets           = nullptr;
+  uint32_t n                 = 0;
+  uint32_t pq                = 0;
+  size_t keys_off = 0, counts_off = 0, offsets_off = 0;
+
+  /** Reserve the buffers of `n_queries` queries in a workspace layout. */
+  band(carve_layout& layout, int64_t n_queries, uint32_t per_query)
+    : n(static_cast<uint32_t>(n_queries)), pq(per_query)
   {
+    keys_off    = layout.add<key_t>(static_cast<size_t>(n_queries) * per_query);
+    counts_off  = layout.add<unsigned long long>(n_queries);
+    offsets_off = layout.add<int64_t>(n_queries + 1);
+  }
+  void attach(uint8_t* base)
+  {
+    keys    = carve_layout::at<key_t>(base, keys_off);
+    counts  = carve_layout::at<unsigned long long>(base, counts_off);
+    offsets = carve_layout::at<int64_t>(base, offsets_off);
   }
   void reset(cudaStream_t stream)
   {
-    RAFT_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, sizeof(unsigned long long) * n, stream));
+    RAFT_CUDA_TRY(cudaMemsetAsync(counts, 0, sizeof(unsigned long long) * n, stream));
   }
   /** The flat view, after the level writing it has run. */
   void finish(cudaStream_t stream)
   {
-    band_offsets_kernel<<<1, kBandScanThreads, 0, stream>>>(counts.data(), n, pq, offsets.data());
+    band_offsets_kernel<<<1, kBandScanThreads, 0, stream>>>(counts, n, pq, offsets);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
-  [[nodiscard]] auto sink() -> key_sink { return key_sink{keys.data(), counts.data(), pq}; }
-  [[nodiscard]] auto source() const -> key_source
-  {
-    return key_source{keys.data(), offsets.data(), pq, n};
-  }
-  rmm::device_uvector<key_t> keys;
-  rmm::device_uvector<unsigned long long> counts;
-  rmm::device_uvector<int64_t> offsets;
-  uint32_t n;
-  uint32_t pq;
+  [[nodiscard]] auto sink() const -> key_sink { return key_sink{keys, counts, pq}; }
+  [[nodiscard]] auto source() const -> key_source { return key_source{keys, offsets, pq, n}; }
 };
 
 /**
@@ -220,17 +300,191 @@ inline void stop_full_queries(const key_sink& keys,
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
+/** Two CUDA events (no timing), destroyed with the object. */
+struct event_pair {
+  cudaEvent_t e[2] = {nullptr, nullptr};
+  event_pair()
+  {
+    for (auto& x : e) {
+      RAFT_CUDA_TRY(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
+    }
+  }
+  event_pair(const event_pair&)                    = delete;
+  auto operator=(const event_pair&) -> event_pair& = delete;
+  ~event_pair()
+  {
+    for (auto x : e) {
+      if (x != nullptr) { cudaEventDestroy(x); }
+    }
+  }
+};
+
+/**
+ * The exact level of a batch whose rows are read from a file. The pairs are sorted by row on the
+ * device (the id map is read once per pair) and their distinct rows read in chunks of consecutive
+ * rows. Each chunk takes at most an eighth of the free workspace on the device (at least 1 MiB),
+ * and at most the row file's chunk limit of pinned staging. Two chunks are in flight: while one is
+ * copied to the device and decided, the next is read. A pair is decided once, in its row's chunk;
+ * the answer does not depend on the chunks. The stream is synchronized to plan the reads, before a
+ * staging buffer is reused, and at the end.
+ */
+template <typename T, typename Launch>
+void gather_and_decide(raft::resources const& res,
+                       const bitplane_index<T, int64_t>& index,
+                       row_file_source& file,
+                       key_source pairs,
+                       exact_args<T>& ea,
+                       Launch&& launch_exact,
+                       int64_t* rows_read = nullptr)
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto mr     = raft::resource::get_workspace_resource_ref(res);
+  int64_t m   = 0;
+  raft::copy(&m, pairs.offsets + pairs.n_queries, 1, stream);
+  raft::resource::sync_stream(res);
+  if (m == 0) { return; }
+  // the pairs' rows and queries, sorted by row
+  int end_bit = 1;
+  while (end_bit < 64 && (uint64_t{1} << end_bit) < static_cast<uint64_t>(index.size())) {
+    end_bit++;
+  }
+  rmm::device_uvector<uint64_t> rows(m, stream, mr);
+  rmm::device_uvector<uint32_t> queries(m, stream, mr);
+  {
+    rmm::device_uvector<uint64_t> rows_in(m, stream, mr);
+    rmm::device_uvector<uint32_t> queries_in(m, stream, mr);
+    pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+      pairs, m, index.indices().data_handle(), rows_in.data(), queries_in.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    size_t temp_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                  temp_bytes,
+                                                  rows_in.data(),
+                                                  rows.data(),
+                                                  queries_in.data(),
+                                                  queries.data(),
+                                                  m,
+                                                  0,
+                                                  end_bit,
+                                                  stream.get()));
+    rmm::device_buffer temp(temp_bytes, stream, mr);
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp.data(),
+                                                  temp_bytes,
+                                                  rows_in.data(),
+                                                  rows.data(),
+                                                  queries_in.data(),
+                                                  queries.data(),
+                                                  m,
+                                                  0,
+                                                  end_bit,
+                                                  stream.get()));
+  }
+  // the slot of every pair's row: 1 + its index among the distinct rows
+  rmm::device_uvector<int64_t> slots(m, stream, mr);
+  {
+    rmm::device_uvector<int64_t> heads(m, stream, mr);
+    row_heads_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(rows.data(), m, heads.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    size_t temp_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      nullptr, temp_bytes, heads.data(), slots.data(), m, stream.get()));
+    rmm::device_buffer temp(temp_bytes, stream, mr);
+    RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      temp.data(), temp_bytes, heads.data(), slots.data(), m, stream.get()));
+  }
+  int64_t n_ids = 0;
+  raft::copy(&n_ids, slots.data() + m - 1, 1, stream);
+  raft::resource::sync_stream(res);
+  if (rows_read != nullptr) { *rows_read += n_ids; }
+  // the distinct rows, on the host for the read plans (pinned when the pool takes them)
+  const uint64_t id_bytes = sizeof(int64_t) * static_cast<uint64_t>(n_ids);
+  row_file_source::lease id_lease;
+  std::vector<int64_t> id_vector;
+  int64_t* ids = nullptr;
+  if (id_bytes <= row_file_source::kMaxPooledBuffer) {
+    id_lease = file.acquire(id_bytes);
+    ids      = reinterpret_cast<int64_t*>(id_lease.data());
+  } else {
+    id_vector.resize(n_ids);
+    ids = id_vector.data();
+  }
+  {
+    rmm::device_uvector<int64_t> distinct(n_ids, stream, mr);
+    distinct_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+      rows.data(), slots.data(), m, distinct.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    raft::copy(ids, distinct.data(), n_ids, stream);
+  }
+  // the chunks: their pairs' bounds
+  constexpr uint64_t kAlign = 256;
+  constexpr uint64_t kPage  = cuvs::util::file_record_reader::kAlignment;
+  const uint64_t row_bytes  = file.reader.record_bytes();
+  // an upper bound of a row's staging (its aligned extent) and offset
+  const uint64_t per_row = (row_bytes + kPage - 1) / kPage * kPage + kPage + sizeof(uint64_t);
+  const uint64_t budget  = std::min<uint64_t>(
+    file.chunk_bytes_limit(),
+    std::max<uint64_t>(uint64_t{1} << 20, raft::resource::get_workspace_free_bytes(res) / 8));
+  const int64_t chunk_rows =
+    budget > kAlign + per_row ? static_cast<int64_t>((budget - kAlign) / per_row) : 1;
+  const int64_t n_chunks = (n_ids + chunk_rows - 1) / chunk_rows;
+  rmm::device_uvector<int64_t> bounds(n_chunks + 1, stream, mr);
+  chunk_bounds_kernel<<<grid_for(n_chunks + 1, 256), 256, 0, stream.get()>>>(
+    slots.data(), m, chunk_rows, n_chunks, bounds.data());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  raft::resource::sync_stream(res);
+  ea.pair_bounds  = bounds.data();
+  ea.pair_rows    = rows.data();
+  ea.pair_queries = queries.data();
+  ea.pair_slots   = slots.data();
+  // two chunks in flight: chunk c uses staging[c % 2] and device[c % 2] until done[c % 2]
+  row_file_source::lease staging[2];
+  rmm::device_uvector<uint8_t> device[2] = {rmm::device_uvector<uint8_t>(0, stream, mr),
+                                            rmm::device_uvector<uint8_t>(0, stream, mr)};
+  event_pair done;
+  try {
+    for (int64_t c = 0; c < n_chunks; c++) {
+      const int k = static_cast<int>(c & 1);
+      if (c >= 2) { RAFT_CUDA_TRY(cudaEventSynchronize(done.e[k])); }
+      const int64_t c0        = c * chunk_rows;
+      const auto n            = static_cast<uint64_t>(std::min(chunk_rows, n_ids - c0));
+      const auto gather       = file.reader.make_plan(ids + c0, n);
+      const uint64_t offs_off = (gather.staging_bytes + kAlign - 1) / kAlign * kAlign;
+      const uint64_t bytes    = offs_off + sizeof(uint64_t) * n;
+      if (staging[k].size() < bytes) { staging[k] = file.acquire(bytes); }
+      file.reader.read(gather, staging[k].data());
+      auto* offsets = reinterpret_cast<uint64_t*>(staging[k].data() + offs_off);
+      for (uint64_t i = 0; i < n; i++) {
+        offsets[i] = gather.record_offsets[i] / sizeof(T);
+      }
+      if (device[k].size() < bytes) { device[k].resize(bytes, stream); }
+      raft::copy(device[k].data(), staging[k].data(), bytes, stream);
+      ea.rows        = reinterpret_cast<const T*>(device[k].data());
+      ea.row_offsets = reinterpret_cast<const uint64_t*>(device[k].data() + offs_off);
+      ea.pair_bounds = bounds.data() + c;
+      ea.slot0       = c0 + 1;
+      launch_exact();
+      RAFT_CUDA_TRY(cudaEventRecord(done.e[k], stream.get()));
+    }
+  } catch (...) {
+    cudaStreamSynchronize(stream.get());  // the copies out of the staging buffers
+    throw;
+  }
+  raft::resource::sync_stream(res);  // before the staging buffers return to the pool
+}
+
 template <typename T>
 void search_into_sink(raft::resources const& res,
                       const range_search_params& params,
                       const bitplane_index<T, int64_t>& index,
+                      const std::shared_ptr<row_file_source>& row_file,
                       raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
                       raft::device_vector_view<const float, int64_t> radii,
                       std::optional<raft::device_vector_view<const float, int64_t>> margins,
                       uint32_t per_query,
                       const accept_sink& out,
                       rd::filter_bitset bitset  = {},
-                      const search_trace& trace = {})
+                      const search_trace& trace = {},
+                      bool* scanning            = nullptr)
 {
   const int64_t b = queries.extent(0);
   if (b == 0) { return; }
@@ -252,34 +506,46 @@ void search_into_sink(raft::resources const& res,
   const double gamma_padded = fp32_gamma(pd) + 0x1p-23;
   const float kappa         = index.rotation_error();
 
+  // the per-batch arrays, from one workspace allocation: prepared queries, then the per-query
+  // buffers of undecided pairs (two for the refine levels, ping-pong, one for the exact level,
+  // which also gets every code-accepted pair in exact mode)
+  const uint32_t n_refine = n_levels - 1;
+  const int n_bands       = n_refine == 0 ? 0 : (n_refine == 1 ? 1 : 2);
+  carve_layout cl;
+  const size_t qs_off  = cl.add<float>(b * pd);
+  const size_t u_off   = cl.add<float>(b * pd);
+  const size_t q8_off  = cl.add<int8_t>(b * pd);
+  const size_t qn2_off = cl.add<double>(b);
+  const size_t qp_off  = cl.add<query_params>(b);
+  const size_t qc_off  = cl.add<float>(cosine ? b * dim : 0);
+  band bands[3]        = {band(cl, b, per_query),
+                          band(cl, n_bands >= 1 ? b : 0, per_query),
+                          band(cl, n_bands >= 2 ? b : 0, per_query)};
+  rmm::device_uvector<uint8_t> work(cl.bytes, stream, mr);
+  for (int i = 0; i <= n_bands; i++) {
+    bands[i].attach(work.data());
+    bands[i].reset(stream.get());
+  }
+  auto* qs  = carve_layout::at<float>(work.data(), qs_off);
+  auto* u   = carve_layout::at<float>(work.data(), u_off);
+  auto* q8  = carve_layout::at<int8_t>(work.data(), q8_off);
+  auto* qn2 = carve_layout::at<double>(work.data(), qn2_off);
+  auto* qp  = carve_layout::at<query_params>(work.data(), qp_off);
+  auto* qc  = carve_layout::at<float>(work.data(), qc_off);
+
   // 1. prep: the queries the scores use, rotated, quantized
-  rmm::device_uvector<float> qs(b * pd, stream, mr);
-  rmm::device_uvector<float> u(b * pd, stream, mr);
-  rmm::device_uvector<int8_t> q8(b * pd, stream, mr);
-  rmm::device_uvector<double> qn2(b, stream, mr);
-  rmm::device_uvector<query_params> qp(b, stream, mr);
   prepare_queries_kernel<<<grid_for(b * 32, 256), 256, 0, stream.get()>>>(
-    queries.data_handle(), b, dim, pd, cosine, qs.data(), qn2.data());
+    queries.data_handle(), b, dim, pd, cosine, qs, qn2);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  rotate_rows(res, index, qs.data(), u.data(), b);
-  quantize_queries_kernel<256>
-    <<<static_cast<unsigned>(b), 256, 0, stream.get()>>>(u.data(),
-                                                         qn2.data(),
-                                                         radii.data_handle(),
-                                                         radii.extent(0),
-                                                         pd,
-                                                         layout.bits[0],
-                                                         l2,
-                                                         cosine,
-                                                         q8.data(),
-                                                         qp.data());
+  rotate_rows(res, index, qs, u, b);
+  quantize_queries_kernel<256><<<static_cast<unsigned>(b), 256, 0, stream.get()>>>(
+    u, qn2, radii.data_handle(), radii.extent(0), pd, layout.bits[0], l2, cosine, q8, qp);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   // the queries of the centroid scores: as given, or normalized (compact [b, dim])
-  rmm::device_uvector<float> qc(cosine ? b * dim : 0, stream, mr);
   if (cosine) {
-    RAFT_CUDA_TRY(cudaMemcpy2DAsync(qc.data(),
+    RAFT_CUDA_TRY(cudaMemcpy2DAsync(qc,
                                     sizeof(float) * dim,
-                                    qs.data(),
+                                    qs,
                                     sizeof(float) * pd,
                                     sizeof(float) * dim,
                                     b,
@@ -287,13 +553,11 @@ void search_into_sink(raft::resources const& res,
                                     stream.get()));
   }
   const auto qview = raft::make_device_matrix_view<const float, int64_t>(
-    cosine ? qc.data() : queries.data_handle(), b, dim);
+    cosine ? qc : queries.data_handle(), b, dim);
 
   // 2. plan
-  const scan_choice choice = choose_scan(params, b, pd);
-  rd::probe_plan_params pp;
-  pp.rows_per_unit    = kRowsPerScanUnit;
-  pp.queries_per_unit = choice.group;
+  const scan_choice choice       = choose_scan(params, b, pd);
+  const rd::probe_plan_params pp = plan_params(choice);
   rd::probe_plan plan(res, b, nl, index.size(), pp, mr);
   if (margins.has_value()) {
     rd::make_probe_plan(res,
@@ -313,8 +577,8 @@ void search_into_sink(raft::resources const& res,
     dim3 grid((nl + 31) / 32, static_cast<unsigned>((b + 7) / 8));
     certified_probe_kernel<<<grid, block, 0, stream.get()>>>(
       plan.centroid_scores.data(),
-      qn2.data(),
-      qp.data(),
+      qn2,
+      qp,
       index.center_norms().data_handle(),
       index.max_residual_norms().data_handle(),
       index.list_sizes().data_handle(),
@@ -329,16 +593,7 @@ void search_into_sink(raft::resources const& res,
     rd::make_plan_units(res, index.list_sizes(), b, plan);
   }
 
-  // 3. per-query buffers of undecided pairs: two for the refine levels (ping-pong), one for the
-  //    exact level (which also gets every code-accepted pair in exact mode)
-  const uint32_t n_refine = n_levels - 1;
-  const int n_bands       = n_refine == 0 ? 0 : (n_refine == 1 ? 1 : 2);
-  std::vector<band> bands;
-  bands.reserve(n_bands + 1);
-  for (int i = 0; i <= n_bands; i++) {
-    bands.emplace_back(res, b, per_query);
-    bands.back().reset(stream.get());
-  }
+  // 3. the buffers of undecided pairs (reserved above)
   band& check = bands[n_bands];
   // level l writes its undecided pairs to the exact level's buffer after the last level, else to
   // band (l % 2)
@@ -347,7 +602,7 @@ void search_into_sink(raft::resources const& res,
   };
   auto record = [&](uint32_t l, band& bd) {
     if (trace.level_counts != nullptr) {
-      raft::copy(trace.level_counts + l, bd.offsets.data() + b, 1, stream);
+      raft::copy(trace.level_counts + l, bd.offsets + b, 1, stream);
     }
   };
 
@@ -368,10 +623,10 @@ void search_into_sink(raft::resources const& res,
   sa.list_queries       = plan.list_queries.data();
   sa.n_units            = plan.n_units.data();
   sa.unit_capacity      = plan.unit_capacity;
-  sa.q8                 = q8.data();
-  sa.qp                 = qp.data();
+  sa.q8                 = q8;
+  sa.qp                 = qp;
   sa.cq                 = plan.centroid_scores.data();
-  sa.qn2                = qn2.data();
+  sa.qn2                = qn2;
   sa.center_norms       = index.center_norms().data_handle();
   sa.max_residual_norms = index.max_residual_norms().data_handle();
   sa.n_lists            = nl;
@@ -385,6 +640,7 @@ void search_into_sink(raft::resources const& res,
   sa.accept             = out;
   sa.undecided          = level_out(0).sink();
   sa.check              = check.sink();
+  if (scanning != nullptr) { *scanning = true; }  // pairs go to `out` from here on
   launch_scan(res, sa, choice, layout.bits[0]);
 
   // 5. refine levels: level l reads levels 0..l
@@ -405,12 +661,11 @@ void search_into_sink(raft::resources const& res,
     ra.layout             = layout;
     ra.level              = l;
     ra.factors            = reinterpret_cast<const float4*>(index.level_factor_data(l));
-    ra.list_offsets       = index.list_offsets().data_handle();
     ra.ids                = index.indices().data_handle();
-    ra.u                  = u.data();
-    ra.qp                 = qp.data();
+    ra.u                  = u;
+    ra.qp                 = qp;
     ra.cq                 = plan.centroid_scores.data();
-    ra.qn2                = qn2.data();
+    ra.qn2                = qn2;
     ra.center_norms       = index.center_norms().data_handle();
     ra.max_residual_norms = index.max_residual_norms().data_handle();
     ra.n_lists            = nl;
@@ -433,72 +688,28 @@ void search_into_sink(raft::resources const& res,
   check.finish(stream.get());
   record(n_refine, check);
   exact_args<T> ea{};
-  ea.in  = check.source();
-  ea.ids = index.indices().data_handle();
-  // rows read from a file: the exact level's rows are gathered on the host (the stream is
-  // synchronized here: twice for the pairs, once after the copy that frees the staging buffer)
-  rmm::device_uvector<uint8_t> file_rows(0, stream, mr);
-  rmm::device_uvector<int64_t> file_row_ids(0, stream, mr);
-  rmm::device_uvector<uint64_t> file_row_offsets(0, stream, mr);
-  bool run_exact = true;
-  if (auto* file = index.row_file_data(); file != nullptr) {
-    int64_t m = 0;
-    raft::copy(&m, check.offsets.data() + check.n, 1, stream);
-    raft::resource::sync_stream(res);
-    run_exact = m > 0;
-    if (run_exact) {
-      rmm::device_uvector<int64_t> pair_ids(m, stream, mr);
-      pair_ids_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
-        check.source(), m, index.indices().data_handle(), pair_ids.data());
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
-      std::vector<int64_t> ids(m);
-      raft::copy(ids.data(), pair_ids.data(), m, stream);
-      raft::resource::sync_stream(res);
-      std::sort(ids.begin(), ids.end());
-      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-      const auto gather = file->reader.make_plan(ids.data(), ids.size());
-      auto staging      = file->acquire(res, gather.staging_bytes);
-      file->reader.read(gather, staging.data());
-      std::vector<uint64_t> offsets(ids.size());
-      for (size_t i = 0; i < ids.size(); i++) {
-        offsets[i] = gather.record_offsets[i] / sizeof(T);
-      }
-      file_rows.resize(gather.staging_bytes, stream);
-      file_row_ids.resize(ids.size(), stream);
-      file_row_offsets.resize(ids.size(), stream);
-      raft::copy(file_rows.data(), staging.data(), gather.staging_bytes, stream);
-      raft::copy(file_row_ids.data(), ids.data(), ids.size(), stream);
-      raft::copy(file_row_offsets.data(), offsets.data(), offsets.size(), stream);
-      raft::resource::sync_stream(res);  // before the staging buffer is reused
-      ea.row_ids     = file_row_ids.data();
-      ea.row_offsets = file_row_offsets.data();
-      ea.n_row_ids   = static_cast<int64_t>(ids.size());
-    }
-    ea.rows = reinterpret_cast<const T*>(file_rows.data());
-  } else {
-    ea.rows = index.rows()->data_handle();
-  }
-  ea.queries    = queries.data_handle();
-  ea.qs         = qs.data();
-  ea.qp         = qp.data();
-  ea.dim        = dim;
-  ea.padded_dim = pd;
-  ea.gamma_dim  = gamma_dim;
-  ea.metric     = cosine ? 1 : (l2 ? 2 : 0);
-  ea.accept     = out;
-  if (run_exact) {
-    constexpr int kThreads  = 256;
-    static const int per_sm = [] {
-      int v = 0;
-      RAFT_CUDA_TRY(
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, exact_kernel<T>, kThreads, 0));
-      return v;
-    }();
-    exact_kernel<T><<<std::max(1, per_sm) * sm_count(), kThreads, 0, stream.get()>>>(ea);
+  ea.in                       = check.source();
+  ea.ids                      = index.indices().data_handle();
+  ea.queries                  = queries.data_handle();
+  ea.qs                       = qs;
+  ea.qp                       = qp;
+  ea.dim                      = dim;
+  ea.padded_dim               = pd;
+  ea.gamma_dim                = gamma_dim;
+  ea.metric                   = cosine ? 1 : (l2 ? 2 : 0);
+  ea.accept                   = out;
+  constexpr int kExactThreads = 256;
+  auto launch_exact           = [&]() {
+    const int grid =
+      persistent_grid(reinterpret_cast<const void*>(exact_kernel<T>), kExactThreads, 0);
+    exact_kernel<T><<<grid, kExactThreads, 0, stream.get()>>>(ea);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-  }
-  if (trace.plan_stats != nullptr) {
-    raft::copy(trace.plan_stats, plan.stats.data(), rd::kNumPlanStats, stream);
+  };
+  if (row_file == nullptr) {
+    ea.rows = index.rows()->data_handle();
+    launch_exact();
+  } else {
+    gather_and_decide(res, index, *row_file, check.source(), ea, launch_exact, trace.file_rows);
   }
 }
 
@@ -546,6 +757,8 @@ void range_search(
   const auto bits         = filter_bits(sample_filter);
   const int64_t n_queries = queries.extent(0);
   auto mr                 = raft::resource::get_workspace_resource_ref(res);
+  // the row file of the whole call (and of its staging leases), even if the index's is replaced
+  const auto row_file = index.row_file_data();
   rd::pair_sink sink(
     res, n_queries, rd::staging_capacity(res, indices.extent(0)), distances.has_value(), mr);
   sink.reset(res);
@@ -553,8 +766,8 @@ void range_search(
   sink.max_k               = static_cast<uint64_t>(params.max_k);
   sink.lower_bound_totals  = params.max_k > 0 && !params.exact_totals;
   const uint64_t free_ws   = raft::resource::get_workspace_free_bytes(res);
-  const int64_t budget     = band_budget(raft::resource::get_workspace_free_bytes(res));
-  const uint32_t pq        = band_per_query(params, n_queries, budget);
+  int64_t budget           = band_budget(raft::resource::get_workspace_free_bytes(res));
+  uint32_t pq              = band_per_query(params, n_queries, budget);
   const uint64_t one_query = kBandBytesPerPair * uint64_t{pq} + 48;
   RAFT_EXPECTS(n_queries == 0 || one_query <= free_ws,
                "ivf_rabitq range_search: the undecided-pair buffers of one query (%u pairs per "
@@ -563,22 +776,37 @@ void range_search(
                pq,
                static_cast<unsigned long long>(one_query),
                static_cast<unsigned long long>(free_ws));
-  const int64_t bq =
-    batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget);
-  for (int64_t q0 = 0; q0 < n_queries; q0 += bq) {
+  int64_t bq = batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget);
+  for (int64_t q0 = 0; q0 < n_queries;) {
     const int64_t m = std::min(bq, n_queries - q0);
     std::optional<raft::device_vector_view<const float, int64_t>> g;
     if (margins.has_value()) { g = batch_slice(*margins, q0, m); }
-    search_into_sink(res,
-                     params,
-                     index,
-                     raft::make_device_matrix_view<const float, int64_t>(
-                       queries.data_handle() + q0 * index.dim(), m, index.dim()),
-                     batch_slice(radii, q0, m),
-                     g,
-                     pq,
-                     accept_sink{sink.view(), static_cast<uint32_t>(q0)},
-                     bits);
+    bool scanning = false;
+    try {
+      search_into_sink(res,
+                       params,
+                       index,
+                       row_file,
+                       raft::make_device_matrix_view<const float, int64_t>(
+                         queries.data_handle() + q0 * index.dim(), m, index.dim()),
+                       batch_slice(radii, q0, m),
+                       g,
+                       pq,
+                       accept_sink{sink.view(), static_cast<uint32_t>(q0)},
+                       bits,
+                       {},
+                       &scanning);
+    } catch (const rmm::out_of_memory&) {
+      // the batch's buffers could not be allocated before it pushed a pair (the device has less
+      // memory than the workspace limit allows, e.g. it holds a large index): halve their budget,
+      // down to the default share's floor and to single queries, and search the batch again
+      if (scanning || (bq == 1 && pq == band_per_query(params, n_queries, 0))) { throw; }
+      budget /= 2;
+      pq = band_per_query(params, n_queries, budget);
+      bq = batch_queries(params, index.size(), index.n_lists(), index.padded_dim(), pq, budget);
+      continue;
+    }
+    q0 += m;
   }
   rd::finalize_range_output(
     res,
@@ -778,9 +1006,11 @@ auto trace_range_search_impl(
   RAFT_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, counts.size() * sizeof(int64_t), stream.get()));
   search_trace trace;
   trace.level_counts = counts.data();
+  trace.file_rows    = &out.file_rows;
   search_into_sink(res,
                    params,
                    index,
+                   index.row_file_data(),
                    queries,
                    radii,
                    std::nullopt,

@@ -152,8 +152,9 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   uint32_t device_levels = 0;
   /**
    * Placement of the position -> dataset index map (8 bytes per row). On the host, a search reads
-   * it only for the pairs it returns (and, with a sample filter, for the pairs level 0 does not
-   * reject), one 8-byte PCIe read each.
+   * it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the
+   * exact level (to find its row; with a row file, before the rows are gathered), and, with a
+   * sample filter, for the pairs level 0 does not reject.
    */
   memory_placement id_map = memory_placement::device;
   /**
@@ -178,7 +179,11 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
  */
 /** The kernel of the level-0 scan of a range search. */
 enum class scan_kernel : uint8_t {
-  /** Chosen from the batch size, the dimension and the GPU. */
+  /**
+   * Chosen per list by the number of the batch's queries probing it: dp4a up to 4 queries, 16-query
+   * tensor-core groups up to 16, 32-query groups above when the batch has more than 16 queries (the
+   * tensor cores on sm_80 and newer, while their query block fits in shared memory).
+   */
   automatic = 0,
   /** Integer dot products (dp4a) on CUDA cores, for groups of up to 8 queries. */
   dp4a = 1,
@@ -223,9 +228,12 @@ struct range_search_params : cuvs::neighbors::search_params {
    * the call's) an equal share of a quarter of the free workspace, between 2^14 and 2^20 pairs:
    * with 8 GiB free (the default workspace of a 32 GiB GPU), 87381 for batches of 1024 queries,
    * 699050 for 128 and 2^20 for 85 or fewer. A full batch then fits; when the free workspace
-   * cannot hold one at 2^14 pairs per query, the call is searched in smaller batches. An explicit
-   * `band_capacity` is used as given (the batches are as large as a quarter of the free
-   * workspace holds).
+   * cannot hold one at 2^14 pairs per query, the call is searched in smaller batches. When the
+   * buffers cannot be allocated (the device has less memory than the workspace limit allows), the
+   * share is halved, down to 2^14 pairs, and then the batches, at the cost of more `incomplete`
+   * queries. An explicit `band_capacity` is used as given (the batches are as large as a quarter
+   * of the free workspace holds).
+   *
    * A query whose pairs overflow one of its buffers is reported `range_status::incomplete` and
    * its row is not written; the counters keep counting past the capacity, and the owning form
    * searches such queries again with the capacity they need.
@@ -235,8 +243,9 @@ struct range_search_params : cuvs::neighbors::search_params {
    * The most queries planned and scanned at once (0: automatic). A call is split into batches;
    * the answer does not depend on the batch size. Smaller batches take less workspace: the band
    * buffers (`24 * band_capacity` bytes per query, with an explicit `band_capacity`) and the probe
-   * plan (about
-   * `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes).
+   * plan (about `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes,
+   * with `group` the work group of the lists probed by the most queries: 32 for a batch of more
+   * than 16 queries with the automatic kernel; see `bitplane_memory`).
    */
   int64_t max_batch = 0;
   /**
@@ -246,12 +255,13 @@ struct range_search_params : cuvs::neighbors::search_params {
   int64_t capacity_hint = 0;
   /**
    * The kernel of the level-0 scan (a tuning knob for benchmarks; every choice returns the same
-   * answer).
+   * answer). An explicit kernel scans every list with it.
    */
   scan_kernel kernel = scan_kernel::automatic;
   /**
-   * Queries per work group of the level-0 scan (0: chosen from the batch size): 1, 2, 4 or 8 for
-   * `scan_kernel::dp4a`; 16, 32 or 64 for `scan_kernel::mma`.
+   * Queries per work group of the level-0 scan (0: chosen per list with `scan_kernel::automatic`,
+   * from the batch size otherwise): 1, 2, 4 or 8 for `scan_kernel::dp4a`; 16, 32 or 64 for
+   * `scan_kernel::mma`. An explicit group applies to every list.
    */
   uint32_t scan_group_size = 0;
   /**
@@ -378,7 +388,8 @@ struct row_file {
  *
  * The index does not own the rows its exact level reads: they are attached with `update_rows`
  * (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every
- * search, and are not serialized.
+ * search, and are not serialized; the rows of a row file of `io_mode::pinned` are read into pinned
+ * memory the index owns. `update_rows` must not run while the index is searched.
  *
  * @tparam T data type of the rows (`float` or `half`)
  * @tparam IdxT type of the indices in the source dataset
@@ -617,23 +628,42 @@ struct bitplane_index : cuvs::neighbors::index {
   /**
    * @brief Read the rows the exact level needs from a file (see `row_file`).
    *
-   * The file is opened read-only (one descriptor for the index's lifetime) and checked: it must
-   * hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the
-   * hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets,
-   * element types and row orders (not one that keeps the sampled rows in place). A search then
-   * gathers the rows of its exact-level pairs
-   * from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging
-   * buffers; it synchronizes its stream to do so. The index may be searched from several host
-   * threads at once (each with its own resources).
+   * The file is opened read-only and checked: it must hold at least
+   * `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the hashes the build
+   * recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets, element types and row
+   * orders (not one that keeps the sampled rows in place).
+   *
+   * With `io_mode::buffered` or `io_mode::direct` the index keeps the descriptor for its lifetime,
+   * and a search gathers the rows of its exact-level pairs from the file (sorted, deduplicated,
+   * coalesced into 4 KiB-aligned reads) through pinned staging buffers; it synchronizes its stream
+   * to do so. The index may be searched from several host threads at once (each with its own
+   * resources). With `io_mode::pinned` the rows are read into pinned host memory the index owns
+   * (`size() * dim() * sizeof(T)` bytes, plus less than 12 KiB), the file is closed, and a search
+   * reads them as host rows (`rows()`).
+   *
+   * Memory (buffered and direct): a batch's rows are read in chunks of at most 256 MiB of pinned
+   * staging, two at a time (one chunk is read while the previous one is copied and compared), plus
+   * 8 bytes per distinct row for the batch's row ids. The pinned buffers come from pinned memory
+   * the row file owns; it keeps up to 1 GiB of released buffers for later searches and frees the
+   * rest. On the device, a batch takes about 32 bytes per exact-level pair and, for the two chunks
+   * in flight, at most a quarter of the free workspace (each chunk at most 256 MiB).
+   *
+   * No `update_rows` overload may run while a search of the index runs (a search keeps the row file
+   * it started with, but replacing the index's rows races with the search reading them).
    *
    * @param[in] res raft resources
    * @param[in] file the row file
    */
   void update_rows(raft::resources const& res, const row_file& file);
-  /** The attached row file, if any (used by the search; an implementation detail). */
-  [[nodiscard]] auto row_file_data() const noexcept -> detail::bitplane::row_file_source*
+  /**
+   * The attached row file, if any (an implementation detail).
+   *
+   * The search keeps this reference for the whole call.
+   */
+  [[nodiscard]] auto row_file_data() const noexcept
+    -> std::shared_ptr<detail::bitplane::row_file_source>
   {
-    return row_file_.get();
+    return row_file_;
   }
   /**
    * Hashes of a few evenly spaced rows of the build dataset.
@@ -718,10 +748,10 @@ struct bitplane_memory_estimate {
   uint64_t row_bytes = 0;
   /** Device workspace of one internal batch of a range search. */
   struct search_workspace {
-    int64_t batch        = 0;  ///< queries per internal batch
-    uint32_t group       = 0;  ///< queries per scan work group
-    uint64_t band_bytes  = 0;  ///< the undecided-pair buffers between the levels
-    uint64_t plan_bytes  = 0;  ///< the probe plan (sized for every query probing every list)
+    int64_t batch       = 0;  ///< queries per internal batch
+    uint32_t group      = 0;  ///< queries per scan work group of the densest lists (sizes the plan)
+    uint64_t band_bytes = 0;  ///< the undecided-pair buffers between the levels
+    uint64_t plan_bytes = 0;  ///< the probe plan (sized for every query probing every list)
     uint64_t query_bytes = 0;  ///< the batch's prepared queries
     uint64_t total_bytes = 0;
   };
@@ -760,12 +790,13 @@ auto bitplane_memory(int64_t n_rows,
  * one internal batch of a range search with `search` over `n_queries` queries (assuming a GPU with
  * the tensor-core scan, i.e. sm_80 or newer).
  *
- * The default band capacity is computed for a workspace with at least 2 GiB free (a search with
- * less free workspace has smaller default buffers).
+ * The default band capacity is computed for a workspace with 4 GiB free (a search with less free
+ * workspace has smaller default buffers).
  *
  * Example: 10^9 rows of D = 128 in 2^16 lists and the default search parameters: batches of
- * 1024 queries in groups of 32 take about 1.1 GB of band buffers and 3.6 GB of probe plan; with
- * `max_batch = 128`, 0.27 GB and 0.45 GB.
+ * 1024 queries (the lists probed by more than 16 of them in groups of 32) take about 1.1 GB of
+ * band buffers and 3.6 GB of probe plan; with `max_batch = 128`, 1.1 GB (a larger share of the
+ * band budget per query) and 0.45 GB.
  *
  * @param[in] n_rows number of rows
  * @param[in] dim dimensionality

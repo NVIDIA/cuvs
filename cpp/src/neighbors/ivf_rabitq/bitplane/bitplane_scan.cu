@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
@@ -36,6 +37,33 @@ auto sm_count() -> int
   RAFT_CUDA_TRY(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
   counts[dev] = n;
   return n;
+}
+
+auto persistent_grid(const void* kernel, int threads, size_t smem) -> int
+{
+  int dev = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  using key_type = std::tuple<int, const void*, int, size_t>;
+  static std::mutex mutex;
+  static std::map<key_type, int> grids;
+  static std::map<std::pair<int, const void*>, size_t> smem_limits;  // raised limits, never lowered
+  const key_type key{dev, kernel, threads, smem};
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = grids.find(key);
+  if (it != grids.end()) { return it->second; }
+  if (smem > 48 * 1024) {
+    auto& limit = smem_limits[{dev, kernel}];
+    if (smem > limit) {
+      RAFT_CUDA_TRY(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+      limit = smem;
+    }
+  }
+  int per_sm = 0;
+  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
+  const int grid = std::max(1, per_sm) * sm_count();
+  grids[key]     = grid;
+  return grid;
 }
 
 auto cached_error_multiplier(double probability, int64_t padded_dim) -> double
@@ -96,17 +124,15 @@ auto choose_scan(const range_search_params& params, int64_t n_queries, uint32_t 
 
 namespace {
 
+static_assert(kScanThreads == 32 * kScanWarps, "scan block size");
+
 template <int NT, int NB>
 void launch_mma(raft::resources const& res, const scan_args& args)
 {
   auto kernel       = scan_mma_kernel<NT, NB>;
   const size_t smem = mma_scan_smem(8 * NT, args.padded_dim);
   const int threads = 32 * kScanWarps;
-  RAFT_CUDA_TRY(cudaFuncSetAttribute(
-    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-  int per_sm = 0;
-  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
-  const int grid = std::max(1, per_sm) * sm_count();
+  const int grid    = persistent_grid(reinterpret_cast<const void*>(kernel), threads, smem);
   kernel<<<grid, threads, smem, raft::resource::get_cuda_stream(res).get()>>>(args);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -128,13 +154,7 @@ void launch_dp4a(raft::resources const& res, const scan_args& args)
   auto kernel       = scan_dp4a_kernel<G, NB>;
   const size_t smem = static_cast<size_t>(G) * args.padded_dim;  // int8 queries
   const int threads = 32 * kScanWarps;
-  if (smem > 48 * 1024) {
-    RAFT_CUDA_TRY(cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-  }
-  int per_sm = 0;
-  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
-  const int grid = std::max(1, per_sm) * sm_count();
+  const int grid    = persistent_grid(reinterpret_cast<const void*>(kernel), threads, smem);
   kernel<<<grid, threads, smem, raft::resource::get_cuda_stream(res).get()>>>(args);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -154,10 +174,17 @@ void launch_dp4a_group(raft::resources const& res, const scan_args& args, uint32
 template <int NB>
 void launch_scan_nb(raft::resources const& res, const scan_args& args, const scan_choice& choice)
 {
+  auto a        = args;
+  a.unit_bucket = 0;
   if (choice.kernel == scan_kernel::mma) {
-    launch_mma_group<NB>(res, args, choice.group);
+    launch_mma_group<NB>(res, a, choice.group);
   } else {
-    launch_dp4a_group<NB>(res, args, choice.group);
+    launch_dp4a_group<NB>(res, a, choice.group);
+  }
+  // the lists probed by more queries, bucket by bucket (see probe_plan_params::bucket_above)
+  for (int k = 0; k + 1 < kScanBuckets && choice.bucket_group[k] > 0; k++) {
+    a.unit_bucket = k + 1;
+    launch_mma_group<NB>(res, a, choice.bucket_group[k]);
   }
 }
 
@@ -176,14 +203,28 @@ void launch_scan(raft::resources const& res,
   }
 }
 
-void launch_refine(raft::resources const& res, const refine_args& args)
+namespace {
+
+template <int S>
+void launch_refine_lanes(raft::resources const& res, const refine_args& args)
 {
   constexpr int kThreads = 256;
-  int per_sm             = 0;
-  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, refine_kernel, kThreads, 0));
-  const int grid = std::max(1, per_sm) * sm_count();
-  refine_kernel<<<grid, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(args);
+  const int grid = persistent_grid(reinterpret_cast<const void*>(refine_kernel<S>), kThreads, 0);
+  refine_kernel<S><<<grid, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(args);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+}  // namespace
+
+void launch_refine(raft::resources const& res, const refine_args& args)
+{
+  switch (refine_lanes(args.padded_dim)) {
+    case 2: return launch_refine_lanes<2>(res, args);
+    case 4: return launch_refine_lanes<4>(res, args);
+    case 8: return launch_refine_lanes<8>(res, args);
+    case 16: return launch_refine_lanes<16>(res, args);
+    default: return launch_refine_lanes<32>(res, args);
+  }
 }
 
 }  // namespace cuvs::neighbors::ivf_rabitq::detail::bitplane
@@ -207,19 +248,17 @@ auto bitplane_memory(int64_t n_rows,
   const uint32_t pq = bp::band_per_query(search, n_queries, bp::kBandBudget);
   const int64_t b   = std::min(
     n_queries, bp::plan_batch(search, n_rows, params.n_lists, pd, pq, bp::kBandBudget, dev));
-  const auto choice     = bp::plan_scan_kernel(search.kernel, search.scan_group_size, b, pd, dev);
-  const uint64_t ub     = static_cast<uint64_t>(b);
-  const uint64_t groups = (ub + choice.group - 1) / choice.group;
-  const uint64_t units =
-    groups *
-    ((static_cast<uint64_t>(n_rows) + bp::kRowsPerScanUnit - 1) / bp::kRowsPerScanUnit + nl);
+  const auto pp =
+    bp::plan_params(bp::plan_scan_kernel(search.kernel, search.scan_group_size, b, pd, dev));
+  const uint64_t ub = static_cast<uint64_t>(b);
   bitplane_memory_estimate::search_workspace s;
   s.batch = b;
-  s.group = choice.group;
+  s.group = pp.last_queries_per_unit();
   // three key buffers (8 bytes per pair) with their 64-bit counts and offsets
   s.band_bytes = ub * (3 * 8 * uint64_t{pq} + 3 * 16);
-  // unit arrays, centroid scores, the list -> query map, probe bits
-  s.plan_bytes = 12 * units + ub * nl * 8 + ub * ((nl + 31) / 32) * 4 + nl * 16;
+  // the plan the search allocates: unit arrays, centroid scores, the list -> query map, probe bits
+  s.plan_bytes = cuvs::neighbors::detail::range::probe_plan::storage_bytes(
+    b, static_cast<int64_t>(nl), n_rows, pp);
   // fp32, rotated and int8 queries, per-query constants (and the normalized queries for cosine)
   s.query_bytes =
     ub * (uint64_t{pd} * 9 + 64) +

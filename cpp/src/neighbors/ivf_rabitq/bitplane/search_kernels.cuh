@@ -23,7 +23,10 @@
  * interval bound the exact ones, and integer dot products are exact, so every kernel that scores
  * a (row, query) pair at a given level makes the same decision (they share `decide`).
  *
- * Pair keys are (query << 32) | position, positions being list-major row ranks.
+ * Pairs are (query, position) with positions the list-major row ranks. Within a kernel a pair is
+ * the key (query << 32) | position; in the buffers between levels it is stored as
+ * (list << 32) | position in its query's buffer (the buffer gives the query, and the list saves the
+ * later levels a search over the list offsets).
  */
 
 namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
@@ -48,7 +51,7 @@ struct pair_terms {
 };
 
 /**
- * Per-query buffers of pair keys between two levels: query q's keys at
+ * Per-query buffers of pair keys between two levels: query q's keys (list << 32 | position) at
  * `keys[q * per_query, q * per_query + per_query)`, its count at `counts[q]`. Counts are 64-bit
  * (they never wrap) and count every key, kept or not; keys past `per_query` are dropped and mark
  * their query incomplete, with the capacity that keeps them (the key's slot + 1, so the largest
@@ -74,7 +77,8 @@ struct key_source {
 
 __device__ inline auto key_count(const key_source& s) -> int64_t { return s.offsets[s.n_queries]; }
 
-__device__ inline auto key_at(const key_source& s, int64_t w) -> key_t
+/** Stored key `w` of the flat view (list << 32 | position), and its query `q`. */
+__device__ inline auto key_at(const key_source& s, int64_t w, uint32_t& q) -> key_t
 {
   uint32_t lo = 0, hi = s.n_queries;  // the last q with offsets[q] <= w
   while (hi - lo > 1) {
@@ -85,7 +89,45 @@ __device__ inline auto key_at(const key_source& s, int64_t w) -> key_t
       hi = mid;
     }
   }
+  q = lo;
   return s.keys[static_cast<int64_t>(lo) * s.per_query + (w - s.offsets[lo])];
+}
+
+/**
+ * key_at for a thread whose pairs `w` only grow: `q` holds the query of the thread's previous
+ * pair (0 at first) and moves forward, by a galloping search from there (one load when the pair
+ * is in the same query, which is the common case).
+ */
+__device__ inline auto key_at_after(const key_source& s, int64_t w, uint32_t& q) -> key_t
+{
+  if (q + 1 < s.n_queries && s.offsets[q + 1] <= w) {
+    uint32_t lo = q + 1, step = 1;  // offsets[lo] <= w
+    while (lo + step < s.n_queries && s.offsets[lo + step] <= w) {
+      lo += step;
+      step *= 2;
+    }
+    uint32_t hi = min(lo + step, s.n_queries);  // offsets[hi] > w, or the end
+    while (hi - lo > 1) {
+      const uint32_t mid = (lo + hi) >> 1;
+      if (s.offsets[mid] <= w) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    q = lo;
+  }
+  return s.keys[static_cast<int64_t>(q) * s.per_query + (w - s.offsets[q])];
+}
+
+/** The list of a stored key. */
+__device__ inline auto key_list(key_t key) -> uint32_t { return static_cast<uint32_t>(key >> 32); }
+/** The position of a key (stored or not). */
+__device__ inline auto key_position(key_t key) -> int64_t { return static_cast<uint32_t>(key); }
+/** The stored key of a pair of list `list`. */
+__device__ inline auto stored_key(uint32_t list, int64_t pos) -> key_t
+{
+  return (static_cast<key_t>(list) << 32) | static_cast<key_t>(static_cast<uint32_t>(pos));
 }
 
 /**
@@ -201,10 +243,14 @@ __device__ inline auto find_list(const int64_t* __restrict__ offsets, uint32_t n
   return lo;
 }
 
-/** Append one key to its query's buffer (or mark the query incomplete when it is full). */
-__device__ inline void append_one(key_t key, const key_sink& sink, const accept_sink& out)
+/**
+ * Append one stored key to query q's buffer (or mark the query incomplete when it is full).
+ */
+__device__ inline void append_one(uint32_t q,
+                                  key_t key,
+                                  const key_sink& sink,
+                                  const accept_sink& out)
 {
-  const auto q    = static_cast<uint32_t>(key >> 32);
   const auto slot = atomicAdd(sink.counts + q, 1ull);
   if (slot < sink.per_query) {
     sink.keys[static_cast<int64_t>(q) * sink.per_query + slot] = key;
@@ -213,16 +259,47 @@ __device__ inline void append_one(key_t key, const key_sink& sink, const accept_
   }
 }
 
-/** Append up to MaxPerLane keys per lane (the keys of a lane may belong to different queries). */
+/**
+ * Append up to MaxPerLane pairs (query << 32 | position) of list `list` per lane (the pairs of a
+ * lane may belong to different queries). Every lane of the warp must call it: in each round j, the
+ * lanes whose pair j has the same query take their slots with one atomic.
+ *
+ * It writes no intervals: only the level-0 scan calls it, and a level-0 band never has them. The
+ * undecided band carries none, and the check band carries them only when the search prunes, which
+ * makes the level-0 scan send its accepted pairs to the refine levels instead of the check band
+ * (see scan_epilogue_one: `kch` is filled only with `exact && !refine_accepted`).
+ */
 template <int MaxPerLane>
 __device__ inline void warp_append(const key_t (&keys)[MaxPerLane],
                                    int c,
+                                   uint32_t list,
                                    const key_sink& sink,
                                    const accept_sink& out)
 {
+  const int lane       = threadIdx.x & 31;
+  const uint32_t below = (1u << lane) - 1u;
 #pragma unroll
   for (int j = 0; j < MaxPerLane; j++) {
-    if (j < c) { append_one(keys[j], sink, out); }
+    const bool pred       = j < c;
+    const uint32_t active = __ballot_sync(0xffffffffu, pred);
+    if (active == 0) { return; }  // a lane's pairs come first: no later round has any
+    const uint32_t q        = pred ? static_cast<uint32_t>(keys[j] >> 32) : 0xffffffffu;
+    const uint32_t same     = __match_any_sync(0xffffffffu, q) & active;
+    const int leader        = pred ? __ffs(same) - 1 : lane;
+    unsigned long long base = 0;
+    if (pred && leader == lane) {
+      const auto n = static_cast<unsigned long long>(__popc(same));
+      base         = atomicAdd(sink.counts + q, n);
+      if (base + n > sink.per_query) { out.mark_incomplete(q, base + n); }
+    }
+    base = __shfl_sync(0xffffffffu, base, leader);
+    if (pred) {
+      const auto slot = base + __popc(same & below);
+      if (slot < sink.per_query) {
+        sink.keys[static_cast<int64_t>(q) * sink.per_query + slot] =
+          stored_key(list, key_position(keys[j]));
+      }
+    }
   }
 }
 
@@ -303,6 +380,67 @@ __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
   }
 }
 
+/**
+ * Warp-aggregated push of accepted pairs into the range-search pair sink: every lane calls it;
+ * the lanes with `pred` push (q, id, d): one atomic for the slots, one per distinct query for the
+ * counts. Under the sink's cap, the lanes past a query's first max_k (in lane order) are counted
+ * and not staged.
+ */
+__device__ inline void warp_push_any(
+  bool pred, uint32_t q, int64_t id, float d, const accept_sink& out)
+{
+  const uint32_t active = __ballot_sync(0xffffffffu, pred);
+  if (active == 0) { return; }
+  const auto& sink = out.v;
+  const int lane   = threadIdx.x & 31;
+  if (sink.max_k == 0) {  // no cap (uniform): every pair is staged, its count needs no reply
+    const int first         = __ffs(active) - 1;
+    unsigned long long base = 0;
+    if (lane == first) {
+      base = atomicAdd(sink.total, static_cast<unsigned long long>(__popc(active)));
+    }
+    base                = __shfl_sync(0xffffffffu, base, first);
+    const uint32_t same = __match_any_sync(0xffffffffu, pred ? q : 0xffffffffu) & active;
+    if (pred) {
+      const uint32_t qq = out.q0 + q;
+      if (lane == __ffs(same) - 1) {
+        atomicAdd(sink.query_counts + qq, static_cast<unsigned long long>(__popc(same)));
+      }
+      const auto st = base + __popc(active & ((1u << lane) - 1u));
+      if (st < sink.capacity) {
+        sink.queries[st] = qq;
+        sink.indices[st] = id;
+        if (sink.distances != nullptr) { sink.distances[st] = d; }
+      }
+    }
+    return;
+  }
+  const uint32_t same        = __match_any_sync(0xffffffffu, pred ? q : 0xffffffffu) & active;
+  const int leader           = same != 0 ? __ffs(same) - 1 : 0;
+  unsigned long long staging = 0;
+  if (pred && lane == leader) {
+    staging = sink.stage_count(out.q0 + q, static_cast<unsigned long long>(__popc(same)));
+  }
+  staging             = __shfl_sync(0xffffffffu, staging, leader);
+  const bool keep     = pred && __popc(same & ((1u << lane) - 1u)) < staging;
+  const uint32_t kept = __ballot_sync(0xffffffffu, keep);
+  if (kept == 0) { return; }
+  const int first         = __ffs(kept) - 1;
+  unsigned long long base = 0;
+  if (lane == first) {
+    base = atomicAdd(sink.total, static_cast<unsigned long long>(__popc(kept)));
+  }
+  base = __shfl_sync(0xffffffffu, base, first);
+  if (keep) {
+    const auto st = base + __popc(kept & ((1u << lane) - 1u));
+    if (st < sink.capacity) {
+      sink.queries[st] = out.q0 + q;
+      sink.indices[st] = id;
+      if (sink.distances != nullptr) { sink.distances[st] = d; }
+    }
+  }
+}
+
 /** Everything a level-0 scan needs (passed by value). */
 struct scan_args {
   const uint8_t* level0;       ///< level 0 [n_rows, padded_dim * NB / 8]
@@ -318,7 +456,8 @@ struct scan_args {
   const int* unit_q0;    ///< first index into list_queries of the unit's query group
   const int* list_query_offsets;
   const int* list_queries;
-  const int* n_units;
+  const int* n_units;  ///< [kMaxPlanBuckets] units of each bucket of the plan's lists
+  int unit_bucket;     ///< the bucket this launch scans (its units follow those of the ones before)
   int64_t unit_capacity;
   const int8_t* q8;  ///< [n_queries, padded_dim], dim_perm order
   const query_params* qp;
@@ -437,6 +576,54 @@ __device__ inline void scan_epilogue_one(const scan_args& a,
 }
 
 /**
+ * The dp4a dot products of one level-0 row (this lane's chunks) with the first GQ queries of the
+ * staged group; the other accumulators are left alone (GQ <= G).
+ */
+template <int NB, int G, int GQ>
+__device__ __forceinline__ void dp4a_row(const uint2* __restrict__ row,
+                                         int first_chunk,
+                                         int n_chunks,
+                                         const int* __restrict__ qw_smem,
+                                         int qwords,
+                                         int (&acc)[G])
+{
+  constexpr int kWords  = 2 * NB;  // 32-bit words of one row per 64-dimension chunk
+  constexpr int kGroups = 8 / NB;  // 4-dimension groups per word
+#pragma unroll 2
+  for (int kc = first_chunk; kc < n_chunks; kc += 2) {
+    uint32_t w[kWords];
+#pragma unroll
+    for (int i = 0; i < NB; i++) {
+      const uint2 v = row[kc * NB + i];
+      w[2 * i]      = v.x;
+      w[2 * i + 1]  = v.y;
+    }
+#pragma unroll
+    for (int c = 0; c < kWords; c++) {
+#pragma unroll
+      for (int k = 0; k < kGroups; k++) {
+        const int qwi = kc * 16 + c * kGroups + k;
+        const int x   = static_cast<int>(unpack_level0<NB>(w[c], k));
+#pragma unroll
+        for (int g = 0; g < GQ; g++) {
+          acc[g] = __dp4a(x, qw_smem[g * qwords + qwi], acc[g]);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The first unit of the launch's bucket: the units of the buckets before it (at most two), summed
+ * without a loop up to `unit_bucket` (a loop costs the dp4a kernels registers and a block per SM).
+ */
+__device__ __forceinline__ auto first_unit(const scan_args& a) -> int64_t
+{
+  return (a.unit_bucket > 0 ? int64_t{a.n_units[0]} : 0) +
+         (a.unit_bucket > 1 ? int64_t{a.n_units[1]} : 0);
+}
+
+/**
  * Level-0 scan for small query groups (G = 1, 2, 4 or 8), on CUDA cores: two lanes per row, dp4a
  * dot products of the NB-bit level-0 codes against the group's int8 queries staged in shared
  * memory. Rows per unit: 16 per warp. Persistent: every block takes a contiguous range of the
@@ -454,24 +641,36 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
   __shared__ query_params sqp[G];
   __shared__ pair_terms spt[G];
   __shared__ float s_scales[4];
-  constexpr int kWords  = 2 * NB;  // 32-bit words of one row per 64-dimension chunk
-  constexpr int kGroups = 8 / NB;  // 4-dimension groups per word
-  const int64_t nu      = min(static_cast<int64_t>(*a.n_units), a.unit_capacity);
-  const int warp        = threadIdx.x >> 5;
-  const int lane        = threadIdx.x & 31;
-  const int prr         = lane >> 1;
-  const int half_lane   = lane & 1;
-  const int n_chunks    = static_cast<int>(a.padded_dim / kChunkDim);
-  const int qwords      = static_cast<int>(a.padded_dim / 4);
-  const int64_t per     = (nu + gridDim.x - 1) / gridDim.x;
-  const int64_t ubeg    = blockIdx.x * per;
-  const int64_t uend    = min(nu, ubeg + per);
-  const int64_t rb      = int64_t{a.padded_dim} * NB / 8;
+  const int64_t u0 = first_unit(a);
+  const int64_t nu = max(int64_t{0}, min(int64_t{a.n_units[a.unit_bucket]}, a.unit_capacity - u0));
+  const int warp   = threadIdx.x >> 5;
+  const int lane   = threadIdx.x & 31;
+  const int prr    = lane >> 1;
+  const int half_lane = lane & 1;
+  const int n_chunks  = static_cast<int>(a.padded_dim / kChunkDim);
+  const int qwords    = static_cast<int>(a.padded_dim / 4);
+  const int64_t per   = (nu + gridDim.x - 1) / gridDim.x;
+  const int64_t ubeg  = u0 + blockIdx.x * per;
+  const int64_t uend  = min(u0 + nu, ubeg + per);
+  const int64_t rb    = int64_t{a.padded_dim} * NB / 8;
   int prev_l = -1, prev_g0 = -1, lend = 0, gq = 0;
   int64_t lbeg = 0;
+  // the next unit's description, loaded one unit ahead
+  int next_l = 0, next_g0 = 0, next_r0 = 0;
+  if (ubeg < uend) {
+    next_l  = a.unit_list[ubeg];
+    next_g0 = a.unit_q0[ubeg];
+    next_r0 = a.unit_row0[ubeg];
+  }
   for (int64_t u = ubeg; u < uend; u++) {
-    const int L  = a.unit_list[u];
-    const int g0 = a.unit_q0[u];
+    const int L       = next_l;
+    const int g0      = next_g0;
+    const int unit_r0 = next_r0;
+    if (u + 1 < uend) {
+      next_l  = a.unit_list[u + 1];
+      next_g0 = a.unit_q0[u + 1];
+      next_r0 = a.unit_row0[u + 1];
+    }
     if (L != prev_l || g0 != prev_g0) {
       __syncthreads();
       prev_l  = L;
@@ -497,7 +696,7 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
       }
       __syncthreads();
     }
-    const int row_in_list = a.unit_row0[u] + warp * 16 + prr;
+    const int row_in_list = unit_r0 + warp * 16 + prr;
     const bool ok         = row_in_list < lend;
     const int64_t pos     = lbeg + row_in_list;
     int acc[G];
@@ -510,27 +709,16 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
     if (ok) {
       f               = load_factors0(a, pos, s_scales, e_fr, e_fa);
       const auto* row = reinterpret_cast<const uint2*>(a.level0 + pos * rb);
-#pragma unroll 2
-      for (int kc = half_lane; kc < n_chunks; kc += 2) {
-        uint32_t w[kWords];
-#pragma unroll
-        for (int i = 0; i < NB; i++) {
-          const uint2 v = row[kc * NB + i];
-          w[2 * i]      = v.x;
-          w[2 * i + 1]  = v.y;
-        }
-#pragma unroll
-        for (int c = 0; c < kWords; c++) {
-#pragma unroll
-          for (int k = 0; k < kGroups; k++) {
-            const int qwi = kc * 16 + c * kGroups + k;
-            const int x   = static_cast<int>(unpack_level0<NB>(w[c], k));
-#pragma unroll
-            for (int g = 0; g < G; g++) {
-              acc[g] = __dp4a(x, qw_smem[g * qwords + qwi], acc[g]);
-            }
-          }
-        }
+      // only the group's queries (a list often has fewer than G of the batch): gq is uniform
+      // over the block
+      if (gq <= 1) {
+        dp4a_row<NB, G, 1>(row, half_lane, n_chunks, qw_smem, qwords, acc);
+      } else if (gq <= 2) {
+        dp4a_row<NB, G, (G < 2 ? G : 2)>(row, half_lane, n_chunks, qw_smem, qwords, acc);
+      } else if (gq <= 4) {
+        dp4a_row<NB, G, (G < 4 ? G : 4)>(row, half_lane, n_chunks, qw_smem, qwords, acc);
+      } else {
+        dp4a_row<NB, G, G>(row, half_lane, n_chunks, qw_smem, qwords, acc);
       }
     }
 #pragma unroll
@@ -555,8 +743,8 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
         a, dot, f, e_fr, e_fa, sqp[qi], spt[qi], q, pos, kin, din, nin, kun, nun, kch, nch);
     }
     warp_accept<GL>(kin, din, nin, a.ids, a.accept);
-    warp_append<GL>(kun, nun, a.undecided, a.accept);
-    warp_append<GL>(kch, nch, a.check, a.accept);
+    warp_append<GL>(kun, nun, static_cast<uint32_t>(L), a.undecided, a.accept);
+    warp_append<GL>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
   }
 }
 
@@ -567,7 +755,6 @@ struct refine_args {
   level_layout layout;
   uint32_t level;         ///< this level; its code is the prefix of levels 0..level
   const float4* factors;  ///< factors of this level, by position
-  const int64_t* list_offsets;
   const int64_t* ids;
   const float* u;  ///< fp32 rotated queries [n_queries, padded_dim], natural order
   const query_params* qp;
@@ -599,24 +786,51 @@ __device__ __forceinline__ auto stream_field(const uint32_t* w, uint32_t i, uint
 }
 
 /**
- * A refine level: one warp per undecided pair. Rebuilds the level's code (levels 0..level) for
- * the pair's row, takes its fp32 dot product with the fp32 rotated query (|fl - exact| <= gamma_D
- * |2y| |u|, folded into the half-width as gamma_D f.w |q|), and decides with the level's factors.
- * With 2 y_j the signed prefix of levels 0..j, 2 y_j = 2^{b_j} 2 y_{j-1} + (2 v_j - (2^{b_j} - 1)).
+ * Lanes per pair of the refine level: one 32-dimension chunk per lane, rounded up to a power of
+ * two (at most a warp), so that a warp refines 32 / lanes pairs at once at small dimensions.
  */
+inline auto refine_lanes(uint32_t padded_dim) -> int
+{
+  int s = 1;
+  while (s < 32 && static_cast<uint32_t>(s) * 32 < padded_dim) {
+    s *= 2;
+  }
+  return s;
+}
+
+/**
+ * A refine level: S lanes per undecided pair (32 / S pairs per warp). Rebuilds the level's code
+ * (levels 0..level) for the pair's row, takes its fp32 dot product with the fp32 rotated query
+ * (|fl - exact| <= gamma_D |2y| |u|, folded into the half-width as gamma_D f.w |q|), and decides
+ * with the level's factors. With 2 y_j the signed prefix of levels 0..j,
+ * 2 y_j = 2^{b_j} 2 y_{j-1} + (2 v_j - (2^{b_j} - 1)).
+ *
+ * Lane l of a pair sums the 32-dimension chunks l, l + S, ... in order; the lanes' sums are then
+ * reduced by butterfly over the S lanes. S covers every chunk (S = 32 beyond 1,024 dimensions), so
+ * the sum, and the decision, do not depend on S: a butterfly over more lanes only adds zeros of
+ * lanes without a chunk first.
+ */
+template <int S>
 RAFT_KERNEL refine_kernel(refine_args a)
 {
+  static_assert(S >= 1 && S <= 32 && (S & (S - 1)) == 0, "lanes per pair: a power of two");
+  constexpr int P       = 32 / S;  // pairs per warp
   const int lane        = threadIdx.x & 31;
+  const int sub         = lane / S;
+  const int sl          = lane % S;
   const int64_t m       = key_count(a.in);
   const int64_t warp0   = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
   const int64_t n_warps = (int64_t{gridDim.x} * blockDim.x) >> 5;
-  for (int64_t w = warp0; w < m; w += n_warps) {
-    const key_t key   = key_at(a.in, w);
-    const auto q      = static_cast<uint32_t>(key >> 32);
-    const int64_t pos = static_cast<uint32_t>(key);
+  uint32_t qc           = 0;  // the query of this lane's pairs, moving forward
+  for (int64_t w0 = warp0 * P; w0 < m; w0 += n_warps * P) {
+    const int64_t w   = w0 + sub;
+    const bool valid  = w < m;
+    const key_t key   = valid ? key_at_after(a.in, w, qc) : key_t{0};
+    const uint32_t q  = qc;
+    const int64_t pos = key_position(key);
     const float* uq   = a.u + static_cast<int64_t>(q) * a.padded_dim;
     float s           = 0.f;
-    for (uint32_t d0 = lane * 32; d0 < a.padded_dim; d0 += 32 * 32) {
+    for (uint32_t d0 = sl * 32; valid && d0 < a.padded_dim; d0 += S * 32) {
       // 32 dimensions: b_j words of every level j
       int two_y[32];
 #pragma unroll
@@ -643,11 +857,11 @@ RAFT_KERNEL refine_kernel(refine_args a)
       }
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
+    for (int o = S / 2; o > 0; o >>= 1) {
       s += __shfl_xor_sync(0xffffffffu, s, o);
     }
-    if (lane != 0) { continue; }
-    const uint32_t L       = find_list(a.list_offsets, a.n_lists, pos);
+    if (sl != 0 || !valid) { continue; }
+    const uint32_t L       = key_list(key);
     const query_params qpv = a.qp[q];
     const pair_terms pt    = make_pair_terms(a.cq[static_cast<int64_t>(q) * a.n_lists + L],
                                           a.qn2[q],
@@ -665,12 +879,12 @@ RAFT_KERNEL refine_kernel(refine_args a)
     const int dcs = decide(f, pt, d, d, a.eps0, re, qpv, est);
     if (dcs > 0) {
       if (a.exact) {
-        append_one(key, a.check, a.accept);
+        append_one(q, key, a.check, a.accept);
       } else {
         a.accept.push(q, a.ids[pos], score_to_distance(a.l2, a.cosine, est));
       }
     } else if (dcs == 0) {
-      append_one(key, a.undecided, a.accept);
+      append_one(q, key, a.undecided, a.accept);
     }
   }
 }
@@ -683,10 +897,20 @@ template <typename T>
 struct exact_args {
   key_source in;
   const T* rows;  ///< rows [n_rows, dim] in dataset order (device-accessible), or gathered rows
-  /** Rows gathered from a row file: their dataset ids (sorted) and element offsets in `rows`. */
-  const int64_t* row_ids      = nullptr;
-  const uint64_t* row_offsets = nullptr;
-  int64_t n_row_ids           = 0;
+  /**
+   * Rows gathered from a row file, one chunk of them. The pairs of `in` sorted by row are given by
+   * their dataset ids `pair_rows`, their queries `pair_queries` and their row slots `pair_slots`
+   * (1 + the index of the row among the batch's distinct rows); the chunk's pairs are positions
+   * [pair_bounds[0], pair_bounds[1]), and the row of slot `s` starts at element
+   * `row_offsets[s - slot0]` of `rows`. `pair_bounds == nullptr`: the rows are not gathered, and
+   * every pair of `in` is decided, its row found through `ids`.
+   */
+  const int64_t* pair_bounds   = nullptr;
+  const uint64_t* pair_rows    = nullptr;
+  const uint32_t* pair_queries = nullptr;
+  const int64_t* pair_slots    = nullptr;
+  const uint64_t* row_offsets  = nullptr;
+  int64_t slot0                = 0;
   const int64_t* ids;
   const float* queries;  ///< the caller's fp32 queries [n_queries, dim]
   const float* qs;  ///< the queries the scores use [n_queries, padded_dim] (cosine: normalized)
@@ -699,124 +923,197 @@ struct exact_args {
 };
 
 /**
- * The exact level: one warp per pair. An fp32 pass with an a-priori rounding margin decides most
- * pairs; inside the margin the warp recomputes in fp64 from the caller's fp32 query and the stored
- * row, and compares with double(radius). That is the reference the exact mode is defined against.
- * Cosine rows are normalized on the fly (the row's norm comes from the same pass); a zero-norm row
- * or query has no cosine and is never in range (range_search.hpp).
+ * The in-range decision of the exact level on a pair's fp32 sums (s = <q, x> or |x - q|^2,
+ * sa = sum |q x|, xx = |x|^2 for the cosine metric) with an a-priori rounding margin: 1 in, -1
+ * out, 0 inside the margin (decided in fp64). `distance` is the fp32-sum distance.
+ */
+__device__ inline auto exact_decide(int metric,
+                                    float s,
+                                    float sa,
+                                    float xx,
+                                    const query_params& qpv,
+                                    double gamma_dim,
+                                    double& distance) -> int
+{
+  const double g = gamma_dim + 0x1p-22;
+  const double r = static_cast<double>(qpv.radius);
+  int dcs        = 0;
+  distance       = 0;
+  if (metric == 0) {
+    const double mg = g * sa;
+    if (s - mg >= r) {
+      dcs = 1;
+    } else if (s + mg < r) {
+      dcs = -1;
+    }
+    distance = s;
+  } else if (metric == 1) {
+    // cos = <x, q^> / |x|; q^ = q / |q| in fp32 (3u per element), the sums in fp32
+    const double mg  = (g + 3.0 * 0x1p-24) * sa;
+    const double xlo = static_cast<double>(xx) * (1.0 - g);
+    const double xhi = static_cast<double>(xx) * (1.0 + g);
+    const double shi = s + mg, slo = s - mg;
+    if (!(qpv.qn > 0.f)) {
+      dcs = -1;  // a zero-norm query: never in range
+    } else if (!(xx > 0.f)) {
+      dcs = 0;  // a zero row (or one whose fp32 norm underflows): decided in fp64
+    } else {
+      const double chi = shi >= 0 ? shi / sqrt(xlo) : shi / sqrt(xhi);
+      const double clo = slo >= 0 ? slo / sqrt(xhi) : slo / sqrt(xlo);
+      const double t   = 1.0 - r;
+      if (clo >= t) {
+        dcs = 1;
+      } else if (chi < t) {
+        dcs = -1;
+      }
+      distance = 1.0 - s / sqrt(static_cast<double>(xx));
+    }
+  } else {
+    const double mg = (g + 4.0 * 0x1p-24) * s;
+    if (s + mg <= r) {
+      dcs = 1;
+    } else if (s - mg > r) {
+      dcs = -1;
+    }
+    distance = s;
+  }
+  return dcs;
+}
+
+/**
+ * The exact level. A warp takes P consecutive pairs at a time (P = 1 to 32, from the number of
+ * pairs, the same for every warp) and computes their fp32 sums one pair after the other with all
+ * its lanes (lane l sums dimensions l, l + 32, ..., then a butterfly). Lane i then decides pair i
+ * with an a-priori rounding margin (the fp64 arithmetic of the decision runs once per pair, not on
+ * every lane). The pairs inside the margin are recomputed in fp64 by the whole warp from the
+ * caller's fp32 query and the stored row and compared with double(radius), the reference the
+ * exact mode is defined against. The accepted pairs are then pushed at once.
+ *
+ * With rows gathered from a file, the pairs are one chunk's, sorted by row, and come with their
+ * queries and dataset ids (the id map is not read again). Cosine rows are normalized on the fly
+ * (the row's norm comes from the same pass); a zero-norm row or query has no cosine and is never in
+ * range (range_search.hpp).
  */
 template <typename T>
 RAFT_KERNEL exact_kernel(exact_args<T> a)
 {
   const int lane        = threadIdx.x & 31;
-  const int64_t m       = key_count(a.in);
+  const bool gathered   = a.pair_bounds != nullptr;
+  const int64_t begin   = gathered ? a.pair_bounds[0] : 0;
+  const int64_t m       = gathered ? a.pair_bounds[1] - begin : key_count(a.in);
   const int64_t warp0   = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
   const int64_t n_warps = (int64_t{gridDim.x} * blockDim.x) >> 5;
-  for (int64_t w = warp0; w < m; w += n_warps) {
-    const key_t key   = key_at(a.in, w);
-    const auto q      = static_cast<uint32_t>(key >> 32);
-    const int64_t pos = static_cast<uint32_t>(key);
-    const int64_t id  = a.ids[pos];
-    const T* x        = a.rows + id * a.dim;
-    if (a.row_ids != nullptr) {
-      int64_t lo = 0, hi = a.n_row_ids;  // the gathered copy of the row
-      while (lo < hi) {
-        const int64_t mid = (lo + hi) / 2;
-        if (a.row_ids[mid] < id) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
+  int P                 = 1;  // pairs per warp step: as many as keep every warp busy
+  while (P < 32 && int64_t{2 * P} * n_warps <= m) {
+    P *= 2;
+  }
+  uint32_t qc = 0;  // the query of this warp's pairs, moving forward
+  for (int64_t w0 = warp0 * P; w0 < m; w0 += n_warps * P) {
+    const int np = static_cast<int>(min<int64_t>(P, m - w0));
+    float my_s = 0.f, my_sa = 0.f, my_xx = 0.f;
+    uint32_t my_q = 0;
+    int64_t my_id = 0;
+    const T* my_x = nullptr;
+    bool my_pair  = false;  // this lane holds a pair to decide
+    for (int pi = 0; pi < np; pi++) {
+      uint32_t q = 0;
+      int64_t id = 0;
+      const T* x = nullptr;
+      if (gathered) {
+        const int64_t s = begin + w0 + pi;
+        q               = a.pair_queries[s];
+        id              = static_cast<int64_t>(a.pair_rows[s]);
+        x               = a.rows + a.row_offsets[a.pair_slots[s] - a.slot0];
+      } else {
+        const key_t key = key_at_after(a.in, w0 + pi, qc);
+        q               = qc;
+        id              = a.ids[key_position(key)];
+        x               = a.rows + id * a.dim;
       }
-      x = a.rows + a.row_offsets[lo];
-    }
-    const query_params qpv = a.qp[q];
-    const float* qv        = a.metric == 2 ? a.queries + static_cast<int64_t>(q) * a.dim
-                                           : a.qs + static_cast<int64_t>(q) * a.padded_dim;
-    float s = 0.f, sa = 0.f, xx = 0.f;
-    for (uint32_t i = lane; i < a.dim; i += 32) {
-      const float xi = row_value(x, i);
-      const float qi = qv[i];
+      const float* qv = a.metric == 2 ? a.queries + static_cast<int64_t>(q) * a.dim
+                                      : a.qs + static_cast<int64_t>(q) * a.padded_dim;
+      float s = 0.f, sa = 0.f, xx = 0.f;
       if (a.metric == 2) {
-        const float df = xi - qi;
-        s              = fmaf(df, df, s);
-      } else {
-        s  = fmaf(qi, xi, s);
-        sa = fmaf(fabsf(qi), fabsf(xi), sa);
-        xx = fmaf(xi, xi, xx);
-      }
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      s += __shfl_xor_sync(0xffffffffu, s, o);
-      sa += __shfl_xor_sync(0xffffffffu, sa, o);
-      xx += __shfl_xor_sync(0xffffffffu, xx, o);
-    }
-    // in-range decision on the fp32 values, -1 out, 1 in, 0 undecided
-    const double g  = a.gamma_dim + 0x1p-22;
-    const double r  = static_cast<double>(qpv.radius);
-    int dcs         = 0;
-    double distance = 0;
-    if (a.metric == 0) {
-      const double mg = g * sa;
-      if (s - mg >= r) {
-        dcs = 1;
-      } else if (s + mg < r) {
-        dcs = -1;
-      }
-      distance = s;
-    } else if (a.metric == 1) {
-      // cos = <x, q^> / |x|; q^ = q / |q| in fp32 (3u per element), the sums in fp32
-      const double mg  = (g + 3.0 * 0x1p-24) * sa;
-      const double xlo = static_cast<double>(xx) * (1.0 - g);
-      const double xhi = static_cast<double>(xx) * (1.0 + g);
-      const double shi = s + mg, slo = s - mg;
-      if (!(qpv.qn > 0.f)) {
-        dcs = -1;  // a zero-norm query: never in range
-      } else if (!(xx > 0.f)) {
-        dcs = 0;  // a zero row (or one whose fp32 norm underflows): decided in fp64
-      } else {
-        const double chi = shi >= 0 ? shi / sqrt(xlo) : shi / sqrt(xhi);
-        const double clo = slo >= 0 ? slo / sqrt(xhi) : slo / sqrt(xlo);
-        const double t   = 1.0 - r;
-        if (clo >= t) {
-          dcs = 1;
-        } else if (chi < t) {
-          dcs = -1;
-        }
-        distance = 1.0 - s / sqrt(static_cast<double>(xx));
-      }
-    } else {
-      const double mg = (g + 4.0 * 0x1p-24) * s;
-      if (s + mg <= r) {
-        dcs = 1;
-      } else if (s - mg > r) {
-        dcs = -1;
-      }
-      distance = s;
-    }
-    if (__any_sync(0xffffffffu, dcs == 0)) {
-      if (dcs == 0) {
-        // the warp's pair is in the margin: fp64 from the caller's query and the stored row
-        const float* q0 = a.queries + static_cast<int64_t>(q) * a.dim;
-        double d = 0, dx = 0, dq = 0;
         for (uint32_t i = lane; i < a.dim; i += 32) {
-          const double xi = row_value(x, i);
-          const double qi = q0[i];
-          if (a.metric == 2) {
-            d += (xi - qi) * (xi - qi);
-          } else {
-            d += xi * qi;
-            dx += xi * xi;
-            dq += qi * qi;
-          }
+          const float df = row_value(x, i) - qv[i];
+          s              = fmaf(df, df, s);
         }
+      } else if (a.metric == 0) {
+        for (uint32_t i = lane; i < a.dim; i += 32) {
+          const float xi = row_value(x, i);
+          const float qi = qv[i];
+          s              = fmaf(qi, xi, s);
+          sa             = fmaf(fabsf(qi), fabsf(xi), sa);
+        }
+      } else {
+        for (uint32_t i = lane; i < a.dim; i += 32) {
+          const float xi = row_value(x, i);
+          const float qi = qv[i];
+          s              = fmaf(qi, xi, s);
+          sa             = fmaf(fabsf(qi), fabsf(xi), sa);
+          xx             = fmaf(xi, xi, xx);
+        }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, o);
+      }
+      if (a.metric != 2) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-          d += __shfl_xor_sync(0xffffffffu, d, o);
-          dx += __shfl_xor_sync(0xffffffffu, dx, o);
-          dq += __shfl_xor_sync(0xffffffffu, dq, o);
+          sa += __shfl_xor_sync(0xffffffffu, sa, o);
         }
+      }
+      if (a.metric == 1) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          xx += __shfl_xor_sync(0xffffffffu, xx, o);
+        }
+      }
+      if (lane == pi) {
+        my_s    = s;
+        my_sa   = sa;
+        my_xx   = xx;
+        my_q    = q;
+        my_id   = id;
+        my_x    = x;
+        my_pair = true;
+      }
+    }
+    // lane i decides pair i
+    const bool mine = my_pair;
+    double distance = 0;
+    int dcs =
+      mine ? exact_decide(a.metric, my_s, my_sa, my_xx, a.qp[my_q], a.gamma_dim, distance) : -1;
+    // the pairs inside the margin: fp64 from the caller's query and the stored row, whole warp
+    uint32_t todo = __ballot_sync(0xffffffffu, mine && dcs == 0);
+    while (todo != 0) {
+      const int pi = __ffs(todo) - 1;
+      todo &= todo - 1;
+      const auto x =
+        reinterpret_cast<const T*>(__shfl_sync(0xffffffffu, reinterpret_cast<uintptr_t>(my_x), pi));
+      const uint32_t q = __shfl_sync(0xffffffffu, my_q, pi);
+      const float* q0  = a.queries + static_cast<int64_t>(q) * a.dim;
+      double d = 0, dx = 0, dq = 0;
+      for (uint32_t i = lane; i < a.dim; i += 32) {
+        const double xi = row_value(x, i);
+        const double qi = q0[i];
+        if (a.metric == 2) {
+          d += (xi - qi) * (xi - qi);
+        } else {
+          d += xi * qi;
+          dx += xi * xi;
+          dq += qi * qi;
+        }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        d += __shfl_xor_sync(0xffffffffu, d, o);
+        dx += __shfl_xor_sync(0xffffffffu, dx, o);
+        dq += __shfl_xor_sync(0xffffffffu, dq, o);
+      }
+      if (lane == pi) {
+        const double r = static_cast<double>(a.qp[q].radius);
         if (a.metric == 0) {
           dcs      = d >= r ? 1 : -1;
           distance = d;
@@ -833,7 +1130,7 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
         }
       }
     }
-    if (lane == 0 && dcs > 0) { a.accept.push(q, id, static_cast<float>(distance)); }
+    warp_push_any(mine && dcs > 0, my_q, my_id, static_cast<float>(distance), a.accept);
   }
 }
 

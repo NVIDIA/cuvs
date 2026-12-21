@@ -578,6 +578,80 @@ TEST_P(RangeProbePlan, MatchesHostReference)
         auto lqo2 = to_host(res, dplan.list_query_offsets.data(), n_lists + 1);
         ASSERT_EQ(lqo2, lqo);
       }
+      // two further buckets: the lists probed by more than 12 queries take groups of 16, those
+      // probed by more than 20 groups of 32, and the units of each bucket follow every unit of
+      // the buckets before it (bucket 0: groups of 8)
+      {
+        probe_plan_params pb          = pp;
+        pb.bucket_queries_per_unit[0] = 16;
+        pb.bucket_above[0]            = 12;
+        pb.bucket_queries_per_unit[1] = 32;
+        pb.bucket_above[1]            = 20;
+        probe_plan bplan(
+          res, n_q, n_lists, total_rows, pb, raft::resource::get_workspace_resource_ref(res));
+        // the unit arrays hold the most groups of one list: ceil(12 / 8), ceil(20 / 16) and
+        // ceil(n_q / 32) of the three buckets
+        const int64_t groups = std::max<int64_t>({2, 2, (n_q + 31) / 32});
+        EXPECT_EQ(pb.max_list_groups(n_q), groups);
+        EXPECT_EQ(bplan.unit_capacity,
+                  groups * ((total_rows + pb.rows_per_unit - 1) / pb.rows_per_unit + n_lists));
+        make_probe_plan(
+          res,
+          metric,
+          raft::make_device_matrix_view<const float, int64_t>(dq.data(), n_q, dim),
+          raft::make_device_matrix_view<const float, int64_t>(dc.data(), n_lists, dim),
+          raft::make_device_vector_view<const float, int64_t>(dn.data(), n_lists),
+          raft::make_device_vector_view<const uint32_t, int64_t>(ds.data(), n_lists),
+          raft::make_device_vector_view<const float, int64_t>(dr.data(), n_q),
+          variant == 0 ? std::nullopt
+                       : std::make_optional(raft::make_device_vector_view<const float, int64_t>(
+                           dm.data(), variant == 1 ? 1 : n_q)),
+          bplan,
+          cap ? dsp.data() : nullptr);
+        ASSERT_EQ(to_host(res, bplan.list_query_offsets.data(), n_lists + 1), lqo);
+        constexpr int nb = kMaxPlanBuckets;
+        const auto bn    = to_host(res, bplan.n_units.data(), nb);
+        std::map<std::tuple<int, int, int>, int> want[nb];
+        int64_t streamed = 0;
+        for (int64_t l = 0; l < n_lists; l++) {
+          const int32_t c     = lqo[l + 1] - lqo[l];
+          const int bucket    = c > pb.bucket_above[1] ? 2 : (c > pb.bucket_above[0] ? 1 : 0);
+          const int qpu       = bucket == 2 ? 32 : (bucket == 1 ? 16 : 8);
+          const int64_t tiles = (sizes[l] + pb.rows_per_unit - 1) / pb.rows_per_unit;
+          const int64_t g     = (c + qpu - 1) / qpu;
+          streamed += g * sizes[l];
+          for (int64_t k = 0; k < g; k++) {
+            for (int64_t t = 0; t < tiles; t++) {
+              want[bucket][{int(l), int(t * pb.rows_per_unit), int(lqo[l] + k * qpu)}]++;
+            }
+          }
+        }
+        int64_t n_want[nb]    = {};
+        int32_t first[nb + 1] = {};
+        for (int b = 0; b < nb; b++) {
+          for (auto& [k, v] : want[b]) {
+            n_want[b] += v;
+          }
+          ASSERT_EQ(bn[b], n_want[b]) << "bucket " << b;
+          first[b + 1] = first[b] + bn[b];
+        }
+        if (variant == 0) { EXPECT_GT(bn[2], 0); }  // every list is probed by 36 queries
+        EXPECT_LE(int64_t(first[nb]), bplan.unit_capacity);
+        const auto bstats = to_host(res, bplan.stats.data(), kNumPlanStats);
+        EXPECT_EQ(bstats[kUnits], n_want[0] + n_want[1] + n_want[2]);
+        EXPECT_EQ(bstats[kStreamedRows], streamed);
+        const int32_t n_all = std::max(first[nb], 1);
+        auto bl             = to_host(res, bplan.unit_list.data(), n_all);
+        auto br             = to_host(res, bplan.unit_row0.data(), n_all);
+        auto bq             = to_host(res, bplan.unit_query0.data(), n_all);
+        for (int32_t u = 0; u < first[nb]; u++) {
+          const int b = u < first[1] ? 0 : (u < first[2] ? 1 : 2);
+          auto it     = want[b].find({bl[u], br[u], bq[u]});
+          ASSERT_NE(it, want[b].end()) << "unexpected unit " << u << " of bucket " << b;
+          ASSERT_GT(it->second, 0) << "unit " << u << " twice";
+          it->second--;
+        }
+      }
       if (variant == 0) {
         // every non-empty list is probed by every query with a valid radius
         for (int64_t l = 0; l < n_lists; l++) {

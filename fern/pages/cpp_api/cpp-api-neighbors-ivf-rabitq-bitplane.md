@@ -111,7 +111,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `fast_quantize` | `bool` | Quantize every vector with one pre-estimated scaling factor (faster build). When false, each vector's code is found by a rescale search, which gives slightly tighter codes. See `cuvs::preprocessing::quantize::rabitq::params::use_fast`. |
 | `seed` | `uint64_t` | Seed of the random rotation. The rotation is stored in the index, so searches do not depend on the GPU; a rebuild from the same data and seed can differ, though, on another GPU type (the Gaussian draw depends on the launch geometry) and in the last bits of the k-means centers (which accumulate with atomics). |
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. The other levels and their factors go to pinned host memory, which the refine levels read through unified addressing: they read only the rows of the pairs a level leaves undecided, a small share of the scanned rows. |
-| `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it only for the pairs it returns (and, with a sample filter, for the pairs level 0 does not reject), one 8-byte PCIe read each. |
+| `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the exact level (to find its row; with a row file, before the rows are gathered), and, with a sample filter, for the pairs level 0 does not reject. |
 | `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in pinned host memory, and the dataset is read two times (three with fp16 level-0 factors). |
 
 ## IVF-RaBitQ range search parameters
@@ -168,11 +168,11 @@ struct range_search_params : cuvs::neighbors::search_params {
 | --- | --- | --- |
 | `failure_probability` | `double` | Probability, over the rotation, that a code level decides a given pair on the wrong side of the radius, per decision side; split evenly over the `L` code levels of the search. |
 | `exact` | `bool` | Compare every pair accepted by a code level with its row (see above). |
-| `band_capacity` | `int64_t` | Capacity, per query and per buffer, of the buffers of undecided pairs between the levels, at most 2^30. Each of the (at most three) buffers takes 8 bytes per pair, i.e. `24 * band_capacity` bytes per query of a batch; only their per-query counters are initialized. 0 (the default) gives each query of a full batch (`max_batch` queries, at most the call's) an equal share of a quarter of the free workspace, between 2^14 and 2^20 pairs: with 8 GiB free (the default workspace of a 32 GiB GPU), 87381 for batches of 1024 queries, 699050 for 128 and 2^20 for 85 or fewer. A full batch then fits; when the free workspace cannot hold one at 2^14 pairs per query, the call is searched in smaller batches. An explicit `band_capacity` is used as given (the batches are as large as a quarter of the free workspace holds). A query whose pairs overflow one of its buffers is reported `range_status::incomplete` and its row is not written; the counters keep counting past the capacity, and the owning form searches such queries again with the capacity they need. |
-| `max_batch` | `int64_t` | The most queries planned and scanned at once (0: automatic). A call is split into batches; the answer does not depend on the batch size. Smaller batches take less workspace: the band buffers (`24 * band_capacity` bytes per query, with an explicit `band_capacity`) and the probe plan (about `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes). |
+| `band_capacity` | `int64_t` | Capacity, per query and per buffer, of the buffers of undecided pairs between the levels, at most 2^30. Each of the (at most three) buffers takes 8 bytes per pair, i.e. `24 * band_capacity` bytes per query of a batch; only their per-query counters are initialized. 0 (the default) gives each query of a full batch (`max_batch` queries, at most the call's) an equal share of a quarter of the free workspace, between 2^14 and 2^20 pairs: with 8 GiB free (the default workspace of a 32 GiB GPU), 87381 for batches of 1024 queries, 699050 for 128 and 2^20 for 85 or fewer. A full batch then fits; when the free workspace cannot hold one at 2^14 pairs per query, the call is searched in smaller batches. When the buffers cannot be allocated (the device has less memory than the workspace limit allows), the share is halved, down to 2^14 pairs, and then the batches, at the cost of more `incomplete` queries. An explicit `band_capacity` is used as given (the batches are as large as a quarter of the free workspace holds).<br /><br />A query whose pairs overflow one of its buffers is reported `range_status::incomplete` and its row is not written; the counters keep counting past the capacity, and the owning form searches such queries again with the capacity they need. |
+| `max_batch` | `int64_t` | The most queries planned and scanned at once (0: automatic). A call is split into batches; the answer does not depend on the batch size. Smaller batches take less workspace: the band buffers (`24 * band_capacity` bytes per query, with an explicit `band_capacity`) and the probe plan (about `12 * ceil(batch / group) * (n_rows / 128 + n_lists) + 8 * batch * n_lists` bytes, with `group` the work group of the lists probed by the most queries: 32 for a batch of more than 16 queries with the automatic kernel; see `bitplane_memory`). |
 | `capacity_hint` | `int64_t` | Pairs to reserve for the first round of the owning form (0: 65536 per query, at most what one call can stage); the rows past it are searched again with their exact counts. |
-| `kernel` | [`scan_kernel`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-scan-kernel) | The kernel of the level-0 scan (a tuning knob for benchmarks; every choice returns the same answer). |
-| `scan_group_size` | `uint32_t` | Queries per work group of the level-0 scan (0: chosen from the batch size): 1, 2, 4 or 8 for `scan_kernel::dp4a`; 16, 32 or 64 for `scan_kernel::mma`. |
+| `kernel` | [`scan_kernel`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-scan-kernel) | The kernel of the level-0 scan (a tuning knob for benchmarks; every choice returns the same answer). An explicit kernel scans every list with it. |
+| `scan_group_size` | `uint32_t` | Queries per work group of the level-0 scan (0: chosen per list with `scan_kernel::automatic`, from the batch size otherwise): 1, 2, 4 or 8 for `scan_kernel::dp4a`; 16, 32 or 64 for `scan_kernel::mma`. An explicit group applies to every list. |
 | `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them and the status `range_status::truncated`. |
 | `exact_totals` | `bool` | With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is exact. When false (the default), a query that holds `max_k` decided pairs after a code level stops there: its undecided candidates take no refine-level reads, no exact level and no file rows, its row is still `max_k` in-range pairs, and its count is a lower bound (at least `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided at its row, so only the output is saved. |
 | `total_neighbors` | `raft::device_vector_view<int64_t, int64_t>` | Optional output (empty, the default: none): the number of in-range pairs of every query [n_queries], on the device (a lower bound for `incomplete` queries, and for truncated ones without `exact_totals`). The view must outlive the call; both the caller-owned and the owning forms fill it. |
@@ -237,7 +237,7 @@ Rows are stored list by list ("positions"): the rows of list `l` occupy position
 
 The index owns its arrays, in device memory and in pinned host memory (see `memory_placement`): it may outlive the resources it was built or loaded with, and be searched with others. Its device arrays are freed on the stream they were allocated on, so a stream set on those resources must outlive the index.
 
-The index does not own the rows its exact level reads: they are attached with `update_rows` (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every search, and are not serialized.
+The index does not own the rows its exact level reads: they are attached with `update_rows` (the device-memory build attaches its dataset, as CAGRA keeps its dataset), must outlive every search, and are not serialized; the rows of a row file of `io_mode::pinned` are read into pinned memory the index owns. `update_rows` must not run while the index is searched.
 
 ```cpp
 template <typename T, typename IdxT>
@@ -829,7 +829,13 @@ Read the rows the exact level needs from a file (see `row_file`).
 void update_rows(raft::resources const& res, const row_file& file);
 ```
 
-The file is opened read-only (one descriptor for the index's lifetime) and checked: it must hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place). A search then gathers the rows of its exact-level pairs from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging buffers; it synchronizes its stream to do so. The index may be searched from several host threads at once (each with its own resources).
+The file is opened read-only and checked: it must hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place).
+
+With `io_mode::buffered` or `io_mode::direct` the index keeps the descriptor for its lifetime, and a search gathers the rows of its exact-level pairs from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging buffers; it synchronizes its stream to do so. The index may be searched from several host threads at once (each with its own resources). With `io_mode::pinned` the rows are read into pinned host memory the index owns (`size() * dim() * sizeof(T)` bytes, plus less than 12 KiB), the file is closed, and a search reads them as host rows (`rows()`).
+
+Memory (buffered and direct): a batch's rows are read in chunks of at most 256 MiB of pinned staging, two at a time (one chunk is read while the previous one is copied and compared), plus 8 bytes per distinct row for the batch's row ids. The pinned buffers come from pinned memory the row file owns; it keeps up to 1 GiB of released buffers for later searches and frees the rest. On the device, a batch takes about 32 bytes per exact-level pair and, for the two chunks in flight, at most a quarter of the free workspace (each chunk at most 256 MiB).
+
+No `update_rows` overload may run while a search of the index runs (a search keeps the row file it started with, but replacing the index's rows races with the search reading them).
 
 **Parameters**
 
@@ -845,15 +851,18 @@ The file is opened read-only (one descriptor for the index's lifetime) and check
 <a id="neighbors-ivf-rabitq-bitplane-index-row-file-data"></a>
 ### neighbors::ivf_rabitq::bitplane_index::row_file_data
 
-The attached row file, if any (used by the search; an implementation detail).
+The attached row file, if any (an implementation detail).
 
 ```cpp
-[[nodiscard]] auto row_file_data() const noexcept -> detail::bitplane::row_file_source*;
+[[nodiscard]] auto row_file_data() const noexcept
+-> std::shared_ptr<detail::bitplane::row_file_source>;
 ```
+
+The search keeps this reference for the whole call.
 
 **Returns**
 
-`detail::bitplane::row_file_source*`
+`std::shared_ptr<detail::bitplane::row_file_source>`
 
 <a id="neighbors-ivf-rabitq-bitplane-index-row-fingerprint"></a>
 ### neighbors::ivf_rabitq::bitplane_index::row_fingerprint
@@ -1011,9 +1020,9 @@ int64_t n_queries,
 size_t row_size = sizeof(half)) -> bitplane_memory_estimate;
 ```
 
-The default band capacity is computed for a workspace with at least 2 GiB free (a search with less free workspace has smaller default buffers).
+The default band capacity is computed for a workspace with 4 GiB free (a search with less free workspace has smaller default buffers).
 
-Example: 10^9 rows of D = 128 in 2^16 lists and the default search parameters: batches of 1024 queries in groups of 32 take about 1.1 GB of band buffers and 3.6 GB of probe plan; with `max_batch = 128`, 0.27 GB and 0.45 GB.
+Example: 10^9 rows of D = 128 in 2^16 lists and the default search parameters: batches of 1024 queries (the lists probed by more than 16 of them in groups of 32) take about 1.1 GB of band buffers and 3.6 GB of probe plan; with `max_batch = 128`, 1.1 GB (a larger share of the band budget per query) and 0.45 GB.
 
 **Parameters**
 
