@@ -21,7 +21,8 @@
 namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
 
 /**
- * Compute capability and opt-in shared memory of the current device (cached per device).
+ * Compute capability (capped below 80 when the tensor-core scan is not compiled for the device)
+ * and opt-in shared memory of the current device (cached per device).
  */
 auto current_scan_device() -> scan_device;
 

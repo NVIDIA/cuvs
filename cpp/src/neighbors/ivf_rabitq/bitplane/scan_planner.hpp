@@ -28,9 +28,34 @@ struct scan_device {
   size_t max_dynamic_smem = 0;  ///< opt-in dynamic shared memory per block, bytes
 };
 
+/** Dynamic shared memory of the tensor-core scan: the int8 query block, padded rows. */
+constexpr auto mma_scan_smem(uint32_t group, uint32_t padded_dim) -> size_t
+{
+  return static_cast<size_t>(group) * (padded_dim + 16);
+}
+
+/** Upper bound of the tensor-core scan's static shared memory per query of the group, bytes. */
+constexpr size_t kMmaScanStaticSmemPerQuery = 64;
+
 /**
- * The scan kernel and query-group size of a batch: an explicit `group` wins; otherwise the group
- * size is rounded up from the batch (integer dot products on CUDA cores).
+ * The level-0 scan kernel for a batch of `n_queries` queries (host-only heuristic).
+ *
+ * - An explicit `kernel` or `group` wins (`group` 1 / 2 / 4 / 8: dp4a, 16 / 32 / 64: mma).
+ * - Otherwise: integer dot products on CUDA cores (dp4a) for batches of at most 8 queries, where a
+ *   list's query group is small and the scan is bound by reading the codes; integer tensor cores
+ *   (m16n8k32 mma.sync) above, with 16-query groups up to 32 queries and 32-query groups beyond.
+ *   64-query groups are used only on request.
+ * - The tensor-core kernel needs compute capability 8.0 (sm_80) or newer; older devices fall back
+ *   to dp4a, also when the kernel is requested explicitly. Its group shrinks while the query block
+ *   (group x (D + 16) bytes) exceeds the device's shared memory.
+ * - The width of level 0 should not move the crossovers much: a 4-bit level 0 doubles both the
+ *   code bytes and the tensor work per row, a 1-bit one halves them (not measured).
+ *
+ * The crossovers were measured at D = 768 on one GPU type (sm_120; 1M rows, 1024 lists, 2-bit
+ * scan): dp4a wins at b = 1 (0.65 vs 0.70 ms), 16-query groups at b = 16 (0.74 vs 1.38 ms for
+ * dp4a), 32-query groups at b = 128 and 1024 (64-query groups were 5-10% slower at b = 1024). They
+ * are defaults, not a tuned table: re-tune them per architecture and dimension. Every choice
+ * returns the same answer (exact integer dot products, one shared epilogue).
  */
 inline auto plan_scan_kernel(scan_kernel kernel,
                              uint32_t group,
@@ -38,18 +63,47 @@ inline auto plan_scan_kernel(scan_kernel kernel,
                              uint32_t padded_dim,
                              const scan_device& dev) -> scan_choice
 {
-  (void)padded_dim;
-  (void)dev;
-  RAFT_EXPECTS(kernel != scan_kernel::mma,
-               "ivf_rabitq range_search: the tensor-core scan is not available in this build");
+  const bool mma_ok = dev.compute_capability >= 80;
+  if (kernel == scan_kernel::automatic) {
+    if (group != 0) {
+      kernel = group <= 8 ? scan_kernel::dp4a : scan_kernel::mma;
+    } else {
+      kernel = n_queries > 8 ? scan_kernel::mma : scan_kernel::dp4a;
+    }
+  }
+  if (kernel == scan_kernel::mma && !mma_ok) {
+    kernel = scan_kernel::dp4a;
+    if (group > 8) { group = 8; }
+  }
   scan_choice c;
-  c.kernel = scan_kernel::dp4a;
+  c.kernel = kernel;
+  if (kernel == scan_kernel::dp4a) {
+    if (group != 0) {
+      RAFT_EXPECTS(group == 1 || group == 2 || group == 4 || group == 8,
+                   "ivf_rabitq range_search: the dp4a scan takes groups of 1, 2, 4 or 8 queries");
+      c.group = group;
+    } else {
+      c.group = n_queries <= 1 ? 1 : n_queries <= 2 ? 2 : n_queries <= 4 ? 4 : 8;
+    }
+    return c;
+  }
   if (group != 0) {
-    RAFT_EXPECTS(group == 1 || group == 2 || group == 4 || group == 8,
-                 "ivf_rabitq range_search: the dp4a scan takes groups of 1, 2, 4 or 8 queries");
+    RAFT_EXPECTS(
+      group == 16 || group == 32 || group == 64,
+      "ivf_rabitq range_search: the tensor-core scan takes groups of 16, 32 or 64 queries");
     c.group = group;
   } else {
-    c.group = n_queries <= 1 ? 1 : n_queries <= 2 ? 2 : n_queries <= 4 ? 4 : 8;
+    c.group = n_queries <= 32 ? 16 : 32;
+  }
+  auto fits = [&](uint32_t g) {
+    return mma_scan_smem(g, padded_dim) + g * kMmaScanStaticSmemPerQuery <= dev.max_dynamic_smem;
+  };
+  while (c.group > 16 && !fits(c.group)) {
+    c.group /= 2;
+  }
+  if (!fits(c.group)) {  // very large D: CUDA cores
+    c.kernel = scan_kernel::dp4a;
+    c.group  = 8;
   }
   return c;
 }

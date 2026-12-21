@@ -113,6 +113,15 @@ auto owning_search(
   return rt::to_host_csr(res, csr);
 }
 
+/** Whether the device runs the tensor-core scan (sm_80 and newer). */
+inline bool device_has_mma()
+{
+  int dev = 0, major = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  return major >= 8;
+}
+
 /**
  * Pairs whose returned distance is further from the fp64 distance than from the radius. A pair
  * accepted by a code level has its whole interval (estimate +- half-width) inside the radius, so
@@ -230,6 +239,11 @@ class IvfRabitqRangeTest : public ::testing::TestWithParam<range_inputs> {
       sp.kernel          = scan_kernel::dp4a;
       sp.scan_group_size = 8;
       rt::expect_identical(owning_search(res_, sp, index, qv, rv), exact_mode ? exact : approx);
+      if (device_has_mma()) {
+        sp.kernel          = scan_kernel::mma;
+        sp.scan_group_size = 16;
+        rt::expect_identical(owning_search(res_, sp, index, qv, rv), exact_mode ? exact : approx);
+      }
       sp.kernel          = scan_kernel::automatic;
       sp.scan_group_size = 0;
     }
@@ -657,6 +671,41 @@ TEST_F(IvfRabitqRangeContractTest, ForcedGroupSizesAgree)
 }
 
 /**
+ * The tensor-core scan gives the dp4a scan's answers, bit for bit (integer dot products are exact
+ * and both kernels share the epilogue), for 1-, 2- and 4-bit level-0 codes, both factor types, and
+ * padded dimensions with and without specialized instances.
+ */
+TEST_F(IvfRabitqRangeContractTest, TensorCoreScanAgreesWithDp4a)
+{
+  if (!device_has_mma()) { GTEST_SKIP() << "the tensor-core scan needs sm_80 or newer"; }
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  std::vector<std::pair<std::vector<uint32_t>, factor_dtype>> schedules{
+    {{2, 2, 2}, factor_dtype::float32},
+    {{1, 2, 3}, factor_dtype::float16},
+    {{1, 1, 2, 2}, factor_dtype::float32},
+    {{4, 2}, factor_dtype::float16}};
+  for (const auto& [lb, f0] : schedules) {
+    auto index = build_levels(lb, f0);
+    for (bool exact : {false, true}) {
+      range_search_params sp;
+      sp.exact           = exact;
+      sp.kernel          = scan_kernel::dp4a;
+      sp.scan_group_size = 8;
+      auto base          = owning_search(res_, sp, index, qv, rv);
+      sp.kernel          = scan_kernel::mma;
+      for (uint32_t g : {16u, 32u, 64u}) {
+        sp.scan_group_size = g;
+        rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
+      }
+      sp.kernel          = scan_kernel::automatic;
+      sp.scan_group_size = 0;
+      rt::expect_identical(owning_search(res_, sp, index, qv, rv), base);
+    }
+  }
+}
+
+/**
  * The search workspace estimate (bands, probe plan, regroup counters, owning outputs) and the band
  * budget follow their formulas (10^9 rows, D = 128, 2^16 lists).
  */
@@ -714,6 +763,40 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
   sp.max_batch     = 0;
   const auto est   = bitplane_memory(int64_t(n), 128, ip, sp, 100000);
   EXPECT_EQ(est.search->batch, (int64_t{1} << 30) / (24 * (int64_t{1} << 20)));
+}
+
+TEST(IvfRabitqRangeScanPlanner, Heuristic)
+{
+  namespace bp = cuvs::neighbors::ivf_rabitq::detail::bitplane;
+  const bp::scan_device ampere{80, 163 * 1024};
+  const bp::scan_device turing{75, 64 * 1024};
+  auto plan = [](const bp::scan_device& dev,
+                 int64_t b,
+                 uint32_t dim,
+                 scan_kernel k = scan_kernel::automatic,
+                 uint32_t g    = 0) { return bp::plan_scan_kernel(k, g, b, dim, dev); };
+  EXPECT_EQ(plan(ampere, 1, 768).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(ampere, 1, 768).group, 1u);
+  EXPECT_EQ(plan(ampere, 3, 768).group, 4u);
+  EXPECT_EQ(plan(ampere, 8, 768).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(ampere, 16, 768).kernel, scan_kernel::mma);
+  EXPECT_EQ(plan(ampere, 16, 768).group, 16u);
+  EXPECT_EQ(plan(ampere, 128, 768).group, 32u);
+  EXPECT_EQ(plan(ampere, 1024, 768).group, 32u);
+  EXPECT_EQ(plan(ampere, 1024, 768, scan_kernel::mma, 64).group, 64u);
+  // no tensor-core scan before sm_80, even when requested
+  EXPECT_EQ(plan(turing, 1024, 768).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(turing, 1024, 768, scan_kernel::mma, 32).kernel, scan_kernel::dp4a);
+  EXPECT_EQ(plan(turing, 1024, 768, scan_kernel::mma, 32).group, 8u);
+  // the query block must fit in shared memory
+  EXPECT_EQ(plan(ampere, 1024, 4096, scan_kernel::mma, 64).group, 32u);
+  EXPECT_EQ(plan(bp::scan_device{80, 48 * 1024}, 1024, 4096).kernel, scan_kernel::dp4a);
+  // explicit choices
+  EXPECT_EQ(plan(ampere, 1024, 768, scan_kernel::dp4a).group, 8u);
+  EXPECT_EQ(plan(ampere, 2, 768, scan_kernel::mma).group, 16u);
+  EXPECT_EQ(plan(ampere, 2, 768, scan_kernel::automatic, 64).kernel, scan_kernel::mma);
+  EXPECT_THROW(plan(ampere, 2, 768, scan_kernel::mma, 8), raft::logic_error);
+  EXPECT_THROW(plan(ampere, 2, 768, scan_kernel::dp4a, 16), raft::logic_error);
 }
 
 TEST_F(IvfRabitqRangeContractTest, SpecialRadiiAndMargins)

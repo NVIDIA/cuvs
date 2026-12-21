@@ -6,6 +6,7 @@
 #include "common.cuh"
 #include "failure_budget.hpp"
 #include "launch.cuh"
+#include "scan_mma.cuh"
 #include "scan_planner.hpp"
 #include "search_kernels.cuh"
 
@@ -50,6 +51,21 @@ auto cached_error_multiplier(double probability, int64_t padded_dim) -> double
   return e;
 }
 
+namespace {
+
+/**
+ * Whether the tensor-core scan was compiled for this device: an image JIT-compiled from PTX of an
+ * architecture below sm_80 has a trapping body.
+ */
+auto mma_scan_compiled() -> bool
+{
+  cudaFuncAttributes attr{};
+  RAFT_CUDA_TRY(cudaFuncGetAttributes(&attr, scan_mma_kernel<2, 2>));
+  return attr.ptxVersion >= 80;
+}
+
+}  // namespace
+
 auto current_scan_device() -> scan_device
 {
   int dev = 0;
@@ -65,8 +81,9 @@ auto current_scan_device() -> scan_device
   RAFT_CUDA_TRY(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   scan_device d;
   d.compute_capability = 10 * major + minor;
-  d.max_dynamic_smem   = static_cast<size_t>(smem);
-  devices[dev]         = d;
+  if (!mma_scan_compiled()) { d.compute_capability = std::min(d.compute_capability, 79); }
+  d.max_dynamic_smem = static_cast<size_t>(smem);
+  devices[dev]       = d;
   return d;
 }
 
@@ -78,6 +95,32 @@ auto choose_scan(const range_search_params& params, int64_t n_queries, uint32_t 
 }
 
 namespace {
+
+template <int NT, int NB>
+void launch_mma(raft::resources const& res, const scan_args& args)
+{
+  auto kernel       = scan_mma_kernel<NT, NB>;
+  const size_t smem = mma_scan_smem(8 * NT, args.padded_dim);
+  const int threads = 32 * kScanWarps;
+  RAFT_CUDA_TRY(cudaFuncSetAttribute(
+    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+  int per_sm = 0;
+  RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem));
+  const int grid = std::max(1, per_sm) * sm_count();
+  kernel<<<grid, threads, smem, raft::resource::get_cuda_stream(res).get()>>>(args);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template <int NB>
+void launch_mma_group(raft::resources const& res, const scan_args& args, uint32_t group)
+{
+  switch (group) {
+    case 16: return launch_mma<2, NB>(res, args);
+    case 32: return launch_mma<4, NB>(res, args);
+    case 64: return launch_mma<8, NB>(res, args);
+    default: RAFT_FAIL("ivf_rabitq range_search: unsupported tensor-core group size %u", group);
+  }
+}
 
 template <int G, int NB>
 void launch_dp4a(raft::resources const& res, const scan_args& args)
@@ -111,7 +154,11 @@ void launch_dp4a_group(raft::resources const& res, const scan_args& args, uint32
 template <int NB>
 void launch_scan_nb(raft::resources const& res, const scan_args& args, const scan_choice& choice)
 {
-  launch_dp4a_group<NB>(res, args, choice.group);
+  if (choice.kernel == scan_kernel::mma) {
+    launch_mma_group<NB>(res, args, choice.group);
+  } else {
+    launch_dp4a_group<NB>(res, args, choice.group);
+  }
 }
 
 }  // namespace
