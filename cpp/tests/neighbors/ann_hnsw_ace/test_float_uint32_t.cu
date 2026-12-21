@@ -5,13 +5,20 @@
 
 #include "../ann_hnsw_ace.cuh"
 
+#include "../../../src/neighbors/detail/hnsw_checkpoint.hpp"
+
 #include <hnswlib/hnswlib.h>
 
+#include <csignal>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <ios>
+#include <iterator>
 #include <string>
 #include <vector>
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace cuvs::neighbors::hnsw {
@@ -35,6 +42,66 @@ TEST(HnswAceWorkspace, ExistingIndexIsNotTruncated)
 {
   test_hnsw_ace_build_does_not_truncate_existing_index<float>();
 }
+
+#ifdef __linux__
+template <typename Func>
+void with_file_size_limit(rlim_t bytes, Func check)
+{
+  struct rlimit limit{};
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &limit), 0);
+  struct sigaction ignore{}, previous{};
+  ignore.sa_handler = SIG_IGN;
+  ASSERT_EQ(sigemptyset(&ignore.sa_mask), 0);
+  ASSERT_EQ(::sigaction(SIGXFSZ, &ignore, &previous), 0);
+  struct restore_limits {
+    struct rlimit limit;
+    struct sigaction action;
+    ~restore_limits()
+    {
+      EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &limit), 0);
+      EXPECT_EQ(::sigaction(SIGXFSZ, &action, nullptr), 0);
+    }
+  } restore{limit, previous};
+
+  limit.rlim_cur = bytes;
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &limit), 0);
+  check();
+}
+
+TEST(HnswAceWorkspace, ReservesHolesBeforeOverwritingCheckpoint)
+{
+  test_detail::ace_workspace_directory workspace;
+  const auto saved     = workspace.path() / "sparse.bin";
+  const auto alias     = workspace.path() / "alias.bin";
+  constexpr off_t size = 256 * 1024;
+  {
+    std::ofstream out(saved, std::ios::binary);
+    out.put('A');
+    out.seekp(size - 1);
+    out.put('Z');
+    out.close();
+    ASSERT_TRUE(out);
+  }
+  std::filesystem::create_hard_link(saved, alias);
+  cuvs::util::file_descriptor fd(alias.string(), O_RDWR);
+  auto contents = [&] {
+    std::ifstream in(saved, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const auto before = contents();
+  ASSERT_EQ(before.size(), size);
+
+  // The new image fits the logical length. Reserving the interior must still reach
+  // the file-size limit, and a failed reservation must preserve both aliases.
+  with_file_size_limit(
+    size / 2, [&] { EXPECT_EQ(detail::reserve_checkpoint_by_write(fd.get(), size, size), EFBIG); });
+  EXPECT_TRUE(std::filesystem::equivalent(saved, alias));
+  EXPECT_EQ(contents(), before);
+  ASSERT_EQ(detail::reserve_checkpoint_by_write(fd.get(), size, size), 0);
+  EXPECT_EQ(contents(), before);
+  EXPECT_EQ(::lseek(fd.get(), 0, SEEK_CUR), 0);
+}
+#endif
 
 TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
 {
@@ -99,10 +166,40 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
   // Overwriting an existing file must update the original inode.
   const auto saved_link = workspace.path() / "saved-link.bin";
   std::filesystem::create_hard_link(saved, saved_link);
+  hnswlib::L2Space<float, float> space(dataset.extent(1));
+#ifdef __linux__
+  const auto prior_size    = std::filesystem::file_size(saved);
+  const auto extended_size = std::filesystem::file_size(fresh);
+  ASSERT_LT(prior_size, extended_size);
+  // Reservation must fail before an overwrite through an alias can damage the checkpoint.
+  with_file_size_limit(prior_size, [&] {
+    try {
+      hnsw::serialize(res, saved_link.string(), *index);
+      FAIL() << "Expected checkpoint allocation to fail";
+    } catch (const raft::logic_error& e) {
+      EXPECT_NE(std::string(e.what()).find("Cannot reserve space"), std::string::npos);
+    }
+  });
+
+  // Keep the last byte buffered until fclose on a fresh output.
+  with_file_size_limit(extended_size - 1, [&] {
+    const auto partial = workspace.path() / "partial.bin";
+    try {
+      hnsw::serialize(res, partial.string(), *index);
+      FAIL() << "Expected the final HNSW flush to fail";
+    } catch (const std::ios_base::failure& e) {
+      EXPECT_NE(std::string(e.what()).find("Failed to write HNSW index"), std::string::npos);
+    }
+    if (std::filesystem::exists(partial)) { EXPECT_EQ(std::filesystem::file_size(partial), 0); }
+  });
+  EXPECT_TRUE(std::filesystem::equivalent(saved, saved_link));
+  EXPECT_EQ(std::filesystem::file_size(saved), prior_size);
+  hnswlib::HierarchicalNSW<float> prior(&space, saved);
+  EXPECT_EQ(prior.getCurrentElementCount(), dataset.extent(0));
+#endif
   hnsw::serialize(res, saved, *index);
   EXPECT_TRUE(std::filesystem::equivalent(saved, saved_link));
   EXPECT_EQ(std::filesystem::file_size(fresh), std::filesystem::file_size(saved));
-  hnswlib::L2Space<float, float> space(dataset.extent(1));
   hnswlib::HierarchicalNSW<float> reloaded(&space, saved);
   ASSERT_EQ(reloaded.getCurrentElementCount(), dataset.extent(0) + 1);
   EXPECT_EQ(reloaded.getDataByLabel<float>(dataset.extent(0)),

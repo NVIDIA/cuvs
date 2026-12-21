@@ -7,6 +7,7 @@
 
 #include "../../core/nvtx.hpp"
 #include "../../core/omp_wrapper.hpp"
+#include "hnsw_checkpoint.hpp"
 #include "hnsw_layered_format.hpp"
 
 #include <cuvs/neighbors/brute_force.hpp>
@@ -2585,7 +2586,10 @@ void reserve_hnsw_checkpoint(int fd,
   std::ostream measure(&count);
   measure.exceptions(std::ios::failbit | std::ios::badbit);
   graph.saveIndex(measure);
-  const int error = ::posix_fallocate(fd, 0, count.bytes);
+  int error = ::posix_fallocate(fd, 0, count.bytes);
+  if (error == EBADF || error == EOPNOTSUPP || error == ENOSYS) {
+    error = reserve_checkpoint_by_write(fd, previous_size, count.bytes);
+  }
   if (error != 0) {
     // An emulated allocation may have extended the file before running out of space.
     struct stat current{};
@@ -2613,7 +2617,13 @@ void save_extended_index(const std::string& filename,
   };
 
   // Open without truncating or blocking on a FIFO. Validate and write the same inode.
-  file_descriptor dest(::open(filename.c_str(), O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
+  // Emulated allocation needs to read existing bytes. Native allocation can still
+  // handle a write-only checkpoint when the caller lacks read permission.
+  constexpr int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+  file_descriptor dest(::open(filename.c_str(), O_RDWR | flags));
+  if (!dest.is_valid() && errno == EACCES) {
+    dest = file_descriptor(::open(filename.c_str(), O_WRONLY | flags));
+  }
   if (dest.is_valid()) {
     struct stat source{}, target{};
     RAFT_EXPECTS(::fstat(backing.get(), &source) == 0 && ::fstat(dest.get(), &target) == 0,
@@ -2652,13 +2662,18 @@ void save_extended_index(const std::string& filename,
 #endif
   file_descriptor dir(parent.string(), access | O_DIRECTORY | O_CLOEXEC);
 
+  // Keep the original descriptor for publication or rollback after the writer closes.
+  auto write_duplicate = [&](int fd) {
+    file_descriptor writer(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    RAFT_EXPECTS(writer.is_valid(), "Cannot duplicate HNSW output descriptor: %s", strerror(errno));
+    write_hnsw_fd(std::move(writer), graph);
+  };
+
 #ifdef O_TMPFILE
   // An unnamed file has no staging name to substitute and needs no filename suffix.
   file_descriptor staged(::openat(dir.get(), ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
   if (staged.is_valid()) {
-    file_descriptor writer(::fcntl(staged.get(), F_DUPFD_CLOEXEC, 0));
-    RAFT_EXPECTS(writer.is_valid(), "Cannot duplicate HNSW output descriptor: %s", strerror(errno));
-    write_hnsw_fd(std::move(writer), graph);
+    write_duplicate(staged.get());
     // Use procfs to link the open inode without requiring CAP_DAC_READ_SEARCH.
     auto source = "/proc/self/fd/" + std::to_string(staged.get());
     if (::linkat(AT_FDCWD, source.c_str(), dir.get(), name.c_str(), AT_SYMLINK_FOLLOW) == 0) {
@@ -2681,20 +2696,11 @@ void save_extended_index(const std::string& filename,
     ::openat(dir.get(), name.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
   RAFT_EXPECTS(
     created.is_valid(), "Cannot create HNSW destination %s: %s", filename.c_str(), strerror(errno));
-  struct stat output{};
-  RAFT_EXPECTS(::fstat(created.get(), &output) == 0,
-               "Cannot stat HNSW destination %s: %s",
-               filename.c_str(),
-               strerror(errno));
   try {
-    write_hnsw_fd(std::move(created), graph);
+    write_duplicate(created.get());
   } catch (...) {
-    // Only clean up if the name still identifies the file we created.
-    struct stat current{};
-    if (::fstatat(dir.get(), name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
-        same_file(output, current)) {
-      (void)::unlinkat(dir.get(), name.c_str(), 0);
-    }
+    // An unlink by name could remove a successor. Discard only our inode's partial data.
+    (void)::ftruncate(created.get(), 0);
     throw;
   }
 }
