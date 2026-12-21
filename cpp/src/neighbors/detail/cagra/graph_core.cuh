@@ -827,7 +827,7 @@ void check_duplicates_and_out_of_range(
     num_oor == 0, "%lu out-of-range index node(s) are found in the generated CAGRA graph", num_oor);
 }
 
-// FInds the root of x (the smallest id in its component).
+// Finds the root of x (the smallest id in its component).
 template <typename IdxT>
 __device__ auto uf_find(IdxT* parent, IdxT x) -> IdxT
 {

@@ -33,7 +33,6 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
-#include <thrust/unique.h>
 
 #include <algorithm>
 #include <chrono>
@@ -233,42 +232,37 @@ __global__ void kern_prune(const float* __restrict__ vectors,  // [num_samples, 
   }
 }
 
-/** Writes each link a -> b of `links` in both directions. */
-__global__ void kern_emit_links(const uint32_t* links,
-                                const float* link_dists,
+/**
+ * Writes each link u -> v of `links` as u -> v and v -> u, with key (row << 32 | distance bits) and
+ * the target in `targets`, so that sorting the keys groups the links by row, nearest first.
+ * v -> u is skipped if v also links to u, since v writes it itself. Unused entries get the max key.
+ */
+__global__ void kern_emit_links(const uint32_t* links,    // [num_samples, num_links]
+                                const float* link_dists,  // [num_samples, num_links]
                                 uint64_t num_samples,
                                 uint32_t num_links,
-                                uint64_t* keys,
-                                float* dists)
+                                uint64_t* keys,     // [2 * num_samples * num_links]
+                                uint32_t* targets)  // [2 * num_samples * num_links]
 {
-  const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
+  constexpr uint64_t kUnused = std::numeric_limits<uint64_t>::max();
+  const uint64_t i           = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   if (i >= num_samples * num_links) { return; }
-  const uint64_t a = i / num_links;
-  const uint64_t b = links[i];
-  if (b == kNoLink || b == a) {
-    keys[2 * i]     = std::numeric_limits<uint64_t>::max();
-    keys[2 * i + 1] = std::numeric_limits<uint64_t>::max();
-    return;
-  }
-  keys[2 * i]      = (a << 32) | b;
-  keys[2 * i + 1]  = (b << 32) | a;
-  dists[2 * i]     = link_dists[i];
-  dists[2 * i + 1] = link_dists[i];
-}
+  const uint32_t u = i / num_links;
+  const uint32_t v = links[i];
+  keys[2 * i]      = kUnused;
+  keys[2 * i + 1]  = kUnused;
+  if (v == kNoLink || v == u) { return; }
 
-/**
- * Replaces the target in each key by the link's distance and moves the target to `targets`,
- * so that sorting the keys orders each row's links nearest first.
- */
-__global__ void kern_rank_links(
-  const uint64_t* keys, const float* dists, uint64_t count, uint64_t* rank_keys, uint32_t* targets)
-{
-  const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
-  if (i >= count) { return; }
-  const uint32_t u = __float_as_uint(dists[i]);
-  const uint32_t d = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-  rank_keys[i]     = (keys[i] >> 32 << 32) | d;
-  targets[i]       = static_cast<uint32_t>(keys[i] & 0xffffffffull);
+  const uint32_t bits = __float_as_uint(link_dists[i]);
+  const uint64_t d    = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+  keys[2 * i]         = (uint64_t{u} << 32) | d;
+  targets[2 * i]      = v;
+
+  for (uint32_t t = 0; t < num_links; t++) {
+    if (links[uint64_t{v} * num_links + t] == u) { return; }
+  }
+  keys[2 * i + 1]    = (uint64_t{v} << 32) | d;
+  targets[2 * i + 1] = u;
 }
 
 /** Shared memory per warp of kern_project_rows: row, fresh links, usable slots, slot classes. */
@@ -659,7 +653,7 @@ struct link_rows {
   raft::device_vector<uint64_t, int64_t> row_start;  // [num_samples + 1]
 };
 
-/** Both directions of each link, deduplicated and grouped by row, nearest first. */
+/** Both directions of each link, without duplicates, grouped by row, nearest first. */
 auto symmetrize_links(raft::resources const& res, sample_links links) -> link_rows
 {
   const uint64_t num_samples = links.ids.extent(0);
@@ -667,9 +661,11 @@ auto symmetrize_links(raft::resources const& res, sample_links links) -> link_ro
   auto stream                = raft::resource::get_cuda_stream(res);
   auto policy                = raft::resource::get_thrust_policy(res);
 
-  const uint64_t e_max       = 2 * num_samples * num_links;
-  auto d_keys                = raft::make_device_vector<uint64_t, int64_t>(res, e_max);
-  auto d_dists               = raft::make_device_vector<float, int64_t>(res, e_max);
+  // Unused entries sort to the end, behind row_start[num_samples].
+  const uint64_t e_max = 2 * num_samples * num_links;
+  auto d_keys          = raft::make_device_vector<uint64_t, int64_t>(res, e_max);
+  link_rows out{raft::make_device_vector<uint32_t, int64_t>(res, e_max),
+                raft::make_device_vector<uint64_t, int64_t>(res, num_samples + 1)};
   const uint32_t num_threads = 256;
   kern_emit_links<<<raft::ceildiv<uint64_t>(num_samples * num_links, num_threads),
                     num_threads,
@@ -679,34 +675,14 @@ auto symmetrize_links(raft::resources const& res, sample_links links) -> link_ro
                                     num_samples,
                                     static_cast<uint32_t>(num_links),
                                     d_keys.data_handle(),
-                                    d_dists.data_handle());
+                                    out.targets.data_handle());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  uint64_t* keys = d_keys.data_handle();
-  thrust::sort_by_key(policy, keys, keys + e_max, d_dists.data_handle());
-  const uint64_t e_unique =
-    thrust::unique_by_key(policy, keys, keys + e_max, d_dists.data_handle()).first - keys;
-  const uint64_t e_valid =
-    thrust::lower_bound(policy, keys, keys + e_unique, std::numeric_limits<uint64_t>::max()) - keys;
-
-  link_rows out{raft::make_device_vector<uint32_t, int64_t>(res, e_valid),
-                raft::make_device_vector<uint64_t, int64_t>(res, num_samples + 1)};
-  auto d_rank_keys = raft::make_device_vector<uint64_t, int64_t>(res, e_valid);
-  if (e_valid > 0) {
-    kern_rank_links<<<raft::ceildiv<uint64_t>(e_valid, num_threads),
-                      num_threads,
-                      0,
-                      stream.get()>>>(
-      keys, d_dists.data_handle(), e_valid, d_rank_keys.data_handle(), out.targets.data_handle());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-  }
-  thrust::stable_sort_by_key(policy,
-                             d_rank_keys.data_handle(),
-                             d_rank_keys.data_handle() + e_valid,
-                             out.targets.data_handle());
-  auto row_of = thrust::make_transform_iterator(d_rank_keys.data_handle(), key_row{});
+  thrust::stable_sort_by_key(
+    policy, d_keys.data_handle(), d_keys.data_handle() + e_max, out.targets.data_handle());
+  auto row_of = thrust::make_transform_iterator(d_keys.data_handle(), key_row{});
   thrust::lower_bound(policy,
                       row_of,
-                      row_of + e_valid,
+                      row_of + e_max,
                       thrust::counting_iterator<uint64_t>(0),
                       thrust::counting_iterator<uint64_t>(num_samples + 1),
                       out.row_start.data_handle());
@@ -886,7 +862,7 @@ void bridge_graph(
 
       const uint64_t num_candidates = std::min<uint64_t>(plan.num_candidates + 1, num_samples);
       auto links = select_links(res, in, sample, num_candidates, num_links, prune_smem);
-      const auto bridge_links = symmetrize_links(res, std::move(links));  // frees the pruned links
+      const auto bridge_links = symmetrize_links(res, std::move(links));
       const auto counts =
         write_links(res, graph, sample, bridge_links, d_in_degree.view(), project_smem);
 
