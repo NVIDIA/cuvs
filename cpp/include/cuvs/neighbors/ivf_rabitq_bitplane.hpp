@@ -250,7 +250,10 @@ struct range_search_params : cuvs::neighbors::search_params {
   int64_t max_batch = 0;
   /**
    * Pairs to reserve for the first round of the owning form (0: 65536 per query, at most what one
-   * call can stage); the rows past it are searched again with their exact counts.
+   * call can stage with its output slots: the free workspace, less 25 bytes per query and 3088,
+   * over 52 bytes per pair, 76 with `range_select::best`); the rows past it are searched again with
+   * their exact counts. The owning form's workspace: see "Owning output" in
+   * `cuvs/neighbors/range_search.hpp`.
    */
   int64_t capacity_hint = 0;
   /**
@@ -273,10 +276,24 @@ struct range_search_params : cuvs::neighbors::search_params {
   /**
    * Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the
    * default), or the `max_k` best, sorted from the best (every row is then sorted that way, also
-   * without a cap). The best are ranked by exact distances: with `best`, every pair a code level
-   * accepts is also compared with its row, as with `exact` (so the search reads the rows of every
-   * accepted pair, and its returned pairs are in range by the exact rule); a call stages all of
-   * its pairs, and every one is decided, so the counts are exact (`exact_totals` has no effect).
+   * without a cap). The best are ranked by exact distances: with `best`, the returned pairs are
+   * compared with their rows, as with `exact` (they are in range by the exact rule). Under a cap,
+   * with refine levels (an index of one code level reads the rows of every accepted pair), the
+   * code levels also refine the pairs they accept, and before the exact level a query keeps only
+   * the pairs that can rank among its `max_k` best: B is the `max_k`-th largest lower bound
+   * of its accepted pairs (in score form, larger is better), and a pair whose upper bound is below
+   * B, by more than the exact level's rounding, is pruned. It takes no row read (nor a row from a
+   * file) and is not staged. Pruning trusts the code levels' bounds as their in-range decisions do
+   * (`failure_probability`), and `exact` does not cover it: a pruned pair is never compared with
+   * its row. A failed bound can change which pairs rank among the best: a pair among the `max_k`
+   * whose lower bound fails (still in range) can push a pruned pair out, and a pruned pair's own
+   * upper bound can fail. So the probability of a wrong best row grows with the pairs a query
+   * holds before the exact level (each with its bounds' `failure_probability`), not with `max_k`.
+   * A query whose pruning dropped one of its best pairs outright (fewer pairs pass than its row) is
+   * reported `range_status::incomplete` (its row is not written), and the owning form searches it
+   * again without pruning. Every row is ranked by exact distances only without a cap, or with an
+   * index of one code level. A pruned accepted pair is counted as in range; see `exact_totals` for
+   * the others. Without a cap every pair is decided at its row, and the counts are exact.
    */
   cuvs::neighbors::range_select select = cuvs::neighbors::range_select::any;
   /**
@@ -289,13 +306,19 @@ struct range_search_params : cuvs::neighbors::search_params {
    * e.g. every row of a count-only call, is `overflow` with the same lower-bound count; its row
    * size, `max_k`, is exact). Exact counts cost the reads the cap saves. In exact mode every
    * accepted pair is decided at its row, so only the output is saved.
+   *
+   * With `range_select::best` under a cap: true prunes only accepted pairs before the exact level
+   * (the undecided pairs that cannot rank among the best are still decided at their rows, so the
+   * counts are exact). When false (the default), undecided pairs are pruned too: a query that
+   * loses one has a lower-bound count (at least `max_k`) and is `truncated`. A query whose
+   * candidate buffers lost pairs is `incomplete` either way (they may be among its best).
    */
   bool exact_totals = false;
   /**
    * Optional output (empty, the default: none): the number of in-range pairs of every query
-   * [n_queries], on the device (a lower bound for `incomplete` queries, and for truncated ones
-   * without `exact_totals`). The view must outlive the call; both the caller-owned and the owning
-   * forms fill it.
+   * [n_queries], on the device (a lower bound for `incomplete` queries, which may vary between
+   * runs, and for truncated ones without `exact_totals`). The view must outlive the call; both the
+   * caller-owned and the owning forms fill it.
    */
   raft::device_vector_view<int64_t, int64_t> total_neighbors{};
   /**
@@ -764,7 +787,30 @@ struct bitplane_memory_estimate {
     uint64_t band_bytes = 0;  ///< the undecided-pair buffers between the levels
     uint64_t plan_bytes = 0;  ///< the probe plan (sized for every query probing every list)
     uint64_t query_bytes = 0;  ///< the batch's prepared queries
-    uint64_t total_bytes = 0;
+    uint64_t total_bytes = 0;  ///< band_bytes + plan_bytes + query_bytes
+    /**
+     * The owning form's outputs, not in `total_bytes`: those of its first search over the
+     * `n_queries` queries, 12 bytes per slot and 25 bytes per query (33 under a cap with
+     * `range_select::best`), and those of one later search of some of them, which can run while
+     * the first search's rows wait in its slots (while queries that lost candidates are searched
+     * again): at most one call's staging of slots (under a cap, `max_k` per query), 12 bytes
+     * each, and per query those 25 (33) bytes, 8 more and the query, radius and margin it gathers
+     * (4 `dim` + 8 bytes). The first search's slots: under a cap, `max_k` per query; else
+     * `capacity_hint`, by default 65536 per query. Except an explicit `capacity_hint`, at most
+     * the pairs one call stages with 4 GiB of free workspace (4 GiB less the first search's
+     * per-query bytes and 3088, over 52 bytes per pair, 76 with `best`), which is also one call's
+     * staging here. While queries that lost candidates are searched again, the rows of every
+     * later search until the result is sized are held too (at most 24 bytes per pair, except a
+     * sparse search whose copy cannot be allocated, which keeps its slots), beyond the one later
+     * search counted here: size the workspace with headroom for them. Past this estimate, a
+     * workspace with a limit (the default: a limiting resource) packs the later searches into what
+     * is left, in more and smaller searches, or, when what is left cannot hold one query's pairs,
+     * stops with that error ("increase the workspace"; with `best` under a cap a query's pairs are
+     * clipped to what is left, so it stops only when that is at most `max_k` pairs), while a
+     * workspace on a pool without a limit that grows on demand grows past it. See "Owning output"
+     * in `cuvs/neighbors/range_search.hpp`.
+     */
+    uint64_t owning_bytes = 0;
   };
   /**
    * The search workspace, when estimated for search parameters (the second `bitplane_memory`
@@ -1077,6 +1123,17 @@ void range_search(raft::resources const& res,
  * capacity they need, as often as that capacity grows (a query whose buffers do not fit in the
  * workspace, or need more than 2^30 pairs, is an error). Values are the distances, column indices
  * the dataset indices.
+ *
+ * Memory (see "Owning output" in `cuvs/neighbors/range_search.hpp`): the result comes from the
+ * current device resource, the rest from the workspace. Besides the workspace of the search it
+ * runs, the call holds that search's outputs (12 bytes per slot, 25 per query, 33 under a cap
+ * with `range_select::best`, and 8 more per query searched again with the query, radius and margin
+ * it gathers) and, while a query whose undecided pairs overflowed waits to be searched again, the
+ * rows already complete: those of the search over every query in its slots (12 bytes each), those
+ * of a later search in 12 bytes per pair, or 12 per slot of that search when they fill at least
+ * half of its slots or that copy cannot be allocated; each copy of rows takes 24 bytes per row
+ * while it runs. `bitplane_memory` gives the outputs of the first search and of one later search as
+ * `search_workspace::owning_bytes`.
  *
  * @param[in] res raft resources
  * @param[in] params search parameters

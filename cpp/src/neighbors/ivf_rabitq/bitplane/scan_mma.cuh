@@ -63,12 +63,13 @@ __device__ __forceinline__ auto a_fragment(const uint32_t* block_words, int p) -
  * unpacked in registers, the query block (staged once per (list, group) with a padded row stride,
  * conflict-free for ldmatrix) loaded as B fragments with ldmatrix. Integer dot products are exact,
  * so the decisions equal the dp4a kernel's (same epilogue). The epilogue flushes one 8-query tile
- * at a time, so its pair arrays stay small (4 per lane).
+ * at a time, so its pair arrays stay small (4 per lane). `Refusing`: a.accept.refusing() (see
+ * warp_accept).
  */
 /** Threads per block of the level-0 scans (kScanWarps warps). */
 constexpr int kScanThreads = 256;
 
-template <int NT, int NB>
+template <int NT, int NB, bool Refusing>
 RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(scan_args a)
 {
   constexpr int G      = 8 * NT;
@@ -241,7 +242,7 @@ RAFT_KERNEL __launch_bounds__(kScanThreads, NT >= 4 ? 2 : 3) scan_mma_kernel(sca
                              kch,
                              nch);
       }
-      warp_accept<4>(kin, din, nin, a.ids, a.accept);
+      warp_accept<4, Refusing>(kin, din, nin, a.ids, a.accept);
       warp_append<4>(kun, nun, static_cast<uint32_t>(L), a.undecided, a.accept);
       warp_append<4>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
     }

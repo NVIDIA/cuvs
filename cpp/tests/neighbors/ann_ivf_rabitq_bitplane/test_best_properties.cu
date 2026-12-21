@@ -24,6 +24,7 @@
 // (failure probabilities up to 0.5): valid, distinct, in-range indices, sorted from the best, as
 // many as the row's own count allows.
 
+#include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
 #include "../range_property_utils.cuh"
 #include "bitplane_test_data.cuh"
 
@@ -36,6 +37,8 @@
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
 
 #include <gtest/gtest.h>
 
@@ -214,6 +217,69 @@ TEST_P(IvfRabitqRangeBestProperty, Invariants)
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, IvfRabitqRangeBestProperty, ::testing::Range<int64_t>(0, kCases));
+
+/**
+ * A workspace limit far above the memory behind it (4 GiB over 48 MiB, as when the device holds
+ * less than the limit implies: a large index, another process, a sanitizer's shadow memory): the
+ * best-k staging sized from the free workspace (2^20 slots per query, of at least two queries)
+ * cannot be allocated whole, and the owning form's rows are still the uncapped exact-mode answer
+ * ranked on the host, bit for bit (Haar rotation).
+ */
+TEST(IvfRabitqRangeBestWorkspace, LimitAboveTheMemory)
+{
+  for (uint64_t seed : {1, 2, 3, 4, 5, 8}) {
+    auto c = rp::make_case(seed,
+                           {DistanceType::L2Expanded,
+                            DistanceType::L2Expanded,
+                            DistanceType::InnerProduct,
+                            DistanceType::CosineExpanded});
+    // one query's staging (32 MiB) can fit in the 48 MiB
+    c.n_queries   = std::max<int64_t>(c.n_queries, 2);
+    const auto ip = random_index_params(c, c.seed + 61, true, c.seed % 2 == 0);
+    SCOPED_TRACE(::testing::Message() << "case " << c << " levels " << ip.level_bits.size());
+    raft::resources res;
+    auto stream        = raft::resource::get_cuda_stream(res);
+    const auto rows    = rp::make_rows(c, c.n_rows, c.seed + 1);
+    const auto queries = rp::make_queries(c, rows);
+    auto d_rows        = raft::make_device_matrix<float, int64_t>(res, c.n_rows, c.dim);
+    raft::update_device(d_rows.data_handle(), rows.data(), rows.size(), stream);
+    const auto index = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+    std::vector<double> dist;
+    {
+      const rp::device_batch qb(res, queries, c.dim, {0.f});
+      dist = rt::brute_force_distances<float>(res,
+                                              d_rows.data_handle(),
+                                              c.n_rows,
+                                              qb.queries.data_handle(),
+                                              c.n_queries,
+                                              c.dim,
+                                              c.metric);
+    }
+    const auto radii = rp::make_radii(c, dist);
+    const rp::device_batch b(res, queries, c.dim, radii);
+    range_search_params ex;
+    ex.failure_probability = 1e-12;
+    ex.exact               = true;
+    const auto full        = rp::search_owning(res, ex, index, b).rows;
+
+    raft::resources tight;
+    raft::resource::set_workspace_resource(
+      tight,
+      rmm::mr::limiting_resource_adaptor(rmm::mr::cuda_memory_resource{}, size_t{48} << 20),
+      size_t{4} << 30);
+    auto caps = rp::caps_for(rp::row_lengths(full), c.seed + 2);
+    caps.push_back(0);
+    for (int64_t k : caps) {
+      SCOPED_TRACE(::testing::Message() << "max_k " << k);
+      range_search_params p;
+      p.failure_probability = 1e-12;
+      p.select              = cuvs::neighbors::range_select::best;
+      p.max_k               = k;
+      rt::expect_identical(rp::search_owning(tight, p, index, b).rows,
+                           rt::best_rows(full, k, c.metric));
+    }
+  }
+}
 
 /**
  * The structure of best rows, whatever the code levels decided: every row (of a written status,
@@ -437,6 +503,151 @@ TEST_P(IvfRabitqRangeBestFailingBounds, RowsKeepTheirStructure)
 INSTANTIATE_TEST_SUITE_P(Seeds,
                          IvfRabitqRangeBestFailingBounds,
                          ::testing::Range<int64_t>(0, kCases));
+
+/**
+ * The staging of a call with `best` is at most its queries' check buffers: n_queries x the band
+ * capacity (an explicit one exactly, else the default share between 2^14 and 2^20 per query),
+ * whatever the free workspace. A bound made too low (the test control) only costs
+ * re-runs or statuses: the caller-owned form writes no wrong row (the rows that do not fit are not
+ * written), and the owning form searches those queries again, with the uncapped exact-mode answer
+ * ranked as the result (Haar rotation), bit for bit. A call without a query stages nothing.
+ */
+TEST(IvfRabitqRangeBestStaging, BoundedByTheCheckBuffers)
+{
+  namespace bp  = detail::bitplane;
+  const auto c  = rp::make_case(11, {DistanceType::L2Expanded});
+  const auto ip = random_index_params(c, c.seed + 61, true, false);
+  SCOPED_TRACE(::testing::Message() << "case " << c << " levels " << ip.level_bits.size());
+  raft::resources res;
+  auto stream        = raft::resource::get_cuda_stream(res);
+  const int64_t n    = c.n_rows;
+  const int64_t nq   = c.n_queries;
+  const auto rows    = rp::make_rows(c, n, c.seed + 1);
+  const auto queries = rp::make_queries(c, rows);
+  auto d_rows        = raft::make_device_matrix<float, int64_t>(res, n, c.dim);
+  raft::update_device(d_rows.data_handle(), rows.data(), rows.size(), stream);
+  const auto index = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+  std::vector<double> dist;
+  {
+    const rp::device_batch qb(res, queries, c.dim, {0.f});
+    dist = rt::brute_force_distances<float>(
+      res, d_rows.data_handle(), n, qb.queries.data_handle(), nq, c.dim, c.metric);
+  }
+  const auto radii = rp::make_radii(c, dist);
+  const rp::device_batch b(res, queries, c.dim, radii);
+  range_search_params ex;
+  ex.failure_probability = 1e-12;
+  ex.exact               = true;
+  const auto full        = rp::search_owning(res, ex, index, b).rows;
+  const int64_t total    = full.offsets.back() - full.offsets.front();
+  ASSERT_GT(total, nq) << "the case needs queries with more than one pair";
+  range_search_params best;
+  best.failure_probability = 1e-12;
+  best.select              = cuvs::neighbors::range_select::best;
+  auto& tc                 = bp::best_staging_test_control();
+
+  // the default share: n_queries x [2^14, 2^20] at most
+  const auto ranked = rt::best_rows(full, 0, c.metric);
+  tc                = {};
+  const auto r      = rp::search_caller(res, best, index, b, 0, std::max<int64_t>(total, 1));
+  EXPECT_EQ(tc.calls, 1);
+  EXPECT_LE(tc.last, tc.last_bound);
+  EXPECT_EQ(tc.last_bound % uint64_t(nq), 0u);
+  EXPECT_GE(tc.last_bound / uint64_t(nq), uint64_t(bp::kMinDefaultBandCapacity));
+  EXPECT_LE(tc.last_bound / uint64_t(nq), uint64_t(bp::kMaxDefaultBandCapacity));
+  rt::expect_identical(r.rows, ranked);
+
+  // an explicit band capacity: exactly n_queries x band_capacity slots, which the call's pairs
+  // never overflow (a query whose pairs do not fit its check buffer is `incomplete`), on the
+  // caller-owned and the trace paths
+  for (int64_t bc : {int64_t{1}, int64_t{4096}}) {
+    SCOPED_TRACE(::testing::Message() << "band_capacity " << bc);
+    auto p          = best;
+    p.band_capacity = bc;
+    tc              = {};
+    const auto rb   = rp::search_caller(res, p, index, b, 0, std::max<int64_t>(total, 1));
+    EXPECT_EQ(tc.calls, 1);
+    EXPECT_EQ(tc.last_bound, uint64_t(nq) * uint64_t(bc));
+    EXPECT_EQ(tc.last, uint64_t(nq) * uint64_t(bc));
+    int64_t incomplete = 0;
+    for (int64_t q = 0; q < nq; q++) {
+      EXPECT_NE(rb.status[q], range_status::overflow) << "query " << q;
+      if (rp::written(rb, q)) { EXPECT_TRUE(rp::same_row(rb.rows, q, ranked, q)) << "query " << q; }
+      if (rb.status[q] == range_status::incomplete) { incomplete++; }
+    }
+    // one pair per query (and more pairs than queries, asserted above): some check buffer is full
+    if (bc == 1) { EXPECT_GT(incomplete, 0) << "no query filled its check buffer"; }
+    tc = {};
+    const auto tr =
+      bp::trace_range_search(res, p, index, b.queries_view(0, nq), b.radii_view(0, nq));
+    EXPECT_EQ(tc.calls, 1);
+    EXPECT_EQ(tc.last, uint64_t(nq) * uint64_t(bc));
+    EXPECT_LE(uint64_t(tr.staged), tc.last) << "pairs pushed to the sink, staged or lost";
+  }
+
+  // a bound of one pair per query: no wrong row, the owning form's re-runs give the answer
+  const auto counts = rp::row_lengths(full);
+  for (int64_t k : {int64_t{0}, int64_t{2}}) {
+    SCOPED_TRACE(::testing::Message() << "max_k " << k);
+    const auto want = rt::best_rows(full, k, c.metric);
+    // the pairs the exact level stages at least (pruning keeps a capped query's max_k best)
+    int64_t staged_min = 0;
+    for (auto cnt : counts) {
+      staged_min += k > 0 ? std::min(cnt, k) : cnt;
+    }
+    auto p         = best;
+    p.max_k        = k;
+    tc             = {};
+    tc.pq          = 1;
+    const auto low = rp::search_caller(res, p, index, b, 0, k > 0 ? nq * k : total);
+    EXPECT_EQ(tc.last, uint64_t(nq));
+    int64_t not_written = 0;
+    for (int64_t q = 0; q < nq; q++) {
+      if (rp::written(low, q)) {
+        EXPECT_TRUE(rp::same_row(low.rows, q, want, q)) << "query " << q;
+      } else {
+        EXPECT_TRUE(low.status[q] == range_status::overflow ||
+                    low.status[q] == range_status::incomplete)
+          << "query " << q;
+        not_written++;
+      }
+    }
+    if (staged_min > nq) { EXPECT_GT(not_written, 0) << "the low bound left no query out"; }
+    tc          = {};
+    tc.pq       = 1;
+    tc.pq_calls = 1;
+    rt::expect_identical(rp::search_owning(res, p, index, b).rows, want);
+    if (staged_min > nq) {
+      EXPECT_GT(tc.calls, 1) << "the owning form searched the queries the low bound left out again";
+    }
+  }
+
+  // a call without a query stages nothing (not the workspace budget) and returns an empty result:
+  // the caller-owned form's offsets {n_in} and n_neighbors n_in, the owning form's empty rows (an
+  // uncapped owning call searches once, over no query; a capped one does not search)
+  const rp::device_batch none(res, std::vector<float>{}, c.dim, std::vector<float>{radii.front()});
+  for (int64_t k : {int64_t{0}, int64_t{2}}) {
+    SCOPED_TRACE(::testing::Message() << "no query, max_k " << k);
+    auto p       = best;
+    p.max_k      = k;
+    tc           = {};
+    const auto e = rp::search_caller(res, p, index, none, 3, 16);
+    EXPECT_EQ(tc.calls, 1);
+    EXPECT_EQ(tc.last, 0u);
+    EXPECT_EQ(e.rows.offsets, std::vector<int64_t>{3});
+    EXPECT_EQ(e.n_neighbors, 3);
+    EXPECT_TRUE(e.status.empty());
+    tc            = {};
+    const auto eo = rp::search_owning(res, p, index, none, true);
+    EXPECT_EQ(tc.calls, k > 0 ? 0 : 1);
+    EXPECT_EQ(tc.last, 0u);
+    EXPECT_EQ(eo.rows.offsets, std::vector<int64_t>{0});
+    EXPECT_TRUE(eo.rows.indices.empty());
+    EXPECT_TRUE(eo.totals.empty());
+    EXPECT_TRUE(eo.status.empty());
+  }
+  tc = {};
+}
 
 }  // namespace
 

@@ -69,22 +69,51 @@ namespace neighbors {
  *   may depend on the batch: the one exception to batch invariance; rows of at most `max_k` pairs
  *   are the uncapped answer. With `best`, every row is deterministic and batch-invariant. The
  *   per-query counts go to the optional output `total_neighbors` (a device vector, [n_queries], in
- *   the parameters; it must outlive the call): exact for IVF-Flat and with `best`; for the
- *   bit-plane index with `any`, exact only with `exact_totals`, and by default a lower bound (at
- *   least `max_k`) for truncated rows, because the index then stops deciding a query's candidates
- *   once it has `max_k` pairs (exact counts cost the reads the cap saves).
+ *   the parameters; it must outlive the call). They are exact for IVF-Flat. For the bit-plane
+ *   index they are exact only with `exact_totals`; by default they are a lower bound (at least
+ *   `max_k`) for truncated rows and for the rows of such queries reported `overflow` instead (a
+ *   caller-owned row that does not fit the capacity, e.g. every row of a count-only call), because
+ *   the index then stops deciding the candidates of a query that has `max_k` pairs (with `any`),
+ *   or the candidates that cannot rank among its best (with `best`): exact counts cost the reads
+ *   the cap saves.
  * - **Filters.** A bitset filter keeps the vectors whose dataset index has its bit set (as
  *   `search`, honouring the bitset's `original_nbits`); indices outside `[0, bitset size)`,
  *   including negative ones, are filtered out.
  * - **Owning output.** An overload fills a `raft::device_csr_matrix`, sizing it itself, and
- *   searches again only the queries that did not fit, in calls that fit the staging budget (so it
- *   can return more than 2^31 pairs; a single query with more pairs than one call can stage is an
- *   error). Its per-query statuses go to the optional output `query_status` of the index's range
- *   search parameters (a device vector, [n_queries]; it must outlive the call): `complete` or
+ *   searches again only the queries that did not fit, in calls that fit the staging budget, so it
+ *   can return more than 2^31 pairs. A single query with more pairs than one call can stage is an
+ *   error. Under a cap with `range_select::best` (see there) the only errors are instead a `max_k`
+ *   not below the pairs one call can stage; more copies of one pair (one distance and one dataset
+ *   index, from IVF-Flat `extend` with duplicate indices) at or past a query's `max_k`-th pair than
+ *   one call can stage beyond `max_k`; or more pairs tied at a query's `max_k`-th distance than one
+ *   call can stage among dataset indices outside [0, 2^32), whose packed bound loses the
+ *   tie-break. Its per-query statuses go to the optional output `query_status` of the index's
+ *   range search parameters (a device vector, [n_queries]; it must outlive the call): `complete` or
  *   `truncated`, since the queries that overflow or lose candidates are searched again. Under a cap
  *   with lower-bound counts, a truncated row's count may equal its `max_k` pairs: the status tells
  *   it from a complete row. The caller-owned form reports statuses through its `status` argument
  *   and rejects a `query_status` in its parameters.
+ *
+ *   Memory: its temporaries come from the workspace resource
+ *   (`raft::resource::get_workspace_resource`), and only the result from the current device
+ *   resource. Besides the workspace of the call it runs (a caller-owned search of the queries it
+ *   searches), it holds that call's outputs: 12 bytes per slot, 25 bytes per query (33 under a cap
+ *   with `best`) and 16 bytes, and in a call that searches some of the queries again 8 more per
+ *   query and the queries, radii and margins the index gathers for them. The first call has the
+ *   `capacity_hint` slots of the index's range search parameters (under a cap, `max_k` per query);
+ *   a later call the slots its queries need: their exact row lengths, or for a query that lost
+ *   candidates (`incomplete`, a count `c` that is only a lower bound) 2c + 64. The rows of a call
+ *   go straight into the result once every row length is known; while a query that lost candidates
+ *   waits to be searched again, the rows already complete are held too, 12 bytes per pair, or in
+ *   the call's own outputs, 12 bytes per slot of that call: always for the call over every query,
+ *   and for a later call when its completed rows fill at least half of its slots or that copy
+ *   cannot be allocated. The queries that lost candidates are searched again first, so that the
+ *   result is sized early. Each copy of rows takes 24 bytes per row for its row list while it
+ *   runs. A call is packed to the free workspace: its pairs take 52 bytes each (76 with `best`:
+ *   twice the 20 (32) bytes of the staging budget and the 12 of a slot), its queries their bytes
+ *   above, and 3088 bytes more (the call's fixed bytes and the alignment of its buffers). So the
+ *   most pairs a single query can have is about 23% (16% with `best`) below the caller-owned
+ *   form's staging budget for the same free workspace, less its own and its gathered bytes.
  * - **No host synchronization** in the caller-owned form (see each index for the conditions under
  *   which it can be captured in a CUDA graph).
  * - **Probe margins (IVF indexes).** List `L` is probed for query `q` when the list's gap to the
@@ -134,8 +163,13 @@ enum class range_status : uint8_t {
   /**
    * An internal candidate buffer of the index overflowed for this query: some of its candidates
    * were not decided. Its pairs are not written (as an `overflow` row's), and its count is a lower
-   * bound. Searching the query again with a larger candidate buffer (see the index's range search
-   * parameters) returns the full answer.
+   * bound and may vary between runs (which candidates were decided before the buffer overflowed
+   * depends on the order of their appends). Searching the query again with a larger candidate
+   * buffer (see the index's range search parameters) returns the full answer; the owning form
+   * does (its answer is then as deterministic as any other query's, see "Result cap"). With
+   * `range_select::best`, also a query whose index dropped one of its best pairs before ranking
+   * them (the bit-plane index's pruning, see its `select`): the owning form searches it again
+   * without pruning.
    */
   incomplete = 2,
   /**
@@ -160,11 +194,14 @@ enum class range_select : uint8_t {
    * The `max_k` best in-range pairs: the smallest distances (the largest similarities for
    * `InnerProduct`), ties broken by the smaller dataset index; the row is sorted from the best
    * pair, in that order (with `max_k == 0`, every pair, sorted the same way). Deterministic and
-   * batch-invariant, with exact counts. A call stages every pair it finds, not only the `max_k` it
-   * returns: about 32 bytes of workspace per pair, at most half the free workspace, whatever the
-   * capacity (rows whose pairs do not fit are `overflow`; only a call with capacity 0 stages
-   * nothing). Each index documents what else the selection takes (the bit-plane IVF-RaBitQ index
-   * compares every pair it accepts with its row, so that the ranking uses exact distances).
+   * batch-invariant. A call reserves staging for the pairs it may keep, whatever the capacity:
+   * about 32 bytes of workspace per pair, at most half the free workspace (only a call with
+   * capacity 0 stages none); rows whose pairs do not fit are `overflow`. Under a cap, the owning
+   * form searches such a query again with a bound on its `max_k`-th best pair (from the pairs its
+   * call kept), and pairs past the bound are counted but not staged: so a heavy-tailed answer
+   * costs a re-run, not a failure. Each index documents what else the selection takes (the
+   * bit-plane IVF-RaBitQ index compares the pairs it returns with their rows, and prunes before
+   * them the pairs that cannot rank among the best).
    */
   best = 1,
 };

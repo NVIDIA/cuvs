@@ -1417,4 +1417,130 @@ TEST(RangeIvfFlatSpecial, SelectBest)
   }
 }
 
+/**
+ * range_select::best under a cap with a query whose answer is more pairs than one call can stage
+ * (the whole dataset): the owning form searches it again with the bound of the pairs its first
+ * call kept, which stages only the pairs that can be among its best, and returns the uncapped
+ * answer ranked, with exact counts. Without a cap such a row is still an error.
+ */
+TEST(RangeIvfFlatSpecial, SelectBestHeavyQueryInSmallWorkspace)
+{
+  raft::resources res;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  const int64_t n = 20000, dim = 8, nq = 20;
+  auto data    = make_values<float>(n, dim, false, 41);
+  auto queries = make_queries<float>(data, n, dim, nq, false, 42);
+  auto dd      = raft::make_device_matrix<float, int64_t>(res, n, dim);
+  auto dq      = raft::make_device_matrix<float, int64_t>(res, nq, dim);
+  raft::update_device(dd.data_handle(), data.data(), data.size(), stream);
+  raft::update_device(dq.data_handle(), queries.data(), queries.size(), stream);
+  index_params ip;
+  ip.n_lists                  = 16;
+  ip.metric                   = DistanceType::L2Expanded;
+  ip.kmeans_trainset_fraction = 1.0;
+  auto idx                    = build(res, ip, raft::make_const_mdspan(dd.view()));
+  const auto dist             = rt::brute_force_distances<float>(
+    res, dd.data_handle(), n, dq.data_handle(), nq, dim, DistanceType::L2Expanded);
+  auto radii = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 30);
+  radii[0]   = std::numeric_limits<float>::infinity();
+  auto dr    = raft::make_device_vector<float, int64_t>(res, nq);
+  raft::update_device(dr.data_handle(), radii.data(), nq, stream);
+  auto owning = [&](raft::resources const& r, const range_search_params& p) {
+    auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq, n);
+    range_search(r,
+                 p,
+                 idx,
+                 raft::make_const_mdspan(dq.view()),
+                 raft::make_const_mdspan(dr.view()),
+                 std::nullopt,
+                 out);
+    return rt::to_host_csr(r, out);
+  };
+  const auto full = owning(res, range_search_params{});
+  ASSERT_EQ(full.offsets[1], n);
+  raft::resources small;
+  raft::resource::set_workspace_to_pool_resource(small, size_t{1} << 20);
+  ASSERT_LT(int64_t(cuvs::neighbors::detail::range::best_staging_capacity(
+              small, std::numeric_limits<int64_t>::max())),
+            n);
+  auto totals = raft::make_device_vector<int64_t, int64_t>(res, nq);
+  for (int64_t k : {int64_t{1}, int64_t{10}}) {
+    SCOPED_TRACE(::testing::Message() << "max_k " << k);
+    range_search_params p;
+    p.select          = cuvs::neighbors::range_select::best;
+    p.max_k           = k;
+    p.total_neighbors = totals.view();
+    rt::expect_identical(owning(small, p), rt::best_rows(full, k, DistanceType::L2Expanded));
+    std::vector<int64_t> ht(nq);
+    raft::update_host(ht.data(), totals.data_handle(), nq, stream);
+    raft::resource::sync_stream(res);
+    for (int64_t q = 0; q < nq; q++) {
+      EXPECT_EQ(ht[q], full.offsets[q + 1] - full.offsets[q]) << q;
+    }
+  }
+  range_search_params p;
+  p.select = cuvs::neighbors::range_select::best;
+  EXPECT_THROW(owning(small, p), raft::logic_error);
+}
+
+/**
+ * The owning form's memory when it searches queries again: the current device resource holds
+ * only the result (8 bytes per row offset and 12 per pair), and the workspace peak is at most that
+ * of a search whose first call holds every row (the answer's pairs as the capacity hint), plus
+ * what a later call gathers for the queries it searches again (their indices, queries and radii)
+ * and their bounds. The rows are the same, bit for bit.
+ */
+TEST(RangeIvfFlatSpecial, OwningReRunMemory)
+{
+  raft::resources res;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  const int64_t n = 20000, dim = 32, nq = 200;
+  auto data_h    = make_values<float>(n, dim, false, 21);
+  auto queries_h = make_queries<float>(data_h, n, dim, nq, false, 22);
+  auto data      = raft::make_device_matrix<float, int64_t>(res, n, dim);
+  auto q         = raft::make_device_matrix<float, int64_t>(res, nq, dim);
+  raft::update_device(data.data_handle(), data_h.data(), data_h.size(), stream);
+  raft::update_device(q.data_handle(), queries_h.data(), queries_h.size(), stream);
+  index_params ip;
+  ip.n_lists      = 64;
+  ip.metric       = DistanceType::L2Expanded;
+  const auto idx  = build(res, ip, raft::make_const_mdspan(data.view()));
+  const auto dist = rt::brute_force_distances<float>(
+    res, data.data_handle(), n, q.data_handle(), nq, dim, DistanceType::L2Expanded);
+  const auto radii = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 300);
+  auto dr          = raft::make_device_vector<float, int64_t>(res, nq);
+  raft::update_device(dr.data_handle(), radii.data(), nq, stream);
+  raft::resource::sync_stream(res);
+  const auto qv = raft::make_const_mdspan(q.view());
+  const auto rv = raft::make_const_mdspan(dr.view());
+  for (bool best : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "best " << best);
+    range_search_params p;
+    if (best) { p.select = cuvs::neighbors::range_select::best; }
+    rt::host_csr rows;
+    auto search = [&](int64_t hint) {
+      p.capacity_hint = hint;
+      return rt::peak_memory(
+        [&](raft::resources const& r) {
+          auto out = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq, n);
+          range_search(r, p, idx, qv, rv, std::nullopt, out);
+          rows = rt::to_host_csr(r, out);
+        },
+        size_t{256} << 20);
+    };
+    search(0);
+    const auto full   = rows;
+    const int64_t nnz = full.offsets[nq];
+    ASSERT_GT(nnz, 100 * nq);  // a first call of 100 slots: nearly every query is searched again
+    const auto [device_one, workspace_one] = search(nnz);
+    rt::expect_identical(rows, full);
+    const auto [device_again, workspace_again] = search(100);
+    rt::expect_identical(rows, full);
+    const int64_t result = 8 * (nq + 1) + 12 * nnz;
+    EXPECT_LE(device_one, result);
+    EXPECT_LE(device_again, result);
+    EXPECT_LE(workspace_again, workspace_one + nq * (8 + 4 * dim + 4 + 8));
+  }
+}
+
 }  // namespace cuvs::neighbors::ivf_flat

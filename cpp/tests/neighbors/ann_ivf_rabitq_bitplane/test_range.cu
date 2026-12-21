@@ -738,6 +738,140 @@ TEST_F(IvfRabitqRangeContractTest, BandsShrinkWhenTheirAllocationFails)
   }
 }
 
+/**
+ * The owning form's memory when it searches queries again (a first call of 10 slots and band
+ * buffers of 64 pairs: overflowed and incomplete queries): the current device resource holds only
+ * the result (8 bytes per row offset and 12 per pair), and the workspace peak exceeds that of a
+ * search whose first call holds every row (the answer's pairs as the capacity hint, the default
+ * bands) by at most the complete rows waiting for an incomplete query and what a later call
+ * gathers for the queries it searches again (their indices, queries, radii and bounds). Waiting
+ * rows take the first call's slots, 12 bytes each (10 uncapped; under a cap max_k per query, as in
+ * the search compared with), and at most 24 bytes per pair in later calls (12 per pair, or per
+ * slot of a call they fill at least half of). The rows are the same, bit for bit, also with
+ * `best`, uncapped and under a cap.
+ */
+TEST_F(IvfRabitqRangeContractTest, OwningReRunMemory)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  raft::resource::sync_stream(res_);
+  struct mode {
+    bool best;
+    int64_t max_k;
+  };
+  for (auto [best, max_k] : {mode{false, 0}, mode{true, 0}, mode{true, 20}}) {
+    SCOPED_TRACE(::testing::Message() << "best " << best << ", max_k " << max_k);
+    range_search_params p;
+    p.max_k = max_k;
+    if (best) { p.select = cuvs::neighbors::range_select::best; }
+    rt::host_csr rows;
+    auto search = [&](int64_t hint, int64_t band) {
+      p.capacity_hint = hint;
+      p.band_capacity = band;
+      return rt::peak_memory(
+        [&](raft::resources const& r) {
+          auto out =
+            raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq_, index_->size());
+          range_search(r, p, *index_, qv, rv, std::nullopt, out);
+          rows = rt::to_host_csr(r, out);
+        },
+        size_t{256} << 20);
+    };
+    search(0, 0);
+    const auto full   = rows;
+    const int64_t nnz = full.offsets[nq_];
+    ASSERT_GT(nnz, 10 * nq_);
+    const auto [device_one, workspace_one] = search(nnz, 0);
+    rt::expect_identical(rows, full);
+    const auto [device_again, workspace_again] = search(10, 64);
+    rt::expect_identical(rows, full);
+    const int64_t result = 8 * (nq_ + 1) + 12 * nnz;
+    EXPECT_LE(device_one, result);
+    EXPECT_LE(device_again, result);
+    EXPECT_LE(workspace_again,
+              workspace_one + 12 * 10 + 24 * nnz + nq_ * (8 + 4 * int64_t(dim_) + 4 + 8));
+  }
+}
+
+/**
+ * The owning form's workspace peak is within the estimate (`bitplane_memory`'s search workspace and
+ * owning outputs, for 4 GiB of free workspace) when the queries that lost candidates are searched
+ * again while the first call's rows wait in its slots: a first call that holds every row, with
+ * band buffers small enough that some queries lose candidates.
+ */
+TEST_F(IvfRabitqRangeContractTest, OwningPeakWithinEstimate)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  raft::resource::sync_stream(res_);
+  const auto full   = owning_search(res_, range_search_params{}, *index_, qv, rv);
+  const int64_t nnz = full.offsets[nq_];
+  ASSERT_GT(nnz, 0);
+  // the owning form's first call of nnz slots is a caller-owned search of every query with that
+  // capacity: the first band capacity with which some queries lose candidates, and the complete
+  // rows hold at least half of the pairs (the first call's slots are kept whatever their fill;
+  // this one is also a call a later one would keep)
+  int64_t band = 0;
+  for (int64_t b : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}) {
+    range_search_params sp;
+    sp.band_capacity = b;
+    auto offs        = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+    auto inds        = raft::make_device_vector<int64_t, int64_t>(res_, nnz);
+    auto nn          = raft::make_device_scalar<int64_t>(res_, 0);
+    auto status      = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+    range_search(res_,
+                 sp,
+                 *index_,
+                 qv,
+                 rv,
+                 std::nullopt,
+                 offs.view(),
+                 inds.view(),
+                 std::nullopt,
+                 nn.view(),
+                 std::make_optional(status.view()));
+    const auto ho    = test::to_host(res_, offs.view());
+    const auto hs    = test::to_host(res_, status.view());
+    int64_t lost     = 0;
+    int64_t complete = 0;
+    for (int64_t q = 0; q < nq_; q++) {
+      if (hs[q] == range_status::incomplete) { lost++; }
+      if (hs[q] == range_status::complete) { complete += ho[q + 1] - ho[q]; }
+    }
+    if (lost > 0 && 2 * complete >= nnz) {
+      band = b;
+      break;
+    }
+  }
+  ASSERT_GT(band, 0) << "no band capacity loses candidates of some queries while the complete "
+                        "rows fill at least half of the first call's slots";
+  range_search_params p;
+  p.capacity_hint = nnz;
+  p.band_capacity = band;
+  rt::host_csr rows;
+  const auto [device_peak, workspace_peak] = rt::peak_memory(
+    [&](raft::resources const& r) {
+      auto out =
+        raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(r, nq_, index_->size());
+      range_search(r, p, *index_, qv, rv, std::nullopt, out);
+      rows = rt::to_host_csr(r, out);
+    },
+    size_t{4} << 30);
+  rt::expect_identical(rows, full);
+  bitplane_index_params ip;  // the fixture's
+  ip.metric       = DistanceType::L2Expanded;
+  ip.n_lists      = 32;
+  ip.bits_per_dim = 6;
+  const auto est  = bitplane_memory(int64_t(index_->size()), dim_, ip, p, nq_, sizeof(float));
+  ASSERT_TRUE(est.search.has_value());
+  EXPECT_LE(uint64_t(workspace_peak), est.search->total_bytes + est.search->owning_bytes);
+  EXPECT_LE(device_peak, 8 * (nq_ + 1) + 12 * nnz);
+}
+
+/**
+ * Forced dp4a query groups of 1 to 8 give the same bytes, and so do tensor-core groups of 16 to 64
+ * at the padded dimensions of the specialized tensor-core instances.
+ */
 TEST_F(IvfRabitqRangeContractTest, ForcedGroupSizesAgree)
 {
   const auto qv = raft::make_const_mdspan(d_queries_.view());
@@ -864,6 +998,50 @@ TEST(IvfRabitqRangeScanPlanner, SearchWorkspaceEstimate)
   sp.max_batch     = 0;
   const auto est   = bitplane_memory(int64_t(n), 128, ip, sp, 100000);
   EXPECT_EQ(est.search->batch, (int64_t{1} << 30) / (24 * (int64_t{1} << 20)));
+  // the owning form's outputs. Its first call's: 12 bytes per slot and 25 per query (33 under a
+  // cap with best); by default 65536 slots per query, at most what one call stages from 4 GiB free
+  // (less the call's fixed and per-query bytes, over 52 bytes per pair, 76 with best), as the
+  // search's default capacity. And one later call's: at most that staging of slots (under a cap,
+  // max_k per query), 12 bytes each, and per query those 25 (33) bytes, 8 more and the gathered
+  // query, radius and margin (4 * 128 + 8)
+  namespace rd = cuvs::neighbors::detail::range;
+  auto owning  = [&](const range_search_params& o, int64_t n_queries) {
+    return bitplane_memory(int64_t(n), 128, ip, o, n_queries).search->owning_bytes;
+  };
+  auto stage = [](uint64_t n_queries, uint64_t query_bytes, uint64_t per_pair) {
+    return ((uint64_t{4} << 30) - rd::kOwningCallBytes - n_queries * query_bytes) / per_pair;
+  };
+  auto later = [](uint64_t n_queries, uint64_t query_bytes, uint64_t slots) {
+    return 12 * slots + n_queries * (query_bytes + 8 + 4 * 128 + 8);
+  };
+  raft::resources free4;
+  raft::resource::set_workspace_to_global_resource(free4, size_t{4} << 30);
+  ASSERT_EQ(raft::resource::get_workspace_free_bytes(free4), size_t{4} << 30);
+  range_search_params o;
+  EXPECT_EQ(owning(o, 1000),
+            12 * 1000 * uint64_t{65536} + 25 * 1000 + later(1000, 25, stage(1000, 25, 52)));
+  EXPECT_EQ(owning(o, 100000),
+            12 * stage(100000, 25, 52) + 25 * 100000 + later(100000, 25, stage(100000, 25, 52)));
+  EXPECT_EQ(owning(o, 100000),
+            12 * uint64_t(detail::bitplane::default_capacity(free4, 100000, false)) + 25 * 100000 +
+              later(100000, 25, stage(100000, 25, 52)));
+  o.capacity_hint = 12345;
+  EXPECT_EQ(owning(o, 1000),
+            uint64_t{12} * 12345 + 25 * 1000 + later(1000, 25, stage(1000, 25, 52)));
+  o.capacity_hint = 0;
+  o.select        = cuvs::neighbors::range_select::best;
+  EXPECT_EQ(owning(o, 100000),
+            12 * stage(100000, 25, 76) + 25 * 100000 + later(100000, 25, stage(100000, 25, 76)));
+  EXPECT_EQ(owning(o, 100000),
+            12 * uint64_t(detail::bitplane::default_capacity(free4, 100000, true)) + 25 * 100000 +
+              later(100000, 25, stage(100000, 25, 76)));
+  o.max_k = 10;
+  EXPECT_EQ(owning(o, 1000), uint64_t{12} * 10 * 1000 + 33 * 1000 + later(1000, 33, 10 * 1000));
+  EXPECT_EQ(owning(o, 100000000),
+            12 * stage(100000000, 33, 76) + 33 * uint64_t{100000000} +
+              later(100000000, 33, stage(100000000, 33, 76)));
+  o.select = cuvs::neighbors::range_select::any;
+  EXPECT_EQ(owning(o, 1000), uint64_t{12} * 10 * 1000 + 25 * 1000 + later(1000, 25, 10 * 1000));
 }
 
 /**
@@ -1618,9 +1796,28 @@ TEST(IvfRabitqRangeOwning, HeavyTailedAnswers)
                              rt::best_rows(want, k, DistanceType::L2Expanded));
         auto ht = test::to_host(res, tot.view());
         for (int64_t q = 0; q < nq; q++) {
-          EXPECT_EQ(ht[q], row(q)) << q;
+          if (row(q) > k) {
+            EXPECT_GE(ht[q], k) << q;  // a lower bound: pairs pruned before the exact level
+            EXPECT_LE(ht[q], row(q)) << q;
+          } else {
+            EXPECT_EQ(ht[q], row(q)) << q;
+          }
         }
       }
+      // the heavy query alone, max_k = 10: its pairs lie within a narrow band of distances (within
+      // the codes' error of each other), so few can be pruned; never more are read or staged
+      auto pe          = sp;
+      pe.band_capacity = int64_t{1} << 22;
+      auto pk          = pe;
+      pk.select        = cuvs::neighbors::range_select::best;
+      pk.max_k         = 10;
+      const auto q0 =
+        raft::make_device_matrix_view<const float, int64_t>(d_queries.data_handle(), 1, dim);
+      const auto r0 = raft::make_device_vector_view<const float, int64_t>(d_radii.data_handle(), 1);
+      const auto te = detail::bitplane::trace_range_search(res, pe, index, q0, r0);
+      const auto tb = detail::bitplane::trace_range_search(res, pk, index, q0, r0);
+      EXPECT_LE(tb.level_counts.back(), te.level_counts.back());
+      EXPECT_LE(tb.staged, te.staged);
     }
   }
 }
@@ -1927,7 +2124,17 @@ TEST_F(IvfRabitqRangeContractTest, SelectBest)
       const auto want   = rt::best_rows(full, k, DistanceType::L2Expanded);
       const auto got    = owning_search(res_, p, *index_, qv, rv);
       rt::expect_identical(got, want);
-      EXPECT_EQ(test::to_host(res_, totals.view()), counts);
+      // counts: exact, or (under a cap without exact_totals, when pairs were pruned before the
+      // exact level) lower bounds of at least max_k
+      const auto ht = test::to_host(res_, totals.view());
+      for (int64_t q = 0; q < nq_; q++) {
+        if (exact_totals || k == 0 || k >= counts[q]) {
+          EXPECT_EQ(ht[q], counts[q]) << q;
+        } else {
+          EXPECT_GE(ht[q], k) << q;
+          EXPECT_LE(ht[q], counts[q]) << q;
+        }
+      }
       const auto missing =
         rt::check_best(got, counts, k, dist_, bounds_, n_, DistanceType::L2Expanded, radii_);
       if (k > 0 && k < smallest) {
@@ -1966,6 +2173,32 @@ TEST_F(IvfRabitqRangeContractTest, SelectBest)
       rt::expect_identical(
         rt::to_host_csr(res_, offs.data_handle(), nq_, inds.data_handle(), dsts.data_handle()),
         want);
+    }
+  }
+
+  // a huge answer (a radius past every row): with max_k = 1 or 10 most pairs are pruned before the
+  // exact level and never staged, and the rows are the exact answer ranked
+  {
+    double far = 0;
+    for (auto v : dist_) {
+      far = std::max(far, v);
+    }
+    std::vector<float> all_r(nq_, static_cast<float>(far * 1.01));
+    auto d_all       = test::to_device(res_, all_r);
+    const auto av    = raft::make_const_mdspan(d_all.view());
+    const auto every = owning_search(res_, ex, *index_, qv, av);
+    ASSERT_EQ(every.offsets[nq_], n_ * nq_);
+    const auto te = detail::bitplane::trace_range_search(res_, ex, *index_, qv, av);
+    for (int64_t k : {int64_t{1}, int64_t{10}}) {
+      SCOPED_TRACE(::testing::Message() << "every row, max_k " << k);
+      range_search_params p;
+      p.select = cuvs::neighbors::range_select::best;
+      p.max_k  = k;
+      rt::expect_identical(owning_search(res_, p, *index_, qv, av),
+                           rt::best_rows(every, k, DistanceType::L2Expanded));
+      const auto tb = detail::bitplane::trace_range_search(res_, p, *index_, qv, av);
+      EXPECT_LT(tb.level_counts.back() * 10, te.level_counts.back());
+      EXPECT_LT(tb.staged * 10, te.staged);
     }
   }
 
@@ -2064,6 +2297,105 @@ struct capped_device {
   capped_device(const capped_device&)            = delete;
   capped_device& operator=(const capped_device&) = delete;
 };
+
+/**
+ * The best pairs when code bounds fail often (failure_probability 0.4): pruning before the exact
+ * level trusts them, so a failed bound can change which pairs rank among the best, but a row is
+ * never garbage. Every written row holds distinct dataset indices in range by the exact rule, with
+ * their exact distances, sorted from the best, min(count, max_k) of them. A caller-owned row whose
+ * pruning dropped one of its best pairs (fewer pairs passed than its row) is `incomplete` with
+ * -1 slots, and the owning form completes such a query without pruning; the test checks the slots
+ * of such rows where they occur, and on these data none occurs. Run it under memcheck and
+ * initcheck too.
+ */
+TEST_F(IvfRabitqRangeContractTest, SelectBestUnderBoundFailures)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  auto totals   = raft::make_device_vector<int64_t, int64_t>(res_, nq_);
+  // rows of min(count, k) distinct in-range pairs with their exact distances, sorted from the best
+  // (with statuses: complete or truncated, or incomplete with -1 slots, counted in n_incomplete)
+  auto well_formed = [&](const rt::host_csr& got,
+                         const std::vector<range_status>* status,
+                         const std::vector<int64_t>& count,
+                         int64_t k,
+                         int64_t& n_incomplete) {
+    n_incomplete = 0;
+    for (int64_t q = 0; q < nq_; q++) {
+      const int64_t len = got.offsets[q + 1] - got.offsets[q];
+      ASSERT_EQ(len, std::min(count[q], k)) << q;
+      if (status != nullptr && (*status)[q] == range_status::incomplete) {
+        n_incomplete++;
+        for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+          ASSERT_EQ(got.indices[i], -1) << q;
+        }
+        continue;
+      }
+      if (status != nullptr) {
+        ASSERT_TRUE((*status)[q] == range_status::complete ||
+                    (*status)[q] == range_status::truncated)
+          << q << " " << int((*status)[q]);
+      }
+      std::set<int64_t> seen;
+      for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+        const int64_t id = got.indices[i];
+        ASSERT_TRUE(id >= 0 && id < n_) << q << " " << id;
+        ASSERT_TRUE(seen.insert(id).second) << q << " " << id;
+        const double d = dist_[q * n_ + id];
+        ASSERT_LE(d, double(radii_[q]) + bounds_[q * n_ + id]) << q << " " << id;
+        ASSERT_NEAR(got.distances[i], d, bounds_[q * n_ + id] + 1e-4 * std::max(1.0, std::abs(d)))
+          << q;
+        if (i > got.offsets[q]) {
+          ASSERT_TRUE(got.distances[i - 1] < got.distances[i] ||
+                      (got.distances[i - 1] == got.distances[i] && got.indices[i - 1] < id))
+            << q << " " << i;
+        }
+      }
+    }
+  };
+  for (int64_t k : {int64_t{1}, int64_t{17}}) {
+    for (bool exact_totals : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "max_k " << k << " exact_totals " << exact_totals);
+      range_search_params p;
+      p.select              = cuvs::neighbors::range_select::best;
+      p.max_k               = k;
+      p.exact_totals        = exact_totals;
+      p.failure_probability = 0.4;
+      p.total_neighbors     = totals.view();
+      const auto got        = owning_search(res_, p, *index_, qv, rv);
+      const auto count      = test::to_host(res_, totals.view());
+      int64_t n_incomplete  = 0;
+      well_formed(got, nullptr, count, k, n_incomplete);
+      EXPECT_EQ(n_incomplete, 0);
+      // the caller-owned form: its unranked rows are incomplete
+      const int64_t cap = nq_ * k;
+      auto offs         = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+      auto inds         = raft::make_device_vector<int64_t, int64_t>(res_, cap);
+      auto dsts         = raft::make_device_vector<float, int64_t>(res_, cap);
+      auto nn           = raft::make_device_scalar<int64_t>(res_, 0);
+      auto status       = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+      range_search(res_,
+                   p,
+                   *index_,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::make_optional(dsts.view()),
+                   nn.view(),
+                   std::make_optional(status.view()));
+      const auto hs     = test::to_host(res_, status.view());
+      const auto counts = test::to_host(res_, totals.view());
+      well_formed(
+        rt::to_host_csr(res_, offs.data_handle(), nq_, inds.data_handle(), dsts.data_handle()),
+        &hs,
+        counts,
+        k,
+        n_incomplete);
+    }
+  }
+}
 
 /**
  * In small workspaces the calibration walks the ground truth in several chunks and splits the

@@ -61,6 +61,11 @@ struct key_sink {
   key_t* keys                = nullptr;
   unsigned long long* counts = nullptr;
   uint32_t per_query         = 0;
+  /**
+   * Optional (null: none), with the layout of `keys`: the score interval (lower, upper) of every
+   * kept pair at the level that appended it (range_select::best prunes by it, see prune_kernel).
+   */
+  float2* intervals = nullptr;
 };
 
 /**
@@ -143,6 +148,15 @@ struct accept_sink {
   {
     v.mark_incomplete(q0 + q, need);
   }
+  /**
+   * Whether the sink may refuse pairs (a cap, or a bound): then a pair's count needs a reply.
+   * The level-0 scan and the exact level are compiled for both, so that a search that stages every
+   * pair runs without the refusing paths.
+   */
+  [[nodiscard]] __host__ __device__ auto refusing() const -> bool
+  {
+    return v.max_k > 0 || v.bound != nullptr;
+  }
 };
 
 __device__ inline auto up(double x) -> float { return __double2float_ru(x); }
@@ -194,7 +208,8 @@ __device__ inline auto decide(const float4& f,
                               float eps0,
                               float extra,
                               const query_params& qp,
-                              float& estimate) -> int
+                              float& estimate,
+                              float2& interval) -> int
 {
   const float xh  = __fmul_ru(f.x, dhi);
   const float xl  = __fmul_rd(f.x, dlo);
@@ -207,9 +222,14 @@ __device__ inline auto decide(const float4& f,
     __fadd_ru(__fadd_ru(__fadd_ru(__fmul_ru(__fmul_ru(eps0, f.z), pt.uq), extra), pt.slack), fr);
   estimate = 0.5f * (ehi + elo);
   // no usable estimate (a degenerate or zero row): the next level decides, whatever the radius
-  if (!(hw < cuda::std::numeric_limits<float>::infinity())) { return 0; }
-  if (__fsub_rd(elo, hw) >= qp.t_in) { return 1; }
-  if (__fadd_ru(ehi, hw) >= qp.t_out) { return 0; }
+  if (!(hw < cuda::std::numeric_limits<float>::infinity())) {
+    interval = make_float2(-cuda::std::numeric_limits<float>::infinity(),
+                           cuda::std::numeric_limits<float>::infinity());
+    return 0;
+  }
+  interval = make_float2(__fsub_rd(elo, hw), __fadd_ru(ehi, hw));
+  if (interval.x >= qp.t_in) { return 1; }
+  if (interval.y >= qp.t_out) { return 0; }
   return -1;
 }
 
@@ -246,14 +266,14 @@ __device__ inline auto find_list(const int64_t* __restrict__ offsets, uint32_t n
 /**
  * Append one stored key to query q's buffer (or mark the query incomplete when it is full).
  */
-__device__ inline void append_one(uint32_t q,
-                                  key_t key,
-                                  const key_sink& sink,
-                                  const accept_sink& out)
+__device__ inline void append_one(
+  uint32_t q, key_t key, const key_sink& sink, const accept_sink& out, float2 interval = {})
 {
   const auto slot = atomicAdd(sink.counts + q, 1ull);
   if (slot < sink.per_query) {
-    sink.keys[static_cast<int64_t>(q) * sink.per_query + slot] = key;
+    const int64_t i = static_cast<int64_t>(q) * sink.per_query + slot;
+    sink.keys[i]    = key;
+    if (sink.intervals != nullptr) { sink.intervals[i] = interval; }
   } else {
     out.mark_incomplete(q, slot + 1);
   }
@@ -305,20 +325,23 @@ __device__ inline void warp_append(const key_t (&keys)[MaxPerLane],
 
 /**
  * Warp-aggregated push of accepted pairs into the range-search pair sink: one atomic per warp for
- * the slots, one per pair for its query's count (the queries of a warp's pairs differ). Every lane
- * of the warp must call it. Under the sink's cap, pairs past a query's first max_k are counted and
- * not staged (slots are reserved for the staged pairs only).
+ * the slots and, in each round j, one per query for the counts of the lanes whose pair j has that
+ * query (the queries of a warp's pairs differ). Every lane of the warp must call it. Under the
+ * sink's cap, pairs past a query's first max_k are counted and not staged (slots are reserved for
+ * the staged pairs only). `Refusing`: out.refusing().
  */
-template <int MaxPerLane>
+template <int MaxPerLane, bool Refusing>
 __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
                                    const float (&dists)[MaxPerLane],
                                    int c,
                                    const int64_t* __restrict__ ids,
                                    const accept_sink& out)
 {
-  const auto& sink = out.v;
-  const int lane   = threadIdx.x & 31;
-  if (sink.max_k == 0) {  // no cap (uniform): every pair is staged, its count needs no reply
+  const auto& sink     = out.v;
+  const int lane       = threadIdx.x & 31;
+  const uint32_t below = (1u << lane) - 1u;
+  // no cap and no bound: every pair is staged, its count needs no reply
+  if constexpr (!Refusing) {
     int incl = c;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -333,9 +356,15 @@ __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
     const unsigned long long st = base + static_cast<unsigned long long>(incl - c);
 #pragma unroll
     for (int j = 0; j < MaxPerLane; j++) {
-      if (j < c) {
-        const auto q = out.q0 + static_cast<uint32_t>(keys[j] >> 32);
-        atomicAdd(sink.query_counts + q, 1ull);
+      const bool pred       = j < c;
+      const uint32_t active = __ballot_sync(0xffffffffu, pred);
+      if (active == 0) { break; }  // a lane's pairs come first: no later round has any
+      const uint32_t q    = pred ? out.q0 + static_cast<uint32_t>(keys[j] >> 32) : 0xffffffffu;
+      const uint32_t same = __match_any_sync(0xffffffffu, q) & active;
+      if (pred) {
+        if ((same & below) == 0) {
+          atomicAdd(sink.query_counts + q, static_cast<unsigned long long>(__popc(same)));
+        }
         if (st + j < sink.capacity) {
           sink.queries[st + j] = q;
           sink.indices[st + j] = ids[static_cast<uint32_t>(keys[j])];
@@ -345,15 +374,26 @@ __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
     }
     return;
   }
+  // under a cap: in each round j, the lanes whose pair j has the same query count their pairs with
+  // one atomic, and the first ones in lane order are staged
   bool keep[MaxPerLane];
   int kept = 0;
 #pragma unroll
   for (int j = 0; j < MaxPerLane; j++) {
-    keep[j] = false;
-    if (j < c) {
-      keep[j] = sink.stage_count(out.q0 + static_cast<uint32_t>(keys[j] >> 32), 1ull) != 0;
-      kept += keep[j] ? 1 : 0;
+    keep[j]               = false;
+    const bool pred       = j < c;
+    const uint32_t active = __ballot_sync(0xffffffffu, pred);
+    if (active == 0) { continue; }
+    const uint32_t q           = pred ? out.q0 + static_cast<uint32_t>(keys[j] >> 32) : 0xffffffffu;
+    const uint32_t same        = __match_any_sync(0xffffffffu, q) & active;
+    const int leader           = pred ? __ffs(same) - 1 : lane;
+    unsigned long long staging = 0;
+    if (pred && leader == lane) {
+      staging = sink.stage_count(q, static_cast<unsigned long long>(__popc(same)));
     }
+    staging = __shfl_sync(0xffffffffu, staging, leader);
+    keep[j] = pred && __popc(same & below) < staging;
+    kept += keep[j] ? 1 : 0;
   }
   int incl = kept;
 #pragma unroll
@@ -384,8 +424,10 @@ __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
  * Warp-aggregated push of accepted pairs into the range-search pair sink: every lane calls it;
  * the lanes with `pred` push (q, id, d): one atomic for the slots, one per distinct query for the
  * counts. Under the sink's cap, the lanes past a query's first max_k (in lane order) are counted
- * and not staged.
+ * and not staged; with a bound (`best`, whose searches push from the exact level only), the pairs
+ * that do not pass it. `Refusing`: out.refusing().
  */
+template <bool Refusing>
 __device__ inline void warp_push_any(
   bool pred, uint32_t q, int64_t id, float d, const accept_sink& out)
 {
@@ -393,7 +435,8 @@ __device__ inline void warp_push_any(
   if (active == 0) { return; }
   const auto& sink = out.v;
   const int lane   = threadIdx.x & 31;
-  if (sink.max_k == 0) {  // no cap (uniform): every pair is staged, its count needs no reply
+  // no cap and no bound: every pair is staged, its count needs no reply
+  if constexpr (!Refusing) {
     const int first         = __ffs(active) - 1;
     unsigned long long base = 0;
     if (lane == first) {
@@ -421,9 +464,14 @@ __device__ inline void warp_push_any(
   if (pred && lane == leader) {
     staging = sink.stage_count(out.q0 + q, static_cast<unsigned long long>(__popc(same)));
   }
-  staging             = __shfl_sync(0xffffffffu, staging, leader);
-  const bool keep     = pred && __popc(same & ((1u << lane) - 1u)) < staging;
+  staging   = __shfl_sync(0xffffffffu, staging, leader);
+  bool keep = pred && __popc(same & ((1u << lane) - 1u)) < staging;
+  // with a bound (range_select::best): only the pairs that pass it, counted per query
+  if (sink.bound != nullptr) { keep = keep && sink.passes(out.q0 + q, id, d); }
   const uint32_t kept = __ballot_sync(0xffffffffu, keep);
+  if (sink.passed != nullptr && pred && lane == leader && (kept & same) != 0) {
+    atomicAdd(sink.passed + out.q0 + q, static_cast<unsigned long long>(__popc(kept & same)));
+  }
   if (kept == 0) { return; }
   const int first         = __ffs(kept) - 1;
   unsigned long long base = 0;
@@ -473,6 +521,11 @@ struct scan_args {
   bool l2;
   bool cosine;
   bool exact;  ///< accepted pairs go to `check` instead of the sink
+  /**
+   * With `exact`: accepted pairs go to `undecided` instead, so that the next levels tighten their
+   * intervals (range_select::best ranks the pairs by them before the exact level).
+   */
+  bool refine_accepted;
   accept_sink accept;
   key_sink undecided;  ///< the next level's input
   key_sink check;      ///< the exact level's input (may be the same buffer as `undecided`)
@@ -558,11 +611,14 @@ __device__ inline void scan_epilogue_one(const scan_args& a,
   const float extra = __fadd_ru(
     __fadd_ru(__fmul_ru(f.w, qpv.qe), __fmul_ru(e_fr, fmaxf(fabsf(dhi), fabsf(dlo)))), e_fa);
   float est;
-  const int dcs = decide(f, pt, dhi, dlo, a.eps0, extra, qpv, est);
+  float2 iv;
+  const int dcs = decide(f, pt, dhi, dlo, a.eps0, extra, qpv, est, iv);
   if (dcs < 0) { return; }
   if (a.bitset.bits != nullptr && !a.bitset.keep(a.ids[pos])) { return; }
   const key_t key = (static_cast<key_t>(q) << 32) | static_cast<key_t>(static_cast<uint32_t>(pos));
-  if (dcs > 0) {
+  if (dcs > 0 && a.refine_accepted) {
+    kun[nun++] = key;
+  } else if (dcs > 0) {
     if (a.exact) {
       kch[nch++] = key;
     } else {
@@ -631,9 +687,9 @@ __device__ __forceinline__ auto first_unit(const scan_args& a) -> int64_t
  *
  * A row's level 0 is a whole number of 64-dimension chunks (8 NB bytes each), split between the
  * two lanes chunk by chunk: correct for every padded dimension, including 64 (one chunk, the second
- * lane idle).
+ * lane idle). `Refusing`: a.accept.refusing() (see warp_accept).
  */
-template <int G, int NB>
+template <int G, int NB, bool Refusing>
 RAFT_KERNEL scan_dp4a_kernel(scan_args a)
 {
   extern __shared__ __align__(16) int qw_smem[];  // [G][padded_dim / 4] int8x4 words
@@ -742,7 +798,7 @@ RAFT_KERNEL scan_dp4a_kernel(scan_args a)
       scan_epilogue_one<GL>(
         a, dot, f, e_fr, e_fa, sqp[qi], spt[qi], q, pos, kin, din, nin, kun, nun, kch, nch);
     }
-    warp_accept<GL>(kin, din, nin, a.ids, a.accept);
+    warp_accept<GL, Refusing>(kin, din, nin, a.ids, a.accept);
     warp_append<GL>(kun, nun, static_cast<uint32_t>(L), a.undecided, a.accept);
     warp_append<GL>(kch, nch, static_cast<uint32_t>(L), a.check, a.accept);
   }
@@ -771,6 +827,8 @@ struct refine_args {
   bool l2;
   bool cosine;
   bool exact;
+  bool
+    refine_accepted;  ///< see scan_args::refine_accepted (`undecided` is `check` at the last level)
   accept_sink accept;
   key_sink undecided;
   key_sink check;
@@ -876,15 +934,18 @@ RAFT_KERNEL refine_kernel(refine_args a)
     // the fp32 sum, and the rotated query against the exact rotation of q (covered by the slack)
     const float re = __fmul_ru(__fmul_ru(static_cast<float>(a.gamma_padded), f.w), qpv.qn);
     float est;
-    const int dcs = decide(f, pt, d, d, a.eps0, re, qpv, est);
+    float2 iv;
+    const int dcs = decide(f, pt, d, d, a.eps0, re, qpv, est, iv);
     if (dcs > 0) {
-      if (a.exact) {
-        append_one(q, key, a.check, a.accept);
+      if (a.refine_accepted) {
+        append_one(q, key, a.undecided, a.accept, iv);
+      } else if (a.exact) {
+        append_one(q, key, a.check, a.accept, iv);
       } else {
         a.accept.push(q, a.ids[pos], score_to_distance(a.l2, a.cosine, est));
       }
     } else if (dcs == 0) {
-      append_one(q, key, a.undecided, a.accept);
+      append_one(q, key, a.undecided, a.accept, iv);
     }
   }
 }
@@ -992,18 +1053,18 @@ __device__ inline auto exact_decide(int metric,
  * With rows gathered from a file, the pairs are one chunk's, sorted by row, and come with their
  * queries and dataset ids (the id map is not read again). Cosine rows are normalized on the fly
  * (the row's norm comes from the same pass); a zero-norm row or query has no cosine and is never in
- * range (range_search.hpp).
+ * range (range_search.hpp). `Gathered`: a.pair_bounds != nullptr; `Refusing`: a.accept.refusing().
  */
-template <typename T>
+template <typename T, bool Gathered, bool Refusing>
 RAFT_KERNEL exact_kernel(exact_args<T> a)
 {
-  const int lane        = threadIdx.x & 31;
-  const bool gathered   = a.pair_bounds != nullptr;
-  const int64_t begin   = gathered ? a.pair_bounds[0] : 0;
-  const int64_t m       = gathered ? a.pair_bounds[1] - begin : key_count(a.in);
-  const int64_t warp0   = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
-  const int64_t n_warps = (int64_t{gridDim.x} * blockDim.x) >> 5;
-  int P                 = 1;  // pairs per warp step: as many as keep every warp busy
+  const int lane          = threadIdx.x & 31;
+  constexpr bool gathered = Gathered;  // a.pair_bounds != nullptr
+  const int64_t begin     = gathered ? a.pair_bounds[0] : 0;
+  const int64_t m         = gathered ? a.pair_bounds[1] - begin : key_count(a.in);
+  const int64_t warp0     = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
+  const int64_t n_warps   = (int64_t{gridDim.x} * blockDim.x) >> 5;
+  int P                   = 1;  // pairs per warp step: as many as keep every warp busy
   while (P < 32 && int64_t{2 * P} * n_warps <= m) {
     P *= 2;
   }
@@ -1019,7 +1080,7 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
       uint32_t q = 0;
       int64_t id = 0;
       const T* x = nullptr;
-      if (gathered) {
+      if constexpr (gathered) {
         const int64_t s = begin + w0 + pi;
         q               = a.pair_queries[s];
         id              = static_cast<int64_t>(a.pair_rows[s]);
@@ -1130,7 +1191,7 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
         }
       }
     }
-    warp_push_any(mine && dcs > 0, my_q, my_id, static_cast<float>(distance), a.accept);
+    warp_push_any<Refusing>(mine && dcs > 0, my_q, my_id, static_cast<float>(distance), a.accept);
   }
 }
 

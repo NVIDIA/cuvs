@@ -240,23 +240,29 @@ struct band {
   key_t* keys                = nullptr;
   unsigned long long* counts = nullptr;
   int64_t* offsets           = nullptr;
+  float2* intervals          = nullptr;  ///< optional, see key_sink::intervals
   uint32_t n                 = 0;
   uint32_t pq                = 0;
-  size_t keys_off = 0, counts_off = 0, offsets_off = 0;
+  size_t keys_off = 0, counts_off = 0, offsets_off = 0, intervals_off = 0;
+  bool with_intervals = false;
 
-  /** Reserve the buffers of `n_queries` queries in a workspace layout. */
-  band(carve_layout& layout, int64_t n_queries, uint32_t per_query)
-    : n(static_cast<uint32_t>(n_queries)), pq(per_query)
+  /** Reserve the buffers of `n_queries` queries in a workspace layout (with score intervals). */
+  band(carve_layout& layout, int64_t n_queries, uint32_t per_query, bool intervals = false)
+    : n(static_cast<uint32_t>(n_queries)), pq(per_query), with_intervals(intervals)
   {
     keys_off    = layout.add<key_t>(static_cast<size_t>(n_queries) * per_query);
     counts_off  = layout.add<unsigned long long>(n_queries);
     offsets_off = layout.add<int64_t>(n_queries + 1);
+    if (intervals) {
+      intervals_off = layout.add<float2>(static_cast<size_t>(n_queries) * per_query);
+    }
   }
   void attach(uint8_t* base)
   {
-    keys    = carve_layout::at<key_t>(base, keys_off);
-    counts  = carve_layout::at<unsigned long long>(base, counts_off);
-    offsets = carve_layout::at<int64_t>(base, offsets_off);
+    keys      = carve_layout::at<key_t>(base, keys_off);
+    counts    = carve_layout::at<unsigned long long>(base, counts_off);
+    offsets   = carve_layout::at<int64_t>(base, offsets_off);
+    intervals = with_intervals ? carve_layout::at<float2>(base, intervals_off) : nullptr;
   }
   void reset(cudaStream_t stream)
   {
@@ -268,7 +274,7 @@ struct band {
     band_offsets_kernel<<<1, kBandScanThreads, 0, stream>>>(counts, n, pq, offsets);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
-  [[nodiscard]] auto sink() const -> key_sink { return key_sink{keys, counts, pq}; }
+  [[nodiscard]] auto sink() const -> key_sink { return key_sink{keys, counts, pq, intervals}; }
   [[nodiscard]] auto source() const -> key_source { return key_source{keys, offsets, pq, n}; }
 };
 
@@ -301,6 +307,144 @@ inline void stop_full_queries(const key_sink& keys,
   stop_full_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
     keys.counts, n, out.v.query_counts + out.q0, out.v.max_k, out.v.stopped + out.q0);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+/** Threads of prune_kernel (one block per query). */
+constexpr int kPruneThreads = 256;
+
+/**
+ * range_select::best under a cap, before the exact level, for one query of the batch (a block):
+ * B, the max_k-th largest lower bound of the code-accepted pairs (lower >= t_in) of the exact
+ * level's buffer, by radix selection. At least max_k pairs are then in range with a score of at
+ * least B (as code levels decide), so a pair whose upper bound is below B - 2 e (e bounds the
+ * exact level's rounding of an in-range score: the returned distances) ranks after them, and
+ * leaves the buffer: it takes no row read. A code-accepted pair that leaves is still counted as in
+ * range; with `exact_totals` only those leave (the other pairs are decided at their rows), else a
+ * query that loses an undecided pair is marked stopped (its count is a lower bound). A query with
+ * fewer than max_k accepted pairs keeps them all.
+ */
+RAFT_KERNEL __launch_bounds__(kPruneThreads) prune_kernel(key_sink in,
+                                                          const query_params* __restrict__ qp,
+                                                          uint32_t max_k,
+                                                          int metric,
+                                                          double gamma_dim,
+                                                          const float* __restrict__ center_norms,
+                                                          const float* __restrict__ residual_norms,
+                                                          uint32_t n_lists,
+                                                          bool exact_totals,
+                                                          accept_sink out)
+{
+  using scan_t = cub::BlockScan<int, kPruneThreads>;
+  __shared__ typename scan_t::TempStorage tmp;
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t s_prefix, s_mask, s_rank;
+  __shared__ bool s_ok;
+  __shared__ float s_xmax;
+  __shared__ unsigned long long s_out, s_accepted_out, s_undecided_out;
+  const uint32_t q   = blockIdx.x;
+  const uint64_t m   = min(in.counts[q], static_cast<unsigned long long>(in.per_query));
+  const int64_t base = static_cast<int64_t>(q) * in.per_query;
+  const float t_in   = qp[q].t_in;
+  if (threadIdx.x == 0) {
+    s_prefix = 0;
+    s_mask   = 0;
+    s_rank   = max_k;
+    s_ok     = true;
+  }
+  // the order key of a lower bound: the largest first
+  auto order = [](float v) -> uint32_t {
+    const uint32_t b = __float_as_uint(v);
+    return ~((b & 0x80000000u) != 0 ? ~b : b | 0x80000000u);
+  };
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int i = threadIdx.x; i < 256; i += kPruneThreads) {
+      hist[i] = 0;
+    }
+    __syncthreads();
+    const uint32_t prefix = s_prefix, mask = s_mask;
+    for (uint64_t i = threadIdx.x; i < m; i += kPruneThreads) {
+      const float lo = in.intervals[base + i].x;
+      if (!(lo >= t_in)) { continue; }
+      const uint32_t key = order(lo);
+      if ((key & mask) == prefix) { atomicAdd(hist + ((key >> shift) & 255u), 1u); }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t below = 0;
+      int d          = 0;
+      while (d < 256 && below + hist[d] < s_rank) {
+        below += hist[d];
+        d++;
+      }
+      if (d == 256) {
+        s_ok = false;  // fewer than max_k accepted pairs
+      } else {
+        s_rank -= below;
+        s_prefix |= static_cast<uint32_t>(d) << shift;
+        s_mask |= 255u << shift;
+      }
+    }
+    __syncthreads();
+    if (!s_ok) { return; }
+  }
+  // B, and the bound on the rounding of the exact level's in-range scores (see exact_decide)
+  const uint32_t kb = ~s_prefix;
+  const float bound = __uint_as_float((kb & 0x80000000u) != 0 ? kb & 0x7fffffffu : ~kb);
+  const double g    = gamma_dim + 0x1p-22 + 8.0 * 0x1p-24;
+  double e          = 0;
+  if (metric == 2) {
+    e = g * static_cast<double>(qp[q].radius);  // squared L2: relative to the distance
+  } else if (metric == 1) {
+    e = 4.0 * g;  // cosine: of the fp32 cosine
+  } else {
+    if (threadIdx.x == 0) { s_xmax = 0.f; }
+    __syncthreads();
+    float xm = 0.f;
+    for (uint32_t l = threadIdx.x; l < n_lists; l += kPruneThreads) {
+      xm = fmaxf(xm, __fadd_ru(center_norms[l], residual_norms[l]));
+    }
+    atomicMax(reinterpret_cast<unsigned int*>(&s_xmax), __float_as_uint(xm));  // xm >= 0
+    __syncthreads();
+    e = g * static_cast<double>(qp[q].qn) * static_cast<double>(s_xmax);  // <q, x>: g |q| |x|
+  }
+  const float tau = __double2float_rd(static_cast<double>(bound) - 2.0 * e * (1.0 + 1e-6));
+  if (!(tau > -cuda::std::numeric_limits<float>::infinity())) { return; }
+  if (threadIdx.x == 0) {
+    s_out           = 0;
+    s_accepted_out  = 0;
+    s_undecided_out = 0;
+  }
+  __syncthreads();
+  // the kept pairs to the front of the query's buffer (a chunk is read before it is written)
+  for (uint64_t c0 = 0; c0 < m; c0 += kPruneThreads) {
+    const uint64_t i = c0 + threadIdx.x;
+    const bool valid = i < m;
+    key_t key        = 0;
+    float2 iv        = make_float2(0.f, 0.f);
+    if (valid) {
+      key = in.keys[base + i];
+      iv  = in.intervals[base + i];
+    }
+    const bool accepted = valid && iv.x >= t_in;
+    const bool keep     = valid && !(iv.y < tau && (accepted || !exact_totals));
+    int excl = 0, total = 0;
+    scan_t(tmp).ExclusiveSum(keep ? 1 : 0, excl, total);
+    __syncthreads();
+    if (keep) {
+      in.keys[base + s_out + excl]      = key;
+      in.intervals[base + s_out + excl] = iv;
+    } else if (valid) {
+      atomicAdd(accepted ? &s_accepted_out : &s_undecided_out, 1ull);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { s_out += static_cast<unsigned long long>(total); }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    in.counts[q] = s_out;  // the query's lost pairs, if any, are marked in the sink already
+    if (s_accepted_out > 0) { atomicAdd(out.v.query_counts + out.q0 + q, s_accepted_out); }
+    if (s_undecided_out > 0) { out.v.stopped[out.q0 + q] = 1u; }
+  }
 }
 
 /** Two CUDA events (no timing), destroyed with the object. */
@@ -487,7 +631,8 @@ void search_into_sink(raft::resources const& res,
                       const accept_sink& out,
                       rd::filter_bitset bitset  = {},
                       const search_trace& trace = {},
-                      bool* scanning            = nullptr)
+                      bool* scanning            = nullptr,
+                      bool prune_best           = true)
 {
   const int64_t b = queries.extent(0);
   if (b == 0) { return; }
@@ -521,9 +666,13 @@ void search_into_sink(raft::resources const& res,
   const size_t qn2_off = cl.add<double>(b);
   const size_t qp_off  = cl.add<query_params>(b);
   const size_t qc_off  = cl.add<float>(cosine ? b * dim : 0);
-  band bands[3]        = {band(cl, b, per_query),
-                          band(cl, n_bands >= 1 ? b : 0, per_query),
-                          band(cl, n_bands >= 2 ? b : 0, per_query)};
+  // with range_select::best under a cap, the exact level's buffer keeps the intervals the last
+  // refine level gives its pairs (an index without refine levels ranks every candidate at its row)
+  const bool prune = prune_best && params.select == cuvs::neighbors::range_select::best &&
+                     params.max_k > 0 && n_refine > 0;
+  band bands[3] = {band(cl, b, per_query, prune && n_bands == 0),
+                   band(cl, n_bands >= 1 ? b : 0, per_query, prune && n_bands == 1),
+                   band(cl, n_bands >= 2 ? b : 0, per_query, prune && n_bands == 2)};
   rmm::device_uvector<uint8_t> work(cl.bytes, stream, mr);
   for (int i = 0; i <= n_bands; i++) {
     bands[i].attach(work.data());
@@ -640,6 +789,7 @@ void search_into_sink(raft::resources const& res,
   sa.l2                 = l2;
   sa.cosine             = cosine;
   sa.exact              = params.exact;
+  sa.refine_accepted    = prune && params.exact;
   sa.accept             = out;
   sa.undecided          = level_out(0).sink();
   sa.check              = check.sink();
@@ -680,14 +830,29 @@ void search_into_sink(raft::resources const& res,
     ra.l2                 = l2;
     ra.cosine             = cosine;
     ra.exact              = params.exact;
+    ra.refine_accepted    = prune && params.exact;
     ra.accept             = out;
     ra.undecided          = next.sink();
     ra.check              = check.sink();
     launch_refine(res, ra);
   }
 
-  // 6. exact level
+  // 6. exact level (with range_select::best under a cap, of the pairs that can be among the best)
   stop_full_queries(check.sink(), check.n, out, stream.get());
+  if (prune && b > 0) {
+    prune_kernel<<<static_cast<unsigned>(b), kPruneThreads, 0, stream.get()>>>(
+      check.sink(),
+      qp,
+      static_cast<uint32_t>(std::min<int64_t>(params.max_k, int64_t{0xffffffff})),
+      cosine ? 1 : (l2 ? 2 : 0),
+      gamma_dim,
+      index.center_norms().data_handle(),
+      index.max_residual_norms().data_handle(),
+      nl,
+      params.exact_totals,
+      out);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  }
   check.finish(stream.get());
   record(n_refine, check);
   exact_args<T> ea{};
@@ -702,11 +867,19 @@ void search_into_sink(raft::resources const& res,
   ea.metric                   = cosine ? 1 : (l2 ? 2 : 0);
   ea.accept                   = out;
   constexpr int kExactThreads = 256;
-  auto launch_exact           = [&]() {
-    const int grid =
-      persistent_grid(reinterpret_cast<const void*>(exact_kernel<T>), kExactThreads, 0);
-    exact_kernel<T><<<grid, kExactThreads, 0, stream.get()>>>(ea);
+  // compiled for rows gathered from a file or not, and for a sink that refuses pairs or not
+  auto launch_kernel = [&](auto kernel) {
+    const int grid = persistent_grid(reinterpret_cast<const void*>(kernel), kExactThreads, 0);
+    kernel<<<grid, kExactThreads, 0, stream.get()>>>(ea);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
+  };
+  auto launch_exact = [&]() {
+    const bool gathered = ea.pair_bounds != nullptr, refusing = ea.accept.refusing();
+    if (gathered) {
+      launch_kernel(refusing ? exact_kernel<T, true, true> : exact_kernel<T, true, false>);
+    } else {
+      launch_kernel(refusing ? exact_kernel<T, false, true> : exact_kernel<T, false, false>);
+    }
   };
   if (row_file == nullptr) {
     ea.rows = index.rows()->data_handle();
@@ -725,9 +898,65 @@ inline auto batch_slice(raft::device_vector_view<const float, int64_t> v, int64_
 }
 
 /**
+ * The staging bound of the calls with range_select::best on this thread (exported for the unit
+ * tests): `pq` (0, the default: none) replaces the bound's pairs per query, for the next `pq_calls`
+ * calls (-1: every call), to make it too low; since the tests last reset it, `calls` counts the
+ * calls, and `last` and `last_bound` hold the last call's staging and n_queries x pq_max (see
+ * best_staging_slots).
+ */
+struct best_staging_control {
+  uint32_t pq         = 0;
+  int64_t pq_calls    = -1;
+  int64_t calls       = 0;
+  uint64_t last       = 0;
+  uint64_t last_bound = 0;
+};
+/** This thread's best_staging_control (exported for the unit tests). */
+CUVS_EXPORT auto best_staging_test_control() -> best_staging_control&;
+
+/**
+ * The pairs a call with range_select::best over `n_queries` queries stages. Every accepted pair is
+ * compared with its row: the scan and refine levels send it to the exact level's check buffer,
+ * which holds band_per_query pairs per query (a query whose pairs do not fit is `incomplete`), and
+ * the exact level stages at most those. pq_max, band_per_query at the workspace free before the
+ * sink takes its share, is the most any batch of the call gets (band_per_query does not grow as its
+ * budget shrinks; an explicit band_capacity is used as given), so n_queries x pq_max bounds what
+ * the call stages; and at most best_staging_capacity (half the free workspace at
+ * kBestStagingBytesPerPair per pair). A smaller staging stays correct (see make_pair_sink).
+ * A call without a query stages none.
+ */
+inline auto best_staging_slots(raft::resources const& res,
+                               const range_search_params& params,
+                               int64_t n_queries,
+                               int64_t capacity) -> uint64_t
+{
+  const uint64_t budget = rd::best_staging_capacity(res, capacity);
+  const uint64_t nq     = static_cast<uint64_t>(std::max<int64_t>(n_queries, 0));
+  const uint64_t bound =
+    nq *
+    band_per_query(params, n_queries, band_budget(raft::resource::get_workspace_free_bytes(res)));
+  auto& tc         = best_staging_test_control();
+  uint64_t staging = std::min(budget, bound);
+  if (tc.pq > 0 && tc.pq_calls != 0) {
+    staging = std::min(budget, nq * tc.pq);
+    if (tc.pq_calls > 0) { tc.pq_calls--; }
+  }
+  tc.calls++;
+  tc.last       = staging;
+  tc.last_bound = bound;
+  return staging;
+}
+
+/**
  * The caller-owned range search (see ivf_rabitq_bitplane.hpp), in internal query batches.
+ * `staged` (optional, host) receives the pairs the call's staging holds when it had to be halved
+ * for lack of memory (see make_pair_sink; for the owning form's chunks).
  * `band_need` (optional, [n_queries]) receives, per query, the capacity of the undecided-pair
  * buffers that keeps all of its pairs if it is `incomplete`, else 0 (for the owning form).
+ * `best_bound` (optional, [n_queries], with range_select::best): every query's bound, in and out
+ * (see pair_sink::set_bound and finalize_range_output's `best_bounds`; for the owning form).
+ * `prune_best` false: with range_select::best, no pair leaves before the exact level (the owning
+ * form's re-run of a query whose pruning dropped one of its best pairs, see finalize_range_output).
  */
 template <typename T>
 void range_search(
@@ -743,7 +972,10 @@ void range_search(
   raft::device_scalar_view<int64_t> n_neighbors,
   std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>> status,
   const cuvs::neighbors::filtering::base_filter& sample_filter,
-  int64_t* band_need = nullptr)
+  int64_t* staged                = nullptr,
+  int64_t* band_need             = nullptr,
+  unsigned long long* best_bound = nullptr,
+  bool prune_best                = true)
 {
   cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "ivf_rabitq::range_search(n_queries = %zu, dim = %u)", size_t(queries.extent(0)), index.dim());
@@ -767,18 +999,28 @@ void range_search(
   const bool best = params.select == cuvs::neighbors::range_select::best;
   auto sp         = params;
   sp.exact        = params.exact || best;
-  rd::pair_sink sink(res,
-                     n_queries,
-                     best ? rd::best_staging_capacity(res, indices.extent(0))
-                          : rd::staging_capacity(res, indices.extent(0)),
-                     distances.has_value() || best,
-                     mr);
-  sink.reset(res);
+  // with `best` under a cap, the owning form needs a staging above max_k (see range_search_owning);
+  // with `best`, at most the call's check buffers (see best_staging_slots)
+  const uint64_t staging = best ? best_staging_slots(res, params, n_queries, indices.extent(0))
+                                : rd::staging_capacity(res, indices.extent(0));
+  auto sink              = rd::make_pair_sink(res,
+                                 n_queries,
+                                 staging,
+                                 distances.has_value() || best,
+                                 best,
+                                 mr,
+                                 best ? static_cast<uint64_t>(params.max_k) + 1 : 1);
+  // a staging halved for lack of memory (not one bounded by the output's capacity)
+  if (staged != nullptr && sink.capacity < staging) {
+    *staged = static_cast<int64_t>(sink.capacity);
+  }
   // the cap (see "Result cap" in range_search.hpp)
-  sink.max_k               = static_cast<uint64_t>(params.max_k);
-  sink.lower_bound_totals  = !best && params.max_k > 0 && !params.exact_totals;
-  sink.best                = best;
-  sink.similarity          = rd::is_similarity(index.metric());
+  sink.max_k              = static_cast<uint64_t>(params.max_k);
+  sink.lower_bound_totals = params.max_k > 0 && !params.exact_totals;
+  sink.best               = best;
+  sink.similarity         = rd::is_similarity(index.metric());
+  sink.reset(res);
+  if (best) { sink.set_bound(res, best_bound); }
   const uint64_t free_ws   = raft::resource::get_workspace_free_bytes(res);
   int64_t budget           = band_budget(raft::resource::get_workspace_free_bytes(res));
   uint32_t pq              = band_per_query(params, n_queries, budget);
@@ -809,7 +1051,8 @@ void range_search(
                        accept_sink{sink.view(), static_cast<uint32_t>(q0)},
                        bits,
                        {},
-                       &scanning);
+                       &scanning,
+                       prune_best);
     } catch (const rmm::out_of_memory&) {
       // the batch's buffers could not be allocated before it pushed a pair (the device has less
       // memory than the workspace limit allows, e.g. it holds a large index): halve their budget,
@@ -830,7 +1073,8 @@ void range_search(
     distances,
     n_neighbors,
     status,
-    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr);
+    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
+    best ? best_bound : nullptr);
   if (band_need != nullptr && n_queries > 0) {
     static_assert(sizeof(unsigned long long) == sizeof(int64_t));
     raft::copy(band_need,
@@ -879,13 +1123,14 @@ inline auto device_radius(raft::resources const& res, float radius) -> rmm::devi
 
 /**
  * Default first-round capacity of the owning form: 65536 pairs per query (rows that overflow it are
- * searched again with their exact counts), at most what one call can stage.
+ * searched again with their exact counts), at most what one call can stage with its output slots
+ * (rd::owning_staging_capacity).
  */
-inline auto default_capacity(raft::resources const& res, int64_t n_queries) -> int64_t
+inline auto default_capacity(raft::resources const& res, int64_t n_queries, bool best) -> int64_t
 {
   constexpr int64_t kPairsPerQuery = int64_t{1} << 16;
-  const auto stage                 = static_cast<int64_t>(
-    std::min<uint64_t>(rd::staging_capacity(res, std::numeric_limits<int64_t>::max()), 1ull << 62));
+  const auto stage                 = static_cast<int64_t>(rd::owning_staging_capacity(
+    res, best, static_cast<uint64_t>(n_queries), rd::kOwningQueryBytes));
   return std::max<int64_t>(1, std::min(n_queries * kPairsPerQuery, stage));
 }
 
@@ -906,7 +1151,9 @@ void range_search(raft::resources const& res,
   auto stream             = raft::resource::get_cuda_stream(res);
   auto ws                 = raft::resource::get_workspace_resource_ref(res);
   const int64_t capacity =
-    params.capacity_hint > 0 ? params.capacity_hint : default_capacity(res, n_queries);
+    params.capacity_hint > 0
+      ? params.capacity_hint
+      : default_capacity(res, n_queries, params.select == cuvs::neighbors::range_select::best);
   // a re-run of incomplete queries searches with the band capacity they need
   auto search = [&](const int64_t* subset, int64_t m, const rd::range_outputs& out) {
     auto p            = params;
@@ -926,7 +1173,10 @@ void range_search(raft::resources const& res,
                       out.n_neighbors_view(),
                       out.status_view(),
                       sample_filter,
-                      out.band_need);
+                      out.staged,
+                      out.band_need,
+                      out.best_bound,
+                      !out.exact_rank);
       return;
     }
     rmm::device_uvector<float> q(m * dim, stream, ws);
@@ -963,7 +1213,10 @@ void range_search(raft::resources const& res,
                     out.n_neighbors_view(),
                     out.status_view(),
                     sample_filter,
-                    out.band_need);
+                    out.staged,
+                    out.band_need,
+                    out.best_bound,
+                    !out.exact_rank);
   };
   RAFT_EXPECTS(params.query_status.extent(0) == 0 || params.query_status.extent(0) == n_queries,
                "ivf_rabitq range_search: query_status must hold one status per query, or be empty");
@@ -976,13 +1229,17 @@ void range_search(raft::resources const& res,
     params.max_k,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
     params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr,
-    params.select == cuvs::neighbors::range_select::best);
+    params.select == cuvs::neighbors::range_select::best,
+    // a call over a subset gathers its queries, radii and margins (see `search`)
+    static_cast<uint64_t>(dim) * sizeof(float) + sizeof(float) +
+      (margins.has_value() ? sizeof(float) : 0));
 }
 
 /** What a traced search did (see trace_range_search). */
 struct range_trace {
   std::vector<int64_t> level_counts;  ///< pairs every code level passed on (see search_trace)
   int64_t file_rows = 0;              ///< rows the exact level read from a row file
+  int64_t staged    = 0;              ///< pairs pushed to the pair sink (staged, or lost)
 };
 
 /**
@@ -1005,14 +1262,17 @@ auto trace_range_search_impl(
   const bool best         = params.select == cuvs::neighbors::range_select::best;
   auto sp                 = params;
   sp.exact                = params.exact || best;
-  rd::pair_sink sink(res,
-                     n_queries,
-                     best ? rd::best_staging_capacity(res, int64_t{1} << 30)
-                          : rd::staging_capacity(res, int64_t{1} << 30, n_queries, params.max_k),
-                     false,
-                     mr);
+  auto sink =
+    rd::make_pair_sink(res,
+                       n_queries,
+                       best ? best_staging_slots(res, params, n_queries, int64_t{1} << 30)
+                            : rd::staging_capacity(res, int64_t{1} << 30, n_queries, params.max_k),
+                       false,
+                       best,
+                       mr,
+                       1);
   sink.max_k              = static_cast<uint64_t>(params.max_k);
-  sink.lower_bound_totals = !best && params.max_k > 0 && !params.exact_totals;
+  sink.lower_bound_totals = params.max_k > 0 && !params.exact_totals;
   sink.best               = best;
   sink.reset(res);
   const int64_t budget = band_budget(raft::resource::get_workspace_free_bytes(res));
@@ -1040,7 +1300,10 @@ auto trace_range_search_impl(
                    trace);
   out.level_counts.resize(counts.size());
   raft::update_host(out.level_counts.data(), counts.data(), counts.size(), stream);
+  unsigned long long staged = 0;
+  raft::update_host(&staged, sink.counters.data(), 1, stream);
   raft::resource::sync_stream(res);
+  out.staged = static_cast<int64_t>(staged);
   return out;
 }
 

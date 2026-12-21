@@ -405,10 +405,10 @@ __device__ __forceinline__ void scan_unit(const scan_args<T>& a,
 }
 
 /**
- * The range-search list scan (see the file comment). Template parameters: data type, elements per
- * load (`index.veclen()`), L2 (squared difference) or inner-product accumulation, and the most
- * queries a unit holds, and whether the sink has no cap (`kPlain`: the push of every pair then has
- * none of its code, which is inlined once per query slot). Each unit takes the smallest slot class
+ * The range-search list scan (see the file comment). Template parameters: the data type, the
+ * elements per load (`index.veclen()`), L2 (squared difference) or inner-product accumulation, the
+ * most queries a unit holds, and `kPlain`: the sink has neither a cap nor a bound, so the push of a
+ * pair (inlined once per query slot) leaves out their code. Each unit takes the smallest slot class
  * (1, 2, 4, 8, 16 or 32 queries, at most kGroup) that holds its queries.
  */
 template <typename T, int kVeclen, bool kL2, int kGroup, bool kPlain>
@@ -585,8 +585,10 @@ void dispatch_group(raft::resources const& res, const scan_args<T>& args, uint32
 template <typename T, int kVeclen, bool kL2>
 void dispatch_plain(raft::resources const& res, const scan_args<T>& args, uint32_t group)
 {
-  // no cap: the push without its code (pair_sink_view::push_warp_plain)
-  if (args.sink.max_k == 0) { return dispatch_group<T, kVeclen, kL2, true>(res, args, group); }
+  // neither a cap nor a bound: the push without their code (pair_sink_view::push_warp_plain)
+  if (args.sink.max_k == 0 && args.sink.bound == nullptr) {
+    return dispatch_group<T, kVeclen, kL2, true>(res, args, group);
+  }
   return dispatch_group<T, kVeclen, kL2, false>(res, args, group);
 }
 
@@ -802,6 +804,10 @@ struct range_io {
   int64_t n_margins                     = 0;
   float* distances                      = nullptr;  ///< [capacity] or null
   cuvs::neighbors::range_status* status = nullptr;  ///< [n_queries] or null
+  /** With range_select::best: [n_queries] the query bounds, in and out (owning form), or null. */
+  unsigned long long* best_bound = nullptr;
+  /** Host, or null: receives the pairs a halved staging holds (see range_outputs::staged). */
+  int64_t* staged = nullptr;
 };
 
 inline auto margins_view(const range_io& io)
@@ -857,20 +863,28 @@ void range_search(raft::resources const& res,
   // the sink stages a workspace budget of pairs, not the absolute capacity (see pair_sink.cuh);
   // `best` stages the distances too, so that it can rank the pairs
   const bool best = params.select == cuvs::neighbors::range_select::best;
-  // with `best` under a cap, the owning form needs a staging above max_k (see range_search_owning)
-  auto sink = rd::make_pair_sink(
-    res,
-    queries.extent(0),
-    best ? rd::best_staging_capacity(res, indices.extent(0))
-         : rd::staging_capacity(res, indices.extent(0), queries.extent(0), params.max_k),
-    distances.has_value() || best,
-    best,
-    mr,
-    best ? static_cast<uint64_t>(params.max_k) + 1 : 1);
+  // with `best`: up to half the free workspace at 32 B per pair, never halved below max_k + 1
+  // slots (the owning form needs a staging above max_k, see range_search_owning); an empty call
+  // stages none
+  const uint64_t staging =
+    best ? (queries.extent(0) > 0 ? rd::best_staging_capacity(res, indices.extent(0)) : 0)
+         : rd::staging_capacity(res, indices.extent(0), queries.extent(0), params.max_k);
+  auto sink = rd::make_pair_sink(res,
+                                 queries.extent(0),
+                                 staging,
+                                 distances.has_value() || best,
+                                 best,
+                                 mr,
+                                 best ? static_cast<uint64_t>(params.max_k) + 1 : 1);
+  // a staging halved for lack of memory (not one bounded by the output's capacity)
+  if (io.staged != nullptr && sink.capacity < staging) {
+    *io.staged = static_cast<int64_t>(sink.capacity);
+  }
   sink.max_k      = static_cast<uint64_t>(params.max_k);
   sink.best       = best;
   sink.similarity = rd::is_similarity(idx.metric());
   sink.reset(res);
+  if (best) { sink.set_bound(res, io.best_bound); }
   const float* spreads =
     params.probe_list_spreads.extent(0) > 0 ? params.probe_list_spreads.data_handle() : nullptr;
   search_into_sink<T, Q>(res, idx, queries, radii, probe_margins, spreads, bits, sink);
@@ -882,7 +896,8 @@ void range_search(raft::resources const& res,
     distances,
     n_neighbors,
     query_status,
-    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr);
+    params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
+    best ? io.best_bound : nullptr);
 }
 
 /** One radius for every query, uploaded by value (no host memory is read on the device). */
@@ -897,14 +912,14 @@ inline auto radius_vector(raft::resources const& res, float radius) -> rmm::devi
 
 /**
  * Default first-pass capacity of the owning form: 65536 pairs per query (at least 2^16 in all),
- * within what one call can stage (rd::kStagingBytesPerPair of workspace per pair). Queries whose
- * rows do not fit are searched again, so a small default costs a second pass over them.
+ * within what one call can stage with its output slots (rd::owning_staging_capacity). Queries
+ * whose rows do not fit are searched again, so a small default costs a second pass over them.
  */
-inline auto default_capacity(raft::resources const& res, int64_t n_queries) -> int64_t
+inline auto default_capacity(raft::resources const& res, int64_t n_queries, bool best) -> int64_t
 {
   constexpr int64_t kPairsPerQuery = int64_t{1} << 16;
-  const auto budget                = static_cast<int64_t>(std::min<uint64_t>(
-    rd::staging_capacity(res, std::numeric_limits<int64_t>::max()), uint64_t(1) << 62));
+  const auto budget                = static_cast<int64_t>(rd::owning_staging_capacity(
+    res, best, static_cast<uint64_t>(n_queries), rd::kOwningQueryBytes));
   return std::max<int64_t>(
     1, std::min(std::max<int64_t>(n_queries * kPairsPerQuery, int64_t(1) << 16), budget));
 }
@@ -929,7 +944,9 @@ void range_search(raft::resources const& res,
   const int64_t dim       = idx.dim();
   auto stream             = raft::resource::get_cuda_stream(res);
   const int64_t capacity =
-    params.capacity_hint > 0 ? params.capacity_hint : default_capacity(res, n_queries);
+    params.capacity_hint > 0
+      ? params.capacity_hint
+      : default_capacity(res, n_queries, params.select == cuvs::neighbors::range_select::best);
   // IVF-Flat has no candidate buffers: band_capacity and band_need are unused
   auto search = [&](const int64_t* subset, int64_t m, const rd::range_outputs& out) {
     // every call writes the counts of its queries; the driver gathers them in query order
@@ -937,8 +954,10 @@ void range_search(raft::resources const& res,
     p.total_neighbors = out.total_neighbors_view();
     p.query_status    = {};
     range_io io;
-    io.distances = out.distances;
-    io.status    = out.status;
+    io.distances  = out.distances;
+    io.status     = out.status;
+    io.best_bound = out.best_bound;
+    io.staged     = out.staged;
     if (subset == nullptr) {
       io.margins   = margins;
       io.n_margins = n_margins;
@@ -1002,7 +1021,10 @@ void range_search(raft::resources const& res,
     params.max_k,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
     params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr,
-    params.select == cuvs::neighbors::range_select::best);
+    params.select == cuvs::neighbors::range_select::best,
+    // a call over a subset gathers its queries, radii and margins (see `search`)
+    static_cast<uint64_t>(dim) * sizeof(Q) + sizeof(float) +
+      (margins != nullptr ? sizeof(float) : 0));
 }
 
 }  // namespace cuvs::neighbors::ivf_flat::detail::range

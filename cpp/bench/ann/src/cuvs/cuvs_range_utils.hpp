@@ -236,31 +236,33 @@ class range_call_state {
       }
     }
     const auto n_redo = static_cast<int64_t>(redo.size());
-    // Gather the queries, radii and margins of those queries (runs of consecutive rows).
-    g_q_.emplace(n_redo * dim, stream);
-    g_r_.emplace(n_redo, stream);
-    g_m_.emplace(n_redo, stream);
+    // Gather the queries, radii and margins of those queries (runs of consecutive rows), in the
+    // workspace until they are searched.
+    auto ws = raft::resource::get_workspace_resource_ref(res);
+    rmm::device_uvector<QT> g_q(n_redo * dim, stream, ws);
+    rmm::device_uvector<float> g_r(n_redo, stream, ws);
+    rmm::device_uvector<float> g_m(n_redo, stream, ws);
     for (int64_t k = 0; k < n_redo;) {
       int64_t e = k + 1;
       while (e < n_redo && redo[e] == redo[e - 1] + 1) {
         e++;
       }
       const int64_t i0 = redo[k], n = e - k;
-      RAFT_CUDA_TRY(cudaMemcpyAsync(g_q_->data() + k * dim,
+      RAFT_CUDA_TRY(cudaMemcpyAsync(g_q.data() + k * dim,
                                     queries + i0 * dim,
                                     n * dim * sizeof(QT),
                                     cudaMemcpyDeviceToDevice,
                                     stream));
       RAFT_CUDA_TRY(cudaMemcpyAsync(
-        g_r_->data() + k, radii + i0, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        g_r.data() + k, radii + i0, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
       if (margins != nullptr && n_margins == batch) {
         RAFT_CUDA_TRY(cudaMemcpyAsync(
-          g_m_->data() + k, margins + i0, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+          g_m.data() + k, margins + i0, n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
       }
       k = e;
     }
-    const float* m = margins == nullptr ? nullptr : (n_margins == batch ? g_m_->data() : margins);
-    csr_rows sub   = owning(g_q_->data(), g_r_->data(), m, n_redo);
+    const float* m = margins == nullptr ? nullptr : (n_margins == batch ? g_m.data() : margins);
+    csr_rows sub   = owning(g_q.data(), g_r.data(), m, n_redo);
     // Plan the merged rows on the host.
     std::vector<int64_t> h_off(batch + 1), h_sub(n_redo + 1), h_out(batch + 1, 0);
     RAFT_CUDA_TRY(cudaMemcpyAsync(
@@ -284,9 +286,20 @@ class range_call_state {
       h_out[i + 1] = h_out[i] + len;
     }
     const int64_t total = h_out[batch];
-    m_off_.emplace(batch + 1, stream);
-    m_idx_.emplace(std::max<int64_t>(total, 1), stream);
-    m_dist_.emplace(std::max<int64_t>(total, 1), stream);
+    // The merged rows outlive the call. In graph mode they come from the graph calls' pool, so
+    // that the re-searches take nothing from the device resource but their result (a pool
+    // resource that grows by its own size when an allocation misses can otherwise take the memory
+    // the graphs need); else from the device resource, outside the limited workspace.
+    auto merged = [&](auto... mr) {
+      m_off_.emplace(batch + 1, stream, mr...);
+      m_idx_.emplace(std::max<int64_t>(total, 1), stream, mr...);
+      m_dist_.emplace(std::max<int64_t>(total, 1), stream, mr...);
+    };
+    if (async_workspace_) {
+      merged(cuda::mr::device_resource_ref{graph_workspace()});
+    } else {
+      merged();
+    }
     RAFT_CUDA_TRY(cudaMemcpyAsync(
       m_off_->data(), h_out.data(), (batch + 1) * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     auto copy_rows = [&](const int64_t* src_i,
@@ -383,10 +396,7 @@ class range_call_state {
   std::optional<rmm::device_uvector<QT>> q_stage_;
   std::optional<rmm::device_uvector<float>> r_stage_;
   std::optional<rmm::device_uvector<float>> m_stage_;
-  // Gathered sub-batch inputs and the merged output of `search_incomplete`.
-  std::optional<rmm::device_uvector<QT>> g_q_;
-  std::optional<rmm::device_uvector<float>> g_r_;
-  std::optional<rmm::device_uvector<float>> g_m_;
+  // The merged output of `search_incomplete`.
   std::optional<rmm::device_uvector<int64_t>> m_off_;
   std::optional<rmm::device_uvector<int64_t>> m_idx_;
   std::optional<rmm::device_uvector<float>> m_dist_;

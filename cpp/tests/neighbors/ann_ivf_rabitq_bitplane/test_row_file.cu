@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -690,12 +691,20 @@ TEST_F(IvfRabitqRowFileIndexTest, SelectBestFromFileRows)
   };
   const auto in_memory = search_best();
   rt::expect_identical(in_memory, rt::best_rows(search(res_, true), 5, DistanceType::L2Expanded));
-  index_->update_rows(res_, row_file{file_.path, 8});
-  rt::expect_identical(search_best(), in_memory);
+  for (auto mode : {io_mode::pinned, io_mode::direct, io_mode::buffered}) {
+    index_->update_rows(res_, row_file{file_.path, 8, mode});
+    rt::expect_identical(search_best(), in_memory);
+  }
+  // the rows read: those of the pairs that can be among the best, not every accepted pair's
   range_search_params ex;
-  ex.exact = true;
-  EXPECT_EQ(detail::bitplane::trace_range_search(res_, p, *index_, qv, rv).file_rows,
-            detail::bitplane::trace_range_search(res_, ex, *index_, qv, rv).file_rows);
+  ex.exact          = true;
+  const auto best_t = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  const auto ex_t   = detail::bitplane::trace_range_search(res_, ex, *index_, qv, rv);
+  EXPECT_LT(best_t.file_rows * 2, ex_t.file_rows);
+  p.exact_totals   = true;  // the undecided pairs are still read, the accepted ones are not
+  const auto tot_t = detail::bitplane::trace_range_search(res_, p, *index_, qv, rv);
+  EXPECT_LE(tot_t.file_rows, ex_t.file_rows);
+  EXPECT_GE(tot_t.file_rows, best_t.file_rows);
 }
 
 /**

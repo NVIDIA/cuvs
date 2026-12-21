@@ -12,12 +12,18 @@
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cuda_fp16.h>
 #include <gtest/gtest.h>
@@ -500,6 +506,33 @@ inline auto check_best(const host_csr& got,
     }
   }
   return missing;
+}
+
+/**
+ * Runs `run(res)` on resources whose workspace (limited to `workspace_limit` bytes) and current
+ * device resource count their bytes. Returns their peaks: {device peak, workspace peak}.
+ */
+template <typename Run>
+auto peak_memory(Run&& run, size_t workspace_limit) -> std::pair<int64_t, int64_t>
+{
+  rmm::mr::cuda_memory_resource upstream;
+  rmm::mr::statistics_resource_adaptor workspace{upstream};
+  rmm::mr::statistics_resource_adaptor device{rmm::mr::get_current_device_resource_ref()};
+  struct restore {
+    cuda::mr::any_device_resource prev;
+    ~restore() { rmm::mr::set_current_device_resource(prev); }
+  } guard{rmm::mr::set_current_device_resource(
+    cuda::mr::any_device_resource{cuda::mr::device_resource_ref{device}})};
+  {
+    raft::resources res;
+    raft::resource::set_workspace_resource(
+      res,
+      cuda::mr::any_device_resource{cuda::mr::device_resource_ref{workspace}},
+      workspace_limit);
+    run(res);
+    raft::resource::sync_stream(res);
+  }
+  return {device.get_bytes_counter().peak, workspace.get_bytes_counter().peak};
 }
 
 }  // namespace cuvs::neighbors::range_test

@@ -19,6 +19,12 @@ auto trace_range_search(raft::resources const& res,
 {
   return trace_range_search_impl<float>(res, params, index, queries, radii);
 }
+
+auto best_staging_test_control() -> best_staging_control&
+{
+  thread_local best_staging_control control;
+  return control;
+}
 }  // namespace detail::bitplane
 
 void range_search(

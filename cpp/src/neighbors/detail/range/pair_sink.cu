@@ -137,20 +137,13 @@ __device__ __forceinline__ unsigned long long id_key(int64_t id)
   return static_cast<unsigned long long>(id) ^ (1ull << 63);
 }
 
-/** The rank of a distance in the best-first order: the smallest first (the largest with `sim`). */
-__device__ __forceinline__ uint32_t rank_order(float d, bool sim)
-{
-  const uint32_t o = float_order(d);
-  return sim ? ~o : o;
-}
-
 /**
  * The upper 64 bits of a pair's best-first key, (rank, id_key) in 96 bits: the rank and the upper
  * half of the id key. The lower half goes to the sort item's distance order (see best_item).
  */
 __device__ __forceinline__ unsigned long long best_key(float d, int64_t id, bool sim)
 {
-  return (static_cast<unsigned long long>(rank_order(d, sim)) << 32) | (id_key(id) >> 32);
+  return (static_cast<unsigned long long>(best_rank(d, sim)) << 32) | (id_key(id) >> 32);
 }
 
 /**
@@ -176,6 +169,13 @@ __device__ __forceinline__ void best_pair(int64_t hi, float lo, bool sim, int64_
 /** The cursor of a dropped bucket (best-first rows): no slot is reserved past it. */
 constexpr unsigned long long kDroppedBucket = 1ull << 62;
 
+/**
+ * Flags of a best-first row's row_shift (above its shift, at most 64): it is ranked only to give
+ * its bound (it is not written), and it is then filled (it is within the capacity).
+ */
+constexpr int32_t kRankOnly = 1 << 8;
+constexpr int32_t kRankFill = 1 << 9;
+
 /** Per-call temporaries of the finalization (one workspace allocation). */
 struct finalize_ws {
   // zero-initialized (one memset)
@@ -186,7 +186,11 @@ struct finalize_ws {
   // written by the row scan
   int64_t* row_bucket0;  ///< [n] first bucket of the row
   int32_t* row_shift;    ///< [n] bucket = (id_key - smallest) >> shift; -1: not written; -2: fill
-  int64_t* row_stage;    ///< [n] offset of the row among the written pairs (sink scratch, the copy)
+  /**
+   * [n + 1] offset of the row among the written pairs (sink scratch, the copy); with `best`, row
+   * q's ranked pairs are [row_stage[q], row_stage[q + 1]).
+   */
+  int64_t* row_stage;
   unsigned long long* bucket_count;   ///< [bucket capacity] pairs per bucket
   unsigned long long* bucket_cursor;  ///< [bucket capacity] next output slot of the bucket
   uint32_t* bucket_row;               ///< [bucket capacity] row of the bucket
@@ -211,7 +215,8 @@ __device__ __forceinline__ int64_t bucket_of(const finalize_ws& ws,
                                              unsigned long long key)
 {
   const unsigned long long lo = ~__ldg(ws.id_nmax + q);
-  return __ldg(ws.row_bucket0 + q) + static_cast<int64_t>((key - lo) >> __ldg(ws.row_shift + q));
+  return __ldg(ws.row_bucket0 + q) +
+         static_cast<int64_t>((key - lo) >> (__ldg(ws.row_shift + q) & 0xff));
 }
 
 /** The key that splits the rows into buckets: the index, or the best-first key. */
@@ -269,6 +274,7 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
                 unsigned long long max_k,
                 bool best,
                 bool sim,
+                bool rank_unwritten,
                 int64_t* __restrict__ row_offsets,
                 int64_t* __restrict__ n_neighbors,
                 cuvs::neighbors::range_status* __restrict__ status,
@@ -333,8 +339,9 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     const bool in   = q < n_queries;
     // the row holds the query's pairs, at most max_k (with `best`, ranked from all of them)
     const unsigned long long found = in ? sink.query_counts[q] : 0ull;
-    const int64_t cnt  = static_cast<int64_t>(max_k > 0 && found > max_k ? max_k : found);
-    const int64_t need = best ? static_cast<int64_t>(found) : cnt;  // pairs the sink must keep
+    const int64_t cnt = static_cast<int64_t>(max_k > 0 && found > max_k ? max_k : found);
+    // pairs the sink must keep: with `best`, every pair that passed the query's bound
+    const int64_t need = best ? (in ? static_cast<int64_t>(sink.passed[q]) : 0) : cnt;
     int64_t incl;
     scan1_t(tmp.s1).InclusiveSum(cnt, incl);
     const int64_t end = s_start + s_rows + incl;
@@ -347,7 +354,12 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
       // a cap with lower-bound counts, a query that has max_k pairs needs no more candidates.
       const bool full    = max_k > 0 && found >= max_k;
       const bool flagged = sink.incomplete[q] != 0;
-      const bool lost    = flagged && !(sink.lower_bound_totals && full);
+      // with `best`, fewer pairs passed than the row holds: the index dropped one of its best
+      // pairs before ranking (a code bound of the bit-plane pruning failed). The row is not
+      // written and the query is `incomplete`, with no candidate capacity (`incomplete` stays
+      // 0): the owning form searches it again without pruning.
+      const bool unranked = best && need < cnt;
+      const bool lost     = (flagged && !(sink.lower_bound_totals && full && !best)) || unranked;
       const bool write =
         !lost && (cnt == 0 || (end <= capacity && kept_q >= static_cast<uint64_t>(need)));
       // truncated: the query has more pairs than its row, or may have (a lower-bound count)
@@ -360,16 +372,21 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
                                 : cuvs::neighbors::range_status::complete;
       }
       if (totals != nullptr) { totals[q] = static_cast<int64_t>(found); }
-      if (write && cnt > 0) {
-        const int64_t want = raft::div_rounding_up_safe<int64_t>(need, kBucketTarget);
-        int lg             = 0;
+      // with `best`, a row not written whose kept pairs hold max_k is ranked all the same: its
+      // max_k-th kept pair bounds the query's best (see finalize_best_rows)
+      const bool rank_only = rank_unwritten && !write && max_k > 0 && kept_q >= max_k && kept_q > 0;
+      if ((write && cnt > 0) || rank_only) {
+        const int64_t n_rank = write ? need : static_cast<int64_t>(kept_q);
+        const int64_t want   = raft::div_rounding_up_safe<int64_t>(n_rank, kBucketTarget);
+        int lg               = 0;
         while (lg < kMaxBucketsPerRowLog2 && (int64_t(1) << lg) < want) {
           lg++;
         }
         const unsigned long long range = __ldcg(ws.id_max + q) - ~__ldcg(ws.id_nmax + q);
         const int bits = range == 0 ? 0 : 64 - __clzll(static_cast<long long>(range));
         shift          = bits > lg ? bits - lg : 0;
-        own            = {int64_t(1) << lg, need};
+        own            = {int64_t(1) << lg, n_rank};
+        if (rank_only) { shift |= kRankOnly | (end <= capacity ? kRankFill : 0); }
       } else if (!write && end <= capacity) {
         shift = -2;  // within the capacity, but some of its pairs were lost: filled with -1
       }
@@ -409,8 +426,9 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    *n_neighbors  = s_start + s_rows;
-    *ws.n_buckets = s_buckets < bucket_capacity ? s_buckets : bucket_capacity;
+    *n_neighbors            = s_start + s_rows;
+    *ws.n_buckets           = s_buckets < bucket_capacity ? s_buckets : bucket_capacity;
+    ws.row_stage[n_queries] = s_stage;
   }
 }
 
@@ -687,7 +705,9 @@ RAFT_KERNEL __launch_bounds__(kSortThreads) finalize_sort(finalize_ws ws,
  * With `best`, after finalize_sort over the copy (whose rows start at their staging offsets): the
  * first pairs of every written row of the copy, in order, to the output; the rows within the
  * capacity that could not be written are filled (index -1, NaN distance), as finalize_sort does
- * for the other rows.
+ * for the other rows. With `bounds` ([n_queries], in and out), a ranked row of at least max_k
+ * pairs (written, or ranked for its bound only) lowers its query's bound to the bound_key of its
+ * max_k-th pair (see pair_sink_view::bound).
  */
 RAFT_KERNEL finalize_best_rows(finalize_ws ws,
                                const int64_t* __restrict__ row_offsets,
@@ -695,6 +715,8 @@ RAFT_KERNEL finalize_best_rows(finalize_ws ws,
                                const int64_t* __restrict__ ranked_hi,
                                const float* __restrict__ ranked_lo,
                                bool sim,
+                               unsigned long long max_k,
+                               unsigned long long* __restrict__ bounds,
                                int64_t* __restrict__ indices,
                                float* __restrict__ distances)
 {
@@ -703,10 +725,27 @@ RAFT_KERNEL finalize_best_rows(finalize_ws ws,
     if (shift == -1) { continue; }
     const int64_t first = row_offsets[q], n = row_offsets[q + 1] - first;
     const int64_t stage = ws.row_stage[q];
+    const bool ranked   = shift >= 0;
+    const bool written  = ranked && (shift & kRankOnly) == 0;
+    // the row's ranked pairs: never more are read (finalize_rows writes a row only when it ranks
+    // at least its length; the clamp keeps every row within its own copy all the same)
+    const int64_t n_ranked = ranked ? ws.row_stage[q + 1] - stage : 0;
+    const int64_t n_read   = n < n_ranked ? n : n_ranked;
+    if (ranked && bounds != nullptr && max_k > 0 && n_read == static_cast<int64_t>(max_k) &&
+        threadIdx.x == 0) {
+      int64_t id;
+      float d;
+      best_pair(ranked_hi[stage + n_read - 1], ranked_lo[stage + n_read - 1], sim, id, d);
+      const unsigned long long b = bound_key(d, id, sim);
+      if (b < bounds[q]) { bounds[q] = b; }
+    }
+    if (!written && !(shift == -2 || (ranked && (shift & kRankFill) != 0))) { continue; }
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
       int64_t id = -1;
       float d    = std::numeric_limits<float>::quiet_NaN();
-      if (shift >= 0) { best_pair(ranked_hi[stage + i], ranked_lo[stage + i], sim, id, d); }
+      if (written && i < n_read) {
+        best_pair(ranked_hi[stage + i], ranked_lo[stage + i], sim, id, d);
+      }
       indices[first + i] = id;
       if (distances != nullptr) { distances[first + i] = d; }
     }
@@ -723,7 +762,8 @@ void finalize_range_output(
   std::optional<raft::device_vector_view<float, int64_t>> distances,
   raft::device_scalar_view<int64_t> n_neighbors,
   std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>> status,
-  int64_t* total_neighbors)
+  int64_t* total_neighbors,
+  unsigned long long* best_bounds)
 {
   const int64_t n_queries = sink.n_queries;
   const int64_t capacity  = indices.extent(0);
@@ -748,8 +788,9 @@ void finalize_range_output(
     2 * (sink_cap / kBucketTarget + 1) + 2 * std::min<int64_t>(n, sink_cap) + 1;
   auto align              = [](size_t b) { return raft::round_up_safe<size_t>(b, 16); };
   const size_t zero_bytes = align(3 * n * sizeof(unsigned long long) + 2 * sizeof(unsigned int));
-  const size_t row_bytes  = align(n * sizeof(int64_t)) * 2 + align(n * sizeof(int32_t));
-  const size_t bkt_bytes  = align(bucket_capacity * sizeof(unsigned long long)) * 2 +
+  const size_t row_bytes =
+    align(n * sizeof(int64_t)) + align((n + 1) * sizeof(int64_t)) + align(n * sizeof(int32_t));
+  const size_t bkt_bytes = align(bucket_capacity * sizeof(unsigned long long)) * 2 +
                            align(bucket_capacity * sizeof(uint32_t)) + align(sizeof(int64_t));
   // with `best`: the copy of the pairs that finalize_sort ranks (see best_item)
   const size_t copy_bytes =
@@ -770,7 +811,7 @@ void finalize_range_output(
     ws.row_bucket0 = reinterpret_cast<int64_t*>(p);
     p += align(n * sizeof(int64_t));
     ws.row_stage = reinterpret_cast<int64_t*>(p);
-    p += align(n * sizeof(int64_t));
+    p += align((n + 1) * sizeof(int64_t));
     ws.row_shift = reinterpret_cast<int32_t*>(p);
     p += align(n * sizeof(int32_t));
     ws.bucket_count = reinterpret_cast<unsigned long long*>(p);
@@ -804,6 +845,7 @@ void finalize_range_output(
     static_cast<unsigned long long>(sink.max_k),
     best,
     sim,
+    best && best_bounds != nullptr,
     row_offsets.data_handle(),
     n_neighbors.data_handle(),
     status.has_value() ? status->data_handle() : nullptr,
@@ -834,6 +876,8 @@ void finalize_range_output(
       ranked_hi,
       ranked_lo,
       sim,
+      static_cast<unsigned long long>(sink.max_k),
+      best_bounds,
       indices.data_handle(),
       out_d);
   } else if (out_d != nullptr) {

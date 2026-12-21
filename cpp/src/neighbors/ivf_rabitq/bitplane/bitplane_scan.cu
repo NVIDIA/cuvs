@@ -88,7 +88,7 @@ namespace {
 auto mma_scan_compiled() -> bool
 {
   cudaFuncAttributes attr{};
-  RAFT_CUDA_TRY(cudaFuncGetAttributes(&attr, scan_mma_kernel<2, 2>));
+  RAFT_CUDA_TRY(cudaFuncGetAttributes(&attr, scan_mma_kernel<2, 2, false>));
   return attr.ptxVersion >= 80;
 }
 
@@ -126,10 +126,10 @@ namespace {
 
 static_assert(kScanThreads == 32 * kScanWarps, "scan block size");
 
-template <int NT, int NB>
+template <int NT, int NB, bool Refusing>
 void launch_mma(raft::resources const& res, const scan_args& args)
 {
-  auto kernel       = scan_mma_kernel<NT, NB>;
+  auto kernel       = scan_mma_kernel<NT, NB, Refusing>;
   const size_t smem = mma_scan_smem(8 * NT, args.padded_dim);
   const int threads = 32 * kScanWarps;
   const int grid    = persistent_grid(reinterpret_cast<const void*>(kernel), threads, smem);
@@ -137,21 +137,21 @@ void launch_mma(raft::resources const& res, const scan_args& args)
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
-template <int NB>
+template <int NB, bool Refusing>
 void launch_mma_group(raft::resources const& res, const scan_args& args, uint32_t group)
 {
   switch (group) {
-    case 16: return launch_mma<2, NB>(res, args);
-    case 32: return launch_mma<4, NB>(res, args);
-    case 64: return launch_mma<8, NB>(res, args);
+    case 16: return launch_mma<2, NB, Refusing>(res, args);
+    case 32: return launch_mma<4, NB, Refusing>(res, args);
+    case 64: return launch_mma<8, NB, Refusing>(res, args);
     default: RAFT_FAIL("ivf_rabitq range_search: unsupported tensor-core group size %u", group);
   }
 }
 
-template <int G, int NB>
+template <int G, int NB, bool Refusing>
 void launch_dp4a(raft::resources const& res, const scan_args& args)
 {
-  auto kernel       = scan_dp4a_kernel<G, NB>;
+  auto kernel       = scan_dp4a_kernel<G, NB, Refusing>;
   const size_t smem = static_cast<size_t>(G) * args.padded_dim;  // int8 queries
   const int threads = 32 * kScanWarps;
   const int grid    = persistent_grid(reinterpret_cast<const void*>(kernel), threads, smem);
@@ -159,32 +159,43 @@ void launch_dp4a(raft::resources const& res, const scan_args& args)
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
-template <int NB>
+template <int NB, bool Refusing>
 void launch_dp4a_group(raft::resources const& res, const scan_args& args, uint32_t group)
 {
   switch (group) {
-    case 1: return launch_dp4a<1, NB>(res, args);
-    case 2: return launch_dp4a<2, NB>(res, args);
-    case 4: return launch_dp4a<4, NB>(res, args);
-    case 8: return launch_dp4a<8, NB>(res, args);
+    case 1: return launch_dp4a<1, NB, Refusing>(res, args);
+    case 2: return launch_dp4a<2, NB, Refusing>(res, args);
+    case 4: return launch_dp4a<4, NB, Refusing>(res, args);
+    case 8: return launch_dp4a<8, NB, Refusing>(res, args);
     default: RAFT_FAIL("ivf_rabitq range_search: unsupported dp4a group size %u", group);
+  }
+}
+
+template <int NB, bool Refusing>
+void launch_scan_nb(raft::resources const& res, const scan_args& args, const scan_choice& choice)
+{
+  auto a        = args;
+  a.unit_bucket = 0;
+  if (choice.kernel == scan_kernel::mma) {
+    launch_mma_group<NB, Refusing>(res, a, choice.group);
+  } else {
+    launch_dp4a_group<NB, Refusing>(res, a, choice.group);
+  }
+  // the lists probed by more queries, bucket by bucket (see probe_plan_params::bucket_above)
+  for (int k = 0; k + 1 < kScanBuckets && choice.bucket_group[k] > 0; k++) {
+    a.unit_bucket = k + 1;
+    launch_mma_group<NB, Refusing>(res, a, choice.bucket_group[k]);
   }
 }
 
 template <int NB>
 void launch_scan_nb(raft::resources const& res, const scan_args& args, const scan_choice& choice)
 {
-  auto a        = args;
-  a.unit_bucket = 0;
-  if (choice.kernel == scan_kernel::mma) {
-    launch_mma_group<NB>(res, a, choice.group);
+  // a sink that stages every pair scans without the cap and bound paths
+  if (args.accept.refusing()) {
+    launch_scan_nb<NB, true>(res, args, choice);
   } else {
-    launch_dp4a_group<NB>(res, a, choice.group);
-  }
-  // the lists probed by more queries, bucket by bucket (see probe_plan_params::bucket_above)
-  for (int k = 0; k + 1 < kScanBuckets && choice.bucket_group[k] > 0; k++) {
-    a.unit_bucket = k + 1;
-    launch_mma_group<NB>(res, a, choice.bucket_group[k]);
+    launch_scan_nb<NB, false>(res, args, choice);
   }
 }
 
@@ -264,7 +275,33 @@ auto bitplane_memory(int64_t n_rows,
     ub * (uint64_t{pd} * 9 + 64) +
     (params.metric == cuvs::distance::DistanceType::CosineExpanded ? ub * dim * 4 : 0);
   s.total_bytes = s.band_bytes + s.plan_bytes + s.query_bytes;
-  est.search    = s;
+  // the owning form's outputs (see search_workspace::owning_bytes): the slots and per-query arrays
+  // of its first search, which hold its rows while the queries that lost candidates are searched
+  // again, and those of one later search, with the query, radius and margin it gathers
+  {
+    namespace rd      = cuvs::neighbors::detail::range;
+    const bool best   = search.select == cuvs::neighbors::range_select::best;
+    const uint64_t nq = static_cast<uint64_t>(n_queries);
+    const uint64_t qb =
+      rd::kOwningQueryBytes + (best && search.max_k > 0 ? rd::kOwningBoundBytes : 0);
+    // one call's staging with 4 GiB free (see rd::owning_staging_capacity)
+    const uint64_t ws_free = uint64_t{4} << 30;
+    const uint64_t fixed   = rd::kOwningCallBytes + nq * qb;
+    const uint64_t stage =
+      ws_free > fixed ? (ws_free - fixed) / rd::owning_bytes_per_pair(best) : 0;
+    const uint64_t per_query =
+      search.max_k > 0 ? static_cast<uint64_t>(search.max_k) : uint64_t{1} << 16;
+    uint64_t slots = per_query > stage / nq ? stage : nq * per_query;
+    if (search.max_k <= 0 && search.capacity_hint > 0) {
+      slots = static_cast<uint64_t>(search.capacity_hint);
+    }
+    const uint64_t later = search.max_k > 0 && per_query <= stage / nq ? nq * per_query : stage;
+    const uint64_t later_query_bytes =
+      qb + sizeof(int64_t) + uint64_t{dim} * sizeof(float) + 2 * sizeof(float);
+    s.owning_bytes = rd::kOwningSlotBytes * std::max<uint64_t>(slots, 1) + nq * qb +
+                     rd::kOwningSlotBytes * later + nq * later_query_bytes;
+  }
+  est.search = s;
   return est;
 }
 

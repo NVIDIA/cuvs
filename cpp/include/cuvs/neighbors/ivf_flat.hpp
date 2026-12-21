@@ -1626,8 +1626,10 @@ void search(raft::resources const& handle,
 struct range_search_params : cuvs::neighbors::search_params {
   /**
    * Owning overloads only: pairs reserved for the first pass (0: 65536 per query, at least 2^16,
-   * at most what one call can stage). It does not change the result: queries whose rows do not fit
-   * are searched again with exactly the space they need.
+   * at most what one call can stage with its output slots: the free workspace, less 25 bytes per
+   * query and 3088, over 52 bytes per pair, 76 with `range_select::best`). It does not change the
+   * result: queries whose rows do not fit are searched again with exactly the space they need. The
+   * owning form's workspace: see the owning `range_search`.
    */
   int64_t capacity_hint = 0;
   /**
@@ -1882,6 +1884,16 @@ void range_search(raft::resources const& handle,
  * values are the distances and its column indices the dataset indices. The call searches every
  * query once, then searches again only the queries whose rows did not fit, with exactly the space
  * they need. The result is deterministic. It synchronizes with the host.
+ *
+ * Memory (see "Owning output" in `cuvs/neighbors/range_search.hpp`): the result comes from the
+ * current device resource, the rest from the workspace. Besides the workspace of the search it
+ * runs, the call holds that search's outputs: 12 bytes per slot (`capacity_hint` in the first
+ * search, the exact row lengths of the queries a later one searches again) and 25 bytes per query
+ * (33 under a cap with `range_select::best`; a later search 8 more per query, with the query,
+ * radius and margin it gathers). IVF-Flat counts are exact, so completed rows go straight into the
+ * result; each copy of rows takes 24 bytes per row while it runs. One search stages at most the
+ * free workspace, less its per-query and fixed bytes, over 52 bytes per pair (76 with `best`): a
+ * single query with more pairs is an error.
  *
  * @param[in] handle raft resources
  * @param[in] params range search parameters
