@@ -28,9 +28,9 @@
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
 #include <thrust/count.h>
-#include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
 
@@ -533,12 +533,11 @@ auto draw_sample(raft::resources const& res,
   node_sample out{raft::make_device_vector<uint32_t, int64_t>(res, num_samples),
                   raft::make_device_vector<uint32_t, int64_t>(res, num_samples),
                   std::vector<uint32_t>(num_samples)};
-  thrust::copy_if(policy, first, last, out.ids.data_handle(), sampled);
-  thrust::gather(policy,
-                 out.ids.data_handle(),
-                 out.ids.data_handle() + num_samples,
-                 labels.data_handle(),
-                 out.labels.data_handle());
+  // Copies (i, labels[i]) of each sampled node i.
+  const auto nodes = thrust::make_zip_iterator(cuda::std::make_tuple(first, labels.data_handle()));
+  const auto dst   = thrust::make_zip_iterator(
+    cuda::std::make_tuple(out.ids.data_handle(), out.labels.data_handle()));
+  thrust::copy_if(policy, nodes, nodes + n, first, dst, sampled);
   raft::copy(out.h_ids.data(), out.ids.data_handle(), num_samples, stream);
   raft::resource::sync_stream(res);
   return out;
