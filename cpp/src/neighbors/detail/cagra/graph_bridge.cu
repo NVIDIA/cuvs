@@ -17,10 +17,13 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
+#include <raft/linalg/map.cuh>
+#include <raft/linalg/normalize.cuh>
 #include <raft/matrix/init.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
+#include <raft/util/reduction.cuh>
 
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -93,14 +96,6 @@ __host__ __device__ inline auto sample_rate(uint64_t ratio, uint64_t size, uint6
   return ratio > capped ? ratio : capped;
 }
 
-__device__ __forceinline__ auto warp_sum(float v) -> float
-{
-  for (int offset = raft::WarpSize / 2; offset > 0; offset >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, offset);
-  }
-  return v;
-}
-
 /** Smaller is closer: squared L2, or the negated inner product. */
 template <bool InnerProduct>
 __device__ __forceinline__ auto warp_distance(const float* a,
@@ -117,7 +112,7 @@ __device__ __forceinline__ auto warp_distance(const float* a,
       acc += d * d;
     }
   }
-  acc = warp_sum(acc);
+  acc = raft::warpReduce(acc);
   return InnerProduct ? -acc : acc;
 }
 
@@ -142,40 +137,6 @@ struct is_sampled {
     return root == i || splitmix64(seed ^ splitmix64(i)) % rate == 0;
   }
 };
-
-/**
- * Copies the rows `ids` of `data` (rows 0..count-1 when `ids` is null) into the dense float matrix
- * `out` [count, dim], scaled to unit length when `normalize` (cosine).
- */
-template <typename T>
-__global__ void kern_gather_rows(const T* data,
-                                 uint64_t stride,
-                                 uint32_t dim,
-                                 const uint32_t* ids,
-                                 uint64_t count,
-                                 bool normalize,
-                                 float* out)
-{
-  const uint64_t row =
-    (threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x) / raft::WarpSize;
-  const uint32_t lane = threadIdx.x % raft::WarpSize;
-  if (row >= count) { return; }
-  const T* x = data + (ids == nullptr ? row : uint64_t(ids[row])) * stride;
-  float* y   = out + row * dim;
-  float norm = 0.f;
-  for (uint32_t j = lane; j < dim; j += raft::WarpSize) {
-    const float v = cuvs::spatial::knn::detail::utils::mapping<float>{}(x[j]);
-    y[j]          = v;
-    norm += v * v;
-  }
-  if (!normalize) { return; }
-  norm = warp_sum(norm);
-  if (norm <= 0.f) { return; }
-  const float scale = rsqrtf(norm);
-  for (uint32_t j = lane; j < dim; j += raft::WarpSize) {
-    y[j] *= scale;
-  }
-}
 
 /**
  * HNSW neighbor selection over a list of candidates, one warp per sample row q and kPruneWarps
@@ -295,13 +256,6 @@ __global__ void kern_emit_links(const uint32_t* links,
   dists[2 * i + 1] = link_dists[i];
 }
 
-/** The bits of `f` as an unsigned integer that sorts like the float, negative values included. */
-__device__ __forceinline__ auto ordered_bits(float f) -> uint32_t
-{
-  const uint32_t u = __float_as_uint(f);
-  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
 /**
  * Replaces the target in each key by the link's distance and moves the target to `targets`,
  * so that sorting the keys orders each row's links nearest first.
@@ -311,8 +265,10 @@ __global__ void kern_rank_links(
 {
   const uint64_t i = threadIdx.x + static_cast<uint64_t>(blockDim.x) * blockIdx.x;
   if (i >= count) { return; }
-  rank_keys[i] = (keys[i] >> 32 << 32) | ordered_bits(dists[i]);
-  targets[i]   = static_cast<uint32_t>(keys[i] & 0xffffffffull);
+  const uint32_t u = __float_as_uint(dists[i]);
+  const uint32_t d = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+  rank_keys[i]     = (keys[i] >> 32 << 32) | d;
+  targets[i]       = static_cast<uint32_t>(keys[i] & 0xffffffffull);
 }
 
 /** Shared memory per warp of kern_project_rows: row, fresh links, usable slots, slot classes. */
@@ -600,15 +556,14 @@ auto gather_sample_vectors(raft::resources const& res,
                            bridge_input<T> const& in,
                            node_sample const& sample) -> raft::device_matrix<float, int64_t>
 {
+  namespace utils            = cuvs::spatial::knn::detail::utils;
   const uint64_t num_samples = sample.h_ids.size();
   const uint32_t dim         = in.dim;
-  const uint32_t num_threads = 256;
-  const uint32_t num_blocks  = raft::ceildiv<uint64_t>(num_samples * raft::WarpSize, num_threads);
   auto stream                = raft::resource::get_cuda_stream(res);
   auto out                   = raft::make_device_matrix<float, int64_t>(res, num_samples, dim);
   if (in.on_device) {
-    kern_gather_rows<T><<<num_blocks, num_threads, 0, stream.get()>>>(
-      in.dataset, dim, dim, sample.ids.data_handle(), num_samples, in.cosine, out.data_handle());
+    utils::copy_selected<float, T, int64_t, uint32_t>(
+      num_samples, dim, in.dataset, sample.ids.data_handle(), dim, out.data_handle(), dim, stream);
   } else {
     auto h_rows = raft::make_host_matrix<T, int64_t>(num_samples, dim);
 #pragma omp parallel for
@@ -618,9 +573,13 @@ auto gather_sample_vectors(raft::resources const& res,
     }
     auto d_rows = raft::make_device_matrix<T, int64_t>(res, num_samples, dim);
     raft::copy(d_rows.data_handle(), h_rows.data_handle(), num_samples * dim, stream);
-    kern_gather_rows<T><<<num_blocks, num_threads, 0, stream.get()>>>(
-      d_rows.data_handle(), dim, dim, nullptr, num_samples, in.cosine, out.data_handle());
+    raft::linalg::map(
+      res, out.view(), utils::mapping<float>{}, raft::make_const_mdspan(d_rows.view()));
     raft::resource::sync_stream(res);
+  }
+  if (in.cosine) {
+    raft::linalg::row_normalize<raft::linalg::L2Norm>(
+      res, raft::make_const_mdspan(out.view()), out.view());
   }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   return out;
@@ -694,14 +653,13 @@ auto select_links(raft::resources const& res,
   return out;
 }
 
-/** The links of each sample row in CSR form. */
+/** Links and reverse links of each sample, nearest first. */
 struct link_rows {
   raft::device_vector<uint32_t, int64_t> targets;    // [num_edges], sample positions
   raft::device_vector<uint64_t, int64_t> row_start;  // [num_samples + 1]
 };
 
-/** Both directions of each link, deduplicated and grouped by row, each row's links nearest first.
- */
+/** Both directions of each link, deduplicated and grouped by row, nearest first. */
 auto symmetrize_links(raft::resources const& res, sample_links links) -> link_rows
 {
   const uint64_t num_samples = links.ids.extent(0);
