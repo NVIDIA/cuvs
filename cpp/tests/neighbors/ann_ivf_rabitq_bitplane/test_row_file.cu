@@ -671,6 +671,37 @@ TEST_F(IvfRabitqRowFileIndexTest, MaxKReadsFewerFileRows)
   }
 }
 
+/**
+ * The best pairs with rows in a file, in every io_mode: the same rows as with device rows (the
+ * uncapped exact-mode answer ranked). Only the pairs that can be among the best read their file
+ * rows, under half of what exact mode reads; with exact counts, between the two.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, SelectBestFromFileRows)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  range_search_params p;
+  p.select         = cuvs::neighbors::range_select::best;
+  p.max_k          = 5;
+  auto search_best = [&]() {
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, nq_, n_);
+    range_search(res_, p, *index_, qv, rv, std::nullopt, csr);
+    return rt::to_host_csr(res_, csr);
+  };
+  const auto in_memory = search_best();
+  rt::expect_identical(in_memory, rt::best_rows(search(res_, true), 5, DistanceType::L2Expanded));
+  index_->update_rows(res_, row_file{file_.path, 8});
+  rt::expect_identical(search_best(), in_memory);
+  range_search_params ex;
+  ex.exact = true;
+  EXPECT_EQ(detail::bitplane::trace_range_search(res_, p, *index_, qv, rv).file_rows,
+            detail::bitplane::trace_range_search(res_, ex, *index_, qv, rv).file_rows);
+}
+
+/**
+ * Attaching a row file checks it: a wrong offset, size, element type, invalid io_mode or other rows
+ * (the fingerprint) is rejected, and a failed attach keeps the rows attached before it.
+ */
 TEST_F(IvfRabitqRowFileIndexTest, RejectsWrongFiles)
 {
   // every mode checks the size and the fingerprint (pinned reads the rows first)

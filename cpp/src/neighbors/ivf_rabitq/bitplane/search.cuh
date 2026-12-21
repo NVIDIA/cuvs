@@ -87,6 +87,9 @@ void check_search_inputs(const range_search_params& params,
   RAFT_EXPECTS(params.band_capacity >= 0 && params.max_batch >= 0,
                "ivf_rabitq range_search: band_capacity and max_batch must be >= 0");
   RAFT_EXPECTS(params.max_k >= 0, "ivf_rabitq range_search: max_k must not be negative");
+  RAFT_EXPECTS(params.select == cuvs::neighbors::range_select::any ||
+                 params.select == cuvs::neighbors::range_select::best,
+               "ivf_rabitq range_search: select must be range_select::any or range_select::best");
   RAFT_EXPECTS(params.total_neighbors.extent(0) == 0 || params.total_neighbors.extent(0) == b,
                "ivf_rabitq range_search: total_neighbors must hold one count per query, or be "
                "empty");
@@ -759,12 +762,23 @@ void range_search(
   auto mr                 = raft::resource::get_workspace_resource_ref(res);
   // the row file of the whole call (and of its staging leases), even if the index's is replaced
   const auto row_file = index.row_file_data();
-  rd::pair_sink sink(
-    res, n_queries, rd::staging_capacity(res, indices.extent(0)), distances.has_value(), mr);
+  // the best pairs are ranked by exact distances: every accepted pair is compared with its row,
+  // and every pair is staged, with its distance
+  const bool best = params.select == cuvs::neighbors::range_select::best;
+  auto sp         = params;
+  sp.exact        = params.exact || best;
+  rd::pair_sink sink(res,
+                     n_queries,
+                     best ? rd::best_staging_capacity(res, indices.extent(0))
+                          : rd::staging_capacity(res, indices.extent(0)),
+                     distances.has_value() || best,
+                     mr);
   sink.reset(res);
   // the cap (see "Result cap" in range_search.hpp)
   sink.max_k               = static_cast<uint64_t>(params.max_k);
-  sink.lower_bound_totals  = params.max_k > 0 && !params.exact_totals;
+  sink.lower_bound_totals  = !best && params.max_k > 0 && !params.exact_totals;
+  sink.best                = best;
+  sink.similarity          = rd::is_similarity(index.metric());
   const uint64_t free_ws   = raft::resource::get_workspace_free_bytes(res);
   int64_t budget           = band_budget(raft::resource::get_workspace_free_bytes(res));
   uint32_t pq              = band_per_query(params, n_queries, budget);
@@ -784,7 +798,7 @@ void range_search(
     bool scanning = false;
     try {
       search_into_sink(res,
-                       params,
+                       sp,
                        index,
                        row_file,
                        raft::make_device_matrix_view<const float, int64_t>(
@@ -961,7 +975,8 @@ void range_search(raft::resources const& res,
     result,
     params.max_k,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
-    params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr);
+    params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr,
+    params.select == cuvs::neighbors::range_select::best);
 }
 
 /** What a traced search did (see trace_range_search). */
@@ -987,13 +1002,18 @@ auto trace_range_search_impl(
   const int64_t n_queries = queries.extent(0);
   auto stream             = raft::resource::get_cuda_stream(res);
   auto mr                 = raft::resource::get_workspace_resource_ref(res);
+  const bool best         = params.select == cuvs::neighbors::range_select::best;
+  auto sp                 = params;
+  sp.exact                = params.exact || best;
   rd::pair_sink sink(res,
                      n_queries,
-                     rd::staging_capacity(res, int64_t{1} << 30, n_queries, params.max_k),
+                     best ? rd::best_staging_capacity(res, int64_t{1} << 30)
+                          : rd::staging_capacity(res, int64_t{1} << 30, n_queries, params.max_k),
                      false,
                      mr);
   sink.max_k              = static_cast<uint64_t>(params.max_k);
-  sink.lower_bound_totals = params.max_k > 0 && !params.exact_totals;
+  sink.lower_bound_totals = !best && params.max_k > 0 && !params.exact_totals;
+  sink.best               = best;
   sink.reset(res);
   const int64_t budget = band_budget(raft::resource::get_workspace_free_bytes(res));
   const uint32_t pq    = band_per_query(params, n_queries, budget);
@@ -1008,7 +1028,7 @@ auto trace_range_search_impl(
   trace.level_counts = counts.data();
   trace.file_rows    = &out.file_rows;
   search_into_sink(res,
-                   params,
+                   sp,
                    index,
                    index.row_file_data(),
                    queries,

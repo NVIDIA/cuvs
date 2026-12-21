@@ -45,29 +45,34 @@ namespace neighbors {
  *   `indices.extent(0)`, counted in absolute (64-bit) slots; slots at or past it are never
  *   written, and slots before `n_neighbors` cost nothing. A row is written only if it fits
  *   entirely, and then it is complete and sorted by increasing dataset index (copies of one index,
- *   after `extend` with duplicate indices, by distance); a `range_status::incomplete` row is never
- *   written. `row_offsets` is always exact (except for `incomplete` rows), so a call with
- *   `n_neighbors == capacity` counts the answer without writing it (size, then fill).
+ *   after `extend` with duplicate indices, by distance; with `range_select::best`, from the best
+ *   pair, see "Result cap"); a `range_status::incomplete` row is never written. `row_offsets` is
+ *   always exact (except for `incomplete` rows), so a call with `n_neighbors == capacity` counts
+ *   the answer without writing it (size, then fill).
  * - **Status (optional).** One `range_status` per query tells which rows were written. A call
  *   stages the pairs it finds in a workspace budget (about 20 bytes per pair, at most half the
  *   free workspace); rows that do not fit in it are reported as `overflow` too. When the capacity
  *   or the budget is exceeded, which of the rows that would fit are written may vary between runs.
  *   The budget is also at most the capacity, counted from slot 0: the first free slot is on the
  *   device, so a count-only call or an append near the end of a large output still reserves
- *   staging for min(capacity, budget) pairs.
+ *   staging for min(capacity, budget) pairs (with `range_select::best`, the whole budget, see
+ *   there). The count of an `incomplete` query, a lower bound, may also vary between runs (see
+ *   `range_status`).
  * - **Result cap (optional).** With `max_k > 0` in the index's range search parameters, a row
- *   holds at most `max_k` pairs per query: any `max_k` of the query's in-range pairs, not the
- *   nearest (as `ball_cover::eps_nn`'s `max_k`), sorted by dataset index. `row_offsets`,
- *   `n_neighbors` and a count-only call count the capped rows, min(count, `max_k`), so
- *   `n_neighbors + n_queries * max_k` slots always suffice and the owning form never searches a
- *   query again for lack of space. A query with more pairs is reported `truncated`. Which pairs a
- *   truncated row holds is not deterministic and may depend on the batch: the one exception to
- *   batch invariance; rows of at most `max_k` pairs are the uncapped answer. The per-query counts
- *   go to the optional output `total_neighbors` (a device vector, [n_queries], in the parameters;
- *   it must outlive the call): exact for IVF-Flat; for the bit-plane index exact only with
- *   `exact_totals`, and by default a lower bound (at least `max_k`) for truncated rows, because the
- *   index then stops deciding a query's candidates once it has `max_k` pairs (exact counts cost
- *   the reads the cap saves).
+ *   holds at most `max_k` pairs per query, chosen by the parameters' `select` (see
+ *   `range_select`): by default (`any`) any `max_k` of the query's in-range pairs, not the nearest
+ *   (as `ball_cover::eps_nn`'s `max_k`), sorted by dataset index; with `best` the `max_k` best,
+ *   sorted from the best. `row_offsets`, `n_neighbors` and a count-only call count the capped
+ *   rows, min(count, `max_k`), so `n_neighbors + n_queries * max_k` slots always suffice and the
+ *   owning form never searches a query again for lack of output space. A query with more pairs is
+ *   reported `truncated`. With `any`, which pairs a truncated row holds is not deterministic and
+ *   may depend on the batch: the one exception to batch invariance; rows of at most `max_k` pairs
+ *   are the uncapped answer. With `best`, every row is deterministic and batch-invariant. The
+ *   per-query counts go to the optional output `total_neighbors` (a device vector, [n_queries], in
+ *   the parameters; it must outlive the call): exact for IVF-Flat and with `best`; for the
+ *   bit-plane index with `any`, exact only with `exact_totals`, and by default a lower bound (at
+ *   least `max_k`) for truncated rows, because the index then stops deciding a query's candidates
+ *   once it has `max_k` pairs (exact counts cost the reads the cap saves).
  * - **Filters.** A bitset filter keeps the vectors whose dataset index has its bit set (as
  *   `search`, honouring the bitset's `original_nbits`); indices outside `[0, bitset size)`,
  *   including negative ones, are filtered out.
@@ -140,6 +145,28 @@ enum class range_status : uint8_t {
    * `exact_totals`).
    */
   truncated = 3,
+};
+
+/**
+ * @brief Which pairs a row holds under the result cap (see "Result cap" above).
+ */
+enum class range_select : uint8_t {
+  /**
+   * Any `max_k` of the query's in-range pairs, the cheapest to find: those the search stages
+   * first, sorted by dataset index. Which ones is not deterministic and may depend on the batch.
+   */
+  any = 0,
+  /**
+   * The `max_k` best in-range pairs: the smallest distances (the largest similarities for
+   * `InnerProduct`), ties broken by the smaller dataset index; the row is sorted from the best
+   * pair, in that order (with `max_k == 0`, every pair, sorted the same way). Deterministic and
+   * batch-invariant, with exact counts. A call stages every pair it finds, not only the `max_k` it
+   * returns: about 32 bytes of workspace per pair, at most half the free workspace, whatever the
+   * capacity (rows whose pairs do not fit are `overflow`; only a call with capacity 0 stages
+   * nothing). Each index documents what else the selection takes (the bit-plane IVF-RaBitQ index
+   * compares every pair it accepts with its row, so that the ranking uses exact distances).
+   */
+  best = 1,
 };
 
 /** @} */

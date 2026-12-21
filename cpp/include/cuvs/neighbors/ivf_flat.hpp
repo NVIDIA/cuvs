@@ -1639,11 +1639,17 @@ struct range_search_params : cuvs::neighbors::search_params {
   raft::device_vector_view<const float, int64_t> probe_list_spreads{};
   /**
    * At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in
-   * `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them
-   * and the status `range_status::truncated`. IVF-Flat still scans every probed row (the cap saves
-   * staging and output, not distance computations), so its counts stay exact.
+   * `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of `max_k` of them (see
+   * `select`) and the status `range_status::truncated`. IVF-Flat still scans every probed row (the
+   * cap saves staging and output, not distance computations), so its counts stay exact.
    */
   int64_t max_k = 0;
+  /**
+   * Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the
+   * default), or the `max_k` best, sorted from the best (every row is then sorted that way, also
+   * without a cap). With `best`, a call stages all of its pairs, so that it can rank them.
+   */
+  cuvs::neighbors::range_select select = cuvs::neighbors::range_select::any;
   /**
    * Optional output (empty, the default: none): the number of in-range pairs of every query
    * [n_queries], on the device, exact (also for truncated rows). The view must outlive the call;

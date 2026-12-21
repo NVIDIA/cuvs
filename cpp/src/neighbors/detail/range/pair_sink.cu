@@ -43,6 +43,14 @@
  * by their bits), so the output does not depend on the order of the pushes. Buckets bound the
  * sorting work per CTA, unlike a segmented sort of whole rows, whose largest rows (a few queries
  * with far more pairs than the others) leave all but a few CTAs idle.
+ *
+ * Best-first rows (`pair_sink::best`) take the same kernels with another key: a pair's rank (its
+ * distance bits in the order above, complemented for a similarity) before its index, as one
+ * 96-bit key split over the two fields the index sort orders by (see best_key). A row is split
+ * into buckets by its keys over all of the query's pairs, which go to a copy of the pairs at the
+ * row's staging offset instead of the output: buckets after the ones that hold the row's first
+ * min(count, max_k) pairs are dropped (neither copied nor sorted); the sorted buckets then give
+ * the row's first pairs in order, and 5. finalize_best_rows copies them to the output.
  */
 namespace cuvs::neighbors::detail::range {
 
@@ -129,6 +137,45 @@ __device__ __forceinline__ unsigned long long id_key(int64_t id)
   return static_cast<unsigned long long>(id) ^ (1ull << 63);
 }
 
+/** The rank of a distance in the best-first order: the smallest first (the largest with `sim`). */
+__device__ __forceinline__ uint32_t rank_order(float d, bool sim)
+{
+  const uint32_t o = float_order(d);
+  return sim ? ~o : o;
+}
+
+/**
+ * The upper 64 bits of a pair's best-first key, (rank, id_key) in 96 bits: the rank and the upper
+ * half of the id key. The lower half goes to the sort item's distance order (see best_item).
+ */
+__device__ __forceinline__ unsigned long long best_key(float d, int64_t id, bool sim)
+{
+  return (static_cast<unsigned long long>(rank_order(d, sim)) << 32) | (id_key(id) >> 32);
+}
+
+/**
+ * The pair as the (index, distance) of a sort item that the index sort (item_less) orders by its
+ * best-first key: the upper 64 bits as the "index", biased so that the signed order is the
+ * unsigned one, the lower 32 bits as the "distance" (stored as the float of that order).
+ */
+__device__ __forceinline__ void best_item(float d, int64_t id, bool sim, int64_t& hi, float& lo)
+{
+  hi = static_cast<int64_t>(best_key(d, id, sim) ^ (1ull << 63));
+  lo = float_of_order(static_cast<uint32_t>(id_key(id)));
+}
+
+/** The pair of a best_item (inverse of best_item). */
+__device__ __forceinline__ void best_pair(int64_t hi, float lo, bool sim, int64_t& id, float& d)
+{
+  const unsigned long long k = static_cast<unsigned long long>(hi) ^ (1ull << 63);
+  const auto rank            = static_cast<uint32_t>(k >> 32);
+  id                         = static_cast<int64_t>(((k << 32) | float_order(lo)) ^ (1ull << 63));
+  d                          = float_of_order(sim ? ~rank : rank);
+}
+
+/** The cursor of a dropped bucket (best-first rows): no slot is reserved past it. */
+constexpr unsigned long long kDroppedBucket = 1ull << 62;
+
 /** Per-call temporaries of the finalization (one workspace allocation). */
 struct finalize_ws {
   // zero-initialized (one memset)
@@ -139,7 +186,7 @@ struct finalize_ws {
   // written by the row scan
   int64_t* row_bucket0;  ///< [n] first bucket of the row
   int32_t* row_shift;    ///< [n] bucket = (id_key - smallest) >> shift; -1: not written; -2: fill
-  int64_t* row_stage;    ///< [n] offset of the row among the written pairs (sink scratch)
+  int64_t* row_stage;    ///< [n] offset of the row among the written pairs (sink scratch, the copy)
   unsigned long long* bucket_count;   ///< [bucket capacity] pairs per bucket
   unsigned long long* bucket_cursor;  ///< [bucket capacity] next output slot of the bucket
   uint32_t* bucket_row;               ///< [bucket capacity] row of the bucket
@@ -158,12 +205,22 @@ __device__ __forceinline__ bool last_cta(unsigned int* ticket)
   return s_last;
 }
 
-/** The bucket of a pair of a written row (row_shift >= 0). */
-__device__ __forceinline__ int64_t bucket_of(const finalize_ws& ws, uint32_t q, int64_t id)
+/** The bucket of a pair of a written row (row_shift >= 0), by its key (id_key or best_key). */
+__device__ __forceinline__ int64_t bucket_of(const finalize_ws& ws,
+                                             uint32_t q,
+                                             unsigned long long key)
 {
   const unsigned long long lo = ~__ldg(ws.id_nmax + q);
-  return __ldg(ws.row_bucket0 + q) +
-         static_cast<int64_t>((id_key(id) - lo) >> __ldg(ws.row_shift + q));
+  return __ldg(ws.row_bucket0 + q) + static_cast<int64_t>((key - lo) >> __ldg(ws.row_shift + q));
+}
+
+/** The key that splits the rows into buckets: the index, or the best-first key. */
+__device__ __forceinline__ unsigned long long bucket_key(const pair_sink_view& sink,
+                                                         uint64_t i,
+                                                         bool best,
+                                                         bool sim)
+{
+  return best ? best_key(sink.distances[i], sink.indices[i], sim) : id_key(sink.indices[i]);
 }
 
 struct int64_pair {
@@ -193,13 +250,15 @@ struct seg_sum {
 namespace kernels {
 
 /**
- * Pass 1 over the kept pairs (per row: the pairs kept, when the sink overflowed, and the index
- * range), then, in the last CTA, the scan of the rows. A row holds min(count, max_k) pairs (all of
- * them without a cap). It is written iff index code did not flag it, and it is empty or it ends
- * within the capacity and the sink kept all of its pairs. Its status is `incomplete` if index code
- * flagged it (its count is then a lower bound; it is not written; see lower_bound_totals for the
- * exception), else `overflow` if it was not written (its count is exact), else `truncated` if the
- * query has more pairs than its row (or may have, with lower-bound counts), else `complete`.
+ * Pass 1 over the kept pairs (per row: the pairs kept, when the sink overflowed, and the range of
+ * the bucket keys), then, in the last CTA, the scan of the rows. A row holds min(count, max_k)
+ * pairs (all of them without a cap). It is written iff index code did not flag it, and it is
+ * empty or it ends within the capacity and the sink kept its pairs (with `best`, all of the
+ * query's pairs, which it ranks: their buckets and offsets are those of the copy). Its status is
+ * `incomplete` if index code flagged it (its count is then a lower bound; it is not written; see
+ * lower_bound_totals for the exception), else `overflow` if it was not written (its count is
+ * exact), else `truncated` if the query has more pairs than its row (or may have, with
+ * lower-bound counts), else `complete`.
  */
 RAFT_KERNEL __launch_bounds__(kRowThreads)
   finalize_rows(pair_sink_view sink,
@@ -207,6 +266,9 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
                 int64_t n_queries,
                 int64_t capacity,
                 int64_t bucket_capacity,
+                unsigned long long max_k,
+                bool best,
+                bool sim,
                 int64_t* __restrict__ row_offsets,
                 int64_t* __restrict__ n_neighbors,
                 cuvs::neighbors::range_status* __restrict__ status,
@@ -222,7 +284,7 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     const uint64_t i             = base + lane;
     const bool valid             = i < n_kept;
     const uint32_t q             = valid ? sink.queries[i] : 0xffffffffu;
-    const unsigned long long key = valid ? id_key(sink.indices[i]) : 0ull;
+    const unsigned long long key = valid ? bucket_key(sink, i, best, sim) : 0ull;
     // the pairs of a row come in runs of consecutive slots (scan kernels push whole warps of
     // one query): reduce every run of equal rows in the warp, one set of atomics per run
     const uint32_t prev   = __shfl_up_sync(0xffffffffu, q, 1);
@@ -269,10 +331,10 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
   for (int64_t c0 = 0; c0 < n_queries; c0 += kRowThreads) {
     const int64_t q = c0 + threadIdx.x;
     const bool in   = q < n_queries;
-    // the row holds the query's pairs, at most max_k
+    // the row holds the query's pairs, at most max_k (with `best`, ranked from all of them)
     const unsigned long long found = in ? sink.query_counts[q] : 0ull;
-    const int64_t cnt =
-      static_cast<int64_t>(sink.max_k > 0 && found > sink.max_k ? sink.max_k : found);
+    const int64_t cnt  = static_cast<int64_t>(max_k > 0 && found > max_k ? max_k : found);
+    const int64_t need = best ? static_cast<int64_t>(found) : cnt;  // pairs the sink must keep
     int64_t incl;
     scan1_t(tmp.s1).InclusiveSum(cnt, incl);
     const int64_t end = s_start + s_rows + incl;
@@ -280,18 +342,17 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     int64_pair own{0, 0};  // buckets, written pairs
     if (in) {
       row_offsets[q + 1]    = end;
-      const uint64_t kept_q = overflowed ? __ldcg(ws.kept + q) : static_cast<uint64_t>(cnt);
+      const uint64_t kept_q = overflowed ? __ldcg(ws.kept + q) : static_cast<uint64_t>(need);
       // an incomplete row (lost candidates) is never written: a written row is complete. Under
       // a cap with lower-bound counts, a query that has max_k pairs needs no more candidates.
-      const bool full    = sink.max_k > 0 && found >= sink.max_k;
+      const bool full    = max_k > 0 && found >= max_k;
       const bool flagged = sink.incomplete[q] != 0;
       const bool lost    = flagged && !(sink.lower_bound_totals && full);
       const bool write =
-        !lost && (cnt == 0 || (end <= capacity && kept_q >= static_cast<uint64_t>(cnt)));
+        !lost && (cnt == 0 || (end <= capacity && kept_q >= static_cast<uint64_t>(need)));
       // truncated: the query has more pairs than its row, or may have (a lower-bound count)
       const bool truncated =
-        full &&
-        (found > sink.max_k || (sink.lower_bound_totals && (flagged || sink.stopped[q] != 0)));
+        full && (found > max_k || (sink.lower_bound_totals && (flagged || sink.stopped[q] != 0)));
       if (status != nullptr) {
         status[q] = lost        ? cuvs::neighbors::range_status::incomplete
                     : !write    ? cuvs::neighbors::range_status::overflow
@@ -300,7 +361,7 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
       }
       if (totals != nullptr) { totals[q] = static_cast<int64_t>(found); }
       if (write && cnt > 0) {
-        const int64_t want = raft::div_rounding_up_safe<int64_t>(cnt, kBucketTarget);
+        const int64_t want = raft::div_rounding_up_safe<int64_t>(need, kBucketTarget);
         int lg             = 0;
         while (lg < kMaxBucketsPerRowLog2 && (int64_t(1) << lg) < want) {
           lg++;
@@ -308,7 +369,7 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
         const unsigned long long range = __ldcg(ws.id_max + q) - ~__ldcg(ws.id_nmax + q);
         const int bits = range == 0 ? 0 : 64 - __clzll(static_cast<long long>(range));
         shift          = bits > lg ? bits - lg : 0;
-        own            = {int64_t(1) << lg, cnt};
+        own            = {int64_t(1) << lg, need};
       } else if (!write && end <= capacity) {
         shift = -2;  // within the capacity, but some of its pairs were lost: filled with -1
       }
@@ -356,9 +417,11 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
 /**
  * Pass 2 over the kept pairs: the pairs of every (written row, bucket); then, in the last CTA, the
  * first output slot of every bucket (the row's first slot plus the pairs of its previous buckets).
+ * With `best`, the slots are those of the copy (from the row's staging offset), and a bucket that
+ * starts at or past the row's length is dropped (no pair, no slot).
  */
-RAFT_KERNEL __launch_bounds__(kRowThreads)
-  finalize_buckets(pair_sink_view sink, finalize_ws ws, const int64_t* __restrict__ row_offsets)
+RAFT_KERNEL __launch_bounds__(kRowThreads) finalize_buckets(
+  pair_sink_view sink, finalize_ws ws, const int64_t* __restrict__ row_offsets, bool best, bool sim)
 {
   const uint64_t total  = *sink.total;
   const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
@@ -370,7 +433,7 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     int64_t k        = -1;
     if (i < n_kept) {
       const uint32_t q = sink.queries[i];
-      if (__ldg(ws.row_shift + q) >= 0) { k = bucket_of(ws, q, sink.indices[i]); }
+      if (__ldg(ws.row_shift + q) >= 0) { k = bucket_of(ws, q, bucket_key(sink, i, best, sim)); }
     }
     const uint32_t peers = __match_any_sync(0xffffffffu, static_cast<unsigned long long>(k));
     if (k >= 0 && lane == __ffs(peers) - 1) {
@@ -399,7 +462,14 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
     const seg_value carry = s_carry;
     if (k < nb) {
       const int64_t before = (incl.head ? incl.v : carry.v + incl.v) - own.v;
-      ws.bucket_cursor[k]  = static_cast<unsigned long long>(row_offsets[row] + before);
+      if (!best) {
+        ws.bucket_cursor[k] = static_cast<unsigned long long>(row_offsets[row] + before);
+      } else if (before < row_offsets[row + 1] - row_offsets[row]) {
+        ws.bucket_cursor[k] = static_cast<unsigned long long>(ws.row_stage[row] + before);
+      } else {
+        ws.bucket_cursor[k] = kDroppedBucket;
+        ws.bucket_count[k]  = 0;
+      }
     }
     __syncthreads();
     if (threadIdx.x == 0) { s_carry = seg_sum{}(carry, chunk); }
@@ -407,11 +477,17 @@ RAFT_KERNEL __launch_bounds__(kRowThreads)
   }
 }
 
-/** Pass 3 over the kept pairs: every pair of a written row to the next slot of its bucket. */
+/**
+ * Pass 3 over the kept pairs: every pair of a written row to the next slot of its bucket, in the
+ * output; with `best`, as its best_item, in the copy (`indices`, `distances`), unless its bucket
+ * was dropped.
+ */
 RAFT_KERNEL finalize_scatter(pair_sink_view sink,
                              finalize_ws ws,
                              int64_t* __restrict__ indices,
-                             float* __restrict__ distances)
+                             float* __restrict__ distances,
+                             bool best,
+                             bool sim)
 {
   const uint64_t total  = *sink.total;
   const uint64_t n_kept = total < sink.capacity ? total : sink.capacity;
@@ -426,7 +502,7 @@ RAFT_KERNEL finalize_scatter(pair_sink_view sink,
       const uint32_t q = sink.queries[i];
       if (__ldg(ws.row_shift + q) >= 0) {
         id = sink.indices[i];
-        k  = bucket_of(ws, q, id);
+        k  = bucket_of(ws, q, bucket_key(sink, i, best, sim));
       }
     }
     const uint32_t peers     = __match_any_sync(0xffffffffu, static_cast<unsigned long long>(k));
@@ -436,10 +512,14 @@ RAFT_KERNEL finalize_scatter(pair_sink_view sink,
       slot0 = atomicAdd(ws.bucket_cursor + k, static_cast<unsigned long long>(__popc(peers)));
     }
     slot0 = __shfl_sync(0xffffffffu, slot0, leader);
-    if (k >= 0) {
+    if (k >= 0 && !(best && slot0 >= kDroppedBucket)) {
       const auto slot = static_cast<int64_t>(slot0) + __popc(peers & ((1u << lane) - 1u));
-      indices[slot]   = id;
-      if (distances != nullptr) { distances[slot] = sink.distances[i]; }
+      if (best) {
+        best_item(sink.distances[i], id, sim, indices[slot], distances[slot]);
+      } else {
+        indices[slot] = id;
+        if (distances != nullptr) { distances[slot] = sink.distances[i]; }
+      }
     }
   }
 }
@@ -603,6 +683,36 @@ RAFT_KERNEL __launch_bounds__(kSortThreads) finalize_sort(finalize_ws ws,
   }
 }
 
+/**
+ * With `best`, after finalize_sort over the copy (whose rows start at their staging offsets): the
+ * first pairs of every written row of the copy, in order, to the output; the rows within the
+ * capacity that could not be written are filled (index -1, NaN distance), as finalize_sort does
+ * for the other rows.
+ */
+RAFT_KERNEL finalize_best_rows(finalize_ws ws,
+                               const int64_t* __restrict__ row_offsets,
+                               int64_t n_queries,
+                               const int64_t* __restrict__ ranked_hi,
+                               const float* __restrict__ ranked_lo,
+                               bool sim,
+                               int64_t* __restrict__ indices,
+                               float* __restrict__ distances)
+{
+  for (int64_t q = blockIdx.x; q < n_queries; q += gridDim.x) {
+    const int32_t shift = ws.row_shift[q];
+    if (shift == -1) { continue; }
+    const int64_t first = row_offsets[q], n = row_offsets[q + 1] - first;
+    const int64_t stage = ws.row_stage[q];
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+      int64_t id = -1;
+      float d    = std::numeric_limits<float>::quiet_NaN();
+      if (shift >= 0) { best_pair(ranked_hi[stage + i], ranked_lo[stage + i], sim, id, d); }
+      indices[first + i] = id;
+      if (distances != nullptr) { distances[first + i] = d; }
+    }
+  }
+}
+
 }  // namespace kernels
 
 void finalize_range_output(
@@ -625,8 +735,11 @@ void finalize_range_output(
                "The search did not record distances");
   RAFT_EXPECTS(!status.has_value() || status->extent(0) == n_queries,
                "status must have one element per query");
-  auto stream = raft::resource::get_cuda_stream(res);
-  auto view   = sink.view();
+  RAFT_EXPECTS(!sink.best || sink.with_distances,
+               "A search that keeps the best pairs must record distances");
+  auto stream     = raft::resource::get_cuda_stream(res);
+  auto view       = sink.view();
+  const bool best = sink.best, sim = sink.similarity;
 
   // one workspace allocation for every temporary
   const auto sink_cap = static_cast<int64_t>(sink.capacity);
@@ -638,8 +751,14 @@ void finalize_range_output(
   const size_t row_bytes  = align(n * sizeof(int64_t)) * 2 + align(n * sizeof(int32_t));
   const size_t bkt_bytes  = align(bucket_capacity * sizeof(unsigned long long)) * 2 +
                            align(bucket_capacity * sizeof(uint32_t)) + align(sizeof(int64_t));
-  rmm::device_uvector<char> buf(
-    zero_bytes + row_bytes + bkt_bytes, stream, raft::resource::get_workspace_resource_ref(res));
+  // with `best`: the copy of the pairs that finalize_sort ranks (see best_item)
+  const size_t copy_bytes =
+    best ? align(sink_cap * sizeof(int64_t)) + align(sink_cap * sizeof(float)) : 0;
+  rmm::device_uvector<char> buf(zero_bytes + row_bytes + bkt_bytes + copy_bytes,
+                                stream,
+                                raft::resource::get_workspace_resource_ref(res));
+  int64_t* ranked_hi = nullptr;
+  float* ranked_lo   = nullptr;
   finalize_ws ws;
   {
     char* p    = buf.data();
@@ -661,6 +780,12 @@ void finalize_range_output(
     ws.bucket_row = reinterpret_cast<uint32_t*>(p);
     p += align(bucket_capacity * sizeof(uint32_t));
     ws.n_buckets = reinterpret_cast<int64_t*>(p);
+    p += align(sizeof(int64_t));
+    if (best) {
+      ranked_hi = reinterpret_cast<int64_t*>(p);
+      p += align(sink_cap * sizeof(int64_t));
+      ranked_lo = reinterpret_cast<float*>(p);
+    }
   }
   RAFT_CUDA_TRY(cudaMemsetAsync(buf.data(), 0, zero_bytes, stream.get()));
 
@@ -676,6 +801,9 @@ void finalize_range_output(
     n_queries,
     capacity,
     bucket_capacity,
+    static_cast<unsigned long long>(sink.max_k),
+    best,
+    sim,
     row_offsets.data_handle(),
     n_neighbors.data_handle(),
     status.has_value() ? status->data_handle() : nullptr,
@@ -686,15 +814,29 @@ void finalize_range_output(
   if (sink_cap > 0) {
     // 2. bucket slots, 3. scatter to the buckets
     kernels::finalize_buckets<<<grid(sink_cap, 4 * kRowThreads, 2), kRowThreads, 0, stream.get()>>>(
-      view, ws, row_offsets.data_handle());
+      view, ws, row_offsets.data_handle(), best, sim);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     kernels::finalize_scatter<<<grid(sink_cap, 1024, 8), 256, 0, stream.get()>>>(
-      view, ws, indices.data_handle(), out_d);
+      view, ws, best ? ranked_hi : indices.data_handle(), best ? ranked_lo : out_d, best, sim);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
   // 4. sort the buckets, fill the rows that lost pairs
   const int sort_grid = grid(std::max(bucket_capacity, n_queries), kSortThreads / 32, 8);
-  if (out_d != nullptr) {
+  if (best) {
+    // the copy's buckets (its rows start at their staging offsets); 5. its rows to the output
+    kernels::finalize_sort<true><<<sort_grid, kSortThreads, 0, stream.get()>>>(
+      ws, ws.row_stage, 0, ranked_hi, ranked_lo, view.indices, view.distances);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    kernels::finalize_best_rows<<<grid(n_queries, 1, 8), 256, 0, stream.get()>>>(
+      ws,
+      row_offsets.data_handle(),
+      n_queries,
+      ranked_hi,
+      ranked_lo,
+      sim,
+      indices.data_handle(),
+      out_d);
+  } else if (out_d != nullptr) {
     kernels::finalize_sort<true>
       <<<sort_grid, kSortThreads, 0, stream.get()>>>(ws,
                                                      row_offsets.data_handle(),

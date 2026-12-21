@@ -19,7 +19,9 @@
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/integer_utils.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/error.hpp>
 
 #include <cuda/memory_resource>
 
@@ -37,7 +39,8 @@
  * (`staged`). The CSR row offsets come from `total`, so they are always exact; a row is written
  * only if it fits below the capacity and `staged == total`. With a per-query cap (`max_k`), a
  * query's pairs past the first max_k are counted but not staged, and its row holds min(total,
- * max_k) pairs.
+ * max_k) pairs. To keep the best max_k pairs instead (`best`), every pair is staged, and the
+ * finalization ranks them.
  *
  * The sink holds at most `staging_capacity()` pairs per call: a workspace budget, independent of
  * the absolute output capacity (slots before the caller's first slot n_in cost nothing). Rows
@@ -196,10 +199,18 @@ struct pair_sink {
   device_array<unsigned long long> counters;
   device_array<unsigned long long> incomplete;  ///< [n_queries] (see pair_sink_view)
   device_array<unsigned int> stopped;           ///< [n_queries] (see pair_sink_view)
-  /** Pairs staged per query at most (0: no cap; see pair_sink_view::max_k). */
+  /** Pairs per row at most (0: no cap; see pair_sink_view::max_k). */
   uint64_t max_k = 0;
-  /** See pair_sink_view::lower_bound_totals. */
+  /** See pair_sink_view::lower_bound_totals (not with `best`). */
   bool lower_bound_totals = false;
+  /**
+   * Rows hold the best max_k pairs of their queries (`range_select::best`), sorted from the best,
+   * ties by index: every pair is staged (the view has no cap) and the finalization ranks them. A
+   * sink for it must be built with distances.
+   */
+  bool best = false;
+  /** With `best`: larger distances are better (a similarity, `InnerProduct`). */
+  bool similarity = false;
 
   pair_sink(raft::resources const& res,
             int64_t n_queries,
@@ -235,8 +246,8 @@ struct pair_sink {
     v.query_counts       = counters.data() + 1;
     v.incomplete         = incomplete.data();
     v.stopped            = stopped.data();
-    v.max_k              = max_k;
-    v.lower_bound_totals = lower_bound_totals;
+    v.max_k              = best ? 0 : max_k;
+    v.lower_bound_totals = !best && lower_bound_totals;
     return v;
   }
 
@@ -286,6 +297,23 @@ inline auto staging_capacity(raft::resources const& res, int64_t capacity) -> ui
   return std::min<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(capacity, 0)), budget);
 }
 
+/**
+ * Workspace bytes per sink slot of a call with `best`: those of kStagingBytesPerPair, and the
+ * finalization's copy of the pairs, which it ranks (12 B).
+ */
+constexpr uint64_t kBestStagingBytesPerPair = kStagingBytesPerPair + 12;
+
+/**
+ * Pairs a range search with `best` stages in one call: every pair it finds, whatever its capacity
+ * (only a call without any slot, `capacity <= 0`, stages none), at most what fits in half of the
+ * free workspace at kBestStagingBytesPerPair per pair.
+ */
+inline auto best_staging_capacity(raft::resources const& res, int64_t capacity) -> uint64_t
+{
+  if (capacity <= 0) { return 0; }
+  return raft::resource::get_workspace_free_bytes(res) / 2 / kBestStagingBytesPerPair;
+}
+
 /** staging_capacity, and at most `max_k` pairs per query when `max_k > 0` (see max_k). */
 inline auto staging_capacity(raft::resources const& res,
                              int64_t capacity,
@@ -296,6 +324,41 @@ inline auto staging_capacity(raft::resources const& res,
   if (max_k <= 0 || n_queries <= 0) { return c; }
   const auto nq = static_cast<uint64_t>(n_queries), k = static_cast<uint64_t>(max_k);
   return k > c / nq ? c : std::min<uint64_t>(c, nq * k);
+}
+
+/**
+ * A pair sink of `capacity` slots, or of the largest halving of it that `mr` can allocate, down to
+ * `min_capacity` slots (below it the allocation error is rethrown); with `best`, together with the
+ * finalization's ranking scratch (kBestStagingBytesPerPair per slot in all, which a best-k call
+ * would otherwise fail to allocate after its search). The staging budgets above come from the
+ * workspace's free bytes, which can exceed what the device holds (a large index, another process,
+ * a workspace limit above the memory behind it). A smaller sink stays correct: the queries whose
+ * pairs it cannot hold are `overflow`, and the owning form searches them again (with `best` under
+ * a cap, with the bound of their kept pairs).
+ */
+inline auto make_pair_sink(raft::resources const& res,
+                           int64_t n_queries,
+                           uint64_t capacity,
+                           bool with_distances,
+                           bool best,
+                           cuda::mr::device_resource_ref mr,
+                           uint64_t min_capacity) -> pair_sink
+{
+  constexpr uint64_t kSinkBytesPerPair = sizeof(uint32_t) + sizeof(int64_t) + sizeof(float);
+  const uint64_t scratch_per_pair      = best ? kBestStagingBytesPerPair - kSinkBytesPerPair : 0;
+  while (true) {
+    try {
+      pair_sink sink(res, n_queries, capacity, with_distances, mr);
+      if (scratch_per_pair > 0) {  // released here, allocated by the finalization
+        rmm::device_buffer scratch(
+          scratch_per_pair * capacity, raft::resource::get_cuda_stream(res), mr);
+      }
+      return sink;
+    } catch (const rmm::out_of_memory&) {
+      if (capacity / 2 < min_capacity) { throw; }
+      capacity /= 2;
+    }
+  }
 }
 
 /**
@@ -318,6 +381,10 @@ inline auto staging_capacity(raft::resources const& res,
  * - With a cap (`sink.max_k > 0`), a row holds min(count, max_k) pairs: `row_offsets` and
  *   `n_neighbors` count those. With `sink.lower_bound_totals`, a query with at least max_k pairs
  *   is never `incomplete` (its lost candidates do not matter), and its count is a lower bound.
+ * - With `sink.best`, a row holds the min(count, max_k) best pairs of the query (every pair
+ *   without a cap), sorted from the best: by increasing distance (decreasing with
+ *   `sink.similarity`), ties by increasing index (copies of one pair in either order). It is
+ *   written only if the sink kept all of the query's pairs.
  * - `total_neighbors` (optional, [n_queries]): every query's count (exact, or a lower bound for
  *   `incomplete` queries and, with `lower_bound_totals`, for queries with at least max_k pairs).
  *

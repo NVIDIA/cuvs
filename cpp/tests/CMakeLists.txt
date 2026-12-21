@@ -201,6 +201,7 @@ ConfigureTest(
        neighbors/ann_ivf_flat_range/test_special.cu
        neighbors/ann_ivf_flat_range/test_range_calibration.cu
        neighbors/ann_ivf_flat_range/test_properties.cu
+       neighbors/ann_ivf_flat_range/test_best_properties.cu
   GPUS 1
   PERCENT 100
 )
@@ -246,6 +247,7 @@ ConfigureTest(
   PATH neighbors/ann_ivf_rabitq_bitplane/test_range.cu
        neighbors/ann_ivf_rabitq_bitplane/test_row_file.cu
        neighbors/ann_ivf_rabitq_bitplane/test_range_properties.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_best_properties.cu
   GPUS 1
   PERCENT 100
 )

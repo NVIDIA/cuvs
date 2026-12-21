@@ -159,7 +159,10 @@ struct range_round {
  *
  * With a cap (`max_k > 0`, which the search applies), a row needs at most `max_k` slots: the
  * queries are searched in calls of at most `max_k` slots each that fit one call's staging, so no
- * query is searched again for lack of space (only `incomplete` ones are).
+ * query is searched again for lack of space (only `incomplete` ones are). With `best` (the search
+ * keeps the best pairs, see pair_sink::best), a call stages all of its queries' pairs, not only
+ * the rows' (see best_staging_capacity): a query whose pairs did not fit is searched again in a
+ * call whose queries' pairs fit, with output slots for its row only.
  *
  * @param[in] res raft resources
  * @param[in] n_queries number of queries
@@ -172,6 +175,7 @@ struct range_round {
  *             query, from the call that completed it
  * @param[out] query_status optional (null: none), [n_queries] on the device: the status of every
  *             query in the call that completed it (`complete` or `truncated`)
+ * @param[in] best whether the search keeps the best pairs (it stages all of them)
  */
 template <typename SearchFn>
 void range_search_owning(raft::resources const& res,
@@ -181,7 +185,8 @@ void range_search_owning(raft::resources const& res,
                          raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& out,
                          int64_t max_k                               = 0,
                          int64_t* total_neighbors                    = nullptr,
-                         cuvs::neighbors::range_status* query_status = nullptr)
+                         cuvs::neighbors::range_status* query_status = nullptr,
+                         bool best                                   = false)
 {
   RAFT_EXPECTS(out.structure_view().get_n_rows() == n_queries,
                "The output matrix must have one row per query");
@@ -193,14 +198,22 @@ void range_search_owning(raft::resources const& res,
   std::vector<cuvs::neighbors::range_status> final_status(n_queries,
                                                           cuvs::neighbors::range_status::complete);
   std::vector<range_round> rounds;
-  // pairs one call can stage: a call whose rows hold more pairs cannot write all of them
-  const auto budget = static_cast<int64_t>(std::min<uint64_t>(
-    staging_capacity(res, std::numeric_limits<int64_t>::max()), uint64_t(1) << 62));
+  // pairs one call can stage: a call whose rows hold more pairs (with `best`, whose queries find
+  // more) cannot write all of them
+  constexpr auto kAll = std::numeric_limits<int64_t>::max();
+  const auto budget   = static_cast<int64_t>(std::min<uint64_t>(
+    best ? best_staging_capacity(res, kAll) : staging_capacity(res, kAll), uint64_t(1) << 62));
+  // the output slots of a query with `pairs` pairs to stage
+  auto slots_of = [&](int64_t pairs) { return best && max_k > 0 ? std::min(pairs, max_k) : pairs; };
 
-  /** A query to search again: the output slots and the candidate capacity of its next call. */
+  /**
+   * A query to search again: the pairs its next call stages for it, its output slots and its
+   * candidate capacity.
+   */
   struct pending_query {
     int64_t query;
     int64_t pairs;
+    int64_t slots;
     int64_t band;
   };
   // one search call over `subset` (null: every query) with `capacity` slots and candidate
@@ -249,9 +262,11 @@ void range_search_owning(raft::resources const& res,
           totals[q]       = found[j];
           final_status[q] = status[j];
           break;
-        case cuvs::neighbors::range_status::overflow:
-          next.push_back({q, len, band});  // the count is exact
+        case cuvs::neighbors::range_status::overflow: {
+          const int64_t pairs = best ? found[j] : len;  // the count is exact
+          next.push_back({q, pairs, slots_of(pairs), band});
           break;
+        }
         default:
           RAFT_EXPECTS(need[j] > band,
                        "Range search: query %ld lost candidates, but the index reported a "
@@ -261,7 +276,11 @@ void range_search_owning(raft::resources const& res,
                        static_cast<long>(band));
           // the count is a lower bound: reserve twice as much (a row that still overflows is
           // searched once more with its exact count)
-          next.push_back({q, std::max(len, std::min(2 * len + 64, budget)), need[j]});
+          {
+            const int64_t c     = best ? found[j] : len;
+            const int64_t pairs = std::max(c, std::min(2 * c + 64, budget));
+            next.push_back({q, pairs, slots_of(pairs), need[j]});
+          }
           grew = true;
       }
     }
@@ -276,7 +295,7 @@ void range_search_owning(raft::resources const& res,
   } else {
     // a row needs at most max_k slots: calls of max_k slots per query, within one call's staging
     for (int64_t q = 0; q < n_queries; q++) {
-      pending.push_back({q, std::min(max_k, budget), 0});
+      pending.push_back({q, std::min(max_k, budget), std::min(max_k, budget), 0});
     }
   }
   int stalled = 0;
@@ -311,15 +330,16 @@ void range_search_owning(raft::resources const& res,
                      static_cast<long>(pending[i].pairs),
                      static_cast<long>(budget));
         size_t j      = i;
-        int64_t total = 0;
+        int64_t total = 0, slots = 0;
         std::vector<int64_t> subset;
         while (j < g_end && total + pending[j].pairs <= budget) {
           total += pending[j].pairs;
+          slots += pending[j].slots;
           subset.push_back(pending[j++].query);
         }
         run(subset.data(),
             static_cast<int64_t>(subset.size()),
-            std::max<int64_t>(total, 1),
+            std::max<int64_t>(slots, 1),
             band,
             next,
             grew);

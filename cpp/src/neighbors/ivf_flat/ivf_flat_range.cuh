@@ -844,6 +844,9 @@ void range_search(raft::resources const& res,
                  params.probe_list_spreads.extent(0) == idx.n_lists(),
                "probe_list_spreads must hold one spread per list of the index, or none");
   RAFT_EXPECTS(params.max_k >= 0, "max_k must not be negative");
+  RAFT_EXPECTS(params.select == cuvs::neighbors::range_select::any ||
+                 params.select == cuvs::neighbors::range_select::best,
+               "select must be range_select::any or range_select::best");
   RAFT_EXPECTS(
     params.total_neighbors.extent(0) == 0 || params.total_neighbors.extent(0) == queries.extent(0),
     "total_neighbors must hold one count per query, or be empty");
@@ -851,13 +854,22 @@ void range_search(raft::resources const& res,
                "query_status is an output of the owning form; the caller-owned form takes its "
                "statuses as an argument");
   auto mr = raft::resource::get_workspace_resource_ref(res);
-  // the sink holds a workspace budget of pairs, not the absolute capacity (see pair_sink.cuh)
-  rd::pair_sink sink(res,
-                     queries.extent(0),
-                     rd::staging_capacity(res, indices.extent(0), queries.extent(0), params.max_k),
-                     distances.has_value(),
-                     mr);
-  sink.max_k = static_cast<uint64_t>(params.max_k);
+  // the sink stages a workspace budget of pairs, not the absolute capacity (see pair_sink.cuh);
+  // `best` stages the distances too, so that it can rank the pairs
+  const bool best = params.select == cuvs::neighbors::range_select::best;
+  // with `best` under a cap, the owning form needs a staging above max_k (see range_search_owning)
+  auto sink = rd::make_pair_sink(
+    res,
+    queries.extent(0),
+    best ? rd::best_staging_capacity(res, indices.extent(0))
+         : rd::staging_capacity(res, indices.extent(0), queries.extent(0), params.max_k),
+    distances.has_value() || best,
+    best,
+    mr,
+    best ? static_cast<uint64_t>(params.max_k) + 1 : 1);
+  sink.max_k      = static_cast<uint64_t>(params.max_k);
+  sink.best       = best;
+  sink.similarity = rd::is_similarity(idx.metric());
   sink.reset(res);
   const float* spreads =
     params.probe_list_spreads.extent(0) > 0 ? params.probe_list_spreads.data_handle() : nullptr;
@@ -989,7 +1001,8 @@ void range_search(raft::resources const& res,
     result,
     params.max_k,
     params.total_neighbors.extent(0) > 0 ? params.total_neighbors.data_handle() : nullptr,
-    params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr);
+    params.query_status.extent(0) > 0 ? params.query_status.data_handle() : nullptr,
+    params.select == cuvs::neighbors::range_select::best);
 }
 
 }  // namespace cuvs::neighbors::ivf_flat::detail::range

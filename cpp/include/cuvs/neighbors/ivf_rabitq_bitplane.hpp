@@ -205,12 +205,12 @@ enum class scan_kernel : uint8_t {
  * over the rotation drawn at build time: for a given index, the pairs whose bounds fail are fixed
  * and may be correlated.
  *
- * With `exact = true`, every pair accepted by a code level is also compared with its row: every
- * returned pair is then in range by the exact rule (an fp32 pass with a rigorous rounding margin,
- * fp64 near the radius), and only the pairs a code level rejects remain subject to
- * `failure_probability`. The returned distances are fp32 values computed from the stored rows
- * (fp64 ones for the pairs within the fp32 margin of the radius). Without `exact`, the distances
- * of pairs accepted by a code level are the code estimates.
+ * With `exact = true` (or `select = range_select::best`), every pair accepted by a code level is
+ * also compared with its row: every returned pair is then in range by the exact rule (an fp32 pass
+ * with a rigorous rounding margin, fp64 near the radius), and only the pairs a code level rejects
+ * remain subject to `failure_probability`. The returned distances are fp32 values computed from
+ * the stored rows (fp64 ones for the pairs within the fp32 margin of the radius). Without `exact`,
+ * the distances of pairs accepted by a code level are the code estimates.
  */
 struct range_search_params : cuvs::neighbors::search_params {
   /**
@@ -266,18 +266,29 @@ struct range_search_params : cuvs::neighbors::search_params {
   uint32_t scan_group_size = 0;
   /**
    * At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in
-   * `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them
-   * and the status `range_status::truncated`.
+   * `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of `max_k` of them (see
+   * `select`) and the status `range_status::truncated`.
    */
   int64_t max_k = 0;
   /**
-   * With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is
-   * exact. When false (the default), a query that holds `max_k` decided pairs after a code level
-   * stops there: its undecided candidates take no refine-level reads, no exact level and no file
-   * rows, its row is still `max_k` in-range pairs, and its count is a lower bound (at least
-   * `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers
-   * lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided
-   * at its row, so only the output is saved.
+   * Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the
+   * default), or the `max_k` best, sorted from the best (every row is then sorted that way, also
+   * without a cap). The best are ranked by exact distances: with `best`, every pair a code level
+   * accepts is also compared with its row, as with `exact` (so the search reads the rows of every
+   * accepted pair, and its returned pairs are in range by the exact rule); a call stages all of
+   * its pairs, and every one is decided, so the counts are exact (`exact_totals` has no effect).
+   */
+  cuvs::neighbors::range_select select = cuvs::neighbors::range_select::any;
+  /**
+   * With `max_k > 0` and `range_select::any`: decide every candidate of a query, so that its count
+   * (`total_neighbors`) is exact. When false (the default), a query that holds `max_k` decided
+   * pairs after a code level stops there: its undecided candidates take no refine-level reads, no
+   * exact level and no file rows, its row is still `max_k` in-range pairs, and its count is a
+   * lower bound (at least `max_k`), reported `truncated`; it is not `incomplete` either, whatever
+   * its candidate buffers lost (a caller-owned row of such a query that does not fit the capacity,
+   * e.g. every row of a count-only call, is `overflow` with the same lower-bound count; its row
+   * size, `max_k`, is exact). Exact counts cost the reads the cap saves. In exact mode every
+   * accepted pair is decided at its row, so only the output is saved.
    */
   bool exact_totals = false;
   /**

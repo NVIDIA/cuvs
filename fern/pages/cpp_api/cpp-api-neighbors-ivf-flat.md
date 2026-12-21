@@ -1320,6 +1320,7 @@ struct range_search_params : cuvs::neighbors::search_params {
   int64_t capacity_hint;
   raft::device_vector_view<const float, int64_t> probe_list_spreads;
   int64_t max_k;
+  cuvs::neighbors::range_select select;
   raft::device_vector_view<int64_t, int64_t> total_neighbors;
   raft::device_vector_view<cuvs::neighbors::range_status, int64_t> query_status;
 };
@@ -1331,7 +1332,8 @@ struct range_search_params : cuvs::neighbors::search_params {
 | --- | --- | --- |
 | `capacity_hint` | `int64_t` | Owning overloads only: pairs reserved for the first pass (0: 65536 per query, at least 2^16, at most what one call can stage). It does not change the result: queries whose rows do not fit are searched again with exactly the space they need. |
 | `probe_list_spreads` | `raft::device_vector_view<const float, int64_t>` | The per-list spreads of a cap-rule calibration (`range_calibration::list_spreads`, one per list of the index), on the device: the probe margins are then cap-rule margins (see "Probe margins" in `cuvs/neighbors/range_search.hpp`). Empty (the default): gap-rule margins. A calibration whose `rule` is `range_probe_rule::cap` must be searched with its spreads. |
-| `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them and the status `range_status::truncated`. IVF-Flat still scans every probed row (the cap saves staging and output, not distance computations), so its counts stay exact. |
+| `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of `max_k` of them (see `select`) and the status `range_status::truncated`. IVF-Flat still scans every probed row (the cap saves staging and output, not distance computations), so its counts stay exact. |
+| `select` | [`cuvs::neighbors::range_select`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-select) | Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the<br />default), or the `max_k` best, sorted from the best (every row is then sorted that way, also without a cap). With `best`, a call stages all of its pairs, so that it can rank them. |
 | `total_neighbors` | `raft::device_vector_view<int64_t, int64_t>` | Optional output (empty, the default: none): the number of in-range pairs of every query [n_queries], on the device, exact (also for truncated rows). The view must outlive the call; both the caller-owned and the owning forms fill it. |
 | `query_status` | [`raft::device_vector_view<cuvs::neighbors::range_status, int64_t>`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-status) | Optional output of the owning form (empty, the default: none): the status of every query [n_queries], on the device: `complete`, or `truncated` under a cap (see "Owning output" in `cuvs/neighbors/range_search.hpp`). The view must outlive the call. The caller-owned form takes its statuses as an argument, and rejects this field. |
 

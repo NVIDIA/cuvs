@@ -1606,6 +1606,22 @@ TEST(IvfRabitqRangeOwning, HeavyTailedAnswers)
         }
       }
     }
+    // the best pairs (exact distances): the answer ranked, every pair of the heavy rows staged
+    if (exact) {
+      for (int64_t k : {int64_t{1}, int64_t{1000}}) {
+        auto p            = sp;
+        p.select          = cuvs::neighbors::range_select::best;
+        p.max_k           = k;
+        auto tot          = raft::make_device_vector<int64_t, int64_t>(res, nq);
+        p.total_neighbors = tot.view();
+        rt::expect_identical(owning_search(res, p, index, qv, rv),
+                             rt::best_rows(want, k, DistanceType::L2Expanded));
+        auto ht = test::to_host(res, tot.view());
+        for (int64_t q = 0; q < nq; q++) {
+          EXPECT_EQ(ht[q], row(q)) << q;
+        }
+      }
+    }
   }
 }
 
@@ -1878,6 +1894,137 @@ TEST_F(IvfRabitqRangeContractTest, MaxK)
   }
 }
 
+/**
+ * The best pairs (range_select::best): ranked by exact distances, as the uncapped exact-mode search
+ * ranked on the host (bit for bit), and against the brute-force top-k of the answer filtered at the
+ * radius; exact counts and no early stop, whatever exact_totals; k = 1, 17, more than any answer,
+ * and no cap; both forms; batch invariance (max_batch = 7); determinism; and on an inner-product
+ * index of rows that appear twice, ties broken by index, also at the cut.
+ */
+TEST_F(IvfRabitqRangeContractTest, SelectBest)
+{
+  const auto qv = raft::make_const_mdspan(d_queries_.view());
+  const auto rv = raft::make_const_mdspan(d_radii_.view());
+  range_search_params ex;
+  ex.exact        = true;
+  const auto full = owning_search(res_, ex, *index_, qv, rv);
+  std::vector<int64_t> counts(nq_);
+  int64_t smallest = n_;
+  for (int64_t q = 0; q < nq_; q++) {
+    counts[q] = full.offsets[q + 1] - full.offsets[q];
+    smallest  = std::min(smallest, counts[q]);
+  }
+  ASSERT_GT(smallest, 17);
+  auto totals = raft::make_device_vector<int64_t, int64_t>(res_, nq_);
+  for (bool exact_totals : {false, true}) {
+    for (int64_t k : {int64_t{1}, int64_t{17}, int64_t{1000}, int64_t{0}}) {
+      SCOPED_TRACE(::testing::Message() << "max_k " << k << " exact_totals " << exact_totals);
+      range_search_params p;
+      p.select          = cuvs::neighbors::range_select::best;
+      p.max_k           = k;
+      p.exact_totals    = exact_totals;
+      p.total_neighbors = totals.view();
+      const auto want   = rt::best_rows(full, k, DistanceType::L2Expanded);
+      const auto got    = owning_search(res_, p, *index_, qv, rv);
+      rt::expect_identical(got, want);
+      EXPECT_EQ(test::to_host(res_, totals.view()), counts);
+      const auto missing =
+        rt::check_best(got, counts, k, dist_, bounds_, n_, DistanceType::L2Expanded, radii_);
+      if (k > 0 && k < smallest) {
+        EXPECT_EQ(missing, 0);  // far from the radius: no code level rejects such a pair
+      } else {
+        EXPECT_LE(missing, std::max<int64_t>(1, full.offsets[nq_] / 1000));
+      }
+      rt::expect_identical(owning_search(res_, p, *index_, qv, rv), got);
+      auto pb            = p;
+      pb.max_batch       = 7;
+      pb.total_neighbors = {};
+      rt::expect_identical(owning_search(res_, pb, *index_, qv, rv), got);
+      if (k == 0) { continue; }
+      // the caller-owned form: n_queries * max_k slots
+      const int64_t cap = nq_ * k;
+      auto offs         = raft::make_device_vector<int64_t, int64_t>(res_, nq_ + 1);
+      auto inds         = raft::make_device_vector<int64_t, int64_t>(res_, cap);
+      auto dsts         = raft::make_device_vector<float, int64_t>(res_, cap);
+      auto nn           = raft::make_device_scalar<int64_t>(res_, 0);
+      auto status       = raft::make_device_vector<range_status, int64_t>(res_, nq_);
+      range_search(res_,
+                   p,
+                   *index_,
+                   qv,
+                   rv,
+                   std::nullopt,
+                   offs.view(),
+                   inds.view(),
+                   std::make_optional(dsts.view()),
+                   nn.view(),
+                   std::make_optional(status.view()));
+      auto hs = test::to_host(res_, status.view());
+      for (int64_t q = 0; q < nq_; q++) {
+        EXPECT_EQ(hs[q], counts[q] > k ? range_status::truncated : range_status::complete) << q;
+      }
+      rt::expect_identical(
+        rt::to_host_csr(res_, offs.data_handle(), nq_, inds.data_handle(), dsts.data_handle()),
+        want);
+    }
+  }
+
+  // inner product over rows that appear twice (row n / 2 + r is row r): every pair ties with the
+  // other copy's, so a cut at an odd k falls among ties
+  const int64_t half = n_ / 2;
+  std::vector<float> twice(data_.begin(), data_.begin() + half * dim_);
+  twice.insert(twice.end(), data_.begin(), data_.begin() + half * dim_);
+  auto d_twice = test::to_device(res_, twice, n_, dim_);
+  std::vector<double> ip_bounds;
+  const auto ip_dist  = rt::brute_force_distances<float>(res_,
+                                                        d_twice.data_handle(),
+                                                        n_,
+                                                        d_queries_.data_handle(),
+                                                        nq_,
+                                                        dim_,
+                                                        DistanceType::InnerProduct,
+                                                        &ip_bounds);
+  const auto ip_radii = rt::kth_radii(ip_dist, n_, nq_, DistanceType::InnerProduct, 200);
+  auto d_ip_radii     = test::to_device(res_, ip_radii);
+  const auto irv      = raft::make_const_mdspan(d_ip_radii.view());
+  bitplane_index_params ip;
+  ip.metric          = DistanceType::InnerProduct;
+  ip.n_lists         = 32;
+  ip.bits_per_dim    = 6;
+  const auto index   = build(res_, ip, raft::make_const_mdspan(d_twice.view()));
+  const auto ip_full = owning_search(res_, ex, index, qv, irv);
+  std::vector<int64_t> ip_counts(nq_);
+  for (int64_t q = 0; q < nq_; q++) {
+    ip_counts[q] = ip_full.offsets[q + 1] - ip_full.offsets[q];
+  }
+  for (int64_t k : {int64_t{1}, int64_t{11}}) {
+    SCOPED_TRACE(::testing::Message() << "inner product, max_k " << k);
+    range_search_params p;
+    p.select       = cuvs::neighbors::range_select::best;
+    p.max_k        = k;
+    const auto got = owning_search(res_, p, index, qv, irv);
+    rt::expect_identical(got, rt::best_rows(ip_full, k, DistanceType::InnerProduct));
+    EXPECT_EQ(rt::check_best(
+                got, ip_counts, k, ip_dist, ip_bounds, n_, DistanceType::InnerProduct, ip_radii),
+              0);
+    // the copies tie: the next pair after the cut is the other copy of the last one
+    const auto next = rt::best_rows(ip_full, k + 1, DistanceType::InnerProduct);
+    int64_t split   = 0;
+    for (int64_t q = 0; q < nq_; q++) {
+      if (ip_counts[q] <= k) { continue; }
+      const int64_t a = next.indices[next.offsets[q] + k - 1],
+                    b = next.indices[next.offsets[q] + k];
+      if (rt::best_rank(next.distances[next.offsets[q] + k - 1], DistanceType::InnerProduct) ==
+            rt::best_rank(next.distances[next.offsets[q] + k], DistanceType::InnerProduct) &&
+          b == a + half) {
+        split++;
+      }
+    }
+    EXPECT_GT(split, nq_ / 2);
+  }
+}
+
+/** A copy of a vector in pinned host memory. */
 template <typename T>
 struct pinned_copy {
   explicit pinned_copy(const std::vector<T>& h)

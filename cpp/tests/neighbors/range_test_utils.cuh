@@ -398,4 +398,108 @@ inline auto kth_radii(const std::vector<double>& dist,
   return r;
 }
 
+/**
+ * The rank of a returned distance in the best-first order of `range_select::best`: its float order
+ * (numerical, -0 before +0), complemented for a similarity (the largest first).
+ */
+inline auto best_rank(float d, DistanceType metric) -> uint32_t
+{
+  uint32_t b;
+  std::memcpy(&b, &d, sizeof(b));
+  const uint32_t o = (b & 0x80000000u) != 0 ? ~b : b | 0x80000000u;
+  return similarity(metric) ? ~o : o;
+}
+
+/**
+ * An answer ranked as `range_select::best` returns it: every row of `full` sorted from the best
+ * pair (by best_rank, then by index) and cut to its first `k` pairs (0: whole rows).
+ */
+inline auto best_rows(const host_csr& full, int64_t k, DistanceType metric) -> host_csr
+{
+  host_csr out;
+  out.offsets.push_back(0);
+  for (int64_t q = 0; q < full.n_rows(); q++) {
+    std::vector<std::tuple<uint32_t, int64_t, float>> row;
+    for (int64_t i = full.offsets[q]; i < full.offsets[q + 1]; i++) {
+      row.emplace_back(best_rank(full.distances[i], metric), full.indices[i], full.distances[i]);
+    }
+    std::sort(row.begin(), row.end(), [](const auto& a, const auto& b) {
+      return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) < std::get<0>(b)
+                                              : std::get<1>(a) < std::get<1>(b);
+    });
+    const auto len = k > 0 ? std::min<int64_t>(k, int64_t(row.size())) : int64_t(row.size());
+    for (int64_t i = 0; i < len; i++) {
+      out.indices.push_back(std::get<1>(row[i]));
+      out.distances.push_back(std::get<2>(row[i]));
+    }
+    out.offsets.push_back(int64_t(out.indices.size()));
+  }
+  return out;
+}
+
+/**
+ * Checks the rows of a `range_select::best` search against the brute-force top-k of the answer:
+ * every row holds min(count, k) pairs (`counts`: the search's counts; k = 0: every pair), sorted
+ * from the best (as returned); every pair is within the radius up to its error bound, with its
+ * distance within that bound of the fp64 one; and no pair surely in range is left out of a row
+ * while it is better, by more than both error bounds, than a pair in it (a row of fewer than k
+ * pairs must hold every such pair). `dist` and `bounds` are the fp64 distances and per-pair error
+ * bounds [n_queries, n] (see brute_force_distances); the dataset indices are the rows. Returns the
+ * number of pairs left out that way (0 for an exact search).
+ */
+inline auto check_best(const host_csr& got,
+                       const std::vector<int64_t>& counts,
+                       int64_t k,
+                       const std::vector<double>& dist,
+                       const std::vector<double>& bounds,
+                       int64_t n,
+                       DistanceType metric,
+                       const std::vector<float>& radii) -> int64_t
+{
+  const bool sim  = similarity(metric);
+  int64_t missing = 0;
+  std::vector<char> in_row(n);
+  for (int64_t q = 0; q < got.n_rows(); q++) {
+    const double r    = radii[radii.size() == 1 ? 0 : q];
+    const int64_t len = got.offsets[q + 1] - got.offsets[q];
+    const bool capped = k > 0 && counts[q] > k;
+    auto tol          = [&](int64_t x) {
+      return bounds[q * n + x] + 0x1p-23 * std::abs(dist[q * n + x]) + 1e-30;
+    };
+    EXPECT_EQ(len, capped ? k : counts[q]) << "query " << q;
+    std::fill(in_row.begin(), in_row.end(), 0);
+    // the worst returned pair, as good as its error bound allows
+    double worst =
+      sim ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity();
+    for (int64_t i = got.offsets[q]; i < got.offsets[q + 1]; i++) {
+      const int64_t x = got.indices[i];
+      if (x < 0 || x >= n) {
+        ADD_FAILURE() << "query " << q << " index " << x << " is not a row";
+        continue;
+      }
+      in_row[x]      = 1;
+      const double d = dist[q * n + x], t = tol(x);
+      EXPECT_TRUE(within(metric, d, r) || std::abs(d - r) <= t)
+        << "query " << q << " index " << x << " is out of range";
+      if (!got.distances.empty()) {
+        EXPECT_NEAR(got.distances[i], d, t) << "query " << q << " index " << x;
+        if (i > got.offsets[q]) {
+          const uint32_t a = best_rank(got.distances[i - 1], metric);
+          const uint32_t b = best_rank(got.distances[i], metric);
+          EXPECT_TRUE(a < b || (a == b && got.indices[i - 1] < x))
+            << "row " << q << " is not sorted from the best at " << i - got.offsets[q];
+        }
+      }
+      worst = sim ? std::min(worst, d + t) : std::max(worst, d - t);
+    }
+    for (int64_t x = 0; x < n; x++) {
+      if (in_row[x] != 0) { continue; }
+      const double d = dist[q * n + x], t = tol(x);
+      if (!within(metric, d, r) || std::abs(d - r) <= t) { continue; }  // not surely in range
+      if (!capped || (sim ? d - t > worst : d + t < worst)) { missing++; }
+    }
+  }
+  return missing;
+}
+
 }  // namespace cuvs::neighbors::range_test

@@ -31,6 +31,25 @@ enum class range_status : uint8_t {
 | `incomplete` | `2` |
 | `truncated` | `3` |
 
+<a id="neighbors-range-select"></a>
+### neighbors::range_select
+
+Which pairs a row holds under the result cap (see "Result cap" above).
+
+```cpp
+enum class range_select : uint8_t {
+  any = 0,
+  best = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `any` | `0` |
+| `best` | `1` |
+
 ## Range search: probe-margin calibration
 
 <a id="neighbors-range-probe-rule"></a>
