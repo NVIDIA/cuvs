@@ -1024,3 +1024,110 @@ def test_status_of_a_stopped_query():
             assert t[2] == m[2]
         else:
             assert k <= t[2] <= m[2]
+
+
+def best_first(result):
+    """Every row of a result sorted from the nearest pair, ties by index."""
+    out = []
+    for ids, ds in rows(*result):
+        order = np.lexsort((ids, ds))
+        out.append((ids[order], ds[order]))
+    return out
+
+
+def first_tie(best, limit=50):
+    """The cut k of the first tie at the k-th pair of some sorted row."""
+    for ids, ds in best:
+        for i in range(min(limit, len(ds) - 1)):
+            if ds[i] == ds[i + 1]:
+                return i + 1
+    return 0
+
+
+def test_select_best():
+    """select="best" keeps the max_k nearest, sorted, ties by index.
+
+    With exact or lower-bound totals, at k = 1, at a tie, above every
+    count and uncapped, with and without exact.
+    """
+    n_rows, n_dup, n_cols, n_queries = 3000, 600, 64, 30
+    dataset, queries = make_data(n_rows, n_cols, n_queries, seed=8)
+    # duplicated rows: ties of equal distances, broken by the smaller index
+    dataset = np.concatenate([dataset, dataset[:n_dup]])
+    index = ivf_rabitq.build_bitplane(
+        ivf_rabitq.BitplaneIndexParams(n_lists=16), device_ndarray(dataset)
+    )
+    dist = brute_force(dataset, queries, "sqeuclidean")
+    radii = (
+        (
+            kth_radii(dist, "sqeuclidean", 60)
+            + kth_radii(dist, "sqeuclidean", 61)
+        )
+        / 2
+    ).astype(np.float32)
+    q_dev = device_ndarray(queries)
+
+    assert ivf_rabitq.RangeSearchParams().select == "any"
+    assert ivf_rabitq.RangeSearchParams(select="best").select == "best"
+    with pytest.raises(ValueError):
+        ivf_rabitq.RangeSearchParams(select="nearest")
+
+    # the exact uncapped answer, checked against brute force
+    full = ivf_rabitq.range_search(
+        ivf_rabitq.RangeSearchParams(exact=True), index, q_dev, radii
+    )
+    check(
+        full,
+        dist,
+        "sqeuclidean",
+        radii,
+        tie_band(dataset, queries, "sqeuclidean"),
+        exact=True,
+    )
+    best = best_first(full)
+    counts = np.array([len(ids) for ids, _ in best])
+    k_tie = first_tie(best)
+    assert counts.max() > 30 and k_tie > 0
+    totals = cp.full(n_queries, -1, dtype=cp.int64)
+    status = cp.full(n_queries, 255, dtype=cp.uint8)
+    for exact in (True, False):
+        for exact_totals in (True, False):
+            for k in (1, 30, k_tie, int(counts.max()) + 1, 0):
+                case = f"exact {exact}, exact_totals {exact_totals}, k {k}"
+                got = ivf_rabitq.range_search(
+                    ivf_rabitq.RangeSearchParams(
+                        exact=exact,
+                        max_k=k,
+                        select="best",
+                        exact_totals=exact_totals,
+                    ),
+                    index,
+                    q_dev,
+                    radii,
+                    total_neighbors=totals,
+                    status=status,
+                )
+                for q, ((ids, ds), (bids, bds)) in enumerate(
+                    zip(rows(*got), best)
+                ):
+                    m = len(bids) if k == 0 else min(k, len(bids))
+                    np.testing.assert_array_equal(
+                        ids, bids[:m], err_msg=f"{case}, query {q}"
+                    )
+                    np.testing.assert_allclose(ds, bds[:m], rtol=1e-6)
+                t, st = to_np(totals), to_np(status)
+                capped = (k > 0) & (counts > k)
+                trunc = st == ivf_rabitq.RANGE_TRUNCATED
+                assert trunc[capped].all(), case
+                if exact_totals:
+                    # exact counts: a row of k pairs is complete
+                    np.testing.assert_array_equal(trunc, capped, err_msg=case)
+                    np.testing.assert_array_equal(t, counts, err_msg=case)
+                else:
+                    # a row of exactly k pairs may have stopped (truncated)
+                    assert not trunc[(k == 0) | (counts < k)].any(), case
+                    np.testing.assert_array_equal(
+                        t[~capped], counts[~capped], err_msg=case
+                    )
+                    assert (t[capped] >= k).all(), case
+                    assert (t[capped] <= counts[capped]).all(), case

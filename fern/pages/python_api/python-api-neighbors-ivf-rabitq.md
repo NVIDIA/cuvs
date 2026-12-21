@@ -306,12 +306,13 @@ Every parameter left as None keeps the library default.
 | `kernel` | `str, default = "auto"` | The kernel of the level-0 scan, "auto", "dp4a" or "mma" (the answer is the same). "auto": chosen per list by the number of the batch's queries probing it: dp4a up to 4 queries, 16-query tensor-core groups up to 16, 32-query groups above when the batch has more than 16 queries (the tensor cores on sm_80 and newer, while their query block fits in shared memory). An explicit kernel or group applies to every list. |
 | `scan_group_size` | `int, default = 0` | Queries per work group of the level-0 scan: 1, 2, 4 or 8 for "dp4a"; 16, 32 or 64 for "mma". 0: chosen per list with the automatic kernel (see above), from the batch size with an explicit kernel. |
 | `max_k` | `int, default = 0` | At most ``max_k`` pairs per query (0: no cap). A query with more pairs gets a row of any ``max_k`` of them (not the nearest, and not necessarily the same ones from one call to the next), sorted by index; rows of at most ``max_k`` pairs are the uncapped answer. |
-| `exact_totals` | `bool, default = False` | With ``max_k``: decide every candidate of a query, so that its count in the ``total_neighbors`` output of range_search is exact. When False, a query that holds ``max_k`` decided pairs after a code level stops there (no further reads for it); its row is still ``max_k`` pairs within the radius, and its count is a lower bound of at least ``max_k``. |
+| `select` | `str, default = "any"` | Which pairs a capped row holds: "any" ``max_k`` of them, or the ``max_k`` "best": the smallest distances (the largest similarities for "inner_product"), ties broken by the smaller index, sorted from the best (every row is then sorted that way, also without a cap). The best are ranked by exact distances: with "best" the returned pairs are compared with their rows, as with ``exact``; under a cap, the pairs that cannot rank among a query's best by their code-level bounds take no row read. ``exact`` does not cover this pruning: a pruned pair is never compared with its row, and a failed bound can change which pairs rank among the best (the probability of a wrong best row grows with the pairs a query holds before the exact level, not with ``max_k``). A query whose pruning dropped one of its best pairs is searched again without pruning. Every row is ranked by exact distances only without a cap, or with an index of one code level. |
+| `exact_totals` | `bool, default = False` | With ``max_k`` and select "any": decide every candidate of a query, so that its count in the ``total_neighbors`` output of range_search is exact. When False, a query that holds ``max_k`` decided pairs after a code level stops there (no further reads for it); its row is still ``max_k`` pairs within the radius, and its count is a lower bound of at least ``max_k``. With select "best" and a cap: True prunes only accepted pairs that cannot rank among the best (exact counts); False also prunes undecided ones, and a query that loses one has a lower-bound count and is truncated. |
 
 **Constructor**
 
 ```python
-def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, max_batch=None, capacity_hint=None, kernel=None, scan_group_size=None, max_k=None, exact_totals=None)
+def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, max_batch=None, capacity_hint=None, kernel=None, scan_group_size=None, max_k=None, select=None, exact_totals=None)
 ```
 
 **Members**
@@ -327,6 +328,7 @@ def __init__(self, *, failure_probability=None, exact=None, band_capacity=None, 
 | `kernel` | property |
 | `scan_group_size` | property |
 | `max_k` | property |
+| `select` | property |
 | `exact_totals` | property |
 
 ### get_handle
@@ -381,6 +383,12 @@ def scan_group_size(self)
 
 ```python
 def max_k(self)
+```
+
+### select
+
+```python
+def select(self)
 ```
 
 ### exact_totals
@@ -637,7 +645,8 @@ decisions follow ``search_params.failure_probability``; with
 ``search_params.exact`` every returned pair is within the radius. The
 result is a CSR matrix: the pairs of query ``q`` are
 ``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
-index) and the matching ``distances``. With ``search_params.max_k``, a
+index, or from the best with ``search_params.select`` "best") and the
+matching ``distances``. With ``search_params.max_k``, a
 row holds at most ``max_k`` pairs. The index must have rows attached.
 
 **Parameters**
@@ -688,6 +697,10 @@ True
 >>> truncated = status == ivf_rabitq.RANGE_TRUNCATED
 >>> bool((totals[truncated] > 5).all())
 True
+>>> # the 5 nearest pairs within the radius, sorted from the nearest
+>>> distances, indices, row_offsets = ivf_rabitq.range_search(
+...     ivf_rabitq.RangeSearchParams(max_k=5, select="best"), index,
+...     queries, 6.0)
 ```
 
 ## save_bitplane

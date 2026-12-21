@@ -621,3 +621,76 @@ def test_max_k():
         ivf_flat.range_search(
             ivf_flat.RangeSearchParams(max_k=-1), index, q_dev, radii
         )
+
+
+def best_first(result, similarity):
+    """Every row of a result sorted from the best pair, ties by index."""
+    out = []
+    for ids, ds in rows(*result):
+        order = np.lexsort((ids, -ds if similarity else ds))
+        out.append((ids[order], ds[order]))
+    return out
+
+
+def first_tie(best, limit=50):
+    """The cut k of the first tie at the k-th pair of some sorted row."""
+    for ids, ds in best:
+        for i in range(min(limit, len(ds) - 1)):
+            if ds[i] == ds[i + 1]:
+                return i + 1
+    return 0
+
+
+# select "best" returns the k best pairs of the exact answer, ties by
+# index, with exact totals and statuses.
+@pytest.mark.parametrize("metric", ["sqeuclidean", "inner_product"])
+def test_select_best(metric):
+    n_rows, n_dup, n_cols, n_queries = 3000, 600, 12, 26
+    dataset, queries = make_data(n_rows, n_cols, n_queries, metric, seed=4)
+    # duplicated rows: ties of equal distances, broken by the smaller index
+    dataset = np.concatenate([dataset, dataset[:n_dup]])
+    index = ivf_flat.build(
+        ivf_flat.IndexParams(n_lists=16, metric=metric),
+        device_ndarray(dataset),
+    )
+    dist = brute_force(dataset, queries, metric)
+    radii = (
+        (kth_radii(dist, metric, 60) + kth_radii(dist, metric, 61)) / 2
+    ).astype(np.float32)
+    q_dev = device_ndarray(queries)
+    sim = metric == "inner_product"
+
+    assert ivf_flat.RangeSearchParams().select == "any"
+    assert ivf_flat.RangeSearchParams(select="best").select == "best"
+    with pytest.raises(ValueError):
+        ivf_flat.RangeSearchParams(select="nearest")
+
+    # every list is probed: the uncapped answer is the brute-force one
+    full = ivf_flat.range_search(
+        ivf_flat.RangeSearchParams(), index, q_dev, radii
+    )
+    check_exact(full, dist, metric, radii, tie_band(dist, n_cols, np.float32))
+    best = best_first(full, sim)
+    counts = np.array([len(ids) for ids, _ in best])
+    k_tie = first_tie(best)
+    assert counts.max() > 30 and k_tie > 0
+    totals = cp.full(n_queries, -1, dtype=cp.int64)
+    status = cp.full(n_queries, 255, dtype=cp.uint8)
+    for k in (1, 30, k_tie, int(counts.max()) + 1, 0):
+        got = ivf_flat.range_search(
+            ivf_flat.RangeSearchParams(max_k=k, select="best"),
+            index,
+            q_dev,
+            radii,
+            total_neighbors=totals,
+            status=status,
+        )
+        for q, ((ids, ds), (bids, bds)) in enumerate(zip(rows(*got), best)):
+            m = len(bids) if k == 0 else min(k, len(bids))
+            np.testing.assert_array_equal(ids, bids[:m], err_msg=f"{k} {q}")
+            np.testing.assert_array_equal(ds, bds[:m], err_msg=f"{k} {q}")
+        np.testing.assert_array_equal(to_np(totals), counts)
+        truncated = (k > 0) & (counts > k)
+        np.testing.assert_array_equal(
+            to_np(status) == ivf_flat.RANGE_TRUNCATED, truncated
+        )

@@ -35,13 +35,17 @@ extern "C" {
  *    status, CUVS_RANGE_COMPLETE or (under a cap) CUVS_RANGE_TRUNCATED.
  *
  * Result cap: with `max_k > 0` in an index's range search parameters, a row holds at most `max_k`
- * pairs per query: any `max_k` of the query's pairs within the radius, not the nearest, sorted by
- * index. Row lengths and `n_neighbors` count the capped rows, so `n_neighbors + n_queries * max_k`
- * slots always suffice. A query with more pairs is reported as CUVS_RANGE_TRUNCATED; which pairs
- * its row holds is not deterministic. The optional `total_neighbors` output (an int64 device
- * tensor [n_queries], in both forms) receives every query's number of pairs, also beyond the
- * cap: exact for IVF-Flat; for the bit-plane index a lower bound for incomplete queries and,
- * without `exact_totals`, for truncated ones (at least `max_k`).
+ * pairs per query, chosen by the parameters' `select` (see cuvsRangeSelect): any `max_k` of the
+ * query's pairs within the radius, not the nearest, sorted by index (CUVS_RANGE_SELECT_ANY), or the
+ * `max_k` best, sorted from the best (CUVS_RANGE_SELECT_BEST). Row lengths and `n_neighbors` count
+ * the capped rows, so `n_neighbors + n_queries * max_k` slots always suffice. A query with more
+ * pairs is reported as CUVS_RANGE_TRUNCATED; with CUVS_RANGE_SELECT_ANY which pairs its row holds
+ * is not deterministic. The optional `total_neighbors` output (an int64 device tensor
+ * [n_queries], in both forms) receives every query's number of pairs, also beyond the cap: exact
+ * for IVF-Flat; for the bit-plane index a lower bound for incomplete queries (which may vary
+ * between runs) and, without `exact_totals`, for truncated ones (at least `max_k`) and for the
+ * rows of such queries reported CUVS_RANGE_OVERFLOW instead (a caller-owned row that does not fit
+ * the capacity, for example every row of a count-only call).
  */
 
 /**
@@ -58,7 +62,12 @@ typedef enum {
   CUVS_RANGE_OVERFLOW = 1,
   /**
    * The index lost candidates of this query (bit-plane index): its row was not written, and its
-   * length is a lower bound. Searching it again with a larger candidate buffer returns its pairs.
+   * length is a lower bound and may vary between runs (which candidates were decided before the
+   * buffer overflowed depends on the order of their appends). Searching it again with a larger
+   * candidate buffer returns its pairs; the owning form does (its answer is then as deterministic
+   * as any other query's, see "Result cap" above). With CUVS_RANGE_SELECT_BEST, also a query whose
+   * index dropped one of its best pairs before ranking them (the bit-plane index's pruning, see its
+   * `select`): the owning form searches it again without pruning.
    */
   CUVS_RANGE_INCOMPLETE = 2,
   /**
@@ -68,6 +77,30 @@ typedef enum {
    */
   CUVS_RANGE_TRUNCATED = 3
 } cuvsRangeStatus;
+
+/**
+ * @brief Which pairs a row holds under the result cap (the `select` of an index's range search
+ * parameters, see "Result cap" above).
+ */
+typedef enum {
+  /**
+   * Any `max_k` of the query's pairs within the radius, the cheapest to find, sorted by dataset
+   * index. Which ones is not deterministic and may depend on the batch.
+   */
+  CUVS_RANGE_SELECT_ANY = 0,
+  /**
+   * The `max_k` best pairs within the radius: the smallest distances (the largest similarities for
+   * InnerProduct), ties broken by the smaller dataset index, and the row sorted from the best pair
+   * in that order (with `max_k == 0`, every pair, sorted the same way). Deterministic and
+   * batch-invariant. The search records the distances it ranks by, so the caller-owned form's
+   * `distances` output stays optional. A call reserves staging for the pairs it may keep, whatever
+   * the capacity (about 32 bytes of workspace per pair, at most half the free workspace); rows
+   * that do not fit are CUVS_RANGE_OVERFLOW, and the owning form searches them again. Each index
+   * documents what else the selection takes (the bit-plane IVF-RaBitQ index compares the pairs it
+   * returns with their rows, and prunes before them the pairs that cannot rank among the best).
+   */
+  CUVS_RANGE_SELECT_BEST = 1
+} cuvsRangeSelect;
 
 /**
  * @brief Opaque handle of the result of an owning range search: a CSR matrix on the device.

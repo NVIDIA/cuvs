@@ -15,6 +15,7 @@ from cuvs.neighbors.range_calibration.range_calibration cimport (
     cuvsRangeCalibration_t,
     cuvsRangeCalibrationParams_t,
     cuvsRangeResult_t,
+    cuvsRangeSelect,
 )
 
 
@@ -93,6 +94,7 @@ cdef extern from "cuvs/neighbors/ivf_flat.h" nogil:
     ctypedef struct cuvsIvfFlatRangeSearchParams:
         int64_t capacity_hint
         int64_t max_k
+        cuvsRangeSelect select
 
     ctypedef cuvsIvfFlatRangeSearchParams* cuvsIvfFlatRangeSearchParams_t
 

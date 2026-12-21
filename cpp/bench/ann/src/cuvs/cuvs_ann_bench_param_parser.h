@@ -87,6 +87,14 @@ inline auto parse_range_calibration_params(const nlohmann::json& conf)
   if (conf.contains("calib_alpha")) { p.alpha = conf.at("calib_alpha"); }
   return p;
 }
+
+/** The pairs a capped range-search row holds (`select: any | best`). */
+inline auto parse_range_select(const std::string& s) -> cuvs::neighbors::range_select
+{
+  if (s == "any") { return cuvs::neighbors::range_select::any; }
+  if (s == "best") { return cuvs::neighbors::range_select::best; }
+  throw std::runtime_error("invalid select: '" + s + "' (any or best)");
+}
 #endif
 
 template <typename ParamT>
@@ -131,6 +139,9 @@ void parse_search_param(const nlohmann::json& conf,
   if (conf.contains("calibrated")) { param.calibrated = conf.at("calibrated"); }
   param.cuda_graph = conf.value("cuda_graph", false);
   param.max_k      = conf.value("max_k", int64_t{0});
+  if (conf.contains("select")) {
+    param.select = parse_range_select(conf.at("select").get<std::string>());
+  }
 }
 #endif
 
@@ -722,6 +733,7 @@ void parse_search_param(
                               "cuda_graph",
                               "max_k",
                               "exact_totals",
+                              "select",
                               "max_k_median_multiple",
                               "tune_median_answer",
                               "timed_queries",
@@ -740,6 +752,9 @@ void parse_search_param(
     if (p.max_k < 0) { throw std::runtime_error("max_k must not be negative (0: no cap)"); }
   }
   if (conf.contains("exact_totals")) { p.exact_totals = conf.at("exact_totals"); }
+  if (conf.contains("select")) {
+    p.select = parse_range_select(conf.at("select").get<std::string>());
+  }
   if (conf.contains("rows")) {
     using rs            = typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::rows_source;
     const std::string r = conf.at("rows");

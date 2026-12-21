@@ -19,6 +19,10 @@ cdef extern from "cuvs/neighbors/range_search.h" nogil:
         CUVS_RANGE_INCOMPLETE
         CUVS_RANGE_TRUNCATED
 
+    ctypedef enum cuvsRangeSelect:
+        CUVS_RANGE_SELECT_ANY
+        CUVS_RANGE_SELECT_BEST
+
     ctypedef enum cuvsRangeProbeRule:
         CUVS_RANGE_PROBE_RULE_GAP
         CUVS_RANGE_PROBE_RULE_CAP

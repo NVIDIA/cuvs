@@ -697,6 +697,70 @@ def test_cap_grid_from_the_tuning_median(tmp_path):
     assert [c["max_k"] for c in out] == [1] and len(record["dropped"]) == 1
 
 
+def test_range_select_grid():
+    """`select: best` is kept only with a cap (`max_k` > 0)."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos import constraints
+
+    root = os.path.join(os.path.dirname(__file__), "..", "config", "algos")
+    for algo, check, n_any, n_best in [
+        ("cuvs_ivf_flat", constraints.cuvs_ivf_flat_search, 4, 3),
+        # bit-plane: 0, and 3 caps x 2 exact_totals, per select
+        (
+            "cuvs_ivf_rabitq_bitplane",
+            constraints.cuvs_ivf_rabitq_bitplane_search,
+            7,
+            6,
+        ),
+    ]:
+        with open(os.path.join(root, f"{algo}.yaml")) as f:
+            conf = yaml.safe_load(f)
+        assert conf["constraints"]["search"].endswith(check.__name__)
+        kept = [
+            c
+            for c in expand_param_grid(conf["groups"]["range_cap"]["search"])
+            if check(c, {}, 10, 1)
+        ]
+        # `best` without a cap would only sort the uncapped answer: dropped.
+        assert sum(c["select"] == "any" for c in kept) == n_any, algo
+        assert sum(c["select"] == "best" for c in kept) == n_best, algo
+        assert not [
+            c for c in kept if c["select"] == "best" and not c["max_k"]
+        ]
+    assert constraints.cuvs_ivf_flat_search({"nprobe": 10}, {}, 10, 1)
+
+
+def test_ivf_flat_constraint_keeps_top_k_grids():
+    """The IVF-Flat search constraint leaves every other group unchanged."""
+    from cuvs_bench.backends._utils import expand_param_grid
+    from cuvs_bench.config.algos.constraints import cuvs_ivf_flat_search
+
+    path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "config",
+        "algos",
+        "cuvs_ivf_flat.yaml",
+    )
+    with open(path) as f:
+        groups = yaml.safe_load(f)["groups"]
+    # The search constraint (for `select` in `range_cap`) keeps every
+    # configuration of every other group: the top-k groups (`base`, `test`)
+    # and the other range groups expand exactly as without it.
+    others = [g for g in groups if "select" not in groups[g].get("search", {})]
+    assert {"base", "test"} <= set(others) and "range_cap" not in others
+    for name in others:
+        for build in expand_param_grid(groups[name].get("build", {})):
+            search = expand_param_grid(groups[name].get("search", {}))
+            for k, batch_size in [(10, 1), (100, 10000)]:
+                kept = [
+                    c
+                    for c in search
+                    if cuvs_ivf_flat_search(c, build, k, batch_size)
+                ]
+                assert kept == search, name
+
+
 def test_cagra_range_topk_itopk():
     """Range top-k raises CAGRA's itopk to topk only when it must."""
     from cuvs_bench.config.algos.constraints import cuvs_cagra_search

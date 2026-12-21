@@ -16,6 +16,7 @@ from cuvs.neighbors.range_calibration.range_calibration cimport (
     cuvsRangeCalibration_t,
     cuvsRangeCalibrationParams_t,
     cuvsRangeResult_t,
+    cuvsRangeSelect,
 )
 
 
@@ -80,6 +81,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         cuvsIvfRabitqBitplaneScanKernel kernel
         uint32_t scan_group_size
         int64_t max_k
+        cuvsRangeSelect select
         bool exact_totals
 
     ctypedef cuvsIvfRabitqBitplaneRangeSearchParams* \

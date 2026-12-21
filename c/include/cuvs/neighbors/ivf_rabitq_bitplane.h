@@ -203,10 +203,32 @@ struct cuvsIvfRabitqBitplaneRangeSearchParams {
    */
   int64_t max_k;
   /**
-   * With `max_k > 0`: decide every candidate of a query, so that its total is exact. When false, a
-   * query that holds `max_k` decided pairs after a code level stops there (no further code-level
-   * reads, exact-level comparisons or file rows for it): its row is still `max_k` pairs within the
-   * radius, and its total is a lower bound of at least `max_k`.
+   * Which pairs a capped row holds: CUVS_RANGE_SELECT_ANY (the default), or CUVS_RANGE_SELECT_BEST,
+   * the `max_k` best, sorted from the best (every row is then sorted that way, also without a cap).
+   * The best are ranked by exact distances: with CUVS_RANGE_SELECT_BEST the returned pairs are
+   * compared with their rows, as with `exact`. Under a cap, before the exact level, a query keeps
+   * only the pairs that can rank among its `max_k` best by their code-level bounds (trusted as the
+   * code levels' decisions are, see `failure_probability`); the others take no row read. `exact`
+   * does not cover this pruning: a pruned pair is never compared with its row. A failed bound can
+   * change which pairs rank among the best, so the probability of a wrong best row grows with the
+   * pairs a query holds before the exact level, not with `max_k`. A query whose pruning dropped one
+   * of its best pairs outright is reported CUVS_RANGE_INCOMPLETE (its row is not written), and the
+   * owning form searches it again without pruning. Every row is ranked by exact distances only
+   * without a cap, or with an index of one code level.
+   */
+  cuvsRangeSelect select;
+  /**
+   * With `max_k > 0` and CUVS_RANGE_SELECT_ANY: decide every candidate of a query, so that its
+   * total is exact. When false, a query that holds `max_k` decided pairs after a code level stops
+   * there (no further code-level reads, exact-level comparisons or file rows for it): its row is
+   * still `max_k` pairs within the radius, and its total is a lower bound of at least `max_k` (a
+   * caller-owned row of such a query that does not fit the capacity, for example every row of a
+   * count-only call, is CUVS_RANGE_OVERFLOW with the same lower-bound total; its length, `max_k`,
+   * is exact).
+   *
+   * With CUVS_RANGE_SELECT_BEST under a cap: true prunes only accepted pairs before the exact level
+   * (the totals stay exact); false also prunes undecided pairs that cannot rank among the best, and
+   * a query that loses one has a lower-bound total (at least `max_k`) and is truncated.
    */
   bool exact_totals;
 };

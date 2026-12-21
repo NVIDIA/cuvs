@@ -141,11 +141,11 @@ The other search parameters are the algorithm's. `topk` and `refine` are grid pa
 
 The native range searches take a per-query cap, `max_k` (IVF-Flat and the bit-plane index; not with `shards` yet). See "Result cap" in `cuvs/neighbors/range_search.hpp` for the contract:
 
-- A query returns at most `max_k` of its in-range pairs: any `max_k` of them, not the nearest, sorted by dataset id. A query with more is reported `truncated`. A row of at most `max_k` pairs is the uncapped answer.
+- A query returns at most `max_k` of its in-range pairs. With `select: any` (the default) these are any `max_k` of them, not the nearest, sorted by dataset id; with `select: best`, the `max_k` nearest, sorted from the nearest (ties by the smaller dataset id). A query with more is reported `truncated`. A row of at most `max_k` pairs is the uncapped answer.
 - Bit-plane `exact_totals` (default `false`): a query that holds `max_k` decided pairs stops resolving its other candidates (no refine levels, exact level or file reads for it), so its count is a lower bound. With `true`, every candidate is decided, the counts are exact, and the reads are those of the uncapped search. IVF-Flat counts are always exact, and IVF-Flat still scans every probed row.
 - `max_k: 0` is the uncapped search (the reference row of a cap grid).
 
-The top-k path at `topk = k` is the stock counterpart: its rows also hold at most k pairs (the nearest k within the radius).
+The top-k path at `topk = k` is the stock counterpart: its rows also hold at most k pairs (the nearest k within the radius, as far as its top-k search finds them). `select` applies to the native searches only; the shards do not take `select: best` yet, and a grid keeps `any` without a cap (`max_k: 0`, where `best` would only sort the full answer).
 
 **Caps from the answer sizes.** A `max_k` or `topk` value `median_x<N>` is resolved when the run starts:
 - It is N times the median answer size of the tuning queries at the run's radius (counted in the dataset's `tune_groundtruth_file`), rounded up, at least 1.
@@ -160,6 +160,7 @@ The top-k path at `topk = k` is the stock counterpart: its rows also hold at mos
 | `truncated_share` | Queries reported `truncated` (the top-k path: rows that hold `topk` pairs). |
 | `total_lower_bound_share` | Truncated queries whose count is a lower bound (the bit-plane index without `exact_totals`). |
 | `capped_recall`, `capped_recall_mean`, `capped_share_q_recall_ge_0.99`, `capped_meets_target` | Quality against the capped truth. A query whose stored ground truth (within the radius widened by the tie tolerance) has at most k pairs must return it whole, and is scored as without a cap. Any other query must return min(k, its pairs within the tightened radius) pairs within the widened radius: \|returned ∩ truth\| / min(k, \|truth\|). |
+| `best_recall`, `best_recall_mean`, `best_share_q_recall_ge_0.99`, `best_meets_target` | `select: best` and the top-k path: quality against the nearest pairs within the radius. A query whose stored ground truth has at most k pairs is scored as above. Any other query must return pairs within the widened radius at least as near as its k-th nearest stored pair (widened by the tie tolerance on both sides, the same tolerance as the capped truth): \|returned ∩ those\| / min(k, \|truth\|), with \|truth\| the pairs within the radius tightened by the tolerance, at most 1. Ties at the k-th distance can make that set larger than k; the returned pairs need only be a subset of it. |
 | `precision`, `precision_strict` | Subset correctness: the returned pairs within the radius (with and without the tie tolerance). |
 | `file_reads_per_query`, `file_bytes_per_query` | With `rows: file`: the process's read calls and storage bytes over the quality pass, per query (one read per row; `O_DIRECT` reads count their whole blocks). |
 
@@ -171,7 +172,7 @@ The packaged cap groups: `range_cap` and `range_file_cap` (bit-plane), `range_ca
 
 | Algorithm | Range groups | Parameters |
 | --- | --- | --- |
-| `cuvs_ivf_flat` | `range`, `range_all_lists`, `range_calibrated`, `range_cap` (its range search); `range_topk`, `range_topk_cap` | search: `max_k` (see [Result cap](#result-cap)), `cuda_graph` (replay each batch size's call from a CUDA graph, captured after a warm-up call with a stream-ordered workspace), `probe_margin` (probe a list when its gap to the radius is at most this margin; omitted, every list is probed) or `calibrated: true`; build: `calibrate: true`, `calib_coverage`, `calib_alpha` |
+| `cuvs_ivf_flat` | `range`, `range_all_lists`, `range_calibrated`, `range_cap` (its range search); `range_topk`, `range_topk_cap` | search: `max_k` and `select` (see [Result cap](#result-cap)), `cuda_graph` (replay each batch size's call from a CUDA graph, captured after a warm-up call with a stream-ordered workspace), `probe_margin` (probe a list when its gap to the radius is at most this margin; omitted, every list is probed) or `calibrated: true`; build: `calibrate: true`, `calib_coverage`, `calib_alpha` |
 | `cuvs_ivf_rabitq_bitplane` | `range`, `range_file`, `range_large`, `range_scan_kernels`, `range_shards` | see [The bit-plane index](#the-bit-plane-index) |
 | `cuvs_ivf_pq`, `cuvs_cagra`, `cuvs_brute_force`, `cuvs_ivf_rabitq` | `range_topk`, `range_topk_cap` | the algorithm's search parameters, `topk`, `refine` (`cuvs_cagra` without `itopk`: the range mode's configuration sets `itopk` to `topk` when `topk` is above CAGRA's default of 64; top-k runs are unchanged) |
 
@@ -230,6 +231,7 @@ Search keys:
 | `cache` | `cold`, `warm` | `rows: file` read `buffered` or `direct`: the page-cache protocol, required; see [Page cache](#metrics). |
 | `cuda_graph` | (`false`) | Replay each batch size's call from a CUDA graph, captured after a warm-up call; not with `rows: file` or `shards`. |
 | `max_k` | (0: no cap) | At most `max_k` pairs per query; see [Result cap](#result-cap). Not with `shards` yet. |
+| `select` | `any`, `best` (`any`) | With `max_k`: which pairs a capped row holds, any `max_k` or the `max_k` nearest; see [Result cap](#result-cap). Not with `shards` yet. |
 | `exact_totals` | (`false`) | With `max_k`: decide every candidate, so that the counts are exact. |
 
 The bit-plane parser warns about a key it does not know: a misspelt key would otherwise have no effect.

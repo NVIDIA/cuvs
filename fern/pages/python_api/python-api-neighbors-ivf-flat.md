@@ -162,11 +162,12 @@ Supplemental parameters of an IVF-Flat range search.
 | --- | --- | --- |
 | `capacity_hint` | `int, default = 0` | Pairs reserved for the first search pass (0: a default from the number of queries). It does not change the result: the queries whose rows do not fit are searched again with exactly the space they need. Not used with ``max_k``. |
 | `max_k` | `int, default = 0` | At most ``max_k`` pairs per query (0: no cap). A query with more pairs gets a row of ``max_k`` of them, chosen by ``select``; rows of at most ``max_k`` pairs are the uncapped answer. IVF-Flat still scans every probed row, so the counts written to the ``total_neighbors`` output of range_search stay exact. |
+| `select` | `str, default = "any"` | Which pairs a capped row holds: "any" ``max_k`` of them (not the nearest, and not necessarily the same ones from one call to the next), sorted by index; or the ``max_k`` "best": the smallest distances (the largest similarities for "inner_product"), ties broken by the smaller index, sorted from the best (every row is then sorted that way, also without a cap). With "best" a search stages all of its pairs, so that it can rank them; its rows do not depend on the batch. |
 
 **Constructor**
 
 ```python
-def __init__(self, *, capacity_hint=0, max_k=0)
+def __init__(self, *, capacity_hint=0, max_k=0, select="any")
 ```
 
 **Members**
@@ -175,6 +176,7 @@ def __init__(self, *, capacity_hint=0, max_k=0)
 | --- | --- |
 | `get_handle` | method |
 | `max_k` | property |
+| `select` | property |
 | `capacity_hint` | property |
 
 ### get_handle
@@ -187,6 +189,12 @@ def get_handle(self)
 
 ```python
 def max_k(self)
+```
+
+### select
+
+```python
+def select(self)
 ```
 
 ### capacity_hint
@@ -458,8 +466,9 @@ for "inner_product". IVF-Flat scans the lists within the probe margins,
 or every list without margins; within the scanned lists the answer is
 exact. The result is a CSR matrix: the pairs of query ``q`` are
 ``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
-index) and the matching ``distances``. With ``search_params.max_k``, a
-row holds at most ``max_k`` pairs.
+index, or from the best with ``search_params.select`` "best") and the
+matching ``distances``. With ``search_params.max_k``, a row holds at
+most ``max_k`` pairs.
 
 **Parameters**
 
@@ -509,6 +518,10 @@ row holds at most ``max_k`` pairs.
 >>> truncated = status == ivf_flat.RANGE_TRUNCATED
 >>> bool((totals[truncated] > 5).all())
 True
+>>> # the 5 nearest pairs within the radius, sorted from the nearest
+>>> distances, indices, row_offsets = ivf_flat.range_search(
+...     ivf_flat.RangeSearchParams(max_k=5, select="best"), index,
+...     queries, 0.5)
 ```
 
 ## save

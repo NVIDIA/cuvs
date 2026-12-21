@@ -689,6 +689,10 @@ void cuvs_ivf_rabitq_bitplane_shards<T, IdxT>::set_search_param(const search_par
       }
     }
   }
+  if (search_param_.params.select != cuvs::neighbors::range_select::any) {
+    // The concatenation of the shards' rows is sorted by shard, not from the best pair.
+    throw std::runtime_error("shards: select: best is not supported yet");
+  }
   // The attach key: the placement and, for file rows, the reader options.
   const bool same_reader =
     search_param_.rows != rows_source::file || (attached_io_mode_ == search_param_.io_mode &&

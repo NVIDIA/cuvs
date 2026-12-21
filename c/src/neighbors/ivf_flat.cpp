@@ -47,6 +47,7 @@ void convert_c_range_search_params(cuvsIvfFlatRangeSearchParams params,
 {
   out->capacity_hint = params.capacity_hint;
   out->max_k         = params.max_k;
+  out->select        = cuvs::neighbors::range_c::range_select(params.select);
 }
 }  // namespace cuvs::neighbors::ivf_flat
 
@@ -507,8 +508,10 @@ extern "C" cuvsError_t cuvsIvfFlatRangeSearchParamsCreate(cuvsIvfFlatRangeSearch
 {
   return cuvs::core::translate_exceptions([=] {
     const cuvs::neighbors::ivf_flat::range_search_params defaults;
-    *params = new cuvsIvfFlatRangeSearchParams{.capacity_hint = defaults.capacity_hint,
-                                               .max_k         = defaults.max_k};
+    *params =
+      new cuvsIvfFlatRangeSearchParams{.capacity_hint = defaults.capacity_hint,
+                                       .max_k         = defaults.max_k,
+                                       .select = static_cast<cuvsRangeSelect>(defaults.select)};
   });
 }
 

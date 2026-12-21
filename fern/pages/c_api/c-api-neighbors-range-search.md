@@ -31,6 +31,25 @@ typedef enum {
 | `CUVS_RANGE_INCOMPLETE` | `2` |
 | `CUVS_RANGE_TRUNCATED` | `3` |
 
+<a id="cuvsrangeselect"></a>
+### cuvsRangeSelect
+
+Which pairs a row holds under the result cap (the `select` of an index's range search parameters, see "Result cap" above).
+
+```c
+typedef enum {
+  CUVS_RANGE_SELECT_ANY = 0,
+  CUVS_RANGE_SELECT_BEST = 1
+} cuvsRangeSelect;
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_RANGE_SELECT_ANY` | `0` |
+| `CUVS_RANGE_SELECT_BEST` | `1` |
+
 <a id="cuvsrangeresult-t"></a>
 ### cuvsRangeResult_t
 

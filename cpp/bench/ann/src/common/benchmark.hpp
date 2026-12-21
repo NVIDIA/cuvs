@@ -462,21 +462,112 @@ struct open_loop_conf {
 };
 inline open_loop_conf open_loop{};
 
-/** Per-thread scratch of the range mode's top-k path (candidates, scores, flags, counts). */
-inline std::vector<std::unique_ptr<ws_buffer>> topk_scratch_pool;
-inline std::mutex topk_scratch_mutex;
-
-inline auto get_topk_scratch(size_t size) -> ws_buffer&
+/**
+ * The memory of `b` in `loc`, or an error naming `what` and its size: ws_buffer::data returns null
+ * when its allocation fails, and the range mode's buffers are outputs of the searches, which must
+ * not be handed a null pointer. The failed allocation's error (not sticky) is cleared, so that the
+ * context stays usable.
+ */
+inline auto checked_data(const ws_buffer& b, MemoryType loc, const char* what) -> void*
 {
-  auto stream = get_stream_from_global_pool();
-  std::lock_guard guard(topk_scratch_mutex);
-  if (static_cast<int>(topk_scratch_pool.size()) < benchmark_n_threads) {
-    topk_scratch_pool.resize(benchmark_n_threads);
+  void* p = b.data(loc);
+  if (p == nullptr && b.size() > 0) {
+    size_t free_bytes = 0, total_bytes = 0;
+#ifndef BUILD_CPU_ONLY
+    (void)cudaGetLastError();
+    (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+#endif
+    throw std::runtime_error(
+      std::string("out of ") + (loc == MemoryType::kDevice ? "device" : "host") +
+      " memory: " + what + " of " + std::to_string(b.size()) + " bytes (device free " +
+      std::to_string(free_bytes) + " of " + std::to_string(total_bytes) + " bytes)");
   }
-  auto& b = topk_scratch_pool[benchmark_thread_id];
-  if (!b || b->size() < size) { b = std::make_unique<ws_buffer>(size, stream); }
-  return *b;
+  return p;
 }
+
+/** Whether an error is the device running out of memory (checked buffers, rmm, raft, cudaMalloc) */
+inline auto is_out_of_device_memory(const std::exception& e) -> bool
+{
+  const std::string m = e.what();
+  for (const char* s : {"out of device memory",
+                        "out_of_memory",
+                        "Failed to allocate",
+                        "cudaErrorMemoryAllocation",
+                        "cudaMalloc failed with code 2"}) {
+    if (m.find(s) != std::string::npos) { return true; }
+  }
+  return false;
+}
+
+/**
+ * The rows of the top-k path's refine in pinned host memory, as the pointer its re-score kernel
+ * reads them through (over the bus). The dataset holds one copy of its rows: a device copy moves to
+ * host memory first (which frees it), a host copy is pinned in place, pinned rows stay as they are.
+ */
+template <typename T, typename DatasetT>
+auto host_refine_rows(const DatasetT& dataset) -> const T*
+{
+#ifndef BUILD_CPU_ONLY
+  bool on_device = true;
+  try {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, dataset.base_set()) == cudaSuccess) {
+      on_device = attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+    }
+  } catch (const std::exception&) {
+    // A device copy that cannot be allocated: it is moved to host memory as well.
+  }
+  (void)cudaGetLastError();
+  if (on_device) { (void)dataset.base_set(MemoryType::kHost); }
+  const T* rows = dataset.base_set(MemoryType::kHostPinned);
+  void* mapped  = nullptr;
+  if (cudaHostGetDevicePointer(&mapped, const_cast<T*>(rows), 0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    throw std::runtime_error("the pinned refine rows are not accessible from the device");
+  }
+  return reinterpret_cast<const T*>(mapped);
+#else
+  return dataset.base_set(MemoryType::kHost);
+#endif
+}
+
+/**
+ * The scratch of the range mode's top-k path (candidates, scores, flags, counts) for one caller of
+ * one benchmark: released when it ends (once the device is idle), so that each configuration starts
+ * with the memory a fresh process would have, whatever the top-k of an earlier one.
+ */
+class topk_scratch {
+ public:
+  topk_scratch() = default;
+  explicit topk_scratch(size_t size)
+    : buf_{std::make_unique<ws_buffer>(size, get_stream_from_global_pool())}
+  {
+  }
+  topk_scratch(topk_scratch&&) noexcept = default;
+  auto operator=(topk_scratch&& other) noexcept -> topk_scratch&
+  {
+    if (this != &other) {
+      release();
+      buf_ = std::move(other.buf_);
+    }
+    return *this;
+  }
+  topk_scratch(const topk_scratch&)                    = delete;
+  auto operator=(const topk_scratch&) -> topk_scratch& = delete;
+  ~topk_scratch() noexcept { release(); }
+  [[nodiscard]] auto buffer() const -> const ws_buffer& { return *buf_; }
+
+ private:
+  void release() noexcept
+  {
+#ifndef BUILD_CPU_ONLY
+    // the searches that wrote it run on other streams
+    if (buf_) { (void)cudaDeviceSynchronize(); }
+#endif
+    buf_.reset();
+  }
+  std::unique_ptr<ws_buffer> buf_;
+};
 
 inline void copy_to_host(void* dst, const void* src, size_t bytes)
 {
@@ -589,16 +680,18 @@ struct range_inputs : public range_inputs_base {
     } else {
 #ifndef BUILD_CPU_ONLY
       if (!base_type_queries_) {
-        auto stream        = get_stream_from_global_pool();
-        base_type_queries_ = std::make_unique<ws_buffer>(n_queries * dim * sizeof(T), stream);
+        // Kept only once converted: after a failure, the next call allocates and converts again.
+        auto stream     = get_stream_from_global_pool();
+        auto buf        = std::make_unique<ws_buffer>(n_queries * dim * sizeof(T), stream);
+        auto* converted = reinterpret_cast<T*>(
+          detail::checked_data(*buf, MemoryType::kDevice, "the top-k queries"));
         topk_range_ops_instance<T>.convert_queries(
-          query_data(MemoryType::kDevice),
-          reinterpret_cast<T*>(base_type_queries_->data(MemoryType::kDevice)),
-          n_queries * dim,
-          stream);
+          query_data(MemoryType::kDevice), converted, n_queries * dim, stream);
         detail::sync_stream(stream);
+        base_type_queries_ = std::move(buf);
       }
-      return reinterpret_cast<const T*>(base_type_queries_->data(MemoryType::kDevice));
+      return reinterpret_cast<const T*>(
+        detail::checked_data(*base_type_queries_, MemoryType::kDevice, "the top-k queries"));
 #else
       throw std::runtime_error("the top-k path of the range mode needs a GPU build");
 #endif
@@ -608,18 +701,21 @@ struct range_inputs : public range_inputs_base {
   /** Queries in the given memory type. */
   [[nodiscard]] auto query_data(MemoryType mem) const -> const QT*
   {
+    // Allocated (and checked) before the copy, which would otherwise copy to a null buffer.
+    auto* p = detail::checked_data(*queries, mem, "the range queries");
     if (mem == MemoryType::kDevice) {
       queries->transfer_data(MemoryType::kDevice, MemoryType::kHost);
     }
-    return reinterpret_cast<const QT*>(queries->data(mem));
+    return reinterpret_cast<const QT*>(p);
   }
   /** Radii in the given memory type. */
   [[nodiscard]] auto radii_data(MemoryType mem) const -> const float*
   {
+    auto* p = detail::checked_data(*radii, mem, "the range radii");
     if (mem == MemoryType::kDevice) {
       radii->transfer_data(MemoryType::kDevice, MemoryType::kHost);
     }
-    return reinterpret_cast<const float*>(radii->data(mem));
+    return reinterpret_cast<const float*>(p);
   }
 };
 
@@ -656,11 +752,14 @@ auto make_range_inputs(const configuration::dataset_conf& dataset_conf,
   in->dim       = n_cols;
   auto stream   = get_stream_from_global_pool();
   in->queries   = std::make_unique<ws_buffer>(host_queries.size() * sizeof(QT), stream);
-  std::memcpy(
-    in->queries->data(MemoryType::kHost), host_queries.data(), host_queries.size() * sizeof(QT));
+  std::memcpy(detail::checked_data(*in->queries, MemoryType::kHost, "the range queries"),
+              host_queries.data(),
+              host_queries.size() * sizeof(QT));
   const auto& radii = in->groundtruth->radii();
   in->radii         = std::make_unique<ws_buffer>(radii.size() * sizeof(float), stream);
-  std::memcpy(in->radii->data(MemoryType::kHost), radii.data(), radii.size() * sizeof(float));
+  std::memcpy(detail::checked_data(*in->radii, MemoryType::kHost, "the range radii"),
+              radii.data(),
+              radii.size() * sizeof(float));
   detail::range_inputs_registry.push_back(in);
   return in;
 }
@@ -903,10 +1002,41 @@ void bench_range_search(::benchmark::State& state,
   const int64_t topk          = topk_path ? sp_json.at("topk").get<int64_t>() : 0;
   const bool refine           = topk_path && sp_json.value("refine", false);
   const bool larger_is_better = dataset->distance() == "inner_product";
+  // Where the refine rows live: on the device (`refine_rows: device`), in pinned host memory read
+  // over the bus (`host`), or `auto` (the default): on the device, moving to host memory when their
+  // device copy leaves the untimed set-up too little memory, for the algorithms whose stock search
+  // has its own refine (CAGRA, IVF-PQ: a refine there replaces theirs). For the others `auto` is
+  // the device: the refine is an add-on of this mode, and an add-on that does not fit fails.
+  const std::string refine_rows_mode = sp_json.value("refine_rows", std::string{"auto"});
+  const bool stock_refines           = index.algo == "cuvs_cagra" || index.algo == "cuvs_ivf_pq";
+  const bool rows_fallback =
+    refine && refine_rows_mode == "auto" && stock_refines && state.threads() == 1;
+  // The repeated runs of a configuration (gbench's warm-up, repetitions) keep its rows in host
+  // memory once its first run moved them there, and so do the later configurations of an index
+  // beside which the device row copy itself did not fit.
+  static std::string rows_host_config;  // NOLINT
+  static std::string rows_host_index;   // NOLINT
+  const bool rows_known_host =
+    rows_fallback && (rows_host_config == state.name() || rows_host_index == index.file);
+  bool rows_host = refine && (refine_rows_mode == "host" || rows_known_host);
+  std::string rows_fallback_reason;
+  // Errors of the set-up and the timed loop; a refine whose device rows leave too little memory is
+  // labelled as such.
+  auto fail = [&](const std::string& where, const std::exception& e) {
+    std::string m = where + ": " + e.what();
+    if (refine && !rows_host && detail::is_out_of_device_memory(e)) {
+      m = "refine does not fit (device row copy): " + m;
+    }
+    state.SkipWithError(m);
+  };
   // A result cap (`max_k`, the algorithm's own range search) or the top-k path's `topk` bounds
   // the pairs of a query: the quality is then also measured against the capped truth.
   const int64_t max_k = sp_json.value("max_k", int64_t{0});
   const int64_t cap_k = max_k > 0 ? max_k : topk;
+  // A best-k answer (`select: best` under a cap, or the top-k path, which keeps the nearest `topk`
+  // candidates) is also measured against the nearest pairs within the radius.
+  const std::string select = sp_json.value("select", std::string{"any"});
+  const bool best_k        = cap_k > 0 && (topk_path || select == "best");
 
   const std::size_t n_queries      = sp_json["n_queries"];
   const std::size_t query_set_size = (inputs->n_queries / n_queries) * n_queries;
@@ -922,6 +1052,14 @@ void bench_range_search(::benchmark::State& state,
   }
   if (max_k < 0) {
     state.SkipWithError("max_k must not be negative (0: no cap)");
+    return;
+  }
+  if (select != "any" && select != "best") {
+    state.SkipWithError("select must be any or best");
+    return;
+  }
+  if (topk_path && sp_json.contains("select")) {
+    state.SkipWithError("select picks the pairs of the algorithm's own capped range search");
     return;
   }
   if (topk_path && max_k > 0) {
@@ -941,6 +1079,16 @@ void bench_range_search(::benchmark::State& state,
     }
     if (refine && !std::is_same_v<QT, float>) {
       state.SkipWithError("refine needs float queries (float or half datasets).");
+      return;
+    }
+    if (refine_rows_mode != "auto" && refine_rows_mode != "device" && refine_rows_mode != "host") {
+      state.SkipWithError("refine_rows must be auto, device or host");
+      return;
+    }
+    if (refine && sp_json.value("refine_ratio", 1.0) > 1.0) {
+      // The refine moves the dataset's rows, so the base set the algorithm was given for its own
+      // refine would be gone.
+      state.SkipWithError("refine re-scores the candidates itself: drop the refine_ratio");
       return;
     }
   }
@@ -990,9 +1138,25 @@ void bench_range_search(::benchmark::State& state,
       return;
     }
     if (search_param->needs_dataset()) {
+      // With the refine rows in pinned host memory, an algorithm that reads the base set from the
+      // host gets that copy: the dataset holds one copy of its rows, which another type moves.
+      const auto mem = current_algo_props->dataset_memory_type;
+      const bool host_memory =
+        mem == MemoryType::kHost || mem == MemoryType::kHostMmap || mem == MemoryType::kHostPinned;
+      // Host rows would free a base set the algorithm searches on the device.
+      if (refine && refine_rows_mode == "host" && !host_memory) {
+        state.SkipWithError("refine_rows: host would move the base set the algorithm searches");
+        return;
+      }
       try {
-        a->set_search_dataset(dataset->base_set(current_algo_props->dataset_memory_type),
-                              dataset->base_set_size());
+        const T* base_rows = nullptr;
+        if (refine && rows_host && host_memory) {
+          (void)detail::host_refine_rows<T>(*dataset);
+          base_rows = dataset->base_set(MemoryType::kHostPinned);
+        } else {
+          base_rows = dataset->base_set(mem);
+        }
+        a->set_search_dataset(base_rows, dataset->base_set_size());
       } catch (const std::exception& ex) {
         state.SkipWithError(
           "The algorithm '" + index.name +
@@ -1013,10 +1177,24 @@ void bench_range_search(::benchmark::State& state,
       (void)inputs->radii_data(current_algo_props->query_memory_type);
       if (topk_path) {
         (void)inputs->template base_type_queries<T>();
-        if (refine) { (void)dataset->base_set(MemoryType::kDevice); }
+        if (refine && !rows_host) {
+          try {
+            (void)dataset->base_set(MemoryType::kDevice);
+          } catch (const std::exception& ex) {
+            if (!rows_fallback || !detail::is_out_of_device_memory(ex)) { throw; }
+#ifndef BUILD_CPU_ONLY
+            (void)cudaGetLastError();
+#endif
+            rows_host            = true;
+            rows_fallback_reason = ex.what();
+            rows_host_config     = state.name();
+            rows_host_index      = index.file;
+          }
+        }
+        if (refine && rows_host) { (void)detail::host_refine_rows<T>(*dataset); }
       }
     } catch (const std::exception& ex) {
-      state.SkipWithError("Preparing the range inputs: " + std::string(ex.what()));
+      fail("Preparing the range inputs", ex);
       return;
     }
     load_barrier.arrive(state.threads());
@@ -1052,13 +1230,27 @@ void bench_range_search(::benchmark::State& state,
   float distance_sign     = 1.0f;
   if (topk_path) {
     queries_base = inputs->template base_type_queries<T>();
-    if (refine) { dataset_rows = dataset->base_set(MemoryType::kDevice); }
+    if (refine) {
+      dataset_rows =
+        rows_host ? detail::host_refine_rows<T>(*dataset) : dataset->base_set(MemoryType::kDevice);
+    }
   }
+  // Moves the refine rows to host memory (freeing their device copy) after `reason`.
+  auto rows_to_host = [&](const std::string& reason) {
+#ifndef BUILD_CPU_ONLY
+    (void)cudaGetLastError();
+#endif
+    rows_host            = true;
+    rows_fallback_reason = reason;
+    rows_host_config     = state.name();
+    dataset_rows         = detail::host_refine_rows<T>(*dataset);
+  };
 
   // Buffers of one caller of the range search (the benchmark thread, or one server of the
   // open-loop mode): the CSR output and, for the top-k path, the candidates and their scores.
   // They come from the per-thread pools of the calling thread.
   struct range_ctx {
+    detail::topk_scratch scratch;
     int64_t* indices     = nullptr;
     float* distances     = nullptr;
     int64_t* offsets     = nullptr;
@@ -1072,12 +1264,13 @@ void bench_range_search(::benchmark::State& state,
     const size_t idx_bytes  = align(cap * sizeof(int64_t));
     const size_t dist_bytes = align(cap * sizeof(float));
     const size_t off_bytes  = (n_queries + 1) * sizeof(int64_t);
-    auto& out_buf  = get_result_buffer_from_global_pool(idx_bytes + dist_bytes + off_bytes);
-    auto* out_base = reinterpret_cast<uint8_t*>(out_buf.data(mem));
-    c.indices      = reinterpret_cast<int64_t*>(out_base);
-    c.distances    = reinterpret_cast<float*>(out_base + idx_bytes);
-    c.offsets      = reinterpret_cast<int64_t*>(out_base + idx_bytes + dist_bytes);
-    c.capacity     = cap;
+    auto& out_buf = get_result_buffer_from_global_pool(idx_bytes + dist_bytes + off_bytes);
+    auto* out_base =
+      reinterpret_cast<uint8_t*>(detail::checked_data(out_buf, mem, "the range output"));
+    c.indices   = reinterpret_cast<int64_t*>(out_base);
+    c.distances = reinterpret_cast<float*>(out_base + idx_bytes);
+    c.offsets   = reinterpret_cast<int64_t*>(out_base + idx_bytes + dist_bytes);
+    c.capacity  = cap;
   };
   auto make_ctx = [&](size_t cap) -> range_ctx {
     range_ctx c;
@@ -1087,8 +1280,9 @@ void bench_range_search(::benchmark::State& state,
       const size_t ids_bytes = align(nk * sizeof(int64_t));
       const size_t d_bytes   = align(nk * sizeof(float));
       const size_t f_bytes   = align(nk);
-      auto& scratch = detail::get_topk_scratch(ids_bytes + d_bytes + f_bytes + n_queries * 8);
-      auto* base    = reinterpret_cast<uint8_t*>(scratch.data(MemoryType::kDevice));
+      c.scratch              = detail::topk_scratch(ids_bytes + d_bytes + f_bytes + n_queries * 8);
+      auto* base             = reinterpret_cast<uint8_t*>(
+        detail::checked_data(c.scratch.buffer(), MemoryType::kDevice, "the top-k candidates"));
       c.cand_ids    = reinterpret_cast<int64_t*>(base);
       c.cand_dists  = reinterpret_cast<float*>(base + ids_bytes);
       c.cand_flags  = base + ids_bytes + d_bytes;
@@ -1096,7 +1290,22 @@ void bench_range_search(::benchmark::State& state,
     }
     return c;
   };
-  range_ctx ctx = make_ctx(capacity);
+  range_ctx ctx;
+  try {
+    ctx = make_ctx(capacity);
+  } catch (const std::exception& ex) {
+    if (!rows_fallback || rows_host || !detail::is_out_of_device_memory(ex)) {
+      fail("Allocating the range buffers", ex);
+      return;
+    }
+    try {
+      rows_to_host(ex.what());
+      ctx = make_ctx(capacity);
+    } catch (const std::exception& ex2) {
+      fail("Allocating the range buffers", ex2);
+      return;
+    }
+  }
 
   // One call: `m` (at most n_queries) queries from `offset`, through the algorithm's range search
   // or top-k + optional refine + cut.
@@ -1191,6 +1400,36 @@ void bench_range_search(::benchmark::State& state,
       } catch (const std::exception& e) {
         state.SkipWithError("Top-k search: " + std::string(e.what()));
         return;
+      }
+    }
+    if (rows_fallback && !rows_host) {
+      // One untimed call with the refine rows on the device; if it runs out of memory (the stock
+      // search's workspace, beside the rows), the rows move to host memory and it runs once more.
+      auto preflight = [&]() {
+        (void)run_batch(*a, ctx, 0, n_queries, false);
+        detail::sync_stream(dynamic_cast<const algo_gpu&>(*a).get_sync_stream());
+      };
+      try {
+        preflight();
+      } catch (const std::exception& e) {
+        if (!detail::is_out_of_device_memory(e)) {
+          fail("Top-k search", e);
+          return;
+        }
+        try {
+          rows_to_host(e.what());
+          preflight();
+        } catch (const std::exception& e2) {
+          fail("Top-k search", e2);
+          return;
+        }
+      }
+    }
+    if (refine && state.thread_index() == 0) {
+      state.counters.insert({{"refine_rows_host", rows_host ? 1.0 : 0.0}});
+      if (!rows_fallback_reason.empty()) {
+        log_warn("refine rows: host (device copy left too little memory: %s)",
+                 rows_fallback_reason.c_str());
       }
     }
     // The page-cache protocol of the files the search reads (`rows: file` or `levels: file`, read
@@ -1505,7 +1744,7 @@ void bench_range_search(::benchmark::State& state,
             n_rerun_overflow += out.n_rerun_overflow;
             n_rerun_incomplete += out.n_rerun_incomplete;
           } catch (const std::exception& e) {
-            state.SkipWithError("Benchmark loop: " + std::string(e.what()));
+            fail("Benchmark loop", e);
             break;
           }
         }
@@ -1575,10 +1814,12 @@ void bench_range_search(::benchmark::State& state,
   dynamic_cast<algo<T>*>(current_algo.get())->copy().swap(a);
   range_metrics metrics;
   capped_metrics capped;
-  size_t n_truncated   = 0;
-  size_t n_lower_bound = 0;  // truncated queries whose total is a lower bound
-  size_t n_returned    = 0;
-  size_t n_duplicates  = 0;
+  capped_metrics best;
+  const std::vector<float>* kth = best_k ? &gt.kth_best(static_cast<size_t>(cap_k)) : nullptr;
+  size_t n_truncated            = 0;
+  size_t n_lower_bound          = 0;  // truncated queries whose total is a lower bound
+  size_t n_returned             = 0;
+  size_t n_duplicates           = 0;
   std::vector<int64_t> row;
   std::vector<int64_t> h_offsets(n_queries + 1);
   std::vector<int64_t> h_indices;
@@ -1643,6 +1884,11 @@ void bench_range_search(::benchmark::State& state,
       const auto counts = gt.compare(b + i, row.data(), n_unique);
       metrics.add(counts);
       if (cap_k > 0) { capped.add(counts, static_cast<size_t>(cap_k)); }
+      if (best_k) {
+        const auto [num, den] =
+          gt.compare_best(b + i, row.data(), n_unique, static_cast<size_t>(cap_k), *kth);
+        best.add(num, den);
+      }
       if (query_log) {
         q_index.push_back(static_cast<int64_t>(b + i));
         q_true.push_back(static_cast<int64_t>(counts.n_true));
@@ -1711,6 +1957,12 @@ void bench_range_search(::benchmark::State& state,
     state.counters.insert({{"capped_recall_mean", capped.recall_mean()}});
     state.counters.insert({{"capped_share_q_recall_ge_0.99", capped.share_ge_0_99()}});
     state.counters.insert({{"capped_meets_target", capped.share_ge_0_99() >= 0.99 ? 1.0 : 0.0}});
+  }
+  if (best_k) {
+    state.counters.insert({{"best_recall", best.recall()}});
+    state.counters.insert({{"best_recall_mean", best.recall_mean()}});
+    state.counters.insert({{"best_share_q_recall_ge_0.99", best.share_ge_0_99()}});
+    state.counters.insert({{"best_meets_target", best.share_ge_0_99() >= 0.99 ? 1.0 : 0.0}});
   }
   if (max_k > 0) {
     state.counters.insert({{"total_lower_bound_share", static_cast<double>(n_lower_bound) / nq}});
@@ -1784,6 +2036,10 @@ void bench_range_search(::benchmark::State& state,
                            "capped_recall_mean",
                            "capped_share_q_recall_ge_0.99",
                            "capped_meets_target",
+                           "best_recall",
+                           "best_recall_mean",
+                           "best_share_q_recall_ge_0.99",
+                           "best_meets_target",
                            "total_lower_bound_share",
                            "file_reads_per_query",
                            "file_bytes_per_query"}) {
@@ -2292,7 +2548,6 @@ inline auto run_main(int argc, char** argv) -> int
     inputs->release();
   }
   detail::range_inputs_registry.clear();
-  detail::topk_scratch_pool.clear();
   reset_global_device_resources();
   return 0;
 }

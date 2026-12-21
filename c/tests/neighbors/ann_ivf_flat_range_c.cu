@@ -1118,4 +1118,215 @@ TEST(IvfFlatRangeCMaxK, CappedRowsStatusesAndTotals)
   EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }
 
+/** Pairs of every row of `h` ordered from the best (smaller distance, then smaller index). */
+auto best_first(const rt::host_csr& h, bool similarity) -> rt::host_csr
+{
+  rt::host_csr out = h;
+  for (int64_t q = 0; q < h.n_rows(); q++) {
+    std::vector<std::pair<float, int64_t>> row;
+    for (int64_t i = h.offsets[q]; i < h.offsets[q + 1]; i++) {
+      row.emplace_back(h.distances[i], h.indices[i]);
+    }
+    std::sort(row.begin(), row.end(), [&](const auto& a, const auto& b) {
+      if (a.first != b.first) { return similarity ? a.first > b.first : a.first < b.first; }
+      return a.second < b.second;
+    });
+    for (int64_t i = 0; i < int64_t(row.size()); i++) {
+      out.distances[h.offsets[q] + i] = row[i].first;
+      out.indices[h.offsets[q] + i]   = row[i].second;
+    }
+  }
+  return out;
+}
+
+/** The first min(k, count) pairs of every row of `h` (k = 0: all of them). */
+auto prefix(const rt::host_csr& h, int64_t k) -> rt::host_csr
+{
+  rt::host_csr out;
+  out.offsets.push_back(0);
+  for (int64_t q = 0; q < h.n_rows(); q++) {
+    const int64_t len = h.offsets[q + 1] - h.offsets[q];
+    const int64_t m   = k == 0 ? len : std::min(len, k);
+    out.indices.insert(
+      out.indices.end(), h.indices.begin() + h.offsets[q], h.indices.begin() + h.offsets[q] + m);
+    out.distances.insert(out.distances.end(),
+                         h.distances.begin() + h.offsets[q],
+                         h.distances.begin() + h.offsets[q] + m);
+    out.offsets.push_back(out.offsets.back() + m);
+  }
+  return out;
+}
+
+/**
+ * select = CUVS_RANGE_SELECT_BEST: rows are the best min(k, count) pairs of the uncapped answer
+ * (every probed list: the brute-force answer within the radius), sorted from the best, ties
+ * (duplicated rows) broken by the smaller index, in both forms; k = 1, a cut inside a tie, k above
+ * every count and no cap. L2 and inner product.
+ */
+TEST(IvfFlatRangeCSelect, BestRowsAreTheTopK)
+{
+  raft::resources rr;
+  auto stream      = raft::resource::get_cuda_stream(rr);
+  const int64_t n0 = 3000, n_dup = 600, dim = 12, nq = 26;
+  const int64_t n = n0 + n_dup;
+  auto data       = random_data(rr, n * dim, 9, 0.f, 1.f);
+  auto queries    = random_data(rr, nq * dim, 10, 0.f, 1.f);
+  // rows n0.. copy rows 0..n_dup: ties of equal distances
+  raft::copy(data.data() + n0 * dim, data.data(), n_dup * dim, stream);
+  for (auto metric : {L2Expanded, InnerProduct}) {
+    const auto m   = metric == L2Expanded ? DistanceType::L2Expanded : DistanceType::InnerProduct;
+    const bool sim = metric == InnerProduct;
+    auto dist = rt::brute_force_distances<float>(rr, data.data(), n, queries.data(), nq, dim, m);
+    const auto r60 = rt::kth_radii(dist, n, nq, m, 60);
+    const auto r61 = rt::kth_radii(dist, n, nq, m, 61);
+    std::vector<float> radii(nq);
+    for (int64_t qi = 0; qi < nq; qi++) {
+      radii[qi] = 0.5f * (r60[qi] + r61[qi]);
+    }
+    rmm::device_uvector<float> d_radii(nq, stream);
+    rmm::device_uvector<int64_t> d_totals(nq, stream);
+    raft::update_device(d_radii.data(), radii.data(), nq, stream);
+    raft::resource::sync_stream(rr);
+
+    cuvsResources_t res;
+    ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+    {
+      SCOPED_TRACE(testing::Message() << "metric " << int(metric));
+      c_index idx(res, data.data(), n, dim, metric, 16);
+      cuvsIvfFlatRangeSearchParams_t sp;
+      ASSERT_EQ(cuvsIvfFlatRangeSearchParamsCreate(&sp), CUVS_SUCCESS);
+      EXPECT_EQ(sp->select, CUVS_RANGE_SELECT_ANY);
+      tensor q(queries.data(), {nq, dim}, kF32), r(d_radii.data(), {nq}, kF32);
+      tensor totals(d_totals.data(), {nq}, kI64);
+      rmm::device_uvector<uint8_t> d_status(nq, stream);
+      tensor status(d_status.data(), {nq}, kU8);
+      auto owning = [&](cuvsRangeSelect select, int64_t max_k, std::vector<uint8_t>* st) {
+        sp->select = select;
+        sp->max_k  = max_k;
+        cuvsRangeResult_t result;
+        EXPECT_EQ(cuvsRangeResultCreate(&result), CUVS_SUCCESS);
+        EXPECT_EQ(cuvsIvfFlatRangeSearchAlloc(res,
+                                              sp,
+                                              idx.index,
+                                              q.get(),
+                                              r.get(),
+                                              nullptr,
+                                              nullptr,
+                                              result,
+                                              status.get(),
+                                              totals.get(),
+                                              cuvsFilter{0, NO_FILTER}),
+                  CUVS_SUCCESS)
+          << last_error();
+        auto h = result_to_host(res, result);
+        EXPECT_EQ(cuvsRangeResultDestroy(result), CUVS_SUCCESS);
+        st->resize(nq);
+        raft::update_host(st->data(), d_status.data(), nq, stream);
+        raft::resource::sync_stream(rr);
+        return h;
+      };
+      auto caller_owned =
+        [&](int64_t max_k, int64_t capacity, bool with_distances, cuvsError_t* err) {
+          sp->select = CUVS_RANGE_SELECT_BEST;
+          sp->max_k  = max_k;
+          rmm::device_uvector<int64_t> d_offsets(nq + 1, stream), d_indices(capacity, stream);
+          rmm::device_uvector<int64_t> d_nn(1, stream);
+          rmm::device_uvector<float> d_dist(capacity, stream);
+          // the slots of unwritten rows (and absent distances) are copied back too: initialize them
+          RAFT_CUDA_TRY(cudaMemsetAsync(
+            d_indices.data(), 0xff, d_indices.size() * sizeof(int64_t), stream.get()));
+          RAFT_CUDA_TRY(
+            cudaMemsetAsync(d_dist.data(), 0, d_dist.size() * sizeof(float), stream.get()));
+          RAFT_CUDA_TRY(cudaMemsetAsync(d_nn.data(), 0, sizeof(int64_t), stream.get()));
+          tensor offs(d_offsets.data(), {nq + 1}, kI64), inds(d_indices.data(), {capacity}, kI64);
+          tensor dists(d_dist.data(), {capacity}, kF32), nn(d_nn.data(), {1}, kI64);
+          *err = cuvsIvfFlatRangeSearch(res,
+                                        sp,
+                                        idx.index,
+                                        q.get(),
+                                        r.get(),
+                                        nullptr,
+                                        nullptr,
+                                        offs.get(),
+                                        inds.get(),
+                                        with_distances ? dists.get() : nullptr,
+                                        nn.get(),
+                                        nullptr,
+                                        nullptr,
+                                        cuvsFilter{0, NO_FILTER});
+          if (*err != CUVS_SUCCESS) { return rt::host_csr{}; }
+          return rt::to_host_csr(rr, d_offsets.data(), nq, d_indices.data(), d_dist.data());
+        };
+
+      std::vector<uint8_t> st;
+      const auto full = owning(CUVS_RANGE_SELECT_ANY, 0, &st);
+      const auto best = best_first(full, sim);
+      int64_t most    = 0;
+      for (int64_t qi = 0; qi < nq; qi++) {
+        most = std::max(most, full.offsets[qi + 1] - full.offsets[qi]);
+      }
+      ASSERT_GT(most, 30);
+      // a cut inside a tie: the first query whose sorted row has equal distances at i, i + 1
+      int64_t k_tie = 0;
+      for (int64_t qi = 0; qi < nq && k_tie == 0; qi++) {
+        for (int64_t i = best.offsets[qi];
+             i + 1 < best.offsets[qi + 1] && i - best.offsets[qi] < 50;
+             i++) {
+          if (best.distances[i] == best.distances[i + 1]) {
+            k_tie = i - best.offsets[qi] + 1;
+            break;
+          }
+        }
+      }
+      ASSERT_GT(k_tie, 0) << "no tie among the duplicated rows";
+      for (int64_t k : {int64_t{1}, int64_t{30}, k_tie, most + 1, int64_t{0}}) {
+        SCOPED_TRACE(testing::Message() << "k " << k);
+        auto got = owning(CUVS_RANGE_SELECT_BEST, k, &st);
+        rt::expect_identical(got, prefix(best, k));
+        std::vector<int64_t> t(nq);
+        raft::update_host(t.data(), d_totals.data(), nq, stream);
+        raft::resource::sync_stream(rr);
+        for (int64_t qi = 0; qi < nq; qi++) {
+          const int64_t want = full.offsets[qi + 1] - full.offsets[qi];
+          EXPECT_EQ(t[qi], want) << "query " << qi;
+          EXPECT_EQ(st[qi], k > 0 && want > k ? CUVS_RANGE_TRUNCATED : CUVS_RANGE_COMPLETE)
+            << "query " << qi;
+        }
+        if (k > 0) {
+          cuvsError_t err;
+          auto co = caller_owned(k, nq * k, true, &err);
+          ASSERT_EQ(err, CUVS_SUCCESS) << last_error();
+          rt::expect_identical(co, prefix(best, k));
+        }
+      }
+      // without the distances output, the same rows; an unknown select is rejected
+      cuvsError_t err;
+      auto no_dist = caller_owned(10, nq * 10, false, &err);
+      ASSERT_EQ(err, CUVS_SUCCESS) << last_error();
+      const auto want = prefix(best, 10);
+      EXPECT_EQ(no_dist.offsets, want.offsets);
+      EXPECT_EQ(no_dist.indices, want.indices);
+      sp->select = static_cast<cuvsRangeSelect>(7);
+      sp->max_k  = 0;
+      cuvsRangeResult_t result;
+      ASSERT_EQ(cuvsRangeResultCreate(&result), CUVS_SUCCESS);
+      EXPECT_EQ(cuvsIvfFlatRangeSearchAlloc(res,
+                                            sp,
+                                            idx.index,
+                                            q.get(),
+                                            r.get(),
+                                            nullptr,
+                                            nullptr,
+                                            result,
+                                            nullptr,
+                                            nullptr,
+                                            cuvsFilter{0, NO_FILTER}),
+                CUVS_ERROR);
+      EXPECT_EQ(cuvsRangeResultDestroy(result), CUVS_SUCCESS);
+      EXPECT_EQ(cuvsIvfFlatRangeSearchParamsDestroy(sp), CUVS_SUCCESS);
+    }
+    EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+  }
+}
+
 }  // namespace

@@ -21,6 +21,8 @@ from cuvs.neighbors.range_calibration.range_calibration cimport (
     CUVS_RANGE_PROBE_RULE_AUTO,
     CUVS_RANGE_PROBE_RULE_CAP,
     CUVS_RANGE_PROBE_RULE_GAP,
+    CUVS_RANGE_SELECT_ANY,
+    CUVS_RANGE_SELECT_BEST,
     RangeCalibration,
     _copy_range_result,
     cuvsRangeCalibrationParams_t,
@@ -414,6 +416,9 @@ def search(SearchParams search_params,
     return (distances, neighbors)
 
 
+_RANGE_SELECTS = {"any": CUVS_RANGE_SELECT_ANY, "best": CUVS_RANGE_SELECT_BEST}
+
+
 cdef class RangeSearchParams:
     """
     Supplemental parameters of an IVF-Flat range search.
@@ -431,6 +436,15 @@ cdef class RangeSearchParams:
         at most ``max_k`` pairs are the uncapped answer. IVF-Flat still
         scans every probed row, so the counts written to the
         ``total_neighbors`` output of :py:func:`range_search` stay exact.
+    select : str, default = "any"
+        Which pairs a capped row holds: "any" ``max_k`` of them (not the
+        nearest, and not necessarily the same ones from one call to the
+        next), sorted by index; or the ``max_k`` "best": the smallest
+        distances (the largest similarities for "inner_product"), ties
+        broken by the smaller index, sorted from the best (every row is then
+        sorted that way, also without a cap). With "best" a search stages
+        all of its pairs, so that it can rank them; its rows do not depend
+        on the batch.
     """
 
     def __cinit__(self):
@@ -441,9 +455,13 @@ cdef class RangeSearchParams:
         if self.params != NULL:
             check_cuvs(cuvsIvfFlatRangeSearchParamsDestroy(self.params))
 
-    def __init__(self, *, capacity_hint=0, max_k=0):
+    def __init__(self, *, capacity_hint=0, max_k=0, select="any"):
         self.params.capacity_hint = capacity_hint
         self.params.max_k = max_k
+        if select not in _RANGE_SELECTS:
+            raise ValueError(
+                f"select must be 'any' or 'best', not {select!r}")
+        self.params.select = <cuvsRangeSelect><int>_RANGE_SELECTS[select]
 
     def get_handle(self):
         return <size_t> self.params
@@ -451,6 +469,12 @@ cdef class RangeSearchParams:
     @property
     def max_k(self):
         return self.params.max_k
+
+    @property
+    def select(self):
+        for name, value in _RANGE_SELECTS.items():
+            if value == self.params.select:
+                return name
 
     @property
     def capacity_hint(self):
@@ -480,8 +504,9 @@ def range_search(RangeSearchParams search_params not None,
     or every list without margins; within the scanned lists the answer is
     exact. The result is a CSR matrix: the pairs of query ``q`` are
     ``indices[row_offsets[q]:row_offsets[q + 1]]`` (sorted by increasing
-    index) and the matching ``distances``. With ``search_params.max_k``, a
-    row holds at most ``max_k`` pairs.
+    index, or from the best with ``search_params.select`` "best") and the
+    matching ``distances``. With ``search_params.max_k``, a row holds at
+    most ``max_k`` pairs.
 
     Parameters
     ----------
@@ -549,6 +574,10 @@ def range_search(RangeSearchParams search_params not None,
     >>> truncated = status == ivf_flat.RANGE_TRUNCATED
     >>> bool((totals[truncated] > 5).all())
     True
+    >>> # the 5 nearest pairs within the radius, sorted from the nearest
+    >>> distances, indices, row_offsets = ivf_flat.range_search(
+    ...     ivf_flat.RangeSearchParams(max_k=5, select="best"), index,
+    ...     queries, 0.5)
     """
     if not index.trained:
         raise ValueError("Index needs to be built before calling search.")

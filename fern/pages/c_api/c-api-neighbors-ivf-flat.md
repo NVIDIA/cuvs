@@ -332,6 +332,7 @@ Parameters of an IVF-Flat range search.
 struct cuvsIvfFlatRangeSearchParams {
   int64_t capacity_hint;
   int64_t max_k;
+  cuvsRangeSelect select;
 };
 ```
 
@@ -341,6 +342,7 @@ struct cuvsIvfFlatRangeSearchParams {
 | --- | --- | --- |
 | `capacity_hint` | `int64_t` | Owning form only: pairs reserved for the first pass (0: a default from the number of queries). It does not change the result. |
 | `max_k` | `int64_t` | At most `max_k` pairs per query (0: no cap): a query with more pairs gets a row of any `max_k` of them and the status CUVS_RANGE_TRUNCATED (see "Result cap" in `cuvs/neighbors/range_search.h`). IVF-Flat still scans every probed row, so its totals stay exact. |
+| `select` | [`cuvsRangeSelect`](/api-reference/c-api-neighbors-range-search#cuvsrangeselect) | Which pairs a capped row holds: CUVS_RANGE_SELECT_ANY (the default), or CUVS_RANGE_SELECT_BEST, the `max_k` best, sorted from the best (every row is then sorted that way, also without a cap). With CUVS_RANGE_SELECT_BEST a call stages all of its pairs, so that it can rank them. |
 
 <a id="cuvsivfflatrangesearchparamscreate"></a>
 ### cuvsIvfFlatRangeSearchParamsCreate
@@ -402,7 +404,7 @@ DLManagedTensor* total_neighbors,
 cuvsFilter filter);
 ```
 
-The output is a CSR matrix appended at `*n_neighbors`: on entry `n_neighbors` holds the first free slot n_in (0 for a fresh output); on exit `row_offsets[0] == n_in`, `row_offsets[q + 1] - row_offsets[q]` is the number of pairs of query q, and `n_neighbors` is n_in plus the number of pairs found. The capacity is the number of elements of `indices`, counted from slot 0. A query's row is written, sorted by increasing index, if it fits within the capacity (and in the call's staging budget, a share of the workspace); otherwise it is reported as CUVS_RANGE_OVERFLOW and its length is still exact. Slots are 64-bit. Passing a capacity equal to n_in (for example an empty `indices` with `*n_neighbors == 0`) only counts: allocate `*n_neighbors` slots and search again.
+The output is a CSR matrix appended at `*n_neighbors`: on entry `n_neighbors` holds the first free slot n_in (0 for a fresh output); on exit `row_offsets[0] == n_in`, `row_offsets[q + 1] - row_offsets[q]` is the number of pairs of query q, and `n_neighbors` is n_in plus the number of pairs found. The capacity is the number of elements of `indices`, counted from slot 0. A query's row is written, sorted by increasing index (from the best pair with CUVS_RANGE_SELECT_BEST), if it fits within the capacity (and in the call's staging budget, a share of the workspace); otherwise it is reported as CUVS_RANGE_OVERFLOW and its length is still exact. Slots are 64-bit. Passing a capacity equal to n_in (for example an empty `indices` with `*n_neighbors == 0`) only counts: allocate `*n_neighbors` slots and search again.
 
 **Parameters**
 

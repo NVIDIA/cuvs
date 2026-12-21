@@ -10,11 +10,14 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace cuvs::bench {
@@ -285,6 +288,63 @@ class range_groundtruth {
     return c;
   }
 
+  /**
+   * The `k`-th best distance of every query's stored pairs (those within the radius widened by the
+   * tie tolerance), NaN for a query with at most `k` of them. Computed once per `k`.
+   */
+  [[nodiscard]] auto kth_best(size_t k) const -> const std::vector<float>&
+  {
+    std::lock_guard<std::mutex> guard(kth_mutex_);
+    if (auto it = kth_.find(k); it != kth_.end()) { return it->second; }
+    std::vector<float> out(n_queries(), std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> d;
+    const bool lib = larger_is_better_;
+    for (size_t q = 0; q < n_queries() && k > 0; q++) {
+      d.clear();
+      for (auto e = offsets_[q]; e < offsets_[q + 1]; e++) {
+        if (within(dist_[e], radii_[q], tie_tolerance_)) { d.push_back(dist_[e]); }
+      }
+      if (d.size() <= k) { continue; }
+      std::nth_element(d.begin(), d.begin() + (k - 1), d.end(), [lib](float a, float b) {
+        return lib ? a > b : a < b;
+      });
+      out[q] = d[k - 1];
+    }
+    return kth_.emplace(k, std::move(out)).first->second;
+  }
+
+  /**
+   * Quality of a best-`k` answer of query `q` (the `k` nearest pairs within the radius): a query
+   * with at most `k` stored pairs must return its full answer and is scored as without a cap; any
+   * other query is scored |returned pairs within the widened radius and at least as near as its
+   * `k`-th best pair widened by the tie tolerance| / min(k, pairs within the tightened radius), at
+   * most 1. `kth` is `kth_best(k)`. Returns the numerator and the denominator.
+   */
+  [[nodiscard]] auto compare_best(size_t q,
+                                  const int64_t* ids,
+                                  size_t n,
+                                  size_t k,
+                                  const std::vector<float>& kth) const -> std::pair<size_t, size_t>
+  {
+    const auto c = compare(q, ids, n);
+    if (c.n_relaxed <= k) { return {c.tp_hard, c.n_hard}; }
+    const double bound = static_cast<double>(kth[q]);
+    const double tol   = tie_tolerance_;
+    const float r      = radii_[q];
+    const auto* first  = ids_.data() + offsets_[q];
+    const auto* last   = ids_.data() + offsets_[q + 1];
+    size_t good        = 0;
+    for (size_t i = 0; i < n; i++) {
+      const auto* it = std::lower_bound(first, last, ids[i]);
+      if (it == last || *it != ids[i]) { continue; }
+      const double d = static_cast<double>(dist_[it - ids_.data()]);
+      if (!within(static_cast<float>(d), r, tol)) { continue; }
+      if (larger_is_better_ ? d >= bound - tol : d <= bound + tol) { good++; }
+    }
+    const size_t den = std::min(k, c.n_hard);
+    return {std::min(good, den), den};
+  }
+
  private:
   /** Whether distance `d` is within radius `r` widened by `slack` (negative: tightened). */
   [[nodiscard]] auto within(float d, float r, double slack) const -> bool
@@ -348,6 +408,8 @@ class range_groundtruth {
   std::vector<int64_t> ids_;
   std::vector<float> dist_;
   std::vector<float> radii_;
+  mutable std::mutex kth_mutex_;
+  mutable std::map<size_t, std::vector<float>> kth_;
 };
 
 /** Range metrics accumulated over queries. */
@@ -442,6 +504,11 @@ struct capped_metrics {
       den = std::min(k, c.n_hard);
       num = std::min(c.in_relaxed, den);
     }
+    add(num, den);
+  }
+  /** One query's numerator and denominator (for example `compare_best`'s). */
+  void add(size_t num, size_t den)
+  {
     n_queries++;
     found += num;
     wanted += den;

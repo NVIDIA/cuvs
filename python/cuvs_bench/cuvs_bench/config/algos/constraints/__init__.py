@@ -78,6 +78,16 @@ def cuvs_cagra_search(params, build_params, k, batch_size):
     return True
 
 
+def range_select_valid(params):
+    # `select` picks the pairs of a capped row: without a cap (max_k 0) the
+    # best-k row is the uncapped answer sorted, so a grid keeps `any` there.
+    return not (params.get("select") == "best" and not params.get("max_k"))
+
+
+def cuvs_ivf_flat_search(params, build_params, k, batch_size):
+    return range_select_valid(params)
+
+
 def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     # A non-zero level-0 scan group size belongs to one kernel (1, 2, 4 or 8
     # queries: dp4a; 16, 32 or 64: mma); 0 (chosen per list with `auto`,
@@ -89,6 +99,8 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
         return False
     # O_DIRECT reads bypass the page cache: a warm run is the cold run.
     if params.get("io_mode") == "direct" and params.get("cache") == "warm":
+        return False
+    if not range_select_valid(params):
         return False
     if "scan_group_size" not in params:
         return True

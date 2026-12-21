@@ -103,6 +103,7 @@ auto convert_search_params(const cuvsIvfRabitqBitplaneRangeSearchParams& p)
   out.kernel              = static_cast<bp::scan_kernel>(p.kernel);
   out.scan_group_size     = p.scan_group_size;
   out.max_k               = p.max_k;
+  out.select              = cuvs::neighbors::range_c::range_select(p.select);
   out.exact_totals        = p.exact_totals;
   return out;
 }
@@ -243,6 +244,7 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneRangeSearchParamsCreate(
       .kernel              = static_cast<cuvsIvfRabitqBitplaneScanKernel>(d.kernel),
       .scan_group_size     = d.scan_group_size,
       .max_k               = d.max_k,
+      .select              = static_cast<cuvsRangeSelect>(d.select),
       .exact_totals        = d.exact_totals};
   });
 }

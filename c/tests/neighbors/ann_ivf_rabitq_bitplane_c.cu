@@ -1682,4 +1682,207 @@ TEST(IvfRabitqBitplaneRangeCMaxK, OwningStatusOfAStoppedQuery)
   EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }
 
+/** Pairs of every row of `h` ordered from the best (smaller distance, then smaller index). */
+auto best_first(const rt::host_csr& h) -> rt::host_csr
+{
+  rt::host_csr out = h;
+  for (int64_t q = 0; q < h.n_rows(); q++) {
+    std::vector<std::pair<float, int64_t>> row;
+    for (int64_t i = h.offsets[q]; i < h.offsets[q + 1]; i++) {
+      row.emplace_back(h.distances[i], h.indices[i]);
+    }
+    std::sort(row.begin(), row.end());
+    for (int64_t i = 0; i < int64_t(row.size()); i++) {
+      out.distances[h.offsets[q] + i] = row[i].first;
+      out.indices[h.offsets[q] + i]   = row[i].second;
+    }
+  }
+  return out;
+}
+
+/**
+ * With CUVS_RANGE_SELECT_BEST both forms return the best min(k, count) pairs of the exact answer,
+ * sorted from the best with ties (duplicated rows) broken by the smaller index, also for a cut
+ * inside a tie, k above every count and no cap, with exact or code-estimate decisions, either kind
+ * of totals and without the distances output; an unknown select is rejected.
+ */
+TEST(IvfRabitqBitplaneRangeCSelect, BestRowsAreTheTopK)
+{
+  raft::resources rr;
+  auto stream      = raft::resource::get_cuda_stream(rr);
+  const int64_t n0 = 3000, n_dup = 600, nq = 30;
+  const uint32_t dim = 64;
+  auto data          = make_data(n0, nq, dim, 53);
+  const std::vector<float> dup(data.rows.begin(), data.rows.begin() + n_dup * dim);
+  data.rows.insert(data.rows.end(), dup.begin(), dup.end());
+  const int64_t n = n0 + n_dup;
+  auto dist       = distances(rr, data.rows, data.queries, dim, DistanceType::L2Expanded, nullptr);
+  const auto r60  = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 60);
+  const auto r61  = rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 61);
+  std::vector<float> radii(nq);
+  for (int64_t qi = 0; qi < nq; qi++) {
+    radii[qi] = 0.5f * (r60[qi] + r61[qi]);
+  }
+  auto d_rows    = bt::to_device(rr, data.rows, n, dim);
+  auto d_queries = bt::to_device(rr, data.queries, nq, dim);
+  rmm::device_uvector<float> d_radii(nq, stream);
+  rmm::device_uvector<int64_t> d_totals(nq, stream);
+  rmm::device_uvector<uint8_t> d_status(nq, stream);
+  raft::update_device(d_radii.data(), radii.data(), nq, stream);
+  raft::resource::sync_stream(rr);
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  {
+    c_index idx(res, d_rows.data_handle(), n, dim, L2Expanded, 16);
+    cuvsIvfRabitqBitplaneRangeSearchParams_t sp;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneRangeSearchParamsCreate(&sp), CUVS_SUCCESS);
+    EXPECT_EQ(sp->select, CUVS_RANGE_SELECT_ANY);
+    tensor q(d_queries.data_handle(), {nq, int64_t{dim}}, kF32), r(d_radii.data(), {nq}, kF32);
+    tensor totals(d_totals.data(), {nq}, kI64), status(d_status.data(), {nq}, kU8);
+    auto owning = [&](std::vector<uint8_t>* st, std::vector<int64_t>* t) {
+      cuvsRangeResult_t result;
+      EXPECT_EQ(cuvsRangeResultCreate(&result), CUVS_SUCCESS);
+      EXPECT_EQ(cuvsIvfRabitqBitplaneRangeSearchAlloc(res,
+                                                      sp,
+                                                      idx.index,
+                                                      q.get(),
+                                                      r.get(),
+                                                      nullptr,
+                                                      result,
+                                                      status.get(),
+                                                      totals.get(),
+                                                      kNoFilter),
+                CUVS_SUCCESS)
+        << last_error();
+      auto h = result_to_host(res, result);
+      EXPECT_EQ(cuvsRangeResultDestroy(result), CUVS_SUCCESS);
+      st->resize(nq);
+      t->resize(nq);
+      raft::update_host(st->data(), d_status.data(), nq, stream);
+      raft::update_host(t->data(), d_totals.data(), nq, stream);
+      raft::resource::sync_stream(rr);
+      return h;
+    };
+    auto caller_owned = [&](int64_t capacity, bool with_distances, cuvsError_t* err) {
+      rmm::device_uvector<int64_t> d_offsets(nq + 1, stream), d_indices(capacity, stream);
+      rmm::device_uvector<int64_t> d_nn(1, stream);
+      rmm::device_uvector<float> d_dist(capacity, stream);
+      // the slots no row is written to (overflow, incomplete, no distances) hold defined values
+      RAFT_CUDA_TRY(
+        cudaMemsetAsync(d_indices.data(), 0xff, d_indices.size() * sizeof(int64_t), stream.get()));
+      RAFT_CUDA_TRY(cudaMemsetAsync(d_dist.data(), 0, d_dist.size() * sizeof(float), stream.get()));
+      RAFT_CUDA_TRY(cudaMemsetAsync(d_nn.data(), 0, sizeof(int64_t), stream.get()));
+      tensor offs(d_offsets.data(), {nq + 1}, kI64), inds(d_indices.data(), {capacity}, kI64);
+      tensor dists(d_dist.data(), {capacity}, kF32), nn(d_nn.data(), {1}, kI64);
+      *err = cuvsIvfRabitqBitplaneRangeSearch(res,
+                                              sp,
+                                              idx.index,
+                                              q.get(),
+                                              r.get(),
+                                              nullptr,
+                                              offs.get(),
+                                              inds.get(),
+                                              with_distances ? dists.get() : nullptr,
+                                              nn.get(),
+                                              nullptr,
+                                              nullptr,
+                                              kNoFilter);
+      if (*err != CUVS_SUCCESS) { return rt::host_csr{}; }
+      return rt::to_host_csr(rr, d_offsets.data(), nq, d_indices.data(), d_dist.data());
+    };
+    // best rows: the first min(k, count) pairs of the sorted exact answer
+    auto expect_best = [&](const rt::host_csr& got, const rt::host_csr& best, int64_t k) {
+      ASSERT_EQ(got.n_rows(), nq);
+      for (int64_t qi = 0; qi < nq; qi++) {
+        const int64_t want = best.offsets[qi + 1] - best.offsets[qi];
+        const int64_t len  = got.offsets[qi + 1] - got.offsets[qi];
+        ASSERT_EQ(len, k == 0 ? want : std::min(want, k)) << "query " << qi;
+        for (int64_t i = 0; i < len; i++) {
+          ASSERT_EQ(got.indices[got.offsets[qi] + i], best.indices[best.offsets[qi] + i])
+            << "query " << qi << ", pair " << i;
+          EXPECT_FLOAT_EQ(got.distances[got.offsets[qi] + i], best.distances[best.offsets[qi] + i]);
+        }
+      }
+    };
+
+    sp->exact = true;
+    std::vector<uint8_t> st;
+    std::vector<int64_t> t;
+    const auto full = owning(&st, &t);
+    const auto best = best_first(full);
+    int64_t most    = 0;
+    for (int64_t qi = 0; qi < nq; qi++) {
+      most = std::max(most, full.offsets[qi + 1] - full.offsets[qi]);
+    }
+    ASSERT_GT(most, 30);
+    int64_t k_tie = 0;
+    for (int64_t qi = 0; qi < nq && k_tie == 0; qi++) {
+      for (int64_t i = best.offsets[qi]; i + 1 < best.offsets[qi + 1] && i - best.offsets[qi] < 50;
+           i++) {
+        if (best.distances[i] == best.distances[i + 1]) {
+          k_tie = i - best.offsets[qi] + 1;
+          break;
+        }
+      }
+    }
+    ASSERT_GT(k_tie, 0) << "no tie among the duplicated rows";
+
+    sp->select = CUVS_RANGE_SELECT_BEST;
+    for (bool exact : {true, false}) {
+      for (bool exact_totals : {true, false}) {
+        for (int64_t k : {int64_t{1}, int64_t{30}, k_tie, most + 1, int64_t{0}}) {
+          SCOPED_TRACE(testing::Message()
+                       << "exact " << exact << ", exact_totals " << exact_totals << ", k " << k);
+          sp->exact        = exact;
+          sp->exact_totals = exact_totals;
+          sp->max_k        = k;
+          auto got         = owning(&st, &t);
+          expect_best(got, best, k);
+          for (int64_t qi = 0; qi < nq; qi++) {
+            const int64_t want = full.offsets[qi + 1] - full.offsets[qi];
+            if (k == 0 || want < k) {
+              EXPECT_EQ(st[qi], CUVS_RANGE_COMPLETE) << "query " << qi;
+              EXPECT_EQ(t[qi], want) << "query " << qi;
+            } else if (want > k) {
+              EXPECT_EQ(st[qi], CUVS_RANGE_TRUNCATED) << "query " << qi;
+              if (exact_totals) {
+                EXPECT_EQ(t[qi], want) << "query " << qi;
+              } else {
+                EXPECT_GE(t[qi], k) << "query " << qi;
+                EXPECT_LE(t[qi], want) << "query " << qi;
+              }
+            }
+          }
+          if (k > 0) {
+            cuvsError_t err;
+            auto co = caller_owned(nq * k, true, &err);
+            ASSERT_EQ(err, CUVS_SUCCESS) << last_error();
+            expect_best(co, best, k);
+          }
+        }
+      }
+    }
+    // without the distances output, the same rows; an unknown select is rejected
+    sp->max_k = 10;
+    cuvsError_t err;
+    auto no_dist = caller_owned(nq * 10, false, &err);
+    ASSERT_EQ(err, CUVS_SUCCESS) << last_error();
+    ASSERT_EQ(no_dist.n_rows(), nq);
+    for (int64_t qi = 0; qi < nq; qi++) {
+      const int64_t want = std::min<int64_t>(best.offsets[qi + 1] - best.offsets[qi], 10);
+      ASSERT_EQ(no_dist.offsets[qi + 1] - no_dist.offsets[qi], want) << "query " << qi;
+      EXPECT_TRUE(std::equal(no_dist.indices.begin() + no_dist.offsets[qi],
+                             no_dist.indices.begin() + no_dist.offsets[qi] + want,
+                             best.indices.begin() + best.offsets[qi]))
+        << "query " << qi;
+    }
+    sp->select = static_cast<cuvsRangeSelect>(7);
+    caller_owned(nq * 10, true, &err);
+    EXPECT_EQ(err, CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneRangeSearchParamsDestroy(sp), CUVS_SUCCESS);
+  }
+  EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+}
+
 }  // namespace

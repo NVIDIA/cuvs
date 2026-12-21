@@ -90,6 +90,19 @@ static_assert(static_cast<int>(cuvs::neighbors::range_status::complete) == CUVS_
                 static_cast<int>(cuvs::neighbors::range_status::truncated) == CUVS_RANGE_TRUNCATED,
               "cuvsRangeStatus must match cuvs::neighbors::range_status");
 
+static_assert(static_cast<int>(cuvs::neighbors::range_select::any) == CUVS_RANGE_SELECT_ANY &&
+                static_cast<int>(cuvs::neighbors::range_select::best) == CUVS_RANGE_SELECT_BEST,
+              "cuvsRangeSelect must match cuvs::neighbors::range_select");
+
+/** The `select` of the C range search parameters as range_select. */
+inline auto range_select(cuvsRangeSelect select) -> cuvs::neighbors::range_select
+{
+  RAFT_EXPECTS(select == CUVS_RANGE_SELECT_ANY || select == CUVS_RANGE_SELECT_BEST,
+               "Unknown range select %d (CUVS_RANGE_SELECT_ANY or CUVS_RANGE_SELECT_BEST)",
+               static_cast<int>(select));
+  return static_cast<cuvs::neighbors::range_select>(select);
+}
+
 /** The optional per-query status output (a uint8 tensor) as range_status. */
 inline auto optional_status(DLManagedTensor* tensor)
   -> std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
