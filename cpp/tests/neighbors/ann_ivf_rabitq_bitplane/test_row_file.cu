@@ -1,0 +1,805 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "../range_test_utils.cuh"
+#include "bitplane_test_data.cuh"
+#include "row_file_test_utils.cuh"
+
+#include "../../../src/neighbors/ivf_rabitq/bitplane/row_file.hpp"
+
+#include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+#include <cuvs/util/file_io.hpp>
+
+#include <raft/core/copy.hpp>
+#include <raft/core/device_csr_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/resources.hpp>
+
+#include <cuda_fp16.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace cuvs::neighbors::ivf_rabitq {
+
+namespace rt = cuvs::neighbors::range_test;
+using cuvs::distance::DistanceType;
+using cuvs::util::file_record_reader;
+
+namespace {
+
+/** Deterministic record contents: byte j of record r. */
+auto record_byte(int64_t r, uint64_t j) -> uint8_t
+{
+  return static_cast<uint8_t>((r * 131 + j * 7 + (r >> 3)) & 0xff);
+}
+
+auto make_records(int64_t n, uint64_t record_bytes) -> std::vector<uint8_t>
+{
+  std::vector<uint8_t> v(n * record_bytes);
+  for (int64_t r = 0; r < n; r++) {
+    for (uint64_t j = 0; j < record_bytes; j++) {
+      v[r * record_bytes + j] = record_byte(r, j);
+    }
+  }
+  return v;
+}
+
+}  // namespace
+
+/**
+ * `read_bin_file_header` reads both cuvs-bench headers (uint32 and uint64), and rejects a size that
+ * matches neither header for the element size, and a missing file.
+ */
+TEST(IvfRabitqRowFile, BinFileHeader)
+{
+  std::vector<float> rows(10 * 3, 1.0f);
+  for (int header : {8, 16}) {
+    test::temp_file f("bin_header");
+    test::write_bin_file(f.path, rows.data(), 10, 3, sizeof(float), header);
+    const auto h = cuvs::util::read_bin_file_header(f.path, sizeof(float));
+    EXPECT_EQ(h.n_rows, 10u);
+    EXPECT_EQ(h.n_cols, 3u);
+    EXPECT_EQ(h.data_offset, uint64_t(header));
+    // the same file read as fp16 matches neither header
+    EXPECT_THROW(cuvs::util::read_bin_file_header(f.path, sizeof(half)), raft::logic_error);
+  }
+  EXPECT_THROW(cuvs::util::read_bin_file_header("/nonexistent/rows.fbin", 4), raft::logic_error);
+}
+
+/** Plans: aligned, coalesced extents; reads: the requested records, in both I/O modes. */
+TEST(IvfRabitqRowFile, PlanAndRead)
+{
+  const int64_t n       = 5000;
+  const uint64_t rb     = 1536;  // 768 fp16 values
+  const uint64_t offset = 8;
+  const auto records    = make_records(n, rb);
+  constexpr uint64_t A  = file_record_reader::kAlignment;
+  test::temp_file f("record_reader");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  for (bool direct : {true, false}) {
+    file_record_reader reader(f.path, offset, rb, n, direct);
+    if (!direct) { EXPECT_FALSE(reader.direct_io()); }
+    // three adjacent records share one aligned extent
+    {
+      const int64_t ids[] = {0, 1, 2};
+      const auto p        = reader.make_plan(ids, 3);
+      ASSERT_EQ(p.extents.size(), 1u);
+      EXPECT_EQ(p.extents[0].file_offset, 0u);
+      EXPECT_EQ(p.extents[0].bytes, 2 * A);
+      EXPECT_EQ(p.record_offsets, (std::vector<uint64_t>{8, 8 + rb, 8 + 2 * rb}));
+    }
+    // far apart records: one extent each; the last one ends past the end of the file
+    {
+      const int64_t ids[] = {0, n - 1};
+      const auto p        = reader.make_plan(ids, 2);
+      ASSERT_EQ(p.extents.size(), 2u);
+      EXPECT_GT(p.extents[1].file_offset + p.extents[1].bytes, offset + n * rb);
+      std::vector<uint8_t> out(2 * rb);
+      reader.read_records(ids, 2, out.data());
+      EXPECT_TRUE(std::equal(out.begin(), out.begin() + rb, records.begin()));
+      EXPECT_TRUE(std::equal(out.begin() + rb, out.end(), records.begin() + (n - 1) * rb));
+    }
+    // random gathers
+    std::mt19937_64 rng(direct ? 1 : 2);
+    for (int trial = 0; trial < 5; trial++) {
+      std::vector<int64_t> ids;
+      for (int i = 0; i < 400; i++) {
+        ids.push_back(static_cast<int64_t>(rng() % n));
+      }
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      const auto p = reader.make_plan(ids.data(), ids.size());
+      EXPECT_EQ(p.staging_bytes % A, 0u);
+      uint64_t sum = 0;
+      for (size_t e = 0; e < p.extents.size(); e++) {
+        EXPECT_EQ(p.extents[e].file_offset % A, 0u);
+        EXPECT_EQ(p.extents[e].bytes % A, 0u);
+        EXPECT_EQ(p.extents[e].staging_offset, sum);
+        if (e > 0) {
+          // coalesced: extents neither overlap nor touch
+          EXPECT_GT(p.extents[e].file_offset,
+                    p.extents[e - 1].file_offset + p.extents[e - 1].bytes);
+        }
+        sum += p.extents[e].bytes;
+      }
+      EXPECT_EQ(sum, p.staging_bytes);
+      std::vector<uint8_t> staging(p.staging_bytes + A);
+      auto* aligned =
+        reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(staging.data()) + A - 1) / A * A);
+      reader.read(p, aligned);
+      for (size_t i = 0; i < ids.size(); i++) {
+        ASSERT_TRUE(std::equal(aligned + p.record_offsets[i],
+                               aligned + p.record_offsets[i] + rb,
+                               records.begin() + ids[i] * rb))
+          << "record " << ids[i];
+      }
+    }
+    // invalid requests
+    const int64_t unsorted[] = {3, 1};
+    EXPECT_THROW((void)reader.make_plan(unsorted, 2), raft::logic_error);
+    const int64_t out_of_range[] = {n};
+    EXPECT_THROW((void)reader.make_plan(out_of_range, 1), raft::logic_error);
+    std::vector<uint8_t> misaligned(2 * A);
+    const int64_t one[] = {7};
+    EXPECT_THROW(reader.read(reader.make_plan(one, 1), misaligned.data() + 1), raft::logic_error);
+  }
+  // the records are a region of the file: it must be long enough, and may hold more after them
+  EXPECT_THROW(file_record_reader(f.path, offset, rb, n + 1), raft::logic_error);
+  EXPECT_THROW(file_record_reader(f.path, offset + 1, rb, n), raft::logic_error);
+  EXPECT_THROW(file_record_reader("/nonexistent/rows.f16bin", 8, rb, n), raft::logic_error);
+  {
+    file_record_reader slice(f.path, offset + 100 * rb, rb, 50, /*direct_io=*/true);
+    std::vector<int64_t> ids(50);
+    std::iota(ids.begin(), ids.end(), int64_t{0});
+    std::vector<uint8_t> out(50 * rb);
+    slice.read_records(ids.data(), ids.size(), out.data());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), records.begin() + 100 * rb));
+  }
+}
+
+/**
+ * Reads of a gather in parallel: the default reader takes a bounded team of several threads (it
+ * keeps several reads in flight), an explicit count bounds it, and one thread reads in order.
+ */
+TEST(IvfRabitqRowFile, ParallelReads)
+{
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_parallel");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  // every fourth record: one extent each (a record after the 8-byte header spans two blocks)
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 4) {
+    ids.push_back(i);
+  }
+  const unsigned def = file_record_reader::default_io_threads();
+  EXPECT_GE(def, 16u);
+  EXPECT_LE(def, 64u);
+  for (unsigned threads : {0u, 1u, 3u}) {
+    file_record_reader reader(f.path, 8, rb, n, false, threads);
+    EXPECT_EQ(reader.io_threads(), threads == 0 ? def : threads);
+    std::vector<uint8_t> out(ids.size() * rb);
+    // reads of a gather overlap in time on a team of several threads (retried a few times: the
+    // reads of a small file come from the page cache and are short)
+    for (int trial = 0; trial < 10; trial++) {
+      reader.read_records(ids.data(), ids.size(), out.data());
+      if (reader.stats().max_in_flight > 1) { break; }
+    }
+    for (size_t i = 0; i < ids.size(); i++) {
+      ASSERT_TRUE(
+        std::equal(out.begin() + i * rb, out.begin() + (i + 1) * rb, records.begin() + ids[i] * rb))
+        << "record " << ids[i];
+    }
+    const auto st = reader.stats();
+    EXPECT_EQ(st.max_threads, uint64_t(reader.io_threads())) << threads;
+    EXPECT_LE(st.max_in_flight, uint64_t(reader.io_threads())) << threads;
+    if (reader.io_threads() > 1 && std::thread::hardware_concurrency() > 1) {
+      EXPECT_GT(st.max_in_flight, 1u) << "the reads of a gather must overlap";
+    }
+  }
+}
+
+namespace {
+
+/** Records `ids` of `reader` equal those of `records` (every `rb` bytes). */
+void expect_read_records(const file_record_reader& reader,
+                         const std::vector<int64_t>& ids,
+                         const std::vector<uint8_t>& records,
+                         uint64_t rb)
+{
+  std::vector<uint8_t> out(ids.size() * rb);
+  reader.read_records(ids.data(), ids.size(), out.data());
+  for (size_t i = 0; i < ids.size(); i++) {
+    ASSERT_TRUE(
+      std::equal(out.begin() + i * rb, out.begin() + (i + 1) * rb, records.begin() + ids[i] * rb))
+      << "record " << ids[i];
+  }
+}
+
+}  // namespace
+
+TEST(IvfRabitqRowFile, BufferedReadsOpenADescriptorPerThread)
+{
+  const int64_t n    = 4096;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_descriptors");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 4) {
+    ids.push_back(i);
+  }
+  constexpr unsigned kThreads = 5;
+  {
+    // the reader's own descriptor; its team's open together on the first buffered read
+    auto reader = std::make_unique<file_record_reader>(f.path, 8, rb, n, false, kThreads);
+    EXPECT_EQ(test::descriptor_flags(f.path).size(), 1u);
+    expect_read_records(*reader, ids, records, rb);
+    expect_read_records(*reader, ids, records, rb);  // and no more on later reads
+    const auto flags = test::descriptor_flags(f.path);
+    EXPECT_EQ(flags.size(), size_t{kThreads} + 1);
+#ifdef O_NOATIME
+    // the test owns the file, so every team descriptor skips access-time updates
+    EXPECT_EQ(
+      std::count_if(flags.begin(), flags.end(), [](long fl) { return (fl & O_NOATIME) != 0; }),
+      int64_t{kThreads});
+#endif
+    // the reader cannot move; moving its owner opens and closes nothing
+    auto moved = std::move(reader);
+    EXPECT_EQ(test::descriptor_flags(f.path).size(), size_t{kThreads} + 1);
+    expect_read_records(*moved, ids, records, rb);
+  }
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+  {
+    // a team of one reads through the reader's descriptor
+    file_record_reader reader(f.path, 8, rb, n, false, 1);
+    expect_read_records(reader, ids, records, rb);
+    EXPECT_EQ(test::descriptor_flags(f.path).size(), 1u);
+  }
+  {
+    // reads with O_DIRECT go through the reader's O_DIRECT descriptor (where the file system
+    // supports it; tmpfs does not, and the reader reads buffered)
+    file_record_reader reader(f.path, 8, rb, n, true, kThreads);
+    expect_read_records(reader, ids, records, rb);
+    EXPECT_EQ(test::descriptor_flags(f.path).size(),
+              reader.direct_io() ? size_t{2} : size_t{kThreads} + 1);
+  }
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+}
+
+/**
+ * Near the process's descriptor limit a reader opens only the team descriptors that leave the
+ * reserve (256 at these limits) free, the other threads share its own, and the reads are the same.
+ */
+TEST(IvfRabitqRowFile, BufferedReadsLeaveDescriptorsFree)
+{
+  const int64_t n    = 1024;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_descriptor_limit");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 2) {
+    ids.push_back(i);
+  }
+  // a soft limit that leaves room for two team descriptors past the reserve (256 at this limit)
+  const auto open  = test::open_descriptors();
+  const auto limit = static_cast<rlim_t>(open + 1 + 256 + 2);
+  test::descriptor_limit lowered(limit);
+  if (!lowered.set || lowered.saved.rlim_cur < limit) {
+    GTEST_SKIP() << "cannot set the descriptor limit to " << limit;
+  }
+  {
+    file_record_reader reader(f.path, 8, rb, n, false, 8);
+    expect_read_records(reader, ids, records, rb);
+    // the reader's descriptor and two of the eight; the other six threads share the reader's
+    EXPECT_EQ(test::descriptor_flags(f.path).size(), 3u);
+    EXPECT_GE(static_cast<int64_t>(limit) - test::open_descriptors(), 256);
+  }
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+  {
+    // at the reserve: no team descriptor, the same records
+    test::descriptor_limit tight(static_cast<rlim_t>(test::open_descriptors() + 1 + 256));
+    file_record_reader reader(f.path, 8, rb, n, false, 8);
+    expect_read_records(reader, ids, records, rb);
+    EXPECT_EQ(test::descriptor_flags(f.path).size(), 1u);
+  }
+  {
+    // 32 descriptors from the limit, 64 threads: the process can still open files after a read
+    test::descriptor_limit tight(static_cast<rlim_t>(test::open_descriptors() + 32));
+    file_record_reader reader(f.path, 8, rb, n, false, 64);
+    expect_read_records(reader, ids, records, rb);
+    EXPECT_NO_THROW(file_record_reader(f.path, 8, rb, n, false, 64));
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    EXPECT_GE(fd, 0);
+    if (fd >= 0) { ::close(fd); }
+  }
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+}
+
+/**
+ * Readers whose first reads start together (the shards of an index) take their team descriptors
+ * one reader after another, so together they leave the reserve free.
+ */
+TEST(IvfRabitqRowFile, ReadersThatOpenAtOnceShareTheDescriptorBudget)
+{
+  const int64_t n    = 1024;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_concurrent_budget");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 2) {
+    ids.push_back(i);
+  }
+  constexpr int kReaders = 8;
+  // room for 40 descriptors past the reserve (256 at this limit): the readers' own 8 and 32 of the
+  // 8 x 16 their teams ask for
+  const auto limit = static_cast<rlim_t>(test::open_descriptors() + 256 + 40);
+  test::descriptor_limit lowered(limit);
+  if (!lowered.set || lowered.saved.rlim_cur < limit) {
+    GTEST_SKIP() << "cannot set the descriptor limit to " << limit;
+  }
+  {
+    std::vector<std::unique_ptr<file_record_reader>> readers;
+    for (int r = 0; r < kReaders; r++) {
+      readers.push_back(std::make_unique<file_record_reader>(f.path, 8, rb, n, false, 16));
+    }
+    std::vector<std::vector<uint8_t>> out(kReaders, std::vector<uint8_t>(ids.size() * rb));
+    std::atomic<int> ready{0};
+    std::vector<std::thread> threads;
+    for (int r = 0; r < kReaders; r++) {
+      threads.emplace_back([&, r] {
+        ready++;
+        while (ready.load() < kReaders) {}
+        readers[r]->read_records(ids.data(), ids.size(), out[r].data());
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (int r = 0; r < kReaders; r++) {
+      for (size_t i = 0; i < ids.size(); i++) {
+        ASSERT_TRUE(std::equal(
+          out[r].begin() + i * rb, out[r].begin() + (i + 1) * rb, records.begin() + ids[i] * rb))
+          << "reader " << r << ", record " << ids[i];
+      }
+    }
+    EXPECT_LE(test::descriptor_flags(f.path).size(), size_t{40});
+    EXPECT_GE(static_cast<int64_t>(limit) - test::open_descriptors(), 256);
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    EXPECT_GE(fd, 0);
+    if (fd >= 0) { ::close(fd); }
+  }
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+}
+
+/**
+ * Team descriptors opened after the reader's path was replaced or unlinked open the file the reader
+ * opened, not whatever the path names.
+ */
+TEST(IvfRabitqRowFile, BufferedReadsKeepReadingTheFileTheReaderOpened)
+{
+  const int64_t n    = 512;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  auto other         = records;
+  for (auto& b : other) {
+    b = static_cast<uint8_t>(~b);
+  }
+  test::temp_file f("record_reader_replaced");
+  test::temp_file g("record_reader_replacement");
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 3) {
+    ids.push_back(i);
+  }
+  for (bool unlink : {false, true}) {
+    SCOPED_TRACE(unlink ? "unlinked" : "replaced");
+    test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+    {
+      file_record_reader reader(f.path, 8, rb, n, false, 4);
+      if (unlink) {
+        ASSERT_EQ(std::remove(f.path.c_str()), 0);
+      } else {
+        // a file of the same size over the path
+        test::write_bin_file(g.path, other.data(), n, rb, 1, 8);
+        std::filesystem::rename(g.path, f.path);
+      }
+      // the team's descriptors open now, on the file the reader opened
+      expect_read_records(reader, ids, records, rb);
+      EXPECT_EQ(test::descriptor_flags(f.path).size(), 5u);
+    }
+    EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+  }
+}
+
+/**
+ * When the file has become unreadable by the time the team opens its descriptors, the threads share
+ * the reader's and read the right records. Root ignores the mode, so as root the reader runs on a
+ * thread with another file system user id, which drops CAP_DAC_OVERRIDE.
+ */
+TEST(IvfRabitqRowFile, BufferedReadsShareTheDescriptorWhereTheyCannotOpenTheirOwn)
+{
+  const int64_t n    = 256;
+  const uint64_t rb  = 4096;
+  const auto records = make_records(n, rb);
+  test::temp_file f("record_reader_unreadable");
+  test::write_bin_file(f.path, records.data(), n, rb, 1, 8);
+  ASSERT_EQ(::chmod(f.path.c_str(), 0644), 0);
+  std::vector<int64_t> ids;
+  for (int64_t i = 0; i < n; i += 2) {
+    ids.push_back(i);
+  }
+  size_t open_files = 0;
+  bool readable     = true;
+  auto body         = [&](bool root) {
+    if (::access(f.path.c_str(), R_OK) != 0 && !root) {
+      readable = false;
+      return;
+    }
+    const int probe = ::open(f.path.c_str(), O_RDONLY | O_CLOEXEC);  // with the thread's ids
+    if (probe < 0) {
+      readable = false;  // TMPDIR is not reachable with these ids
+      return;
+    }
+    ::close(probe);
+    file_record_reader reader(f.path, 8, rb, n, false, 4);
+    if (root) { ::setfsuid(0); }
+    EXPECT_EQ(::chmod(f.path.c_str(), 0), 0);
+    if (root) { ::setfsuid(65534); }
+    expect_read_records(reader, ids, records, rb);
+    open_files = test::descriptor_flags(f.path).size();
+    if (root) { ::setfsuid(0); }
+    EXPECT_EQ(::chmod(f.path.c_str(), 0644), 0);
+    if (root) { ::setfsuid(65534); }
+  };
+  if (::geteuid() == 0) {
+    if (!test::run_with_fsuid(65534, [&] { body(true); })) { GTEST_SKIP() << "cannot set fsuid"; }
+  } else {
+    body(false);
+  }
+  if (!readable) { GTEST_SKIP() << "the temporary directory is not readable for this test"; }
+  EXPECT_EQ(open_files, 1u);
+  EXPECT_TRUE(test::descriptor_flags(f.path).empty());
+}
+
+/**
+ * Where O_NOATIME is not allowed (neither the file's owner nor CAP_FOWNER), the team descriptors
+ * open without it and the reads succeed.
+ */
+TEST(IvfRabitqRowFile, BufferedReadsWithoutTheRightToSkipAccessTimes)
+{
+#ifndef O_NOATIME
+  GTEST_SKIP() << "no O_NOATIME on this platform";
+#else
+  // O_NOATIME needs the file's owner or CAP_FOWNER (otherwise EPERM). Root reads its own file on a
+  // thread with another file system user id, which drops CAP_FOWNER; anyone else reads a
+  // world-readable file of another user's, /etc/passwd as records of one byte.
+  std::string path;
+  uint64_t rb = 0, n = 0;
+  std::vector<uint8_t> expected;
+  std::optional<test::temp_file> f;
+  const bool root = ::geteuid() == 0;
+  if (root) {
+    rb = 512;
+    n  = 256;
+    f.emplace("record_reader_noatime");
+    path     = f->path;
+    expected = make_records(int64_t(n), rb);
+    test::write_bin_file(path, expected.data(), n, rb, 1, 0);
+    ASSERT_EQ(::chmod(path.c_str(), 0644), 0);
+  } else {
+    struct stat st{};
+    path = "/etc/passwd";
+    if (::stat(path.c_str(), &st) != 0 || st.st_uid == ::geteuid() || st.st_size == 0 ||
+        ::access(path.c_str(), R_OK) != 0) {
+      GTEST_SKIP() << "no readable file of another user's";
+    }
+    rb = 1;
+    n  = static_cast<uint64_t>(st.st_size);
+    std::ifstream in(path, std::ios::binary);
+    expected.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    ASSERT_EQ(expected.size(), n);
+  }
+  std::vector<int64_t> ids(n);
+  std::iota(ids.begin(), ids.end(), int64_t{0});
+  std::vector<uint8_t> out(n * rb);
+  std::vector<long> flags;
+  std::string error;
+  bool readable = true;
+  auto body     = [&] {
+    const int probe = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe < 0) {
+      readable = false;  // TMPDIR is not reachable with these ids
+      return;
+    }
+    ::close(probe);
+    try {
+      file_record_reader reader(path, 0, rb, n, false, 3);
+      reader.read_records(ids.data(), ids.size(), out.data());
+      flags = test::descriptor_flags(path);
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+  };
+  if (root) {
+    if (!test::run_with_fsuid(65534, body)) { GTEST_SKIP() << "cannot set fsuid"; }
+  } else {
+    body();
+  }
+  if (!readable) { GTEST_SKIP() << "the temporary directory is not readable for this test"; }
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(out, expected);
+  // the reader's descriptor and its team's three, which opened again without O_NOATIME
+  ASSERT_EQ(flags.size(), 4u);
+  for (long fl : flags) {
+    EXPECT_EQ(fl & O_NOATIME, 0);
+  }
+  EXPECT_TRUE(test::descriptor_flags(path).empty());
+#endif
+}
+
+class IvfRabitqRowFileIndexTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    data_    = test::clustered_data(n_, dim_, 10, 5);
+    queries_ = std::vector<float>(data_.begin(), data_.begin() + nq_ * dim_);
+    for (auto& v : queries_) {
+      v += 0.01f;
+    }
+    d_data_    = test::to_device(res_, data_, n_, dim_);
+    d_queries_ = test::to_device(res_, queries_, nq_, dim_);
+    auto dist  = rt::brute_force_distances<float>(res_,
+                                                 d_data_.data_handle(),
+                                                 n_,
+                                                 d_queries_.data_handle(),
+                                                 nq_,
+                                                 dim_,
+                                                 DistanceType::L2Expanded);
+    radii_     = rt::kth_radii(dist, n_, nq_, DistanceType::L2Expanded, 100);
+    d_radii_   = test::to_device(res_, radii_);
+    bitplane_index_params ip;
+    ip.metric        = DistanceType::L2Expanded;
+    ip.n_lists       = 32;
+    ip.bits_per_dim  = 6;
+    ip.device_levels = 1;  // the refine levels read pinned host levels
+    ip.id_map        = memory_placement::host;
+    index_.emplace(build(res_, ip, raft::make_const_mdspan(d_data_.view())));
+    test::write_bin_file(file_.path, data_.data(), n_, dim_, sizeof(float), 8);
+  }
+
+  auto search(raft::resources const& res, bool exact) -> rt::host_csr
+  {
+    range_search_params sp;
+    sp.exact = exact;
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, nq_, n_);
+    range_search(res,
+                 sp,
+                 *index_,
+                 raft::make_const_mdspan(d_queries_.view()),
+                 raft::make_const_mdspan(d_radii_.view()),
+                 std::nullopt,
+                 csr);
+    return rt::to_host_csr(res, csr);
+  }
+
+  raft::resources res_;
+  int64_t n_ = 6000, nq_ = 40;
+  uint32_t dim_ = 96;
+  std::vector<float> data_, queries_, radii_;
+  raft::device_matrix<float, int64_t> d_data_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_matrix<float, int64_t> d_queries_ =
+    raft::make_device_matrix<float, int64_t>(res_, 0, 0);
+  raft::device_vector<float, int64_t> d_radii_ = raft::make_device_vector<float, int64_t>(res_, 0);
+  std::optional<bitplane_index<float, int64_t>> index_;
+  test::temp_file file_{"ivf_rabitq_row_file_index"};
+};
+
+/**
+ * Rows read from a file give the answers of device rows, approximate and exact; the path is not
+ * serialized, and a deserialized index answers the same once given the file again.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, FileRowsMatchDeviceRows)
+{
+  const auto approx = search(res_, false);
+  const auto exact  = search(res_, true);
+  index_->update_rows(res_, row_file{file_.path, 8});
+  rt::expect_identical(search(res_, false), approx);
+  rt::expect_identical(search(res_, true), exact);
+  // the path is not serialized; a deserialized index takes a file again
+  std::stringstream ss;
+  serialize(res_, ss, *index_);
+  bitplane_index<float, int64_t> loaded(res_);
+  deserialize(res_, ss, &loaded);
+  EXPECT_FALSE(loaded.rows().has_value());
+  EXPECT_EQ(loaded.row_file_data(), nullptr);
+  EXPECT_EQ(loaded.row_fingerprint(), index_->row_fingerprint());
+  loaded.update_rows(res_, row_file{file_.path, 8, io_mode::direct});
+  index_.emplace(std::move(loaded));
+  rt::expect_identical(search(res_, true), exact);
+}
+
+TEST_F(IvfRabitqRowFileIndexTest, RejectsWrongFiles)
+{
+  // every mode checks the size and the fingerprint (pinned reads the rows first)
+  for (auto mode : {io_mode::pinned, io_mode::direct}) {
+    EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 16, mode}), raft::logic_error);
+    EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 4, mode}), raft::logic_error);
+  }
+  EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 8, static_cast<io_mode>(3)}),
+               raft::logic_error);
+  // missing, rows past the end of the file, a misaligned offset, truncated
+  EXPECT_THROW(index_->update_rows(res_, row_file{"/nonexistent/rows.fbin", 8}), raft::logic_error);
+  EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 16}), raft::logic_error);
+  EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 6}), raft::logic_error);
+  // a wrong offset within the file: the fingerprint check
+  EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 4}), raft::logic_error);
+  EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 0}), raft::logic_error);
+  {
+    test::temp_file truncated("ivf_rabitq_truncated");
+    test::write_bin_file(truncated.path, data_.data(), n_ - 1, dim_, sizeof(float), 8);
+    EXPECT_THROW(index_->update_rows(res_, row_file{truncated.path, 8}), raft::logic_error);
+  }
+  // the right size, but fp16 rows for a float index (the same bytes as twice the rows)
+  {
+    std::vector<half> h(2 * data_.size());
+    for (size_t i = 0; i < h.size(); i++) {
+      h[i] = __float2half(data_[i % data_.size()]);
+    }
+    test::temp_file wrong_dtype("ivf_rabitq_wrong_dtype");
+    test::write_bin_file(wrong_dtype.path, h.data(), 2 * n_, dim_, sizeof(half), 8);
+    EXPECT_THROW(index_->update_rows(res_, row_file{wrong_dtype.path, 8}), raft::logic_error);
+  }
+  // the right size and type, but other rows: the fingerprint check
+  {
+    auto other = data_;
+    other[0] += 1.0f;  // row 0 is always sampled
+    test::temp_file changed("ivf_rabitq_changed");
+    test::write_bin_file(changed.path, other.data(), n_, dim_, sizeof(float), 8);
+    EXPECT_THROW(index_->update_rows(res_, row_file{changed.path, 8}), raft::logic_error);
+    auto shuffled = data_;
+    std::rotate(shuffled.begin(), shuffled.begin() + dim_, shuffled.end());
+    test::write_bin_file(changed.path, shuffled.data(), n_, dim_, sizeof(float), 8);
+    EXPECT_THROW(index_->update_rows(res_, row_file{changed.path, 8}), raft::logic_error);
+  }
+  // a failed attach leaves the rows attached before it
+  EXPECT_TRUE(index_->rows().has_value());
+}
+
+/**
+ * Every io_mode of a row file gives the answers, statuses and counts of device rows: byte for byte
+ * uncapped (approximate and exact), and under a result cap with exact counts the same statuses,
+ * counts and row sizes (a capped row holds any max_k of the query's pairs). `pinned` attaches the
+ * index's own copy of the rows (`rows()`), the other modes the file.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, IoModesGiveIdenticalAnswersAndStatuses)
+{
+  struct answer {
+    rt::host_csr csr;
+    std::vector<cuvs::neighbors::range_status> status;
+    std::vector<int64_t> totals;
+  };
+  auto run = [&](bool exact, int64_t max_k) {
+    range_search_params sp;
+    sp.exact        = exact;
+    sp.max_k        = max_k;
+    sp.exact_totals = max_k > 0;
+    auto status     = raft::make_device_vector<cuvs::neighbors::range_status, int64_t>(res_, nq_);
+    auto totals     = raft::make_device_vector<int64_t, int64_t>(res_, nq_);
+    sp.query_status = status.view();
+    sp.total_neighbors = totals.view();
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, nq_, n_);
+    range_search(res_,
+                 sp,
+                 *index_,
+                 raft::make_const_mdspan(d_queries_.view()),
+                 raft::make_const_mdspan(d_radii_.view()),
+                 std::nullopt,
+                 csr);
+    answer a{rt::to_host_csr(res_, csr),
+             std::vector<cuvs::neighbors::range_status>(nq_),
+             std::vector<int64_t>(nq_)};
+    raft::copy(a.status.data(), status.data_handle(), nq_, raft::resource::get_cuda_stream(res_));
+    raft::copy(a.totals.data(), totals.data_handle(), nq_, raft::resource::get_cuda_stream(res_));
+    raft::resource::sync_stream(res_);
+    return a;
+  };
+  const std::vector<std::pair<bool, int64_t>> cases{{false, 0}, {true, 0}, {false, 1}};
+  std::vector<answer> expected;
+  for (const auto& [exact, max_k] : cases) {
+    expected.push_back(run(exact, max_k));
+  }
+  for (auto mode : {io_mode::pinned, io_mode::buffered, io_mode::direct}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    index_->update_rows(res_, row_file{file_.path, 8, mode});
+    EXPECT_EQ(index_->rows().has_value(), mode == io_mode::pinned);
+    EXPECT_EQ(index_->row_file_data() == nullptr, mode == io_mode::pinned);
+    if (mode == io_mode::buffered) { EXPECT_FALSE(index_->row_file_data()->reader.direct_io()); }
+    for (size_t c = 0; c < cases.size(); c++) {
+      SCOPED_TRACE(c);
+      const auto got = run(cases[c].first, cases[c].second);
+      if (cases[c].second == 0) {
+        rt::expect_identical(got.csr, expected[c].csr);
+      } else {
+        EXPECT_EQ(got.csr.offsets, expected[c].csr.offsets);
+      }
+      EXPECT_EQ(got.status, expected[c].status);
+      EXPECT_EQ(got.totals, expected[c].totals);
+    }
+  }
+  // the device rows again: the pinned copy is freed
+  index_->update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+  rt::expect_identical(run(true, 0).csr, expected[1].csr);
+}
+
+/**
+ * An index built from a range of rows reads them in place from a larger file (the whole dataset,
+ * as one shard of it would): at the range's offset, with rows before and after it.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, RowsOfALargerFile)
+{
+  const auto exact     = search(res_, true);
+  const int64_t before = 1000, after = 777;
+  auto other = test::clustered_data(before + after, dim_, 10, 9);
+  std::vector<float> all(other.begin(), other.begin() + before * dim_);
+  all.insert(all.end(), data_.begin(), data_.end());
+  all.insert(all.end(), other.begin() + before * dim_, other.end());
+  test::temp_file larger("ivf_rabitq_larger");
+  test::write_bin_file(larger.path, all.data(), before + n_ + after, dim_, sizeof(float), 8);
+  const uint64_t offset = cuvs::util::read_bin_file_header(larger.path, sizeof(float)).data_offset +
+                          uint64_t(before) * dim_ * sizeof(float);
+  for (auto mode : {io_mode::pinned, io_mode::buffered, io_mode::direct}) {
+    index_->update_rows(res_, row_file{larger.path, offset, mode});
+    rt::expect_identical(search(res_, true), exact);
+  }
+  // the rows of the range next to it are not the index's
+  EXPECT_THROW(index_->update_rows(res_, row_file{larger.path, offset - dim_ * sizeof(float)}),
+               raft::logic_error);
+  EXPECT_THROW(index_->update_rows(res_, row_file{larger.path, offset + dim_ * sizeof(float)}),
+               raft::logic_error);
+}
+
+/** Two host threads, each with its own resources, search one index with file rows at once. */
+TEST_F(IvfRabitqRowFileIndexTest, TwoThreads)
+{
+  const auto exact = search(res_, true);
+  index_->update_rows(res_, row_file{file_.path, 8});
+  rt::expect_identical(search(res_, true), exact);  // one thread
+  std::vector<rt::host_csr> got(2 * 4);
+  auto worker = [&](int t) {
+    raft::resources res;
+    for (int i = 0; i < 4; i++) {
+      got[t * 4 + i] = search(res, true);
+    }
+  };
+  std::thread a(worker, 0), b(worker, 1);
+  a.join();
+  b.join();
+  for (const auto& g : got) {
+    rt::expect_identical(g, exact);
+  }
+  // buffered reads (the default): the reader's descriptor and one per team thread, which two
+  // threads that search at once share; they close with the index
+  const auto open = test::descriptor_flags(file_.path).size();
+  EXPECT_GE(open, 2u);
+  EXPECT_LE(open, size_t{1} + file_record_reader::default_io_threads());
+  index_.reset();
+  EXPECT_TRUE(test::descriptor_flags(file_.path).empty());
+}
+
+}  // namespace cuvs::neighbors::ivf_rabitq

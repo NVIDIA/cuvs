@@ -8,9 +8,11 @@
 #include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
 #include "../range_test_utils.cuh"
 #include "bitplane_test_data.cuh"
+#include "row_file_test_utils.cuh"
 
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
+#include <cuvs/util/file_io.hpp>
 
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
@@ -38,6 +40,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
+#include <ostream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -299,6 +303,43 @@ class IvfRabitqRangeTest : public ::testing::TestWithParam<range_inputs> {
         }
         rt::expect_identical(joined, exact_mode ? exact : approx);
       }
+    }
+
+    // placements of the rows give the same answers, byte for byte
+    auto same_answers = [&](const bitplane_index<T, int64_t>& ix, const char* what) {
+      SCOPED_TRACE(what);
+      for (bool exact_mode : {false, true}) {
+        sp.exact = exact_mode;
+        rt::expect_identical(owning_search(res_, sp, ix, qv, rv), exact_mode ? exact : approx);
+      }
+    };
+    // rows in pinned host memory
+    auto pinned = raft::make_pinned_matrix<T, int64_t>(res_, p_.n_rows, p_.dim);
+    std::copy(rows_t.begin(), rows_t.end(), pinned.data_handle());
+    index.update_rows(
+      res_, raft::make_host_matrix_view<const T, int64_t>(pinned.data_handle(), p_.n_rows, p_.dim));
+    same_answers(index, "host rows");
+    // rows read from a file with a cuvs-bench header
+    test::temp_file file("ivf_rabitq_bitplane_rows");
+    test::write_bin_file(file.path, rows_t.data(), p_.n_rows, p_.dim, sizeof(T), 8);
+    const auto header = cuvs::util::read_bin_file_header(file.path, sizeof(T));
+    ASSERT_EQ(header.data_offset, 8u);
+    ASSERT_EQ(header.n_rows, uint64_t(p_.n_rows));
+    ASSERT_EQ(header.n_cols, uint64_t{p_.dim});
+    index.update_rows(res_, row_file{file.path, header.data_offset});
+    EXPECT_FALSE(index.rows().has_value());
+    same_answers(index, "file rows");
+    index.update_rows(res_, row_file{file.path, header.data_offset, io_mode::pinned});
+    EXPECT_TRUE(index.rows().has_value());
+    same_answers(index, "file rows read into pinned memory");
+    // host levels and id map with file rows (direct reads)
+    {
+      std::stringstream ss;
+      serialize(res_, ss, index);
+      bitplane_index<T, int64_t> h(res_);
+      deserialize(res_, ss, &h, 1u, memory_placement::host);
+      h.update_rows(res_, row_file{file.path, header.data_offset, io_mode::direct});
+      same_answers(h, "host levels and id map, file rows (direct)");
     }
   }
 

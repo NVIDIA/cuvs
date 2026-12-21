@@ -8,6 +8,7 @@
 #include "../../../util/kvikio_serialize.hpp"
 #include "../../../util/serialize_validation.hpp"
 #include "common.cuh"
+#include "row_file.hpp"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 #include <cuvs/preprocessing/quantize/rabitq.hpp>
@@ -37,15 +38,13 @@ namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
  * Layout: a 4-byte numpy dtype prefix of the row type (as IVF-Flat), a format tag, the version,
  * the scalars (the shape and level schedule, the number of levels in device memory, the rotation
  * error, the placement of the id map (uint8, 0: device memory) and the row fingerprint (a uint32
- * count of at most kMaxRowHashes, then the uint64 hashes)), the encoder, the rotation (Haar
+ * count of at most kFingerprintRows, then the uint64 hashes)), the encoder, the rotation (Haar
  * matrix, or the fht_kac sign bits), then the arrays as numpy blobs: the lists, every level's
  * codes, every fp32 level's factors, and the fp16 level-0 factors with their scales. The attached
  * rows are not part of the index and are never written.
  */
 constexpr int kSerializationVersion = 1;
 constexpr uint32_t kFormatTag       = 0x62727062u;  // "bprb": bit-plane RaBitQ
-/** Most hashes of a serialized row fingerprint. */
-constexpr uint32_t kMaxRowHashes = 16;
 
 /** Every position's dataset index is in range (one flag for the whole array). */
 RAFT_KERNEL check_indices_kernel(const int64_t* __restrict__ ids, int64_t n, int* __restrict__ bad)
@@ -76,9 +75,12 @@ void serialize(raft::resources const& res, Output& os, const bitplane_index<T, i
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.rotation()));
   raft::serialize_scalar(res, os, index.device_levels());
   raft::serialize_scalar(res, os, index.rotation_error());
-  // the id map's placement and the row fingerprint (none: rows are attached in memory)
+  // the id map's placement and the dataset fingerprint (not the rows, nor any path)
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.id_map_placement()));
-  raft::serialize_scalar(res, os, uint32_t{0});
+  raft::serialize_scalar(res, os, static_cast<uint32_t>(index.row_fingerprint().size()));
+  for (const uint64_t h : index.row_fingerprint()) {
+    raft::serialize_scalar(res, os, h);
+  }
 
   const auto& e = index.encoder();
   raft::serialize_scalar(res, os, e.params_quantizer.ex_bits);
@@ -182,9 +184,10 @@ auto deserialize_impl(raft::resources const& res,
   const auto n_hashes = raft::deserialize_scalar<uint32_t>(res, is);
   RAFT_EXPECTS(id_map == memory_placement::device || id_map == memory_placement::host,
                "ivf_rabitq::deserialize: invalid id map placement");
-  RAFT_EXPECTS(n_hashes <= kMaxRowHashes, "ivf_rabitq::deserialize: invalid row fingerprint");
-  for (uint32_t i = 0; i < n_hashes; i++) {  // they check rows read from a file: none here
-    (void)raft::deserialize_scalar<uint64_t>(res, is);
+  RAFT_EXPECTS(n_hashes <= kFingerprintRows, "ivf_rabitq::deserialize: invalid row fingerprint");
+  std::vector<uint64_t> fingerprint(n_hashes);
+  for (auto& h : fingerprint) {
+    h = raft::deserialize_scalar<uint64_t>(res, is);
   }
   RAFT_EXPECTS(n_rows > 0 && n_rows < (int64_t{1} << 31) && dim > 0 && n_lists > 0 &&
                  n_lists <= cuvs::util::kMaxIvfNLists &&
@@ -222,6 +225,7 @@ auto deserialize_impl(raft::resources const& res,
     res, metric, n_rows, dim, n_lists, level_bits, rotation, f0, device_levels, id_map);
   index.set_rotation_error(rot_err);
   index.set_encoder(e);
+  index.set_row_fingerprint(std::move(fingerprint));
   if (rotation == rotation_kind::haar) {
     cuvs::util::detail::deserialize_mdspan(res, input, index.rotation_matrix());
   } else {

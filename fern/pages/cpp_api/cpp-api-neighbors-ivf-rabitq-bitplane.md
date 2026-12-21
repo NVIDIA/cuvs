@@ -174,11 +174,59 @@ struct range_search_params : cuvs::neighbors::search_params {
 | `kernel` | [`scan_kernel`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-scan-kernel) | The kernel of the level-0 scan (a tuning knob for benchmarks; every choice returns the same answer). |
 | `scan_group_size` | `uint32_t` | Queries per work group of the level-0 scan (0: chosen from the batch size): 1, 2, 4 or 8 for `scan_kernel::dp4a`; 16, 32 or 64 for `scan_kernel::mma`. |
 | `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of any `max_k` of them and the status `range_status::truncated`. |
-| `exact_totals` | `bool` | With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is exact. When false (the default), a query that holds `max_k` decided pairs after a code level stops there: its undecided candidates take no refine-level reads and no exact level, its row is still `max_k` in-range pairs, and its count is a lower bound (at least `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided at its row, so only the output is saved. |
+| `exact_totals` | `bool` | With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is exact. When false (the default), a query that holds `max_k` decided pairs after a code level stops there: its undecided candidates take no refine-level reads, no exact level and no file rows, its row is still `max_k` in-range pairs, and its count is a lower bound (at least `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided at its row, so only the output is saved. |
 | `total_neighbors` | `raft::device_vector_view<int64_t, int64_t>` | Optional output (empty, the default: none): the number of in-range pairs of every query [n_queries], on the device (a lower bound for `incomplete` queries, and for truncated ones without `exact_totals`). The view must outlive the call; both the caller-owned and the owning forms fill it. |
 | `query_status` | [`raft::device_vector_view<cuvs::neighbors::range_status, int64_t>`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-status) | Optional output of the owning form (empty, the default: none): the status of every query [n_queries], on the device: `complete`, or `truncated` under a cap (see "Owning output" in `cuvs/neighbors/range_search.hpp`; without `exact_totals`, a truncated query's count may be exactly `max_k`). The view must outlive the call. The caller-owned form takes its statuses as an argument, and rejects this field. |
 
 ## IVF-RaBitQ bit-plane index
+
+<a id="neighbors-ivf-rabitq-io-mode"></a>
+### neighbors::ivf_rabitq::io_mode
+
+How a search reads data that is not in device memory: the exact level's rows attached from a file (`row_file`).
+
+The modes trade RAM for latency and its predictability. `pinned` holds the whole data in pinned RAM, and a search takes as long cold as warm. `buffered` holds what the page cache keeps (reclaimable, shared with every other process): rows that repeated or overlapping queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy, from the page cache to the staging buffer. `direct` holds nothing: every row comes from the drive, cold or warm. A measurement of `buffered` is cold or warm and should say which (drop the page cache before a cold run); `direct` is the drive's worst case. Every mode gives the same answers. With `buffered`, every reader thread reads through a descriptor of its own: a file is open up to `io_threads` more times while it is attached (fewer when the process is near its limit of open descriptors, `RLIMIT_NOFILE`, and none with one thread; see `cuvs::util::file_record_reader`).
+
+```cpp
+enum class io_mode : uint8_t {
+  pinned = 0,
+  buffered = 1,
+  direct = 2
+};
+```
+
+**Values**
+
+| Name | Value | Description |
+| --- | --- | --- |
+| `pinned` | `0` | the data is in pinned host memory owned by the index, which the kernels read through unified addressing (one PCIe read per element accessed). A file is read into it when it is attached, with `O_DIRECT` where the file system supports it (so that it does not fill the page cache); a search reads nothing from the file. |
+| `buffered` | `1` | a search reads the rows it needs from the file through the page cache, without readahead (`POSIX_FADV_RANDOM`: a read reads only its pages, the same device bytes as `direct`), on the reader team, into pinned staging buffers. |
+| `direct` | `2` | as `buffered`, but the reads bypass the page cache (`O_DIRECT`, where the file system supports it; buffered reads otherwise). |
+
+<a id="neighbors-ivf-rabitq-row-file"></a>
+### neighbors::ivf_rabitq::row_file
+
+A file holding the rows of a bit-plane index, for its exact level (see `bitplane_index::update_rows`).
+
+The file holds the dataset rows the index was built from, raw, row-major, `dim` elements of the index's row type per row, in build order: `size() * dim()` contiguous elements from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place: for rows `[r0, r0 + n)` of a cuvs-bench `.fbin` / `.f16bin` / `.hbin` file, `offset` is `cuvs::util::read_bin_file_header(path, sizeof(T)).data_offset + r0 * dim * sizeof(T)`. The build's row fingerprint catches most wrong offsets (see `bitplane_index::update_rows`).
+
+```cpp
+struct row_file {
+  std::string path;
+  uint64_t offset;
+  ivf_rabitq::io_mode io_mode;
+  uint32_t io_threads;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `path` | `std::string` | The file; opened when attached, and never written into a serialized index. |
+| `offset` | `uint64_t` | Byte offset of the first row (a multiple of the element size). |
+| `io_mode` | [`ivf_rabitq::io_mode`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-io-mode) | How the rows are read (see `io_mode`): through the page cache by default. |
+| `io_threads` | `uint32_t` | The most threads (a bounded OpenMP team of the searching thread) that read the rows of one search call, each with one read in flight (with `io_mode::pinned`: the rows of the attach). 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`: four times the hardware threads, between 16 and 64 (an NVMe drive reaches its rate of small random reads only with many in flight). |
 
 <a id="neighbors-ivf-rabitq-bitplane-index"></a>
 ### neighbors::ivf_rabitq::bitplane_index
@@ -726,6 +774,8 @@ The attached rows [n_rows, dim] in dataset order, if any.
 -> const std::optional<raft::device_matrix_view<const T, int64_t, raft::row_major>>&;
 ```
 
+With a row file of `io_mode::pinned`, the index's own copy of them.
+
 **Returns**
 
 `const std::optional<raft::device_matrix_view<const T, int64_t, raft::row_major>>&`
@@ -766,6 +816,74 @@ raft::host_matrix_view<const T, int64_t, raft::row_major> rows);
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `rows` | in | `raft::host_matrix_view<const T, int64_t, raft::row_major>` | the dataset rows [n_rows, dim], in dataset order |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::ivf_rabitq::bitplane_index::update_rows`
+
+Read the rows the exact level needs from a file (see `row_file`).
+
+```cpp
+void update_rows(raft::resources const& res, const row_file& file);
+```
+
+The file is opened read-only (one descriptor for the index's lifetime) and checked: it must hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place). A search then gathers the rows of its exact-level pairs from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging buffers; it synchronizes its stream to do so. The index may be searched from several host threads at once (each with its own resources).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `file` | in | [`const row_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-file) | the row file |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-row-file-data"></a>
+### neighbors::ivf_rabitq::bitplane_index::row_file_data
+
+The attached row file, if any (used by the search; an implementation detail).
+
+```cpp
+[[nodiscard]] auto row_file_data() const noexcept -> detail::bitplane::row_file_source*;
+```
+
+**Returns**
+
+`detail::bitplane::row_file_source*`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-row-fingerprint"></a>
+### neighbors::ivf_rabitq::bitplane_index::row_fingerprint
+
+Hashes of a few evenly spaced rows of the build dataset.
+
+```cpp
+[[nodiscard]] auto row_fingerprint() const noexcept -> const std::vector<uint64_t>&;
+```
+
+Recorded at build time and checked when a row file is attached.
+
+**Returns**
+
+`const std::vector<uint64_t>&`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-set-row-fingerprint"></a>
+### neighbors::ivf_rabitq::bitplane_index::set_row_fingerprint
+
+For the build and the deserializer only: an empty fingerprint disables the check.
+
+```cpp
+void set_row_fingerprint(std::vector<uint64_t> fingerprint);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `fingerprint` |  | `std::vector<uint64_t>` |  |
 
 **Returns**
 

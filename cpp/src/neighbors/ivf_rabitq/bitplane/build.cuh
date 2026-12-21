@@ -9,6 +9,7 @@
 #include "codes.cuh"
 #include "common.cuh"
 #include "rotation.cuh"
+#include "row_file.hpp"
 
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
@@ -687,6 +688,21 @@ auto build(raft::resources const& res,
   }
 
   index.set_rotation_error(measure_rotation_error(res, index));
+  // a fingerprint of the dataset, checked when a row file is attached
+  {
+    std::vector<uint64_t> fingerprint;
+    std::vector<T> row(dim);
+    for (const int64_t id : fingerprint_row_ids(n_rows)) {
+      if (on_host) {
+        std::memcpy(row.data(), dataset + id * dim, dim * sizeof(T));
+      } else {
+        raft::copy(row.data(), dataset + id * dim, dim, stream);
+        raft::resource::sync_stream(res);
+      }
+      fingerprint.push_back(hash_row(row.data(), dim * sizeof(T)));
+    }
+    index.set_row_fingerprint(std::move(fingerprint));
+  }
   if (!on_host) {
     index.update_rows(res, raft::make_device_matrix_view<const T, int64_t>(dataset, n_rows, dim));
   }

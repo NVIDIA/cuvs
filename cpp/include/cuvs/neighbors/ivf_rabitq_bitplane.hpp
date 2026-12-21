@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -262,8 +263,8 @@ struct range_search_params : cuvs::neighbors::search_params {
   /**
    * With `max_k > 0`: decide every candidate of a query, so that its count (`total_neighbors`) is
    * exact. When false (the default), a query that holds `max_k` decided pairs after a code level
-   * stops there: its undecided candidates take no refine-level reads and no exact level, its row
-   * is still `max_k` in-range pairs, and its count is a lower bound (at least
+   * stops there: its undecided candidates take no refine-level reads, no exact level and no file
+   * rows, its row is still `max_k` in-range pairs, and its count is a lower bound (at least
    * `max_k`), reported `truncated`; it is not `incomplete` either, whatever its candidate buffers
    * lost. Exact counts cost the reads the cap saves. In exact mode every accepted pair is decided
    * at its row, so only the output is saved.
@@ -296,6 +297,73 @@ static_assert(std::is_aggregate_v<range_search_params>);
  * @defgroup ivf_rabitq_cpp_bitplane_index IVF-RaBitQ bit-plane index
  * @{
  */
+namespace detail::bitplane {
+struct row_file_source;
+}  // namespace detail::bitplane
+
+/**
+ * @brief How a search reads data that is not in device memory: the exact level's rows attached
+ * from a file (`row_file`).
+ *
+ * `pinned`: the data is in pinned host memory owned by the index, which the kernels read through
+ * unified addressing (one PCIe read per element accessed). A file is read into it when it is
+ * attached, with `O_DIRECT` where the file system supports it (so that it does not fill the page
+ * cache); a search reads nothing from the file.
+ *
+ * `buffered`: a search reads the rows it needs from the file through the page cache, without
+ * readahead (`POSIX_FADV_RANDOM`: a read reads only its pages, the same device bytes as `direct`),
+ * on the reader team, into pinned staging buffers.
+ *
+ * `direct`: as `buffered`, but the reads bypass the page cache (`O_DIRECT`, where the file system
+ * supports it; buffered reads otherwise).
+ *
+ * The modes trade RAM for latency and its predictability. `pinned` holds the whole data in pinned
+ * RAM, and a search takes as long cold as warm. `buffered` holds what the page cache keeps
+ * (reclaimable, shared with every other process): rows that repeated or overlapping queries need
+ * again come from RAM, so a warm cache is much faster than a cold one, and every row read costs
+ * one more copy, from the page cache to the staging buffer. `direct` holds nothing: every row
+ * comes from the drive, cold or warm. A measurement of `buffered` is cold or warm and should say
+ * which (drop the page cache before a cold run); `direct` is the drive's worst case. Every mode
+ * gives the same answers. With `buffered`, every reader thread reads through a descriptor of its
+ * own: a file is open up to `io_threads` more times while it is attached (fewer when the process
+ * is near its limit of open descriptors, `RLIMIT_NOFILE`, and none with one thread; see
+ * `cuvs::util::file_record_reader`).
+ */
+enum class io_mode : uint8_t {
+  pinned   = 0,  ///< pinned host memory owned by the index (a file is read into it when attached)
+  buffered = 1,  ///< reads through the page cache
+  direct   = 2,  ///< reads that bypass the page cache (`O_DIRECT`)
+};
+
+/**
+ * @brief A file holding the rows of a bit-plane index, for its exact level (see
+ * `bitplane_index::update_rows`).
+ *
+ * The file holds the dataset rows the index was built from, raw, row-major, `dim` elements of the
+ * index's row type per row, in build order: `size() * dim()` contiguous elements from byte
+ * `offset` on. The file may hold other data before and after them, so an index built from a range
+ * of rows of a larger file reads them in place: for rows `[r0, r0 + n)` of a cuvs-bench `.fbin` /
+ * `.f16bin` / `.hbin` file, `offset` is
+ * `cuvs::util::read_bin_file_header(path, sizeof(T)).data_offset + r0 * dim * sizeof(T)`. The
+ * build's row fingerprint catches most wrong offsets (see `bitplane_index::update_rows`).
+ */
+struct row_file {
+  /** The file; opened when attached, and never written into a serialized index. */
+  std::string path;
+  /** Byte offset of the first row (a multiple of the element size). */
+  uint64_t offset = 0;
+  /** How the rows are read (see `io_mode`): through the page cache by default. */
+  ivf_rabitq::io_mode io_mode = ivf_rabitq::io_mode::buffered;
+  /**
+   * The most threads (a bounded OpenMP team of the searching thread) that read the rows of one
+   * search call, each with one read in flight (with `io_mode::pinned`: the rows of the attach).
+   * 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`: four times the
+   * hardware threads, between 16 and 64 (an NVMe drive reaches its rate of small random reads only
+   * with many in flight).
+   */
+  uint32_t io_threads = 0;
+};
+
 /**
  * @brief An IVF-RaBitQ index with its codes stored as most-significant-first code levels.
  *
@@ -520,7 +588,11 @@ struct bitplane_index : cuvs::neighbors::index {
    */
   void set_rotation_error(float e) noexcept { rotation_error_ = e; }
 
-  /** The attached rows [n_rows, dim] in dataset order, if any. */
+  /**
+   * The attached rows [n_rows, dim] in dataset order, if any.
+   *
+   * With a row file of `io_mode::pinned`, the index's own copy of them.
+   */
   [[nodiscard]] auto rows() const noexcept
     -> const std::optional<raft::device_matrix_view<const T, int64_t, raft::row_major>>&
   {
@@ -542,6 +614,41 @@ struct bitplane_index : cuvs::neighbors::index {
    */
   void update_rows(raft::resources const& res,
                    raft::host_matrix_view<const T, int64_t, raft::row_major> rows);
+  /**
+   * @brief Read the rows the exact level needs from a file (see `row_file`).
+   *
+   * The file is opened read-only (one descriptor for the index's lifetime) and checked: it must
+   * hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the
+   * hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets,
+   * element types and row orders (not one that keeps the sampled rows in place). A search then
+   * gathers the rows of its exact-level pairs
+   * from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging
+   * buffers; it synchronizes its stream to do so. The index may be searched from several host
+   * threads at once (each with its own resources).
+   *
+   * @param[in] res raft resources
+   * @param[in] file the row file
+   */
+  void update_rows(raft::resources const& res, const row_file& file);
+  /** The attached row file, if any (used by the search; an implementation detail). */
+  [[nodiscard]] auto row_file_data() const noexcept -> detail::bitplane::row_file_source*
+  {
+    return row_file_.get();
+  }
+  /**
+   * Hashes of a few evenly spaced rows of the build dataset.
+   *
+   * Recorded at build time and checked when a row file is attached.
+   */
+  [[nodiscard]] auto row_fingerprint() const noexcept -> const std::vector<uint64_t>&
+  {
+    return row_fingerprint_;
+  }
+  /** For the build and the deserializer only: an empty fingerprint disables the check. */
+  void set_row_fingerprint(std::vector<uint64_t> fingerprint)
+  {
+    row_fingerprint_ = std::move(fingerprint);
+  }
 
  private:
   /** Device-accessible base pointers of every level's codes and factors and of the id map. */
@@ -580,6 +687,9 @@ struct bitplane_index : cuvs::neighbors::index {
   cuvs::preprocessing::quantize::rabitq::rotator<float> fht_rotator_;
   cuvs::preprocessing::quantize::rabitq::encoder encoder_;
   std::optional<raft::device_matrix_view<const T, int64_t, raft::row_major>> rows_;
+  std::shared_ptr<detail::bitplane::row_file_source> row_file_;
+  std::shared_ptr<pinned_arrays> pinned_rows_;  ///< the rows of an `io_mode::pinned` row file
+  std::vector<uint64_t> row_fingerprint_;
 };
 /**
  * @}

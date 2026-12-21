@@ -12,6 +12,7 @@
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 #include <cuvs/neighbors/range_search.hpp>
+#include <cuvs/util/file_io.hpp>
 #include <raft/core/copy.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
@@ -51,6 +52,30 @@ inline auto host_bytes_resident() -> int64_t
   int64_t pages = 0, resident = 0;
   statm >> pages >> resident;
   return resident * static_cast<int64_t>(sysconf(_SC_PAGESIZE));
+}
+
+/**
+ * The benchmark's base set (a read-only file mapping) registered with CUDA read-only, so the device
+ * reads the rows in place from the page cache, without a pinned copy. Unregistered on destruction.
+ */
+inline auto register_rows_read_only(const void* rows, size_t bytes) -> std::shared_ptr<void>
+{
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const auto b    = reinterpret_cast<uintptr_t>(rows) & ~(page - 1);
+  const auto e    = (reinterpret_cast<uintptr_t>(rows) + bytes + page - 1) & ~(page - 1);
+  void* p         = reinterpret_cast<void*>(b);
+  int device = 0, read_only = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&device));
+  RAFT_CUDA_TRY(
+    cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, device));
+  if (read_only == 0) {
+    throw std::runtime_error(
+      "rows: mapped needs read-only host registration (cudaDevAttrHostRegisterReadOnlySupported), "
+      "which this GPU and driver do not support; use rows: host (a pinned copy of the rows)");
+  }
+  RAFT_CUDA_TRY(cudaHostRegister(
+    p, e - b, cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly));
+  return std::shared_ptr<void>(p, [](void* q) { cudaHostUnregister(q); });
 }
 
 /** Log the list-size skew of a bit-plane index (min, median, p99, max rows per list). */
@@ -130,15 +155,25 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   using index_type        = cuvs::neighbors::ivf_rabitq::bitplane_index<T, int64_t>;
 
   /** Where the rows the exact level reads come from. */
-  enum class rows_source { device, host };
+  enum class rows_source { device, host, file, mapped };
 
   struct search_param : public search_param_base {
     cuvs::neighbors::ivf_rabitq::range_search_params params;
     /**
-     * The rows of the exact level: the dataset copied to device memory, or the dataset in pinned
-     * host memory (read over PCIe).
+     * The rows of the exact level: the dataset copied to device memory, the dataset in pinned host
+     * memory (read over PCIe), read from the dataset's base file in place, or the dataset's file
+     * mapping registered read-only (`mapped`: read over PCIe, no copy; the registration pins every
+     * page of the file in host memory, the footprint of `host`).
      */
     rows_source rows = rows_source::device;
+    /**
+     * File rows only: how the rows are read (`pinned`: the whole file loaded into pinned memory the
+     * index owns when the rows are attached; `buffered`: `pread` through the page cache; `direct`:
+     * `O_DIRECT` where the file system supports it), and the most `pread` threads of one search
+     * call (0: the library's default, four times the hardware threads, between 16 and 64).
+     */
+    cuvs::neighbors::ivf_rabitq::io_mode io_mode = cuvs::neighbors::ivf_rabitq::io_mode::buffered;
+    uint32_t io_threads                          = 0;
     /** The probe margin of every query; empty probes by the certified rule. */
     std::optional<float> probe_margin{std::nullopt};
     /** Probe by the margins calibrated when the index was built. */
@@ -191,7 +226,7 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   {
     algo_property property;
     // The build streams the rows from host memory; the rows the exact level reads are attached
-    // for search in the placement the search parameters ask for (device or pinned host).
+    // for search in the placement the search parameters ask for (device, pinned host or file).
     property.dataset_memory_type = MemoryType::kHostMmap;
     property.query_memory_type   = MemoryType::kDevice;
     return property;
@@ -213,8 +248,12 @@ class cuvs_ivf_rabitq_bitplane : public algo<T>, public algo_gpu {
   size_t dataset_rows_    = 0;
   const T* attached_rows_ = nullptr;
   std::optional<rows_source> attached_source_{};
+  cuvs::neighbors::ivf_rabitq::io_mode attached_io_mode_ =
+    cuvs::neighbors::ivf_rabitq::io_mode::buffered;  // rows: file, the reader options attached
+  uint32_t attached_io_threads_ = 0;
   std::shared_ptr<raft::device_matrix<T, int64_t, raft::row_major>> device_rows_;
   std::shared_ptr<T> pinned_rows_;
+  std::shared_ptr<void> registered_rows_;
 
   void attach_rows(rows_source source);
 
@@ -316,50 +355,75 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::attach_rows(rows_source source)
   if (dataset_ == nullptr) {
     throw std::runtime_error("the bit-plane index needs its dataset rows");
   }
-  if (attached_source_ == source && attached_rows_ == dataset_) { return; }
+  // The attach key: the placement, the rows and, for file rows, the reader options.
+  const bool same_reader =
+    source != rows_source::file || (attached_io_mode_ == search_param_.io_mode &&
+                                    attached_io_threads_ == search_param_.io_threads);
+  if (attached_source_ == source && attached_rows_ == dataset_ && same_reader) { return; }
   auto stream  = raft::resource::get_cuda_stream(handle_);
   const auto n = static_cast<int64_t>(dataset_rows_);
   device_rows_.reset();
   pinned_rows_.reset();
-  cudaPointerAttributes attr{};
-  RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, dataset_));
-  const bool on_device = attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
-  const bool pinned    = attr.type == cudaMemoryTypeHost;
-  const T* rows        = dataset_;
-  if (source == rows_source::device && !on_device) {
-    device_rows_ = std::make_shared<raft::device_matrix<T, int64_t, raft::row_major>>(
-      raft::make_device_matrix<T, int64_t>(handle_, n, dimension_));
-    raft::copy(device_rows_->data_handle(), dataset_, n * dimension_, stream);
-    rows = device_rows_->data_handle();
-  } else if (source == rows_source::host && !pinned && !on_device) {
-    T* p = nullptr;
-    RAFT_CUDA_TRY(cudaMallocHost(&p, sizeof(T) * n * dimension_));
-    pinned_rows_ = std::shared_ptr<T>(p, [](T* q) { cudaFreeHost(q); });
-    // Parallel copy: the base set may be a memory-mapped file of hundreds of GB.
-    const size_t total = static_cast<size_t>(n) * dimension_;
-    const size_t n_threads =
-      std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
-    const size_t step = (total + n_threads - 1) / n_threads;
-    std::vector<std::thread> workers;
-    for (size_t t = 0; t < n_threads; t++) {
-      const size_t b = std::min(total, t * step), e = std::min(total, b + step);
-      workers.emplace_back([=, this] { std::copy(dataset_ + b, dataset_ + e, p + b); });
-    }
-    for (auto& w : workers) {
-      w.join();
-    }
-    rows = p;
-  }
-  if (source == rows_source::device || on_device) {
+  registered_rows_.reset();
+  if (source == rows_source::mapped) {
+    registered_rows_ = register_rows_read_only(dataset_, sizeof(T) * n * dimension_);
     index_->update_rows(handle_,
-                        raft::make_device_matrix_view<const T, int64_t>(rows, n, dimension_));
+                        raft::make_host_matrix_view<const T, int64_t>(dataset_, n, dimension_));
+  } else if (source == rows_source::file) {
+    const auto& ds = configuration::singleton().get_dataset_conf();
+    if (ds.subset_first_row != 0 || (ds.subset_size != 0 && ds.subset_size != dataset_rows_)) {
+      throw std::runtime_error("rows: file reads the whole base file; it cannot use a subset");
+    }
+    const auto header = cuvs::util::read_bin_file_header(ds.base_file, sizeof(T));
+    cuvs::neighbors::ivf_rabitq::row_file file;
+    file.path       = ds.base_file;
+    file.offset     = header.data_offset;
+    file.io_mode    = search_param_.io_mode;
+    file.io_threads = search_param_.io_threads;
+    index_->update_rows(handle_, file);
   } else {
-    index_->update_rows(handle_,
-                        raft::make_host_matrix_view<const T, int64_t>(rows, n, dimension_));
+    cudaPointerAttributes attr{};
+    RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, dataset_));
+    const bool on_device = attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+    const bool pinned    = attr.type == cudaMemoryTypeHost;
+    const T* rows        = dataset_;
+    if (source == rows_source::device && !on_device) {
+      device_rows_ = std::make_shared<raft::device_matrix<T, int64_t, raft::row_major>>(
+        raft::make_device_matrix<T, int64_t>(handle_, n, dimension_));
+      raft::copy(device_rows_->data_handle(), dataset_, n * dimension_, stream);
+      rows = device_rows_->data_handle();
+    } else if (source == rows_source::host && !pinned && !on_device) {
+      T* p = nullptr;
+      RAFT_CUDA_TRY(cudaMallocHost(&p, sizeof(T) * n * dimension_));
+      pinned_rows_ = std::shared_ptr<T>(p, [](T* q) { cudaFreeHost(q); });
+      // Parallel copy: the base set may be a memory-mapped file of hundreds of GB.
+      const size_t total = static_cast<size_t>(n) * dimension_;
+      const size_t n_threads =
+        std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+      const size_t step = (total + n_threads - 1) / n_threads;
+      std::vector<std::thread> workers;
+      for (size_t t = 0; t < n_threads; t++) {
+        const size_t b = std::min(total, t * step), e = std::min(total, b + step);
+        workers.emplace_back([=, this] { std::copy(dataset_ + b, dataset_ + e, p + b); });
+      }
+      for (auto& w : workers) {
+        w.join();
+      }
+      rows = p;
+    }
+    if (source == rows_source::device || on_device) {
+      index_->update_rows(handle_,
+                          raft::make_device_matrix_view<const T, int64_t>(rows, n, dimension_));
+    } else {
+      index_->update_rows(handle_,
+                          raft::make_host_matrix_view<const T, int64_t>(rows, n, dimension_));
+    }
   }
   raft::resource::sync_stream(handle_);
-  attached_rows_   = dataset_;
-  attached_source_ = source;
+  attached_rows_       = dataset_;
+  attached_source_     = source;
+  attached_io_mode_    = search_param_.io_mode;
+  attached_io_threads_ = search_param_.io_threads;
 }
 
 template <typename T, typename IdxT>
@@ -370,6 +434,10 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::set_search_param(const search_param_base
     throw std::runtime_error("the IVF-RaBitQ bit-plane index does not support filters");
   }
   search_param_ = dynamic_cast<const search_param&>(param);
+  if (search_param_.cuda_graph && search_param_.rows == rows_source::file) {
+    throw std::runtime_error(
+      "cuda_graph cannot be used with rows: file (a file gather synchronizes the stream)");
+  }
   attach_rows(search_param_.rows);
   if (search_param_.calibrated && search_param_.probe_margin.has_value()) {
     throw std::runtime_error("give either probe_margin or calibrated, not both");
@@ -421,6 +489,7 @@ void cuvs_ivf_rabitq_bitplane<T, IdxT>::load(const std::string& file)
   attached_source_.reset();
   device_rows_.reset();
   pinned_rows_.reset();
+  registered_rows_.reset();
   range_calibration_.reset();
   std::ifstream is(file + ".range_calibration", std::ios::binary);
   if (is) {

@@ -710,7 +710,7 @@ void parse_search_param(
                               "max_batch",
                               "scan_group_size",
                               "rows",
-                              "direct_io",
+                              "io_mode",
                               "io_threads",
                               "kernel",
                               "probe_margin",
@@ -733,10 +733,27 @@ void parse_search_param(
       param.rows = rs::device;
     } else if (r == "host") {
       param.rows = rs::host;
+    } else if (r == "file") {
+      param.rows = rs::file;
+    } else if (r == "mapped") {
+      param.rows = rs::mapped;
     } else {
       throw std::runtime_error("invalid rows: '" + r + "'");
     }
   }
+  if (conf.contains("io_mode")) {
+    const std::string m = conf.at("io_mode");
+    if (m == "pinned") {
+      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::pinned;
+    } else if (m == "buffered") {
+      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::buffered;
+    } else if (m == "direct") {
+      param.io_mode = cuvs::neighbors::ivf_rabitq::io_mode::direct;
+    } else {
+      throw std::runtime_error("invalid io_mode: '" + m + "' (pinned, buffered or direct)");
+    }
+  }
+  if (conf.contains("io_threads")) { param.io_threads = conf.at("io_threads"); }
   if (conf.contains("kernel")) {
     const std::string k = conf.at("kernel");
     if (k == "auto") {

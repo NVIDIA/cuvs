@@ -4,6 +4,7 @@
  */
 
 #include "common.cuh"
+#include "row_file.hpp"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 
@@ -347,6 +348,8 @@ void bitplane_index<T, IdxT>::update_rows(
   RAFT_EXPECTS(rows.extent(0) == n_rows_ && rows.extent(1) == dim_,
                "ivf_rabitq bit-plane index: the rows must be [size(), dim()]");
   rows_ = rows;
+  row_file_.reset();
+  pinned_rows_.reset();
 }
 
 template <typename T, typename IdxT>
@@ -360,6 +363,77 @@ void bitplane_index<T, IdxT>::update_rows(
                "ivf_rabitq bit-plane index: host rows must be accessible from the device (pinned, "
                "registered or managed memory)");
   rows_ = raft::make_device_matrix_view<const T, int64_t>(info.device_pointer, n_rows_, dim_);
+  row_file_.reset();
+  pinned_rows_.reset();
+}
+
+template <typename T, typename IdxT>
+void bitplane_index<T, IdxT>::update_rows(raft::resources const&, const row_file& file)
+{
+  RAFT_EXPECTS(file.offset % sizeof(T) == 0,
+               "ivf_rabitq bit-plane index: the row file offset must be a multiple of the element "
+               "size");
+  RAFT_EXPECTS(file.io_mode == io_mode::pinned || file.io_mode == io_mode::buffered ||
+                 file.io_mode == io_mode::direct,
+               "ivf_rabitq bit-plane index: invalid row file io_mode");
+  const uint64_t row_bytes = uint64_t{dim_} * sizeof(T);
+  const auto n             = static_cast<uint64_t>(n_rows_);
+  std::shared_ptr<detail::bitplane::row_file_source> source;
+  std::shared_ptr<pinned_arrays> pinned;
+  const uint8_t* pinned_rows = nullptr;  // the first row, in `pinned`
+  if (file.io_mode == io_mode::pinned) {
+    // the whole range [offset, offset + n * row_bytes) in one aligned extent, read with O_DIRECT
+    // where the file system supports it (the reader opens the file and checks its size)
+    using reader_t       = cuvs::util::file_record_reader;
+    constexpr uint64_t A = reader_t::kAlignment;
+    reader_t reader(file.path, file.offset, row_bytes, n, true, file.io_threads);
+    const uint64_t lo = file.offset / A * A;
+    const uint64_t hi = raft::round_up_safe<uint64_t>(file.offset + n * row_bytes, A);
+    pinned            = std::make_shared<pinned_arrays>();
+    auto* raw         = pinned->template allocate<uint8_t>(static_cast<int64_t>(hi - lo + A),
+                                                   "the rows of a row file (io_mode::pinned)");
+    auto* base        = reinterpret_cast<uint8_t*>(
+      raft::round_up_safe<uintptr_t>(reinterpret_cast<uintptr_t>(raw), uintptr_t{A}));
+    reader_t::plan p;
+    p.extents.push_back(reader_t::extent{lo, hi - lo, 0});
+    p.staging_bytes = hi - lo;
+    reader.read(p, base);
+    pinned_rows = base + (file.offset - lo);
+  } else {
+    // opens the file and checks its size: at least offset + n_rows * dim * sizeof(T)
+    source = std::make_shared<detail::bitplane::row_file_source>(
+      file.path, file.offset, row_bytes, n, file.io_mode == io_mode::direct, file.io_threads);
+  }
+  if (!row_fingerprint_.empty()) {
+    const auto ids = detail::bitplane::fingerprint_row_ids(n_rows_);
+    RAFT_EXPECTS(ids.size() == row_fingerprint_.size(),
+                 "ivf_rabitq bit-plane index: invalid row fingerprint");
+    std::vector<uint8_t> rows;
+    if (source) {
+      rows.resize(ids.size() * row_bytes);
+      source->reader.read_records(ids.data(), ids.size(), rows.data());
+    }
+    for (size_t i = 0; i < ids.size(); i++) {
+      const uint8_t* row = source ? rows.data() + i * row_bytes
+                                  : pinned_rows + static_cast<uint64_t>(ids[i]) * row_bytes;
+      RAFT_EXPECTS(
+        detail::bitplane::hash_row(row, row_bytes) == row_fingerprint_[i],
+        "ivf_rabitq bit-plane index: %s does not hold the rows the index was built from (row %lld "
+        "differs from the build's fingerprint; check the element type, the offset and the order)",
+        file.path.c_str(),
+        static_cast<long long>(ids[i]));
+    }
+  }
+  if (pinned) {
+    rows_ = raft::make_device_matrix_view<const T, int64_t>(
+      device_pointer(reinterpret_cast<const T*>(pinned_rows)), n_rows_, dim_);
+    row_file_.reset();
+    pinned_rows_ = std::move(pinned);
+  } else {
+    rows_.reset();
+    row_file_ = std::move(source);
+    pinned_rows_.reset();
+  }
 }
 
 template struct bitplane_index<float, int64_t>;

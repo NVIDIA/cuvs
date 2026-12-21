@@ -243,6 +243,7 @@ ConfigureTest(
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_RANGE_TEST
   PATH neighbors/ann_ivf_rabitq_bitplane/test_range.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_row_file.cu
   GPUS 1
   PERCENT 100
 )

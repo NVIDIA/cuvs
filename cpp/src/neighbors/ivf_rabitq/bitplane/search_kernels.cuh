@@ -682,7 +682,11 @@ __device__ inline auto row_value(const half* p, int64_t i) -> float { return __h
 template <typename T>
 struct exact_args {
   key_source in;
-  const T* rows;  ///< rows [n_rows, dim] in dataset order (device-accessible)
+  const T* rows;  ///< rows [n_rows, dim] in dataset order (device-accessible), or gathered rows
+  /** Rows gathered from a row file: their dataset ids (sorted) and element offsets in `rows`. */
+  const int64_t* row_ids      = nullptr;
+  const uint64_t* row_offsets = nullptr;
+  int64_t n_row_ids           = 0;
   const int64_t* ids;
   const float* queries;  ///< the caller's fp32 queries [n_queries, dim]
   const float* qs;  ///< the queries the scores use [n_queries, padded_dim] (cosine: normalized)
@@ -709,11 +713,23 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
   const int64_t warp0   = (blockIdx.x * int64_t{blockDim.x} + threadIdx.x) >> 5;
   const int64_t n_warps = (int64_t{gridDim.x} * blockDim.x) >> 5;
   for (int64_t w = warp0; w < m; w += n_warps) {
-    const key_t key        = key_at(a.in, w);
-    const auto q           = static_cast<uint32_t>(key >> 32);
-    const int64_t pos      = static_cast<uint32_t>(key);
-    const int64_t id       = a.ids[pos];
-    const T* x             = a.rows + id * a.dim;
+    const key_t key   = key_at(a.in, w);
+    const auto q      = static_cast<uint32_t>(key >> 32);
+    const int64_t pos = static_cast<uint32_t>(key);
+    const int64_t id  = a.ids[pos];
+    const T* x        = a.rows + id * a.dim;
+    if (a.row_ids != nullptr) {
+      int64_t lo = 0, hi = a.n_row_ids;  // the gathered copy of the row
+      while (lo < hi) {
+        const int64_t mid = (lo + hi) / 2;
+        if (a.row_ids[mid] < id) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      x = a.rows + a.row_offsets[lo];
+    }
     const query_params qpv = a.qp[q];
     const float* qv        = a.metric == 2 ? a.queries + static_cast<int64_t>(q) * a.dim
                                            : a.qs + static_cast<int64_t>(q) * a.padded_dim;

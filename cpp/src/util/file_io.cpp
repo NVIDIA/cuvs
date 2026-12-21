@@ -9,18 +9,42 @@
 
 #include <kvikio/file_handle.hpp>
 
+#include <raft/core/logger.hpp>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <thread>
+#include <vector>
 
 namespace cuvs::util {
 namespace {
 
 constexpr size_t kPosixTransferSize = size_t{1} << 30;
+
+/**
+ * Held while a reader counts the process's descriptors and opens its team's (once per reader), so
+ * that readers whose first reads overlap (the shards of an index) take their budgets one after
+ * another from the descriptors that are really free.
+ */
+auto reader_descriptor_mutex() -> std::mutex&
+{
+  static std::mutex m;
+  return m;
+}
 
 struct file_identity {
   dev_t device;
@@ -256,6 +280,546 @@ kvikio_file_reader::~kvikio_file_reader() = default;
 std::istream& kvikio_file_reader::stream() { return impl_->stream(); }
 
 void kvikio_file_reader::read_device(void* data, size_t size) { impl_->read_device(data, size); }
+
+namespace {
+
+auto file_size_of(int fd, const std::string& path) -> uint64_t
+{
+  struct stat status{};
+  RAFT_EXPECTS(
+    ::fstat(fd, &status) == 0, "Failed to stat %s: %s", path.c_str(), std::strerror(errno));
+  return static_cast<uint64_t>(status.st_size);
+}
+
+/** pread exactly `bytes` bytes at `offset` (EINTR retried; short reads continued). */
+void pread_exact(int fd, void* dst, uint64_t bytes, uint64_t offset, const std::string& path)
+{
+  auto* out     = static_cast<char*>(dst);
+  uint64_t done = 0;
+  while (done < bytes) {
+    ssize_t r = 0;
+    do {
+      r = ::pread(fd, out + done, bytes - done, checked_posix_offset(offset, done));
+    } while (r < 0 && errno == EINTR);
+    RAFT_EXPECTS(r >= 0,
+                 "Failed to read %s at offset %llu (%llu bytes): %s",
+                 path.c_str(),
+                 static_cast<unsigned long long>(offset + done),
+                 static_cast<unsigned long long>(bytes - done),
+                 std::strerror(errno));
+    RAFT_EXPECTS(r > 0,
+                 "Unexpected end of file reading %s at offset %llu (%llu bytes)",
+                 path.c_str(),
+                 static_cast<unsigned long long>(offset + done),
+                 static_cast<unsigned long long>(bytes - done));
+    done += static_cast<uint64_t>(r);
+  }
+}
+
+/** a * b + c, or false when it overflows uint64. */
+auto mul_add_fits(uint64_t a, uint64_t b, uint64_t c, uint64_t& out) -> bool
+{
+  if (b != 0 && a > (std::numeric_limits<uint64_t>::max() - c) / b) { return false; }
+  out = a * b + c;
+  return true;
+}
+
+}  // namespace
+
+auto read_bin_file_header(const std::string& path, size_t element_size) -> bin_file_header
+{
+  RAFT_EXPECTS(element_size > 0, "read_bin_file_header: element_size must be positive");
+  file_descriptor fd(path, O_RDONLY | O_CLOEXEC);
+  const uint64_t size = file_size_of(fd.get(), path);
+  unsigned char head[16]{};
+  pread_exact(fd.get(), head, std::min<uint64_t>(sizeof(head), size), 0, path);
+  uint64_t total = 0;
+  if (size >= 8) {
+    uint32_t rows = 0, cols = 0;
+    std::memcpy(&rows, head, 4);
+    std::memcpy(&cols, head + 4, 4);
+    if (mul_add_fits(uint64_t{rows}, uint64_t{cols} * element_size, 8, total) && total == size) {
+      return {rows, cols, 8};
+    }
+  }
+  if (size >= 16) {
+    uint64_t rows = 0, cols = 0;
+    std::memcpy(&rows, head, 8);
+    std::memcpy(&cols, head + 8, 8);
+    uint64_t row_bytes = 0;
+    if (mul_add_fits(cols, element_size, 0, row_bytes) &&
+        mul_add_fits(rows, row_bytes, 16, total) && total == size) {
+      return {rows, cols, 16};
+    }
+  }
+  RAFT_FAIL(
+    "%s is not a binary vector file of %zu-byte elements: neither an 8-byte (uint32) nor a 16-byte "
+    "(uint64) header matches its size of %llu bytes",
+    path.c_str(),
+    element_size,
+    static_cast<unsigned long long>(size));
+}
+
+class file_record_reader::impl {
+ public:
+  // reads larger than this are split, so that one large extent still uses several threads
+  static constexpr uint64_t kTaskBytes = uint64_t{1} << 20;
+
+  impl(const std::string& path,
+       uint64_t offset,
+       uint64_t record_bytes,
+       uint64_t n_records,
+       bool direct_io,
+       unsigned io_threads)
+    : io_threads_(io_threads > 0 ? io_threads : default_io_threads()),
+      path_(path),
+      offset_(offset),
+      record_bytes_(record_bytes),
+      n_records_(n_records),
+      fd_(path, O_RDONLY | O_CLOEXEC)
+  {
+    RAFT_EXPECTS(record_bytes > 0, "file_record_reader: record_bytes must be positive");
+    size_             = file_size_of(fd_.get(), path);
+    uint64_t expected = 0;
+    RAFT_EXPECTS(mul_add_fits(n_records, record_bytes, offset, expected),
+                 "file_record_reader: the expected size of %s overflows",
+                 path.c_str());
+    RAFT_EXPECTS(size_ >= expected,
+                 "%s has %llu bytes, fewer than the %llu its records end at (offset %llu + %llu "
+                 "records of %llu bytes): a different element type or dimension, a truncated file, "
+                 "or a wrong offset",
+                 path.c_str(),
+                 static_cast<unsigned long long>(size_),
+                 static_cast<unsigned long long>(expected),
+                 static_cast<unsigned long long>(offset),
+                 static_cast<unsigned long long>(n_records),
+                 static_cast<unsigned long long>(record_bytes));
+    read_fd_ = fd_.get();
+#ifdef O_DIRECT
+    if (direct_io) {
+      const int dfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+      if (dfd >= 0) {
+        direct_fd_      = file_descriptor(dfd);
+        const auto want = get_file_identity(fd_.get(), "row file");
+        const auto got  = get_file_identity(direct_fd_.get(), "row file O_DIRECT");
+        RAFT_EXPECTS(want.device == got.device && want.inode == got.inode,
+                     "File path changed while opening %s with O_DIRECT",
+                     path.c_str());
+        read_fd_ = direct_fd_.get();
+        direct_  = true;
+      } else {
+        RAFT_LOG_WARN("O_DIRECT is not supported for %s (%s); reading through the page cache",
+                      path.c_str(),
+                      std::strerror(errno));
+      }
+    }
+#endif
+    // buffered reads are random: no readahead on this descriptor, so a miss reads only its pages
+    if (!direct_) { (void)::posix_fadvise(fd_.get(), 0, 0, POSIX_FADV_RANDOM); }
+  }
+
+  [[nodiscard]] auto make_plan(const int64_t* ids, size_t n) const -> plan
+  {
+    constexpr uint64_t A = kAlignment;
+    plan p;
+    p.record_offsets.resize(n);
+    extent cur{};
+    bool open    = false;
+    int64_t prev = -1;
+    for (size_t i = 0; i < n; i++) {
+      const int64_t id = ids[i];
+      RAFT_EXPECTS(id > prev && static_cast<uint64_t>(id) < n_records_,
+                   "file_record_reader: record ids must be sorted, unique and in [0, %llu)",
+                   static_cast<unsigned long long>(n_records_));
+      prev                 = id;
+      const uint64_t start = offset_ + static_cast<uint64_t>(id) * record_bytes_;
+      const uint64_t end   = start + record_bytes_;
+      const uint64_t lo    = start / A * A;
+      const uint64_t hi    = (end + A - 1) / A * A;
+      if (open && lo <= cur.file_offset + cur.bytes) {
+        cur.bytes = std::max(cur.bytes, hi - cur.file_offset);
+      } else {
+        if (open) {
+          p.staging_bytes += cur.bytes;
+          p.extents.push_back(cur);
+        }
+        cur  = extent{lo, hi - lo, p.staging_bytes};
+        open = true;
+      }
+      p.record_offsets[i] = cur.staging_offset + (start - cur.file_offset);
+    }
+    if (open) {
+      p.staging_bytes += cur.bytes;
+      p.extents.push_back(cur);
+    }
+    return p;
+  }
+
+  void read(const plan& p, void* staging) const
+  {
+    if (p.extents.empty()) { return; }
+    RAFT_EXPECTS(staging != nullptr, "file_record_reader: the staging buffer must not be null");
+    RAFT_EXPECTS(reinterpret_cast<uintptr_t>(staging) % kAlignment == 0,
+                 "file_record_reader: the staging buffer must be %llu-byte aligned",
+                 static_cast<unsigned long long>(kAlignment));
+    struct task {
+      uint64_t file_offset;
+      uint64_t bytes;
+      char* dst;
+    };
+    std::vector<task> tasks;
+    auto* base = static_cast<char*>(staging);
+    for (const auto& e : p.extents) {
+      for (uint64_t done = 0; done < e.bytes; done += kTaskBytes) {
+        tasks.push_back(task{e.file_offset + done,
+                             std::min(kTaskBytes, e.bytes - done),
+                             base + e.staging_offset + done});
+      }
+    }
+    const auto n = static_cast<int64_t>(tasks.size());
+    // buffered reads: one descriptor per team thread, opened together on the first buffered read
+    if (!direct_) {
+      std::call_once(thread_fds_once_, [this] { open_thread_fds(); });
+    }
+    // the descriptor team thread `t` reads through (they are never written after the call_once)
+    auto fd_of = [this](int t) {
+      return direct_ ? read_fd_ : thread_fds_[static_cast<size_t>(t) % thread_fds_.size()];
+    };
+    if (n == 1 || io_threads_ == 1) {
+      const int fd = fd_of(0);
+      for (const auto& t : tasks) {
+        read_task(t.file_offset, t.bytes, t.dst, fd);
+      }
+      update_max(max_threads_, 1);
+    } else {
+      // a bounded team of the calling thread; every read finishes before an error is rethrown
+      const auto want = static_cast<int>(std::min<int64_t>(io_threads_, n));
+      std::exception_ptr error;
+      std::mutex error_mutex;
+      std::atomic<uint64_t> team{0};
+      auto run = [&](int64_t i, int fd) {
+        try {
+          read_task(tasks[i].file_offset, tasks[i].bytes, tasks[i].dst, fd);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(error_mutex);
+          if (!error) { error = std::current_exception(); }
+        }
+      };
+#ifdef _OPENMP
+      // inside an OpenMP region without nested parallelism the team would have one thread
+      const bool omp_team = omp_get_active_level() < omp_get_max_active_levels();
+#else
+      const bool omp_team = false;
+#endif
+      if (omp_team) {
+#pragma omp parallel num_threads(want)
+        {
+          team.fetch_add(1, std::memory_order_relaxed);
+#ifdef _OPENMP
+          const int fd = fd_of(omp_get_thread_num());
+#else
+          const int fd = fd_of(0);
+#endif
+#pragma omp for schedule(dynamic, 1)
+          for (int64_t i = 0; i < n; i++) {
+            run(i, fd);
+          }
+        }
+      } else {
+        std::atomic<int64_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(want);
+        for (int t = 0; t < want; t++) {
+          workers.emplace_back([&, t]() {
+            team.fetch_add(1, std::memory_order_relaxed);
+            const int fd = fd_of(t);
+            for (int64_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) {
+              run(i, fd);
+            }
+          });
+        }
+        for (auto& w : workers) {
+          w.join();
+        }
+      }
+      update_max(max_threads_, team.load());
+      if (team.load() < static_cast<uint64_t>(want) && !small_team_warned_.exchange(true)) {
+        RAFT_LOG_WARN(
+          "file_record_reader: %s is read by %llu threads, fewer than the %d requested "
+          "(OpenMP thread limit); random reads are slower with fewer in flight",
+          path_.c_str(),
+          static_cast<unsigned long long>(team.load()),
+          want);
+      }
+      if (error) { std::rethrow_exception(error); }
+    }
+    gathers_.fetch_add(1, std::memory_order_relaxed);
+    records_.fetch_add(p.record_offsets.size(), std::memory_order_relaxed);
+    extents_.fetch_add(p.extents.size(), std::memory_order_relaxed);
+    bytes_.fetch_add(p.staging_bytes, std::memory_order_relaxed);
+  }
+
+  void read_records(const int64_t* ids, size_t n, void* dst) const
+  {
+    const auto p = make_plan(ids, n);
+    if (p.staging_bytes == 0) { return; }
+    std::unique_ptr<char, decltype(&std::free)> buffer(
+      static_cast<char*>(std::aligned_alloc(kAlignment, p.staging_bytes)), &std::free);
+    RAFT_EXPECTS(buffer != nullptr, "file_record_reader: out of host memory");
+    read(p, buffer.get());
+    for (size_t i = 0; i < n; i++) {
+      std::memcpy(static_cast<char*>(dst) + i * record_bytes_,
+                  buffer.get() + p.record_offsets[i],
+                  record_bytes_);
+    }
+  }
+
+  [[nodiscard]] auto stats() const noexcept -> statistics
+  {
+    return statistics{gathers_.load(),
+                      records_.load(),
+                      extents_.load(),
+                      bytes_.load(),
+                      max_threads_.load(),
+                      max_in_flight_.load()};
+  }
+
+  unsigned io_threads_;
+  std::string path_;
+  uint64_t offset_;
+  uint64_t record_bytes_;
+  uint64_t n_records_;
+  uint64_t size_ = 0;
+  file_descriptor fd_;
+  file_descriptor direct_fd_;
+  int read_fd_ = -1;
+  bool direct_ = false;
+
+ private:
+  /**
+   * The reader's file opened once more (a new open file on the same inode): through
+   * /proc/self/fd, which reaches the file the reader opened even after its path was replaced or
+   * unlinked, and by path (which the caller checks to be the same inode) where the /proc open
+   * fails for any other reason than O_NOATIME's EPERM: no /proc, or a security module that refuses
+   * it (`via_proc` is then cleared). -1 and errno on failure.
+   */
+  [[nodiscard]] auto reopen(int flags, bool& via_proc) const -> int
+  {
+    if (via_proc) {
+      const std::string self = "/proc/self/fd/" + std::to_string(fd_.get());
+      const int fd           = ::open(self.c_str(), flags);
+      if (fd >= 0) { return fd; }
+#ifdef O_NOATIME
+      // not permitted to skip access times: the caller opens again without O_NOATIME
+      if (errno == EPERM && (flags & O_NOATIME) != 0) { return -1; }
+#endif
+      via_proc = false;
+    }
+    return ::open(path_.c_str(), flags);
+  }
+
+  /** The open descriptors of this process (the entries of /proc/self/fd), or -1 without /proc. */
+  [[nodiscard]] static auto open_descriptor_count() noexcept -> int64_t
+  {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) { return -1; }
+    int64_t n = 0;
+    while (const auto* e = ::readdir(dir)) {
+      if (e->d_name[0] != '.') { n++; }
+    }
+    ::closedir(dir);
+    return n - 1;  // not the directory's own descriptor
+  }
+
+  /**
+   * How many descriptors the team may open: io_threads_, but none for a team of one, and never so
+   * many that fewer than a reserve of the process's descriptor limit (RLIMIT_NOFILE, soft) stay
+   * free: max(256, a quarter of the limit). Many readers (shards, row and level files) at 64
+   * threads each would otherwise use up the limit, and unrelated opens, sockets and pipes of the
+   * process would fail.
+   */
+  [[nodiscard]] auto thread_fd_budget() const noexcept -> unsigned
+  {
+    if (io_threads_ <= 1) { return 0; }
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+      return io_threads_;
+    }
+    const int64_t open = open_descriptor_count();
+    if (open < 0) { return io_threads_; }  // the opens' own failures are the only bound then
+    const auto soft    = static_cast<int64_t>(limit.rlim_cur);
+    const auto reserve = std::max<int64_t>(256, soft / 4);
+    return static_cast<unsigned>(std::clamp<int64_t>(soft - open - reserve, 0, io_threads_));
+  }
+
+  /**
+   * The descriptors of buffered reads, one per team thread (up to io_threads_ of them, see
+   * thread_fd_budget), opened together on the first buffered read: each a separate open of the
+   * reader's file (`reopen`), so each thread reads through an open file of its own. Threads
+   * sharing one open file contend on its reference count (every pread takes and drops a
+   * reference) and on its access-time updates; with 64 threads reading a warm page cache that cost
+   * about a fifth of the reads' time. O_NOATIME where permitted (the file's owner, or CAP_FOWNER);
+   * after the first EPERM the rest open without it. The threads past the budget, and a descriptor
+   * that cannot be opened or that is not on the reader's inode (by path, after the path was
+   * replaced; it is closed), leave their threads on the shared descriptor: the same reads of the
+   * same file, only slower. Runs once per reader (call_once), before any read uses the slots, so
+   * the reads need no lock; the budget and the opens run under one process-wide mutex, so that
+   * readers opening at once together stay within the process's limit. The slots close with the
+   * reader, after its last read.
+   */
+  void open_thread_fds() const
+  {
+    own_fds_.clear();
+    thread_fds_.assign(io_threads_, fd_.get());
+    if (io_threads_ <= 1) { return; }
+    std::lock_guard<std::mutex> lock(reader_descriptor_mutex());  // the budget, then the opens
+    const unsigned budget = thread_fd_budget();
+    if (budget < io_threads_) {
+      RAFT_LOG_WARN(
+        "file_record_reader: %u of the %u reader threads of %s share one descriptor (the process "
+        "is near its limit of open descriptors)",
+        io_threads_ - budget,
+        io_threads_,
+        path_.c_str());
+    }
+    if (budget == 0) { return; }
+    own_fds_.reserve(budget);
+    struct stat want{};
+    if (::fstat(fd_.get(), &want) != 0) { return; }
+    bool via_proc = true;
+#ifdef O_NOATIME
+    bool noatime = true;
+#endif
+    for (unsigned t = 0; t < budget; t++) {
+      int fd = -1;
+#ifdef O_NOATIME
+      if (noatime) {
+        fd = reopen(O_RDONLY | O_CLOEXEC | O_NOATIME, via_proc);
+        if (fd < 0 && errno == EPERM) { noatime = false; }
+      }
+#endif
+      if (fd < 0) { fd = reopen(O_RDONLY | O_CLOEXEC, via_proc); }
+      if (fd < 0) {
+        RAFT_LOG_WARN(
+          "file_record_reader: cannot open %s again for its reader threads (%s); %u of the %u "
+          "threads share one descriptor",
+          path_.c_str(),
+          std::strerror(errno),
+          io_threads_ - t,
+          io_threads_);
+        return;
+      }
+      file_descriptor owned(fd);
+      struct stat got{};
+      if (::fstat(fd, &got) != 0 || got.st_dev != want.st_dev || got.st_ino != want.st_ino) {
+        RAFT_LOG_WARN(
+          "file_record_reader: %s is no longer the file the reader opened (and /proc is not "
+          "mounted); its reader threads share one descriptor",
+          path_.c_str());
+        return;
+      }
+      // as the reader's descriptor: a miss reads only its pages
+      (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+      own_fds_.push_back(std::move(owned));
+      thread_fds_[t] = fd;
+    }
+  }
+
+  static void update_max(std::atomic<uint64_t>& m, uint64_t v) noexcept
+  {
+    uint64_t cur = m.load(std::memory_order_relaxed);
+    while (cur < v && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+  }
+
+  /**
+   * One positional read through `fd` (the thread's buffered descriptor, or the O_DIRECT one); the
+   * part of an aligned extent past the end of the file is not read.
+   */
+  void read_task(uint64_t file_offset, uint64_t bytes, char* dst, int fd) const
+  {
+    struct in_flight_scope {
+      const impl* self;
+      explicit in_flight_scope(const impl* s) : self(s)
+      {
+        update_max(self->max_in_flight_,
+                   self->in_flight_.fetch_add(1, std::memory_order_relaxed) + 1);
+      }
+      ~in_flight_scope() { self->in_flight_.fetch_sub(1, std::memory_order_relaxed); }
+      in_flight_scope(const in_flight_scope&)            = delete;
+      in_flight_scope& operator=(const in_flight_scope&) = delete;
+    } scope(this);
+    uint64_t done = 0;
+    while (done < bytes) {
+      const uint64_t position = file_offset + done;
+      if (position >= size_) { break; }  // the aligned tail of the last extent
+      ssize_t r = 0;
+      do {
+        r = ::pread(fd, dst + done, bytes - done, checked_posix_offset(position, 0));
+      } while (r < 0 && errno == EINTR);
+      RAFT_EXPECTS(r >= 0,
+                   "Failed to read %s at offset %llu (%llu bytes): %s",
+                   path_.c_str(),
+                   static_cast<unsigned long long>(position),
+                   static_cast<unsigned long long>(bytes - done),
+                   std::strerror(errno));
+      RAFT_EXPECTS(r > 0,
+                   "Unexpected end of file reading %s at offset %llu (%llu bytes; the file has "
+                   "%llu bytes)",
+                   path_.c_str(),
+                   static_cast<unsigned long long>(position),
+                   static_cast<unsigned long long>(bytes - done),
+                   static_cast<unsigned long long>(size_));
+      done += static_cast<uint64_t>(r);
+      // the rest of a short read is at an unaligned position, which O_DIRECT rejects: read it
+      // through the page cache
+      if (done < bytes && direct_ && fd == read_fd_) { fd = fd_.get(); }
+    }
+  }
+
+  mutable std::once_flag thread_fds_once_;
+  mutable std::vector<int> thread_fds_;  // per team thread: its own descriptor, or fd_
+  mutable std::vector<file_descriptor> own_fds_;
+  mutable std::atomic<bool> small_team_warned_{false};
+  mutable std::atomic<uint64_t> gathers_{0};
+  mutable std::atomic<uint64_t> records_{0};
+  mutable std::atomic<uint64_t> extents_{0};
+  mutable std::atomic<uint64_t> bytes_{0};
+  mutable std::atomic<uint64_t> max_threads_{0};
+  mutable std::atomic<uint64_t> in_flight_{0};
+  mutable std::atomic<uint64_t> max_in_flight_{0};
+};
+
+file_record_reader::file_record_reader(const std::string& path,
+                                       uint64_t offset,
+                                       uint64_t record_bytes,
+                                       uint64_t n_records,
+                                       bool direct_io,
+                                       unsigned io_threads)
+  : impl_(std::make_unique<impl>(path, offset, record_bytes, n_records, direct_io, io_threads))
+{
+}
+
+file_record_reader::~file_record_reader() = default;
+
+auto file_record_reader::path() const noexcept -> const std::string& { return impl_->path_; }
+auto file_record_reader::direct_io() const noexcept -> bool { return impl_->direct_; }
+auto file_record_reader::record_bytes() const noexcept -> uint64_t { return impl_->record_bytes_; }
+auto file_record_reader::n_records() const noexcept -> uint64_t { return impl_->n_records_; }
+auto file_record_reader::io_threads() const noexcept -> unsigned { return impl_->io_threads_; }
+auto file_record_reader::default_io_threads() noexcept -> unsigned
+{
+  return std::clamp(4 * std::thread::hardware_concurrency(), 16u, 64u);
+}
+auto file_record_reader::make_plan(const int64_t* ids, size_t n) const -> plan
+{
+  return impl_->make_plan(ids, n);
+}
+void file_record_reader::read(const plan& p, void* staging) const { impl_->read(p, staging); }
+void file_record_reader::read_records(const int64_t* ids, size_t n, void* dst) const
+{
+  impl_->read_records(ids, n, dst);
+}
+auto file_record_reader::stats() const noexcept -> statistics { return impl_->stats(); }
 
 // std::streambuf that stages output into a large buffer and writes full buffers to disk through
 // kvikio at an increasing file offset. The trailing partial buffer is written on sync()/close().

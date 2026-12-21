@@ -14,9 +14,15 @@ name: cuvs_ivf_rabitq_bitplane
 # certified rule probes every list whose bound can reach the radius. `exact:
 # true` also compares every pair accepted from its codes with its row, so every
 # returned pair is in range. `rows` places the rows the exact level reads:
-# `device` or `host` (pinned). `cuda_graph: true` replays each batch size's
-# call from a CUDA graph. `kernel` (auto, dp4a, mma) and `scan_group_size`
-# select the level-0 scan; every choice returns the same answer.
+# `device`, `host` (pinned), `file` (from the base file, by `io_mode`: `pinned`
+# loads it into pinned memory, `buffered` reads it through the page cache, the
+# default, and `direct` with O_DIRECT) or `mapped` (the bench's read-only file
+# mapping registered with CUDA, no copy; needs a GPU and driver with
+# cudaDevAttrHostRegisterReadOnlySupported, else use `host`). `cuda_graph: true`
+# replays each batch
+# size's call from a CUDA graph (not with `rows: file`). `kernel` (auto, dp4a,
+# mma) and `scan_group_size` select the level-0 scan; every choice returns the
+# same answer.
 groups:
   # Everything in GPU memory.
   range:
@@ -32,6 +38,44 @@ groups:
       exact: [false, true]
       failure_probability: [1.0e-5]
       cuda_graph: [false, true]
+  # Level 0 in GPU memory, refine levels in pinned host memory, rows read from
+  # the base file in place (an index larger than GPU memory).
+  range_file:
+    build:
+      nlist: [16384]
+      bits_per_dim: [6]
+      level_bits: ["2,2,2"]
+      device_levels: [1]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      rows: ["file"]
+  # One 32 GB GPU at a billion rows: a 1-bit level 0 with fp16 factors in GPU
+  # memory; the refine levels, their factors and the id map in pinned host
+  # memory; rows from the file (or pinned host memory where it fits).
+  range_large:
+    build:
+      nlist: [65536]
+      bits_per_dim: [6]
+      level_bits: ["1,3,2", "1,2,3", "1,1,2,2"]
+      level0_factors: ["float16"]
+      device_levels: [1]
+      id_map: ["host"]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      exact: [false]
+      failure_probability: [1.0e-5]
+      max_batch: [128]
+      rows: ["file", "host"]
   # The level-0 scan kernels against each other (a 1-bit and a 2-bit level 0).
   range_scan_kernels:
     build:

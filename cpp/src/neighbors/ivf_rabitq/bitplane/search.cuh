@@ -16,6 +16,7 @@
 #include "launch.cuh"
 #include "prep_kernels.cuh"
 #include "rotation.cuh"
+#include "row_file.hpp"
 #include "search_kernels.cuh"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
@@ -67,7 +68,7 @@ void check_search_inputs(const range_search_params& params,
   RAFT_EXPECTS(b <= std::numeric_limits<uint32_t>::max(),
                "ivf_rabitq range_search: at most 2^32 - 1 queries per call");
   RAFT_EXPECTS(index.size() > 0, "ivf_rabitq range_search: the index is empty");
-  RAFT_EXPECTS(index.rows().has_value(),
+  RAFT_EXPECTS(index.rows().has_value() || index.row_file_data() != nullptr,
                "ivf_rabitq range_search: attach the rows first (bitplane_index::update_rows)");
   RAFT_EXPECTS(queries.extent(1) == index.dim(),
                "ivf_rabitq range_search: the queries must have the index's dimension");
@@ -97,6 +98,18 @@ inline auto filter_bits(const cuvs::neighbors::filtering::base_filter& f) -> rd:
                "of two (got %lld)",
                static_cast<long long>(b.nbits));
   return b;
+}
+
+/** Dataset ids of the pairs of a key buffer. */
+RAFT_KERNEL pair_ids_kernel(key_source in,
+                            int64_t m,
+                            const int64_t* __restrict__ ids,
+                            int64_t* __restrict__ out)
+{
+  for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
+       i += int64_t{gridDim.x} * blockDim.x) {
+    out[i] = ids[static_cast<uint32_t>(key_at(in, i))];
+  }
 }
 
 /**
@@ -420,9 +433,51 @@ void search_into_sink(raft::resources const& res,
   check.finish(stream.get());
   record(n_refine, check);
   exact_args<T> ea{};
-  ea.in         = check.source();
-  ea.rows       = index.rows()->data_handle();
-  ea.ids        = index.indices().data_handle();
+  ea.in  = check.source();
+  ea.ids = index.indices().data_handle();
+  // rows read from a file: the exact level's rows are gathered on the host (the stream is
+  // synchronized here: twice for the pairs, once after the copy that frees the staging buffer)
+  rmm::device_uvector<uint8_t> file_rows(0, stream, mr);
+  rmm::device_uvector<int64_t> file_row_ids(0, stream, mr);
+  rmm::device_uvector<uint64_t> file_row_offsets(0, stream, mr);
+  bool run_exact = true;
+  if (auto* file = index.row_file_data(); file != nullptr) {
+    int64_t m = 0;
+    raft::copy(&m, check.offsets.data() + check.n, 1, stream);
+    raft::resource::sync_stream(res);
+    run_exact = m > 0;
+    if (run_exact) {
+      rmm::device_uvector<int64_t> pair_ids(m, stream, mr);
+      pair_ids_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
+        check.source(), m, index.indices().data_handle(), pair_ids.data());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      std::vector<int64_t> ids(m);
+      raft::copy(ids.data(), pair_ids.data(), m, stream);
+      raft::resource::sync_stream(res);
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      const auto gather = file->reader.make_plan(ids.data(), ids.size());
+      auto staging      = file->acquire(res, gather.staging_bytes);
+      file->reader.read(gather, staging.data());
+      std::vector<uint64_t> offsets(ids.size());
+      for (size_t i = 0; i < ids.size(); i++) {
+        offsets[i] = gather.record_offsets[i] / sizeof(T);
+      }
+      file_rows.resize(gather.staging_bytes, stream);
+      file_row_ids.resize(ids.size(), stream);
+      file_row_offsets.resize(ids.size(), stream);
+      raft::copy(file_rows.data(), staging.data(), gather.staging_bytes, stream);
+      raft::copy(file_row_ids.data(), ids.data(), ids.size(), stream);
+      raft::copy(file_row_offsets.data(), offsets.data(), offsets.size(), stream);
+      raft::resource::sync_stream(res);  // before the staging buffer is reused
+      ea.row_ids     = file_row_ids.data();
+      ea.row_offsets = file_row_offsets.data();
+      ea.n_row_ids   = static_cast<int64_t>(ids.size());
+    }
+    ea.rows = reinterpret_cast<const T*>(file_rows.data());
+  } else {
+    ea.rows = index.rows()->data_handle();
+  }
   ea.queries    = queries.data_handle();
   ea.qs         = qs.data();
   ea.qp         = qp.data();
@@ -431,7 +486,7 @@ void search_into_sink(raft::resources const& res,
   ea.gamma_dim  = gamma_dim;
   ea.metric     = cosine ? 1 : (l2 ? 2 : 0);
   ea.accept     = out;
-  {
+  if (run_exact) {
     constexpr int kThreads  = 256;
     static const int per_sm = [] {
       int v = 0;
