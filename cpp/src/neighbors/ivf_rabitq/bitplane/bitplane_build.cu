@@ -212,7 +212,7 @@ auto bitplane_memory(int64_t n_rows,
     detail::bitplane::resolve_level_bits(params.bits_per_dim, params.level_bits);
   // the shape checks of the index constructor, and the build's row limit
   const uint64_t n = static_cast<uint64_t>(detail::bitplane::checked_n_rows(n_rows));
-  RAFT_EXPECTS(n_rows < (int64_t{1} << 31),
+  RAFT_EXPECTS(n_rows <= detail::bitplane::kMaxIndexRows,
                "ivf_rabitq bit-plane index: at most 2^31 - 1 rows are supported");
   const uint64_t pd = detail::bitplane::checked_padded_dim(dim);
   const auto L      = static_cast<uint32_t>(level_bits.size());
@@ -253,7 +253,8 @@ auto bitplane_memory(int64_t n_rows,
   }
   const uint64_t nl = params.n_lists;
   // ids, lists (offsets, sizes, residual norms), centroids (plain and rotated, norms), rotation
-  (params.id_map == memory_placement::host ? est.host_bytes : est.device_bytes) += n * 8;
+  (params.id_map == memory_placement::host ? est.host_bytes : est.device_bytes) +=
+    n * sizeof(detail::bitplane::id_map_t);
   est.device_bytes += nl * (8 + 4 + 4) + 8 + nl * (dim + pd + 1) * 4 +
                       (params.rotation == rotation_kind::haar ? pd * pd * 4 : pd);
   if (params.level0_factors == factor_dtype::float16) { est.device_bytes += nl * 16; }

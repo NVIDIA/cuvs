@@ -52,11 +52,11 @@ constexpr int kSerializationVersion = 2;
 constexpr uint32_t kFormatTag       = 0x62727062u;  // "bprb": bit-plane RaBitQ
 
 /** Every position's dataset index is in range (one flag for the whole array). */
-RAFT_KERNEL check_indices_kernel(const int64_t* __restrict__ ids, int64_t n, int* __restrict__ bad)
+RAFT_KERNEL check_indices_kernel(const id_map_t* __restrict__ ids, int64_t n, int* __restrict__ bad)
 {
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < n;
        i += int64_t{gridDim.x} * blockDim.x) {
-    if (ids[i] < 0 || ids[i] >= n) { *bad = 1; }
+    if (int64_t{ids[i]} >= n) { *bad = 1; }
   }
 }
 
@@ -248,7 +248,7 @@ auto deserialize_impl(raft::resources const& res,
     r.position = raft::deserialize_scalar<int64_t>(res, is);
     r.hash     = raft::deserialize_scalar<uint64_t>(res, is);
   }
-  RAFT_EXPECTS(n_rows > 0 && n_rows < (int64_t{1} << 31) && dim > 0 && n_lists > 0 &&
+  RAFT_EXPECTS(n_rows > 0 && n_rows <= kMaxIndexRows && dim > 0 && n_lists > 0 &&
                  n_lists <= cuvs::util::kMaxIvfNLists &&
                  (rotation == rotation_kind::haar || rotation == rotation_kind::fht_kac) &&
                  (f0 == factor_dtype::float32 || f0 == factor_dtype::float16) &&
@@ -406,7 +406,7 @@ struct serialized_row_order {
   int64_t n_rows = 0;
   uint32_t dim   = 0;
   std::vector<row_sample> fingerprint;
-  std::vector<int64_t> ids;       ///< the id map: the dataset id at each position
+  std::vector<id_map_t> ids;      ///< the id map: the dataset id at each position
   uint64_t level0_row_bytes = 0;  ///< bytes per row of the level-0 codes (from their header)
 };
 
@@ -454,7 +454,7 @@ inline auto read_serialized_row_order(raft::resources const& res, std::istream& 
   r.dim    = raft::deserialize_scalar<uint32_t>(res, is);
   skip_serialized_array(is);  // n_lists
   const auto n_levels = raft::deserialize_scalar<uint32_t>(res, is);
-  RAFT_EXPECTS(r.n_rows > 0 && r.n_rows < (int64_t{1} << 31) && r.dim > 0 && r.dim <= kMaxDim &&
+  RAFT_EXPECTS(r.n_rows > 0 && r.n_rows <= kMaxIndexRows && r.dim > 0 && r.dim <= kMaxDim &&
                  n_levels >= 1 && n_levels <= kMaxLevels,
                "ivf_rabitq::deserialize: invalid index header");
   for (uint32_t k = 0; k < n_levels + kSerializedScalarsAfterLevelBits; k++) {
@@ -478,7 +478,7 @@ inline auto read_serialized_row_order(raft::resources const& res, std::istream& 
   r.ids.resize(r.n_rows);
   bool complete = false;
   try {
-    auto ids = raft::make_host_vector_view<int64_t, int64_t>(r.ids.data(), r.n_rows);
+    auto ids = raft::make_host_vector_view<id_map_t, int64_t>(r.ids.data(), r.n_rows);
     raft::deserialize_mdspan(res, is, ids);
     const auto next = raft::numpy_serializer::read_header(is);
     complete        = !is.fail() && next.dtype.kind == 'u' && next.dtype.itemsize == 1 &&

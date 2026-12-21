@@ -177,8 +177,8 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
    */
   uint32_t device_levels = 0;
   /**
-   * Placement of the position -> dataset index map (8 bytes per row). On the host, a search reads
-   * it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the
+   * Placement of the position -> dataset index map (4 bytes per row). On the host, a search reads
+   * it, one 4-byte PCIe read each, for the pairs it returns, once for every pair that reaches the
    * exact level (to find its row; with a row file, before the rows are gathered), and, with a
    * sample filter, for the pairs level 0 does not reject.
    */
@@ -621,6 +621,11 @@ struct bitplane_index : cuvs::neighbors::index {
   using search_params_type = ivf_rabitq::range_search_params;
   using index_type         = IdxT;
   using value_type         = T;
+  /**
+   * The element type of the id map (`indices()`): a dataset index, below 2^31 (an index holds at
+   * most 2^31 - 1 rows), in 4 bytes per row. Searches return `IdxT` indices.
+   */
+  using id_map_type = uint32_t;
 
   bitplane_index(const bitplane_index&)                    = delete;
   bitplane_index(bitplane_index&&)                         = default;
@@ -844,12 +849,13 @@ struct bitplane_index : cuvs::neighbors::index {
   [[nodiscard]] auto max_residual_norms() const noexcept
     -> raft::device_vector_view<const float, int64_t>;
   /**
-   * Dataset index of the row at every position [n_rows].
+   * Dataset index of the row at every position [n_rows], as `id_map_type` (4 bytes per row).
    *
    * In device memory or (see `id_map_placement`) device-accessible pinned host memory.
    */
-  [[nodiscard]] auto indices() noexcept -> raft::device_vector_view<IdxT, int64_t>;
-  [[nodiscard]] auto indices() const noexcept -> raft::device_vector_view<const IdxT, int64_t>;
+  [[nodiscard]] auto indices() noexcept -> raft::device_vector_view<id_map_type, int64_t>;
+  [[nodiscard]] auto indices() const noexcept
+    -> raft::device_vector_view<const id_map_type, int64_t>;
   /** The Haar rotation matrix [padded_dim, padded_dim] (empty for `rotation_kind::fht_kac`). */
   [[nodiscard]] auto rotation_matrix() noexcept
     -> raft::device_matrix_view<float, int64_t, raft::row_major>;
@@ -1059,7 +1065,7 @@ struct bitplane_index : cuvs::neighbors::index {
   uint32_t bits_per_dim_               = 0;
   std::vector<uint32_t> level_bits_;
   std::vector<uint8_t*> level_ptr_;
-  IdxT* ids_ptr_                = nullptr;
+  id_map_type* ids_ptr_         = nullptr;
   rotation_kind rotation_       = rotation_kind::haar;
   factor_dtype f0_dtype_        = factor_dtype::float32;
   uint32_t device_levels_       = 0;
@@ -1073,7 +1079,7 @@ struct bitplane_index : cuvs::neighbors::index {
   raft::device_vector<int64_t, int64_t> list_offsets_;
   raft::device_vector<uint32_t, int64_t> list_sizes_;
   raft::device_vector<float, int64_t> max_residual_norms_;
-  raft::device_vector<IdxT, int64_t> indices_;
+  raft::device_vector<id_map_type, int64_t> indices_;
   raft::device_vector<uint8_t, int64_t> codes_;
   raft::device_vector<float, int64_t> factors_;
   std::shared_ptr<pinned_arrays> pinned_;
@@ -1197,7 +1203,7 @@ struct bitplane_memory_estimate {
  * - level 0: 96 GB of codes + 8 GB of factors (device);
  * - level 1: 192 GB + 16 GB + 19.6 GB of record padding (224-byte records, 18 to a 4 KiB block);
  *   level 2: 288 GB + 16 GB + 37.3 GB (320-byte records, 12 to a block) (host);
- * - lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with
+ * - lists and centroids: about 0.4 GB (device); the id map: 4 GB (device, or host with
  *   `id_map = memory_placement::host`);
  * - fp16 rows: 1.5 TB (attached with `update_rows`).
  *
@@ -1494,7 +1500,7 @@ void reorder_rows(raft::resources const& res,
  * With wiki_all's 88M rows of 768 dimensions (1,536-byte half rows) on a host with 64 GB of RAM, an
  * index whose two refine levels take 39 GB of pinned memory leaves a buffer of 5.4 GB (25 passes
  * over the 134.5 GB input); its file leaves 15.8 GB (9 passes). On top of the buffer and the 64 MiB
- * input block, the id map and its inverse take 16 bytes per row of host memory (1.4 GB at 88M
+ * input block, the id map and its inverse take 12 bytes per row of host memory (1.06 GB at 88M
  * rows).
  *
  * The file is read up to the header of the level-0 codes, which follow the id map, so a file cut

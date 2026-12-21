@@ -19,6 +19,7 @@
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <exception>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,8 +29,17 @@ namespace {
 /** The code dimensionality of `dim` (checked, see checked_padded_dim). */
 auto padded(uint32_t dim) -> uint32_t { return detail::bitplane::checked_padded_dim(dim); }
 
-/** The number of rows (checked, see checked_n_rows). */
-auto checked_rows(int64_t n_rows) -> int64_t { return detail::bitplane::checked_n_rows(n_rows); }
+/**
+ * The number of rows (checked: at most kMaxIndexRows, the limit of the build and the loader, so
+ * that every dataset index fits the id map; checked_n_rows checks the size arithmetic first).
+ */
+auto checked_rows(int64_t n_rows) -> int64_t
+{
+  const int64_t n = detail::bitplane::checked_n_rows(n_rows);
+  RAFT_EXPECTS(n <= detail::bitplane::kMaxIndexRows,
+               "ivf_rabitq bit-plane index: at most 2^31 - 1 rows are supported");
+  return n;
+}
 
 }  // namespace
 
@@ -92,6 +102,12 @@ auto device_pointer(V* p) -> V*
   return static_cast<V*>(info.device_pointer);
 }
 }  // namespace
+
+// the kernels' id map type is the index's (every dataset index fits it: see kMaxIndexRows)
+static_assert(
+  std::is_same_v<bitplane_index<float, int64_t>::id_map_type, detail::bitplane::id_map_t>);
+static_assert(
+  std::is_same_v<bitplane_index<half, int64_t>::id_map_type, detail::bitplane::id_map_t>);
 
 /**
  * The pinned host arrays of an index (the levels kept in host memory, their factors, a host id
@@ -173,8 +189,8 @@ struct bitplane_index<T, IdxT>::pinned_arrays {
     return total;
   }
 
-  uint8_t* codes = nullptr;  ///< the records of the host levels (from a 4 KiB boundary)
-  IdxT* ids      = nullptr;  ///< the id map, when it is in host memory
+  uint8_t* codes   = nullptr;  ///< the records of the host levels (from a 4 KiB boundary)
+  id_map_type* ids = nullptr;  ///< the id map, when it is in host memory
 
  private:
   rmm::mr::pinned_host_memory_resource mr_;
@@ -190,7 +206,7 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res)
     list_offsets_(raft::make_device_vector<int64_t, int64_t>(res, 0)),
     list_sizes_(raft::make_device_vector<uint32_t, int64_t>(res, 0)),
     max_residual_norms_(raft::make_device_vector<float, int64_t>(res, 0)),
-    indices_(raft::make_device_vector<IdxT, int64_t>(res, 0)),
+    indices_(raft::make_device_vector<id_map_type, int64_t>(res, 0)),
     codes_(raft::make_device_vector<uint8_t, int64_t>(res, 0)),
     factors_(raft::make_device_vector<float, int64_t>(res, 0)),
     factors0_half_(raft::make_device_matrix<half, int64_t>(res, 0, 4)),
@@ -230,7 +246,7 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
     list_offsets_(raft::make_device_vector<int64_t, int64_t>(res, int64_t{n_lists} + 1)),
     list_sizes_(raft::make_device_vector<uint32_t, int64_t>(res, n_lists)),
     max_residual_norms_(raft::make_device_vector<float, int64_t>(res, n_lists)),
-    indices_(raft::make_device_vector<IdxT, int64_t>(
+    indices_(raft::make_device_vector<id_map_type, int64_t>(
       res, id_map == memory_placement::device ? n_rows : 0)),
     codes_(raft::make_device_vector<uint8_t, int64_t>(res, 0)),
     factors_(raft::make_device_vector<float, int64_t>(res, 0)),
@@ -269,7 +285,7 @@ bitplane_index<T, IdxT>::bitplane_index(raft::resources const& res,
       host_levels_ = nl - device_levels_;
     }
     if (id_map == memory_placement::host) {
-      pinned_->ids = pinned_->template allocate<IdxT>(n_rows, "the id map");
+      pinned_->ids = pinned_->template allocate<id_map_type>(n_rows, "the id map");
     }
   }
   set_pointers();
@@ -390,15 +406,15 @@ auto bitplane_index<T, IdxT>::max_residual_norms() const noexcept
   return raft::make_const_mdspan(max_residual_norms_.view());
 }
 template <typename T, typename IdxT>
-auto bitplane_index<T, IdxT>::indices() noexcept -> raft::device_vector_view<IdxT, int64_t>
+auto bitplane_index<T, IdxT>::indices() noexcept -> raft::device_vector_view<id_map_type, int64_t>
 {
-  return raft::make_device_vector_view<IdxT, int64_t>(ids_ptr_, n_rows_);
+  return raft::make_device_vector_view<id_map_type, int64_t>(ids_ptr_, n_rows_);
 }
 template <typename T, typename IdxT>
 auto bitplane_index<T, IdxT>::indices() const noexcept
-  -> raft::device_vector_view<const IdxT, int64_t>
+  -> raft::device_vector_view<const id_map_type, int64_t>
 {
-  return raft::make_device_vector_view<const IdxT, int64_t>(ids_ptr_, n_rows_);
+  return raft::make_device_vector_view<const id_map_type, int64_t>(ids_ptr_, n_rows_);
 }
 template <typename T, typename IdxT>
 auto bitplane_index<T, IdxT>::rotation_matrix() noexcept

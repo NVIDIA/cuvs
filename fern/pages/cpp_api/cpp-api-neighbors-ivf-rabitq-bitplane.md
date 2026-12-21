@@ -135,7 +135,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `fast_quantize` | `bool` | Quantize every vector with one pre-estimated scaling factor (faster build). When false, each vector's code is found by a rescale search, which gives slightly tighter codes. See `cuvs::preprocessing::quantize::rabitq::params::use_fast`. |
 | `seed` | `uint64_t` | Seed of the random rotation. The rotation is stored in the index, so searches do not depend on the GPU; a rebuild from the same data and seed can differ, though, on another GPU type (the Gaussian draw depends on the launch geometry) and in the last bits of the k-means centers (which accumulate with atomics). |
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. The other levels and their factors go to pinned host memory, which the refine levels read through unified addressing: they read only the rows of the pairs a level leaves undecided, a small share of the scanned rows. |
-| `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the exact level (to find its row; with a row file, before the rows are gathered), and, with a sample filter, for the pairs level 0 does not reject. |
+| `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (4 bytes per row). On the host, a search reads it, one 4-byte PCIe read each, for the pairs it returns, once for every pair that reaches the exact level (to find its row; with a row file, before the rows are gathered), and, with a sample filter, for the pairs level 0 does not reject. |
 | `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in pinned host memory, and the dataset is read two times (three with fp16 level-0 factors). |
 | `row_file_path` | `std::string` | When not empty, the build also writes the dataset to this file in the index's order (`row_order::index`): a cuvs-bench binary file (`.fbin` for float rows, `.f16bin` / `.hbin` for half rows) with a header of two `uint32` (rows, dim), whose row `p` is the dataset row at position `p` (so ids and ground truth computed from it are positions, not dataset ids). Attach it with `row_file{path, 8, io_mode, row_order::index}`. A device dataset is gathered on the device; a host dataset is read in order, as `reorder_rows` reads its input, with its default buffer (a quarter of the available host memory, taken before the index's arrays are allocated, so that refine levels in pinned host memory do not shrink it). The file is written before the index's arrays are allocated, so a build that fails after that leaves the complete file. It is written as `path + ".tmp"`, synced and renamed, so `path` is either complete or untouched.<br /><br />Do not name the dataset's own file: the write would replace it. A host build refuses a `path` (or `path + ".tmp"`) that is the file its dataset is mapped from (same device and inode, read from `/proc/self/maps`); a device build cannot tell where its dataset came from. |
 
@@ -347,7 +347,24 @@ The index does not own the rows its exact level reads: they are attached with `u
 
 ```cpp
 template <typename T, typename IdxT>
-struct bitplane_index;
+struct bitplane_index : cuvs::neighbors::index {
+  using id_map_type;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `id_map_type` | `using` | The element type of the id map (`indices()`): a dataset index, below 2^31 (an index holds at most 2^31 - 1 rows), in 4 bytes per row. Searches return `IdxT` indices. |
+
+<a id="id-map-type"></a>
+### id_map_type
+
+The element type of the id map (`indices()`): a dataset index, below 2^31 (an index holds at
+
+```cpp
+using id_map_type = uint32_t;
 ```
 
 <a id="neighbors-ivf-rabitq-bitplane-index-bitplane-index"></a>
@@ -861,17 +878,17 @@ Largest residual norm \|x - c_l\| of every list, rounded up [n_lists].
 <a id="neighbors-ivf-rabitq-bitplane-index-indices"></a>
 ### neighbors::ivf_rabitq::bitplane_index::indices
 
-Dataset index of the row at every position [n_rows].
+Dataset index of the row at every position [n_rows], as `id_map_type` (4 bytes per row).
 
 ```cpp
-[[nodiscard]] auto indices() noexcept -> raft::device_vector_view<IdxT, int64_t>;
+[[nodiscard]] auto indices() noexcept -> raft::device_vector_view<id_map_type, int64_t>;
 ```
 
 In device memory or (see `id_map_placement`) device-accessible pinned host memory.
 
 **Returns**
 
-`raft::device_vector_view<IdxT, int64_t>`
+[`raft::device_vector_view<id_map_type, int64_t>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#id-map-type)
 
 <a id="neighbors-ivf-rabitq-bitplane-index-rotation-matrix"></a>
 ### neighbors::ivf_rabitq::bitplane_index::rotation_matrix
@@ -1308,7 +1325,7 @@ Example: 10^9 rows of D = 768 in 2^16 lists, `level_bits = {1, 2, 3}`, fp16 leve
 
 - level 0: 96 GB of codes + 8 GB of factors (device);
 - level 1: 192 GB + 16 GB + 19.6 GB of record padding (224-byte records, 18 to a 4 KiB block); level 2: 288 GB + 16 GB + 37.3 GB (320-byte records, 12 to a block) (host);
-- lists and centroids: about 0.4 GB (device); the id map: 8 GB (device, or host with `id_map = memory_placement::host`);
+- lists and centroids: about 0.4 GB (device); the id map: 4 GB (device, or host with `id_map = memory_placement::host`);
 - fp16 rows: 1.5 TB (attached with `update_rows`).
 
 The same 10^9 rows at D = 96 with `level_bits = {2, 2, 2}`: level 0 takes 32 + 16 GB, and each refine level 32 + 16 GB of codes and factors plus 16 GB of record padding (64-byte records), 128 GB for both instead of 96 GB; with `refine_records = record_layout::packed`, 0.19 GB of padding per level (48-byte records, 85 to a 4 KiB block), 96.4 GB for both.
@@ -1746,7 +1763,7 @@ const std::string& out_path,
 uint64_t buffer_bytes = 0);
 ```
 
-As `reorder_rows` above, for the index serialized at `index_path` (float or half rows, as its file says): its shape, row fingerprint and id map are read, so no level of the index takes device or host memory, and the default buffer is a quarter of the host memory available without them. With wiki_all's 88M rows of 768 dimensions (1,536-byte half rows) on a host with 64 GB of RAM, an index whose two refine levels take 39 GB of pinned memory leaves a buffer of 5.4 GB (25 passes over the 134.5 GB input); its file leaves 15.8 GB (9 passes). On top of the buffer and the 64 MiB input block, the id map and its inverse take 16 bytes per row of host memory (1.4 GB at 88M rows).
+As `reorder_rows` above, for the index serialized at `index_path` (float or half rows, as its file says): its shape, row fingerprint and id map are read, so no level of the index takes device or host memory, and the default buffer is a quarter of the host memory available without them. With wiki_all's 88M rows of 768 dimensions (1,536-byte half rows) on a host with 64 GB of RAM, an index whose two refine levels take 39 GB of pinned memory leaves a buffer of 5.4 GB (25 passes over the 134.5 GB input); its file leaves 15.8 GB (9 passes). On top of the buffer and the 64 MiB input block, the id map and its inverse take 12 bytes per row of host memory (1.06 GB at 88M rows).
 
 The file is read up to the header of the level-0 codes, which follow the id map, so a file cut before them is refused. The other fields before the id map are skipped, not checked, and damage past that header is not detected (`deserialize` refuses such a file). An `out_path` that would replace the index file (as the input file above) is refused too, and so is an id map that is not a permutation of the positions, before anything is written.
 

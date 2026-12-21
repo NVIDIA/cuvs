@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 /*
@@ -205,6 +206,18 @@ inline auto checked_n_rows(int64_t n_rows) -> int64_t
                static_cast<long>(n_rows));
   return n_rows;
 }
+
+/**
+ * The most rows an index holds (the build and the loader check it). Positions and dataset indices
+ * are below it, so the id map stores a dataset index in 32 bits (`bitplane_index::id_map_type`)
+ * and the kernels widen it to 64 bits where they read it.
+ */
+constexpr int64_t kMaxIndexRows = (int64_t{1} << 31) - 1;
+/** The element type of the id map (`bitplane_index::id_map_type`, checked in bitplane_index.cu). */
+using id_map_t = uint32_t;
+static_assert(
+  kMaxIndexRows <= int64_t{std::numeric_limits<id_map_t>::max()},
+  "the id map's element type must hold every dataset index: widen it with the row limit");
 
 /** Whether the score form of `metric` is squared L2 (else inner product). */
 inline auto is_l2_score(cuvs::distance::DistanceType metric) -> bool

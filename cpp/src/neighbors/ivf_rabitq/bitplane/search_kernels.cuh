@@ -347,7 +347,7 @@ template <int MaxPerLane, bool Refusing>
 __device__ inline void warp_accept(const key_t (&keys)[MaxPerLane],
                                    const float (&dists)[MaxPerLane],
                                    int c,
-                                   const int64_t* __restrict__ ids,
+                                   const id_map_t* __restrict__ ids,
                                    const accept_sink& out)
 {
   const auto& sink     = out.v;
@@ -511,7 +511,7 @@ struct scan_args {
   cuvs::neighbors::detail::range::filter_bitset bitset;  ///< sample filter (bits null: none)
   const int64_t* list_offsets;
   const uint32_t* list_sizes;
-  const int64_t* ids;  ///< dataset index of every position
+  const id_map_t* ids;  ///< dataset index of every position (the id map)
   const int* unit_list;
   const int* unit_row0;  ///< first row of the unit within its list
   const int* unit_q0;    ///< first index into list_queries of the unit's query group
@@ -868,8 +868,8 @@ struct refine_args {
    * instead of the pair's position; nullptr for a level in memory.
    */
   const uint32_t* slots[kMaxLevels];
-  const int64_t* ids;
-  const float* u;  ///< fp32 rotated queries [n_queries, padded_dim], natural order
+  const id_map_t* ids;  ///< the id map
+  const float* u;       ///< fp32 rotated queries [n_queries, padded_dim], natural order
   const query_params* qp;
   const float* cq;
   const double* qn2;
@@ -1152,7 +1152,7 @@ struct exact_args {
    * the exact-level pairs of the regroup's launches (exact_regroup_kernel).
    */
   unsigned long long* regroup_probe = nullptr;
-  const int64_t* ids;
+  const id_map_t* ids;  ///< the id map
   /**
    * The rows are in the index's order (`row_order::index`): `rows` is indexed by position, and the
    * gathered `pair_rows` are positions, whose dataset ids come from `ids`.

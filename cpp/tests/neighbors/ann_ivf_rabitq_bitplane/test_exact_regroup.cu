@@ -142,13 +142,13 @@ auto rows_by_position(raft::resources const& res,
                       const bitplane_index<T, int64_t>& index,
                       uint32_t dim) -> std::vector<T>
 {
-  std::vector<int64_t> ids(index.size());
+  std::vector<typename bitplane_index<T, int64_t>::id_map_type> ids(index.size());
   raft::copy(
     ids.data(), index.indices().data_handle(), ids.size(), raft::resource::get_cuda_stream(res));
   raft::resource::sync_stream(res);
   std::vector<T> rows(data.size());
   for (size_t p = 0; p < ids.size(); p++) {
-    std::copy_n(data.begin() + ids[p] * dim, dim, rows.begin() + p * dim);
+    std::copy_n(data.begin() + int64_t{ids[p]} * dim, dim, rows.begin() + p * dim);
   }
   return rows;
 }

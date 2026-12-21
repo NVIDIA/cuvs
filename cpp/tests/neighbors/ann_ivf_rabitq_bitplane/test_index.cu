@@ -26,8 +26,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_rabitq {
@@ -536,7 +538,7 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
                 uint64_t(h.codes().size() + h.factors().size() * sizeof(float) +
                          h.level0_factors_half().size() * sizeof(half)));
       EXPECT_EQ(est.host_bytes,
-                est_host + (id_map == memory_placement::host ? uint64_t(p.n_rows) * 8 : 0));
+                est_host + (id_map == memory_placement::host ? uint64_t(p.n_rows) * 4 : 0));
       const auto ids_info = raft::get_pointer_memory_info(h.indices().data_handle());
       EXPECT_EQ(ids_info.type == raft::memory_type::device, id_map == memory_placement::device);
       for (uint32_t k = 0; k < nl; k++) {
@@ -598,7 +600,7 @@ TEST_P(IvfRabitqBitplaneIndexTest, HostPlacementsHoldTheSameIndex)
       "compared by shape, placement and memory only\n");
   }
   // the estimate counts the id map and the levels where they are
-  uint64_t moved = uint64_t(p.n_rows) * 8;
+  uint64_t moved = uint64_t(p.n_rows) * 4;  // the id map: 4 bytes per row
   for (uint32_t k = 1; k < nl; k++) {
     moved +=
       est_d.levels[k].code_bytes + est_d.levels[k].factor_bytes + est_d.levels[k].padding_bytes;
@@ -879,7 +881,10 @@ TEST(IvfRabitqBitplaneParams, InvalidShapesAndNormsAreRejected)
   const auto l2 = cuvs::distance::DistanceType::L2Expanded;
   EXPECT_THROW((bitplane_index<float, int64_t>(res, l2, 16, wide, 1, levels, rotation_kind::haar)),
                raft::logic_error);
-  // rows: only what keeps the size arithmetic in int64_t (the build and the loader check 2^31)
+  // rows: at most 2^31 - 1, as the build and the loader check (every dataset index fits the id map)
+  EXPECT_THROW((bitplane_index<float, int64_t>(
+                 res, l2, int64_t{1} << 31, dim, 1, levels, rotation_kind::haar)),
+               raft::logic_error);
   EXPECT_THROW((bitplane_index<float, int64_t>(
                  res, l2, int64_t{1} << 48, dim, 1, levels, rotation_kind::haar)),
                raft::logic_error);
@@ -921,11 +926,11 @@ TEST(IvfRabitqBitplaneParams, MemoryEstimateExample)
   EXPECT_EQ(est.row_bytes, 1'536'000'000'000ULL);
   ip.id_map        = memory_placement::host;
   const auto est_h = bitplane_memory(1'000'000'000, 768, ip);
-  EXPECT_EQ(est_h.host_bytes, est.host_bytes + 8'000'000'000ULL);
-  EXPECT_EQ(est_h.device_bytes, est.device_bytes - 8'000'000'000ULL);
-  // level 0 (104 GB), ids (8 GB), centroids (0.4 GB)
-  EXPECT_GT(est.device_bytes, 112'000'000'000ULL);
-  EXPECT_LT(est.device_bytes, 113'000'000'000ULL);
+  EXPECT_EQ(est_h.host_bytes, est.host_bytes + 4'000'000'000ULL);
+  EXPECT_EQ(est_h.device_bytes, est.device_bytes - 4'000'000'000ULL);
+  // level 0 (104 GB), ids (4 GB), centroids (0.4 GB)
+  EXPECT_GT(est.device_bytes, 108'000'000'000ULL);
+  EXPECT_LT(est.device_bytes, 109'000'000'000ULL);
 }
 
 /** The memory estimate checks the shape as the index does (dimensions and rows). */
@@ -944,6 +949,51 @@ TEST(IvfRabitqBitplaneParams, MemoryEstimateRejectsInvalidShapes)
   EXPECT_THROW(bitplane_memory(int64_t{1} << 31, 128, ip), raft::logic_error);
   range_search_params sp;
   EXPECT_THROW(bitplane_memory(1000, 8192, ip, sp, 16), raft::logic_error);
+}
+
+/**
+ * The id map stores a dataset index in 4 bytes (an index holds at most 2^31 - 1 rows): in device
+ * memory and in pinned host memory it is a permutation of the rows, as built and as loaded, and a
+ * host map takes 4 bytes per row of the index's pinned memory, which the estimate counts.
+ */
+TEST(IvfRabitqBitplaneIdMap, FourBytesPerRow)
+{
+  using id_map_type = bitplane_index<float, int64_t>::id_map_type;
+  static_assert(sizeof(id_map_type) == 4 && std::is_unsigned_v<id_map_type>);
+  raft::resources res;
+  const int64_t n    = 5003;
+  const uint32_t dim = 64;
+  const auto data    = test::clustered_data(n, dim, 16, 5);
+  auto d_data        = test::to_device(res, data, n, dim);
+  bitplane_index_params ip;
+  ip.n_lists       = 32;
+  ip.bits_per_dim  = 4;
+  ip.device_levels = 1;
+  std::vector<id_map_type> iota(n);
+  std::iota(iota.begin(), iota.end(), 0);
+  auto sorted_ids = [&](const bitplane_index<float, int64_t>& x) {
+    auto ids = test::to_host(res, x.indices());
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+  std::vector<uint64_t> host_bytes;
+  for (auto id_map : {memory_placement::device, memory_placement::host}) {
+    SCOPED_TRACE(static_cast<int>(id_map));
+    ip.id_map      = id_map;
+    auto index     = build(res, ip, raft::make_const_mdspan(d_data.view()));
+    const auto est = bitplane_memory(n, dim, ip, sizeof(float));
+    EXPECT_EQ(sorted_ids(index), iota);
+    // the refine level's records (from a 4 KiB boundary, 4 KiB more allocated) and a host id map
+    EXPECT_GE(index.pinned_bytes(), est.host_bytes);
+    EXPECT_LE(index.pinned_bytes(), est.host_bytes + 4096);
+    host_bytes.push_back(est.host_bytes);
+    std::stringstream ss;
+    serialize(res, ss, index);
+    bitplane_index<float, int64_t> back(res);
+    deserialize(res, ss, &back);
+    EXPECT_EQ(test::to_host(res, back.indices()), test::to_host(res, index.indices()));
+  }
+  EXPECT_EQ(host_bytes[1], host_bytes[0] + uint64_t(n) * sizeof(id_map_type));
 }
 
 /**

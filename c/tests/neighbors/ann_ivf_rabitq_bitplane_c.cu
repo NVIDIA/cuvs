@@ -1825,7 +1825,7 @@ TEST(IvfRabitqBitplaneCParams, DefaultsAndMemoryEstimate)
       host += m.level_code_bytes[k] + m.level_factor_bytes[k] + m.level_padding_bytes[k];
     }
   }
-  EXPECT_EQ(m.host_bytes, host + uint64_t(n) * 8);
+  EXPECT_EQ(m.host_bytes, host + uint64_t(n) * 4);  // the id map: 4 bytes per row
   EXPECT_EQ(m.file_bytes, 0u);
   EXPECT_GT(m.device_bytes, m.level_code_bytes[0] + m.level_factor_bytes[0]);
   {

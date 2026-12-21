@@ -708,7 +708,8 @@ def test_memory_estimate():
         lv["code_bytes"] + lv["factor_bytes"] + lv["padding_bytes"]
         for lv in est["levels"][1:]
     )
-    assert est["host_bytes"] == host + 8 * n == 136_000_000
+    # the id map in host memory: 4 bytes per row
+    assert est["host_bytes"] == host + 4 * n == 132_000_000
     assert est["device_bytes"] > est["levels"][0]["code_bytes"]
     assert est["row_bytes"] == n * dim * 2
     assert est["search"] is None

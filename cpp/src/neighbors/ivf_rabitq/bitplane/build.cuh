@@ -197,15 +197,18 @@ RAFT_KERNEL advance_cursors_kernel(const uint32_t* __restrict__ sorted,
   }
 }
 
-/** ids[positions[i]] = first + i (the id map, in device or device-accessible host memory). */
+/**
+ * ids[positions[i]] = first + i (the id map, in device or device-accessible host memory; every
+ * dataset index is at most kMaxIndexRows, so it fits `id_map_t`).
+ */
 RAFT_KERNEL scatter_ids_kernel(const int64_t* __restrict__ positions,
                                int64_t n,
                                int64_t first,
-                               int64_t* __restrict__ ids)
+                               id_map_t* __restrict__ ids)
 {
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < n;
        i += int64_t{gridDim.x} * blockDim.x) {
-    ids[positions[i]] = first + i;
+    ids[positions[i]] = static_cast<id_map_t>(first + i);
   }
 }
 
@@ -394,7 +397,7 @@ inline void check_build_params(const bitplane_index_params& params, int64_t n_ro
                cuvs::util::kMaxIvfNLists);
   RAFT_EXPECTS(n_rows >= params.n_lists,
                "ivf_rabitq bit-plane index: the number of rows must be at least n_lists");
-  RAFT_EXPECTS(n_rows < (int64_t{1} << 31),
+  RAFT_EXPECTS(n_rows <= kMaxIndexRows,
                "ivf_rabitq bit-plane index: at most 2^31 - 1 rows are supported");
   RAFT_EXPECTS(params.batch_size > 0, "ivf_rabitq bit-plane index: batch_size must be positive");
   RAFT_EXPECTS(params.max_train_points_per_cluster > 0,
@@ -563,7 +566,7 @@ auto build(raft::resources const& res,
   batch_positioner positioner(res, n_lists, batch);
   rmm::device_uvector<int64_t> positions(batch, stream, workspace);
   if (!params.row_file_path.empty()) {
-    rmm::device_uvector<int64_t> ids(n_rows, stream, big);
+    rmm::device_uvector<id_map_t> ids(n_rows, stream, big);
     positioner.reset();
     for (int64_t first = 0; first < n_rows; first += batch) {
       const int64_t count = std::min(batch, n_rows - first);

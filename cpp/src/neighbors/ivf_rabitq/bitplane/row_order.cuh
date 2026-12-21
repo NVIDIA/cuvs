@@ -59,7 +59,7 @@ RAFT_KERNEL index_iota_kernel(int64_t* __restrict__ out, int64_t n)
  * asked for, sorted; `order` maps them back to the caller's order). Duplicate ids get the same
  * position.
  */
-RAFT_KERNEL row_positions_kernel(const int64_t* __restrict__ ids,
+RAFT_KERNEL row_positions_kernel(const id_map_t* __restrict__ ids,
                                  int64_t n_rows,
                                  const int64_t* __restrict__ sorted,
                                  const int64_t* __restrict__ order,
@@ -155,10 +155,10 @@ auto row_positions_host(raft::resources const& res,
   return pos;
 }
 
-/** rows[i] = src[ids[i]] (rows of `row_elems` elements). */
+/** rows[i] = src[ids[i]] (rows of `row_elems` elements; `ids` an id map). */
 template <typename T>
 RAFT_KERNEL gather_rows_kernel(const T* __restrict__ src,
-                               const int64_t* __restrict__ ids,
+                               const id_map_t* __restrict__ ids,
                                int64_t n,
                                uint32_t row_elems,
                                T* __restrict__ rows)
@@ -167,7 +167,7 @@ RAFT_KERNEL gather_rows_kernel(const T* __restrict__ src,
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < total;
        i += int64_t{gridDim.x} * blockDim.x) {
     const int64_t r = i / row_elems;
-    rows[i]         = src[ids[r] * row_elems + (i - r * row_elems)];
+    rows[i]         = src[int64_t{ids[r]} * row_elems + (i - r * row_elems)];
   }
 }
 
@@ -271,7 +271,7 @@ inline void check_row_samples(raft::resources const& res,
 /** first = the smallest position p in [0, n) with ids[p] != p whose rows p and ids[p] differ. */
 RAFT_KERNEL order_witness_kernel(const uint8_t* __restrict__ rows,
                                  uint64_t row_bytes,
-                                 const int64_t* __restrict__ ids,
+                                 const id_map_t* __restrict__ ids,
                                  int64_t n,
                                  unsigned long long* first)
 {
@@ -310,7 +310,7 @@ auto find_order_witness(raft::resources const& res,
   if (on_host) {
     const auto* rows        = reinterpret_cast<const uint8_t*>(dataset);
     const int64_t ids_chunk = int64_t{1} << 20;
-    std::vector<int64_t> ids(std::min(ids_chunk, n));
+    std::vector<id_map_t> ids(std::min(ids_chunk, n));
     for (int64_t p0 = 0; p0 < n; p0 += ids_chunk) {
       const int64_t m = std::min(ids_chunk, n - p0);
       raft::copy(ids.data(), ids_map + p0, m, stream);
@@ -354,7 +354,7 @@ auto make_row_fingerprint(raft::resources const& res,
   auto ids             = fingerprint_row_ids(index.size());
   const int64_t q      = find_order_witness(res, index, dataset, on_host);
   if (q >= 0) {
-    int64_t at_q = 0;  // the dataset id at position q
+    id_map_t at_q = 0;  // the dataset id at position q
     raft::copy(&at_q, index.indices().data_handle() + q, 1, stream);
     raft::resource::sync_stream(res);
     ids.push_back(at_q);  // record q in the index's order
@@ -518,7 +518,7 @@ inline auto writer_chunk_rows(uint64_t row_bytes) -> int64_t
  */
 template <typename T>
 void write_index_ordered_rows(raft::resources const& res,
-                              const int64_t* ids,
+                              const id_map_t* ids,
                               int64_t n,
                               uint32_t dim,
                               const T* dataset,
@@ -594,11 +594,11 @@ inline auto default_reorder_buffer_bytes(uint64_t total) -> uint64_t
  * positions at a time; for each range the source is read in order and each row is copied to its
  * position if it falls in the range. So the source is read `ceil(rows' bytes / buffer)` times, in
  * order, and never at random. The position of every dataset id comes from the id map `ids` [n] (the
- * dataset id at each position, in device or host memory; 8 bytes per row on the host).
+ * dataset id at each position, in device or host memory; 4 bytes per row on the host).
  */
 template <typename T, typename Read>
 void scatter_index_ordered_rows(raft::resources const& res,
-                                const int64_t* ids_map,
+                                const id_map_t* ids_map,
                                 int64_t n,
                                 uint32_t dim,
                                 Read&& read,
@@ -615,7 +615,7 @@ void scatter_index_ordered_rows(raft::resources const& res,
   std::vector<int64_t> pos_of_id(n, -1);
   {
     const int64_t ids_chunk = int64_t{1} << 23;
-    std::vector<int64_t> ids(std::min(ids_chunk, n));
+    std::vector<id_map_t> ids(std::min(ids_chunk, n));
     for (int64_t p0 = 0; p0 < n; p0 += ids_chunk) {
       const int64_t m = std::min(ids_chunk, n - p0);
       raft::copy(ids.data(), ids_map + p0, m, stream);
@@ -662,7 +662,7 @@ void scatter_index_ordered_rows(raft::resources const& res,
  */
 template <typename T>
 void write_index_ordered_rows_from_host(raft::resources const& res,
-                                        const int64_t* ids,
+                                        const id_map_t* ids,
                                         int64_t n,
                                         uint32_t dim,
                                         const T* dataset,
@@ -684,7 +684,7 @@ void reorder_rows(raft::resources const& res,
                   int64_t n,
                   uint32_t dim,
                   const std::vector<row_sample>& fingerprint,
-                  const int64_t* ids,
+                  const id_map_t* ids,
                   const row_file& in,
                   const std::string& out_path,
                   uint64_t buffer_bytes)

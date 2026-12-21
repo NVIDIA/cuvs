@@ -173,7 +173,7 @@ cdef class BitplaneIndexParams:
         the others go to pinned host memory. Level 0 is always in device
         memory.
     id_map : str, default = "device"
-        Placement of the position to dataset index map (8 bytes per row),
+        Placement of the position to dataset index map (4 bytes per row),
         "device" or "host".
     batch_size : int, default = 65536
         The number of rows encoded per batch of the build.

@@ -1515,11 +1515,13 @@ TEST_F(IvfRabitqRowFileIndexTest, OneRowPerChunk)
 
 namespace {
 
-/** The dataset id of every position of an index, on the host. */
+using id_map_type = bitplane_index<float, int64_t>::id_map_type;
+
+/** The dataset id of every position of an index (its id map), on the host. */
 auto host_ids(raft::resources const& res, const bitplane_index<float, int64_t>& index)
-  -> std::vector<int64_t>
+  -> std::vector<id_map_type>
 {
-  std::vector<int64_t> ids(index.size());
+  std::vector<id_map_type> ids(index.size());
   raft::copy(
     ids.data(), index.indices().data_handle(), index.size(), raft::resource::get_cuda_stream(res));
   raft::resource::sync_stream(res);
@@ -1527,12 +1529,13 @@ auto host_ids(raft::resources const& res, const bitplane_index<float, int64_t>& 
 }
 
 /** The rows of `data` [n, dim] in the index's order. */
-auto index_ordered(const std::vector<float>& data, const std::vector<int64_t>& ids, uint32_t dim)
-  -> std::vector<float>
+auto index_ordered(const std::vector<float>& data,
+                   const std::vector<id_map_type>& ids,
+                   uint32_t dim) -> std::vector<float>
 {
   std::vector<float> rows(data.size());
   for (size_t p = 0; p < ids.size(); p++) {
-    std::copy_n(data.begin() + ids[p] * dim, dim, rows.begin() + p * dim);
+    std::copy_n(data.begin() + int64_t{ids[p]} * dim, dim, rows.begin() + p * dim);
   }
   return rows;
 }
@@ -1715,12 +1718,16 @@ TEST_F(IvfRabitqRowFileIndexTest, ReorderRowsRejectsWrongFiles)
     const auto ids       = host_ids(res_, *index_);
     const auto* id_bytes = reinterpret_cast<const char*>(ids.data());
     const auto at =
-      std::search(whole.begin(), whole.end(), id_bytes, id_bytes + ids.size() * sizeof(int64_t));
+      std::search(whole.begin(), whole.end(), id_bytes, id_bytes + ids.size() * sizeof(ids[0]));
     ASSERT_NE(at, whole.end());
     const auto ids_at  = static_cast<size_t>(at - whole.begin());
-    const auto ids_end = ids_at + ids.size() * sizeof(int64_t);
-    for (size_t keep :
-         {size_t{200}, whole.size() / 64, ids_at + 8, ids_end - 1, ids_end, ids_end + 16}) {
+    const auto ids_end = ids_at + ids.size() * sizeof(ids[0]);
+    for (size_t keep : {size_t{200},
+                        whole.size() / 64,
+                        ids_at + sizeof(ids[0]),
+                        ids_end - 1,
+                        ids_end,
+                        ids_end + 16}) {
       test::temp_file truncated("ivf_rabitq_reorder_truncated");
       {
         std::ofstream f(truncated.path, std::ios::binary | std::ios::trunc);
@@ -2037,7 +2044,7 @@ TEST(IvfRabitqRowFileOrder, OneListKeepsTheDatasetOrder)
   test::write_bin_file(by_id.path, data.data(), n, dim, sizeof(float), 8);
   auto index     = build_two_value_index(res, data, n, dim, 1, by_pos.path);
   const auto ids = host_ids(res, index);
-  std::vector<int64_t> iota(n);
+  std::vector<id_map_type> iota(n);
   std::iota(iota.begin(), iota.end(), 0);
   ASSERT_EQ(ids, iota);
   EXPECT_EQ(file_bytes(by_id.path), file_bytes(by_pos.path));
@@ -2773,7 +2780,7 @@ TEST_F(IvfRabitqLevelFileTest, HostLevelsTransitions)
 {
   const auto expected = run_cases(*index_);
   write_level_file(res_, *index_, file_.path);
-  const uint64_t ids      = static_cast<uint64_t>(n_) * sizeof(int64_t);  // the host id map
+  const uint64_t ids      = static_cast<uint64_t>(n_) * sizeof(id_map_type);  // the host id map
   const uint64_t level[3] = {0,
                              static_cast<uint64_t>(index_->level_bytes(1)),
                              static_cast<uint64_t>(index_->level_bytes(2))};

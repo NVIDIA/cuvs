@@ -154,7 +154,7 @@ struct cuvsIvfRabitqBitplaneIndexParams {
    * level there. Level 0 is always in device memory; the others go to pinned host memory.
    */
   uint32_t device_levels;
-  /** Placement of the position -> dataset index map (8 bytes per row). */
+  /** Placement of the position -> dataset index map (4 bytes per row). */
   enum cuvsIvfRabitqBitplanePlacement id_map;
   /** The number of rows encoded per batch of the build. */
   int64_t batch_size;

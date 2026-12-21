@@ -124,7 +124,7 @@ inline auto filter_bits(const cuvs::neighbors::filtering::base_filter& f) -> rd:
  */
 RAFT_KERNEL pair_rows_kernel(key_source in,
                              int64_t m,
-                             const int64_t* __restrict__ ids,
+                             const id_map_t* __restrict__ ids,
                              bool by_position,
                              uint64_t* __restrict__ rows,
                              uint32_t* __restrict__ queries,
@@ -134,7 +134,7 @@ RAFT_KERNEL pair_rows_kernel(key_source in,
        i += int64_t{gridDim.x} * blockDim.x) {
     uint32_t q        = 0;
     const int64_t pos = key_position(key_at(in, i, q));
-    rows[i]           = static_cast<uint64_t>(by_position ? pos : ids[pos]);
+    rows[i]           = static_cast<uint64_t>(by_position ? pos : int64_t{ids[pos]});
     queries[i]        = q0 + q;
   }
 }
@@ -2362,7 +2362,7 @@ RAFT_KERNEL gt_lists_kernel(const int64_t* __restrict__ gt_indices,
 /** list_of_id[indices[pos]] = list of pos. */
 RAFT_KERNEL list_of_id_kernel(const int64_t* __restrict__ offsets,
                               uint32_t n_lists,
-                              const int64_t* __restrict__ ids,
+                              const id_map_t* __restrict__ ids,
                               int64_t n_rows,
                               int32_t* __restrict__ out)
 {
