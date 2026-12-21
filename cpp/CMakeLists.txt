@@ -1541,6 +1541,10 @@ if(NOT BUILD_CPU_ONLY)
     ${ivf_flat_build_extend_inst_files}
     ${ivf_flat_search_inst_files}
     src/neighbors/ivf_flat/ivf_flat_helpers.cu
+    src/neighbors/ivf_flat/ivf_flat_range_float.cu
+    src/neighbors/ivf_flat/ivf_flat_range_half.cu
+    src/neighbors/ivf_flat/ivf_flat_range_int8.cu
+    src/neighbors/ivf_flat/ivf_flat_range_uint8.cu
     ${ivf_flat_interleaved_scan_inst_files}
     ${ivf_flat_serialize_inst_files}
     src/neighbors/ivf_pq_index.cu
@@ -1574,6 +1578,8 @@ if(NOT BUILD_CPU_ONLY)
     ${nn_descent_inst_files}
     src/neighbors/nn_descent_gnnd_inst.cu
     src/neighbors/nn_descent_index.cpp
+    src/neighbors/detail/range/pair_sink.cu
+    src/neighbors/detail/range/probe_plan.cu
     ${refine_device_inst_files}
     ${refine_host_inst_files}
     src/neighbors/scann/scann_build_float.cu

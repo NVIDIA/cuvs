@@ -1308,6 +1308,25 @@ Usage example:
 
 `void`
 
+## IVF-Flat index range search
+
+<a id="neighbors-ivf-flat-range-search-params"></a>
+### neighbors::ivf_flat::range_search_params
+
+Parameters of an IVF-Flat range search.
+
+```cpp
+struct range_search_params : cuvs::neighbors::search_params {
+  int64_t capacity_hint;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `capacity_hint` | `int64_t` | Owning overloads only: pairs reserved for the first pass (0: 65536 per query, at least 2^16, at most what one call can stage). It does not change the result: queries whose rows do not fit are searched again with exactly the space they need. |
+
 ## IVF-Flat index serialize
 
 <a id="neighbors-ivf-flat-serialize"></a>

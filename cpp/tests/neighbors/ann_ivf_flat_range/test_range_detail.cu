@@ -1,0 +1,1420 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// Unit tests of the building blocks shared by the IVF range searches.
+
+#include "../../../src/neighbors/detail/range/owning.cuh"
+#include "../../../src/neighbors/detail/range/pair_sink.cuh"
+#include "../../../src/neighbors/detail/range/probe_plan.cuh"
+#include "../../../src/neighbors/detail/range/range_common.cuh"
+
+#include <cuvs/neighbors/range_search.hpp>
+
+#include <raft/core/device_csr_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <set>
+#include <sstream>
+#include <tuple>
+#include <vector>
+
+namespace cuvs::neighbors::detail::range {
+
+using cuvs::distance::DistanceType;
+
+namespace {
+
+template <typename T>
+auto to_device(raft::resources const& res, const std::vector<T>& h) -> rmm::device_uvector<T>
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+  rmm::device_uvector<T> d(h.size(), stream);
+  raft::update_device(d.data(), h.data(), h.size(), stream);
+  return d;
+}
+
+template <typename T>
+auto to_host(raft::resources const& res, const T* d, size_t n) -> std::vector<T>
+{
+  std::vector<T> h(n);
+  raft::update_host(h.data(), d, n, raft::resource::get_cuda_stream(res));
+  raft::resource::sync_stream(res);
+  return h;
+}
+
+auto random_floats(size_t n, uint64_t seed, float lo = -1.f, float hi = 1.f) -> std::vector<float>
+{
+  std::mt19937_64 rng(seed);
+  std::uniform_real_distribution<float> u(lo, hi);
+  std::vector<float> v(n);
+  for (auto& x : v) {
+    x = u(rng);
+  }
+  return v;
+}
+
+RAFT_KERNEL push_pairs(pair_sink_view sink,
+                       const uint32_t* queries,
+                       const int64_t* indices,
+                       const float* distances,
+                       int64_t n,
+                       bool warp_push)
+{
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (warp_push) {
+    // push_warp takes whole warps, for lane 0's query (the pairs are sorted by query); a lane of
+    // another query pushes alone
+    const bool pred = i < n;
+    const uint32_t q =
+      __shfl_sync(0xffffffffu, pred ? queries[i] : 0u, 0);  // lane 0's query for the warp
+    const bool same = pred && queries[i] == q;
+    sink.push_warp(q, same, same ? indices[i] : 0, same ? distances[i] : 0.f);
+    if (pred && !same) { sink.push(queries[i], indices[i], distances[i]); }
+  } else if (i < n) {
+    sink.push(queries[i], indices[i], distances[i]);
+  }
+}
+
+RAFT_KERNEL mark_incomplete(pair_sink_view sink,
+                            const uint32_t* queries,
+                            const int64_t* needs,
+                            int64_t n)
+{
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    // a smaller need marked after a larger one does not lower it
+    sink.mark_incomplete(queries[i], 1);
+    sink.mark_incomplete(queries[i], static_cast<unsigned long long>(needs[i]));
+    sink.mark_incomplete(queries[i], 2);
+  }
+}
+
+RAFT_KERNEL mark_stopped(pair_sink_view sink, const uint32_t* queries, int64_t n)
+{
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) { sink.mark_stopped(queries[i]); }
+}
+
+/** A cap for fill_and_finalize: max_k, lower-bound counts, the stopped queries, the totals. */
+struct cap_case {
+  uint64_t max_k          = 0;
+  bool lower_bound_totals = false;
+  std::set<int64_t> stopped;
+  int64_t* totals = nullptr;  ///< [subset.size()] on the device, or null
+};
+
+/** A reference answer: per query, the (index, distance) pairs. */
+using answer_t = std::vector<std::vector<std::pair<int64_t, float>>>;
+
+auto random_answer(int64_t n_queries, uint64_t seed, int max_per_query) -> answer_t
+{
+  std::mt19937_64 rng(seed);
+  answer_t a(n_queries);
+  for (int64_t q = 0; q < n_queries; q++) {
+    const int n = std::uniform_int_distribution<int>(0, max_per_query)(rng);
+    std::vector<int64_t> ids(4 * max_per_query + 8);
+    std::iota(ids.begin(), ids.end(), int64_t(q) * 1000);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (int i = 0; i < n; i++) {
+      a[q].emplace_back(ids[i], std::uniform_real_distribution<float>(0, 1)(rng));
+    }
+  }
+  return a;
+}
+
+/**
+ * Writes the counts of the given queries' answers to `totals` [subset.size()] on the device, as a
+ * search called by the owning driver reports the count of every searched query.
+ */
+void write_totals(raft::resources const& res,
+                  const answer_t& answer,
+                  const std::vector<int64_t>& subset,
+                  int64_t* totals)
+{
+  std::vector<int64_t> c(subset.size());
+  for (size_t j = 0; j < subset.size(); j++) {
+    c[j] = static_cast<int64_t>(answer[subset[j]].size());
+  }
+  if (!c.empty()) { raft::copy(totals, c.data(), c.size(), raft::resource::get_cuda_stream(res)); }
+  raft::resource::sync_stream(res);
+}
+
+/**
+ * Pushes the answer of the given queries (local row j = subset[j]) into a sink and finalizes;
+ * `incomplete` maps the queries that lost candidates to their candidate need, which goes to
+ * `band_need` [subset.size()] when given.
+ */
+void fill_and_finalize(raft::resources const& res,
+                       const answer_t& answer,
+                       const std::vector<int64_t>& subset,
+                       const std::map<int64_t, int64_t>& incomplete,
+                       uint64_t sink_capacity,
+                       raft::device_vector_view<int64_t, int64_t> row_offsets,
+                       raft::device_vector_view<int64_t, int64_t> indices,
+                       std::optional<raft::device_vector_view<float, int64_t>> distances,
+                       raft::device_scalar_view<int64_t> n_neighbors,
+                       std::optional<raft::device_vector_view<range_status, int64_t>> status,
+                       bool warp_push,
+                       uint64_t seed,
+                       int64_t* band_need  = nullptr,
+                       const cap_case& cap = {})
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+  std::vector<uint32_t> hq;
+  std::vector<int64_t> hi;
+  std::vector<float> hd;
+  for (size_t j = 0; j < subset.size(); j++) {
+    for (auto [id, d] : answer[subset[j]]) {
+      hq.push_back(static_cast<uint32_t>(j));
+      hi.push_back(id);
+      hd.push_back(d);
+    }
+  }
+  // random push order
+  std::vector<size_t> order(hq.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::shuffle(order.begin(), order.end(), std::mt19937_64(seed));
+  if (warp_push) {
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return hq[a] < hq[b]; });
+  }
+  std::vector<uint32_t> q2;
+  std::vector<int64_t> i2;
+  std::vector<float> d2;
+  for (auto o : order) {
+    q2.push_back(hq[o]);
+    i2.push_back(hi[o]);
+    d2.push_back(hd[o]);
+  }
+  pair_sink sink(res,
+                 static_cast<int64_t>(subset.size()),
+                 sink_capacity,
+                 distances.has_value(),
+                 raft::resource::get_workspace_resource_ref(res));
+  sink.max_k              = cap.max_k;
+  sink.lower_bound_totals = cap.lower_bound_totals;
+  sink.reset(res);
+  auto dq      = to_device(res, q2);
+  auto di      = to_device(res, i2);
+  auto dd      = to_device(res, d2);
+  const auto n = static_cast<int64_t>(q2.size());
+  if (n > 0) {
+    push_pairs<<<raft::div_rounding_up_safe<int64_t>(n, 128), 128, 0, stream.get()>>>(
+      sink.view(), dq.data(), di.data(), dd.data(), n, warp_push);
+  }
+  std::vector<uint32_t> inc;
+  std::vector<int64_t> needs;
+  for (size_t j = 0; j < subset.size(); j++) {
+    if (auto it = incomplete.find(subset[j]); it != incomplete.end()) {
+      inc.push_back(static_cast<uint32_t>(j));
+      needs.push_back(it->second);
+    }
+  }
+  if (!inc.empty()) {
+    auto dinc  = to_device(res, inc);
+    auto dneed = to_device(res, needs);
+    mark_incomplete<<<1, 256, 0, stream.get()>>>(
+      sink.view(), dinc.data(), dneed.data(), int64_t(inc.size()));
+    raft::resource::sync_stream(res);
+  }
+  std::vector<uint32_t> stop;
+  for (size_t j = 0; j < subset.size(); j++) {
+    if (cap.stopped.count(subset[j]) != 0) { stop.push_back(static_cast<uint32_t>(j)); }
+  }
+  if (!stop.empty()) {
+    auto ds = to_device(res, stop);
+    mark_stopped<<<1, 256, 0, stream.get()>>>(sink.view(), ds.data(), int64_t(stop.size()));
+    raft::resource::sync_stream(res);
+  }
+  finalize_range_output(
+    res, sink, row_offsets, indices, distances, n_neighbors, status, cap.totals);
+  if (band_need != nullptr && !subset.empty()) {
+    raft::copy(
+      band_need, reinterpret_cast<const int64_t*>(sink.incomplete.data()), subset.size(), stream);
+  }
+  raft::resource::sync_stream(res);
+}
+
+}  // namespace
+
+/**
+ * The per-query cap (max_k): rows of min(count, max_k) pairs that are subsets of the answer, sorted
+ * by index; counts in the totals; `truncated` past the cap; under lower-bound counts, a query with
+ * max_k pairs is not `incomplete`, and `stopped` or flagged queries with exactly max_k pairs are
+ * `truncated`. Several sink capacities (the sink overflows at the smallest), both push kinds.
+ */
+TEST(RangeDetail, FinalizeWithCap)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 256 * 1024 * 1024);
+  const int64_t n_queries = 150;
+  auto answer             = random_answer(n_queries, 13, 60);
+  // queries 3 and 4 have exactly 7 pairs; 5 and 6 have none
+  answer[3].resize(std::min<size_t>(answer[3].size(), 7));
+  while (answer[3].size() < 7) {
+    answer[3].emplace_back(int64_t(3) * 1000 + 990 + int64_t(answer[3].size()), 0.5f);
+  }
+  answer[4] = answer[3];
+  for (auto& [id, d] : answer[4]) {
+    id += 1000;
+  }
+  answer[5].clear();
+  answer[6].clear();
+  std::vector<int64_t> all(n_queries);
+  std::iota(all.begin(), all.end(), int64_t{0});
+  const std::map<int64_t, int64_t> flagged = {{1, 100}, {3, 50}, {8, 9}};
+  for (uint64_t k : {uint64_t{1}, uint64_t{7}, uint64_t{1000}}) {
+    for (bool lower : {false, true}) {
+      for (bool warp : {false, true}) {
+        int64_t capped = 0;
+        for (auto& a : answer) {
+          capped += std::min<int64_t>(a.size(), k);
+        }
+        for (int64_t sink_cap : {capped, capped / 3}) {
+          SCOPED_TRACE(::testing::Message() << "max_k " << k << " lower " << lower << " warp "
+                                            << warp << " sink " << sink_cap);
+          auto offsets = raft::make_device_vector<int64_t, int64_t>(res, n_queries + 1);
+          auto indices = raft::make_device_vector<int64_t, int64_t>(res, capped);
+          auto dists   = raft::make_device_vector<float, int64_t>(res, capped);
+          auto status  = raft::make_device_vector<range_status, int64_t>(res, n_queries);
+          auto totals  = raft::make_device_vector<int64_t, int64_t>(res, n_queries);
+          auto nn      = raft::make_device_scalar<int64_t>(res, 0);
+          cap_case cap;
+          cap.max_k              = k;
+          cap.lower_bound_totals = lower;
+          cap.stopped            = {4};
+          cap.totals             = totals.data_handle();
+          fill_and_finalize(res,
+                            answer,
+                            all,
+                            flagged,
+                            uint64_t(sink_cap),
+                            offsets.view(),
+                            indices.view(),
+                            std::make_optional(dists.view()),
+                            nn.view(),
+                            std::make_optional(status.view()),
+                            warp,
+                            11,
+                            nullptr,
+                            cap);
+          auto ho = to_host(res, offsets.data_handle(), n_queries + 1);
+          auto hi = to_host(res, indices.data_handle(), capped);
+          auto hd = to_host(res, dists.data_handle(), capped);
+          auto hs = to_host(res, status.data_handle(), n_queries);
+          auto ht = to_host(res, totals.data_handle(), n_queries);
+          ASSERT_EQ(to_host(res, nn.data_handle(), 1)[0], capped);
+          for (int64_t q = 0; q < n_queries; q++) {
+            const auto total = static_cast<int64_t>(answer[q].size());
+            const auto len   = std::min<int64_t>(total, k);
+            ASSERT_EQ(ho[q + 1] - ho[q], len) << q;
+            EXPECT_EQ(ht[q], total) << q;
+            const bool full = total >= int64_t(k);
+            const bool flag = flagged.count(q) != 0;
+            const bool lost = flag && !(lower && full);
+            const bool trunc =
+              full && (total > int64_t(k) || (lower && (flag || cap.stopped.count(q) != 0)));
+            if (lost) {
+              EXPECT_EQ(hs[q], range_status::incomplete) << q;
+            } else if (sink_cap == capped) {
+              EXPECT_EQ(hs[q], trunc ? range_status::truncated : range_status::complete) << q;
+            } else {
+              EXPECT_TRUE(hs[q] == (trunc ? range_status::truncated : range_status::complete) ||
+                          hs[q] == range_status::overflow)
+                << q;
+            }
+            if (hs[q] == range_status::complete || hs[q] == range_status::truncated) {
+              std::map<int64_t, float> want(answer[q].begin(), answer[q].end());
+              for (int64_t i = ho[q]; i < ho[q + 1]; i++) {
+                ASSERT_EQ(want.count(hi[i]), 1u) << q;
+                EXPECT_EQ(hd[i], want[hi[i]]) << q;
+                if (i > ho[q]) { ASSERT_LT(hi[i - 1], hi[i]) << q; }
+              }
+            } else {
+              for (int64_t i = ho[q]; i < ho[q + 1]; i++) {
+                ASSERT_EQ(hi[i], -1) << q;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+class RangeProbePlan : public ::testing::TestWithParam<std::tuple<DistanceType, int64_t>> {};
+
+/**
+ * The probe plan against a host reference of the probe rule, for every metric, with no margins, a
+ * shared margin, per-query margins and the cap rule: the list -> queries CSR, the work units and
+ * the statistics; the units decoded on the device equal the materialized ones; and the bucketed
+ * unit shapes (groups of 16 and 32 queries) lay out their units bucket by bucket.
+ */
+TEST_P(RangeProbePlan, MatchesHostReference)
+{
+  const DistanceType metric = std::get<0>(GetParam());
+  raft::resources res;
+  auto stream           = raft::resource::get_cuda_stream(res);
+  const int64_t n_q     = 37;
+  const int64_t n_lists = std::get<1>(GetParam());  // more than 1024: the planner's scan loops
+  const int64_t dim     = 16;
+  auto hq               = random_floats(n_q * dim, 1);
+  auto hc               = random_floats(n_lists * dim, 2);
+  if (metric == DistanceType::CosineExpanded) {
+    for (int64_t q = 0; q < n_q; q++) {
+      double s = 0;
+      for (int64_t i = 0; i < dim; i++) {
+        s += double(hq[q * dim + i]) * hq[q * dim + i];
+      }
+      for (int64_t i = 0; i < dim; i++) {
+        hq[q * dim + i] = float(hq[q * dim + i] / std::sqrt(s));
+      }
+    }
+  }
+  std::mt19937_64 rng(3);
+  std::vector<uint32_t> sizes(n_lists);
+  for (auto& s : sizes) {
+    s = std::uniform_int_distribution<int>(0, 5)(rng) == 0
+          ? 0
+          : std::uniform_int_distribution<uint32_t>(1, 3000)(rng);
+  }
+  std::vector<float> radii(n_q);
+  for (auto& r : radii) {
+    r = metric == DistanceType::InnerProduct ? std::uniform_real_distribution<float>(0.f, 1.f)(rng)
+        : metric == DistanceType::CosineExpanded
+          ? std::uniform_real_distribution<float>(0.3f, 1.f)(rng)
+        : metric == DistanceType::L2Expanded ? std::uniform_real_distribution<float>(1.f, 4.f)(rng)
+                                             : std::uniform_real_distribution<float>(1.f, 2.f)(rng);
+  }
+  radii[5] = std::nanf("");  // matches nothing
+  auto dq  = to_device(res, hq);
+  auto dc  = to_device(res, hc);
+  auto ds  = to_device(res, sizes);
+  auto dr  = to_device(res, radii);
+  rmm::device_uvector<float> dn(n_lists, stream);
+  compute_row_norms(res,
+                    raft::make_device_matrix_view<const float, int64_t>(dc.data(), n_lists, dim),
+                    raft::make_device_vector_view<float, int64_t>(dn.data(), n_lists));
+
+  for (int variant = 0; variant < 3; variant++) {
+    // 0: no margins (every list); 1: one margin for every query; 2: one margin per query
+    std::vector<float> hm(n_q, 0.1f);
+    if (variant == 2) {
+      std::mt19937_64 mrng(11);
+      for (auto& m : hm) {
+        m = std::uniform_real_distribution<float>(0.f, 0.3f)(mrng);
+      }
+    }
+    auto dm = to_device(res, hm);
+    for (bool tile_major : {false, true}) {
+      probe_plan_params pp;
+      pp.rows_per_unit    = 256;
+      pp.queries_per_unit = 8;
+      pp.tile_major       = tile_major;
+      int64_t total_rows  = std::accumulate(sizes.begin(), sizes.end(), int64_t{0});
+      probe_plan plan(
+        res, n_q, n_lists, total_rows, pp, raft::resource::get_workspace_resource_ref(res));
+      make_probe_plan(res,
+                      metric,
+                      raft::make_device_matrix_view<const float, int64_t>(dq.data(), n_q, dim),
+                      raft::make_device_matrix_view<const float, int64_t>(dc.data(), n_lists, dim),
+                      raft::make_device_vector_view<const float, int64_t>(dn.data(), n_lists),
+                      raft::make_device_vector_view<const uint32_t, int64_t>(ds.data(), n_lists),
+                      raft::make_device_vector_view<const float, int64_t>(dr.data(), n_q),
+                      variant == 0
+                        ? std::nullopt
+                        : std::make_optional(raft::make_device_vector_view<const float, int64_t>(
+                            dm.data(), variant == 1 ? 1 : n_q)),
+                      plan);
+      auto cs    = to_host(res, plan.centroid_scores.data(), n_q * n_lists);
+      auto hn    = to_host(res, dn.data(), n_lists);
+      auto lqo   = to_host(res, plan.list_query_offsets.data(), n_lists + 1);
+      auto nu    = to_host(res, plan.n_units.data(), 1)[0];
+      auto lq    = to_host(res, plan.list_queries.data(), std::max<int32_t>(lqo[n_lists], 1));
+      auto ul    = to_host(res, plan.unit_list.data(), std::max(nu, 1));
+      auto ur    = to_host(res, plan.unit_row0.data(), std::max(nu, 1));
+      auto uq    = to_host(res, plan.unit_query0.data(), std::max(nu, 1));
+      auto stats = to_host(res, plan.stats.data(), kNumPlanStats);
+
+      int64_t expected_units = 0, probed = 0, scanned = 0;
+      std::map<std::tuple<int, int, int>, int> unit_count;
+      for (int64_t l = 0; l < n_lists; l++) {
+        std::vector<int32_t> expected;
+        for (int64_t q = 0; q < n_q; q++) {
+          double qn2 = 0;
+          for (int64_t i = 0; i < dim; i++) {
+            qn2 += double(hq[q * dim + i]) * hq[q * dim + i];
+          }
+          const float gap    = probe_gap(metric, cs[q * n_lists + l], hn[l], float(qn2), radii[q]);
+          const float margin = variant == 0 ? std::numeric_limits<float>::infinity() : hm[q];
+          if (sizes[l] > 0 && gap <= margin) { expected.push_back(int32_t(q)); }
+          if (std::abs(gap - margin) < 1e-4f && sizes[l] > 0) {
+            // borderline (rounding of |q|^2 differs between host and device): accept either way
+            const auto got = std::find(lq.begin() + lqo[l], lq.begin() + lqo[l + 1], int32_t(q)) !=
+                             lq.begin() + lqo[l + 1];
+            if (got != (gap <= margin)) {
+              if (got) {
+                expected.push_back(int32_t(q));
+              } else {
+                expected.pop_back();
+              }
+              std::sort(expected.begin(), expected.end());
+            }
+          }
+        }
+        std::vector<int32_t> got(lq.begin() + lqo[l], lq.begin() + lqo[l + 1]);
+        ASSERT_EQ(got, expected) << "list " << l << " variant " << variant;
+        const int64_t groups = (expected.size() + pp.queries_per_unit - 1) / pp.queries_per_unit;
+        const int64_t tiles  = (sizes[l] + pp.rows_per_unit - 1) / pp.rows_per_unit;
+        expected_units += groups * tiles;
+        probed += expected.size();
+        scanned += int64_t(expected.size()) * sizes[l];
+        for (int64_t g = 0; g < groups; g++) {
+          for (int64_t t = 0; t < tiles; t++) {
+            unit_count[{
+              int(l), int(t * pp.rows_per_unit), int(lqo[l] + g * pp.queries_per_unit)}]++;
+          }
+        }
+      }
+      ASSERT_EQ(nu, expected_units);
+      EXPECT_EQ(stats[kProbedPairs], probed);
+      EXPECT_EQ(stats[kScannedRows], scanned);
+      EXPECT_EQ(stats[kUnits], expected_units);
+      for (int32_t u = 0; u < nu; u++) {
+        auto it = unit_count.find({ul[u], ur[u], uq[u]});
+        ASSERT_NE(it, unit_count.end()) << "unexpected unit " << u;
+        it->second--;
+      }
+      for (auto& [k, v] : unit_count) {
+        ASSERT_EQ(v, 0);
+      }
+      if (variant == 0) {
+        // every non-empty list is probed by every query with a valid radius
+        for (int64_t l = 0; l < n_lists; l++) {
+          if (sizes[l] > 0) { EXPECT_EQ(lqo[l + 1] - lqo[l], n_q - 1) << l; }
+        }
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(RangeDetail,
+                        RangeProbePlan,
+                        ::testing::Combine(::testing::Values(DistanceType::InnerProduct,
+                                                             DistanceType::CosineExpanded,
+                                                             DistanceType::L2Expanded,
+                                                             DistanceType::L2SqrtExpanded),
+                                           ::testing::Values(int64_t(100), int64_t(2500))));
+
+struct finalize_case {
+  int64_t n_queries;
+  int max_per_query;
+  int64_t capacity;       // output capacity above n_in (-1: exactly the total)
+  int64_t sink_capacity;  // (-1: total)
+  bool with_distances;
+  bool warp_push;
+  bool with_incomplete;
+  int64_t n_in = 0;  // first slot (n_neighbors on entry)
+};
+
+class RangeFinalize : public ::testing::TestWithParam<finalize_case> {};
+
+/**
+ * The finalization against a reference answer, through the per-row buckets and the radix sort:
+ * exact offsets and n_neighbors; `incomplete`, `overflow` (a row past the capacity, or not kept by
+ * a full sink) or `complete` rows; written rows sorted by index; rows that fit but are not written
+ * filled with -1 (NaN distances); slots before n_in and those of a row past the capacity untouched.
+ */
+TEST_P(RangeFinalize, MatchesReference)
+{
+  const auto p = GetParam();
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 256 * 1024 * 1024);
+  auto stream   = raft::resource::get_cuda_stream(res);
+  auto answer   = random_answer(p.n_queries, 7, p.max_per_query);
+  int64_t total = 0;
+  for (auto& a : answer) {
+    total += a.size();
+  }
+  const int64_t capacity       = p.n_in + (p.capacity < 0 ? total : p.capacity);
+  const uint64_t sink_capacity = p.sink_capacity < 0 ? total : p.sink_capacity;
+  std::vector<int64_t> all(p.n_queries);
+  std::iota(all.begin(), all.end(), int64_t{0});
+  std::map<int64_t, int64_t> incomplete;
+  if (p.with_incomplete) { incomplete = {{1, 100}, {4, 7}, {9, int64_t{1} << 40}}; }
+  rmm::device_uvector<int64_t> offsets(p.n_queries + 1, stream);
+  rmm::device_uvector<int64_t> indices(capacity, stream);
+  rmm::device_uvector<float> distances(capacity, stream);
+  rmm::device_uvector<int64_t> nn(1, stream);
+  rmm::device_uvector<range_status> status(p.n_queries, stream);
+  raft::update_device(nn.data(), &p.n_in, 1, stream);
+  // sentinel content, to check that unwritten slots stay as they are
+  RAFT_CUDA_TRY(cudaMemsetAsync(indices.data(), 0x7f, capacity * sizeof(int64_t), stream.get()));
+  fill_and_finalize(
+    res,
+    answer,
+    all,
+    incomplete,
+    sink_capacity,
+    raft::make_device_vector_view<int64_t, int64_t>(offsets.data(), p.n_queries + 1),
+    raft::make_device_vector_view<int64_t, int64_t>(indices.data(), capacity),
+    p.with_distances ? std::make_optional(
+                         raft::make_device_vector_view<float, int64_t>(distances.data(), capacity))
+                     : std::nullopt,
+    raft::make_device_scalar_view<int64_t>(nn.data()),
+    std::make_optional(
+      raft::make_device_vector_view<range_status, int64_t>(status.data(), p.n_queries)),
+    p.warp_push,
+    11);
+  auto ho = to_host(res, offsets.data(), p.n_queries + 1);
+  auto hi = to_host(res, indices.data(), capacity);  // (all set: the sentinel)
+  auto hs = to_host(res, status.data(), p.n_queries);
+  auto hn = to_host(res, nn.data(), 1)[0];
+  // the distances of the rows within the capacity: written, or filled with NaN when the row is not
+  // kept whole (the slots of a row past the capacity are never written)
+  std::vector<float> hd(capacity);
+  if (p.with_distances) {
+    for (int64_t q = 0; q < p.n_queries; q++) {
+      if (ho[q + 1] <= capacity && ho[q + 1] > ho[q]) {
+        raft::update_host(hd.data() + ho[q], distances.data() + ho[q], ho[q + 1] - ho[q], stream);
+      }
+    }
+    raft::resource::sync_stream(res);
+  }
+  ASSERT_EQ(hn, p.n_in + total);
+  ASSERT_EQ(ho[0], p.n_in);
+  const bool sink_full = static_cast<uint64_t>(total) > sink_capacity;
+  for (int64_t i = 0; i < std::min(p.n_in, capacity); i++) {
+    ASSERT_EQ(hi[i], 0x7f7f7f7f7f7f7f7fll);  // slots before n_in are never touched
+  }
+  for (int64_t q = 0; q < p.n_queries; q++) {
+    ASSERT_EQ(ho[q + 1] - ho[q], int64_t(answer[q].size())) << q;
+    const bool inc  = incomplete.count(q) != 0;
+    const bool fits = ho[q + 1] <= capacity || ho[q + 1] == ho[q];  // an empty row always fits
+    const auto s    = hs[q];
+    if (inc) {
+      EXPECT_EQ(s, range_status::incomplete) << q;
+    } else if (!fits) {
+      EXPECT_EQ(s, range_status::overflow) << q;
+    } else if (!sink_full) {
+      EXPECT_EQ(s, range_status::complete) << q;
+    } else {
+      EXPECT_TRUE(s == range_status::complete || s == range_status::overflow) << q;
+    }
+    const bool written = fits && s == range_status::complete;  // an incomplete row is never written
+    if (fits && !written) {
+      for (int64_t i = ho[q]; i < ho[q + 1]; i++) {
+        EXPECT_EQ(hi[i], -1);
+        if (p.with_distances) { EXPECT_TRUE(std::isnan(hd[i])) << q; }
+      }
+    }
+    if (written) {
+      auto expected = answer[q];
+      std::sort(expected.begin(), expected.end());
+      for (size_t k = 0; k < expected.size(); k++) {
+        ASSERT_EQ(hi[ho[q] + k], expected[k].first) << q << " " << k;
+        if (p.with_distances) { ASSERT_EQ(hd[ho[q] + k], expected[k].second); }
+      }
+    }
+    if (!fits && ho[q] < capacity) {  // (non-empty rows only)
+      // a row that does not fit is not written at all
+      for (int64_t i = ho[q]; i < capacity; i++) {
+        EXPECT_EQ(hi[i], 0x7f7f7f7f7f7f7f7fll) << q;
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(
+  RangeDetail,
+  RangeFinalize,
+  ::testing::Values(finalize_case{50, 40, -1, -1, true, false, false},
+                    finalize_case{50, 40, -1, -1, false, true, false},
+                    finalize_case{50, 40, 300, -1, true, false, false},  // output overflow
+                    finalize_case{50, 40, -1, 400, true, true, false},   // sink overflow
+                    finalize_case{50, 40, -1, -1, true, false, true},    // incomplete queries
+                    finalize_case{50, 0, -1, -1, true, false, false},    // nothing found
+                    finalize_case{1, 2000, -1, -1, true, true, false},
+                    finalize_case{300, 3, 0, -1, true, false, false},  // zero capacity
+                    finalize_case{
+                      40, 30, 0, -1, true, false, false, 77},  // count only (cap == n_in)
+                    finalize_case{40, 30, -1, -1, true, true, false, 77},  // appended after n_in
+                    finalize_case{0, 0, -1, -1, true, false, false, 5}));  // no queries
+
+/** The order of a row: by index, then by the distance bits (as the finalization orders them). */
+auto host_float_order(float f) -> uint32_t
+{
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  return (b & 0x80000000u) != 0 ? ~b : b | 0x80000000u;
+}
+
+struct bucket_case {
+  int64_t n_queries;
+  int kind;  // 0: indices spread over +-2^40; 1: dense runs plus far outliers; 2: duplicate indices
+  bool with_distances;
+  bool warp_push;
+};
+
+/**
+ * The finalization sorts every row by (index, distance bits) through per-row buckets: rows of very
+ * different sizes (empty to 30k pairs), indices spread over a wide signed range, dense runs whose
+ * bucket holds most of a row (the merge path of large buckets), and duplicate indices with equal
+ * distances, signed zeros and NaNs. The output must be the reference order exactly.
+ */
+class RangeFinalizeBuckets : public ::testing::TestWithParam<bucket_case> {};
+
+TEST_P(RangeFinalizeBuckets, ExactOrder)
+{
+  const auto p = GetParam();
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 512 * 1024 * 1024);
+  auto stream = raft::resource::get_cuda_stream(res);
+  std::mt19937_64 rng(97 + p.kind);
+  answer_t answer(p.n_queries);
+  const float nan        = std::numeric_limits<float>::quiet_NaN();
+  const float specials[] = {
+    0.f, -0.f, nan, -nan, 1.f, -1.f, std::numeric_limits<float>::infinity()};
+  for (int64_t q = 0; q < p.n_queries; q++) {
+    const int64_t size = q % 7 == 0 ? 0
+                         : q % (p.n_queries > 1000 ? 50 : 5) == 1
+                           ? std::uniform_int_distribution<int64_t>(5000, 30000)(rng)
+                           : std::uniform_int_distribution<int64_t>(1, 700)(rng);
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    if (p.kind == 0) {
+      std::uniform_int_distribution<int64_t> ui(-(int64_t(1) << 40), int64_t(1) << 40);
+      std::set<int64_t> seen;
+      while (int64_t(seen.size()) < size) {
+        seen.insert(ui(rng));
+      }
+      for (auto id : seen) {
+        answer[q].emplace_back(id, ud(rng));
+      }
+    } else if (p.kind == 1) {
+      // a dense run of consecutive indices and a few outliers far away: one bucket holds the run
+      const int64_t base = std::uniform_int_distribution<int64_t>(0, 1 << 20)(rng);
+      for (int64_t i = 0; i < size; i++) {
+        answer[q].emplace_back(base + i * 3, ud(rng));
+      }
+      if (size > 2) {
+        answer[q].back().first  = int64_t(1) << 50;
+        answer[q].front().first = -(int64_t(1) << 45);
+      }
+    } else {
+      // few distinct indices, each repeated, with equal distances, signed zeros and NaNs
+      std::uniform_int_distribution<int64_t> ui(0, std::max<int64_t>(1, size / 40));
+      std::uniform_int_distribution<int> us(0, 9);
+      for (int64_t i = 0; i < size; i++) {
+        const int sp = us(rng);
+        answer[q].emplace_back(ui(rng) * 1000003, sp < 7 ? specials[sp] : float(us(rng)) * 0.25f);
+      }
+    }
+    std::shuffle(answer[q].begin(), answer[q].end(), rng);
+  }
+  int64_t total = 0;
+  for (auto& a : answer) {
+    total += a.size();
+  }
+  std::vector<int64_t> all(p.n_queries);
+  std::iota(all.begin(), all.end(), int64_t{0});
+  rmm::device_uvector<int64_t> offsets(p.n_queries + 1, stream);
+  rmm::device_uvector<int64_t> indices(std::max<int64_t>(total, 1), stream);
+  rmm::device_uvector<float> distances(std::max<int64_t>(total, 1), stream);
+  rmm::device_uvector<int64_t> nn(1, stream);
+  rmm::device_uvector<range_status> status(p.n_queries, stream);
+  RAFT_CUDA_TRY(cudaMemsetAsync(nn.data(), 0, sizeof(int64_t), stream.get()));
+  fill_and_finalize(
+    res,
+    answer,
+    all,
+    {},
+    uint64_t(total),
+    raft::make_device_vector_view<int64_t, int64_t>(offsets.data(), p.n_queries + 1),
+    raft::make_device_vector_view<int64_t, int64_t>(indices.data(), total),
+    p.with_distances
+      ? std::make_optional(raft::make_device_vector_view<float, int64_t>(distances.data(), total))
+      : std::nullopt,
+    raft::make_device_scalar_view<int64_t>(nn.data()),
+    std::make_optional(
+      raft::make_device_vector_view<range_status, int64_t>(status.data(), p.n_queries)),
+    p.warp_push,
+    13);
+  auto ho = to_host(res, offsets.data(), p.n_queries + 1);
+  auto hi = to_host(res, indices.data(), total);
+  // distances only when requested: otherwise none is written
+  auto hd = p.with_distances ? to_host(res, distances.data(), total) : std::vector<float>{};
+  auto hs = to_host(res, status.data(), p.n_queries);
+  ASSERT_EQ(ho[p.n_queries], total);
+  for (int64_t q = 0; q < p.n_queries; q++) {
+    ASSERT_EQ(hs[q], range_status::complete) << q;
+    auto expected = answer[q];
+    std::sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first ||
+             (a.first == b.first && host_float_order(a.second) < host_float_order(b.second));
+    });
+    ASSERT_EQ(ho[q + 1] - ho[q], int64_t(expected.size())) << q;
+    for (size_t k = 0; k < expected.size(); k++) {
+      ASSERT_EQ(hi[ho[q] + k], expected[k].first) << q << " " << k;
+      if (p.with_distances &&
+          host_float_order(hd[ho[q] + k]) != host_float_order(expected[k].second)) {
+        std::ostringstream os;
+        for (size_t j = (k > 12 ? k - 12 : 0); j < std::min(expected.size(), k + 12); j++) {
+          os << j << ": got " << hi[ho[q] + j] << " " << std::hex << host_float_order(hd[ho[q] + j])
+             << " exp " << std::dec << expected[j].first << " " << std::hex
+             << host_float_order(expected[j].second) << std::dec << "\n";
+        }
+        FAIL() << "row " << q << " size " << expected.size() << " at " << k << "\n" << os.str();
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(RangeDetail,
+                        RangeFinalizeBuckets,
+                        ::testing::Values(bucket_case{40, 0, true, false},
+                                          bucket_case{40, 0, false, true},
+                                          bucket_case{40, 1, true, true},
+                                          bucket_case{40, 1, false, false},
+                                          bucket_case{40, 2, true, false},
+                                          bucket_case{2500, 0, true, true},
+                                          bucket_case{1, 1, true, false}));
+
+/**
+ * The owning driver searches the queries that lost candidates again, each with the candidate
+ * capacity it reported, until the result is the reference answer; a search that marks a query
+ * incomplete without reporting a larger capacity is an error.
+ */
+TEST(RangeDetail, OwningDriver)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 256 * 1024 * 1024);
+  const int64_t n_queries = 120;
+  auto answer             = random_answer(n_queries, 5, 60);
+  // the candidate capacity of the first call is 1000 (the index's default). Query 7 loses
+  // candidates below a capacity of 5000; query 9 below 3000, and below 2000 it reports a need of
+  // only 2000 (as when a level's input was itself truncated); query 11 below 2^20
+  constexpr int64_t kDefault       = 1000;
+  std::map<int64_t, int64_t> needs = {{7, 5000}, {9, 3000}, {11, int64_t{1} << 20}};
+  std::map<int64_t, std::vector<int64_t>> searched_with;  // query -> candidate capacities
+  int calls   = 0;
+  auto search = [&](const int64_t* subset, int64_t m, const range_outputs& out) {
+    calls++;
+    std::vector<int64_t> ids;
+    if (subset != nullptr) {
+      ids = to_host(res, subset, m);
+      EXPECT_TRUE(std::is_sorted(ids.begin(), ids.end()));
+    } else {
+      ids.resize(n_queries);
+      std::iota(ids.begin(), ids.end(), int64_t{0});
+    }
+    const int64_t band = out.band_capacity > 0 ? out.band_capacity : kDefault;
+    std::map<int64_t, int64_t> incomplete;
+    for (auto q : ids) {
+      searched_with[q].push_back(band);
+      if (auto it = needs.find(q); it != needs.end() && band < it->second) {
+        incomplete[q] = (q == 9 && band < 2000) ? 2000 : it->second;
+      }
+    }
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                      incomplete,
+                      uint64_t(out.capacity) + 10,
+                      out.row_offsets_view(),
+                      out.indices_view(),
+                      std::make_optional(out.distances_view()),
+                      out.n_neighbors_view(),
+                      std::make_optional(out.status_view()),
+                      false,
+                      uint64_t(calls),
+                      out.band_need);
+    write_totals(res, answer, ids, out.total_neighbors);
+  };
+  auto out =
+    raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries, 1 << 20);
+  range_search_owning(res, n_queries, 500, search, out);
+  EXPECT_GE(calls, 3);
+  // every re-run of an incomplete query has exactly the capacity it reported (shared with the
+  // queries of its class: 2000 and 3000 are not within a factor of 2 of 5000 and 2^20)
+  EXPECT_EQ(searched_with[7].front(), kDefault);
+  EXPECT_EQ(searched_with[7].back(), 5000);
+  EXPECT_EQ(searched_with[9], (std::vector<int64_t>{kDefault, 2000, 3000}));
+  EXPECT_EQ(searched_with[11], (std::vector<int64_t>{kDefault, int64_t{1} << 20}));
+  auto st           = out.structure_view();
+  auto ptr          = to_host(res, st.get_indptr().data(), n_queries + 1);
+  const int64_t nnz = ptr[n_queries];
+  auto ind          = to_host(res, st.get_indices().data(), nnz);
+  auto val          = to_host(res, out.get_elements().data(), nnz);
+  for (int64_t q = 0; q < n_queries; q++) {
+    auto expected = answer[q];
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(ptr[q + 1] - ptr[q], int64_t(expected.size())) << q;
+    for (size_t k = 0; k < expected.size(); k++) {
+      ASSERT_EQ(ind[ptr[q] + k], expected[k].first);
+      ASSERT_EQ(val[ptr[q] + k], expected[k].second);
+    }
+  }
+
+  // an index that marks a query incomplete without reporting a larger capacity breaks the
+  // contract (its re-runs could repeat forever)
+  auto no_need = [&](const int64_t* subset, int64_t m, const range_outputs& o) {
+    std::vector<int64_t> ids(n_queries);
+    if (subset != nullptr) {
+      ids = to_host(res, subset, m);
+    } else {
+      std::iota(ids.begin(), ids.end(), int64_t{0});
+    }
+    std::map<int64_t, int64_t> incomplete;
+    for (auto q : ids) {
+      if (q == 3) { incomplete[q] = o.band_capacity > 0 ? o.band_capacity : 1; }
+    }
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                      incomplete,
+                      uint64_t(o.capacity) + 10,
+                      o.row_offsets_view(),
+                      o.indices_view(),
+                      std::make_optional(o.distances_view()),
+                      o.n_neighbors_view(),
+                      std::make_optional(o.status_view()),
+                      false,
+                      1,
+                      o.band_need);
+    write_totals(res, answer, ids, o.total_neighbors);
+  };
+  auto out2 =
+    raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries, 1 << 20);
+  EXPECT_THROW(range_search_owning(res, n_queries, 1 << 16, no_need, out2), raft::logic_error);
+}
+
+/**
+ * A heavy-tailed answer: one row of more than 2^21 pairs (int64 offsets), a few of 10^5, many
+ * small or empty, with the large rows incomplete in the first call; the owning result equals the
+ * reference.
+ */
+TEST(RangeDetail, OwningDriverHeavyTail)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, int64_t{1} << 30);
+  const int64_t n_queries                = 64;
+  answer_t answer                        = random_answer(n_queries, 13, 8);
+  const std::map<int64_t, int64_t> sizes = {
+    {3, (int64_t{1} << 21) + 77}, {10, 100000}, {40, 250000}};
+  for (auto [q, n] : sizes) {
+    answer[q].clear();
+    for (int64_t i = 0; i < n; i++) {
+      answer[q].emplace_back(i * 3 + q, float(i % 1000) * 1e-3f);
+    }
+  }
+  std::map<int64_t, int64_t> rounds_of;
+  auto search = [&](const int64_t* subset, int64_t m, const range_outputs& out) {
+    std::vector<int64_t> ids(n_queries);
+    if (subset != nullptr) {
+      ids = to_host(res, subset, m);
+    } else {
+      std::iota(ids.begin(), ids.end(), int64_t{0});
+    }
+    // a query keeps its candidates once the capacity reaches its answer size
+    const int64_t band = out.band_capacity > 0 ? out.band_capacity : 16384;
+    std::map<int64_t, int64_t> incomplete;
+    for (auto q : ids) {
+      rounds_of[q]++;
+      const auto n = static_cast<int64_t>(answer[q].size());
+      if (n > band) { incomplete[q] = n; }
+    }
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                      incomplete,
+                      staging_capacity(res, out.capacity),
+                      out.row_offsets_view(),
+                      out.indices_view(),
+                      std::make_optional(out.distances_view()),
+                      out.n_neighbors_view(),
+                      std::make_optional(out.status_view()),
+                      false,
+                      uint64_t(m),
+                      out.band_need);
+    write_totals(res, answer, ids, out.total_neighbors);
+  };
+  auto out =
+    raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries, 1 << 30);
+  range_search_owning(res, n_queries, 4096, search, out);
+  for (auto [q, n] : sizes) {
+    // the first call, the re-run with the exact capacity, and one with the exact pair count
+    EXPECT_LE(rounds_of[q], 3) << q;
+  }
+  auto st  = out.structure_view();
+  auto ptr = to_host(res, st.get_indptr().data(), n_queries + 1);
+  auto ind = to_host(res, st.get_indices().data(), ptr[n_queries]);
+  auto val = to_host(res, out.get_elements().data(), ptr[n_queries]);
+  for (int64_t q = 0; q < n_queries; q++) {
+    auto expected = answer[q];
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(ptr[q + 1] - ptr[q], int64_t(expected.size())) << q;
+    for (size_t k = 0; k < expected.size(); k++) {
+      ASSERT_EQ(ind[ptr[q] + k], expected[k].first) << q;
+      ASSERT_EQ(val[ptr[q] + k], expected[k].second) << q;
+    }
+  }
+}
+
+/**
+ * 64-bit slots: the first slot n_in may be past 2^31, and neither a count-only pass nor an append
+ * allocates or touches slots before n_in.
+ */
+TEST(RangeDetail, LargeAbsoluteSlots)
+{
+  raft::resources res;
+  auto stream      = raft::resource::get_cuda_stream(res);
+  const int64_t nq = 9;
+  auto answer      = random_answer(nq, 11, 20);
+  std::vector<int64_t> all(nq);
+  std::iota(all.begin(), all.end(), int64_t{0});
+  int64_t total = 0;
+  for (auto& r : answer) {
+    total += r.size();
+  }
+  for (int64_t n_in :
+       {int64_t(std::numeric_limits<int32_t>::max()) - 7, int64_t(3) << 30, int64_t(5) << 32}) {
+    auto offs = raft::make_device_vector<int64_t, int64_t>(res, nq + 1);
+    auto st   = raft::make_device_vector<range_status, int64_t>(res, nq);
+    auto nn   = raft::make_device_scalar<int64_t>(res, n_in);
+    rmm::device_uvector<int64_t> ibuf(total + 1, stream);
+    rmm::device_uvector<float> dbuf(total + 1, stream);
+    // the buffers hold slots [n_in, n_in + total]: a view shifted by -n_in, of which only slots
+    // >= n_in are accessed (a count-only pass accesses none)
+    int64_t* ibase = ibuf.data() - n_in;
+    float* dbase   = dbuf.data() - n_in;
+    fill_and_finalize(
+      res,
+      answer,
+      all,
+      {},
+      uint64_t(total),
+      offs.view(),
+      raft::make_device_vector_view<int64_t, int64_t>(ibase, n_in),
+      std::make_optional(raft::make_device_vector_view<float, int64_t>(dbase, n_in)),
+      nn.view(),
+      std::make_optional(st.view()),
+      false,
+      1);
+    auto o      = to_host(res, offs.data_handle(), nq + 1);
+    auto status = to_host(res, st.data_handle(), nq);
+    ASSERT_EQ(o[0], n_in);
+    EXPECT_EQ(to_host(res, nn.data_handle(), 1)[0], n_in + total);
+    for (int64_t q = 0; q < nq; q++) {
+      ASSERT_EQ(o[q + 1] - o[q], int64_t(answer[q].size()));
+      EXPECT_EQ(status[q], answer[q].empty() ? range_status::complete : range_status::overflow);
+    }
+    // append with exactly the space needed
+    raft::update_device(nn.data_handle(), &n_in, 1, stream);
+    fill_and_finalize(
+      res,
+      answer,
+      all,
+      {},
+      uint64_t(total),
+      offs.view(),
+      raft::make_device_vector_view<int64_t, int64_t>(ibase, n_in + total),
+      std::make_optional(raft::make_device_vector_view<float, int64_t>(dbase, n_in + total)),
+      nn.view(),
+      std::make_optional(st.view()),
+      true,
+      2);
+    auto ind = to_host(res, ibuf.data(), total);
+    auto dst = to_host(res, dbuf.data(), total);
+    status   = to_host(res, st.data_handle(), nq);
+    for (int64_t q = 0; q < nq; q++) {
+      ASSERT_EQ(status[q], range_status::complete);
+      auto expected = answer[q];
+      std::sort(expected.begin(), expected.end());
+      for (size_t k = 0; k < expected.size(); k++) {
+        ASSERT_EQ(ind[o[q] - n_in + k], expected[k].first);
+        ASSERT_EQ(dst[o[q] - n_in + k], expected[k].second);
+      }
+    }
+  }
+}
+
+/** Copies of one index (after extend with duplicate indices) come out ordered by distance. */
+TEST(RangeDetail, DuplicateIndicesByDistance)
+{
+  raft::resources res;
+  answer_t answer(3);
+  answer[0] = {{5, 0.3f}, {5, 0.1f}, {2, 0.7f}, {9, 0.5f}, {5, 0.2f}, {9, 0.4f}};
+  answer[1] = {{7, 0.9f}, {7, 0.9f}, {7, -0.f}, {7, 0.f}};
+  answer[2] = {};
+  const std::vector<std::vector<std::pair<int64_t, float>>> expected = {
+    {{2, 0.7f}, {5, 0.1f}, {5, 0.2f}, {5, 0.3f}, {9, 0.4f}, {9, 0.5f}},
+    {{7, -0.f}, {7, 0.f}, {7, 0.9f}, {7, 0.9f}},
+    {}};
+  const int64_t total      = 10;
+  std::vector<int64_t> all = {0, 1, 2};
+  std::vector<int64_t> first_ind;
+  std::vector<uint32_t> first_bits;
+  for (uint64_t seed = 1; seed <= 6; seed++) {
+    auto offs = raft::make_device_vector<int64_t, int64_t>(res, 4);
+    auto inds = raft::make_device_vector<int64_t, int64_t>(res, total);
+    auto dsts = raft::make_device_vector<float, int64_t>(res, total);
+    auto nn   = raft::make_device_scalar<int64_t>(res, 0);
+    fill_and_finalize(res,
+                      answer,
+                      all,
+                      {},
+                      total,
+                      offs.view(),
+                      inds.view(),
+                      std::make_optional(dsts.view()),
+                      nn.view(),
+                      std::nullopt,
+                      seed % 2 == 0,
+                      seed);
+    auto o   = to_host(res, offs.data_handle(), 4);
+    auto ind = to_host(res, inds.data_handle(), total);
+    auto dst = to_host(res, dsts.data_handle(), total);
+    std::vector<uint32_t> bits(total);
+    std::memcpy(bits.data(), dst.data(), total * sizeof(float));
+    for (int q = 0; q < 3; q++) {
+      ASSERT_EQ(o[q + 1] - o[q], int64_t(expected[q].size()));
+      for (size_t k = 0; k < expected[q].size(); k++) {
+        EXPECT_EQ(ind[o[q] + k], expected[q][k].first) << "seed " << seed;
+        EXPECT_EQ(std::signbit(dst[o[q] + k]), std::signbit(expected[q][k].second));
+        EXPECT_EQ(dst[o[q] + k], expected[q][k].second) << "seed " << seed;
+      }
+    }
+    if (seed == 1) {
+      first_ind  = ind;
+      first_bits = bits;
+    } else {
+      EXPECT_EQ(ind, first_ind);
+      EXPECT_EQ(bits, first_bits);  // the same bits whatever the push order
+    }
+  }
+}
+
+/**
+ * Centroid scores against fp64 over several 64 x 64 tiles and a dimension that is not a multiple
+ * of the 16-element stage, and batch invariance: a query's scores are the same bits alone, in a
+ * batch, or at another position.
+ */
+TEST(RangeDetail, CentroidScoresTilesAndBatchInvariance)
+{
+  raft::resources res;
+  auto stream      = raft::resource::get_cuda_stream(res);
+  const int64_t nq = 150, nl = 200, dim = 70;
+  auto hq = random_floats(nq * dim, 21);
+  auto hc = random_floats(nl * dim, 22, -2.f, 2.f);
+  auto dq = to_device(res, hq);
+  auto dc = to_device(res, hc);
+  rmm::device_uvector<float> all(nq * nl, stream);
+  auto centers = raft::make_device_matrix_view<const float, int64_t>(dc.data(), nl, dim);
+  compute_centroid_scores(res,
+                          raft::make_device_matrix_view<const float, int64_t>(dq.data(), nq, dim),
+                          centers,
+                          all.data());
+  auto s         = to_host(res, all.data(), nq * nl);
+  const double u = 0x1p-24, gamma = dim * u / (1 - dim * u);
+  for (int64_t q = 0; q < nq; q++) {
+    for (int64_t l = 0; l < nl; l++) {
+      double ip = 0, aip = 0;
+      for (int64_t d = 0; d < dim; d++) {
+        const double p = double(hq[q * dim + d]) * hc[l * dim + d];
+        ip += p;
+        aip += std::abs(p);
+      }
+      ASSERT_LE(std::abs(double(s[q * nl + l]) - ip), gamma * aip + 1e-30) << q << " " << l;
+    }
+  }
+  for (auto [q0, b] : std::vector<std::pair<int64_t, int64_t>>{{0, 1},
+                                                               {63, 1},
+                                                               {64, 1},
+                                                               {149, 1},
+                                                               {50, 37},
+                                                               {1, 128},
+                                                               {3, 2},
+                                                               {7, 3},
+                                                               {20, 5},
+                                                               {33, 8},
+                                                               {90, 13},
+                                                               {134, 16},
+                                                               {120, 17}}) {
+    rmm::device_uvector<float> part(b * nl, stream);
+    compute_centroid_scores(
+      res,
+      raft::make_device_matrix_view<const float, int64_t>(dq.data() + q0 * dim, b, dim),
+      centers,
+      part.data());
+    auto h = to_host(res, part.data(), b * nl);
+    ASSERT_EQ(std::memcmp(h.data(), s.data() + q0 * nl, b * nl * sizeof(float)), 0)
+      << "batch [" << q0 << ", " << q0 + b << ")";
+  }
+}
+
+/**
+ * Small batches (at most kSkinnyMaxQueries queries) take the fused one-thread-per-list kernel for
+ * the scores, |q|^2, the center norms and the probe decisions; every query must get the same
+ * scores, |q|^2 and probe bits as in a large batch (the tiled kernels), and the norms computed by
+ * the planner must be those of compute_row_norms, bit for bit.
+ */
+TEST(RangeDetail, SmallBatchProbeMatchesLargeBatch)
+{
+  raft::resources res;
+  auto stream       = raft::resource::get_cuda_stream(res);
+  const int64_t nq  = 40;
+  const int64_t nl  = 1100;
+  const int64_t dim = 100;
+  auto hq           = random_floats(nq * dim, 31);
+  auto hc           = random_floats(nl * dim, 32, -1.5f, 1.5f);
+  std::mt19937_64 rng(33);
+  std::vector<uint32_t> sizes(nl);
+  for (auto& s : sizes) {
+    s = std::uniform_int_distribution<int>(0, 6)(rng) == 0
+          ? 0
+          : std::uniform_int_distribution<uint32_t>(1, 500)(rng);
+  }
+  const int64_t total_rows = std::accumulate(sizes.begin(), sizes.end(), int64_t{0});
+  auto dq                  = to_device(res, hq);
+  auto dc                  = to_device(res, hc);
+  auto ds                  = to_device(res, sizes);
+  rmm::device_uvector<float> dn(nl, stream);
+  auto centers = raft::make_device_matrix_view<const float, int64_t>(dc.data(), nl, dim);
+  compute_row_norms(res, centers, raft::make_device_vector_view<float, int64_t>(dn.data(), nl));
+  auto hn         = to_host(res, dn.data(), nl);
+  const int words = (nl + 31) / 32;
+  auto ws         = raft::resource::get_workspace_resource_ref(res);
+  for (auto metric : {DistanceType::InnerProduct,
+                      DistanceType::CosineExpanded,
+                      DistanceType::L2Expanded,
+                      DistanceType::L2SqrtExpanded}) {
+    std::vector<float> radii(nq), margins(nq);
+    for (int64_t q = 0; q < nq; q++) {
+      radii[q]   = metric == DistanceType::InnerProduct     ? 0.5f
+                   : metric == DistanceType::CosineExpanded ? 0.8f
+                   : metric == DistanceType::L2Expanded     ? 30.f
+                                                            : 5.5f;
+      margins[q] = std::uniform_real_distribution<float>(0.f, 1.5f)(rng);
+    }
+    auto dr = to_device(res, radii);
+    auto dm = to_device(res, margins);
+    probe_plan_params pp;
+    pp.rows_per_unit    = 128;
+    pp.queries_per_unit = 8;
+    auto plan_of        = [&](int64_t q0, int64_t b, bool norms) {
+      auto plan = std::make_unique<probe_plan>(res, b, nl, total_rows, pp, ws);
+      make_probe_plan(
+        res,
+        metric,
+        raft::make_device_matrix_view<const float, int64_t>(dq.data() + q0 * dim, b, dim),
+        centers,
+        raft::make_device_vector_view<const float, int64_t>(dn.data(), norms ? nl : 0),
+        raft::make_device_vector_view<const uint32_t, int64_t>(ds.data(), nl),
+        raft::make_device_vector_view<const float, int64_t>(dr.data() + q0, b),
+        std::make_optional(raft::make_device_vector_view<const float, int64_t>(dm.data() + q0, b)),
+        *plan);
+      return plan;
+    };
+    auto big         = plan_of(0, nq, true);
+    auto big_scores  = to_host(res, big->centroid_scores.data(), nq * nl);
+    auto big_mask    = to_host(res, big->probe_mask.data(), nq * words);
+    auto big_sqnorms = to_host(res, big->query_sqnorms.data(), nq);
+    for (auto [q0, b] : std::vector<std::pair<int64_t, int64_t>>{
+           {0, 1}, {5, 2}, {9, 3}, {12, 4}, {17, 7}, {24, 8}, {1, 13}, {24, 16}}) {
+      for (bool norms : {true, false}) {
+        auto small  = plan_of(q0, b, norms);
+        auto scores = to_host(res, small->centroid_scores.data(), b * nl);
+        auto mask   = to_host(res, small->probe_mask.data(), b * words);
+        auto counts = to_host(res, small->list_query_counts.data(), nl);
+        ASSERT_EQ(std::memcmp(scores.data(), big_scores.data() + q0 * nl, b * nl * sizeof(float)),
+                  0)
+          << int(metric) << " [" << q0 << ", +" << b << ")";
+        ASSERT_EQ(std::memcmp(mask.data(), big_mask.data() + q0 * words, b * words * 4), 0)
+          << int(metric) << " [" << q0 << ", +" << b << ") norms " << norms;
+        if (metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded) {
+          auto sq = to_host(res, small->query_sqnorms.data(), b);
+          ASSERT_EQ(std::memcmp(sq.data(), big_sqnorms.data() + q0, b * sizeof(float)), 0);
+        }
+        if (!norms) {
+          auto pn = to_host(res, small->center_norms.data(), nl);
+          ASSERT_EQ(std::memcmp(pn.data(), hn.data(), nl * sizeof(float)), 0);
+        }
+        for (int64_t l = 0; l < nl; l++) {
+          int32_t c = 0;
+          for (int64_t q = 0; q < b; q++) {
+            c += (mask[q * words + l / 32] >> (l % 32)) & 1u;
+          }
+          ASSERT_EQ(counts[l], c) << l;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The owning driver with a small staging budget: the re-runs are split into calls that fit in it,
+ * and a query with more pairs than one call can stage is an error.
+ */
+TEST(RangeDetail, OwningDriverChunks)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 2 * 1024 * 1024);
+  const int64_t budget = int64_t(staging_capacity(res, std::numeric_limits<int64_t>::max()));
+  ASSERT_GT(budget, 1000);
+  const int64_t n_queries = 200;
+  auto answer             = random_answer(n_queries, 9, int(3 * budget / n_queries));
+  int calls               = 0;
+  auto search             = [&](const int64_t* subset, int64_t m, const range_outputs& out) {
+    calls++;
+    std::vector<int64_t> ids;
+    if (subset != nullptr) {
+      ids = to_host(res, subset, m);
+    } else {
+      ids.resize(n_queries);
+      std::iota(ids.begin(), ids.end(), int64_t{0});
+    }
+    int64_t pairs = 0;
+    for (auto q : ids) {
+      pairs += answer[q].size();
+    }
+    if (subset != nullptr) { EXPECT_LE(pairs, budget) << "a re-run that does not fit"; }
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                                  {},
+                      staging_capacity(res, out.capacity),
+                      out.row_offsets_view(),
+                      out.indices_view(),
+                      std::make_optional(out.distances_view()),
+                      out.n_neighbors_view(),
+                      std::make_optional(out.status_view()),
+                      false,
+                      uint64_t(calls));
+    write_totals(res, answer, ids, out.total_neighbors);
+  };
+  auto out =
+    raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries, 1 << 20);
+  range_search_owning(res, n_queries, 100, search, out);
+  EXPECT_GE(calls, 3);  // the first call, then at least two chunks
+  auto st  = out.structure_view();
+  auto ptr = to_host(res, st.get_indptr().data(), n_queries + 1);
+  auto ind = to_host(res, st.get_indices().data(), ptr[n_queries]);
+  for (int64_t q = 0; q < n_queries; q++) {
+    auto expected = answer[q];
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(ptr[q + 1] - ptr[q], int64_t(expected.size())) << q;
+    for (size_t k = 0; k < expected.size(); k++) {
+      ASSERT_EQ(ind[ptr[q] + k], expected[k].first);
+    }
+  }
+  // one query with more pairs than one call can stage
+  answer_t big(1);
+  for (int64_t i = 0; i < budget + 10; i++) {
+    big[0].emplace_back(i, 0.f);
+  }
+  answer       = big;
+  auto search1 = [&](const int64_t*, int64_t, const range_outputs& o) {
+    std::vector<int64_t> ids = {0};
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                      {},
+                      staging_capacity(res, o.capacity),
+                      o.row_offsets_view(),
+                      o.indices_view(),
+                      std::make_optional(o.distances_view()),
+                      o.n_neighbors_view(),
+                      std::make_optional(o.status_view()),
+                      false,
+                      1);
+    write_totals(res, answer, ids, o.total_neighbors);
+  };
+  auto out1 = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, 1, 1 << 30);
+  EXPECT_THROW(range_search_owning(res, 1, 10, search1, out1), raft::logic_error);
+}
+
+/**
+ * The owning form's statuses (query_status): `complete` or `truncated` per query, from the call
+ * that completed it. Under lower-bound counts, a query that stopped with exactly max_k pairs has a
+ * count of max_k, as a complete row of max_k pairs does: the status tells them apart.
+ */
+TEST(RangeDetail, OwningDriverQueryStatus)
+{
+  raft::resources res;
+  raft::resource::set_workspace_to_pool_resource(res, 256 * 1024 * 1024);
+  auto stream             = raft::resource::get_cuda_stream(res);
+  const int64_t n_queries = 40;
+  constexpr uint64_t k    = 7;
+  auto answer             = random_answer(n_queries, 31, 30);
+  // queries 3 and 4: exactly k pairs each; 4 stopped deciding its candidates (a lower bound)
+  answer[3].resize(std::min<size_t>(answer[3].size(), k));
+  while (answer[3].size() < k) {
+    answer[3].emplace_back(int64_t(3) * 1000 + 990 + int64_t(answer[3].size()), 0.5f);
+  }
+  answer[4] = answer[3];
+  for (auto& [id, d] : answer[4]) {
+    id += 1000;
+  }
+  auto search = [&](const int64_t* subset, int64_t m, const range_outputs& out) {
+    std::vector<int64_t> ids;
+    if (subset != nullptr) {
+      ids = to_host(res, subset, m);
+    } else {
+      ids.resize(n_queries);
+      std::iota(ids.begin(), ids.end(), int64_t{0});
+    }
+    cap_case cap;
+    cap.max_k              = k;
+    cap.lower_bound_totals = true;
+    cap.stopped            = {4};
+    cap.totals             = out.total_neighbors;
+    fill_and_finalize(res,
+                      answer,
+                      ids,
+                      {},
+                      uint64_t(out.capacity) + 10,
+                      out.row_offsets_view(),
+                      out.indices_view(),
+                      std::make_optional(out.distances_view()),
+                      out.n_neighbors_view(),
+                      std::make_optional(out.status_view()),
+                      false,
+                      1,
+                      out.band_need,
+                      cap);
+  };
+  auto out =
+    raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries, 1 << 20);
+  rmm::device_uvector<int64_t> totals(n_queries, stream);
+  rmm::device_uvector<range_status> status(n_queries, stream);
+  range_search_owning(res, n_queries, 100, search, out, int64_t(k), totals.data(), status.data());
+  auto ht = to_host(res, totals.data(), n_queries);
+  auto hs = to_host(res, status.data(), n_queries);
+  EXPECT_EQ(ht[3], int64_t(k));
+  EXPECT_EQ(ht[4], int64_t(k));
+  EXPECT_EQ(hs[3], range_status::complete);
+  EXPECT_EQ(hs[4], range_status::truncated);
+  for (int64_t q = 0; q < n_queries; q++) {
+    if (q == 3 || q == 4) { continue; }
+    const auto total = static_cast<int64_t>(answer[q].size());
+    EXPECT_EQ(hs[q], total > int64_t(k) ? range_status::truncated : range_status::complete) << q;
+  }
+}
+
+}  // namespace cuvs::neighbors::detail::range

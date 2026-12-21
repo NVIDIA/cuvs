@@ -192,6 +192,18 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_FLAT_RANGE_TEST
+  PATH neighbors/ann_ivf_flat_range/test_range_detail.cu
+       neighbors/ann_ivf_flat_range/test_float.cu
+       neighbors/ann_ivf_flat_range/test_half.cu
+       neighbors/ann_ivf_flat_range/test_int8.cu
+       neighbors/ann_ivf_flat_range/test_uint8.cu
+       neighbors/ann_ivf_flat_range/test_special.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
   PATH neighbors/ann_ivf_binary.cu
   GPUS 1

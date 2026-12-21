@@ -420,6 +420,8 @@ navigation:
             path: "./pages/cpp_api/cpp-api-neighbors-ivf-sq.md"
           - page: "Neighbors NN Descent"
             path: "./pages/cpp_api/cpp-api-neighbors-nn-descent.md"
+          - page: "Neighbors Range Search"
+            path: "./pages/cpp_api/cpp-api-neighbors-range-search.md"
           - page: "Neighbors Refine"
             path: "./pages/cpp_api/cpp-api-neighbors-refine.md"
           - page: "Neighbors Scann"

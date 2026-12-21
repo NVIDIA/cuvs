@@ -48,6 +48,7 @@ These pages are generated from the documented public headers in the cuVS source 
 - [IVF Rabitq](/api-reference/cpp-api-neighbors-ivf-rabitq)
 - [IVF SQ](/api-reference/cpp-api-neighbors-ivf-sq)
 - [NN Descent](/api-reference/cpp-api-neighbors-nn-descent)
+- [Range Search](/api-reference/cpp-api-neighbors-range-search)
 - [Refine](/api-reference/cpp-api-neighbors-refine)
 - [Scann](/api-reference/cpp-api-neighbors-scann)
 - [Tiered Index](/api-reference/cpp-api-neighbors-tiered-index)
