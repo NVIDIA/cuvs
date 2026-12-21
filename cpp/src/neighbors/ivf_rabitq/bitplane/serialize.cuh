@@ -36,11 +36,12 @@ namespace cuvs::neighbors::ivf_rabitq::detail::bitplane {
 
 /*
  * Layout: a 4-byte numpy dtype prefix of the row type (as IVF-Flat), a format tag, the version,
- * the scalars (the shape and level schedule with the level-0 factor type and the record layout,
- * the number of levels in device memory, the rotation
- * error, the placement of the id map (uint8, 0: device memory) and the row fingerprint (a uint32
- * count of at most kFingerprintRows, then the uint64 hashes)), the encoder, the rotation (Haar
- * matrix, or the fht_kac sign bits), then the arrays as numpy blobs: the lists, level 0's codes
+ * the scalars (the metric, the shape and level schedule with the level-0 factor type, the record
+ * layout and the rotation kind, the number of levels in device memory, the rotation error, the
+ * placement of the id map (uint8, 0: device memory) and the row fingerprint (a uint32 count of at
+ * most kFingerprintRows + 2 samples, then each sample's int64 id, int64 position and uint64 hash)),
+ * the encoder, the rotation (Haar matrix, or the fht_kac sign bits), then the arrays as numpy
+ * blobs: the centroids and lists (see kSerializedArraysBeforeIdMap), the id map, level 0's codes
  * and its fp32 factors, the records of every later level (one uint8 blob per level, byte for byte
  * the level's array: whole 4 KiB blocks of records), and the fp16 level-0 factors with their
  * scales. The attached rows are not part of the index and are never written.
@@ -81,8 +82,10 @@ void serialize(raft::resources const& res, Output& os, const bitplane_index<T, i
   // the id map's placement and the dataset fingerprint (not the rows, nor any path)
   raft::serialize_scalar(res, os, static_cast<uint8_t>(index.id_map_placement()));
   raft::serialize_scalar(res, os, static_cast<uint32_t>(index.row_fingerprint().size()));
-  for (const uint64_t h : index.row_fingerprint()) {
-    raft::serialize_scalar(res, os, h);
+  for (const row_sample& r : index.row_fingerprint()) {
+    raft::serialize_scalar(res, os, r.id);
+    raft::serialize_scalar(res, os, r.position);
+    raft::serialize_scalar(res, os, r.hash);
   }
 
   const auto& e = index.encoder();
@@ -187,14 +190,17 @@ auto deserialize_impl(raft::resources const& res,
                "ivf_rabitq::deserialize: invalid metric value %d",
                static_cast<int>(metric));
   check_metric(metric);
-  auto id_map         = static_cast<memory_placement>(raft::deserialize_scalar<uint8_t>(res, is));
-  const auto n_hashes = raft::deserialize_scalar<uint32_t>(res, is);
+  auto id_map          = static_cast<memory_placement>(raft::deserialize_scalar<uint8_t>(res, is));
+  const auto n_samples = raft::deserialize_scalar<uint32_t>(res, is);
   RAFT_EXPECTS(id_map == memory_placement::device || id_map == memory_placement::host,
                "ivf_rabitq::deserialize: invalid id map placement");
-  RAFT_EXPECTS(n_hashes <= kFingerprintRows, "ivf_rabitq::deserialize: invalid row fingerprint");
-  std::vector<uint64_t> fingerprint(n_hashes);
-  for (auto& h : fingerprint) {
-    h = raft::deserialize_scalar<uint64_t>(res, is);
+  RAFT_EXPECTS(n_samples <= kFingerprintRows + 2,
+               "ivf_rabitq::deserialize: invalid row fingerprint");
+  std::vector<row_sample> fingerprint(n_samples);
+  for (auto& r : fingerprint) {
+    r.id       = raft::deserialize_scalar<int64_t>(res, is);
+    r.position = raft::deserialize_scalar<int64_t>(res, is);
+    r.hash     = raft::deserialize_scalar<uint64_t>(res, is);
   }
   RAFT_EXPECTS(n_rows > 0 && n_rows < (int64_t{1} << 31) && dim > 0 && n_lists > 0 &&
                  n_lists <= cuvs::util::kMaxIvfNLists &&
@@ -204,6 +210,10 @@ auto deserialize_impl(raft::resources const& res,
                  device_levels >= 1 && device_levels <= n_levels && std::isfinite(rot_err) &&
                  rot_err >= 0,
                "ivf_rabitq::deserialize: invalid index header");
+  for (const auto& r : fingerprint) {
+    RAFT_EXPECTS(r.id >= 0 && r.id < n_rows && r.position >= 0 && r.position < n_rows,
+                 "ivf_rabitq::deserialize: invalid row fingerprint");
+  }
   (void)resolve_level_bits(bits, level_bits);
 
   preprocessing::quantize::rabitq::encoder e;

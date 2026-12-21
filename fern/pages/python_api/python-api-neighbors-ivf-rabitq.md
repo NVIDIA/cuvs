@@ -42,6 +42,7 @@ while it is searched.
 | `id_map` | property |
 | `refine_records` | property |
 | `has_rows` | property |
+| `rows_order` | property |
 
 ### trained
 
@@ -129,6 +130,14 @@ def has_rows(self)
 
 Whether rows are attached (in memory or as a file).
 
+### rows_order
+
+```python
+def rows_order(self)
+```
+
+The order of the attached rows, "dataset" or "index".
+
 ## BitplaneIndexParams
 
 ```python
@@ -168,11 +177,12 @@ Every parameter left as None keeps the library default.
 | `device_levels` | `int, default = 0` | The number of leading code levels kept in device memory (0: all); the others go to pinned host memory. Level 0 is always in device memory. |
 | `id_map` | `str, default = "device"` | Placement of the position to dataset index map (8 bytes per row), "device" or "host". |
 | `batch_size` | `int, default = 65536` | The number of rows encoded per batch of the build. |
+| `row_file_path` | `str or os.PathLike, default = None` | When set, the build also writes the dataset to this file in the index's order (see RowFile): a cuvs-bench binary file (``.fbin`` for float32 rows, ``.f16bin`` for float16 rows) with a header of two uint32 values (rows, dim), whose row ``p`` is the dataset row at position ``p``. Attach it with ``RowFile(path, offset=8, order="index")``. The file is written as ``path + ".tmp"``, synced and renamed, so it is either complete or untouched. Do not name the dataset's own file: the write would replace it. A host build refuses a path (or its ``.tmp`` name) that is the file its dataset is mapped from (the same device and inode); a device build cannot tell where its dataset came from. |
 
 **Constructor**
 
 ```python
-def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=None, level0_factors=None, refine_records=None, kmeans_n_iters=None, kmeans_type=None, max_train_points_per_cluster=None, rotation=None, fast_quantize=None, seed=None, device_levels=None, id_map=None, batch_size=None)
+def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=None, level0_factors=None, refine_records=None, kmeans_n_iters=None, kmeans_type=None, max_train_points_per_cluster=None, rotation=None, fast_quantize=None, seed=None, device_levels=None, id_map=None, batch_size=None, row_file_path=None)
 ```
 
 **Members**
@@ -195,6 +205,7 @@ def __init__(self, *, n_lists=None, metric=None, bits_per_dim=None, level_bits=N
 | `device_levels` | property |
 | `id_map` | property |
 | `batch_size` | property |
+| `row_file_path` | property |
 
 ### get_handle
 
@@ -292,6 +303,12 @@ def id_map(self)
 
 ```python
 def batch_size(self)
+```
+
+### row_file_path
+
+```python
+def row_file_path(self)
 ```
 
 ## RangeSearchParams
@@ -423,15 +440,16 @@ class RowFile
 A file holding the rows of a bit-plane index, for update_rows.
 
 The file holds the dataset rows the index was built from, raw,
-row-major, in build order, with the index's dtype: ``size * dim``
-contiguous elements from byte ``offset`` on. The file may hold other data
-before and after them, so an index built from a range of rows of a larger
-file reads them in place (rows ``[r0, r0 + n)`` of a ``.fbin`` or
-``.f16bin`` file with a header of two uint32 values start at
-``offset = 8 + r0 * dim * itemsize``). When attached, the file must hold
-at least ``offset + size * dim * itemsize`` bytes, and sampled rows must
-match the hashes the build recorded, which catches a wrong offset,
-dtype or row order.
+row-major, in build order or in the index's order (``order``), with the
+index's dtype: ``size * dim`` contiguous elements from byte ``offset``
+on. The file may hold other data before and after them, so an index
+built from a range of rows of a larger file reads them in place (rows
+``[r0, r0 + n)`` of a ``.fbin`` or ``.f16bin`` file with a header of two
+uint32 values start at ``offset = 8 + r0 * dim * itemsize``). When
+attached, the file must hold at least ``offset + size * dim * itemsize``
+bytes, and the rows the build sampled must match their hashes at their
+records (16 rows and two order witnesses), which catches most wrong
+offsets, dtypes and row permutations, and every file in the wrong order.
 
 **Parameters**
 
@@ -439,13 +457,14 @@ dtype or row order.
 | --- | --- | --- |
 | `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
 | `offset` | `int, default = 0` | Byte offset of the first row (a multiple of the element size). |
-| `io_mode` | `str, default = "buffered"` | How a search gets the rows: "buffered" reads the rows it needs through the page cache, "direct" bypasses the page cache (O_DIRECT, where the file system supports it), and "pinned" reads the whole range into pinned host memory the index owns when the file is attached (and then reads nothing from the file). The modes trade RAM for latency and its predictability: "pinned" holds the whole data in pinned RAM, and a search takes as long cold as warm; "buffered" holds what the page cache keeps (reclaimable, shared with every other process), so rows that repeated or overlapping queries need again come from RAM, a warm cache is much faster than a cold one, and every row read costs one more copy; "direct" holds nothing, and every row comes from the drive, cold or warm. A measurement of "buffered" is cold or warm and should say which (drop the page cache before a cold run); "direct" is the drive's worst case. Every mode gives the same answers. |
+| `io_mode` | `str, default = "buffered"` | How a search gets the rows: "buffered" reads the rows it needs through the page cache, "direct" bypasses the page cache (O_DIRECT, where the file system supports it), and "pinned" reads the whole range into pinned host memory the index owns when the file is attached (and then reads nothing from the file). Every mode gives the same answers; they trade RAM for latency and its predictability. "pinned" holds every row in pinned RAM, so a search takes as long cold as warm. "buffered" holds what the page cache keeps (reclaimable, shared with other processes): rows that later queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy. "direct" holds nothing: every row comes from the drive, cold or warm. With "buffered", every reader thread reads through a descriptor of its own on the same file (opened together on the reader's first buffered read, through ``/proc/self/fd``, or by path with an inode check where ``/proc`` is not mounted, with ``O_NOATIME`` where permitted), so that the threads do not contend on one open file: the file is open up to ``io_threads`` more times while it is attached (fewer near the process's limit of open descriptors or where a reopen fails, the other threads then sharing the reader's descriptor; none with one thread). |
+| `order` | `str, default = "dataset"` | The order of the rows in the file: "dataset" (row ``i`` is the dataset's row ``i``) or "index" (row ``p`` is the row at the index's position ``p``, as build_bitplane with ``row_file_path`` and reorder_rows write it). Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous and a search reads fewer pages (on Deep-100M with 192-byte rows, 2-bit levels and batches of 128 queries, about 2x fewer); row_positions finds the rows of dataset ids in such a file. |
 | `io_threads` | `int, default = 0` | The most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the rows of one search call (with "pinned": the rows of the attach); 0 picks four times the hardware threads, between 16 and 64. |
 
 **Constructor**
 
 ```python
-def __init__(self, path, offset=0, io_mode="buffered", io_threads=0)
+def __init__(self, path, offset=0, io_mode="buffered", order="dataset", io_threads=0)
 ```
 
 ## build_bitplane
@@ -729,6 +748,110 @@ True
 ...     queries, 6.0)
 ```
 
+## reorder_rows
+
+`@auto_sync_resources`
+
+```python
+def reorder_rows(BitplaneIndex index not None, rows, out_path, buffer_bytes=0, resources=None)
+```
+
+Write the rows of a dataset-order row file in the index's order.
+
+The rows of ``rows`` (a RowFile in "dataset" order, checked
+against the build's fingerprint) go to ``out_path`` as a cuvs-bench
+binary file: a header of two uint32 values (rows, dim), then the rows of
+positions 0, 1, ... (what build_bitplane writes with
+``row_file_path``). Attach it with
+``RowFile(out_path, offset=8, order="index")``. ``out_path`` is written
+as ``out_path + ".tmp"``, synced and renamed, so it is either complete
+or untouched. An ``out_path`` that would replace or truncate the input
+(``out_path`` or ``out_path + ".tmp"`` is the input file: the same
+device and inode, also through a link) is refused before anything is
+written.
+
+The output is assembled in a host buffer, one range of positions at a
+time, and the input is read in order once per range, 64 MiB at a time
+(through the page cache with ``io_mode="buffered"``, with O_DIRECT
+otherwise). On top of the buffer: the 64 MiB input block and a host
+copy of the id map's inverse (8 bytes per row).
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` | The index built from the rows. |
+| `rows` | `RowFile` | The dataset-order row file. |
+| `out_path` | `str, bytes or os.PathLike` | The file to write. |
+| `buffer_bytes` | `int, default = 0` | Bytes of the output buffer (at least one row, at most all of them; each halving doubles the passes over the input); 0: a quarter of the host memory available at the call, at least 256 MiB and at most a quarter of the host's memory. |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Examples**
+
+```python
+>>> import os, tempfile
+>>> import numpy as np
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = np.random.random_sample((10000, 64)).astype(np.float32)
+>>> index = ivf_rabitq.build_bitplane(
+...     ivf_rabitq.BitplaneIndexParams(n_lists=64), dataset)
+>>> with tempfile.TemporaryDirectory() as tmp:
+...     path = os.path.join(tmp, "rows.bin")
+...     dataset.tofile(path)
+...     ordered = os.path.join(tmp, "rows.index.fbin")
+...     ivf_rabitq.reorder_rows(
+...         index, ivf_rabitq.RowFile(path), ordered)
+...     ivf_rabitq.update_rows(index, ivf_rabitq.RowFile(
+...         ordered, offset=8, io_mode="pinned", order="index"))
+>>> index.rows_order
+'index'
+```
+
+## row_positions
+
+`@auto_sync_resources`
+`@auto_convert_output`
+
+```python
+def row_positions(BitplaneIndex index not None, ids, positions=None, resources=None)
+```
+
+The index positions of dataset ids: where their rows are in a row file
+in the index's order.
+
+``positions[i]`` is the position whose dataset row is ``ids[i]``, or -1
+if ``ids[i]`` is not in the index. One pass over the id map (after a
+sort of ``ids``).
+
+**Parameters**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
+| `ids` | `CUDA array interface compliant int64 vector, shape (n,)` | Dataset ids. |
+| `positions` | `Optional CUDA array interface compliant int64 vector, shape (n,): the output, allocated when not given.` |  |
+| `resources` | `cuvs.common.Resources, optional` |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `positions` | `int64 device vector, shape (n,)` |  |
+
+**Examples**
+
+```python
+>>> import cupy as cp
+>>> from cuvs.neighbors import ivf_rabitq
+>>> dataset = cp.random.random_sample((10000, 64), dtype=cp.float32)
+>>> index = ivf_rabitq.build_bitplane(
+...     ivf_rabitq.BitplaneIndexParams(n_lists=64), dataset)
+>>> ids = cp.asarray([0, 1, 10000], dtype=cp.int64)
+>>> positions = cp.asarray(ivf_rabitq.row_positions(index, ids))
+>>> int(positions[2])
+-1
+```
+
 ## save_bitplane
 
 `@auto_sync_resources`
@@ -767,16 +890,20 @@ False
 `@auto_sync_resources`
 
 ```python
-def update_rows(BitplaneIndex index not None, rows, resources=None)
+def update_rows(BitplaneIndex index not None, rows, order=None, resources=None)
 ```
 
 Attach the rows the exact level of a range search reads.
 
-The rows are the dataset the index was built from, in the same order
-and with the index's dtype: a device array, a host array the device can
-access (pinned memory, e.g. from ``cupyx.empty_pinned``), or a
-RowFile. Arrays are referenced by the index (not copied)
-while attached; they replace any rows attached before.
+The rows are the dataset the index was built from, in dataset order or
+in the index's order, with the index's dtype: a device array, a host
+array the device can access (pinned memory, e.g. from
+``cupyx.empty_pinned``), or a RowFile. Arrays are referenced
+by the index (not copied) while attached; they replace any rows attached
+before. They are checked as a row file's are: the rows the build sampled
+must match their hashes at their records in ``order``, so an array in
+the other order is rejected (this copies at most 18 rows to the host and
+synchronizes; a search does no checks).
 
 **Parameters**
 
@@ -784,6 +911,7 @@ while attached; they replace any rows attached before.
 | --- | --- | --- |
 | `index` | `cuvs.neighbors.ivf_rabitq.BitplaneIndex` |  |
 | `rows` | `CUDA array interface compliant matrix, pinned host array, or` | RowFile |
+| `order` | `Optional str` | The order of an array's rows: "dataset" (the default) or "index" (see RowFile); a RowFile has its own. |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Examples**

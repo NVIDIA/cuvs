@@ -46,6 +46,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_rabitq {
@@ -1889,6 +1890,259 @@ TEST(IvfRabitqRangeRecords, LayoutsAndPlacementsAgree)
       }
     }
   }
+}
+
+/**
+ * The exact level's fp32 sums, the reference its decisions and returned distances are defined on:
+ * lane l of a warp sums dimensions l, l + 32, ... of a pair in order (fmaf), then the 32 lane sums
+ * are added by butterfly (xor 16, 8, 4, 2, 1): `s` (<q, x> or |x - q|^2) and, for the inner
+ * product, `sa` (sum |q x|). This pins the arithmetic whatever the kernel's schedule: how many
+ * pairs a warp takes at once, and in which order it loads them.
+ */
+struct lane_sums {
+  float s  = 0.f;
+  float sa = 0.f;
+};
+
+template <typename T>
+auto lane_order_sums(const T* x, const float* q, uint32_t dim, DistanceType metric) -> lane_sums
+{
+  float v[32] = {}, va[32] = {};
+  for (uint32_t l = 0; l < 32; l++) {
+    for (uint32_t i = l; i < dim; i += 32) {
+      float xi = 0.f;
+      if constexpr (std::is_same_v<T, half>) {
+        xi = __half2float(x[i]);
+      } else {
+        xi = x[i];
+      }
+      if (metric == DistanceType::L2Expanded) {
+        const float df = xi - q[i];
+        v[l]           = std::fmaf(df, df, v[l]);
+      } else {
+        v[l]  = std::fmaf(q[i], xi, v[l]);
+        va[l] = std::fmaf(std::fabs(q[i]), std::fabs(xi), va[l]);
+      }
+    }
+  }
+  for (uint32_t o = 16; o > 0; o >>= 1) {
+    float t[32], ta[32];
+    for (uint32_t l = 0; l < 32; l++) {
+      t[l]  = v[l] + v[l ^ o];
+      ta[l] = va[l] + va[l ^ o];
+    }
+    std::copy(t, t + 32, v);
+    std::copy(ta, ta + 32, va);
+  }
+  return {v[0], va[0]};
+}
+
+/**
+ * The exact level's fp32 decision on the lane-order sums, with the a-priori margin of the kernel
+ * (search.cuh: gamma_dim = fp32_gamma(dim) + 2^-23; exact_decide: + 2^-22, and 4 u more for L2):
+ * 1 in, -1 out, 0 inside the margin (decided in fp64).
+ */
+inline auto fp32_decision(const lane_sums& ls, float radius, uint32_t dim, DistanceType metric)
+  -> int
+{
+  const double g = detail::bitplane::fp32_gamma(dim) + 0x1p-23 + 0x1p-22;
+  const double r = static_cast<double>(radius);
+  if (metric == DistanceType::L2Expanded) {
+    const double mg = (g + 4.0 * 0x1p-24) * ls.s;
+    return ls.s + mg <= r ? 1 : (ls.s - mg > r ? -1 : 0);
+  }
+  const double mg = g * ls.sa;
+  return ls.s - mg >= r ? 1 : (ls.s + mg < r ? -1 : 0);
+}
+
+/**
+ * Exact-mode answers against the lane-order sums. Every returned pair is classified by the
+ * kernel's own margin: a pair decided in fp32 must have the lane-order fp32 sum as its distance,
+ * bit for bit; a pair inside the margin must have its fp64 distance; a pair the fp32 pass rejects
+ * must not be returned. The queries are searched whole and in subsets of 1 to 13, so that the
+ * exact level's pairs per warp step, and the pairs of a warp's last step, vary between launches.
+ * `file_rows`: the rows are read from a file (the gathered path of the exact level).
+ */
+template <typename T>
+void expect_lane_order_distances(DistanceType metric,
+                                 uint32_t dim,
+                                 const std::vector<uint32_t>& lb,
+                                 bool file_rows = false)
+{
+  SCOPED_TRACE(::testing::Message()
+               << "metric " << int(metric) << " dim " << dim << " levels " << lb.size() << " half "
+               << (std::is_same_v<T, half>) << " file rows " << file_rows);
+  raft::resources res;
+  const int64_t n = 8000, nq = 160;
+  auto data = test::clustered_data(n, dim, 10, 77 + dim);
+  std::vector<T> rows(data.size());
+  for (size_t i = 0; i < data.size(); i++) {
+    rows[i] = static_cast<T>(data[i]);
+    if constexpr (std::is_same_v<T, half>) {
+      data[i] = __half2float(rows[i]);  // the reference reads the stored rows
+    }
+  }
+  std::vector<float> queries(data.begin(), data.begin() + nq * dim);
+  for (auto& v : queries) {
+    v += 0.02f;
+  }
+  auto d_rows     = test::to_device(res, rows, n, dim);
+  auto d_data     = test::to_device(res, data, n, dim);
+  auto d_queries  = test::to_device(res, queries, nq, dim);
+  const auto dist = rt::brute_force_distances<float>(
+    res, d_data.data_handle(), n, d_queries.data_handle(), nq, dim, metric, nullptr);
+  const auto radii = rt::kth_radii(dist, n, nq, metric, 400);
+  auto d_radii     = test::to_device(res, radii);
+  bitplane_index_params ip;
+  ip.metric       = metric;
+  ip.n_lists      = 16;
+  ip.bits_per_dim = 0;
+  for (auto b : lb) {
+    ip.bits_per_dim += b;
+  }
+  ip.level_bits = lb;
+  auto index    = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+  test::temp_file file{"ivf_rabitq_exact_rows"};
+  if (file_rows) {
+    test::write_bin_file(file.path, rows.data(), n, dim, sizeof(T), 8);
+    index.update_rows(res, row_file{file.path, 8});
+  }
+  range_search_params sp;
+  sp.exact     = true;
+  int64_t fp32 = 0, fp64 = 0;
+  auto check = [&](int64_t q0, int64_t k) {
+    const auto qv = raft::make_device_matrix_view<const float, int64_t>(
+      d_queries.data_handle() + q0 * dim, k, dim);
+    const auto rv =
+      raft::make_device_vector_view<const float, int64_t>(d_radii.data_handle() + q0, k);
+    const auto got = owning_search(res, sp, index, qv, rv);
+    for (int64_t qi = 0; qi < k; qi++) {
+      const int64_t q = q0 + qi;
+      for (int64_t i = got.offsets[qi]; i < got.offsets[qi + 1]; i++) {
+        const int64_t id = got.indices[i];
+        const auto ls =
+          lane_order_sums(rows.data() + id * dim, queries.data() + q * dim, dim, metric);
+        const int dcs = fp32_decision(ls, radii[q], dim, metric);
+        ASSERT_NE(dcs, -1) << "query " << q << " row " << id << ": rejected by the fp32 pass";
+        if (dcs == 1) {
+          ASSERT_EQ(got.distances[i], ls.s) << "query " << q << " row " << id;
+          fp32++;
+        } else {
+          const double t = dist[q * n + id];
+          ASSERT_LE(std::abs(got.distances[i] - t), 1e-6 * std::max(1.0, std::abs(t)))
+            << "query " << q << " row " << id << " (inside the fp32 margin: an fp64 distance)";
+          fp64++;
+        }
+      }
+    }
+  };
+  check(0, nq);
+  for (int64_t k : {1, 2, 3, 5, 7, 9, 13}) {
+    for (int64_t q0 = 0; q0 + k <= nq; q0 += 37) {
+      check(q0, k);
+    }
+  }
+  EXPECT_GT(fp32, 10 * nq);
+  EXPECT_GT(fp64, 0) << "no returned pair was inside the fp32 margin: the fp64 path was not run";
+}
+
+/**
+ * Cosine: the exact level normalizes the query in fp32 on the device, so the host checks the
+ * answers against fp64 (distances within 1e-5, nothing outside the radius by more than that), over
+ * the same whole and subset searches, with device and file rows.
+ */
+template <typename T>
+void expect_cosine_exact(uint32_t dim, bool file_rows)
+{
+  SCOPED_TRACE(::testing::Message() << "cosine dim " << dim << " file rows " << file_rows);
+  raft::resources res;
+  const int64_t n = 6000, nq = 96;
+  auto data = test::clustered_data(n, dim, 10, 91 + dim);
+  std::vector<T> rows(data.size());
+  for (size_t i = 0; i < data.size(); i++) {
+    rows[i] = static_cast<T>(data[i]);
+    if constexpr (std::is_same_v<T, half>) { data[i] = __half2float(rows[i]); }
+  }
+  std::vector<float> queries(data.begin(), data.begin() + nq * dim);
+  for (auto& v : queries) {
+    v += 0.02f;
+  }
+  auto d_rows      = test::to_device(res, rows, n, dim);
+  auto d_data      = test::to_device(res, data, n, dim);
+  auto d_queries   = test::to_device(res, queries, nq, dim);
+  const auto dist  = rt::brute_force_distances<float>(res,
+                                                     d_data.data_handle(),
+                                                     n,
+                                                     d_queries.data_handle(),
+                                                     nq,
+                                                     dim,
+                                                     DistanceType::CosineExpanded,
+                                                     nullptr);
+  const auto radii = rt::kth_radii(dist, n, nq, DistanceType::CosineExpanded, 300);
+  auto d_radii     = test::to_device(res, radii);
+  bitplane_index_params ip;
+  ip.metric       = DistanceType::CosineExpanded;
+  ip.n_lists      = 16;
+  ip.bits_per_dim = 2;
+  auto index      = build(res, ip, raft::make_const_mdspan(d_rows.view()));
+  test::temp_file file{"ivf_rabitq_exact_cos_rows"};
+  if (file_rows) {
+    test::write_bin_file(file.path, rows.data(), n, dim, sizeof(T), 8);
+    index.update_rows(res, row_file{file.path, 8});
+  }
+  range_search_params sp;
+  sp.exact      = true;
+  int64_t pairs = 0;
+  auto check    = [&](int64_t q0, int64_t k) {
+    const auto qv = raft::make_device_matrix_view<const float, int64_t>(
+      d_queries.data_handle() + q0 * dim, k, dim);
+    const auto rv =
+      raft::make_device_vector_view<const float, int64_t>(d_radii.data_handle() + q0, k);
+    const auto got = owning_search(res, sp, index, qv, rv);
+    for (int64_t qi = 0; qi < k; qi++) {
+      const int64_t q = q0 + qi;
+      for (int64_t i = got.offsets[qi]; i < got.offsets[qi + 1]; i++) {
+        const double t = dist[q * n + got.indices[i]];
+        ASSERT_LE(std::abs(got.distances[i] - t), 1e-5) << "query " << q;
+        ASSERT_LE(t, radii[q] + 1e-5) << "query " << q << ": outside the radius";
+        pairs++;
+      }
+    }
+  };
+  check(0, nq);
+  for (int64_t k : {1, 3, 7, 13}) {
+    for (int64_t q0 = 0; q0 + k <= nq; q0 += 29) {
+      check(q0, k);
+    }
+  }
+  EXPECT_GT(pairs, 10 * nq);
+}
+
+/**
+ * Exact-mode distances are the lane-order fp32 sums, bit for bit (fp64 inside the margin), for L2
+ * and the inner product, float and half rows, D up to 1,536, and rows in device memory or a file.
+ */
+TEST(IvfRabitqRangeExact, DistancesAreLaneOrderSums)
+{
+  for (auto metric : {DistanceType::L2Expanded, DistanceType::InnerProduct}) {
+    expect_lane_order_distances<float>(metric, 96, {2});
+    expect_lane_order_distances<half>(metric, 96, {2});
+    expect_lane_order_distances<half>(metric, 200, {1, 2});
+    expect_lane_order_distances<float>(metric, 1536, {2});
+    expect_lane_order_distances<half>(metric, 96, {2}, true);  // rows from a file
+    expect_lane_order_distances<float>(metric, 200, {2}, true);
+  }
+}
+
+/**
+ * Exact-mode cosine distances are within 1e-5 of fp64, for float and half rows, in device memory
+ * and read from a file.
+ */
+TEST(IvfRabitqRangeExact, CosineAgainstFp64)
+{
+  expect_cosine_exact<float>(96, false);
+  expect_cosine_exact<half>(200, false);
+  expect_cosine_exact<half>(96, true);
 }
 
 /**

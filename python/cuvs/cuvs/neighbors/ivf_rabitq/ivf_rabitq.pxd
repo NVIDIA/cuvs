@@ -50,6 +50,10 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED
         CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT
 
+    ctypedef enum cuvsIvfRabitqBitplaneRowOrder:
+        CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET
+        CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX
+
     ctypedef struct cuvsIvfRabitqBitplaneIndexParams:
         cuvsDistanceType metric
         uint32_t n_lists
@@ -67,6 +71,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         uint32_t device_levels
         cuvsIvfRabitqBitplanePlacement id_map
         int64_t batch_size
+        const char* row_file_path
 
     ctypedef cuvsIvfRabitqBitplaneIndexParams* \
         cuvsIvfRabitqBitplaneIndexParams_t
@@ -150,7 +155,8 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
     cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(
         cuvsResources_t res,
         cuvsIvfRabitqBitplaneIndex_t index,
-        DLManagedTensor* rows)
+        DLManagedTensor* rows,
+        cuvsIvfRabitqBitplaneRowOrder order)
 
     cuvsError_t cuvsIvfRabitqBitplaneUpdateRowsFromFile(
         cuvsResources_t res,
@@ -158,7 +164,28 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
         const char* path,
         uint64_t offset,
         cuvsIvfRabitqBitplaneIoMode io_mode,
+        cuvsIvfRabitqBitplaneRowOrder order,
         uint32_t io_threads)
+
+    cuvsError_t cuvsIvfRabitqBitplaneIndexGetRowsOrder(
+        cuvsIvfRabitqBitplaneIndex_t index,
+        cuvsIvfRabitqBitplaneRowOrder* order)
+
+    cuvsError_t cuvsIvfRabitqBitplaneReorderRows(
+        cuvsResources_t res,
+        cuvsIvfRabitqBitplaneIndex_t index,
+        const char* path,
+        uint64_t offset,
+        cuvsIvfRabitqBitplaneIoMode io_mode,
+        uint32_t io_threads,
+        const char* out_path,
+        uint64_t buffer_bytes)
+
+    cuvsError_t cuvsIvfRabitqBitplaneRowPositions(
+        cuvsResources_t res,
+        cuvsIvfRabitqBitplaneIndex_t index,
+        DLManagedTensor* ids,
+        DLManagedTensor* positions)
 
     cuvsError_t cuvsIvfRabitqBitplaneRangeSearch(
         cuvsResources_t res,
@@ -254,6 +281,7 @@ cdef extern from "cuvs/neighbors/ivf_rabitq_bitplane.h" nogil:
 
 cdef class BitplaneIndexParams:
     cdef cuvsIvfRabitqBitplaneIndexParams* params
+    cdef bytes _row_file_path  # the bytes params.row_file_path points to
 
 cdef class RangeSearchParams:
     cdef cuvsIvfRabitqBitplaneRangeSearchParams* params

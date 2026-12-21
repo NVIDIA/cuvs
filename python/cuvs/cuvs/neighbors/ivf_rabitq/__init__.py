@@ -20,6 +20,8 @@ from .ivf_rabitq import (
     load_bitplane,
     memory_estimate,
     range_search,
+    reorder_rows,
+    row_positions,
     save_bitplane,
     update_rows,
 )
@@ -39,6 +41,8 @@ __all__ = [
     "load_bitplane",
     "memory_estimate",
     "range_search",
+    "reorder_rows",
+    "row_positions",
     "save_bitplane",
     "update_rows",
 ]

@@ -124,7 +124,7 @@ auto level_to_host(raft::resources const& res, const bitplane_index<T, int64_t>&
 /**
  * A copy of `a` with its refine levels' records in `layout` and `device_levels` levels in device
  * memory (the rest in pinned host memory), through the public accessors: the same codes, factors,
- * lists and rotation, and the same attached device rows.
+ * lists and rotation, and the same attached device rows (in the same order).
  */
 template <typename T>
 auto relayout(raft::resources const& res,
@@ -193,7 +193,7 @@ auto relayout(raft::resources const& res,
     }
     copy(b.level_data(k), to.data(), int64_t(to.size()));
   }
-  if (a.rows().has_value()) { b.update_rows(res, *a.rows()); }
+  if (a.rows().has_value()) { b.update_rows(res, *a.rows(), a.rows_order()); }
   raft::resource::sync_stream(res);
   return b;
 }

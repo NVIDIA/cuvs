@@ -27,12 +27,17 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 extern "C" cuvsError_t run_ivf_rabitq_bitplane_range(int64_t n_rows,
@@ -66,9 +71,11 @@ extern "C" cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
                                                          cuvsDistanceType metric,
                                                          uint32_t n_lists,
                                                          const char* index_file,
+                                                         const char* ordered_file,
                                                          const char* row_file,
                                                          uint64_t row_offset,
                                                          cuvsIvfRabitqBitplaneIoMode io_mode,
+                                                         cuvsIvfRabitqBitplaneRowOrder order,
                                                          float radius,
                                                          int64_t max_pairs,
                                                          bool* has_rows,
@@ -120,6 +127,8 @@ constexpr DLDataType kI8{kDLInt, 8, 1};
 constexpr DLDataType kU8{kDLUInt, 8, 1};
 constexpr DLDataType kU32{kDLUInt, 32, 1};
 constexpr cuvsFilter kNoFilter{0, NO_FILTER};
+constexpr auto kDatasetOrder = CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET;
+constexpr auto kIndexOrder   = CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX;
 
 auto last_error() -> std::string { return cuvsGetLastErrorText(); }
 
@@ -401,7 +410,10 @@ INSTANTIATE_TEST_SUITE_P(
                     RangeCInputs{L2Expanded, 3000, 25, 128, 16, 20, false},
                     RangeCInputs{InnerProduct, 3000, 25, 64, 16, 20, false}));
 
-/** Host build, serialization with a placement override, rows from a file, all from C. */
+/**
+ * Host build (also writing the rows in the index's order), serialization with a placement
+ * override, rows from a file in either order, all from C.
+ */
 TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
 {
   raft::resources res;
@@ -415,41 +427,49 @@ TEST(IvfRabitqBitplaneRangeC, HostBuildSerializeAndFileRows)
 
   bt::temp_file index_file("ivf_rabitq_bitplane_c_index");
   bt::temp_file row_file("ivf_rabitq_bitplane_c_rows");
+  bt::temp_file ordered_file("ivf_rabitq_bitplane_c_ordered_rows");
   bt::write_bin_file(row_file.path, data.rows.data(), n, dim, sizeof(float), 8);
 
   const int64_t max_pairs = n * nq;
   const auto ref =
     rt::make_reference(dist, n, nq, DistanceType::L2Expanded, {radius}, 0, nullptr, &bounds);
-  // every io mode: the same answer
+  // every io mode, the dataset-order file and the one the build writes in the index's order (the
+  // build of the run that attaches it): the same answer
   std::optional<rt::host_csr> first;
-  for (auto io_mode : {CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
-                       CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT,
-                       CUVS_IVF_RABITQ_BITPLANE_IO_PINNED}) {
-    SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode));
+  for (auto [io_mode, order] : {std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, kDatasetOrder},
+                                std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, kDatasetOrder},
+                                std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_PINNED, kDatasetOrder},
+                                std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, kIndexOrder},
+                                std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, kIndexOrder},
+                                std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_PINNED, kIndexOrder}}) {
+    SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode) << ", order " << int(order));
     std::vector<int64_t> offsets(nq + 1), indices(max_pairs);
     std::vector<float> dists(max_pairs);
     bool has_rows[3]       = {true, true, false};
     uint32_t device_levels = 0;
     int64_t nnz            = -1;
-    ASSERT_EQ(run_ivf_rabitq_bitplane_file_rows(n,
-                                                nq,
-                                                dim,
-                                                data.rows.data(),
-                                                d_queries.data_handle(),
-                                                L2Expanded,
-                                                16,
-                                                index_file.path.c_str(),
-                                                row_file.path.c_str(),
-                                                8,
-                                                io_mode,
-                                                radius,
-                                                max_pairs,
-                                                has_rows,
-                                                &device_levels,
-                                                offsets.data(),
-                                                indices.data(),
-                                                dists.data(),
-                                                &nnz),
+    ASSERT_EQ(run_ivf_rabitq_bitplane_file_rows(
+                n,
+                nq,
+                dim,
+                data.rows.data(),
+                d_queries.data_handle(),
+                L2Expanded,
+                16,
+                index_file.path.c_str(),
+                ordered_file.path.c_str(),
+                order == kIndexOrder ? ordered_file.path.c_str() : row_file.path.c_str(),
+                8,
+                io_mode,
+                order,
+                radius,
+                max_pairs,
+                has_rows,
+                &device_levels,
+                offsets.data(),
+                indices.data(),
+                dists.data(),
+                &nnz),
               CUVS_SUCCESS)
       << last_error();
     EXPECT_FALSE(has_rows[0]) << "a host build attaches no rows";
@@ -537,7 +557,8 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
     RAFT_CUDA_TRY(cudaMallocHost(&pinned, rows_h.size() * sizeof(half)));
     std::copy(rows_h.begin(), rows_h.end(), pinned);
     tensor pinned_t(pinned, {n, int64_t{dim}}, kF16, kDLCUDAHost);
-    ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, pinned_t.get()), CUVS_SUCCESS)
+    ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, pinned_t.get(), kDatasetOrder),
+              CUVS_SUCCESS)
       << last_error();
     rt::expect_identical(first, owning_search(res, idx.index, q, nq, dim, radius, true));
 
@@ -548,13 +569,15 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
     RAFT_CUDA_TRY(cudaDeviceGetAttribute(
       &host_page_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev));
     tensor pageable_t(rows_h.data(), {n, int64_t{dim}}, kF16, kDLCPU);
-    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, pageable_t.get()),
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, pageable_t.get(), kDatasetOrder),
               host_page_tables ? CUVS_SUCCESS : CUVS_ERROR);
     rmm::device_uvector<float> f32_rows(n * dim, stream);
     tensor f32_t(f32_rows.data(), {n, int64_t{dim}}, kF32);
-    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, f32_t.get()), CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, f32_t.get(), kDatasetOrder),
+              CUVS_ERROR);
     tensor short_t(d_rows.data_handle(), {n - 1, int64_t{dim}}, kF16);
-    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, short_t.get()), CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, short_t.get(), kDatasetOrder),
+              CUVS_ERROR);
 
     // rows from a file with a 16-byte header, every io mode: the same answer as device rows
     bt::temp_file row_file("ivf_rabitq_bitplane_c_half_rows");
@@ -569,6 +592,7 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
                   row_file.path.c_str(),
                   16,
                   io_mode,
+                  kDatasetOrder,
                   io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED ? 2 : 0),
                 CUVS_SUCCESS)
         << last_error();
@@ -577,17 +601,22 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
       rt::expect_identical(first, owning_search(res, idx.index, q, nq, dim, radius, true));
       // a wrong offset (the file is large enough: caught by the row fingerprint), a missing file
       EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(
-                  res, idx.index, row_file.path.c_str(), 8, io_mode, 0),
+                  res, idx.index, row_file.path.c_str(), 8, io_mode, kDatasetOrder, 0),
                 CUVS_ERROR);
-      EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(
-                  res, idx.index, (row_file.path + ".missing").c_str(), 16, io_mode, 0),
-                CUVS_ERROR);
+      EXPECT_EQ(
+        cuvsIvfRabitqBitplaneUpdateRowsFromFile(
+          res, idx.index, (row_file.path + ".missing").c_str(), 16, io_mode, kDatasetOrder, 0),
+        CUVS_ERROR);
     }
     // an unknown io mode
-    EXPECT_EQ(
-      cuvsIvfRabitqBitplaneUpdateRowsFromFile(
-        res, idx.index, row_file.path.c_str(), 16, static_cast<cuvsIvfRabitqBitplaneIoMode>(7), 0),
-      CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                      idx.index,
+                                                      row_file.path.c_str(),
+                                                      16,
+                                                      static_cast<cuvsIvfRabitqBitplaneIoMode>(7),
+                                                      kDatasetOrder,
+                                                      0),
+              CUVS_ERROR);
 
     // serialization: the rows (and the file path) are not saved
     bt::temp_file index_file("ivf_rabitq_bitplane_c_half_index");
@@ -605,7 +634,8 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
       EXPECT_EQ(try_owning_search(res, loaded.index, q, nq, dim, radius, true, nullptr),
                 CUVS_ERROR);  // no rows attached
       tensor rows_t(d_rows.data_handle(), {n, int64_t{dim}}, kF16);
-      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get()), CUVS_SUCCESS);
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get(), kDatasetOrder),
+                CUVS_SUCCESS);
       rt::expect_identical(first, owning_search(res, loaded.index, q, nq, dim, radius, true));
     }
     {
@@ -620,10 +650,14 @@ TEST(IvfRabitqBitplaneC, HalfRowsSourcesAndSerialization)
                 CUVS_SUCCESS);
       EXPECT_EQ(device_levels, n_levels);  // as serialized
       EXPECT_EQ(id_map, CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST);
-      ASSERT_EQ(
-        cuvsIvfRabitqBitplaneUpdateRowsFromFile(
-          res, loaded.index, row_file.path.c_str(), 16, CUVS_IVF_RABITQ_BITPLANE_IO_PINNED, 0),
-        CUVS_SUCCESS)
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                        loaded.index,
+                                                        row_file.path.c_str(),
+                                                        16,
+                                                        CUVS_IVF_RABITQ_BITPLANE_IO_PINNED,
+                                                        kDatasetOrder,
+                                                        0),
+                CUVS_SUCCESS)
         << last_error();
       rt::expect_identical(first, owning_search(res, loaded.index, q, nq, dim, radius, true));
     }
@@ -707,7 +741,8 @@ TEST(IvfRabitqBitplaneC, RefineRecordLayouts)
         << last_error();
       EXPECT_EQ(layout_of(loaded.index), CUVS_IVF_RABITQ_BITPLANE_RECORD_PACKED);
       tensor rows_t(d_rows.data_handle(), {n, int64_t{dim}}, kF32);
-      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get()), CUVS_SUCCESS)
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, loaded.index, rows_t.get(), kDatasetOrder),
+                CUVS_SUCCESS)
         << last_error();
       rt::expect_identical(owning_search(res, loaded.index, q, nq, dim, radius, true),
                            owning_search(res, aligned.index, q, nq, dim, radius, true));
@@ -721,6 +756,223 @@ TEST(IvfRabitqBitplaneC, RefineRecordLayouts)
       EXPECT_EQ(cuvsIvfRabitqBitplaneBuild(res, p, dt.get(), bad.index), CUVS_ERROR);
     }
     EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
+  }
+  EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+}
+
+/**
+ * Rows in the index's order (the build's file in every io mode, or device rows) give the answer of
+ * the dataset-order rows and rows in the other order are rejected;
+ * cuvsIvfRabitqBitplaneRowPositions inverts the id map; cuvsIvfRabitqBitplaneReorderRows writes the
+ * build's file byte for byte.
+ */
+TEST(IvfRabitqBitplaneC, RowOrders)
+{
+  raft::resources rr;
+  auto stream     = raft::resource::get_cuda_stream(rr);
+  const int64_t n = 3000, nq = 25;
+  const uint32_t dim = 64;
+  auto data          = make_data(n, nq, dim, 29);
+  auto dist = distances(rr, data.rows, data.queries, dim, DistanceType::L2Expanded, nullptr);
+  const float radius = median(rt::kth_radii(dist, n, nq, DistanceType::L2Expanded, 30));
+  auto d_rows        = bt::to_device(rr, data.rows, n, dim);
+  auto d_queries     = bt::to_device(rr, data.queries, nq, dim);
+  float* q           = d_queries.data_handle();
+  const size_t row_b = dim * sizeof(float);
+  bt::temp_file dataset_file("ivf_rabitq_bitplane_c_dataset_rows");
+  bt::temp_file ordered_file("ivf_rabitq_bitplane_c_index_rows");
+  bt::temp_file reordered_file("ivf_rabitq_bitplane_c_reordered_rows");
+  bt::write_bin_file(dataset_file.path, data.rows.data(), n, dim, sizeof(float), 8);
+  auto file_bytes = [](const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    EXPECT_TRUE(f.good()) << "cannot read " << path;
+    return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  };
+  auto order_of = [](cuvsIvfRabitqBitplaneIndex_t index) {
+    auto order = static_cast<cuvsIvfRabitqBitplaneRowOrder>(7);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexGetRowsOrder(index, &order), CUVS_SUCCESS) << last_error();
+    return order;
+  };
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  {
+    cuvsIvfRabitqBitplaneIndexParams_t p;
+    ASSERT_EQ(cuvsIvfRabitqBitplaneIndexParamsCreate(&p), CUVS_SUCCESS);
+    EXPECT_EQ(p->row_file_path, nullptr);
+    p->metric        = L2Expanded;
+    p->n_lists       = 16;
+    p->row_file_path = ordered_file.path.c_str();
+    c_index idx(res, p, d_rows.data_handle(), n, dim);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneIndexParamsDestroy(p), CUVS_SUCCESS);
+    EXPECT_EQ(order_of(idx.index), kDatasetOrder);  // the build attaches its device dataset
+    const auto want = owning_search(res, idx.index, q, nq, dim, radius, true);
+    EXPECT_GT(want.indices.size(), 0u);
+
+    // the build's file: a header (rows, dim), then the rows by position
+    const auto ordered = file_bytes(ordered_file.path);
+    ASSERT_EQ(ordered.size(), 8 + n * row_b);
+    uint32_t header[2];
+    std::memcpy(header, ordered.data(), sizeof(header));
+    EXPECT_EQ(header[0], uint32_t(n));
+    EXPECT_EQ(header[1], dim);
+
+    // the positions of every dataset id, and of ids not in the index
+    std::vector<int64_t> ids(n + 3);
+    std::iota(ids.begin(), ids.begin() + n, int64_t{0});
+    ids[n]           = n;
+    ids[n + 1]       = n + 1000;
+    ids[n + 2]       = -1;
+    const auto n_ids = static_cast<int64_t>(ids.size());
+    rmm::device_uvector<int64_t> d_ids(n_ids, stream), d_pos(n_ids, stream);
+    raft::update_device(d_ids.data(), ids.data(), n_ids, stream);
+    raft::resource::sync_stream(rr);
+    tensor ids_t(d_ids.data(), {n_ids}, kI64), pos_t(d_pos.data(), {n_ids}, kI64);
+    ASSERT_EQ(cuvsIvfRabitqBitplaneRowPositions(res, idx.index, ids_t.get(), pos_t.get()),
+              CUVS_SUCCESS)
+      << last_error();
+    ASSERT_EQ(cuvsStreamSync(res), CUVS_SUCCESS);
+    std::vector<int64_t> pos(n_ids);
+    raft::update_host(pos.data(), d_pos.data(), n_ids, stream);
+    raft::resource::sync_stream(rr);
+    std::vector<int64_t> seen(n, 0);
+    for (int64_t i = 0; i < n; i++) {
+      ASSERT_GE(pos[i], 0) << "id " << i;
+      ASSERT_LT(pos[i], n) << "id " << i;
+      seen[pos[i]]++;
+      // record pos[i] of the build's file is dataset row i
+      ASSERT_EQ(std::memcmp(ordered.data() + 8 + pos[i] * row_b, data.rows.data() + i * dim, row_b),
+                0)
+        << "id " << i;
+    }
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), 1), n) << "the positions are a permutation";
+    EXPECT_EQ(pos[n], -1);
+    EXPECT_EQ(pos[n + 1], -1);
+    EXPECT_EQ(pos[n + 2], -1);
+    tensor short_t(d_pos.data(), {n}, kI64);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneRowPositions(res, idx.index, ids_t.get(), short_t.get()),
+              CUVS_ERROR);  // one position per id
+
+    // the build's file in the index's order, every io mode, and device rows in that order: the
+    // answer of the device rows
+    for (auto io_mode : {CUVS_IVF_RABITQ_BITPLANE_IO_PINNED,
+                         CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                         CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT}) {
+      SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode));
+      ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(
+                  res, idx.index, ordered_file.path.c_str(), 8, io_mode, kIndexOrder, 0),
+                CUVS_SUCCESS)
+        << last_error();
+      EXPECT_EQ(order_of(idx.index), kIndexOrder);
+      rt::expect_identical(owning_search(res, idx.index, q, nq, dim, radius, true), want);
+    }
+    std::vector<float> by_position(n * dim);
+    std::memcpy(by_position.data(), ordered.data() + 8, n * row_b);
+    auto d_by_position = bt::to_device(rr, by_position, n, dim);
+    tensor by_position_t(d_by_position.data_handle(), {n, int64_t{dim}}, kF32);
+    ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, by_position_t.get(), kIndexOrder),
+              CUVS_SUCCESS)
+      << last_error();
+    EXPECT_EQ(order_of(idx.index), kIndexOrder);
+    rt::expect_identical(owning_search(res, idx.index, q, nq, dim, radius, true), want);
+
+    // rows in the other order (a file, or device rows) fail at an order witness; an unknown order
+    // is rejected
+    tensor dataset_rows_t(d_rows.data_handle(), {n, int64_t{dim}}, kF32);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, dataset_rows_t.get(), kIndexOrder),
+              CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, by_position_t.get(), kDatasetOrder),
+              CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                      idx.index,
+                                                      dataset_file.path.c_str(),
+                                                      8,
+                                                      CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                                      kIndexOrder,
+                                                      0),
+              CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                      idx.index,
+                                                      ordered_file.path.c_str(),
+                                                      8,
+                                                      CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                                      kDatasetOrder,
+                                                      0),
+              CUVS_ERROR);
+    const auto bad_order = static_cast<cuvsIvfRabitqBitplaneRowOrder>(7);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                      idx.index,
+                                                      dataset_file.path.c_str(),
+                                                      8,
+                                                      CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                                      bad_order,
+                                                      0),
+              CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneUpdateRows(res, idx.index, by_position_t.get(), bad_order),
+              CUVS_ERROR);
+    ASSERT_EQ(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res,
+                                                      idx.index,
+                                                      dataset_file.path.c_str(),
+                                                      8,
+                                                      CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                                      kDatasetOrder,
+                                                      0),
+              CUVS_SUCCESS)
+      << last_error();
+    EXPECT_EQ(order_of(idx.index), kDatasetOrder);
+    rt::expect_identical(owning_search(res, idx.index, q, nq, dim, radius, true), want);
+
+    // the dataset-order file reordered: the build's file byte for byte, with the whole output in
+    // one buffer or 64 rows at a time, in every io mode
+    for (auto [io_mode, buffer_bytes] :
+         {std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED, uint64_t{0}},
+          std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT, uint64_t{64 * row_b}},
+          std::pair{CUVS_IVF_RABITQ_BITPLANE_IO_PINNED, uint64_t{64 * row_b}}}) {
+      SCOPED_TRACE(testing::Message() << "io mode " << int(io_mode) << ", buffer " << buffer_bytes);
+      ASSERT_EQ(cuvsIvfRabitqBitplaneReorderRows(res,
+                                                 idx.index,
+                                                 dataset_file.path.c_str(),
+                                                 8,
+                                                 io_mode,
+                                                 0,
+                                                 reordered_file.path.c_str(),
+                                                 buffer_bytes),
+                CUVS_SUCCESS)
+        << last_error();
+      EXPECT_TRUE(file_bytes(reordered_file.path) == ordered);
+    }
+    // an output that is the input (also through its .tmp name) is refused, the input unchanged
+    const auto dataset_bytes = file_bytes(dataset_file.path);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneReorderRows(res,
+                                               idx.index,
+                                               dataset_file.path.c_str(),
+                                               8,
+                                               CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                               0,
+                                               dataset_file.path.c_str(),
+                                               0),
+              CUVS_ERROR);
+    EXPECT_TRUE(file_bytes(dataset_file.path) == dataset_bytes);
+    // the input must be in dataset order (the index-ordered file fails at a witness); an unknown
+    // io mode
+    EXPECT_EQ(cuvsIvfRabitqBitplaneReorderRows(res,
+                                               idx.index,
+                                               ordered_file.path.c_str(),
+                                               8,
+                                               CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED,
+                                               0,
+                                               reordered_file.path.c_str(),
+                                               0),
+              CUVS_ERROR);
+    EXPECT_EQ(cuvsIvfRabitqBitplaneReorderRows(res,
+                                               idx.index,
+                                               dataset_file.path.c_str(),
+                                               8,
+                                               static_cast<cuvsIvfRabitqBitplaneIoMode>(7),
+                                               0,
+                                               reordered_file.path.c_str(),
+                                               0),
+              CUVS_ERROR);
   }
   EXPECT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }

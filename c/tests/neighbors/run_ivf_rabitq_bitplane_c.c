@@ -217,12 +217,13 @@ cleanup:
 }
 
 /*
- * Builds a bit-plane index of a host dataset (float32 [n_rows, dim]) with 2 + 4 bit levels,
- * saves it to `index_file` and loads it back with level 1 and the id map in pinned host memory,
- * attaches the rows from `row_file` (raw float32 rows from byte `row_offset` on, read as `io_mode`
- * says) and runs an exact
- * owning range search of the device `queries` at one host radius. `has_rows` receives whether rows
- * were attached after the host build, after the load and after attaching the file.
+ * Builds a bit-plane index of a host dataset (float32 [n_rows, dim]) with 2 + 4 bit levels (the
+ * build also writes the rows in the index's order to `ordered_file`, unless it is NULL), saves it
+ * to `index_file` and loads it back with level 1 and the id map in pinned host memory, attaches
+ * the rows from `row_file` (raw float32 rows from byte `row_offset` on, in the order `order`, read
+ * as `io_mode` says) and runs an exact owning range search of the device `queries` at one host
+ * radius. `has_rows` receives whether rows were attached after the host build, after the load and
+ * after attaching the file.
  */
 cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
                                               int64_t n_queries,
@@ -232,9 +233,11 @@ cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
                                               cuvsDistanceType metric,
                                               uint32_t n_lists,
                                               const char* index_file,
+                                              const char* ordered_file,
                                               const char* row_file,
                                               uint64_t row_offset,
                                               enum cuvsIvfRabitqBitplaneIoMode io_mode,
+                                              enum cuvsIvfRabitqBitplaneRowOrder order,
                                               float radius,
                                               int64_t max_pairs,
                                               bool* has_rows,
@@ -274,6 +277,7 @@ cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
   build_p->n_levels      = 2;
   build_p->level_bits[0] = 2;
   build_p->level_bits[1] = 4;
+  build_p->row_file_path = ordered_file;
   TRY(cuvsIvfRabitqBitplaneIndexCreate(&built));
   TRY(cuvsIvfRabitqBitplaneBuild(res, build_p, &dataset_t, built));
   TRY(cuvsIvfRabitqBitplaneIndexHasRows(built, &has_rows[0]));
@@ -285,7 +289,8 @@ cuvsError_t run_ivf_rabitq_bitplane_file_rows(int64_t n_rows,
   TRY(cuvsIvfRabitqBitplaneIndexHasRows(loaded, &has_rows[1]));
   TRY(cuvsIvfRabitqBitplaneIndexGetPlacement(loaded, device_levels, &id_map));
   if (id_map != CUVS_IVF_RABITQ_BITPLANE_PLACEMENT_HOST) { goto cleanup; }
-  TRY(cuvsIvfRabitqBitplaneUpdateRowsFromFile(res, loaded, row_file, row_offset, io_mode, 0));
+  TRY(
+    cuvsIvfRabitqBitplaneUpdateRowsFromFile(res, loaded, row_file, row_offset, io_mode, order, 0));
   TRY(cuvsIvfRabitqBitplaneIndexHasRows(loaded, &has_rows[2]));
 
   TRY(cuvsIvfRabitqBitplaneRangeSearchParamsCreate(&range));

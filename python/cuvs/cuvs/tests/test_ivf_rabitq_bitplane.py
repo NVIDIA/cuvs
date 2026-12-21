@@ -812,6 +812,169 @@ def test_refine_record_layouts():
     assert_same(want, ivf_rabitq.range_search(sp, loaded, q_dev, radius))
 
 
+def test_row_orders():
+    """Rows in dataset or index order give one answer; wrong orders fail.
+
+    Covers the build's row file, reorder_rows and row_positions.
+    """
+    n_rows, n_cols, n_queries = 3000, 64, 25
+    dataset, queries = make_data(n_rows, n_cols, n_queries, seed=29)
+    dist = brute_force(dataset, queries, "sqeuclidean")
+    radius = kth_radius(dist, "sqeuclidean", 30)
+    q_dev = device_ndarray(queries)
+    sp = ivf_rabitq.RangeSearchParams(exact=True)
+    assert ivf_rabitq.BitplaneIndexParams().row_file_path is None
+    with tempfile.TemporaryDirectory() as tmp:
+        dataset_path = os.path.join(tmp, "rows.fbin")
+        ordered_path = os.path.join(tmp, "rows.index.fbin")
+        reordered_path = os.path.join(tmp, "rows.reordered.fbin")
+        write_bin_file(dataset_path, dataset)
+        params = ivf_rabitq.BitplaneIndexParams(
+            n_lists=16, row_file_path=pathlib.Path(ordered_path)
+        )
+        assert params.row_file_path == ordered_path
+        index = ivf_rabitq.build_bitplane(params, device_ndarray(dataset))
+        assert index.rows_order == "dataset"  # its device dataset
+        want = ivf_rabitq.range_search(sp, index, q_dev, radius)
+        assert to_np(want[2])[-1] > 0  # row offsets: some pairs
+
+        # the build's file: a header (rows, dim), then the rows by position
+        ordered = np.fromfile(ordered_path, dtype=np.uint8)
+        assert ordered[:8].view(np.uint32).tolist() == [n_rows, n_cols]
+        by_position = ordered[8:].view(np.float32).reshape(n_rows, n_cols)
+
+        # row_positions inverts the id map; -1 for ids not in the index
+        ids = cp.arange(n_rows + 3, dtype=cp.int64)
+        ids[n_rows + 2] = -1
+        positions = to_np(ivf_rabitq.row_positions(index, ids))
+        assert sorted(positions[:n_rows].tolist()) == list(range(n_rows))
+        np.testing.assert_array_equal(by_position[positions[:n_rows]], dataset)
+        assert positions[n_rows:].tolist() == [-1, -1, -1]
+        out = cp.zeros(n_rows + 3, dtype=cp.int64)
+        ivf_rabitq.row_positions(index, ids, positions=out)
+        np.testing.assert_array_equal(to_np(out), positions)
+        with pytest.raises(ValueError):  # one position per id
+            ivf_rabitq.row_positions(
+                index, ids, positions=cp.zeros(3, dtype=cp.int64)
+            )
+        with pytest.raises(ValueError):  # host ids
+            ivf_rabitq.row_positions(index, to_np(ids))
+
+        # the build's file in the index's order (every io mode) and device
+        # rows in that order: the answer of the device rows
+        for io_mode in ("pinned", "buffered", "direct"):
+            rf = ivf_rabitq.RowFile(
+                ordered_path, offset=8, io_mode=io_mode, order="index"
+            )
+            assert "order='index'" in repr(rf)
+            ivf_rabitq.update_rows(index, rf)
+            assert index.rows_order == "index"
+            assert_same(
+                want, ivf_rabitq.range_search(sp, index, q_dev, radius)
+            )
+        rows_by_position = device_ndarray(np.ascontiguousarray(by_position))
+        ivf_rabitq.update_rows(index, rows_by_position, order="index")
+        assert index.rows_order == "index"
+        assert_same(want, ivf_rabitq.range_search(sp, index, q_dev, radius))
+
+        # rows in the other order (device rows, or a file) fail at an order
+        # witness; unknown orders
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_rows(
+                index, device_ndarray(dataset), order="index"
+            )
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_rows(index, rows_by_position, order="dataset")
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_rows(
+                index,
+                ivf_rabitq.RowFile(dataset_path, offset=8, order="index"),
+            )
+        with pytest.raises(CuvsException):
+            ivf_rabitq.update_rows(
+                index, ivf_rabitq.RowFile(ordered_path, offset=8)
+            )
+        with pytest.raises(ValueError):
+            ivf_rabitq.RowFile(dataset_path, order="sorted")
+        with pytest.raises(ValueError):
+            ivf_rabitq.update_rows(index, rows_by_position, order="sorted")
+        with pytest.raises(ValueError):  # a RowFile has its own order
+            ivf_rabitq.update_rows(
+                index, ivf_rabitq.RowFile(dataset_path), order="dataset"
+            )
+        ivf_rabitq.update_rows(
+            index, ivf_rabitq.RowFile(dataset_path, offset=8)
+        )
+        assert index.rows_order == "dataset"
+        assert_same(want, ivf_rabitq.range_search(sp, index, q_dev, radius))
+
+        # the dataset-order file reordered: the build's file byte for byte,
+        # with the whole output in one buffer or 64 rows at a time
+        for io_mode, buffer_bytes in (
+            ("buffered", 0),
+            ("direct", 64 * n_cols * 4),
+            ("pinned", 64 * n_cols * 4),
+        ):
+            ivf_rabitq.reorder_rows(
+                index,
+                ivf_rabitq.RowFile(dataset_path, offset=8, io_mode=io_mode),
+                reordered_path,
+                buffer_bytes=buffer_bytes,
+            )
+            assert (
+                pathlib.Path(reordered_path).read_bytes()
+                == pathlib.Path(ordered_path).read_bytes()
+            )
+        with pytest.raises(CuvsException):  # the output is the input
+            ivf_rabitq.reorder_rows(
+                index,
+                ivf_rabitq.RowFile(dataset_path, offset=8),
+                dataset_path,
+            )
+        assert pathlib.Path(dataset_path).read_bytes()[8:] == dataset.tobytes()
+        with pytest.raises(ValueError):  # the input is in dataset order
+            ivf_rabitq.reorder_rows(
+                index,
+                ivf_rabitq.RowFile(ordered_path, offset=8, order="index"),
+                reordered_path,
+            )
+        with pytest.raises(CuvsException):  # index order fails a witness
+            ivf_rabitq.reorder_rows(
+                index,
+                ivf_rabitq.RowFile(ordered_path, offset=8),
+                reordered_path,
+            )
+        with pytest.raises(TypeError):
+            ivf_rabitq.reorder_rows(index, dataset_path, reordered_path)
+
+        # a host build writes its file too (reading the dataset in order)
+        host_path = os.path.join(tmp, "rows.host.fbin")
+        host_index = ivf_rabitq.build_bitplane(
+            ivf_rabitq.BitplaneIndexParams(
+                n_lists=16, row_file_path=host_path
+            ),
+            dataset,
+        )
+        host_rows = np.fromfile(host_path, dtype=np.uint8)[8:].view(np.float32)
+        host_positions = to_np(
+            ivf_rabitq.row_positions(host_index, ids[:n_rows])
+        )
+        np.testing.assert_array_equal(
+            host_rows.reshape(n_rows, n_cols)[host_positions], dataset
+        )
+        ivf_rabitq.update_rows(
+            host_index, ivf_rabitq.RowFile(host_path, offset=8, order="index")
+        )
+        check(
+            ivf_rabitq.range_search(sp, host_index, q_dev, radius),
+            dist,
+            "sqeuclidean",
+            radius,
+            tie_band(dataset, queries, "sqeuclidean"),
+            exact=True,
+        )
+
+
 def test_errors():
     """Invalid indexes, arguments, shapes and dtypes raise."""
     dataset, queries = make_data(500, 64, 3, seed=11)

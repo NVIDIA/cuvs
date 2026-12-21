@@ -5,6 +5,7 @@
 
 #include "common.cuh"
 #include "row_file.hpp"
+#include "row_order.cuh"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
 
@@ -375,30 +376,60 @@ auto bitplane_index<T, IdxT>::fht_rotator() noexcept
   return fht_rotator_;
 }
 
+namespace {
+void check_row_order(row_order order)
+{
+  RAFT_EXPECTS(order == row_order::dataset || order == row_order::index,
+               "ivf_rabitq bit-plane index: invalid row_order");
+}
+}  // namespace
+
 template <typename T, typename IdxT>
 void bitplane_index<T, IdxT>::update_rows(
-  raft::resources const&, raft::device_matrix_view<const T, int64_t, raft::row_major> rows)
+  raft::resources const& res,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> rows,
+  row_order order)
 {
   RAFT_EXPECTS(rows.extent(0) == n_rows_ && rows.extent(1) == dim_,
                "ivf_rabitq bit-plane index: the rows must be [size(), dim()]");
+  check_row_order(order);
+  detail::bitplane::check_row_samples(res,
+                                      row_fingerprint_,
+                                      order,
+                                      uint64_t{dim_} * sizeof(T),
+                                      reinterpret_cast<const uint8_t*>(rows.data_handle()),
+                                      "the device rows",
+                                      "ivf_rabitq bit-plane index");
   rows_ = rows;
   row_file_.reset();
   pinned_rows_.reset();
+  rows_order_ = order;
 }
 
 template <typename T, typename IdxT>
 void bitplane_index<T, IdxT>::update_rows(
-  raft::resources const&, raft::host_matrix_view<const T, int64_t, raft::row_major> rows)
+  raft::resources const& res,
+  raft::host_matrix_view<const T, int64_t, raft::row_major> rows,
+  row_order order)
 {
   RAFT_EXPECTS(rows.extent(0) == n_rows_ && rows.extent(1) == dim_,
                "ivf_rabitq bit-plane index: the rows must be [size(), dim()]");
+  check_row_order(order);
   const auto info = raft::get_pointer_memory_info(rows.data_handle());
   RAFT_EXPECTS(info.type != raft::memory_type::host && info.device_pointer != nullptr,
                "ivf_rabitq bit-plane index: host rows must be accessible from the device (pinned, "
                "registered or managed memory)");
+  detail::bitplane::check_row_samples(res,
+                                      row_fingerprint_,
+                                      order,
+                                      uint64_t{dim_} * sizeof(T),
+                                      reinterpret_cast<const uint8_t*>(info.device_pointer),
+                                      "the host rows",
+                                      "ivf_rabitq bit-plane index");
   rows_ = raft::make_device_matrix_view<const T, int64_t>(info.device_pointer, n_rows_, dim_);
   row_file_.reset();
   pinned_rows_.reset();
+  rows_order_ = order;
 }
 
 template <typename T, typename IdxT>
@@ -410,6 +441,7 @@ void bitplane_index<T, IdxT>::update_rows(raft::resources const&, const row_file
   RAFT_EXPECTS(file.io_mode == io_mode::pinned || file.io_mode == io_mode::buffered ||
                  file.io_mode == io_mode::direct,
                "ivf_rabitq bit-plane index: invalid row file io_mode");
+  check_row_order(file.order);
   const uint64_t row_bytes = uint64_t{dim_} * sizeof(T);
   const auto n             = static_cast<uint64_t>(n_rows_);
   std::shared_ptr<detail::bitplane::row_file_source> source;
@@ -438,26 +470,13 @@ void bitplane_index<T, IdxT>::update_rows(raft::resources const&, const row_file
     source = std::make_shared<detail::bitplane::row_file_source>(
       file.path, file.offset, row_bytes, n, file.io_mode == io_mode::direct, file.io_threads);
   }
-  if (!row_fingerprint_.empty()) {
-    const auto ids = detail::bitplane::fingerprint_row_ids(n_rows_);
-    RAFT_EXPECTS(ids.size() == row_fingerprint_.size(),
-                 "ivf_rabitq bit-plane index: invalid row fingerprint");
-    std::vector<uint8_t> rows;
-    if (source) {
-      rows.resize(ids.size() * row_bytes);
-      source->reader.read_records(ids.data(), ids.size(), rows.data());
-    }
-    for (size_t i = 0; i < ids.size(); i++) {
-      const uint8_t* row = source ? rows.data() + i * row_bytes
-                                  : pinned_rows + static_cast<uint64_t>(ids[i]) * row_bytes;
-      RAFT_EXPECTS(
-        detail::bitplane::hash_row(row, row_bytes) == row_fingerprint_[i],
-        "ivf_rabitq bit-plane index: %s does not hold the rows the index was built from (row %lld "
-        "differs from the build's fingerprint; check the element type, the offset and the order)",
-        file.path.c_str(),
-        static_cast<long long>(ids[i]));
-    }
-  }
+  detail::bitplane::check_row_samples(row_fingerprint_,
+                                      file.order,
+                                      row_bytes,
+                                      source ? &source->reader : nullptr,
+                                      pinned_rows,
+                                      file.path,
+                                      "ivf_rabitq bit-plane index");
   if (pinned) {
     rows_ = raft::make_device_matrix_view<const T, int64_t>(
       device_pointer(reinterpret_cast<const T*>(pinned_rows)), n_rows_, dim_);
@@ -468,6 +487,7 @@ void bitplane_index<T, IdxT>::update_rows(raft::resources const&, const row_file
     row_file_ = std::move(source);
     pinned_rows_.reset();
   }
+  rows_order_ = file.order;
 }
 
 template struct bitplane_index<float, int64_t>;

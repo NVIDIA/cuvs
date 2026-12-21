@@ -109,19 +109,24 @@ inline auto filter_bits(const cuvs::neighbors::filtering::base_filter& f) -> rd:
   return b;
 }
 
-/** The dataset id (as unsigned) and the query (`q0` + its index) of every pair of a key buffer. */
+/**
+ * The row (its dataset id, or its position with `by_position`, as unsigned) and the query (`q0` +
+ * its index) of every pair of a key buffer.
+ */
 RAFT_KERNEL pair_rows_kernel(key_source in,
                              int64_t m,
                              const int64_t* __restrict__ ids,
+                             bool by_position,
                              uint64_t* __restrict__ rows,
                              uint32_t* __restrict__ queries,
                              uint32_t q0)
 {
   for (int64_t i = blockIdx.x * int64_t{blockDim.x} + threadIdx.x; i < m;
        i += int64_t{gridDim.x} * blockDim.x) {
-    uint32_t q = 0;
-    rows[i]    = static_cast<uint64_t>(ids[key_position(key_at(in, i, q))]);
-    queries[i] = q0 + q;
+    uint32_t q        = 0;
+    const int64_t pos = key_position(key_at(in, i, q));
+    rows[i]           = static_cast<uint64_t>(by_position ? pos : ids[pos]);
+    queries[i]        = q0 + q;
   }
 }
 
@@ -883,6 +888,7 @@ struct deferred_exact {
     pair_rows_kernel<<<grid_for(mb, 256), 256, 0, stream.get()>>>(pairs,
                                                                   mb,
                                                                   index.indices().data_handle(),
+                                                                  batch.by_position,
                                                                   rows.data() + m,
                                                                   pair_queries.data() + m,
                                                                   static_cast<uint32_t>(off));
@@ -1172,31 +1178,18 @@ void search_into_sink(raft::resources const& res,
   check.finish(stream.get());
   record(n_refine, check);
   exact_args<T> ea{};
-  ea.in                       = check.source();
-  ea.ids                      = index.indices().data_handle();
-  ea.queries                  = queries.data_handle();
-  ea.qs                       = qs;
-  ea.qp                       = qp;
-  ea.dim                      = dim;
-  ea.padded_dim               = pd;
-  ea.gamma_dim                = gamma_dim;
-  ea.metric                   = cosine ? 1 : (l2 ? 2 : 0);
-  ea.accept                   = out;
-  constexpr int kExactThreads = 256;
-  // compiled for rows gathered from a file or not, and for a sink that refuses pairs or not
-  auto launch_kernel = [&](auto kernel) {
-    const int grid = persistent_grid(reinterpret_cast<const void*>(kernel), kExactThreads, 0);
-    kernel<<<grid, kExactThreads, 0, stream.get()>>>(ea);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-  };
-  auto launch_exact = [&]() {
-    const bool gathered = ea.pair_bounds != nullptr, refusing = ea.accept.refusing();
-    if (gathered) {
-      launch_kernel(refusing ? exact_kernel<T, true, true> : exact_kernel<T, true, false>);
-    } else {
-      launch_kernel(refusing ? exact_kernel<T, false, true> : exact_kernel<T, false, false>);
-    }
-  };
+  ea.in             = check.source();
+  ea.ids            = index.indices().data_handle();
+  ea.by_position    = index.rows_order() == row_order::index;
+  ea.queries        = queries.data_handle();
+  ea.qs             = qs;
+  ea.qp             = qp;
+  ea.dim            = dim;
+  ea.padded_dim     = pd;
+  ea.gamma_dim      = gamma_dim;
+  ea.metric         = cosine ? 1 : (l2 ? 2 : 0);
+  ea.accept         = out;
+  auto launch_exact = [&]() { launch_exact_kernel(res, ea); };
   if (row_file == nullptr) {
     ea.rows = index.rows()->data_handle();
     launch_exact();
@@ -1209,8 +1202,13 @@ void search_into_sink(raft::resources const& res,
     if (m > 0) {
       rmm::device_uvector<uint64_t> rows(m, stream, mr);
       rmm::device_uvector<uint32_t> pair_queries(m, stream, mr);
-      pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(
-        check.source(), m, index.indices().data_handle(), rows.data(), pair_queries.data(), 0);
+      pair_rows_kernel<<<grid_for(m, 256), 256, 0, stream.get()>>>(check.source(),
+                                                                   m,
+                                                                   index.indices().data_handle(),
+                                                                   ea.by_position,
+                                                                   rows.data(),
+                                                                   pair_queries.data(),
+                                                                   0);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
       gather_and_decide(res,
                         index,

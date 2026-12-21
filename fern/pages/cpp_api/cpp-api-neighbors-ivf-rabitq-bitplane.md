@@ -115,6 +115,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   uint32_t device_levels;
   memory_placement id_map;
   int64_t batch_size;
+  std::string row_file_path;
 };
 ```
 
@@ -136,6 +137,7 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory. The other levels and their factors go to pinned host memory, which the refine levels read through unified addressing: they read only the rows of the pairs a level leaves undecided, a small share of the scanned rows. |
 | `id_map` | [`memory_placement`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Placement of the position -&gt; dataset index map (8 bytes per row). On the host, a search reads it, one 8-byte PCIe read each, for the pairs it returns, once for every pair that reaches the exact level (to find its row; with a row file, before the rows are gathered), and, with a sample filter, for the pairs level 0 does not reject. |
 | `batch_size` | `int64_t` | The number of rows encoded per batch. The dataset is read in order, batch by batch (a host dataset through two pinned staging buffers), and each batch's codes are written to their list positions. A batch needs about `batch_size * (9 * padded_dim + 2 * dim * sizeof(T) + 64)` bytes of device memory (two fp32 rows and one code byte per dimension, the staged rows, per-row scratch), on top of the index and the k-means trainset (`max_train_points_per_cluster * n_lists * dim * 4` bytes, freed before the index is allocated). Nothing else the build keeps in device memory grows with `n_rows`: the labels of the rows (4 bytes per row) are kept in pinned host memory, and the dataset is read two times (three with fp16 level-0 factors). |
+| `row_file_path` | `std::string` | When not empty, the build also writes the dataset to this file in the index's order (`row_order::index`): a cuvs-bench binary file (`.fbin` for float rows, `.f16bin` / `.hbin` for half rows) with a header of two `uint32` (rows, dim), whose row `p` is the dataset row at position `p` (so ids and ground truth computed from it are positions, not dataset ids). Attach it with `row_file{path, 8, io_mode, row_order::index}`. A device dataset is gathered on the device; a host dataset is read in order, as `reorder_rows` reads its input, with its default buffer (a quarter of the available host memory). The file is written as `path + ".tmp"`, synced and renamed, so `path` is either complete or untouched.<br /><br />Do not name the dataset's own file: the write would replace it. A host build refuses a `path` (or `path + ".tmp"`) that is the file its dataset is mapped from (same device and inode, read from `/proc/self/maps`); a device build cannot tell where its dataset came from. |
 
 ## IVF-RaBitQ range search parameters
 
@@ -228,18 +230,40 @@ enum class io_mode : uint8_t {
 | `buffered` | `1` | a search reads the rows it needs from the file through the page cache, without readahead (`POSIX_FADV_RANDOM`: a read reads only its pages, the same device bytes as `direct`), on the reader team, into pinned staging buffers. |
 | `direct` | `2` | as `buffered`, but the reads bypass the page cache (`O_DIRECT`, where the file system supports it; buffered reads otherwise). |
 
+<a id="neighbors-ivf-rabitq-row-order"></a>
+### neighbors::ivf_rabitq::row_order
+
+The order of the rows attached to an index for its exact level.
+
+Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous, and the rows a batch takes from a list share pages and coalesce into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads (on Deep-100M with 192-byte rows, \{2,2,2\} levels and batches of 128, about 2x fewer). `build` writes an index-ordered file (`bitplane_index_params::row_file_path`), and `reorder_rows` writes one from a dataset-order file; `row_positions` finds the rows of dataset ids in it.
+
+```cpp
+enum class row_order : uint8_t {
+  dataset = 0,
+  index = 1
+};
+```
+
+**Values**
+
+| Name | Value | Description |
+| --- | --- | --- |
+| `dataset` | `0` | row `i` is the dataset's row `i`, in the order the index was built from. |
+| `index` | `1` | row `p` is the row at the index's position `p` (`indices()[p]` in the dataset). |
+
 <a id="neighbors-ivf-rabitq-row-file"></a>
 ### neighbors::ivf_rabitq::row_file
 
 A file holding the rows of a bit-plane index, for its exact level (see `bitplane_index::update_rows`).
 
-The file holds the dataset rows the index was built from, raw, row-major, `dim` elements of the index's row type per row, in build order: `size() * dim()` contiguous elements from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place: for rows `[r0, r0 + n)` of a cuvs-bench `.fbin` / `.f16bin` / `.hbin` file, `offset` is `cuvs::util::read_bin_file_header(path, sizeof(T)).data_offset + r0 * dim * sizeof(T)`. The build's row fingerprint catches most wrong offsets (see `bitplane_index::update_rows`).
+The file holds the dataset rows the index was built from, raw, row-major, `dim` elements of the index's row type per row, in build order or in the index's order (`order`): `size() * dim()` contiguous elements from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place: for rows `[r0, r0 + n)` of a cuvs-bench `.fbin` / `.f16bin` / `.hbin` file, `offset` is `cuvs::util::read_bin_file_header(path, sizeof(T)).data_offset + r0 * dim * sizeof(T)`. The build's row fingerprint catches most wrong offsets (see `bitplane_index::update_rows`).
 
 ```cpp
 struct row_file {
   std::string path;
   uint64_t offset;
   ivf_rabitq::io_mode io_mode;
+  row_order order;
   uint32_t io_threads;
 };
 ```
@@ -251,7 +275,29 @@ struct row_file {
 | `path` | `std::string` | The file; opened when attached, and never written into a serialized index. |
 | `offset` | `uint64_t` | Byte offset of the first row (a multiple of the element size). |
 | `io_mode` | [`ivf_rabitq::io_mode`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-io-mode) | How the rows are read (see `io_mode`): through the page cache by default. |
+| `order` | [`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order) | The order of the rows in the file (see `row_order`). |
 | `io_threads` | `uint32_t` | The most threads (a bounded OpenMP team of the searching thread) that read the rows of one search call, each with one read in flight (with `io_mode::pinned`: the rows of the attach). 0 (the default) picks `cuvs::util::file_record_reader::default_io_threads()`: four times the hardware threads, between 16 and 64 (an NVMe drive reaches its rate of small random reads only with many in flight). |
+
+<a id="neighbors-ivf-rabitq-row-sample"></a>
+### neighbors::ivf_rabitq::row_sample
+
+A row of the build dataset that the index checks attached rows (a row file or a view) against (see `bitplane_index::row_fingerprint`).
+
+```cpp
+struct row_sample {
+  int64_t id;
+  int64_t position;
+  uint64_t hash;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `id` | `int64_t` | The row's dataset id: its record in a file in `row_order::dataset`. |
+| `position` | `int64_t` | The row's index position: its record in a file in `row_order::index`. |
+| `hash` | `uint64_t` | The 64-bit FNV-1a hash of the row's bytes. |
 
 <a id="neighbors-ivf-rabitq-bitplane-index"></a>
 ### neighbors::ivf_rabitq::bitplane_index
@@ -875,7 +921,7 @@ A value below the rotation's actual error makes the code-level bounds non-rigoro
 <a id="neighbors-ivf-rabitq-bitplane-index-rows"></a>
 ### neighbors::ivf_rabitq::bitplane_index::rows
 
-The attached rows [n_rows, dim] in dataset order, if any.
+The attached rows [n_rows, dim], if any, in the order `rows_order()`.
 
 ```cpp
 [[nodiscard]] auto rows() const noexcept
@@ -895,15 +941,19 @@ Attach the rows the exact level reads (non-owning; they must outlive every searc
 
 ```cpp
 void update_rows(raft::resources const& res,
-raft::device_matrix_view<const T, int64_t, raft::row_major> rows);
+raft::device_matrix_view<const T, int64_t, raft::row_major> rows,
+row_order order = row_order::dataset);
 ```
+
+The rows are checked as a row file's are (see the `row_file` overload): the rows the build sampled (`row_fingerprint`) must match their hashes at their records in `order`, so rows in the other order fail at a witness. This copies each sampled row to the host (at most 18 copies of one row each, on the stream of `res`, which is synchronized); a search does no checks.
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
-| `rows` | in | `raft::device_matrix_view<const T, int64_t, raft::row_major>` | the dataset rows [n_rows, dim] on device, in dataset order |
+| `rows` | in | `raft::device_matrix_view<const T, int64_t, raft::row_major>` | the dataset rows [n_rows, dim] on device |
+| `order` | in | [`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order) | the order of `rows` (see `row_order`)<br />Default: `row_order::dataset`. |
 
 **Returns**
 
@@ -915,15 +965,19 @@ Attach rows in host memory that the device can access (pinned or managed memory)
 
 ```cpp
 void update_rows(raft::resources const& res,
-raft::host_matrix_view<const T, int64_t, raft::row_major> rows);
+raft::host_matrix_view<const T, int64_t, raft::row_major> rows,
+row_order order = row_order::dataset);
 ```
+
+Checked as the device overload checks its rows.
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
-| `rows` | in | `raft::host_matrix_view<const T, int64_t, raft::row_major>` | the dataset rows [n_rows, dim], in dataset order |
+| `rows` | in | `raft::host_matrix_view<const T, int64_t, raft::row_major>` | the dataset rows [n_rows, dim] |
+| `order` | in | [`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order) | the order of `rows` (see `row_order`)<br />Default: `row_order::dataset`. |
 
 **Returns**
 
@@ -937,9 +991,9 @@ Read the rows the exact level needs from a file (see `row_file`).
 void update_rows(raft::resources const& res, const row_file& file);
 ```
 
-The file is opened read-only and checked: it must hold at least `offset + size() * dim() * sizeof(T)` bytes, and sampled rows must match the hashes the build recorded (`row_fingerprint`, 16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place).
+The file is opened read-only and checked: it must hold at least `offset + size() * dim() * sizeof(T)` bytes, and the rows the build sampled must match their hashes at their records (`row_fingerprint`: 16 rows and two order witnesses, at their ids in `row_order::dataset`, at their positions in `row_order::index`). This catches most wrong offsets, element types and row permutations (not one that keeps the sampled rows in place), and every file in the wrong order: a dataset-order file attached as `row_order::index` or an index-ordered file attached as `row_order::dataset` fails at a witness.
 
-With `io_mode::buffered` or `io_mode::direct` the index keeps the descriptor for its lifetime, and a search gathers the rows of its exact-level pairs from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging buffers, once for the whole call (its internal batches share rows); it synchronizes its stream to do so. The index may be searched from several host threads at once (each with its own resources). With `io_mode::pinned` the rows are read into pinned host memory the index owns (`size() * dim() * sizeof(T)` bytes, plus less than 12 KiB), the file is closed, and a search reads them as host rows (`rows()`).
+With `io_mode::buffered` or `io_mode::direct` the index keeps its descriptors for its lifetime (with `io_mode::buffered`, one per reader thread; see `io_mode`), and a search gathers the rows of its exact-level pairs from the file (sorted, deduplicated, coalesced into 4 KiB-aligned reads) through pinned staging buffers, once for the whole call (its internal batches share rows); it synchronizes its stream to do so. The index may be searched from several host threads at once (each with its own resources). With `io_mode::pinned` the rows are read into pinned host memory the index owns (`size() * dim() * sizeof(T)` bytes, plus less than 12 KiB), the file is closed, and a search reads them as host rows (`rows()`).
 
 Memory (buffered and direct): a call's rows are read in chunks of at most 256 MiB of pinned staging, two at a time (one chunk is read while the previous one is copied and compared), plus 8 bytes per distinct row for the row ids. The pinned buffers come from pinned memory the row file owns; it keeps up to 1 GiB of released buffers for later searches and frees the rest. On the device, the call's exact-level pairs take about 64 bytes each and their queries `4 * padded_dim() + 24` bytes each, together up to a quarter of the free workspace, their buffers' capacities too, except that one internal batch's own pairs may pass it (past the quarter, the pairs so far are decided first, and a row they share with later pairs is read again). While a buffer grows, its old and new allocations coexist for the copy. The queries' buffers grow inside the batch's out-of-memory retry; the pairs' buffers grow after the batch's scan, where an allocation failure fails the call. The two chunks in flight take at most a quarter of the free workspace (each chunk at most 256 MiB).
 
@@ -955,6 +1009,19 @@ No `update_rows` overload may run while a search of the index runs (a search kee
 **Returns**
 
 `void`
+
+<a id="neighbors-ivf-rabitq-bitplane-index-rows-order"></a>
+### neighbors::ivf_rabitq::bitplane_index::rows_order
+
+The order of the attached rows (see `row_order`).
+
+```cpp
+[[nodiscard]] auto rows_order() const noexcept -> row_order;
+```
+
+**Returns**
+
+[`row_order`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-order)
 
 <a id="neighbors-ivf-rabitq-bitplane-index-row-file-data"></a>
 ### neighbors::ivf_rabitq::bitplane_index::row_file_data
@@ -975,17 +1042,17 @@ The search keeps this reference for the whole call.
 <a id="neighbors-ivf-rabitq-bitplane-index-row-fingerprint"></a>
 ### neighbors::ivf_rabitq::bitplane_index::row_fingerprint
 
-Hashes of a few evenly spaced rows of the build dataset.
+The rows of the build dataset that attached rows (a row file or a view) are checked against.
 
 ```cpp
-[[nodiscard]] auto row_fingerprint() const noexcept -> const std::vector<uint64_t>&;
+[[nodiscard]] auto row_fingerprint() const noexcept -> const std::vector<row_sample>&;
 ```
 
-Recorded at build time and checked when a row file is attached.
+Recorded at build time: 16 evenly spaced dataset rows, then two order witnesses. The witnesses come from the first position `q` whose row in the index's order (dataset row `indices()[q]`) has other bytes than dataset row `q`: they are the row `indices()[q]` (record `q` in the index's order) and the row `q` (record `q` in dataset order). Record `q` of a file in the other order holds the other row, so a file in the wrong order always fails the check (up to a 64-bit hash collision), duplicated rows or not. The build records no witnesses only when no such position exists: then both orders are the same file, byte for byte.
 
 **Returns**
 
-`const std::vector<uint64_t>&`
+[`const std::vector<row_sample>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-sample)
 
 <a id="neighbors-ivf-rabitq-bitplane-index-set-row-fingerprint"></a>
 ### neighbors::ivf_rabitq::bitplane_index::set_row_fingerprint
@@ -993,14 +1060,14 @@ Recorded at build time and checked when a row file is attached.
 For the build and the deserializer only: an empty fingerprint disables the check.
 
 ```cpp
-void set_row_fingerprint(std::vector<uint64_t> fingerprint);
+void set_row_fingerprint(std::vector<row_sample> fingerprint);
 ```
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `fingerprint` |  | `std::vector<uint64_t>` |  |
+| `fingerprint` |  | [`std::vector<row_sample>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-sample) |  |
 
 **Returns**
 
@@ -1445,6 +1512,116 @@ std::optional<memory_placement> id_map = std::nullopt);
 | `index` |  | [`cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>*`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
 | `device_levels` |  | `std::optional<uint32_t>` | Default: `std::nullopt`. |
 | `id_map` |  | [`std::optional<memory_placement>`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-memory-placement) | Default: `std::nullopt`. |
+
+**Returns**
+
+`void`
+
+## IVF-RaBitQ bit-plane index row files
+
+<a id="neighbors-ivf-rabitq-reorder-rows"></a>
+### neighbors::ivf_rabitq::reorder_rows
+
+Write the rows of a dataset-order row file in the index's order (`row_order::index`).
+
+```cpp
+void reorder_rows(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index,
+const cuvs::neighbors::ivf_rabitq::row_file& in,
+const std::string& out_path,
+uint64_t buffer_bytes = 0);
+```
+
+The rows of `in` (in `row_order::dataset`; checked against the build's fingerprint) go to `out_path` as a cuvs-bench binary file: a header of two `uint32` (rows, dim), then the rows of positions 0, 1, ... (what `bitplane_index_params::row_file_path` writes at build). Attach it with `row_file{out_path, 8, io_mode, row_order::index}`. `out_path` is written as `out_path + ".tmp"`, synced and renamed, so it is either complete or untouched. An `out_path` that would replace or truncate the input (`out_path` or `out_path + ".tmp"` is the file of `in.path`: the same device and inode, also through a link) throws before anything is written.
+
+Memory and reads: the output is assembled in a host buffer of `floor(buffer_bytes / row bytes)` rows (at least one, at most all of them), one range of positions at a time, and the input is read in order once per range, 64 MiB at a time (with `O_DIRECT` unless `in.io_mode` is `buffered`). On top of the buffer: the 64 MiB input block and a host copy of the id map's inverse (8 bytes per row). The default buffer is a quarter of the host memory available at the call (`MemAvailable`), at least 256 MiB and at most a quarter of the host's memory; pass `buffer_bytes` to bound it further (each halving doubles the passes over the input).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `index` | in | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index built from the rows |
+| `in` | in | [`const cuvs::neighbors::ivf_rabitq::row_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-file) | the dataset-order row file |
+| `out_path` | in | `const std::string&` | the file to write |
+| `buffer_bytes` | in | `uint64_t` | bytes of the output buffer; 0: a quarter of the available host memory (at least 256 MiB, at most a quarter of the host's memory)<br />Default: `0`. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::ivf_rabitq::reorder_rows`
+
+Write a half-precision dataset-order row file in the index's order.
+
+```cpp
+void reorder_rows(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>& index,
+const cuvs::neighbors::ivf_rabitq::row_file& in,
+const std::string& out_path,
+uint64_t buffer_bytes = 0);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `index` |  | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `in` |  | [`const cuvs::neighbors::ivf_rabitq::row_file&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-row-file) |  |
+| `out_path` |  | `const std::string&` |  |
+| `buffer_bytes` |  | `uint64_t` | Default: `0`. |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-ivf-rabitq-row-positions"></a>
+### neighbors::ivf_rabitq::row_positions
+
+The index positions of dataset ids: where their rows are in an index-ordered row file.
+
+```cpp
+void row_positions(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>& index,
+raft::device_vector_view<const int64_t, int64_t> ids,
+raft::device_vector_view<int64_t, int64_t> positions);
+```
+
+`positions[i]` is the position `p` with `indices()[p] == ids[i]`, or -1 if `ids[i]` is not in the index. One pass over the id map (after a sort of `ids`), on the stream of `res`.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | raft resources |
+| `index` | in | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) | the index |
+| `ids` | in | `raft::device_vector_view<const int64_t, int64_t>` | dataset ids [n] (device-accessible) |
+| `positions` | out | `raft::device_vector_view<int64_t, int64_t>` | [n] (device-accessible) |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::ivf_rabitq::row_positions`
+
+The index positions of dataset ids (half-precision rows).
+
+```cpp
+void row_positions(raft::resources const& res,
+const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>& index,
+raft::device_vector_view<const int64_t, int64_t> ids,
+raft::device_vector_view<int64_t, int64_t> positions);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` |  | `raft::resources const&` |  |
+| `index` |  | [`const cuvs::neighbors::ivf_rabitq::bitplane_index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-rabitq-bitplane#neighbors-ivf-rabitq-bitplane-index) |  |
+| `ids` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `positions` |  | `raft::device_vector_view<int64_t, int64_t>` |  |
 
 **Returns**
 

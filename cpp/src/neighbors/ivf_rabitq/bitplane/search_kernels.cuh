@@ -1094,6 +1094,11 @@ struct exact_args {
   const uint64_t* row_offsets  = nullptr;
   int64_t slot0                = 0;
   const int64_t* ids;
+  /**
+   * The rows are in the index's order (`row_order::index`): `rows` is indexed by position, and the
+   * gathered `pair_rows` are positions, whose dataset ids come from `ids`.
+   */
+  bool by_position = false;
   const float* queries;  ///< the caller's fp32 queries [n_queries, dim]
   const float* qs;  ///< the queries the scores use [n_queries, padded_dim] (cosine: normalized)
   const query_params* qp;
@@ -1205,12 +1210,14 @@ RAFT_KERNEL exact_kernel(exact_args<T> a)
         const int64_t s = begin + w0 + pi;
         q               = a.pair_queries[s];
         id              = static_cast<int64_t>(a.pair_rows[s]);
-        x               = a.rows + a.row_offsets[a.pair_slots[s] - a.slot0];
+        if (a.by_position) { id = a.ids[id]; }
+        x = a.rows + a.row_offsets[a.pair_slots[s] - a.slot0];
       } else {
-        const key_t key = key_at_after(a.in, w0 + pi, qc);
-        q               = qc;
-        id              = a.ids[key_position(key)];
-        x               = a.rows + id * a.dim;
+        const key_t key   = key_at_after(a.in, w0 + pi, qc);
+        const int64_t pos = key_position(key);
+        q                 = qc;
+        id                = a.ids[pos];
+        x                 = a.rows + (a.by_position ? pos : id) * a.dim;
       }
       const float* qv = a.metric == 2 ? a.queries + static_cast<int64_t>(q) * a.dim
                                       : a.qs + static_cast<int64_t>(q) * a.padded_dim;

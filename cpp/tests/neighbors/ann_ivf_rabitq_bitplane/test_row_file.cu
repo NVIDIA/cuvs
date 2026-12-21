@@ -4,6 +4,7 @@
  */
 
 #include "../../../src/neighbors/ivf_rabitq/bitplane/row_file.hpp"
+#include "../../../src/neighbors/ivf_rabitq/bitplane/row_order.cuh"
 #include "../../../src/neighbors/ivf_rabitq/bitplane/search.cuh"
 #include "../range_test_utils.cuh"
 #include "bitplane_test_data.cuh"
@@ -15,16 +16,24 @@
 #include <raft/core/copy.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
 #include <cuda_fp16.h>
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -563,24 +572,23 @@ class IvfRabitqRowFileIndexTest : public ::testing::Test {
     for (auto& v : queries_) {
       v += 0.01f;
     }
-    d_data_    = test::to_device(res_, data_, n_, dim_);
-    d_queries_ = test::to_device(res_, queries_, nq_, dim_);
-    auto dist  = rt::brute_force_distances<float>(res_,
+    d_data_           = test::to_device(res_, data_, n_, dim_);
+    d_queries_        = test::to_device(res_, queries_, nq_, dim_);
+    auto dist         = rt::brute_force_distances<float>(res_,
                                                  d_data_.data_handle(),
                                                  n_,
                                                  d_queries_.data_handle(),
                                                  nq_,
                                                  dim_,
                                                  DistanceType::L2Expanded);
-    radii_     = rt::kth_radii(dist, n_, nq_, DistanceType::L2Expanded, 100);
-    d_radii_   = test::to_device(res_, radii_);
-    bitplane_index_params ip;
-    ip.metric        = DistanceType::L2Expanded;
-    ip.n_lists       = 32;
-    ip.bits_per_dim  = 6;
-    ip.device_levels = 1;  // the refine levels read pinned host levels
-    ip.id_map        = memory_placement::host;
-    index_.emplace(build(res_, ip, raft::make_const_mdspan(d_data_.view())));
+    radii_            = rt::kth_radii(dist, n_, nq_, DistanceType::L2Expanded, 100);
+    d_radii_          = test::to_device(res_, radii_);
+    ip_.metric        = DistanceType::L2Expanded;
+    ip_.n_lists       = 32;
+    ip_.bits_per_dim  = 6;
+    ip_.device_levels = 1;  // the refine levels read pinned host levels
+    ip_.id_map        = memory_placement::host;
+    index_.emplace(build(res_, ip_, raft::make_const_mdspan(d_data_.view())));
     test::write_bin_file(file_.path, data_.data(), n_, dim_, sizeof(float), 8);
   }
 
@@ -608,6 +616,7 @@ class IvfRabitqRowFileIndexTest : public ::testing::Test {
   raft::device_matrix<float, int64_t> d_queries_ =
     raft::make_device_matrix<float, int64_t>(res_, 0, 0);
   raft::device_vector<float, int64_t> d_radii_ = raft::make_device_vector<float, int64_t>(res_, 0);
+  bitplane_index_params ip_;
   std::optional<bitplane_index<float, int64_t>> index_;
   test::temp_file file_{"ivf_rabitq_row_file_index"};
 };
@@ -1194,6 +1203,417 @@ TEST_F(IvfRabitqRowFileIndexTest, OneRowPerChunk)
   EXPECT_EQ(s1.gathers - s0.gathers, s1.records - s0.records) << "one row per chunk";
   EXPECT_GT(file->pooled_bytes(), 0u);
   EXPECT_LE(file->pooled_bytes(), detail::bitplane::row_file_source::kMaxPooledBytes);
+}
+
+namespace {
+
+/** The dataset id of every position of an index, on the host. */
+auto host_ids(raft::resources const& res, const bitplane_index<float, int64_t>& index)
+  -> std::vector<int64_t>
+{
+  std::vector<int64_t> ids(index.size());
+  raft::copy(
+    ids.data(), index.indices().data_handle(), index.size(), raft::resource::get_cuda_stream(res));
+  raft::resource::sync_stream(res);
+  return ids;
+}
+
+/** The rows of `data` [n, dim] in the index's order. */
+auto index_ordered(const std::vector<float>& data, const std::vector<int64_t>& ids, uint32_t dim)
+  -> std::vector<float>
+{
+  std::vector<float> rows(data.size());
+  for (size_t p = 0; p < ids.size(); p++) {
+    std::copy_n(data.begin() + ids[p] * dim, dim, rows.begin() + p * dim);
+  }
+  return rows;
+}
+
+auto file_bytes(const std::string& path) -> std::vector<char>
+{
+  std::ifstream f(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+auto file_exists(const std::string& path) -> bool { return ::access(path.c_str(), F_OK) == 0; }
+
+}  // namespace
+
+/**
+ * The build writes the rows in the index's order (`row_file_path`), from device and from host
+ * datasets, and `reorder_rows` writes the same file from a dataset-order one (in one range, and in
+ * several with a small buffer): a header (rows, dim), then the dataset row at each position.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, IndexOrderedRowFiles)
+{
+  for (bool on_host : {false, true}) {
+    SCOPED_TRACE(on_host);
+    test::temp_file ordered("ivf_rabitq_ordered");
+    auto ip          = ip_;
+    ip.row_file_path = ordered.path;
+    auto index =
+      on_host
+        ? build(res_, ip, raft::make_host_matrix_view<const float, int64_t>(data_.data(), n_, dim_))
+        : build(res_, ip, raft::make_const_mdspan(d_data_.view()));
+    EXPECT_FALSE(file_exists(ordered.path + ".tmp"));
+    const auto h = cuvs::util::read_bin_file_header(ordered.path, sizeof(float));
+    EXPECT_EQ(h.n_rows, uint64_t(n_));
+    EXPECT_EQ(h.n_cols, uint64_t(dim_));
+    EXPECT_EQ(h.data_offset, 8u);
+    const auto rows  = index_ordered(data_, host_ids(res_, index), dim_);
+    const auto bytes = file_bytes(ordered.path);
+    ASSERT_EQ(bytes.size(), 8 + rows.size() * sizeof(float));
+    EXPECT_EQ(std::memcmp(bytes.data() + 8, rows.data(), rows.size() * sizeof(float)), 0);
+    // reorder_rows writes the same bytes, in any number of ranges and any input io_mode
+    const uint64_t row_b = dim_ * sizeof(float);
+    for (uint64_t buffer : {uint64_t{0}, 700 * row_b, 997 * row_b + row_b / 2}) {
+      for (auto mode : {io_mode::buffered, io_mode::direct}) {
+        SCOPED_TRACE(buffer);
+        test::temp_file reordered("ivf_rabitq_reordered");
+        reorder_rows(res_, index, row_file{file_.path, 8, mode}, reordered.path, buffer);
+        EXPECT_EQ(file_bytes(reordered.path), bytes);
+        EXPECT_FALSE(file_exists(reordered.path + ".tmp"));
+      }
+    }
+  }
+}
+
+/**
+ * `reorder_rows`' default buffer: a quarter of the available host memory, at least 256 MiB, at most
+ * a quarter of the host's memory and at most the output.
+ */
+TEST(IvfRabitqRowFileOrder, DefaultReorderBuffer)
+{
+  using detail::bitplane::default_reorder_buffer_bytes;
+  constexpr uint64_t GiB = uint64_t{1} << 30, MiB = uint64_t{1} << 20;
+  EXPECT_EQ(default_reorder_buffer_bytes(100 * GiB, 8 * GiB, 64 * GiB), 2 * GiB);
+  EXPECT_EQ(default_reorder_buffer_bytes(100 * GiB, 512 * MiB, 64 * GiB), 256 * MiB);
+  EXPECT_EQ(default_reorder_buffer_bytes(100 * GiB, 60 * GiB, 64 * GiB), 15 * GiB);
+  EXPECT_EQ(default_reorder_buffer_bytes(100 * GiB, 100 * GiB, 64 * GiB), 16 * GiB);
+  EXPECT_EQ(default_reorder_buffer_bytes(1 * GiB, 60 * GiB, 64 * GiB), 1 * GiB);
+  // on this host: MemAvailable, at most a quarter of the total
+  const auto [available, ram] = detail::bitplane::host_memory_bytes();
+  EXPECT_GT(available, 0u);
+  EXPECT_LE(available, ram);
+  const auto d = default_reorder_buffer_bytes(uint64_t{1} << 50);
+  EXPECT_GE(d, 256 * MiB);
+  EXPECT_LE(d, std::max(ram / 4, 256 * MiB));
+}
+
+/** `reorder_rows` takes a dataset-order file of the index's rows, and writes nothing otherwise. */
+TEST_F(IvfRabitqRowFileIndexTest, ReorderRowsRejectsWrongFiles)
+{
+  test::temp_file out("ivf_rabitq_reorder_out");
+  auto other = data_;
+  other[0] += 1.0f;  // row 0 is always sampled
+  test::temp_file changed("ivf_rabitq_changed");
+  test::write_bin_file(changed.path, other.data(), n_, dim_, sizeof(float), 8);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{changed.path, 8}, out.path), raft::logic_error);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 4}, out.path), raft::logic_error);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 6}, out.path), raft::logic_error);
+  EXPECT_THROW(
+    reorder_rows(
+      res_, *index_, row_file{file_.path, 8, io_mode::buffered, row_order::index}, out.path),
+    raft::logic_error);
+  EXPECT_THROW(
+    reorder_rows(res_, *index_, row_file{file_.path, 8, static_cast<io_mode>(3)}, out.path),
+    raft::logic_error);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 8}, "/nonexistent/rows.fbin"),
+               raft::logic_error);
+  EXPECT_FALSE(file_exists(out.path));
+  EXPECT_FALSE(file_exists(out.path + ".tmp"));
+  // an output that would replace or truncate the input: the input itself, a link to it, or a path
+  // whose staging file (path + ".tmp") is the input
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 8}, file_.path), raft::logic_error);
+  test::temp_file link("ivf_rabitq_reorder_link");
+  ASSERT_EQ(::symlink(file_.path.c_str(), link.path.c_str()), 0);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{file_.path, 8}, link.path), raft::logic_error);
+  test::temp_file staged("ivf_rabitq_reorder_staged");
+  test::write_bin_file(staged.path + ".tmp", data_.data(), n_, dim_, sizeof(float), 8);
+  EXPECT_THROW(reorder_rows(res_, *index_, row_file{staged.path + ".tmp", 8}, staged.path),
+               raft::logic_error);
+  index_->update_rows(res_, row_file{staged.path + ".tmp", 8});  // untouched
+  std::remove((staged.path + ".tmp").c_str());
+  index_->update_rows(res_, row_file{file_.path, 8});
+}
+
+/** A host build refuses a `row_file_path` that names the file its dataset is mapped from. */
+TEST_F(IvfRabitqRowFileIndexTest, RowFilePathRefusesTheDatasetsFile)
+{
+  const int fd = ::open(file_.path.c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  const size_t bytes = 8 + size_t(n_) * dim_ * sizeof(float);
+  void* map          = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  ASSERT_NE(map, MAP_FAILED);
+  const auto* rows = reinterpret_cast<const float*>(static_cast<const uint8_t*>(map) + 8);
+  const auto view  = raft::make_host_matrix_view<const float, int64_t>(rows, n_, dim_);
+  auto ip          = ip_;
+  ip.row_file_path = file_.path;
+  EXPECT_THROW((void)build(res_, ip, view), raft::logic_error);
+  test::temp_file other("ivf_rabitq_mapped_out");
+  ip.row_file_path = other.path;
+  auto built       = build(res_, ip, view);
+  ::munmap(map, bytes);
+  built.update_rows(res_, row_file{other.path, 8, io_mode::buffered, row_order::index});
+  index_->update_rows(res_, row_file{file_.path, 8});  // the dataset's file is untouched
+}
+
+/**
+ * Rows in the index's order give the answers and statuses of rows in dataset order: from a file in
+ * every io_mode, and on the device. A file in one order does not pass for the other (the files have
+ * the same size, rows and dim: the fingerprint's order witnesses reject it), and a failed attach
+ * keeps the rows and the order attached before it.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, IndexOrderedRowsGiveIdenticalAnswers)
+{
+  test::temp_file ordered("ivf_rabitq_ordered");
+  auto ip          = ip_;
+  ip.row_file_path = ordered.path;
+  index_.emplace(build(res_, ip, raft::make_const_mdspan(d_data_.view())));
+  EXPECT_EQ(index_->rows_order(), row_order::dataset);
+  const auto approx = search(res_, false);
+  const auto exact  = search(res_, true);
+  auto capped       = [&]() {
+    range_search_params sp;
+    sp.max_k  = 5;
+    sp.select = cuvs::neighbors::range_select::best;
+    auto csr  = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, nq_, n_);
+    range_search(res_,
+                 sp,
+                 *index_,
+                 raft::make_const_mdspan(d_queries_.view()),
+                 raft::make_const_mdspan(d_radii_.view()),
+                 std::nullopt,
+                 csr);
+    return rt::to_host_csr(res_, csr);
+  };
+  const auto best = capped();
+  for (auto mode : {io_mode::pinned, io_mode::buffered, io_mode::direct}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    index_->update_rows(res_, row_file{ordered.path, 8, mode, row_order::index});
+    EXPECT_EQ(index_->rows_order(), row_order::index);
+    rt::expect_identical(search(res_, false), approx);
+    rt::expect_identical(search(res_, true), exact);
+    rt::expect_identical(capped(), best);
+  }
+  const auto rows   = index_ordered(data_, host_ids(res_, *index_), dim_);
+  const auto d_rows = test::to_device(res_, rows, n_, dim_);
+  index_->update_rows(res_, raft::make_const_mdspan(d_rows.view()), row_order::index);
+  rt::expect_identical(search(res_, true), exact);
+  rt::expect_identical(capped(), best);
+  // the wrong order (in every io_mode), an invalid order
+  EXPECT_EQ(index_->row_fingerprint().size(), 18u) << "16 samples and 2 order witnesses";
+  for (auto mode : {io_mode::pinned, io_mode::buffered, io_mode::direct}) {
+    EXPECT_THROW(index_->update_rows(res_, row_file{ordered.path, 8, mode}), raft::logic_error);
+    EXPECT_THROW(index_->update_rows(res_, row_file{file_.path, 8, mode, row_order::index}),
+                 raft::logic_error);
+  }
+  EXPECT_THROW(
+    index_->update_rows(res_, row_file{file_.path, 8, io_mode::pinned, static_cast<row_order>(2)}),
+    raft::logic_error);
+  EXPECT_THROW(
+    index_->update_rows(res_, raft::make_const_mdspan(d_data_.view()), static_cast<row_order>(2)),
+    raft::logic_error);
+  // views in the wrong order fail at the witnesses too, on the device and in pinned host memory
+  EXPECT_THROW(index_->update_rows(res_, raft::make_const_mdspan(d_rows.view())),
+               raft::logic_error);
+  EXPECT_THROW(index_->update_rows(res_, raft::make_const_mdspan(d_data_.view()), row_order::index),
+               raft::logic_error);
+  auto pinned = raft::make_pinned_matrix<float, int64_t>(res_, n_, dim_);
+  std::copy(rows.begin(), rows.end(), pinned.data_handle());
+  const auto pinned_rows =
+    raft::make_host_matrix_view<const float, int64_t>(pinned.data_handle(), n_, dim_);
+  EXPECT_THROW(index_->update_rows(res_, pinned_rows), raft::logic_error);
+  EXPECT_EQ(index_->rows_order(), row_order::index);
+  index_->update_rows(res_, pinned_rows, row_order::index);
+  rt::expect_identical(search(res_, true), exact);
+  index_->update_rows(res_, raft::make_const_mdspan(d_data_.view()));
+  EXPECT_EQ(index_->rows_order(), row_order::dataset);
+  rt::expect_identical(search(res_, true), exact);
+}
+
+/**
+ * With rows smaller than a page, the rows a query takes from a list share pages in an
+ * index-ordered file: an exact search of one query reads the same rows in fewer extents and bytes.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, IndexOrderReadsFewerPages)
+{
+  test::temp_file ordered("ivf_rabitq_ordered");
+  auto ip          = ip_;
+  ip.row_file_path = ordered.path;
+  index_.emplace(build(res_, ip, raft::make_const_mdspan(d_data_.view())));
+  auto reads = [&](const row_file& f) {
+    index_->update_rows(res_, f);
+    const auto s0 = index_->row_file_data()->reader.stats();
+    range_search_params sp;
+    sp.exact = true;
+    auto csr = raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res_, 1, n_);
+    range_search(
+      res_,
+      sp,
+      *index_,
+      raft::make_device_matrix_view<const float, int64_t>(d_queries_.data_handle(), 1, dim_),
+      raft::make_device_vector_view<const float, int64_t>(d_radii_.data_handle(), 1),
+      std::nullopt,
+      csr);
+    raft::resource::sync_stream(res_);
+    const auto s1 = index_->row_file_data()->reader.stats();
+    return std::vector<uint64_t>{
+      s1.records - s0.records, s1.extents - s0.extents, s1.bytes - s0.bytes};
+  };
+  const auto by_id  = reads(row_file{file_.path, 8, io_mode::direct});
+  const auto by_pos = reads(row_file{ordered.path, 8, io_mode::direct, row_order::index});
+  EXPECT_EQ(by_pos[0], by_id[0]) << "the same rows";
+  EXPECT_LT(by_pos[1], by_id[1]);
+  EXPECT_LT(by_pos[2], by_id[2]);
+}
+
+/**
+ * `row_positions`: the position of each dataset id (duplicates too), -1 for ids not in the index;
+ * all ids give the inverse of the id map.
+ */
+TEST_F(IvfRabitqRowFileIndexTest, RowPositions)
+{
+  const auto ids = host_ids(res_, *index_);
+  auto positions = [&](const std::vector<int64_t>& want) {
+    auto d_want = test::to_device(res_, want);
+    auto d_pos  = raft::make_device_vector<int64_t, int64_t>(res_, int64_t(want.size()));
+    row_positions(res_, *index_, raft::make_const_mdspan(d_want.view()), d_pos.view());
+    std::vector<int64_t> pos(want.size());
+    raft::copy(pos.data(), d_pos.data_handle(), want.size(), raft::resource::get_cuda_stream(res_));
+    raft::resource::sync_stream(res_);
+    return pos;
+  };
+  const std::vector<int64_t> some{4321, 0, n_ - 1, 17, 17, n_, -5, 2};
+  const auto pos = positions(some);
+  for (size_t i = 0; i < some.size(); i++) {
+    if (some[i] >= 0 && some[i] < n_) {
+      ASSERT_GE(pos[i], 0) << i;
+      EXPECT_EQ(ids[pos[i]], some[i]) << i;
+    } else {
+      EXPECT_EQ(pos[i], -1) << i;
+    }
+  }
+  std::vector<int64_t> all(n_);
+  std::iota(all.begin(), all.end(), 0);
+  std::shuffle(all.begin(), all.end(), std::mt19937_64(3));
+  const auto pa = positions(all);
+  for (int64_t i = 0; i < n_; i++) {
+    ASSERT_EQ(ids[pa[i]], all[i]) << i;
+  }
+  EXPECT_TRUE(positions({}).empty());
+  auto d_two = raft::make_device_vector<int64_t, int64_t>(res_, 2);
+  auto d_one = raft::make_device_vector<int64_t, int64_t>(res_, 1);
+  EXPECT_THROW(row_positions(res_, *index_, raft::make_const_mdspan(d_two.view()), d_one.view()),
+               raft::logic_error);
+}
+
+namespace {
+
+/** Rows that are copies of one value, but row `k`, which is another. */
+auto one_odd_row(int64_t n, uint32_t dim, int64_t k) -> std::vector<float>
+{
+  std::vector<float> data(n * dim);
+  for (int64_t i = 0; i < n; i++) {
+    for (uint32_t j = 0; j < dim; j++) {
+      data[i * dim + j] = i != k ? 1.0f + 0.01f * j : -1.0f - 0.02f * j;
+    }
+  }
+  return data;
+}
+
+auto build_two_value_index(raft::resources const& res,
+                           const std::vector<float>& data,
+                           int64_t n,
+                           uint32_t dim,
+                           uint32_t n_lists,
+                           const std::string& row_file_path) -> bitplane_index<float, int64_t>
+{
+  auto d = test::to_device(res, data, n, dim);
+  bitplane_index_params ip;
+  ip.metric        = DistanceType::L2Expanded;
+  ip.n_lists       = n_lists;
+  ip.bits_per_dim  = 2;
+  ip.row_file_path = row_file_path;
+  return build(res, ip, raft::make_const_mdspan(d.view()));
+}
+
+}  // namespace
+
+/**
+ * Duplicated rows that the 16 evenly spaced samples cannot tell apart: copies of one value but one
+ * row (at an id that is not sampled, nor are its neighbours), in two lists. The two orders differ
+ * at two records only, the odd row's id and its position; no sample's position is the odd row's
+ * id, so the samples alone would take a dataset-order file attached as index-ordered. The order
+ * witnesses are those two records, so a file in the wrong order is rejected both ways.
+ */
+TEST(IvfRabitqRowFileOrder, WitnessesRejectTheWrongOrderOfDuplicatedRows)
+{
+  raft::resources res;
+  const int64_t n    = 4000;
+  const uint32_t dim = 32;
+  const auto data    = one_odd_row(n, dim, 1234);  // samples: ids 0, 266, ..., 1066, 1333, ...
+  test::temp_file by_id("ivf_rabitq_two_values"), by_pos("ivf_rabitq_two_values_ordered");
+  test::write_bin_file(by_id.path, data.data(), n, dim, sizeof(float), 8);
+  auto index    = build_two_value_index(res, data, n, dim, 2, by_pos.path);
+  const auto ds = file_bytes(by_id.path);
+  const auto ix = file_bytes(by_pos.path);
+  ASSERT_NE(ds, ix) << "the index's order must move the odd row";
+  const auto& fp = index.row_fingerprint();
+  ASSERT_EQ(fp.size(), 18u);
+  // which samples tell the orders apart (the hash of the record a file in the wrong order has)
+  const uint64_t row_b = dim * sizeof(float);
+  auto hash_at         = [&](const std::vector<char>& f, int64_t record) {
+    return detail::bitplane::hash_row(f.data() + 8 + record * row_b, row_b);
+  };
+  // the samples a dataset-order file attached as index-ordered fails (record = position)
+  int tell_index = 0;
+  for (size_t i = 0; i < 16; i++) {
+    tell_index += hash_at(ds, fp[i].position) != fp[i].hash;
+  }
+  EXPECT_EQ(tell_index, 0) << "the samples alone would take a dataset-order file as index-ordered";
+  EXPECT_NE(hash_at(ds, fp[16].position), fp[16].hash) << "witness of the index's order";
+  EXPECT_NE(hash_at(ix, fp[17].id), fp[17].hash) << "witness of dataset order";
+  for (auto mode : {io_mode::pinned, io_mode::buffered, io_mode::direct}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    index.update_rows(res, row_file{by_id.path, 8, mode});
+    index.update_rows(res, row_file{by_pos.path, 8, mode, row_order::index});
+    EXPECT_THROW(index.update_rows(res, row_file{by_id.path, 8, mode, row_order::index}),
+                 raft::logic_error);
+    EXPECT_THROW(index.update_rows(res, row_file{by_pos.path, 8, mode}), raft::logic_error);
+  }
+  test::temp_file out("ivf_rabitq_two_values_reordered");
+  EXPECT_THROW(reorder_rows(res, index, row_file{by_pos.path, 8}, out.path), raft::logic_error);
+  reorder_rows(res, index, row_file{by_id.path, 8}, out.path);
+  EXPECT_EQ(file_bytes(out.path), ix);
+}
+
+/**
+ * An index whose order moves no row (one list: positions in dataset order) writes the same file in
+ * both orders, records no order witnesses, and takes the file in either order.
+ */
+TEST(IvfRabitqRowFileOrder, OneListKeepsTheDatasetOrder)
+{
+  raft::resources res;
+  const int64_t n    = 3000;
+  const uint32_t dim = 32;
+  const auto data    = one_odd_row(n, dim, 1234);
+  test::temp_file by_id("ivf_rabitq_one_list"), by_pos("ivf_rabitq_one_list_ordered");
+  test::write_bin_file(by_id.path, data.data(), n, dim, sizeof(float), 8);
+  auto index     = build_two_value_index(res, data, n, dim, 1, by_pos.path);
+  const auto ids = host_ids(res, index);
+  std::vector<int64_t> iota(n);
+  std::iota(iota.begin(), iota.end(), 0);
+  ASSERT_EQ(ids, iota);
+  EXPECT_EQ(file_bytes(by_id.path), file_bytes(by_pos.path));
+  EXPECT_EQ(index.row_fingerprint().size(), 16u);
+  for (auto order : {row_order::dataset, row_order::index}) {
+    for (const auto* path : {&by_id.path, &by_pos.path}) {
+      index.update_rows(res, row_file{*path, 8, io_mode::direct, order});
+      EXPECT_EQ(index.rows_order(), order);
+    }
+  }
 }
 
 /**

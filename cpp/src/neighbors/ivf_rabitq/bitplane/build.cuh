@@ -10,6 +10,7 @@
 #include "common.cuh"
 #include "rotation.cuh"
 #include "row_file.hpp"
+#include "row_order.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
@@ -427,6 +428,16 @@ auto build(raft::resources const& res,
            bool on_host) -> bitplane_index<T, int64_t>
 {
   check_build_params(params, n_rows, dim);
+  if (!params.row_file_path.empty() && on_host) {
+    // a host dataset mapped from the output file: writing the output would replace the dataset's
+    // file (a device dataset's source is not known here)
+    if (const auto mapped = identity_of_mapping(dataset)) {
+      refuse_output_over_input(*mapped,
+                               "the file the dataset is mapped from",
+                               params.row_file_path,
+                               "ivf_rabitq bit-plane index");
+    }
+  }
   const auto level_bits     = resolve_level_bits(params.bits_per_dim, params.level_bits);
   const auto layout         = make_level_layout(level_bits);
   const bool cosine         = params.metric == cuvs::distance::DistanceType::CosineExpanded;
@@ -691,19 +702,14 @@ auto build(raft::resources const& res,
 
   index.set_rotation_error(measure_rotation_error(res, index));
   // a fingerprint of the dataset, checked when a row file is attached
-  {
-    std::vector<uint64_t> fingerprint;
-    std::vector<T> row(dim);
-    for (const int64_t id : fingerprint_row_ids(n_rows)) {
-      if (on_host) {
-        std::memcpy(row.data(), dataset + id * dim, dim * sizeof(T));
-      } else {
-        raft::copy(row.data(), dataset + id * dim, dim, stream);
-        raft::resource::sync_stream(res);
-      }
-      fingerprint.push_back(hash_row(row.data(), dim * sizeof(T)));
+  index.set_row_fingerprint(make_row_fingerprint(res, index, dataset, on_host));
+  // the rows in the index's order, for row_order::index
+  if (!params.row_file_path.empty()) {
+    if (on_host) {
+      write_index_ordered_rows_from_host(res, index, dataset, params.row_file_path);
+    } else {
+      write_index_ordered_rows(res, index, dataset, params.row_file_path);
     }
-    index.set_row_fingerprint(std::move(fingerprint));
   }
   if (!on_host) {
     index.update_rows(res, raft::make_device_matrix_view<const T, int64_t>(dataset, n_rows, dim));

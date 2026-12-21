@@ -5,6 +5,7 @@
 
 #include "build.cuh"
 #include "codes.cuh"
+#include "row_order.cuh"
 #include "serialize.cuh"
 
 #include <cuvs/neighbors/ivf_rabitq_bitplane.hpp>
@@ -55,6 +56,24 @@ namespace cuvs::neighbors::ivf_rabitq {
                    std::optional<memory_placement> id_map)                                 \
   {                                                                                        \
     *index = detail::bitplane::deserialize_impl<T>(res, is, device_levels, id_map);        \
+  }                                                                                        \
+  void reorder_rows(raft::resources const& res,                                            \
+                    const bitplane_index<T, int64_t>& index,                               \
+                    const row_file& in,                                                    \
+                    const std::string& out_path,                                           \
+                    uint64_t buffer_bytes)                                                 \
+  {                                                                                        \
+    detail::bitplane::reorder_rows<T>(res, index, in, out_path, buffer_bytes);             \
+  }                                                                                        \
+  void row_positions(raft::resources const& res,                                           \
+                     const bitplane_index<T, int64_t>& index,                              \
+                     raft::device_vector_view<const int64_t, int64_t> ids,                 \
+                     raft::device_vector_view<int64_t, int64_t> positions)                 \
+  {                                                                                        \
+    RAFT_EXPECTS(positions.extent(0) == ids.extent(0),                                     \
+                 "ivf_rabitq row_positions: positions must have one entry per id");        \
+    detail::bitplane::row_positions<T>(                                                    \
+      res, index, ids.data_handle(), ids.extent(0), positions.data_handle());              \
   }
 
 CUVS_INST_IVF_RABITQ_BITPLANE_BUILD(float)

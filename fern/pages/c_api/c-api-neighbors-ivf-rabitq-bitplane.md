@@ -109,6 +109,7 @@ struct cuvsIvfRabitqBitplaneIndexParams {
   uint32_t device_levels;
   enum cuvsIvfRabitqBitplanePlacement id_map;
   int64_t batch_size;
+  const char* row_file_path;
 };
 ```
 
@@ -132,6 +133,7 @@ struct cuvsIvfRabitqBitplaneIndexParams {
 | `device_levels` | `uint32_t` | The number of leading code levels (and their factors) kept in device memory; 0 keeps every level there. Level 0 is always in device memory; the others go to pinned host memory. |
 | `id_map` | [`enum cuvsIvfRabitqBitplanePlacement`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneplacement) | Placement of the position -&gt; dataset index map (8 bytes per row). |
 | `batch_size` | `int64_t` | The number of rows encoded per batch of the build. |
+| `row_file_path` | `const char*` | When neither NULL nor empty, the build also writes the dataset to this file in the index's order (CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX): a cuvs-bench binary file (`.fbin` for float32 rows, `.f16bin` / `.hbin` for float16 rows) with a header of two uint32 (rows, dim), whose row `p` is the dataset row at position `p` (so ids and ground truth computed from it are positions, not dataset ids). Attach it with cuvsIvfRabitqBitplaneUpdateRowsFromFile at offset 8 in CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX. A device dataset is gathered on the device; a host dataset is read in order, as cuvsIvfRabitqBitplaneReorderRows reads its input with a zero `buffer_bytes` (a buffer of a quarter of the available host memory). The file is written as `path + ".tmp"`, synced and renamed, so `path` is either complete or untouched. The string is not copied: it must stay valid until the build returns. NULL by default.<br /><br />Do not name the dataset's own file: the write would replace it. A host build refuses a path (or its `.tmp` name) that is the file its dataset is mapped from (the same device and inode); a device build cannot tell where its dataset came from. |
 
 <a id="cuvsivfrabitqbitplaneindexparamscreate"></a>
 ### cuvsIvfRabitqBitplaneIndexParamsCreate
@@ -550,6 +552,27 @@ Row `i` of the dataset has index `i`.
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
+<a id="cuvsivfrabitqbitplaneroworder"></a>
+### cuvsIvfRabitqBitplaneRowOrder
+
+The order of the rows attached to an index for its exact level.
+
+Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous, and the rows a batch takes from a list share pages and coalesce into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads (on Deep-100M with 192-byte rows, \{2,2,2\} levels and batches of 128, about 2x fewer). The build writes an index-ordered file (`row_file_path` of cuvsIvfRabitqBitplaneIndexParams), and cuvsIvfRabitqBitplaneReorderRows writes one from a dataset-order file; cuvsIvfRabitqBitplaneRowPositions finds the rows of dataset ids in it.
+
+```c
+enum cuvsIvfRabitqBitplaneRowOrder {
+  CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET = 0,
+  CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET` | `0` |
+| `CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX` | `1` |
+
 <a id="cuvsivfrabitqbitplaneupdaterows"></a>
 ### cuvsIvfRabitqBitplaneUpdateRows
 
@@ -558,10 +581,11 @@ Attach the rows the exact level of a search reads (non-owning).
 ```c
 cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(cuvsResources_t res,
 cuvsIvfRabitqBitplaneIndex_t index,
-DLManagedTensor* rows);
+DLManagedTensor* rows,
+enum cuvsIvfRabitqBitplaneRowOrder order);
 ```
 
-The rows are the dataset the index was built from, in the same order, with the index's dtype: on the device, or in host memory the device can access (pinned or managed). They must outlive every search; they replace any rows attached before.
+The rows are the dataset the index was built from, in the order `order`, with the index's dtype: on the device, or in host memory the device can access (pinned or managed). They must outlive every search; they replace any rows attached before. They are checked as a row file's are (see cuvsIvfRabitqBitplaneUpdateRowsFromFile): the rows the build sampled must match their hashes at their records in `order`, so rows in the other order fail at an order witness. This copies the sampled rows to the host (at most 18 single-row copies, on the stream of `res`, which is synchronized); a search does no checks.
 
 **Parameters**
 
@@ -570,6 +594,7 @@ The rows are the dataset the index was built from, in the same order, with the i
 | `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
 | `index` | inout | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
 | `rows` | in | `DLManagedTensor*` | tensor [n_rows, dim] of the index's dtype |
+| `order` | in | [`enum cuvsIvfRabitqBitplaneRowOrder`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneroworder) | the order of `rows` (see cuvsIvfRabitqBitplaneRowOrder) |
 
 **Returns**
 
@@ -610,10 +635,11 @@ cuvsIvfRabitqBitplaneIndex_t index,
 const char* path,
 uint64_t offset,
 enum cuvsIvfRabitqBitplaneIoMode io_mode,
+enum cuvsIvfRabitqBitplaneRowOrder order,
 uint32_t io_threads);
 ```
 
-The file holds the dataset rows the index was built from, raw, row-major, in build order: `size * dim` contiguous elements of the index's dtype from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place (for rows `[r0, r0 + n)` of a `.fbin` / `.f16bin` file with a 2 x uint32 header, `offset` is `8 + r0 * dim * element size`). The file is opened when attached (read-only) and checked: it must hold at least `offset + size * dim * element size` bytes, and sampled rows must match the hashes the build recorded (16 rows), which catches most wrong offsets, element types and row orders (not one that keeps the sampled rows in place). The path is never written into a serialized index. With CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED (the recommended default) or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT the index keeps the descriptor for its lifetime, and a search gathers the rows of its exact-level pairs from the file through pinned staging buffers and synchronizes its stream to do so; with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED the rows are read into pinned host memory the index owns (`size * dim * element size` bytes, plus less than 12 KiB) and the file is closed.
+The file holds the dataset rows the index was built from, raw, row-major, in build order or in the index's order (`order`): `size * dim` contiguous elements of the index's dtype from byte `offset` on. The file may hold other data before and after them, so an index built from a range of rows of a larger file reads them in place (for rows `[r0, r0 + n)` of a `.fbin` / `.f16bin` file with a 2 x uint32 header, `offset` is `8 + r0 * dim * element size`). The file is opened when attached (read-only) and checked: it must hold at least `offset + size * dim * element size` bytes, and the rows the build sampled must match their hashes at their records (16 rows and two order witnesses, at their ids in dataset order, at their positions in the index's order). This catches most wrong offsets, element types and row permutations, and every file attached in the wrong order (it fails at a witness). The path is never written into a serialized index. With CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED (the recommended default) or CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT the index keeps its descriptors while the file is attached (with CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED one per reader thread, see cuvsIvfRabitqBitplaneIoMode), and a search gathers the rows of its exact-level pairs from the file through pinned staging buffers and synchronizes its stream to do so; with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED the rows are read into pinned host memory the index owns (`size * dim * element size` bytes, plus less than 12 KiB) and the file is closed.
 
 **Parameters**
 
@@ -624,7 +650,93 @@ The file holds the dataset rows the index was built from, raw, row-major, in bui
 | `path` | in | `const char*` | the file |
 | `offset` | in | `uint64_t` | byte offset of the first row (a multiple of the element size) |
 | `io_mode` | in | [`enum cuvsIvfRabitqBitplaneIoMode`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneiomode) | how the rows are read (see cuvsIvfRabitqBitplaneIoMode): CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED is the default of the C++ API |
+| `order` | in | [`enum cuvsIvfRabitqBitplaneRowOrder`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneroworder) | the order of the rows in the file (see cuvsIvfRabitqBitplaneRowOrder) |
 | `io_threads` | in | `uint32_t` | the most threads (a bounded OpenMP team of the searching thread, each with one read in flight) that read the rows of one search call (with CUVS_IVF_RABITQ_BITPLANE_IO_PINNED: the rows of the attach); 0 picks four times the hardware threads, between 16 and 64 |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplaneindexgetrowsorder"></a>
+### cuvsIvfRabitqBitplaneIndexGetRowsOrder
+
+The order of the rows attached to an index (see cuvsIvfRabitqBitplaneRowOrder)
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneIndexGetRowsOrder(
+cuvsIvfRabitqBitplaneIndex_t index, enum cuvsIvfRabitqBitplaneRowOrder* order);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `order` | out | [`enum cuvsIvfRabitqBitplaneRowOrder*`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneroworder) | the order of the attached rows (CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET when none are attached) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanereorderrows"></a>
+### cuvsIvfRabitqBitplaneReorderRows
+
+Write the rows of a dataset-order row file in the index's order.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneReorderRows(cuvsResources_t res,
+cuvsIvfRabitqBitplaneIndex_t index,
+const char* path,
+uint64_t offset,
+enum cuvsIvfRabitqBitplaneIoMode io_mode,
+uint32_t io_threads,
+const char* out_path,
+uint64_t buffer_bytes);
+```
+
+The rows of the input file (as in cuvsIvfRabitqBitplaneUpdateRowsFromFile, in CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET; checked against the build's fingerprint) go to `out_path` as a cuvs-bench binary file: a header of two uint32 (rows, dim), then the rows of positions 0, 1, ... (what `row_file_path` of cuvsIvfRabitqBitplaneIndexParams writes at build). Attach it with cuvsIvfRabitqBitplaneUpdateRowsFromFile at offset 8 in CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX. `out_path` is written as `out_path + ".tmp"`, synced and renamed, so it is either complete or untouched. An `out_path` that would replace or truncate the input (`out_path` or `out_path + ".tmp"` is the input file: the same device and inode, also through a link) is refused before anything is written.
+
+Memory and reads: the output is assembled in a host buffer of `floor(buffer_bytes / row bytes)` rows (at least one, at most all of them), one range of positions at a time, and the input is read in order once per range, 64 MiB at a time (with O_DIRECT unless `io_mode` is CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED). On top of the buffer: the 64 MiB input block and a host copy of the id map's inverse (8 bytes per row). The default buffer is a quarter of the host memory available at the call (`MemAvailable`), at least 256 MiB and at most a quarter of the host's memory; pass `buffer_bytes` to bound it further (each halving doubles the passes over the input).
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index built from the rows |
+| `path` | in | `const char*` | the dataset-order row file |
+| `offset` | in | `uint64_t` | byte offset of its first row (a multiple of the element size) |
+| `io_mode` | in | [`enum cuvsIvfRabitqBitplaneIoMode`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneiomode) | how the input is read (see cuvsIvfRabitqBitplaneIoMode) |
+| `io_threads` | in | `uint32_t` | the most threads that read the input (0: as in cuvsIvfRabitqBitplaneUpdateRowsFromFile) |
+| `out_path` | in | `const char*` | the file to write |
+| `buffer_bytes` | in | `uint64_t` | bytes of the output buffer; 0: a quarter of the available host memory (at least 256 MiB, at most a quarter of the host's memory) |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsivfrabitqbitplanerowpositions"></a>
+### cuvsIvfRabitqBitplaneRowPositions
+
+The index positions of dataset ids: where their rows are in an index-ordered row file.
+
+```c
+cuvsError_t cuvsIvfRabitqBitplaneRowPositions(cuvsResources_t res,
+cuvsIvfRabitqBitplaneIndex_t index,
+DLManagedTensor* ids,
+DLManagedTensor* positions);
+```
+
+`positions[i]` is the position `p` whose dataset row is `ids[i]`, or -1 if `ids[i]` is not in the index. One pass over the id map (after a sort of `ids`), on the stream of `res`.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `index` | in | [`cuvsIvfRabitqBitplaneIndex_t`](/api-reference/c-api-neighbors-ivf-rabitq-bitplane#cuvsivfrabitqbitplaneindex-t) | the index |
+| `ids` | in | `DLManagedTensor*` | int64 device tensor [n] of dataset ids |
+| `positions` | out | `DLManagedTensor*` | int64 device tensor [n] |
 
 **Returns**
 

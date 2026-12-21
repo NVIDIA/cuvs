@@ -42,6 +42,10 @@ static_assert(static_cast<int>(bp::io_mode::pinned) == CUVS_IVF_RABITQ_BITPLANE_
                 static_cast<int>(bp::io_mode::buffered) == CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED &&
                 static_cast<int>(bp::io_mode::direct) == CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT,
               "cuvsIvfRabitqBitplaneIoMode must match ivf_rabitq::io_mode");
+static_assert(static_cast<int>(bp::row_order::dataset) ==
+                  CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET &&
+                static_cast<int>(bp::row_order::index) == CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX,
+              "cuvsIvfRabitqBitplaneRowOrder must match ivf_rabitq::row_order");
 
 /** A bit-plane index with float32 or float16 rows, or nothing before a build or a load. */
 struct cuvsIvfRabitqBitplaneIndex {
@@ -93,7 +97,27 @@ auto convert_index_params(const cuvsIvfRabitqBitplaneIndexParams& p) -> bp::bitp
   out.device_levels                = p.device_levels;
   out.id_map                       = static_cast<bp::memory_placement>(p.id_map);
   out.batch_size                   = p.batch_size;
+  if (p.row_file_path != nullptr) { out.row_file_path = p.row_file_path; }
   return out;
+}
+
+auto io_mode_of(cuvsIvfRabitqBitplaneIoMode io_mode) -> bp::io_mode
+{
+  RAFT_EXPECTS(io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED ||
+                 io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED ||
+                 io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT,
+               "Unknown io mode %d",
+               static_cast<int>(io_mode));
+  return static_cast<bp::io_mode>(io_mode);
+}
+
+auto row_order_of(cuvsIvfRabitqBitplaneRowOrder order) -> bp::row_order
+{
+  RAFT_EXPECTS(order == CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_DATASET ||
+                 order == CUVS_IVF_RABITQ_BITPLANE_ROW_ORDER_INDEX,
+               "Unknown row order %d",
+               static_cast<int>(order));
+  return static_cast<bp::row_order>(order);
 }
 
 auto convert_search_params(const cuvsIvfRabitqBitplaneRangeSearchParams& p)
@@ -230,6 +254,7 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexParamsCreate(
     p->device_levels                = d.device_levels;
     p->id_map                       = static_cast<cuvsIvfRabitqBitplanePlacement>(d.id_map);
     p->batch_size                   = d.batch_size;
+    p->row_file_path                = nullptr;  // d.row_file_path is empty: no file
     std::copy(d.level_bits.begin(), d.level_bits.end(), p->level_bits);
     *params = p;
   });
@@ -411,12 +436,14 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneBuild(cuvsResources_t res,
 
 extern "C" cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(cuvsResources_t res,
                                                        cuvsIvfRabitqBitplaneIndex_t index,
-                                                       DLManagedTensor* rows_tensor)
+                                                       DLManagedTensor* rows_tensor,
+                                                       cuvsIvfRabitqBitplaneRowOrder order)
 {
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(rows_tensor != nullptr, "rows must not be NULL");
-    auto res_ptr     = reinterpret_cast<raft::resources*>(res);
-    const auto& rows = rows_tensor->dl_tensor;
+    const auto row_order = row_order_of(order);
+    auto res_ptr         = reinterpret_cast<raft::resources*>(res);
+    const auto& rows     = rows_tensor->dl_tensor;
     with_index(index, [&](auto& idx) {
       using T = typename std::decay_t<decltype(idx)>::value_type;
       RAFT_EXPECTS(rows.dtype.code == kDLFloat && rows.dtype.bits == 8 * sizeof(T),
@@ -426,12 +453,14 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneUpdateRows(cuvsResources_t res,
         idx.update_rows(
           *res_ptr,
           cuvs::core::from_dlpack<raft::device_matrix_view<const T, int64_t, raft::row_major>>(
-            rows_tensor));
+            rows_tensor),
+          row_order);
       } else {
         idx.update_rows(
           *res_ptr,
           cuvs::core::from_dlpack<raft::host_matrix_view<const T, int64_t, raft::row_major>>(
-            rows_tensor));
+            rows_tensor),
+          row_order);
       }
     });
   });
@@ -442,21 +471,60 @@ extern "C" cuvsError_t cuvsIvfRabitqBitplaneUpdateRowsFromFile(cuvsResources_t r
                                                                const char* path,
                                                                uint64_t offset,
                                                                cuvsIvfRabitqBitplaneIoMode io_mode,
+                                                               cuvsIvfRabitqBitplaneRowOrder order,
                                                                uint32_t io_threads)
 {
   return cuvs::core::translate_exceptions([=] {
     RAFT_EXPECTS(path != nullptr, "path must not be NULL");
-    RAFT_EXPECTS(io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_PINNED ||
-                   io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED ||
-                   io_mode == CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT,
-                 "Unknown io mode %d",
-                 static_cast<int>(io_mode));
+    const bp::row_file file{
+      std::string(path), offset, io_mode_of(io_mode), row_order_of(order), io_threads};
     auto res_ptr = reinterpret_cast<raft::resources*>(res);
-    with_index(index, [&](auto& idx) {
-      idx.update_rows(
-        *res_ptr,
-        bp::row_file{std::string(path), offset, static_cast<bp::io_mode>(io_mode), io_threads});
+    with_index(index, [&](auto& idx) { idx.update_rows(*res_ptr, file); });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneIndexGetRowsOrder(cuvsIvfRabitqBitplaneIndex_t index,
+                                                              cuvsIvfRabitqBitplaneRowOrder* order)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(order != nullptr, "order must not be NULL");
+    with_index(index, [&](const auto& idx) {
+      *order = static_cast<cuvsIvfRabitqBitplaneRowOrder>(idx.rows_order());
     });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneReorderRows(cuvsResources_t res,
+                                                        cuvsIvfRabitqBitplaneIndex_t index,
+                                                        const char* path,
+                                                        uint64_t offset,
+                                                        cuvsIvfRabitqBitplaneIoMode io_mode,
+                                                        uint32_t io_threads,
+                                                        const char* out_path,
+                                                        uint64_t buffer_bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(path != nullptr && out_path != nullptr, "path and out_path must not be NULL");
+    const bp::row_file in{
+      std::string(path), offset, io_mode_of(io_mode), bp::row_order::dataset, io_threads};
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    with_index(index, [&](const auto& idx) {
+      bp::reorder_rows(*res_ptr, idx, in, std::string(out_path), buffer_bytes);
+    });
+  });
+}
+
+extern "C" cuvsError_t cuvsIvfRabitqBitplaneRowPositions(cuvsResources_t res,
+                                                         cuvsIvfRabitqBitplaneIndex_t index,
+                                                         DLManagedTensor* ids,
+                                                         DLManagedTensor* positions)
+{
+  return cuvs::core::translate_exceptions([=] {
+    namespace rc = cuvs::neighbors::range_c;
+    auto ids_v   = rc::device_vector<const int64_t>(ids, "ids");
+    auto pos_v   = rc::device_vector<int64_t>(positions, "positions");
+    auto res_ptr = reinterpret_cast<raft::resources*>(res);
+    with_index(index, [&](const auto& idx) { bp::row_positions(*res_ptr, idx, ids_v, pos_v); });
   });
 }
 
