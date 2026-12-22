@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <random>
 #include <vector>
 
 /* This test takes advantage of the fact that make_blobs generates balanced clusters.
@@ -665,5 +666,103 @@ TEST(KmeansBalancedBinary, IncrementalCentersMatchSinglePass)
     }
   }
 }
+
+/*
+ * predict labels every row with a center that is nearest up to rounding, for each input type and
+ * metric: FP32 rows, FP16 rows, and 8-bit rows (FP16 and 8-bit rows go through the FP16 kernel
+ * where it exists; 8-bit rows are converted in several L2-sized chunks at this shape).
+ */
+template <typename DataT>
+void check_predict_assigns_nearest(cuvs::distance::DistanceType metric)
+{
+  raft::resources handle;
+  auto stream                = raft::resource::get_cuda_stream(handle);
+  constexpr int64_t n_rows   = 80000;
+  constexpr int64_t dim      = 256;
+  constexpr int64_t n_center = 16;
+  std::mt19937 gen(42);
+
+  // Values the public API maps exactly: 8-bit inputs are scaled by 1/128 (int8) or 1/256 (uint8).
+  std::vector<DataT> x(n_rows * dim);
+  std::vector<float> mapped(n_rows * dim);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    if constexpr (std::is_same_v<DataT, uint8_t>) {
+      const int v = std::uniform_int_distribution<int>(0, 255)(gen);
+      x[i]        = static_cast<uint8_t>(v);
+      mapped[i]   = v / 256.0f;
+    } else {
+      const int v = std::uniform_int_distribution<int>(-127, 127)(gen);
+      mapped[i]   = v / 128.0f;
+      if constexpr (std::is_same_v<DataT, int8_t>) {
+        x[i] = static_cast<int8_t>(v);
+      } else {
+        x[i] = static_cast<DataT>(mapped[i]);
+      }
+    }
+  }
+  std::vector<float> centers(n_center * dim);
+  for (auto& c : centers) {
+    c = std::uniform_real_distribution<float>(-1.0f, 1.0f)(gen);
+  }
+
+  auto d_x       = raft::make_device_matrix<DataT, int64_t>(handle, n_rows, dim);
+  auto d_centers = raft::make_device_matrix<float, int64_t>(handle, n_center, dim);
+  auto d_labels  = raft::make_device_vector<uint32_t, int64_t>(handle, n_rows);
+  raft::update_device(d_x.data_handle(), x.data(), x.size(), stream);
+  raft::update_device(d_centers.data_handle(), centers.data(), centers.size(), stream);
+  cuvs::cluster::kmeans::balanced_params params;
+  params.metric = metric;
+  cuvs::cluster::kmeans::predict(handle,
+                                 params,
+                                 raft::make_const_mdspan(d_x.view()),
+                                 raft::make_const_mdspan(d_centers.view()),
+                                 d_labels.view());
+  std::vector<uint32_t> labels(n_rows);
+  raft::update_host(labels.data(), d_labels.data_handle(), n_rows, stream);
+  raft::resource::sync_stream(handle);
+
+  // Smaller is nearer. The tolerance covers FP16 centers and TF32 products, far below the gap to a
+  // wrong center in all but near-ties.
+  auto score = [&](int64_t row, int64_t center) {
+    double dot = 0, xx = 0, cc = 0;
+    for (int64_t j = 0; j < dim; ++j) {
+      const double a = mapped[row * dim + j];
+      const double b = centers[center * dim + j];
+      dot += a * b;
+      xx += a * a;
+      cc += b * b;
+    }
+    switch (metric) {
+      case cuvs::distance::DistanceType::InnerProduct: return -dot;
+      case cuvs::distance::DistanceType::CosineExpanded: return 1 - dot / std::sqrt(xx * cc);
+      default: return xx - 2 * dot + cc;
+    }
+  };
+  const double tol   = metric == cuvs::distance::DistanceType::CosineExpanded ? 2e-3 : 5e-2;
+  int64_t mislabeled = 0;
+  for (int64_t row = 0; row < n_rows; ++row) {
+    ASSERT_LT(labels[row], n_center);
+    double best = score(row, 0);
+    for (int64_t c = 1; c < n_center; ++c) {
+      best = std::min(best, score(row, c));
+    }
+    if (score(row, labels[row]) > best + tol) { ++mislabeled; }
+  }
+  EXPECT_EQ(mislabeled, 0);
+}
+
+class KmeansBalancedPredictNearest : public ::testing::TestWithParam<cuvs::distance::DistanceType> {
+};
+
+TEST_P(KmeansBalancedPredictNearest, Float) { check_predict_assigns_nearest<float>(GetParam()); }
+TEST_P(KmeansBalancedPredictNearest, Half) { check_predict_assigns_nearest<half>(GetParam()); }
+TEST_P(KmeansBalancedPredictNearest, Int8) { check_predict_assigns_nearest<int8_t>(GetParam()); }
+TEST_P(KmeansBalancedPredictNearest, Uint8) { check_predict_assigns_nearest<uint8_t>(GetParam()); }
+
+INSTANTIATE_TEST_CASE_P(KmeansBalancedTests,
+                        KmeansBalancedPredictNearest,
+                        ::testing::Values(cuvs::distance::DistanceType::L2Expanded,
+                                          cuvs::distance::DistanceType::CosineExpanded,
+                                          cuvs::distance::DistanceType::InnerProduct));
 
 }  // namespace cuvs

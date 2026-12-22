@@ -27,7 +27,22 @@ namespace detail {
 
 namespace {
 
-/** Rows per cuTile launch when the candidates do not fit in L2.
+/**
+ * Rows per cuTile launch when the candidates fill most of L2.
+ *
+ * Why batching helps: the grid covers rows only, and every CTA sweeps all candidates tile by tile.
+ * The CTAs running at the same time hit L2 only while they read the same candidate tiles. In one
+ * large launch, new CTAs start whenever older ones finish, so the running CTAs drift to different
+ * points of the sweep and, once the candidates do not fit in L2, re-read them from DRAM. Each
+ * launch boundary restarts all CTAs at the first candidate tile together.
+ *
+ * Why 32768: an empirical choice, not a derived one. On B200 (148 SMs, 1M rows, candidates 0.8-10x
+ * L2), no batching was up to 1.86x slower. Larger batches let CTAs drift again (227,328 rows: up to
+ * 1.46x slower). A batch of exactly one wave was no faster: 18,944 rows (one wave of 128-row tiles)
+ * tied at d <= 1024 and was 12-19% slower with the 256-row high-dim tile; 37,888 rows (one wave of
+ * 256-row tiles) tied at d <= 1024 and was 6-10% slower at d = 3072. 32768 (1.7 waves of 128-row
+ * tiles, 0.86 wave of 256-row tiles) was the fastest or within noise on every shape tried.
+ *
  * cuTile requires each new batch to be 16-byte aligned.
  */
 constexpr int64_t kFused1nnCutileL2RowBatch = 32768;
@@ -359,13 +374,15 @@ void launch_fused_1nn_tile(raft::resources const& handle,
     use_strict_abi &&
     should_use_high_dim_tile<DataT>(n, k, capabilities.cc_major, capabilities.cc_minor);
 
-  // Row batching for L2-optimization
+  // Batch rows (see kFused1nnCutileL2RowBatch) once the candidates fill more than 80% of L2. On
+  // B200, batching was already 1.2x faster at 0.81x L2 and made no consistent difference below 0.8x
+  // L2.
+  const auto& props = raft::resource::get_device_properties(handle);
   const auto candidate_bytes =
     static_cast<int64_t>(n) * static_cast<int64_t>(k) * static_cast<int64_t>(sizeof(DataT));
-  const int64_t row_batch =
-    candidate_bytes > raft::resource::get_device_properties(handle).l2CacheSize
-      ? kFused1nnCutileL2RowBatch
-      : fused_1nn_cutile_max_batch_m<DataT>;
+  const int64_t row_batch = candidate_bytes * 5 > static_cast<int64_t>(props.l2CacheSize) * 4
+                              ? kFused1nnCutileL2RowBatch
+                              : fused_1nn_cutile_max_batch_m<DataT>;
 
   const auto stream = raft::resource::get_cuda_stream(handle);
   for (int64_t offset = 0; offset < static_cast<int64_t>(m);) {

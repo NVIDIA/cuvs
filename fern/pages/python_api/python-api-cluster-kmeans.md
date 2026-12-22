@@ -25,8 +25,8 @@ Hyper-parameters for the kmeans algorithm
 | `tol` | `float` | Relative tolerance with regards to inertia to declare convergence. |
 | `n_init` | `int` | Number of instance k-means algorithm will be run with different seeds |
 | `oversampling_factor` | `double` | Oversampling factor for use in the k-means\|\| algorithm |
-| `batch_samples` | `int` | Number of samples to process in each batch for tiled 1NN computation. Useful to optimize/control memory footprint. Default tile is [batch_samples x n_clusters]. |
-| `batch_centroids` | `int` | Number of centroids to process in each batch. If 0, uses n_clusters. |
+| `batch_samples` | `int` | Row tile of the unfused nearest-centroid kernel (capped at 8192). Device data is split into batches automatically: the fewest batches whose rows fit a 4 GiB budget each, each a multiple of 512 x (number of SMs) rows. FP16 rows that need an FP32 copy are converted in smaller chunks that fit in L2. |
+| `batch_centroids` | `int` | Number of centroids to process in each batch. If 0, uses n_clusters (still capped at 8192 by the unfused kernel). |
 | `init_size` | `int` | Number of samples to draw for KMeansPlusPlus initialization with host (out-of-core) data. When set to 0, uses the heuristic min(3 * n_clusters, n_samples). Default: 0. |
 | `device_buffer_samples` | `int, default=0` | Number of samples to process per GPU batch when fitting with host (numpy) data. The default, 0, uses n_samples: a single host input matrix is processed all at once using one full-dataset input buffer on the GPU, even when a stream pool is configured. Set a positive value less than n_samples to stream that matrix in smaller batches. Only used by the batched (host-data) code path. Reducing device_buffer_samples can help reduce GPU memory pressure but increases overhead as the number of times centroid adjustments are computed increases. Multiple batches use one input buffer without a stream pool and two when an auxiliary stream enables transfer/compute overlap. Resources have no stream pool by default, so transfers and compute are serialized. Call ``resources.set_stream_pool(1)`` before fitting to enable overlap for multiple batches. Each input buffer uses approximately ``device_buffer_samples * n_features * X.dtype.itemsize`` bytes, excluding algorithm workspaces and optional sample-weight buffers. Substitute n_samples for device_buffer_samples in this estimate when it is 0. |
 | `hierarchical` | `bool` | Whether to use hierarchical (balanced) kmeans or not |
@@ -149,15 +149,15 @@ Compute cluster cost given an input matrix and existing centroids
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `X` | `Input CUDA array interface compliant matrix shape (m, k)` |  |
-| `centroids` | `Input CUDA array interface compliant matrix shape` | (n_clusters, k) |
+| `X` | `Input CUDA array interface compliant matrix shape (m, k)` | Supported dtypes are float32, float64 and float16. |
+| `centroids` | `Input CUDA array interface compliant matrix shape` | (n_clusters, k). Must be float32 when X is float16, otherwise the same dtype as X. |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `inertia` | `float` | The cluster cost between the input matrix and existing centroids |
+| `inertia` | `float` | The cluster cost between the input matrix and existing centroids. For float16 X it is accumulated in float32. |
 
 **Examples**
 
@@ -218,9 +218,9 @@ fits. Configure both pools before calling ``fit``.
 | Name | Type | Description |
 | --- | --- | --- |
 | `params` | `KMeansParams` | Parameters to use to fit KMeans model.  For host data, ``params.device_buffer_samples`` controls how many samples are sent to the GPU per batch. |
-| `X` | `array-like` | Training instances, shape (m, k).  Accepts both device arrays (cupy / CUDA array interface) and host arrays (numpy). |
-| `centroids` | `Optional writable CUDA array interface compliant matrix` | shape (n_clusters, k) |
-| `sample_weights` | `Optional weights per observation.  Must reside on` | the same memory space as X (device or host).<br />default: None |
+| `X` | `array-like` | Training instances, shape (m, k).  Accepts both device arrays (cupy / CUDA array interface) and host arrays (numpy). Supported dtypes are float32, float64 and float16. float16 input must be on device; centroid updates, norms and inertia are then computed in float32, and the centroids are float32. |
+| `centroids` | `Optional writable CUDA array interface compliant matrix` | shape (n_clusters, k). Must be float32 when X is float16, otherwise the same dtype as X. |
+| `sample_weights` | `Optional weights per observation.  Must reside on` | the same memory space as X (device or host). Must be float32 when X is float16.<br />default: None |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Returns**
@@ -284,9 +284,9 @@ Predict clusters with the k-means algorithm
 | Name | Type | Description |
 | --- | --- | --- |
 | `params` | `KMeansParams` | Parameters to used in fitting KMeans model |
-| `X` | `Input CUDA array interface compliant matrix shape (m, k)` |  |
-| `centroids` | `CUDA array interface compliant matrix, calculated by fit` | shape (n_clusters, k) |
-| `sample_weights` | `Optional input CUDA array interface compliant matrix shape` | (n_clusters, 1) default: None |
+| `X` | `Input CUDA array interface compliant matrix shape (m, k)` | Supported dtypes are float32, float64 and float16. |
+| `centroids` | `CUDA array interface compliant matrix, calculated by fit` | shape (n_clusters, k). Must be float32 when X is float16, otherwise the same dtype as X. |
+| `sample_weights` | `Optional input CUDA array interface compliant matrix shape` | (n_clusters, 1). Must be float32 when X is float16.<br />default: None |
 | `labels` | `Optional preallocated CUDA array interface matrix shape (m, 1)` | to hold the output |
 | `normalize_weight` | `bool` | True if the weights should be normalized |
 | `resources` | `cuvs.common.Resources, optional` |  |

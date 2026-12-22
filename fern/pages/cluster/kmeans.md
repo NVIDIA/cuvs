@@ -363,8 +363,8 @@ Balanced K-Means encourages more even cluster sizes. It is useful when clusters 
 | `tol` | `1e-4` | Relative inertia tolerance used for convergence. |
 | `n_init` | `1` | Number of independent runs with different seeds. More runs can improve quality but multiply build time. |
 | `oversampling_factor` | `2.0` | Oversampling factor used by k-means parallel initialization. |
-| `batch_samples` | `32768` | Number of samples per tile for the nearest-centroid computation. Lower values reduce temporary memory. |
-| `batch_centroids` | `0` | Number of centroids per tile. `0` means all centroids. Lower values reduce temporary memory. |
+| `batch_samples` | `32768` | Row tile of the unfused nearest-centroid kernel (capped at 8192). Device-resident data is batched automatically: the fewest batches whose rows fit a 4 GiB budget each, each a multiple of 512 × (number of SMs) rows. |
+| `batch_centroids` | `0` | Number of centroids per tile of the unfused nearest-centroid kernel (at most 8192). `0` means all centroids. Lower values reduce temporary memory. |
 | `init_size` | `0` | Number of rows sampled for k-means++ initialization on host-data paths. `0` uses the default heuristic. |
 | `device_buffer_samples` | `0` | Number of host rows streamed to the GPU per batch. For a single host matrix, the default `0` processes all rows at once using one full-dataset GPU input buffer. Set a positive value smaller than the row count to stream smaller batches. |
 | `hierarchical` | `false` | Enables hierarchical, balanced K-Means in C and Python. |
@@ -381,7 +381,7 @@ Use `KMeansPlusPlus` initialization for most workloads. Increase `n_init` when q
 
 Tune `max_iter` and `tol` together. If `n_iter` often reaches `max_iter`, increase `max_iter` or relax `tol`. If inertia stops improving early, lowering `max_iter` can reduce runtime.
 
-Use `batch_samples` and `batch_centroids` to control device memory for device-resident data. Smaller tiles reduce temporary memory but add more tiled work.
+Use `batch_samples` and `batch_centroids` to bound the distance tile of the unfused nearest-centroid kernel. Device-resident data is split into batches automatically, at most 4 GiB of rows each; FP16 rows that need an FP32 copy are converted in smaller chunks that fit in L2.
 
 Use `device_buffer_samples` when fitting host-resident datasets that do not fit on the GPU. Smaller batches reduce GPU memory pressure, while larger batches reduce transfer and launch overhead.
 
@@ -399,8 +399,8 @@ Variables:
 - `D`: Number of features per row.
 - `K`: Number of clusters, or centroids.
 - `S`: Number of samples processed in one GPU batch.
-- `T_s`: Sample tile size, controlled by `batch_samples`.
-- `T_c`: Centroid tile size, controlled by `batch_centroids`; if `batch_centroids = 0`, use `K`.
+- `T_s`: Sample tile size of the unfused kernel: `min(batch_samples, 8192)`.
+- `T_c`: Centroid tile size of the unfused kernel: `min(batch_centroids, 8192)`, or 8192 when `batch_centroids` is 0.
 - `B_x`: Bytes per input element.
 - `B_c`: Bytes per centroid element.
 - `B_l`: Bytes per output label.
