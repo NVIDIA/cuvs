@@ -57,7 +57,7 @@ import org.apache.lucene.util.InfoStream;
  *
  * @since 25.10
  */
-public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter {
+public class CuVS2510GPUVectorsWriter extends CompatKnnVectorsWriter {
 
   private static final long SHALLOW_RAM_BYTES_USED =
       shallowSizeOfInstance(CuVS2510GPUVectorsWriter.class);
@@ -607,17 +607,17 @@ public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter {
       CagraIndexParams mergeParams =
           CagraIndexParamsFactory.create(
               gpuSearchParams, inputs.mergedVectorCount(), fieldInfo.getVectorDimension());
-      try (CagraIndex mergedIndex =
-          CagraIndex.merge(
-              indexes.toArray(new CagraIndex[indexes.size()]), mergeParams, inputs.rowFilter())) {
-        Path tmpFile =
-            Files.createTempFile(getCuVSResourcesInstance().tempDirectory(), "mergedindex", "cag");
-        try {
-          mergedIndex.serialize(new IndexOutputOutputStream(cuvsIndex), tmpFile);
-        } finally {
-          // cuVS removes the file once it has read it back, but not when serializing failed.
-          Files.deleteIfExists(tmpFile);
-        }
+      // The merge API takes a caller-owned concatenation, so build it on the device from the
+      // indexes' own data sets, in inputs.readers() order. Rows that did not survive the merge are
+      // dropped there too, so no vector passes through the Java heap. The data set stays ours and
+      // has to outlive the index that views it.
+      CagraIndex[] indexesArray = indexes.toArray(new CagraIndex[indexes.size()]);
+      try (var mergedDataset =
+              inputs.rowFilter() == null
+                  ? CagraIndex.concatenateDatasets(indexesArray)
+                  : CagraIndex.concatenateAndFilterDatasets(indexesArray, inputs.rowFilter());
+          CagraIndex mergedIndex = CagraIndex.merge(indexesArray, mergedDataset, mergeParams)) {
+        writeIndexBytes(mergedIndex);
       }
     } catch (Throwable t) {
       // Close failures are attached to the one in flight, so that it is the one that propagates.
@@ -629,6 +629,20 @@ public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter {
     Throwable failure = Utils.closeAll(null, indexes.toArray(new AutoCloseable[0]));
     if (failure != null) {
       throw failure;
+    }
+  }
+
+  /**
+   * Appends {@code index}'s serialized bytes to the cuVS index output.
+   */
+  private void writeIndexBytes(CagraIndex index) throws Throwable {
+    Path tmpFile =
+        Files.createTempFile(getCuVSResourcesInstance().tempDirectory(), "mergedindex", "cag");
+    try {
+      index.serialize(new IndexOutputOutputStream(cuvsIndex), tmpFile);
+    } finally {
+      // cuVS removes the file once it has read it back, but not when serializing failed.
+      Files.deleteIfExists(tmpFile);
     }
   }
 
@@ -664,10 +678,11 @@ public class CuVS2510GPUVectorsWriter extends KnnVectorsWriter {
   }
 
   /**
-   * Write field for merging.
+   * Merges one field: merges the CAGRA indexes of the segments on the GPU when it can, and
+   * otherwise builds a new index from the merged vectors.
    */
   @Override
-  public void mergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
+  void doMergeOneField(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
     flatVectorsWriter.mergeOneField(fieldInfo, mergeState);
     if (mergeCagraIndexes(fieldInfo, mergeState) == false) {
       vectorBasedMerge(fieldInfo, mergeState);

@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
@@ -31,6 +32,36 @@ struct base_params {
  * @defgroup kmeans_params k-means hyperparameters
  * @{
  */
+
+/**
+ * CAGRA settings for the optional approximate nearest-centroid assignment of Lloyd's k-means (see
+ * `params::use_ann_for_assignment`): the build parameters of the CAGRA index over the centroids
+ * and the search parameters used to find each point's nearest centroid.
+ *
+ * The defaults differ from CAGRA's own: the graph is built with NN-descent
+ * (`graph_build_params` holds `nn_descent_params`, which is faster than IVF-PQ for the small
+ * centroid sets built here, and is not left to CAGRA's heuristic), and `search_params::itopk_size`
+ * is 32 (CAGRA's default is 64), which keeps the centroid quality while making the search faster.
+ *
+ * The following `index_params` fields are always overridden, since the feature relies on them:
+ * `metric` is set to L2Expanded, `attach_dataset_on_build` to true, and `graph_degree` and
+ * `intermediate_graph_degree` are clamped to `n_clusters - 1` (an NN-descent `graph_degree` is
+ * aligned with the clamped `intermediate_graph_degree`). ACE graph build params (`ace_params`) are
+ * not supported for the centroid index: they log a warning and brute force is used.
+ */
+struct ann_assignment_params {
+  /** CAGRA index (build) parameters of the centroid index. */
+  cuvs::neighbors::cagra::index_params index_params;
+  /** CAGRA search parameters used to find each point's nearest centroid. */
+  cuvs::neighbors::cagra::search_params search_params;
+
+  ann_assignment_params()
+  {
+    index_params.graph_build_params = cuvs::neighbors::cagra::graph_build_params::nn_descent_params(
+      index_params.intermediate_graph_degree);
+    search_params.itopk_size = 32;
+  }
+};
 
 /**
  * Simple object to specify hyper-parameters to the kmeans algorithm.
@@ -166,6 +197,40 @@ struct params : base_params {
    * count. This is ignored by device-data overloads.
    */
   int64_t device_buffer_samples = 0;
+
+  /**
+   * Use approximate nearest neighbor search (a CAGRA index built over the centroids) instead of
+   * brute force for the nearest-centroid assignment (E-step) of `fit` and `predict`.
+   *
+   * ANN assignment only pays off when `n_clusters` is very large: for small `n_clusters` it is
+   * slower than brute force. There is no automatic threshold, so benchmark on your own data and
+   * hardware.
+   *
+   * In `fit` the ANN index is rebuilt over the current centroids on EVERY Lloyd iteration (the
+   * centroids move each iteration, so the index is never reused), and each point is assigned its
+   * approximate nearest centroid (top-1) from that fresh index. The CAGRA build and search
+   * settings come from `ann_params` (defaults, see `ann_assignment_params`, are used when it is
+   * `std::nullopt`); a larger `itopk_size` is more accurate and slower.
+   *
+   * Only `float` data is supported; other data types log a warning and use brute force (Lloyd's
+   * k-means itself already requires the L2Expanded or L2SqrtExpanded metric). When `n_features` is
+   * not a multiple of 4 (CAGRA row alignment), the centroids are copied into a zero-padded buffer
+   * for each index build.
+   * Ignored by the multi-GPU `fit`. The reported inertia of `fit` is always computed exactly.
+   *
+   * Default: false.
+   */
+  bool use_ann_for_assignment = false;
+
+  /**
+   * CAGRA settings (index build and search parameters) for the ANN assignment. Only used when
+   * `use_ann_for_assignment` is true. When `std::nullopt`, a default-constructed
+   * `ann_assignment_params` is used (NN-descent graph build, `itopk_size = 32`).
+   *
+   * Held in a `std::optional`: the CAGRA params contain nested variants that are not worth
+   * constructing unless the feature is used.
+   */
+  std::optional<ann_assignment_params> ann_params = std::nullopt;
 };
 
 /**
@@ -236,11 +301,6 @@ struct balanced_params : base_params {
    */
   bool is_packed_binary = false;
 };
-
-/**
- * @brief Type of k-means algorithm.
- */
-enum class kmeans_type { KMeans = 0, KMeansBalanced = 1 };
 
 /**
  * @}
@@ -1600,6 +1660,11 @@ void fit_predict(const raft::resources& handle,
 /**
  * @brief Transform X to a cluster-distance space.
  *
+ * Supports L2Expanded, L2SqrtExpanded, L2Unexpanded and L2SqrtUnexpanded through
+ * `params.metric`. The unexpanded metrics compute distances directly from
+ * coordinate differences, avoiding cancellation for points close to centroids.
+ * Input rows are processed in batches controlled by `params.batch_samples`.
+ *
  * @param[in]     handle        The raft handle.
  * @param[in]     params        Parameters for KMeans model.
  * @param[in]     X             Training instances to cluster. The data must
@@ -1608,7 +1673,7 @@ void fit_predict(const raft::resources& handle,
  * @param[in]     centroids     Cluster centroids. The data must be in row-major format.
  *                              [dim = n_clusters x n_features]
  * @param[out]    X_new         X transformed in the new space.
- *                              [dim = n_samples x n_features]
+ *                              [dim = n_samples x n_clusters]
  */
 void transform(raft::resources const& handle,
                const kmeans::params& params,
@@ -1619,6 +1684,11 @@ void transform(raft::resources const& handle,
 /**
  * @brief Transform X to a cluster-distance space.
  *
+ * Supports L2Expanded, L2SqrtExpanded, L2Unexpanded and L2SqrtUnexpanded through
+ * `params.metric`. The unexpanded metrics compute distances directly from
+ * coordinate differences, avoiding cancellation for points close to centroids.
+ * Input rows are processed in batches controlled by `params.batch_samples`.
+ *
  * @param[in]     handle        The raft handle.
  * @param[in]     params        Parameters for KMeans model.
  * @param[in]     X             Training instances to cluster. The data must
@@ -1627,7 +1697,7 @@ void transform(raft::resources const& handle,
  * @param[in]     centroids     Cluster centroids. The data must be in row-major format.
  *                              [dim = n_clusters x n_features]
  * @param[out]    X_new         X transformed in the new space.
- *                              [dim = n_samples x n_features]
+ *                              [dim = n_samples x n_clusters]
  */
 void transform(raft::resources const& handle,
                const kmeans::params& params,
@@ -1926,6 +1996,189 @@ void find_k(raft::resources const& handle,
  * @}
  */
 }  // namespace helpers
+
+namespace experimental {
+
+/**
+ * @defgroup superkmeans Experimental SuperKMeans APIs
+ * @{
+ */
+
+/**
+ * Simple object to specify hyper-parameters to the SuperKMeans algorithm.
+ *
+ * SuperKMeans is Lloyd's k-means with a pruned assignment step: the first iteration assigns every
+ * row with the fused 1-NN over all dimensions; later iterations compute partial distances over the
+ * first 256 dimensions, discard centroids that are unlikely to beat a row's current one (the
+ * ADSampling bound, without its random rotation), and finish the remaining dimensions only for the
+ * survivors.
+ *
+ * `fit` and `fit_predict` raise an error for inputs with 256 or fewer clusters or 1024 or fewer
+ * dimensions. They also require row strides divisible by 16 bytes, 16-byte-aligned dataset and
+ * centroid pointers, and a build and device that provide the pruning kernel. For inputs that
+ * cannot use pruning, call Lloyd's k-means explicitly through `cuvs::cluster::kmeans::fit` with
+ * `cuvs::cluster::kmeans::params`.
+ *
+ * The number of clusters is taken from the `centroids` argument. The start centroids are rows
+ * sampled at random, as with kmeans::params::InitMethod::Random; all `n_iters` iterations run
+ * (there is no convergence test), and an empty cluster keeps its previous centroid.
+ *
+ * Pruning is approximate and can discard the true nearest centroid. The first filter uses FP16
+ * tensor cores for both float and half input; surviving candidates are refined in FP32 over
+ * subsequent tiles of up to 256 dimensions, with further pruning between tiles.
+ *
+ * Prediction uses full nearest-centroid assignment without pruning. Returned labels and optional
+ * inertia are computed with a full assignment against the final centroids.
+ *
+ * The following metrics are currently supported:
+ *  - L2Expanded
+ */
+struct superkmeans_params : base_params {
+  /**
+   * Number of training iterations (default 10).
+   */
+  uint32_t n_iters = 10;
+
+  /**
+   * Seed to the random number generator (the start rows); default seed 0.
+   */
+  raft::random::RngState rng_state{0};
+};
+
+/**
+ * @brief Find clusters with the SuperKMeans algorithm.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             Training instances to cluster. The data must
+ *                              be in row-major format.
+ *                              [dim = n_samples x n_features]
+ * @param[out]    centroids     The generated centroids.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    inertia       Sum of squared distances of samples to their
+ *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+         raft::device_matrix_view<const float, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Find clusters with the SuperKMeans algorithm.
+ *
+ * With half input the distance GEMMs run on FP16 tensor cores against an FP16 copy of the
+ * centroids, which are accumulated and returned in FP32.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             Training instances to cluster. The data must
+ *                              be in row-major format.
+ *                              [dim = n_samples x n_features]
+ * @param[out]    centroids     The generated centroids.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    inertia       Sum of squared distances of samples to their
+ *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
+ */
+void fit(const raft::resources& handle,
+         cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+         raft::device_matrix_view<const half, int64_t> X,
+         raft::device_matrix_view<float, int64_t> centroids,
+         std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Predict the closest cluster each sample in X belongs to, for SuperKMeans centroids.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             New data to predict.
+ *                              [dim = n_samples x n_features]
+ * @param[in]     centroids     Cluster centroids. The data must be in row-major format.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    labels        Index of the closest centroid for each sample.
+ *                              [len = n_samples]
+ */
+void predict(const raft::resources& handle,
+             cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+             raft::device_matrix_view<const float, int64_t> X,
+             raft::device_matrix_view<const float, int64_t> centroids,
+             raft::device_vector_view<uint32_t, int64_t> labels);
+
+/**
+ * @brief Predict the closest cluster each sample in X belongs to, for SuperKMeans centroids.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             New data to predict.
+ *                              [dim = n_samples x n_features]
+ * @param[in]     centroids     Cluster centroids. The data must be in row-major format.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    labels        Index of the closest centroid for each sample.
+ *                              [len = n_samples]
+ */
+void predict(const raft::resources& handle,
+             cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+             raft::device_matrix_view<const half, int64_t> X,
+             raft::device_matrix_view<const float, int64_t> centroids,
+             raft::device_vector_view<uint32_t, int64_t> labels);
+
+/**
+ * @brief Compute SuperKMeans clusters and predict the cluster index of each sample.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             Training instances to cluster. The data must be
+ *                              in row-major format.
+ *                              [dim = n_samples x n_features]
+ * @param[out]    centroids     The generated centroids.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    labels        Index of the closest centroid for each sample.
+ *                              [len = n_samples]
+ * @param[out]    inertia       Sum of squared distances of samples to their
+ *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+                 raft::device_matrix_view<const float, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @brief Compute SuperKMeans clusters and predict the cluster index of each sample.
+ *
+ * @param[in]     handle        The raft handle.
+ * @param[in]     params        Parameters for SuperKMeans.
+ * @param[in]     X             Training instances to cluster. The data must be
+ *                              in row-major format.
+ *                              [dim = n_samples x n_features]
+ * @param[out]    centroids     The generated centroids.
+ *                              [dim = n_clusters x n_features]
+ * @param[out]    labels        Index of the closest centroid for each sample.
+ *                              [len = n_samples]
+ * @param[out]    inertia       Sum of squared distances of samples to their
+ *                              closest cluster center.
+ *                              Synchronize the handle's stream before reading or releasing
+ *                              the host scalar.
+ */
+void fit_predict(const raft::resources& handle,
+                 cuvs::cluster::kmeans::experimental::superkmeans_params const& params,
+                 raft::device_matrix_view<const half, int64_t> X,
+                 raft::device_matrix_view<float, int64_t> centroids,
+                 raft::device_vector_view<uint32_t, int64_t> labels,
+                 std::optional<raft::host_scalar_view<float>> inertia = std::nullopt);
+
+/**
+ * @}
+ */
+
+}  // namespace experimental
 
 }  // namespace kmeans
 }  // namespace cluster

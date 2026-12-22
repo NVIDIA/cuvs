@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 include(../cmake/rapids_config.cmake)
 include(rapids-cmake)
 include(rapids-cpm)
@@ -907,7 +907,7 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_INPUT_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/compute_distance_kernel.cu.in"
     FRAGMENT_TAG_FORMAT
-      "${cagra_ns}::fragment_tag_compute_distance<${neighbors_ns}::tag_@data_abbrev@, ${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${neighbors_ns}::tag_@query_abbrev@, ${cagra_ns}::tag_codebook_@codebook_abbrev@, @team_size@, @dataset_block_dim@, @pq_bits@, @pq_len@, ${cagra_ns}::tag_smem_@smem_abbrev@>"
+      "${cagra_ns}::fragment_tag_compute_distance<${neighbors_ns}::tag_@data_abbrev@, ${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${neighbors_ns}::tag_@query_abbrev@, ${cagra_ns}::tag_codebook_@codebook_abbrev@, @team_size@, @dataset_block_dim@, @pq_bits@, @pq_len@, ${cagra_ns}::tag_smem_@smem_abbrev@, @is_jaccard@>"
     FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>"
                               "<cuvs/detail/jit_lto/common_fragments.hpp>"
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/compute_distance"
@@ -1164,13 +1164,20 @@ if(NOT BUILD_CPU_ONLY)
   endblock()
 
   include(cmake/modules/generate_cutile_kernels.cmake)
-  # cuTile can export sm_107 (Rubin) kernels only starting with CUDA 13.4. CUVS_CUTILE_SM107_ENABLED
-  # hides the sm_107 code paths in the older versions.
+  # Tile IR supports sm_103 starting with version 13.1 and sm_107 starting with 13.4. Conservatively
+  # gate by the CUDA compiler version, as in the existing sm_107 support.
+  set(CUVS_CUTILE_SM103_ENABLED 0)
   set(CUVS_CUTILE_SM107_ENABLED 0)
-  set(CUVS_CUTILE_EXCLUDED_GPU_CODES "sm_107")
+  set(CUVS_CUTILE_EXCLUDED_GPU_CODES "")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.1)
+    set(CUVS_CUTILE_SM103_ENABLED 1)
+  else()
+    list(APPEND CUVS_CUTILE_EXCLUDED_GPU_CODES "sm_103")
+  endif()
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
     set(CUVS_CUTILE_SM107_ENABLED 1)
-    set(CUVS_CUTILE_EXCLUDED_GPU_CODES "")
+  else()
+    list(APPEND CUVS_CUTILE_EXCLUDED_GPU_CODES "sm_107")
   endif()
   cuvs_cutile_setup(CUVS_CUTILE_ENABLED cutile_python cutile_bin2c)
   if(CUVS_CUTILE_ENABLED)
@@ -1234,6 +1241,28 @@ if(NOT BUILD_CPU_ONLY)
       "${cutile_fused_1nn_tiles}" @ONLY
     )
     list(APPEND cutile_fused_1nn_files "${cutile_fused_1nn_tiles}")
+
+    set(pruned_1nn_cutile_dir
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pruned_top_1_nn/cutile"
+    )
+    set(cutile_pruned_1nn_generated_dir
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pruned_1nn/cutile"
+    )
+    generate_cutile_kernels(
+      cutile_pruned_1nn_files
+      KERNEL_DIR "${pruned_1nn_cutile_dir}"
+      KERNEL_BASENAME "pruned_1nn_fused_filter"
+      KERNEL_PYTHON "fused_filter_kernel.py"
+      EXPORT_SCRIPT "export_fused_filter.py"
+      OUTPUT_DIRECTORY "${cutile_pruned_1nn_generated_dir}"
+      MATRIX_JSON_FILE "${pruned_1nn_cutile_dir}/fused_filter_cutile_matrix.json"
+                       PYTHON "${cutile_python}" BIN2C "${cutile_bin2c}"
+      FRAGMENT_TAG_FORMAT_CUBIN
+        "cuvs::distance::detail::pruned_nn::fragment_tag_fused_filter_cubin<cuvs::neighbors::detail::tag_@data_abbrev@, cuvs::detail::jit_lto::@arch_tag@>"
+      FRAGMENT_TAG_HEADER_FILES
+        "<cuvs/detail/jit_lto/pruned_top_1_nn/fused_filter_fragments.hpp>"
+        "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>" "<cuvs/detail/jit_lto/common_fragments.hpp>"
+    )
   endif()
   # Note that this matrix contains an `arch_includes` placeholder, since we don't currently have a
   # way to do an item-wise transform on a list after computing the matrix product and before
@@ -1456,6 +1485,7 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/kmeans_balanced_fit_predict_int8.cu
     src/cluster/kmeans_balanced_predict_int8.cu
     src/cluster/kmeans_balanced_predict_uint8.cu
+    src/cluster/kmeans_superkmeans.cu
     src/cluster/kmeans_transform_double.cu
     src/cluster/kmeans_transform_float.cu
     src/cluster/single_linkage_float.cu
@@ -1476,6 +1506,7 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/top_1_nn.cu
     src/distance/kde.cu
     src/distance/pairwise_distance.cu
+    src/distance/rowwise_distance.cu
     src/distance/sparse_distance.cu
     src/neighbors/all_neighbors/all_neighbors.cu
     src/neighbors/ball_cover.cu
@@ -1553,10 +1584,16 @@ if(NOT BUILD_CPU_ONLY)
     ${vamana_build_inst_files}
     src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}
+    src/neighbors/gpipnn_build.cu
     src/preprocessing/quantize/scalar.cu
     src/preprocessing/quantize/binary.cu
     src/preprocessing/quantize/pq.cu
     src/preprocessing/quantize/bbq.cu
+    src/preprocessing/quantize/rabitq.cu
+    src/preprocessing/quantize/detail/rabitq/rotator.cu
+    src/preprocessing/quantize/detail/rabitq/rescale_search.cu
+    src/preprocessing/quantize/detail/rabitq/quantize.cu
+    src/preprocessing/quantize/detail/rabitq/pipeline.cu
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
     ${select_k_inst_files}
@@ -1570,7 +1607,10 @@ if(NOT BUILD_CPU_ONLY)
     target_sources(
       cuvs_objs
       PRIVATE ${cutile_fused_1nn_files}
-              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu ${cutile_smoke_files}
+              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
+              ${cutile_smoke_files}
+              ${cutile_pruned_1nn_files}
+              src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
     )
   endif()
 
@@ -1595,6 +1635,7 @@ if(NOT BUILD_CPU_ONLY)
   target_compile_definitions(
     cuvs_objs
     PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUTILE_ENABLED}
+            CUVS_CUTILE_SM103_ENABLED=${CUVS_CUTILE_SM103_ENABLED}
             CUVS_CUTILE_SM107_ENABLED=${CUVS_CUTILE_SM107_ENABLED}
             $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:CUVS_BUILD_CAGRA_HNSWLIB>
             $<$<BOOL:${BUILD_MG_ALGOS}>:CUVS_BUILD_MG_ALGOS>
@@ -1618,8 +1659,11 @@ if(NOT BUILD_CPU_ONLY)
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../c/include>"
     INTERFACE "$<INSTALL_INTERFACE:include>"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
-            "${cutile_fused_1nn_generated_dir}" "${cutile_smoke_generated_dir}"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_BINARY_DIR}/src"
+            "${cutile_fused_1nn_generated_dir}"
+            "${cutile_smoke_generated_dir}"
+            "${cutile_pruned_1nn_generated_dir}"
   )
 
   # Endian detection

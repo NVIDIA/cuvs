@@ -434,12 +434,15 @@ jobs:
       contents: read
     with:
       enable_check_generated_files: false
+      # Main builds seed this cache. PR merge refs can restore it but should not create
+      # duplicate archives that are inaccessible to other PRs.
+      pre-commit-cache-read-only: true
   check-c-abi:
     permissions:
       actions: read
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write # PR comments need issues:write AND pull_requests:write
     uses: ./.github/workflows/check-c-abi.yaml
   security-suite:
     permissions:
@@ -456,13 +459,13 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-build.yaml@main
     with:
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
       script: ci/build_cpp.sh
+      matrix_type: pull-request
   conda-cpp-tests:
     needs: [conda-cpp-build, changed-files]
     permissions:
@@ -471,7 +474,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-tests.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp
     # Split the C++ tests across several jobs for each CUDA/GPU configuration
@@ -514,6 +516,7 @@ jobs:
       cache-read-only: true
       cache-environment: |
         CUDA_CACHE_PATH=.cache/cuda-jit
+      matrix_type: pull-request
   conda-cpp-checks:
     needs: conda-cpp-build
     permissions:
@@ -535,7 +538,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
     with:
       build_type: pull-request
@@ -543,6 +545,7 @@ jobs:
       script: ci/build_python.sh
       # Build a conda package for each CUDA x ARCH x minimum supported Python version
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
+      matrix_type: pull-request
   conda-python-tests:
     needs: [conda-python-build, changed-files]
     permissions:
@@ -551,12 +554,14 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda
     with:
       build_type: pull-request
       script: ci/test_python.sh
+      matrix_type: pull-request
   rocky8-clib-standalone-build:
     needs: checks
     permissions:
@@ -568,6 +573,7 @@ jobs:
     uses: ./.github/workflows/clib-build.yaml
     with:
       build_type: pull-request
+      matrix_type: pull-request
   rocky8-clib-tests:
     needs: [rocky8-clib-standalone-build, changed-files]
     permissions:
@@ -582,6 +588,7 @@ jobs:
       build_type: pull-request
       container-image-repository: "rapidsai/citestwheel"
       script: "ci/test_standalone_c.sh"
+      matrix_type: pull-request
   conda-java-build:
     needs: [conda-cpp-build, changed-files]
     permissions:
@@ -601,6 +608,7 @@ jobs:
       script: "ci/build_java.sh"
       artifact-name-prefix: "cuvs-java"
       file_to_upload: "java/cuvs-java/target/"
+      matrix_type: pull-request
   conda-java-tests:
     needs: conda-java-build
     permissions:
@@ -613,6 +621,7 @@ jobs:
     with:
       build_type: pull-request
       script: "ci/test_java.sh"
+      matrix_type: pull-request
   conda-lucene-build:
     # Depends on the Java job for the cuvs-java artifact that cuvs-lucene builds against.
     needs: conda-java-build
@@ -632,6 +641,7 @@ jobs:
       script: "ci/build_lucene.sh"
       artifact-name-prefix: "cuvs-lucene"
       file_to_upload: "java/cuvs-lucene/*/target/"
+      matrix_type: pull-request
   conda-lucene-tests:
     needs: conda-lucene-build
     permissions:
@@ -644,6 +654,7 @@ jobs:
     with:
       build_type: pull-request
       script: "ci/test_lucene.sh"
+      matrix_type: pull-request
   conda-lucene-tests-min-jdk:
     # Verifies that cuvs-lucene loads and works without the GPU on the oldest JDK it supports
     # (java_min_jdk in dependencies.yaml), by running its test suite against the amd64-built
@@ -664,6 +675,7 @@ jobs:
       build_type: pull-request
       node_type: cpu8
       matrix_filter: '[map(select(.ARCH == "amd64")) | max_by(.CUDA_VER | split(".") | map(tonumber))]'
+      matrix_type: pull-request
       script: "ci/test_lucene.sh --min-jdk"
   rust-build:
     needs: [conda-cpp-build, changed-files]
@@ -681,6 +693,7 @@ jobs:
       build_type: pull-request
       matrix_filter: map(select(.ARCH == "amd64"))
       script: "ci/build_rust.sh"
+      matrix_type: pull-request
   go-build:
     needs: [conda-cpp-build, changed-files]
     permissions:
@@ -697,6 +710,7 @@ jobs:
       build_type: pull-request
       matrix_filter: map(select(.ARCH == "amd64"))
       script: "ci/build_go.sh"
+      matrix_type: pull-request
   docs-build-matrix:
     permissions:
       contents: read
@@ -704,6 +718,7 @@ jobs:
     with:
       build_type: pull-request
       matrix_name: docs-build
+      matrix_type: pull-request
   docs-build:
     needs: [docs-build-matrix, changed-files]
     permissions:
@@ -712,7 +727,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs
     strategy:
@@ -722,7 +736,7 @@ jobs:
       build_type: pull-request
       node_type: "gpu-${{ matrix.GPU }}-${{ matrix.DRIVER }}-1"
       arch: "${{ matrix.arch }}"
-      container_image: "rapidsai/ci-conda:26.12-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
+      container_image: "rapidsai/ci-conda:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
       script: "ci/build_docs.sh"
   wheel-build-libcuvs:
     needs: [build-details, checks]
@@ -732,7 +746,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-build.yaml@main
     with:
       build_type: pull-request
@@ -743,6 +756,7 @@ jobs:
       matrix_filter: group_by([.ARCH, (.CUDA_VER|split(".")|map(tonumber)|.[0])]) | map(max_by(.PY_VER|split(".")|map(tonumber)))
       package-name: libcuvs
       package-type: cpp
+      matrix_type: pull-request
   wheel-build-cuvs:
     needs: [build-details, wheel-build-libcuvs]
     permissions:
@@ -751,7 +765,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-build.yaml@main
     with:
       build_type: pull-request
@@ -762,6 +775,7 @@ jobs:
       package-type: python
       # Build a wheel for each CUDA x ARCH x minimum supported Python version
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
+      matrix_type: pull-request
   wheel-tests-cuvs:
     needs: [wheel-build-cuvs, changed-files]
     permissions:
@@ -770,12 +784,12 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels
     with:
       build_type: pull-request
       script: ci/test_wheel_cuvs.sh
+      matrix_type: pull-request
   devcontainer:
     permissions:
       actions: read
@@ -783,13 +797,12 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     needs: [changed-files]
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).devcontainer_build_inputs
     uses: rapidsai/shared-workflows/.github/workflows/build-in-devcontainer.yaml@main
     with:
       arch: '["amd64", "arm64"]'
-      cuda: '["13.3"]'
+      cuda: '["13.4"]'
       node_type: "cpu8"
       env: |
         SCCACHE_DIST_MAX_RETRIES=inf
