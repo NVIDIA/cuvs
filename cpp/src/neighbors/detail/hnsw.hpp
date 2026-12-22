@@ -7,6 +7,7 @@
 
 #include "../../core/nvtx.hpp"
 #include "../../core/omp_wrapper.hpp"
+#include "hnsw_checkpoint.hpp"
 #include "hnsw_layered_format.hpp"
 
 #include <cuvs/neighbors/brute_force.hpp>
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -49,8 +51,10 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -264,6 +268,7 @@ struct index_impl : index<T> {
   void set_index(std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>&& index)
   {
     appr_alg_ = std::move(index);
+    mark_modified();
   }
 
   /**
@@ -277,11 +282,16 @@ struct index_impl : index<T> {
   /**
   @brief Set file descriptor for disk-backed index
    */
-  void set_file_descriptor(cuvs::util::file_descriptor&& fd) { hnsw_fd_.emplace(std::move(fd)); }
+  void set_file_descriptor(cuvs::util::file_descriptor&& fd)
+  {
+    hnsw_fd_.emplace(std::move(fd));
+    file_is_current_ = true;
+  }
 
-  /**
-  @brief Get file descriptor
-   */
+  // Loading for search leaves the backing file current. Extension changes only the in-memory graph.
+  [[nodiscard]] bool can_copy_file() const noexcept { return file_is_current_; }
+  void mark_modified() noexcept { file_is_current_ = false; }
+
   auto file_descriptor() const -> const std::optional<cuvs::util::file_descriptor>&
   {
     return hnsw_fd_;
@@ -337,6 +347,7 @@ struct index_impl : index<T> {
   mutable std::unique_ptr<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>> appr_alg_;
   std::unique_ptr<hnswlib::SpaceInterface<typename hnsw_dist_t<T>::type>> space_;
   std::optional<cuvs::util::file_descriptor> hnsw_fd_;
+  bool file_is_current_ = false;
 };
 
 template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
@@ -2442,6 +2453,8 @@ void extend(raft::resources const& res,
             raft::host_matrix_view<const T, int64_t, raft::row_major> additional_dataset,
             index<T>& idx)
 {
+  if (additional_dataset.extent(0) == 0) { return; }
+
   // If the index is disk-backed, load it into memory first
   auto* idx_impl = dynamic_cast<index_impl<T>*>(&idx);
   if (idx_impl) { idx_impl->ensure_loaded(); }
@@ -2454,6 +2467,7 @@ void extend(raft::resources const& res,
     params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
 
   hnswlib_index->resizeIndex(current_element_count + new_element_count);
+  if (idx_impl) { idx_impl->mark_modified(); }
 #pragma omp parallel for num_threads(num_threads)
   for (int64_t i = 0; i < additional_dataset.extent(0); i++) {
     hnswlib_index->addPoint(
@@ -2527,14 +2541,177 @@ void search(raft::resources const& res,
   }
 }
 
+// Adapt hnswlib's binary ostream writes to an already opened descriptor. stdio buffers
+// the small per-node writes, and fclose reports errors from the final flush.
+template <typename DistT>
+void write_hnsw_fd(cuvs::util::file_descriptor fd, hnswlib::HierarchicalNSW<DistT>& graph)
+{
+  struct file_buffer : std::streambuf {
+    explicit file_buffer(std::FILE* file) : file_(file) {}
+    std::streamsize xsputn(const char* data, std::streamsize size) override
+    {
+      return std::fwrite(data, 1, size, file_);
+    }
+    std::FILE* file_;
+  };
+
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> file(::fdopen(fd.get(), "wb"), &std::fclose);
+  RAFT_EXPECTS(file != nullptr, "Cannot open HNSW output stream: %s", strerror(errno));
+  (void)fd.release();  // fclose now owns the descriptor.
+  file_buffer buffer(file.get());
+  std::ostream output(&buffer);
+  output.exceptions(std::ios::failbit | std::ios::badbit);
+  graph.saveIndex(output);
+  if (std::ferror(file.get()) || std::fclose(file.release()) != 0) {
+    throw std::ios_base::failure("Failed to write HNSW index");
+  }
+}
+
+template <typename DistT>
+void reserve_hnsw_checkpoint(int fd,
+                             off_t previous_size,
+                             const char* filename,
+                             hnswlib::HierarchicalNSW<DistT>& graph)
+{
+  // Count the serializer's writes without copying the graph or duplicating its layout.
+  // Reserve the entire image before changing checkpoint data, including hard-link aliases.
+  struct size_buffer : std::streambuf {
+    std::streamsize xsputn(const char*, std::streamsize size) override
+    {
+      bytes += size;
+      return size;
+    }
+    off_t bytes = 0;
+  } count;
+  std::ostream measure(&count);
+  measure.exceptions(std::ios::failbit | std::ios::badbit);
+  graph.saveIndex(measure);
+  int error = ::posix_fallocate(fd, 0, count.bytes);
+  if (error == EBADF || error == EOPNOTSUPP || error == ENOSYS) {
+    error = reserve_checkpoint_by_write(fd, previous_size, count.bytes);
+  }
+  if (error != 0) {
+    // An emulated allocation may have extended the file before running out of space.
+    struct stat current{};
+    if (::fstat(fd, &current) == 0 && current.st_size > previous_size) {
+      (void)::ftruncate(fd, previous_size);
+    }
+    RAFT_FAIL("Cannot reserve space for HNSW destination %s: %s", filename, strerror(error));
+  }
+  if (previous_size > count.bytes) {
+    RAFT_EXPECTS(::ftruncate(fd, count.bytes) == 0,
+                 "Cannot truncate HNSW destination %s: %s",
+                 filename,
+                 strerror(errno));
+  }
+}
+
+template <typename DistT>
+void save_extended_index(const std::string& filename,
+                         const cuvs::util::file_descriptor& backing,
+                         hnswlib::HierarchicalNSW<DistT>& graph)
+{
+  using cuvs::util::file_descriptor;
+  auto same_file = [](const struct stat& a, const struct stat& b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  };
+
+  // Open without truncating or blocking on a FIFO. Validate and write the same inode.
+  // Emulated allocation needs to read existing bytes. Native allocation can still
+  // handle a write-only checkpoint when the caller lacks read permission.
+  constexpr int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+  file_descriptor dest(::open(filename.c_str(), O_RDWR | flags));
+  if (!dest.is_valid() && errno == EACCES) {
+    dest = file_descriptor(::open(filename.c_str(), O_WRONLY | flags));
+  }
+  if (dest.is_valid()) {
+    struct stat source{}, target{};
+    RAFT_EXPECTS(::fstat(backing.get(), &source) == 0 && ::fstat(dest.get(), &target) == 0,
+                 "Cannot stat HNSW files: %s",
+                 strerror(errno));
+    RAFT_EXPECTS(
+      S_ISREG(target.st_mode), "HNSW destination must be a regular file: %s", filename.c_str());
+    // Protect both the open backing inode and any successor installed at its recorded path.
+    RAFT_EXPECTS(
+      !same_file(source, target), "Cannot overwrite the HNSW backing file: %s", filename.c_str());
+    const auto path = backing.get_path();
+    if (::stat(path.c_str(), &source) == 0) {
+      RAFT_EXPECTS(!same_file(source, target),
+                   "Cannot overwrite the current HNSW backing file: %s",
+                   filename.c_str());
+    } else {
+      RAFT_EXPECTS(
+        errno == ENOENT, "Cannot stat HNSW backing path %s: %s", path.c_str(), strerror(errno));
+    }
+
+    reserve_hnsw_checkpoint(dest.get(), target.st_size, filename.c_str(), graph);
+    write_hnsw_fd(std::move(dest), graph);
+    return;
+  }
+  RAFT_EXPECTS(
+    errno == ENOENT, "Cannot open HNSW destination %s: %s", filename.c_str(), strerror(errno));
+
+  // Pin the parent through staging, publication and any fallback cleanup.
+  const std::filesystem::path path(filename);
+  const auto name   = path.filename();
+  const auto parent = path.has_parent_path() ? path.parent_path() : ".";
+#ifdef O_PATH
+  constexpr int access = O_PATH;  // Creating a file does not require directory read permission.
+#else
+  constexpr int access = O_RDONLY;
+#endif
+  file_descriptor dir(parent.string(), access | O_DIRECTORY | O_CLOEXEC);
+
+  // Keep the original descriptor for publication or rollback after the writer closes.
+  auto write_duplicate = [&](int fd) {
+    file_descriptor writer(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    RAFT_EXPECTS(writer.is_valid(), "Cannot duplicate HNSW output descriptor: %s", strerror(errno));
+    write_hnsw_fd(std::move(writer), graph);
+  };
+
+#ifdef O_TMPFILE
+  // An unnamed file has no staging name to substitute and needs no filename suffix.
+  file_descriptor staged(::openat(dir.get(), ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
+  if (staged.is_valid()) {
+    write_duplicate(staged.get());
+    // Use procfs to link the open inode without requiring CAP_DAC_READ_SEARCH.
+    auto source = "/proc/self/fd/" + std::to_string(staged.get());
+    if (::linkat(AT_FDCWD, source.c_str(), dir.get(), name.c_str(), AT_SYMLINK_FOLLOW) == 0) {
+      return;
+    }
+    // Only fall back when linking the anonymous file is unavailable.
+    const int error = errno;
+    RAFT_EXPECTS(error == EOPNOTSUPP || error == EPERM || error == EACCES || error == ENOSYS ||
+                   error == ENOENT || error == EXDEV || error == EINVAL || error == EMLINK,
+                 "Cannot publish HNSW index %s: %s",
+                 filename.c_str(),
+                 strerror(error));
+    staged.close();
+  }
+#endif
+
+  // Filesystems without anonymous files or hard links still support private, exclusive
+  // creation. Never follow or overwrite a name that appeared during the save.
+  file_descriptor created(
+    ::openat(dir.get(), name.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+  RAFT_EXPECTS(
+    created.is_valid(), "Cannot create HNSW destination %s: %s", filename.c_str(), strerror(errno));
+  try {
+    write_duplicate(created.get());
+  } catch (...) {
+    // An unlink by name could remove a successor. Discard only our inode's partial data.
+    (void)::ftruncate(created.get(), 0);
+    throw;
+  }
+}
+
 template <typename T>
 void serialize(raft::resources const& res, const std::string& filename, const index<T>& idx)
 {
   auto* idx_impl = dynamic_cast<const index_impl<T>*>(&idx);
 
-  // Check if this is a disk-based index (created from disk-backed CAGRA)
-  if (idx_impl && idx_impl->file_descriptor().has_value()) {
-    // For disk-based indexes, copy the existing file to the new location
+  // An extended index must be serialized from memory even if it still has a backing file.
+  if (idx_impl && idx_impl->can_copy_file()) {
     std::string source_path = idx_impl->file_path();
     RAFT_EXPECTS(!source_path.empty(), "Disk-based index has invalid file path");
     RAFT_EXPECTS(std::filesystem::exists(source_path),
@@ -2558,7 +2735,11 @@ void serialize(raft::resources const& res, const std::string& filename, const in
 
   auto* hnswlib_index = reinterpret_cast<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>*>(
     const_cast<void*>(idx.get_index()));
-  hnswlib_index->saveIndex(filename);
+  if (idx_impl && idx_impl->file_descriptor().has_value()) {
+    save_extended_index(filename, *idx_impl->file_descriptor(), *hnswlib_index);
+  } else {
+    hnswlib_index->saveIndex(filename);
+  }
 }
 
 template <typename T>
