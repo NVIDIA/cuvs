@@ -170,19 +170,17 @@ TEST(HnswAceWorkspace, SavesExtendedDiskIndex)
 #ifdef __linux__
   const auto prior_size    = std::filesystem::file_size(saved);
   const auto extended_size = std::filesystem::file_size(fresh);
-  ASSERT_LT(prior_size, extended_size);
-  // Reservation must fail before an overwrite through an alias can damage the checkpoint.
-  with_file_size_limit(prior_size, [&] {
+  ASSERT_LT(prior_size + 1, extended_size);
+  with_file_size_limit(extended_size - 1, [&] {
+    // Allow partial growth so emulated allocation must roll it back when the last byte fails.
     try {
       hnsw::serialize(res, saved_link.string(), *index);
       FAIL() << "Expected checkpoint allocation to fail";
     } catch (const raft::logic_error& e) {
       EXPECT_NE(std::string(e.what()).find("Cannot reserve space"), std::string::npos);
     }
-  });
 
-  // Keep the last byte buffered until fclose on a fresh output.
-  with_file_size_limit(extended_size - 1, [&] {
+    // Keep the last byte buffered until fclose on a fresh output.
     const auto partial = workspace.path() / "partial.bin";
     try {
       hnsw::serialize(res, partial.string(), *index);
