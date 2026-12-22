@@ -106,7 +106,7 @@ template <typename T, typename IdxT>
 void single_gpu_assign_clusters(
   raft::resources const& res,
   size_t overlap_factor,
-  size_t n_clusters,
+  size_t num_batches,
   size_t n_rows_per_batch,
   size_t base_row_offset,
   raft::host_matrix_view<const T, IdxT, row_major> dataset,
@@ -117,8 +117,8 @@ void single_gpu_assign_clusters(
   size_t num_rows = static_cast<size_t>(dataset.extent(0));
   size_t num_cols = static_cast<size_t>(dataset.extent(1));
 
-  // number of batches for this GPU to process
-  size_t num_batches = n_clusters;
+  // Rounding up the batch capacity can leave entire batches (or ranks) past the last row.
+  if (num_batches == 0 || base_row_offset >= num_rows) { return; }
 
   auto dataset_batch_d =
     raft::make_device_matrix<T, IdxT, raft::row_major>(res, n_rows_per_batch, num_cols);
@@ -131,27 +131,33 @@ void single_gpu_assign_clusters(
   std::optional<raft::device_vector_view<const T, int64_t>> norms_view;
   cuvs::neighbors::brute_force::index<T> brute_force_index(res, centroids, norms_view, metric);
 
-  for (size_t i = 0; i < num_batches; i++) {
-    size_t row_offset              = n_rows_per_batch * i + base_row_offset;
-    size_t n_rows_of_current_batch = std::min(n_rows_per_batch, num_rows - row_offset);
-    raft::copy(res,
-               raft::make_device_vector_view(dataset_batch_d.data_handle(),
-                                             n_rows_of_current_batch * num_cols),
-               raft::make_host_vector_view<const T>(dataset.data_handle() + row_offset * num_cols,
-                                                    n_rows_of_current_batch * num_cols));
+  size_t row_offset = base_row_offset;
+  for (size_t i = 0; i < num_batches && row_offset < num_rows; ++i) {
+    size_t batch_rows = std::min(n_rows_per_batch, num_rows - row_offset);
+    auto queries =
+      raft::make_device_matrix_view<T, IdxT>(dataset_batch_d.data_handle(), batch_rows, num_cols);
+    auto labels = raft::make_device_matrix_view<IdxT, int64_t>(
+      nearest_clusters_idx_d.data_handle(), batch_rows, overlap_factor);
+    auto distances = raft::make_device_matrix_view<T, int64_t>(
+      nearest_clusters_dist_d.data_handle(), batch_rows, overlap_factor);
 
-    // n_clusters is usually not large, so okay to do this brute-force
-    cuvs::neighbors::brute_force::search(res,
-                                         brute_force_index,
-                                         raft::make_const_mdspan(dataset_batch_d.view()),
-                                         nearest_clusters_idx_d.view(),
-                                         nearest_clusters_dist_d.view());
     raft::copy(res,
-               raft::make_host_vector_view(
+               queries,
+               raft::make_host_matrix_view<const T, IdxT>(
+                 dataset.data_handle() + row_offset * num_cols, batch_rows, num_cols));
+    cuvs::neighbors::brute_force::search(res,
+                                         cuvs::neighbors::brute_force::search_params{},
+                                         brute_force_index,
+                                         raft::make_const_mdspan(queries),
+                                         labels,
+                                         distances);
+    raft::copy(res,
+               raft::make_host_matrix_view<IdxT, IdxT>(
                  global_nearest_cluster.data_handle() + row_offset * overlap_factor,
-                 n_rows_of_current_batch * overlap_factor),
-               raft::make_device_vector_view<const IdxT>(nearest_clusters_idx_d.data_handle(),
-                                                         n_rows_of_current_batch * overlap_factor));
+                 batch_rows,
+                 overlap_factor),
+               raft::make_const_mdspan(labels));
+    row_offset += batch_rows;
   }
 }
 
