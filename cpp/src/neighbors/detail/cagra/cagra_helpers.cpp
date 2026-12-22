@@ -10,6 +10,7 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
+#include <raft/core/logger.hpp>
 #include <utility>
 
 namespace cuvs::neighbors::cagra::helpers {
@@ -107,6 +108,102 @@ std::tuple<size_t, size_t, size_t, size_t> optimize_workspace_size(size_t n_rows
   return std::make_tuple(total_host, total_dev, total_host_fixed, total_dev_fixed);
 }
 
+// Calculate CAGRA bridging device memory requirements: the peak over the steps of one pass.
+// Assumes the worst case of a host dataset and a host graph.
+std::pair<size_t, size_t> bridge_workspace_size(size_t n_rows,
+                                                size_t dim,
+                                                size_t dtype_size,
+                                                size_t graph_degree)
+{
+  const size_t n   = n_rows;                                           // graph nodes
+  const size_t deg = graph_degree;                                     // graph degree
+  const size_t s   = std::min(n, kBridgeMaxSample);                    // sampled nodes
+  const size_t l   = std::max<size_t>(deg / kBridgeDegreePerLink, 1);  // links per sample
+  const size_t e   = 2 * s * l;                                        // links in both directions
+  const size_t b   = std::min(n, kOptimizeBatchSize);                  // graph rows per batch
+
+  // Memory for whole bridging algorithm
+  const size_t d_labels_mem    = n * sizeof(uint32_t);
+  const size_t d_in_degree_mem = n * sizeof(uint32_t);
+  const size_t d_sizes_mem     = n * sizeof(uint32_t);
+  const size_t bridge_mem      = d_labels_mem + d_in_degree_mem + d_sizes_mem;
+
+  // Memory for one bridging pass
+  const size_t d_sample_ids_mem    = s * sizeof(uint32_t);
+  const size_t d_sample_labels_mem = s * sizeof(uint32_t);
+  const size_t pass_mem            = d_sample_ids_mem + d_sample_labels_mem;
+
+  // Memory only needed for parts of a pass
+  const size_t d_links_ids_mem   = s * l * sizeof(uint32_t);
+  const size_t d_links_dists_mem = s * l * sizeof(float);
+  const size_t links_mem         = d_links_ids_mem + d_links_dists_mem;
+  const size_t d_targets_mem     = e * sizeof(uint32_t);
+  const size_t d_row_start_mem   = (s + 1) * sizeof(uint64_t);
+  const size_t link_rows_mem     = d_targets_mem + d_row_start_mem;
+
+  // Temporary memory, within one function/kernel
+  const size_t label_components_tmp      = b * deg * sizeof(uint32_t);
+  const size_t component_sizes_tmp       = n * sizeof(uint32_t);
+  const size_t relabel_tmp               = std::max(label_components_tmp, component_sizes_tmp);
+  const size_t gather_sample_vectors_tmp = s * dim * dtype_size;
+  const size_t tile = std::max((dim <= 32 ? 1024 : 512) * s * sizeof(float), size_t{256} << 20);
+  const size_t brute_force_tmp =
+    2 * s * sizeof(float) + kBridgeCandidateBatchBytes + tile + tile / 8;
+  const size_t select_links_tmp =
+    s * dim * sizeof(float) + std::max(gather_sample_vectors_tmp, brute_force_tmp);
+  const size_t symmetrize_links_tmp =
+    e * sizeof(uint64_t) + e * (sizeof(uint64_t) + sizeof(uint32_t));
+  const size_t write_links_tmp = s * deg * sizeof(uint32_t);
+
+  // Peak of each step of a pass
+  const size_t select_links_peak     = links_mem + select_links_tmp;
+  const size_t symmetrize_links_peak = links_mem + link_rows_mem + symmetrize_links_tmp;
+  const size_t write_links_peak      = link_rows_mem + std::max(write_links_tmp, relabel_tmp);
+
+  const size_t total =
+    bridge_mem + pass_mem + std::max({select_links_peak, symmetrize_links_peak, write_links_peak});
+  // Fixed memory grows with the number of samples (at most kBridgeMaxSample), not with n_rows
+  const size_t fixed =
+    pass_mem +
+    std::max({select_links_peak, symmetrize_links_peak, link_rows_mem + write_links_tmp});
+  return {total, fixed};
+}
+
+// Calculate CAGRA bridging host memory requirements.
+// Assumes the worst case of a host dataset and a host graph.
+std::pair<size_t, size_t> bridge_host_workspace_size(size_t n_rows,
+                                                     size_t dim,
+                                                     size_t dtype_size,
+                                                     size_t graph_degree)
+{
+  const size_t n   = n_rows;                         // graph nodes
+  const size_t deg = graph_degree;                   // graph degree
+  const size_t s   = std::min(n, kBridgeMaxSample);  // sampled nodes
+
+  // Memory for whole bridging algorithm
+  const size_t h_component_sizes_mem = n * sizeof(uint32_t);
+
+  // Memory for one bridging pass
+  const size_t h_sample_ids_mem = s * sizeof(uint32_t);
+
+  // Temporary memory, within one function/kernel
+  const size_t gather_sample_vectors_tmp = s * dim * dtype_size;
+  const size_t write_links_tmp           = s * deg * sizeof(uint32_t);
+
+  // Fixed memory grows with the number of samples (at most kBridgeMaxSample), not with n_rows
+  const size_t fixed = h_sample_ids_mem + std::max(gather_sample_vectors_tmp, write_links_tmp);
+  return {h_component_sizes_mem + fixed, fixed};
+}
+
+void warn_bridging_unsupported(uint64_t num_components, const char* reason)
+{
+  if (num_components <= 1) { return; }
+  RAFT_LOG_WARN(
+    "CAGRA graph bridging does not support %s; the graph keeps its %lu weakly connected components",
+    reason,
+    num_components);
+}
+
 // All sizes are in bytes
 inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
   raft::resources const& res,
@@ -127,12 +224,17 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
     cuvs::neighbors::ivf_pq::helpers::compressed_dataset_size(res, dataset, params.build_params);
   size_t graph_host_mem = n_rows * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
+  const bool bridge = !guarantee_connectivity;
   auto [host_workspace_size,
         gpu_workspace_size,
         host_workspace_size_fixed,
         gpu_workspace_size_fixed] =
     cuvs::neighbors::cagra::helpers::optimize_workspace_size(
       n_rows, graph_degree, intermediate_graph_degree, sizeof(uint32_t), guarantee_connectivity);
+  const size_t bridge_gpu_mem =
+    bridge ? bridge_workspace_size(n_rows, dim, dtype_size, graph_degree).first : 0;
+  const size_t bridge_host_mem =
+    bridge ? bridge_host_workspace_size(n_rows, dim, dtype_size, graph_degree).first : 0;
 
   size_t kmeans_trainset_ratio = std::max<size_t>(
     1,
@@ -178,13 +280,13 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
                                          + sizeof(int64_t) * gpu_top_k  // neighbors_host
                                          + (sizeof(float) + sizeof(int64_t)) * top_k);  // refined_*
 
-  // Phases run sequentially (train/extend -> search -> optimize)
-  size_t total_dev =
-    std::max({kmeans_gpu_mem, search_phase_dev, gpu_workspace_size, create_index_gpu_mem});
+  // Phases run sequentially (train/extend -> search -> optimize -> bridge)
+  size_t total_dev = std::max(
+    {kmeans_gpu_mem, search_phase_dev, gpu_workspace_size, bridge_gpu_mem, create_index_gpu_mem});
 
   // The graph (and its optimize workspace) stays resident across phases
-  size_t total_host =
-    graph_host_mem + host_workspace_size + std::max(kmeans_host_mem, search_io_host);
+  size_t total_host = graph_host_mem + host_workspace_size +
+                      std::max({kmeans_host_mem, search_io_host, bridge_host_mem});
 
   return std::make_pair(total_host, total_dev);
 }
@@ -192,6 +294,7 @@ inline std::pair<size_t, size_t> ivf_pq_build_mem_usage(
 // All sizes are in bytes
 inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources const& res,
                                                             raft::matrix_extent<int64_t> dataset,
+                                                            cudaDataType_t dtype,
                                                             size_t graph_degree,
                                                             size_t intermediate_graph_degree,
                                                             bool guarantee_connectivity)
@@ -199,18 +302,29 @@ inline std::pair<size_t, size_t> nn_descent_build_mem_usage(raft::resources cons
   auto [nnd_host, nnd_dev] = cuvs::neighbors::nn_descent::build_mem_usage(
     res, dataset, intermediate_graph_degree, sizeof(uint32_t));
 
+  const bool bridge = !guarantee_connectivity;
   auto [host_workspace_size, gpu_workspace_size, host_ws_fixed, gpu_ws_fixed] =
     cuvs::neighbors::cagra::helpers::optimize_workspace_size(dataset.extent(0),
                                                              graph_degree,
                                                              intermediate_graph_degree,
                                                              sizeof(uint32_t),
                                                              guarantee_connectivity);
+  const size_t bridge_gpu_mem =
+    bridge ? bridge_workspace_size(
+               dataset.extent(0), dataset.extent(1), cuda_data_type_size(dtype), graph_degree)
+               .first
+           : 0;
+  const size_t bridge_host_mem =
+    bridge ? bridge_host_workspace_size(
+               dataset.extent(0), dataset.extent(1), cuda_data_type_size(dtype), graph_degree)
+               .first
+           : 0;
 
   size_t graph_host_mem =
     dataset.extent(0) * (graph_degree + intermediate_graph_degree) * sizeof(uint32_t);
 
-  size_t total_host = nnd_host + graph_host_mem + host_workspace_size;
-  size_t total_dev  = std::max(nnd_dev, gpu_workspace_size);
+  size_t total_host = graph_host_mem + host_workspace_size + std::max(nnd_host, bridge_host_mem);
+  size_t total_dev  = std::max({nnd_dev, gpu_workspace_size, bridge_gpu_mem});
   return std::make_pair(total_host, total_dev);
 }
 
@@ -240,6 +354,7 @@ std::pair<size_t, size_t> cagra_build_mem_usage(raft::resources const& res,
     RAFT_LOG_INFO("Considering CAGRA in memory build with NN-descent");
     std::tie(total_host, total_dev) = nn_descent_build_mem_usage(res,
                                                                  dataset,
+                                                                 dtype,
                                                                  cparams.graph_degree,
                                                                  cparams.intermediate_graph_degree,
                                                                  cparams.guarantee_connectivity);
@@ -250,6 +365,17 @@ std::pair<size_t, size_t> cagra_build_mem_usage(raft::resources const& res,
                  dataset.extent(0) * (cparams.graph_degree + cparams.intermediate_graph_degree) *
                    sizeof(uint32_t);
     total_dev = total_host;
+
+    if (!cparams.guarantee_connectivity) {
+      // Bridging estimation
+      const size_t n_rows     = dataset.extent(0);
+      const size_t dim        = dataset.extent(1);
+      const size_t dtype_size = cuda_data_type_size(dtype);
+      const size_t bridge_dev =
+        n_rows * dim * dtype_size + n_rows * cparams.graph_degree * sizeof(uint32_t) +
+        bridge_workspace_size(n_rows, dim, dtype_size, cparams.graph_degree).first;
+      total_dev = std::max(total_dev, bridge_dev);
+    }
   }
 
   size_t extra_gpu_workspace_size = raft::resource::get_workspace_total_bytes(res);

@@ -6,6 +6,8 @@
 
 #include "../../../core/nvtx.hpp"
 #include "../../../util/kvikio_io.hpp"
+#include "cagra_helpers.hpp"
+#include "graph_shared.cuh"
 
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
@@ -1052,6 +1054,12 @@ bool ace_check_use_disk_mode(raft::resources const& res,
   const auto opt_host_ws_total = std::get<0>(workspace_sizes);
   const auto opt_dev_ws_total  = std::get<1>(workspace_sizes);
 
+  const size_t bridge_host_ws =
+    std::is_same_v<IdxT, uint32_t> && !guarantee_connectivity
+      ? helpers::bridge_host_workspace_size(dataset_size, dataset_dim, sizeof(T), graph_degree)
+          .first
+      : 0;
+
   // Optimistic memory model: focus on largest arrays, assumes all partitions are of equal size
   // For memory path:
   //   - Partition labels (core + augmented): vector_expansion_factor * dataset_size * sizeof(IdxT)
@@ -1068,7 +1076,8 @@ bool ace_check_use_disk_mode(raft::resources const& res,
   mem.sub_graph_size   = sub_partition_size * (intermediate_degree + graph_degree) * sizeof(IdxT);
   mem.cagra_graph_size = dataset_size * graph_degree * sizeof(IdxT);
   mem.total_size       = mem.partition_labels_size + mem.id_mapping_size + mem.sub_dataset_size +
-                   mem.sub_graph_size + mem.cagra_graph_size + opt_host_ws_total;
+                   mem.sub_graph_size + mem.cagra_graph_size +
+                   std::max(opt_host_ws_total, bridge_host_ws);
 
   RAFT_LOG_INFO("ACE build: host memory estimate required=%.2f GiB available=%.2f GiB",
                 to_gib(mem.total_size),
@@ -1086,10 +1095,15 @@ bool ace_check_use_disk_mode(raft::resources const& res,
   // what we need is maximum of:
   // * IVF-PQ on partition  (sub_dataset_size, uncompressed upper bound)
   // * optimize workspace (opt_dev_ws_total)
+  // * bridging the assembled graph (bridge_ws)
   // + some extra workspace (IVF-PQ search, ...)
+  const size_t bridge_ws =
+    std::is_same_v<IdxT, uint32_t> && !guarantee_connectivity
+      ? helpers::bridge_workspace_size(dataset_size, dataset_dim, sizeof(T), graph_degree).first
+      : 0;
   size_t extra_gpu_workspace_size = raft::resource::get_workspace_total_bytes(res);
   size_t gpu_memory_required =
-    std::max(mem.sub_dataset_size, opt_dev_ws_total) + extra_gpu_workspace_size;
+    std::max({mem.sub_dataset_size, opt_dev_ws_total, bridge_ws}) + extra_gpu_workspace_size;
 
   bool gpu_memory_limited = mem.available_gpu_memory < gpu_memory_required;
 
@@ -1180,10 +1194,21 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
     helpers::optimize_workspace_size(
       sub_partition_size, graph_degree, intermediate_degree, sizeof(IdxT), guarantee_connectivity);
 
+  // Bridging of a partition runs after its optimize. Its fixed part is limited by the sample size.
+  const bool bridge = std::is_same_v<IdxT, uint32_t> && !guarantee_connectivity;
+  const auto [bridge_host_ws, bridge_host_ws_fixed] =
+    bridge ? helpers::bridge_host_workspace_size(
+               sub_partition_size, dataset_dim, sizeof(T), graph_degree)
+           : std::pair<size_t, size_t>{0, 0};
+  const auto [bridge_ws, bridge_ws_fixed] =
+    bridge
+      ? helpers::bridge_workspace_size(sub_partition_size, dataset_dim, sizeof(T), graph_degree)
+      : std::pair<size_t, size_t>{0, 0};
+
   // Check host memory requirements
   size_t disk_mode_host_required = mem.partition_labels_size + mem.id_mapping_size +
                                    mem.sub_dataset_size + mem.sub_graph_size +
-                                   host_workspace_size_total;
+                                   std::max(host_workspace_size_total, bridge_host_ws);
 
   if (static_cast<size_t>(usable_cpu_memory_fraction * mem.available_host_memory) <
       disk_mode_host_required) {
@@ -1198,8 +1223,8 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
       to_gib(host_workspace_size_total));
 
     // Calculate suggested number of partitions for host memory
-    size_t disk_mode_host_static =
-      mem.partition_labels_size + mem.id_mapping_size + host_workspace_size_fixed;
+    size_t disk_mode_host_static = mem.partition_labels_size + mem.id_mapping_size +
+                                   std::max(host_workspace_size_fixed, bridge_host_ws_fixed);
     size_t disk_mode_host_dynamic = disk_mode_host_required - disk_mode_host_static;
     double available_for_scaling =
       usable_cpu_memory_fraction * mem.available_host_memory - disk_mode_host_static;
@@ -1218,10 +1243,12 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
   // GPU memory model for disk mode (per-partition processing):
   // * IVF-PQ on partition  (mem.sub_dataset_size) (compressed?)
   // * optimize workspace (gpu_workspace_size_total)
+  // * bridging the partition graph (bridge_ws)
   // + some extra workspace (IVF-PQ search, ...)
   size_t extra_gpu_workspace_size = raft::resource::get_workspace_total_bytes(res);
   size_t disk_mode_gpu_required =
-    std::max(mem.sub_dataset_size, gpu_workspace_size_total) + extra_gpu_workspace_size;
+    std::max({mem.sub_dataset_size, gpu_workspace_size_total, bridge_ws}) +
+    extra_gpu_workspace_size;
 
   if (mem.available_gpu_memory < disk_mode_gpu_required) {
     gpu_memory_insufficient = true;
@@ -1233,7 +1260,8 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
       to_gib(mem.sub_dataset_size),
       to_gib(gpu_workspace_size_total + extra_gpu_workspace_size));
 
-    size_t disk_mode_gpu_static  = gpu_workspace_size_fixed + extra_gpu_workspace_size;
+    size_t disk_mode_gpu_static =
+      std::max(gpu_workspace_size_fixed, bridge_ws_fixed) + extra_gpu_workspace_size;
     size_t disk_mode_gpu_dynamic = disk_mode_gpu_required - disk_mode_gpu_static;
     double available_for_scaling = mem.available_gpu_memory - disk_mode_gpu_static;
 
@@ -1278,8 +1306,13 @@ void ace_validate_disk_mode_partitions(raft::resources const& res,
     mem.sub_dataset_size = new_sub_partition_size * dataset_dim * sizeof(T);
     mem.sub_graph_size =
       new_sub_partition_size * (intermediate_degree + graph_degree) * sizeof(IdxT);
+    const size_t new_bridge_host_ws = bridge ? helpers::bridge_host_workspace_size(
+                                                 dataset_size, dataset_dim, sizeof(T), graph_degree)
+                                                 .first
+                                             : 0;
     mem.total_size = mem.partition_labels_size + mem.id_mapping_size + mem.sub_dataset_size +
-                     mem.sub_graph_size + mem.cagra_graph_size + new_opt_host_ws;
+                     mem.sub_graph_size + mem.cagra_graph_size +
+                     std::max(new_opt_host_ws, new_bridge_host_ws);
 
     RAFT_LOG_INFO(
       "ACE build: updated partition memory estimates dataset=%.2f GiB graph=%.2f GiB host "
@@ -1746,6 +1779,13 @@ auto build_ace(raft::resources const& res, const index_params& params, DatasetVi
     RAFT_LOG_INFO("ACE build: partition graph build completed in %ld ms (partitions=%zu)",
                   partition_processing_elapsed,
                   n_partitions);
+
+    // Bridge the assembled graph across partitions.
+    if constexpr (std::is_same_v<IdxT, uint32_t>) {
+      if (!use_disk_mode && !params.guarantee_connectivity) {
+        graph::bridge_components(res, params.metric, dataset_view, search_graph.view());
+      }
+    }
 
     // Clean up augmented dataset file to save disk space (no longer needed after partitions
     // processed)
