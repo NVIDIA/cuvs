@@ -425,16 +425,15 @@ inline void residuals_batched(const raft::resources& handle,
  * The chunk is at least 1 subspace.
  */
 /**
- * The row length the batched k-means of train_per_subset works with. The fused cuTile predict is much faster
- * when the length is a multiple of 4 (the strict kernels), so a pq_len above 8 that is not one is padded
- * with zeros to the next multiple of 4. The zeros add nothing to a distance, a sum or a center, so they
- * change no result; the centers are cropped back to pq_len before they are stored. Up to 8 the relaxed
- * kernels are used as they are (padding 2 to 4 would double the data for no gain).
+ * The row length the batched k-means of train_per_subset works with: pq_len padded with zeros to the next
+ * multiple of 8. The zeros add nothing to a distance, a sum or a center, so they change no result; the
+ * centers are cropped back to pq_len before they are stored.
+ * Every padded length can use the strict cuTile predict kernels, which beat the relaxed ones even with the
+ * extra columns, and the center update (sum_rows_by_key) is faster on the wider rows too. Measured on H100,
+ * OpenAI-5M, 8 bits (bench/pq_padding_study): PQ-training GPU time -11% to -23% for pq_len 2..6 against no
+ * padding up to 8, and the full build 4% to 6% faster for pq_len 10..36 against padding to a multiple of 4.
  */
-inline int64_t train_per_subset_padded_len(int64_t pq_len)
-{
-  return pq_len <= 8 ? pq_len : (pq_len + 3) / 4 * 4;
-}
+inline int64_t train_per_subset_padded_len(int64_t pq_len) { return (pq_len + 7) / 8 * 8; }
 
 inline auto train_per_subset_chunk_size(raft::resources const& handle,
                                         uint32_t pq_dim,

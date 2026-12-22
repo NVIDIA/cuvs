@@ -103,12 +103,15 @@ struct cutile_predict_kernel_config {
 // The entries of the JSON matrix (fused_1nn_batched_cutile_matrix.json): the rows are generated from it by
 // CMake (generate_string_matrix, in CMakeLists.txt). One kernel per GPU, pq_len and n_clusters (the rule
 // that chooses a row is in plan_cutile_predict).
-// Relaxed rows exist only up to pq_len 8: train_per_subset pads a longer pq_len that is not a multiple of 4
-// to one (the strict kernels are much faster than the relaxed ones there).
-// TODO(sweep): the tiles were swept with n_clusters 256 and strict only (relaxed only for pq_len 2), so
-// every n_clusters (16 to 256) and the relaxed rows reuse that choice for now. The table must be
-// expanded for the other n_clusters and for other GPUs (it only has sm_90, H100 now): every GPU needs its
-// own sweep. Update the rows once they have been swept and optimized.
+// The table has strict rows only, from pq_len 8: train_per_subset pads every pq_len to a multiple of 8
+// (padding beat the relaxed kernels, see train_per_subset_padded_len). Relaxed rows can still be added to
+// the JSON for a caller with unpadded rows; without one such a problem falls back to the unfused path.
+// The kernels have no mask for a partial tile of centers, so every row needs tile_n | n_clusters (checked
+// below). The JSON has one entry per pq_len; its tile_n is given per n_clusters, as min(swept tile_n,
+// n_clusters) (n_clusters is a power of two, so that always divides it).
+// TODO(sweep): the tiles were swept with n_clusters 256 only (bench/tn_divides_study, 2026-12-22); the
+// other n_clusters reuse them with the capped tile_n. Every n_clusters, and every other GPU (only sm_90,
+// H100, now), needs its own sweep.
 inline constexpr cutile_predict_kernel_config kCutilePredictKernelConfigs[] = {
 #include "fused_1nn_batched_cutile_kernel_configs.inc"
 };
@@ -119,9 +122,12 @@ inline constexpr cutile_predict_kernel_config kCutilePredictKernelConfigs[] = {
 //     elements: dim and n * dim for points and centers, n_clusters for the norms);
 //   - no loop over k only when tile_k >= pq_len (one tile has to hold the whole pq_len, otherwise the
 //     columns after tile_k are silently ignored: wrong results);
+//   - tile_n divides n_clusters: the kernels do not mask a partial last tile of centers (its zero-padded
+//     centers would score 0 and could win, giving labels >= n_clusters), see fused_1nn_batched_kernel.py;
 constexpr bool cutile_predict_kernel_configs_valid(std::span<const cutile_predict_kernel_config> kernel_table)
 {
   for (const auto& row : kernel_table) {
+    if (row.tile_n <= 0 || row.n_clusters % row.tile_n != 0) { return false; }
     if (row.layout == cutile_predict_layout::strict && (row.pq_len % 4 != 0 || row.n_clusters % 4 != 0)) {
       return false;
     }
@@ -234,6 +240,12 @@ inline void top_1_nn_cutile_batched(const raft::resources& handle,
   auto stream  = raft::resource::get_cuda_stream(handle);
   auto mem_res = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
   RAFT_EXPECTS(plan.use_cutile, "top_1_nn_cutile_batched: the plan does not use cuTile");
+  // The kernels have no mask for a partial last tile of centers (fused_1nn_batched_kernel.py): a tile_n that
+  // does not divide n_clusters gives wrong labels without an error.
+  RAFT_EXPECTS(plan.tile_n > 0 && n_clusters % plan.tile_n == 0,
+               "top_1_nn_cutile_batched: tile_n (%d) must divide n_clusters (%ld)",
+               plan.tile_n,
+               static_cast<long>(n_clusters));
   const int tile_m = plan.tile_m;
   auto launcher    = plan.launcher();
   RAFT_EXPECTS(launcher != nullptr,

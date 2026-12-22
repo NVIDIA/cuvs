@@ -11,103 +11,8 @@
         {
           "data_type": "float",
           "data_abbrev": "f",
-          "pq_len": 2,
-          "tile_m": 128,
-          "tile_n": 64,
-          "tile_k": 8,
-          "occupancy": 5,
-          "_variant": [
-            {
-              "variant": "no_loop_k",
-              "variant_abbrev": "noloop"
-            }
-          ],
-          "_abi": [
-            {
-              "matrix_layout": "relaxed",
-              "layout_abbrev": "relaxed"
-            }
-          ],
-          "_n_clusters": [
-            {
-              "n_clusters": 16
-            },
-            {
-              "n_clusters": 32
-            },
-            {
-              "n_clusters": 64
-            },
-            {
-              "n_clusters": 128
-            },
-            {
-              "n_clusters": 256
-            }
-          ],
-          "_architecture": [
-            {
-              "gpu_code": "sm_90",
-              "cc_major": 9,
-              "cc_minor": 0
-            }
-          ]
-        },
-        {
-          "data_type": "float",
-          "data_abbrev": "f",
-          "pq_len": 4,
-          "tile_m": 128,
-          "tile_n": 64,
-          "tile_k": 8,
-          "occupancy": 4,
-          "_variant": [
-            {
-              "variant": "no_loop_k",
-              "variant_abbrev": "noloop"
-            }
-          ],
-          "_abi": [
-            {
-              "matrix_layout": "strict",
-              "layout_abbrev": "strict"
-            },
-            {
-              "matrix_layout": "relaxed",
-              "layout_abbrev": "relaxed"
-            }
-          ],
-          "_n_clusters": [
-            {
-              "n_clusters": 16
-            },
-            {
-              "n_clusters": 32
-            },
-            {
-              "n_clusters": 64
-            },
-            {
-              "n_clusters": 128
-            },
-            {
-              "n_clusters": 256
-            }
-          ],
-          "_architecture": [
-            {
-              "gpu_code": "sm_90",
-              "cc_major": 9,
-              "cc_minor": 0
-            }
-          ]
-        },
-        {
-          "data_type": "float",
-          "data_abbrev": "f",
           "pq_len": 8,
           "tile_m": 128,
-          "tile_n": 64,
           "tile_k": 8,
           "occupancy": 4,
           "_variant": [
@@ -120,27 +25,28 @@
             {
               "matrix_layout": "strict",
               "layout_abbrev": "strict"
-            },
-            {
-              "matrix_layout": "relaxed",
-              "layout_abbrev": "relaxed"
             }
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 64
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 64
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 64
             }
           ],
           "_architecture": [
@@ -156,7 +62,6 @@
           "data_abbrev": "f",
           "pq_len": 16,
           "tile_m": 128,
-          "tile_n": 64,
           "tile_k": 16,
           "occupancy": 3,
           "_variant": [
@@ -173,19 +78,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 64
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 64
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 64
             }
           ],
           "_architecture": [
@@ -201,7 +111,6 @@
           "data_abbrev": "f",
           "pq_len": 32,
           "tile_m": 128,
-          "tile_n": 64,
           "tile_k": 32,
           "occupancy": 3,
           "_variant": [
@@ -218,19 +127,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 64
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 64
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 64
             }
           ],
           "_architecture": [
@@ -246,7 +160,6 @@
           "data_abbrev": "f",
           "pq_len": 64,
           "tile_m": 128,
-          "tile_n": 32,
           "tile_k": 64,
           "occupancy": 3,
           "_variant": [
@@ -263,19 +176,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 32
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 32
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 32
             }
           ],
           "_architecture": [
@@ -290,10 +208,9 @@
           "data_type": "float",
           "data_abbrev": "f",
           "pq_len": 128,
-          "tile_m": 64,
-          "tile_n": 64,
+          "tile_m": 128,
           "tile_k": 128,
-          "occupancy": 3,
+          "occupancy": 2,
           "_variant": [
             {
               "variant": "no_loop_k",
@@ -308,19 +225,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 32
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 32
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 32
             }
           ],
           "_architecture": [
@@ -335,10 +257,9 @@
           "data_type": "float",
           "data_abbrev": "f",
           "pq_len": 256,
-          "tile_m": 64,
-          "tile_n": 64,
+          "tile_m": 128,
           "tile_k": 64,
-          "occupancy": 3,
+          "occupancy": 2,
           "_variant": [
             {
               "variant": "loop",
@@ -353,19 +274,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 64
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 64
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 64
             }
           ],
           "_architecture": [
@@ -381,9 +307,8 @@
           "data_abbrev": "f",
           "pq_len": 512,
           "tile_m": 64,
-          "tile_n": 64,
-          "tile_k": 256,
-          "occupancy": 3,
+          "tile_k": 128,
+          "occupancy": 2,
           "_variant": [
             {
               "variant": "loop",
@@ -398,19 +323,24 @@
           ],
           "_n_clusters": [
             {
-              "n_clusters": 16
+              "n_clusters": 16,
+              "tile_n": 16
             },
             {
-              "n_clusters": 32
+              "n_clusters": 32,
+              "tile_n": 32
             },
             {
-              "n_clusters": 64
+              "n_clusters": 64,
+              "tile_n": 64
             },
             {
-              "n_clusters": 128
+              "n_clusters": 128,
+              "tile_n": 128
             },
             {
-              "n_clusters": 256
+              "n_clusters": 256,
+              "tile_n": 128
             }
           ],
           "_architecture": [
