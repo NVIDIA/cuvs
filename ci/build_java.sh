@@ -4,6 +4,15 @@
 
 set -euo pipefail
 
+# This job decides whether the Java and Lucene builds carry a -SNAPSHOT version: anything but a
+# release build does, as the poms' version is ${revision}${changelist}. Maven reads MAVEN_ARGS on
+# every invocation. Later jobs follow the cuvs-java artifact this one produces.
+if rapids-is-release-build; then
+  export MAVEN_ARGS="-Dchangelist="
+else
+  export MAVEN_ARGS="-Dchangelist=-SNAPSHOT"
+fi
+
 source rapids-configure-sccache
 
 export SCCACHE_S3_KEY_PREFIX="cuvs-java/${RAPIDS_CONDA_ARCH}/cuda${RAPIDS_CUDA_VERSION%%.*}/maven/objects-cache"

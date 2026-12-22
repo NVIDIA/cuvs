@@ -41,11 +41,20 @@ on:
 # gets its own workflow group so a competing run can't cancel the whole
 # run. If we allowed workflow-level cancellation for tags, it could stop
 # an active publisher even with cancellation disabled in the job's group.
+# Nightly runs also publish, but only -SNAPSHOT versions, and keep
+# workflow-level cancellation. Snapshots are deployed one coordinate at a
+# time, so a nightly that is cancelled or fails after deploying cuvs-java
+# leaves a newer cuvs-java next to older Lucene modules until the next
+# nightly publishes successfully.
 #
 # Job-level concurrency applies only to jobs in the same group. Selected
 # build and gather jobs can cancel matching jobs for the same tag. The shared
 # publisher groups jobs by repository and artifact and disables cancellation
 # by competing publisher jobs. The publisher's polling timeout still applies.
+# GitHub keeps only one pending job per group, though, so snapshot runs add
+# the run ID to their artifact names, which gives each its own group: they
+# never displace a release publication waiting for its turn, or each other.
+# Workflow-level cancellation already keeps two runs of one branch apart.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'branch' }}${{ github.ref_type == 'tag' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
@@ -198,7 +207,16 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-prep-java-maven-gather-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'branch' }}-${{ matrix.module }}
       cancel-in-progress: ${{ github.ref_type == 'tag' }}
-    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    # Release tags publish to Maven Central. Nightlies of main and release/*
+    # publish -SNAPSHOT versions (-Dchangelist=-SNAPSHOT, ci/build_java.sh) to the
+    # Sonatype snapshot repository; a manual dispatch of any other ref, which
+    # also defaults to build_type nightly, does not publish.
+    if: >-
+      ${{
+      (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) ||
+      (inputs.build_type == 'nightly' && inputs.branch == github.ref_name &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')))
+      }}
     needs: [java-build, lucene-build]
     runs-on: linux-amd64-cpu4
     permissions:
@@ -213,7 +231,30 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.sha }}
+          # Full history, so the snapshot check below can see the branch.
+          fetch-depth: ${{ github.ref_type == 'tag' && 1 || 0 }}
           persist-credentials: false
+      # A dispatch chooses the commit to build with `sha`, and the publisher
+      # signs what it gets with the release GPG key. Release tags are checked
+      # against the tagged commit by the publisher; a snapshot must come from
+      # commits already reviewed into the branch being published. This step
+      # comes from the workflow file of that branch, not from `sha`, and runs
+      # before anything from the checkout.
+      - name: Check that the snapshot source is on its branch
+        if: ${{ github.ref_type != 'tag' }}
+        env:
+          SHA: ${{ inputs.sha || github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # The job's if: compares refs case-insensitively, as GitHub expressions do; this does not.
+          if [[ "${BRANCH}" != main && "${BRANCH}" != release/* ]]; then
+            echo "::error::Snapshots are published only from main and release/*, not ${BRANCH}"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${SHA}" "refs/remotes/origin/${BRANCH}"; then
+            echo "::error::${SHA} is not on ${BRANCH}; refusing to publish it as a snapshot"
+            exit 1
+          fi
       - name: Download module builds from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -222,15 +263,21 @@ jobs:
       - name: Assemble Maven repository
         env:
           MODULE: ${{ matrix.module }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION_ARGS=(--tag "${GITHUB_REF_NAME}")
+          else
+            VERSION_ARGS=(--snapshot)
+          fi
           python3 java/ci/assemble_maven_repo.py \
-            --module "${MODULE}" --tag "${GITHUB_REF_NAME}" \
+            --module "${MODULE}" "${VERSION_ARGS[@]}" \
             --artifacts-dir "${RUNNER_TEMP}/java-builds" \
             --output-dir "${RUNNER_TEMP}/maven-repo"
       - name: Upload assembled Maven repository
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.module }}_maven_repo
+          name: ${{ matrix.module }}_maven_repo${{ github.ref_type != 'tag' && format('_snapshot_{0}', github.run_id) || '' }}
           path: ${{ runner.temp }}/maven-repo
           if-no-files-found: error
   java-publish:
@@ -239,29 +286,34 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: rapidsai/shared-workflows/.github/workflows/maven-publish.yaml@release/26.12
+    uses: rapidsai/shared-workflows/.github/workflows/maven-publish.yaml@main
     secrets:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
       MAVEN_DEPLOY_TOKEN: ${{ secrets.MAVEN_DEPLOY_TOKEN }}
     with:
-      artifact-name: cuvs-java_maven_repo
+      artifact-name: cuvs-java_maven_repo${{ github.ref_type != 'tag' && format('_snapshot_{0}', github.run_id) || '' }}
       source-git-sha: ${{ inputs.sha || github.sha }}
   lucene-publish:
     # See Maven release concurrency above for the publisher's policy.
     # The Lucene release depends on the matching published Java coordinate.
-    if: ${{ !cancelled() && needs.java-publish.outputs.deployment-state == 'PUBLISHED' }}
+    # Releases wait for PUBLISHED, even if a later step of the Java job failed.
+    # Snapshot uploads report no deployment-state; they need the job to succeed.
+    if: >-
+      ${{ !cancelled() &&
+      ((github.ref_type == 'tag' && needs.java-publish.outputs.deployment-state == 'PUBLISHED') ||
+      (github.ref_type != 'tag' && needs.java-publish.result == 'success')) }}
     needs: [java-maven-gather, java-publish]
     permissions:
       actions: read
       contents: read
-    uses: rapidsai/shared-workflows/.github/workflows/maven-publish.yaml@release/26.12
+    uses: rapidsai/shared-workflows/.github/workflows/maven-publish.yaml@main
     secrets:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
       MAVEN_DEPLOY_TOKEN: ${{ secrets.MAVEN_DEPLOY_TOKEN }}
     with:
-      artifact-name: cuvs-lucene_maven_repo
+      artifact-name: cuvs-lucene_maven_repo${{ github.ref_type != 'tag' && format('_snapshot_{0}', github.run_id) || '' }}
       primary-artifact-id: cuvs-lucene
       source-git-sha: ${{ inputs.sha || github.sha }}
   python-build:

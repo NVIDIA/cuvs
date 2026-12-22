@@ -17,8 +17,7 @@ SPDX-License-Identifier: Apache-2.0
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.nvidia.cuvs.lucene</groupId>
   <artifactId>cuvs-lucene</artifactId>
-  <!-- NOTE: The version automatically gets updated when ci/release/update-version.sh is invoked. -->
-  <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+  <version>${revision}${changelist}</version>
   <packaging>pom</packaging>
   <name>cuvs-lucene</name>
   <description>
@@ -81,6 +80,15 @@ SPDX-License-Identifier: Apache-2.0
       </pluginRepository>
   </pluginRepositories>
 
+  <properties>
+    <!--
+        The project version is revision followed by changelist. ci/release/update-version.sh maintains
+        revision; CI builds other than releases pass -Dchangelist=-SNAPSHOT (see java/ci/RELEASE.md).
+    -->
+    <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><revision>27.02.0</revision><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+    <changelist></changelist>
+  </properties>
+
   <build>
     <plugins>
       <plugin>
@@ -103,30 +111,27 @@ SPDX-License-Identifier: Apache-2.0
       </plugin>
       <plugin>
         <!--
-            Copies this pom into target/, like the other modules' flattened poms, so that the CI artifact
-            holds everything needed to publish it.
+            Writes this pom to target/pom.xml with only the revision and changelist properties resolved,
+            like the other modules' flattened poms, so that the CI artifact holds everything needed to
+            publish it. updatePomFile installs that one too: for pom packaging it is off by default, and
+            the source pom would install with an empty changelist.
         -->
-        <groupId>org.apache.maven.plugins</groupId>
-        <artifactId>maven-resources-plugin</artifactId>
-        <version>3.5.0</version>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>flatten-maven-plugin</artifactId>
+        <version>1.8.0</version>
+        <configuration>
+          <flattenMode>resolveCiFriendliesOnly</flattenMode>
+          <outputDirectory>${project.build.directory}</outputDirectory>
+          <flattenedPomFilename>pom.xml</flattenedPomFilename>
+          <updatePomFile>true</updatePomFile>
+        </configuration>
         <executions>
           <execution>
-            <id>copy-pom-to-target</id>
-            <phase>package</phase>
+            <id>flatten</id>
+            <phase>process-resources</phase>
             <goals>
-              <goal>copy-resources</goal>
+              <goal>flatten</goal>
             </goals>
-            <configuration>
-              <outputDirectory>${project.build.directory}</outputDirectory>
-              <resources>
-                <resource>
-                  <directory>${project.basedir}</directory>
-                  <includes>
-                    <include>pom.xml</include>
-                  </includes>
-                </resource>
-              </resources>
-            </configuration>
           </execution>
         </executions>
       </plugin>
