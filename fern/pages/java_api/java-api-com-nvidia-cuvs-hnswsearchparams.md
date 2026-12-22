@@ -20,7 +20,27 @@ parameters for HNSW index.
 | `ef` | the ef value |
 | `numThreads` | the number of threads |
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:15`_
+
 ## Public and Protected Members
+
+### HnswSearchParams
+
+```java
+public HnswSearchParams(int ef, int numThreads)
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:17`_
+
+## HnswSearchParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of HnswSearchParams.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:29`_
 
 ### Builder
 
@@ -30,7 +50,7 @@ public Builder()
 
 Constructs this Builder with an instance of Arena.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:39`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:40`_
 
 ### withEF
 
@@ -50,7 +70,7 @@ Sets the ef value
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:47`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:48`_
 
 ### withNumThreads
 
@@ -70,7 +90,7 @@ Sets the number of threads
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:58`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:59`_
 
 ### build
 
@@ -84,6 +104,4 @@ Builds an instance of `HnswSearchParams` with passed search parameters.
 
 an instance of HnswSearchParams
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:68`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:15`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswSearchParams.java:69`_

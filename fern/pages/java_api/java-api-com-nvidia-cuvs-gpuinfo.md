@@ -7,7 +7,7 @@ slug: api-reference/java-api-com-nvidia-cuvs-gpuinfo
 _Java package: `com.nvidia.cuvs`_
 
 ```java
-public record GPUInfo( int gpuId, String name, long totalDeviceMemoryInBytes, int computeCapabilityMajor, int computeCapabilityMinor, boolean supportsConcurrentCopy, boolean supportsConcurrentKernels)
+public record GPUInfo(int gpuId, String name, long totalDeviceMemoryInBytes, int computeCapabilityMajor, int computeCapabilityMinor, boolean supportsConcurrentCopy, boolean supportsConcurrentKernels)
 ```
 
 Contains GPU information

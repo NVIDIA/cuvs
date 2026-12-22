@@ -15,14 +15,14 @@ import java.util.function.Supplier;
 public class GPUSearchParams {
 
   public static enum Strategy {
-    /*
+    /**
      * This strategy lets cuVS auto-select the CAGRA build algorithm (and its parameters) for the
      * given dataset.
      *
      * This is the default and the recommended strategy.
      */
     HEURISTIC,
-    /*
+    /**
      * This is an option when the end-user would want to use custom parameter values.
      *
      * This strategy should only be used under expert guidance.

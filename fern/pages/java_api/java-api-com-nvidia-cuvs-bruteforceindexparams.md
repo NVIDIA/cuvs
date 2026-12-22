@@ -12,7 +12,19 @@ public class BruteForceIndexParams
 
 Supplemental parameters to build BRUTEFORCE index.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:12`_
+
 ## Public and Protected Members
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:21`_
 
 ### getNumWriterThreads
 
@@ -22,7 +34,17 @@ public int getNumWriterThreads()
 
 Gets the number of threads used to build the index.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:27`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:28`_
+
+## BruteForceIndexParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of `BruteForceIndexParams`.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:35`_
 
 ### withNumWriterThreads
 
@@ -42,7 +64,7 @@ Sets the number of writer threads to use for indexing.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:44`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:45`_
 
 ### build
 
@@ -56,6 +78,4 @@ Builds an instance of `BruteForceIndexParams`.
 
 an instance of `BruteForceIndexParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:54`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:12`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/BruteForceIndexParams.java:55`_

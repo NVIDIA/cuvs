@@ -16,6 +16,8 @@ ACE enables building indexes for datasets too large to fit in GPU memory by:
 2. Building sub-indexes for each partition independently
 3. Concatenating sub-graphs into a final unified index
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:16`_
+
 ## Public and Protected Members
 
 ### getNpartitions
@@ -30,7 +32,7 @@ Gets the number of partitions for ACE partitioned build.
 
 the number of partitions
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:41`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:42`_
 
 ### getBuildDir
 
@@ -44,7 +46,7 @@ Gets the directory to store ACE build artifacts.
 
 the build directory path
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:50`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:51`_
 
 ### isUseDisk
 
@@ -58,7 +60,7 @@ Gets whether disk-based storage is enabled for ACE build.
 
 true if disk mode is enabled
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:59`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:60`_
 
 ### getMaxHostMemoryGb
 
@@ -72,7 +74,7 @@ Gets the maximum host memory limit in GiB.
 
 the max host memory limit (0 means use available memory)
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:68`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:69`_
 
 ### getMaxGpuMemoryGb
 
@@ -86,7 +88,27 @@ Gets the maximum GPU memory limit in GiB.
 
 the max GPU memory limit (0 means use available memory)
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:77`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:78`_
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:83`_
+
+## HnswAceParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of `HnswAceParams`.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:100`_
 
 ### Builder
 
@@ -96,7 +118,7 @@ public Builder()
 
 Constructs this Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:110`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:111`_
 
 ### withNpartitions
 
@@ -129,7 +151,7 @@ constraints and a warning will be issued.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:131`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:132`_
 
 ### withBuildDir
 
@@ -150,7 +172,7 @@ Used when useDisk is true or when the graph does not fit in memory.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:143`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:144`_
 
 ### withUseDisk
 
@@ -171,7 +193,7 @@ When true, enables disk-based operations for memory-efficient graph construction
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:155`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:156`_
 
 ### withMaxHostMemoryGb
 
@@ -194,7 +216,7 @@ Useful for testing or when running alongside other memory-intensive processes.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:169`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:170`_
 
 ### withMaxGpuMemoryGb
 
@@ -217,7 +239,7 @@ Useful for testing or when running alongside other memory-intensive processes.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:183`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:184`_
 
 ### build
 
@@ -231,6 +253,4 @@ Builds an instance of `HnswAceParams`.
 
 an instance of `HnswAceParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:193`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:16`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/HnswAceParams.java:194`_

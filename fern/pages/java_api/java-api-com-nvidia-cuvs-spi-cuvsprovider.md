@@ -12,7 +12,17 @@ public interface CuVSProvider
 
 A provider of low-level cuvs resources and builders.
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:18`_
+
 ## Public and Protected Members
+
+### TMPDIR
+
+```java
+static final Path TMPDIR
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:20`_
 
 ### tempDirectory
 
@@ -23,7 +33,7 @@ static Path tempDirectory()
 The temporary directory to use for intermediate operations.
 Defaults to `java.io.tmpdir`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:25`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:26`_
 
 ### nativeLibraryPath
 
@@ -34,7 +44,7 @@ default Path nativeLibraryPath()
 The directory where to extract and install the native library.
 Defaults to `java.io.tmpdir`.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:33`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:34`_
 
 ### newCuVSResources
 
@@ -44,12 +54,12 @@ CuVSResources newCuVSResources(Path tempDirectory) throws Throwable
 
 Creates a new CuVSResources.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:38`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:39`_
 
 ### newCuVSResources
 
 ```java
-default CuVSResources newCuVSResources( Path tempDirectory, Path memoryTrackingCsvPath, Duration memoryTrackingSampleInterval) throws Throwable
+default CuVSResources newCuVSResources(Path tempDirectory, Path memoryTrackingCsvPath, Duration memoryTrackingSampleInterval) throws Throwable
 ```
 
 Creates a new CuVSResources whose memory allocations are tracked and
@@ -69,47 +79,47 @@ opt in.
 | `memoryTrackingCsvPath` | path to the output CSV file (created/truncated) |
 | `memoryTrackingSampleInterval` | minimum interval between successive CSV samples |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:57`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:58`_
 
 ### newHostMatrixBuilder
 
 ```java
-CuVSMatrix.Builder<CuVSHostMatrix> newHostMatrixBuilder( long size, long dimensions, CuVSMatrix.DataType dataType)
+CuVSMatrix.Builder<CuVSHostMatrix> newHostMatrixBuilder(long size, long dimensions, CuVSMatrix.DataType dataType)
 ```
 
 Create a `CuVSMatrix.Builder` instance for a host memory matrix *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:65`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:66`_
 
 ### newHostMatrixBuilder
 
 ```java
-CuVSMatrix.Builder<CuVSHostMatrix> newHostMatrixBuilder( long size, long columns, int rowStride, int columnStride, CuVSMatrix.DataType dataType)
+CuVSMatrix.Builder<CuVSHostMatrix> newHostMatrixBuilder(long size, long columns, int rowStride, int columnStride, CuVSMatrix.DataType dataType)
 ```
 
 Create a `CuVSMatrix.Builder` instance for a host memory matrix *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:69`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:70`_
 
 ### newDeviceMatrixBuilder
 
 ```java
-CuVSMatrix.Builder<CuVSDeviceMatrix> newDeviceMatrixBuilder( CuVSResources cuVSResources, long size, long dimensions, CuVSMatrix.DataType dataType)
+CuVSMatrix.Builder<CuVSDeviceMatrix> newDeviceMatrixBuilder(CuVSResources cuVSResources, long size, long dimensions, CuVSMatrix.DataType dataType)
 ```
 
 Create a `CuVSMatrix.Builder` instance for a device memory matrix *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:73`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:74`_
 
 ### newDeviceMatrixBuilder
 
 ```java
-CuVSMatrix.Builder<CuVSDeviceMatrix> newDeviceMatrixBuilder( CuVSResources cuVSResources, long size, long dimensions, int rowStride, int columnStride, CuVSMatrix.DataType dataType)
+CuVSMatrix.Builder<CuVSDeviceMatrix> newDeviceMatrixBuilder(CuVSResources cuVSResources, long size, long dimensions, int rowStride, int columnStride, CuVSMatrix.DataType dataType)
 ```
 
 Create a `CuVSMatrix.Builder` instance for a device memory matrix *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:77`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:78`_
 
 ### newNativeMatrixBuilder
 
@@ -126,14 +136,14 @@ where `memorySegment` is a `java.lang.foreign.MemorySegment` containing `int siz
 In order to expose this factory in a way that is compatible with Java 21, the factory method is returned as a
 `MethodHandle` with `MethodType` equal to
 `(CuVSMatrix.class, MemorySegment.class, int.class, int.class, CuVSMatrix.DataType.class)`.
-The caller will need to invoke the factory via the `MethodHandle#invokeExact` method:
+The caller will need to invoke the factory via the `MethodHandle.invokeExact` method:
 `var matrix = (CuVSMatrix)newNativeMatrixBuilder().invokeExact(memorySegment, size, dimensions, dataType)`
 
 **Returns**
 
 a MethodHandle which can be invoked to build a CuVSMatrix from an external `MemorySegment`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:100`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:101`_
 
 ### newNativeMatrixBuilderWithStrides
 
@@ -152,14 +162,14 @@ where 0 indicates "no stride" (a stride equal to the number of columns), and col
 In order to expose this factory in a way that is compatible with Java 21, the factory method is returned as a
 `MethodHandle` with `MethodType` equal to
 `(CuVSMatrix.class, MemorySegment.class, int.class, int.class, int.class, int.class, DataType.class)`.
-The caller will need to invoke the factory via the `MethodHandle#invokeExact` method:
+The caller will need to invoke the factory via the `MethodHandle.invokeExact` method:
 `var matrix = (CuVSMatrix)newNativeMatrixBuilder().invokeExact(memorySegment, size, dimensions, rowStride, columnStride, dataType)`
 
 **Returns**
 
 a MethodHandle which can be invoked to build a CuVSMatrix from an external `MemorySegment`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:119`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:120`_
 
 ### newMatrixFromArray
 
@@ -169,7 +179,7 @@ CuVSMatrix newMatrixFromArray(float[][] vectors)
 
 Create a `CuVSMatrix` from an on-heap array *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:122`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:123`_
 
 ### newMatrixFromArray
 
@@ -179,7 +189,7 @@ CuVSMatrix newMatrixFromArray(int[][] vectors)
 
 Create a `CuVSMatrix` from an on-heap array *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:125`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:126`_
 
 ### newMatrixFromArray
 
@@ -189,7 +199,7 @@ CuVSMatrix newMatrixFromArray(byte[][] vectors)
 
 Create a `CuVSMatrix` from an on-heap array *
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:128`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:129`_
 
 ### newBruteForceIndexBuilder
 
@@ -199,7 +209,7 @@ BruteForceIndex.Builder newBruteForceIndexBuilder(CuVSResources cuVSResources) t
 
 Creates a new BruteForceIndex Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:131`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:132`_
 
 ### newCagraIndexBuilder
 
@@ -209,7 +219,7 @@ CagraIndex.Builder newCagraIndexBuilder(CuVSResources cuVSResources) throws Unsu
 
 Creates a new CagraIndex Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:135`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:136`_
 
 ### newVamanaIndexBuilder
 
@@ -219,7 +229,7 @@ VamanaIndex.Builder newVamanaIndexBuilder(CuVSResources cuVSResources) throws Un
 
 Creates a new VamanaIndex Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:139`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:140`_
 
 ### newHnswIndexBuilder
 
@@ -229,7 +239,7 @@ HnswIndex.Builder newHnswIndexBuilder(CuVSResources cuVSResources) throws Unsupp
 
 Creates a new HnswIndex Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:143`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:144`_
 
 ### hnswIndexFromCagra
 
@@ -256,7 +266,7 @@ A new HNSW index
 | --- | --- |
 | `Throwable` | if an error occurs during conversion |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:154`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:155`_
 
 ### hnswIndexBuild
 
@@ -284,7 +294,7 @@ A new HNSW index ready for search
 | --- | --- |
 | `Throwable` | if an error occurs during building |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:165`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:166`_
 
 ### newTieredIndexBuilder
 
@@ -294,18 +304,18 @@ TieredIndex.Builder newTieredIndexBuilder(CuVSResources cuVSResources) throws Un
 
 Creates a new TieredIndex Builder.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:169`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:170`_
 
 ### mergeCagraIndexes
 
 ```java
-CagraIndex mergeCagraIndexes( CagraIndex[] indexes, long mergedDatasetHandleAddress, CagraIndexParams mergeParams) throws Throwable
+CagraIndex mergeCagraIndexes(CagraIndex[] indexes, long mergedDatasetHandleAddress, CagraIndexParams mergeParams) throws Throwable
 ```
 
 Merges multiple CAGRA indexes into a single index, using a caller-owned pre-concatenated
 padded dataset.
 
-See `CagraIndex#merge(CagraIndex[], CagraIndex.PaddedDataset)` for the full contract;
+See `CagraIndex.merge(CagraIndex[], CagraIndex.PaddedDataset)` for the full contract;
 this SPI method takes the raw native handle address so implementations don't need to depend
 on the concrete dataset wrapper type.
 
@@ -327,7 +337,7 @@ A new merged CAGRA index
 | --- | --- |
 | `Throwable` | if an error occurs during the merge operation |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:188`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:189`_
 
 ### concatenateCagraDatasets
 
@@ -338,7 +348,7 @@ CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws T
 Concatenates every input index's dataset (unfiltered, in `indexes` order) into a newly
 allocated, owning padded dataset.
 
-See `CagraIndex#concatenateDatasets(CagraIndex[])` for the full contract.
+See `CagraIndex.concatenateDatasets(CagraIndex[])` for the full contract.
 
 **Parameters**
 
@@ -348,7 +358,7 @@ See `CagraIndex#concatenateDatasets(CagraIndex[])` for the full contract.
 
 **Returns**
 
-A newly allocated owning padded dataset, as described in `CagraIndex#concatenateDatasets(CagraIndex[])`
+A newly allocated owning padded dataset, as described in `CagraIndex.concatenateDatasets(CagraIndex[])`
 
 **Throws**
 
@@ -356,7 +366,7 @@ A newly allocated owning padded dataset, as described in `CagraIndex#concatenate
 | --- | --- |
 | `Throwable` | if an error occurs |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:203`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:204`_
 
 ### concatenateAndFilterCagraDatasets
 
@@ -367,7 +377,7 @@ CagraIndex.PaddedDataset concatenateAndFilterCagraDatasets(CagraIndex[] indexes,
 Concatenates every input index's dataset (in `indexes` order), retaining only the rows
 selected by `filter`, into a newly allocated, owning padded dataset.
 
-See `CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)` for the full
+See `CagraIndex.concatenateAndFilterDatasets(CagraIndex[], BitSet)` for the full
 contract.
 
 **Parameters**
@@ -379,7 +389,7 @@ contract.
 
 **Returns**
 
-A newly allocated owning padded dataset, as described in `CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)`
+A newly allocated owning padded dataset, as described in `CagraIndex.concatenateAndFilterDatasets(CagraIndex[], BitSet)`
 
 **Throws**
 
@@ -387,7 +397,7 @@ A newly allocated owning padded dataset, as described in `CagraIndex#concatenate
 | --- | --- |
 | `Throwable` | if an error occurs |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:219`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:220`_
 
 ### isCagraPaddedDataset
 
@@ -399,8 +409,8 @@ Reports whether the rows of `dataset` already sit at the row stride CAGRA requir
 is the row length in bytes rounded up to a 16 byte boundary.
 
 This is the question that decides which of the two padded dataset factories a caller has to
-use: `CagraIndex#makePaddedDatasetView(CuVSMatrix)` for a device matrix that is already at
-that stride, and `CagraIndex#makePaddedDataset(CuVSMatrix)` for one that is not. Asking
+use: `CagraIndex.makePaddedDatasetView(CuVSMatrix)` for a device matrix that is already at
+that stride, and `CagraIndex.makePaddedDataset(CuVSMatrix)` for one that is not. Asking
 for the wrong one is an error rather than an inefficiency, and the stride of a matrix is not
 visible outside this library, so callers cannot answer it for themselves.
 
@@ -420,7 +430,7 @@ true when the rows are already padded the way CAGRA requires
 | --- | --- |
 | `UnsupportedOperationException` | if this provider cannot answer |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:236`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:237`_
 
 ### newFilterBitsetHandle
 
@@ -437,12 +447,12 @@ Per-partition bit offsets are recomputed inside cuVS from the index sizes.
 | --- | --- |
 | `combinedLongs` | packed bitset words for a single partition |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:247`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:248`_
 
 ### searchCagraMultiPartition
 
 ```java
-MultiPartitionSearchResults searchCagraMultiPartition( CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k, List<FilterBitsetHandle> filters) throws Throwable
+MultiPartitionSearchResults searchCagraMultiPartition(CuVSResources resources, List<CagraIndex> indices, CagraQuery query, int k, List<FilterBitsetHandle> filters) throws Throwable
 ```
 
 Searches multiple CAGRA index partitions for the global top-k nearest neighbors per query.
@@ -463,7 +473,7 @@ Searches multiple CAGRA index partitions for the global top-k nearest neighbors 
 | --- | --- |
 | `Throwable` | if an error occurs during the search |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:260`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:261`_
 
 ### gpuInfoProvider
 
@@ -473,7 +483,23 @@ GPUInfoProvider gpuInfoProvider()
 
 Returns a `GPUInfoProvider` to query the system for GPU related information
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:269`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:270`_
+
+### setLogLevel
+
+```java
+void setLogLevel(java.util.logging.Level level)
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:272`_
+
+### getLogLevel
+
+```java
+java.util.logging.Level getLogLevel()
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:274`_
 
 ### enableRMMPooledMemory
 
@@ -492,7 +518,7 @@ This operation has a global effect, and will affect all resources on the current
 | `initialPoolSizePercent` | The initial pool size, in percentage of the total GPU memory |
 | `maxPoolSizePercent` | The maximum pool size, in percentage of the total GPU memory |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:283`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:284`_
 
 ### enableRMMManagedPooledMemory
 
@@ -511,7 +537,7 @@ This operation has a global effect, and will affect all resources on the current
 | `initialPoolSizePercent` | The initial pool size, in percentage of the total GPU memory |
 | `maxPoolSizePercent` | The maximum pool size, in percentage of the total GPU memory |
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:293`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:294`_
 
 ### enableRMMAsyncMemory
 
@@ -526,7 +552,7 @@ on deallocation. This is especially beneficial when multiple CAGRA searches run 
 on separate CUDA streams, because internal workspace allocations no longer serialize kernel
 launches. This operation has a global effect and will affect all resources on the current device.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:303`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:304`_
 
 ### resetRMMPooledMemory
 
@@ -536,7 +562,7 @@ void resetRMMPooledMemory()
 
 Disables pooled memory on the current device, reverting back to the default setting.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:306`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:307`_
 
 ### provider
 
@@ -546,12 +572,12 @@ static CuVSProvider provider()
 
 Retrieves the system-wide provider.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:309`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:310`_
 
 ### cagraIndexParamsFromHnswParams
 
 ```java
-CagraIndexParams cagraIndexParamsFromHnswParams( long rows, long dim, int m, int efConstruction, CagraIndexParams.HnswHeuristicType heuristic, CagraIndexParams.CuvsDistanceType metric)
+CagraIndexParams cagraIndexParamsFromHnswParams(long rows, long dim, int m, int efConstruction, CagraIndexParams.HnswHeuristicType heuristic, CagraIndexParams.CuvsDistanceType metric)
 ```
 
 Create a CAGRA index parameters compatible with HNSW index
@@ -576,12 +602,12 @@ may be shifted along the curve right or left. See the heuristics descriptions fo
 
 A new CAGRA index parameters object
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:329`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:330`_
 
 ### cagraIndexParamsFromDataset
 
 ```java
-CagraIndexParams cagraIndexParamsFromDataset( long rows, long dim, long graphDegree, CagraIndexParams.CuvsDistanceType metric, long buildQuality)
+CagraIndexParams cagraIndexParamsFromDataset(long rows, long dim, long graphDegree, CagraIndexParams.CuvsDistanceType metric, long buildQuality)
 ```
 
 Create CAGRA index parameters heuristically tuned for a dataset.
@@ -600,6 +626,4 @@ Create CAGRA index parameters heuristically tuned for a dataset.
 
 A new CAGRA index parameters object
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:347`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:18`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/spi/CuVSProvider.java:348`_
