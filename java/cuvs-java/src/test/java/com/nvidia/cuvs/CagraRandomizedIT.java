@@ -26,17 +26,18 @@ public class CagraRandomizedIT extends CuVSTestCase {
   private static final Logger log = LoggerFactory.getLogger(CagraRandomizedIT.class);
 
   // CAGRA is approximate, and on uniformly random data in high dimensions a single query can
-  // legitimately miss some of its exact neighbors (#631), so recall is checked as a mean over every
-  // query of the test. The means were about 0.83 without a prefilter and 0.94 with one in CI, and
-  // somewhat lower on other GPUs; these bounds only fail when results are wrong, not approximate.
+  // legitimately miss some of its exact neighbors (#631), so recall is checked as a mean for each
+  // dataset memory kind. The means were about 0.83 without a prefilter and 0.94 with one in CI,
+  // and somewhat lower on other GPUs; these bounds only fail when results are wrong, not
+  // approximate.
   private static final double MIN_MEAN_RECALL_UNFILTERED = 0.65;
   private static final double MIN_MEAN_RECALL_FILTERED = 0.7;
   // Allows for the GPU computing distances in float rather than double.
   private static final double DISTANCE_RELATIVE_TOLERANCE = 1e-4;
 
-  // Indexed by whether the query used a prefilter.
-  private final double[] recallSum = new double[2];
-  private final int[] queryCount = new int[2];
+  // Indexed by dataset memory kind and whether the query used a prefilter.
+  private final double[][] recallSum = new double[TestDatasetMemoryKind.values().length][2];
+  private final int[][] queryCount = new int[TestDatasetMemoryKind.values().length][2];
 
   @Before
   public void setup() {
@@ -62,17 +63,22 @@ public class CagraRandomizedIT extends CuVSTestCase {
       }
     }
 
-    for (int filtered = 0; filtered < 2; filtered++) {
-      if (queryCount[filtered] == 0) {
-        continue;
+    for (var datasetMemoryKind : testDatasetMemoryKinds) {
+      int kind = datasetMemoryKind.ordinal();
+      for (int filtered = 0; filtered < 2; filtered++) {
+        if (queryCount[kind][filtered] == 0) {
+          continue;
+        }
+        double meanRecall = recallSum[kind][filtered] / queryCount[kind][filtered];
+        double minMeanRecall =
+            filtered == 1 ? MIN_MEAN_RECALL_FILTERED : MIN_MEAN_RECALL_UNFILTERED;
+        String description =
+            String.format(
+                "mean recall@k over %d queries (%s, prefilter=%b)",
+                queryCount[kind][filtered], datasetMemoryKind, filtered == 1);
+        log.info("{}: {}", description, meanRecall);
+        assertTrue(description + " is " + meanRecall, meanRecall >= minMeanRecall);
       }
-      double meanRecall = recallSum[filtered] / queryCount[filtered];
-      double minMeanRecall = filtered == 1 ? MIN_MEAN_RECALL_FILTERED : MIN_MEAN_RECALL_UNFILTERED;
-      String description =
-          String.format(
-              "mean recall@k over %d queries (prefilter=%b)", queryCount[filtered], filtered == 1);
-      log.info("{}: {}", description, meanRecall);
-      assertTrue(description + " is " + meanRecall, meanRecall >= minMeanRecall);
     }
   }
 
@@ -189,7 +195,7 @@ public class CagraRandomizedIT extends CuVSTestCase {
         log.trace("Query built successfully. Executing search...");
         SearchResults results = index.search(query);
 
-        checkResults(results, vectors, queries, sharedPrefilter, topK);
+        checkResults(results, vectors, queries, sharedPrefilter, topK, datasetMemoryKind);
       } finally {
         index.close();
       }
@@ -214,11 +220,17 @@ public class CagraRandomizedIT extends CuVSTestCase {
    * check at the end of the test.
    */
   private void checkResults(
-      SearchResults results, float[][] vectors, float[][] queries, BitSet prefilter, int topK) {
+      SearchResults results,
+      float[][] vectors,
+      float[][] queries,
+      BitSet prefilter,
+      int topK,
+      TestDatasetMemoryKind datasetMemoryKind) {
     List<Map<Integer, Float>> resultMaps = results.getResults();
     assertEquals(queries.length, resultMaps.size());
     int expectedCount =
         Math.min(topK, prefilter == null ? vectors.length : prefilter.cardinality());
+    int kind = datasetMemoryKind.ordinal();
     int filtered = prefilter == null ? 0 : 1;
 
     for (int q = 0; q < queries.length; q++) {
@@ -260,8 +272,8 @@ public class CagraRandomizedIT extends CuVSTestCase {
         }
       }
       if (expectedCount > 0) {
-        recallSum[filtered] += (double) found / expectedCount;
-        queryCount[filtered]++;
+        recallSum[kind][filtered] += (double) found / expectedCount;
+        queryCount[kind][filtered]++;
       }
     }
   }
