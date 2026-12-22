@@ -3549,7 +3549,7 @@ struct merge_params {
  * `merge()` never mutates the input indices. The caller owns `merged_dataset` and must keep it
  * alive for the lifetime of the returned index, which holds only a view of it.
  *
- * @note This API only supports physical merge (`merge_strategy = MERGE_STRATEGY_PHYSICAL`).
+ * @note This API physically merges the input indices.
  * All input indices must use the same `DatasetViewT` (dense padded or standard device views),
  * and must share one row stride.
  *
