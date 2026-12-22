@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include <cuvs/core/cuda_fp16.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -32,6 +33,22 @@ struct base_params {
  * @defgroup kmeans_params k-means hyperparameters
  * @{
  */
+
+/** Optional e-means training parameters. Assignment uses the existing KMeans backends. */
+struct emeans_params {
+  /** Epoch budget, including fractional epochs. The final epoch is full when epochs >= 1. */
+  double epochs = 5;
+  /** Logical minibatch size, independent of assignment tiles and host transfer buffers.
+   * Zero selects the e-means dimension-dependent batch-size recipe.
+   */
+  int64_t batch_size = 0;
+  /** Initial EMA step in (0, 1]; zero selects the e-means recipe. Cosine decay ends at 10%. */
+  double alpha0 = 0;
+  /** Revival threshold relative to average EMA mass. -1 selects 0 for dimension <= 2,
+   * otherwise 0.1. Zero disables donor splitting, which otherwise runs every five updates.
+   */
+  double unused_threshold = -1;
+};
 
 /**
  * CAGRA settings for the optional approximate nearest-centroid assignment of Lloyd's k-means (see
@@ -198,6 +215,16 @@ struct params : base_params {
    */
   int64_t device_buffer_samples = 0;
 
+  /** Opt in to single-GPU, unweighted e-means using the existing float/double APIs.
+   * Initialization and n_init are unchanged; epochs replaces max_iter/tol, and n_iter reports
+   * completed (possibly fractional) passes. Each epoch uses a fresh seeded permutation of all
+   * source rows. Centroids are frozen across each logical minibatch, regardless of transfer tiling.
+   * Final centroids are means of the last pass's assignments; final inertia is evaluated against
+   * those centroids, not the last-pass assignments. Combining this mode with ANN assignment is
+   * not supported. Default nullopt preserves Lloyd training.
+   */
+  std::optional<emeans_params> emeans = std::nullopt;
+
   /**
    * Use approximate nearest neighbor search (a CAGRA index built over the centroids) instead of
    * brute force for the nearest-centroid assignment (E-step) of `fit` and `predict`.
@@ -310,6 +337,40 @@ struct balanced_params : base_params {
  * @defgroup kmeans k-means clustering APIs
  * @{
  */
+
+/**
+ * @brief Fit single-GPU KMeans or e-means to native FP16 device input.
+ *
+ * Centroids, sample weights, centroid accumulation, norms and inertia are FP32.
+ * Assignment uses AUTO with a reusable FP16 centroid shadow, refreshed after each
+ * centroid update. If native FP16 assignment is unavailable, bounded input chunks
+ * use the existing FP32 AUTO path. Final inertia uses the authoritative FP32 centroids.
+ * Array and Random initialization do not promote the full dataset; KMeans++ uses
+ * an initialization-only FP32 copy. ANN assignment and multi-GPU handles are unsupported.
+ * The e-means restrictions documented by params::emeans also apply.
+ */
+void fit(raft::resources const& handle,
+         const cuvs::cluster::kmeans::params& params,
+         raft::device_matrix_view<const half, int> X,
+         std::optional<raft::device_vector_view<const float, int>> sample_weight,
+         raft::device_matrix_view<float, int> centroids,
+         raft::host_scalar_view<float> inertia,
+         raft::host_scalar_view<int> n_iter);
+
+/** @brief Native FP16 single-GPU fit with int64 extents and FP32 centroid arithmetic.
+ * @see fit(raft::resources const&, const cuvs::cluster::kmeans::params&,
+ * raft::device_matrix_view<const half, int>,
+ * std::optional<raft::device_vector_view<const float, int>>,
+ * raft::device_matrix_view<float, int>, raft::host_scalar_view<float>,
+ * raft::host_scalar_view<int>)
+ */
+void fit(raft::resources const& handle,
+         const cuvs::cluster::kmeans::params& params,
+         raft::device_matrix_view<const half, int64_t> X,
+         std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+         raft::device_matrix_view<float, int64_t> centroids,
+         raft::host_scalar_view<float> inertia,
+         raft::host_scalar_view<int64_t> n_iter);
 
 /**
  * @brief Find clusters with k-means algorithm using batched processing of host data.
