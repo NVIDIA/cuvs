@@ -27,8 +27,9 @@ namespace epsilon_neighborhood {
  * an array of degrees for each vertex, which can be used as a compressed sparse row (CSR)
  * indptr array.
  *
- * Currently, only L2Unexpanded (L2-squared) distance metric is supported. Other metrics will
- * throw an exception.
+ * Currently, only L2Unexpanded (L2-squared) distance metric is supported, so `eps` must be
+ * the squared neighborhood radius (e.g. pass 4 for a radius of 2). Other metrics will throw
+ * an exception.
  *
  * @code{.cpp}
  *  #include <cuvs/neighbors/epsilon_neighborhood.hpp>
@@ -50,10 +51,10 @@ namespace epsilon_neighborhood {
  * @param[in]  y      second matrix [row-major] [on device] [dim = n x k]
  * @param[out] adj    adjacency matrix [row-major] [on device] [dim = m x n]
  * @param[out] vd     vertex degree array [on device] [len = m + 1]
- *                    `vd + m` stores the total number of edges in the adjacency
- *                    matrix. Pass a nullptr if you don't need this info.
- * @param[in]  eps    defines epsilon neighborhood radius (should be passed as
- *                    squared when using L2Unexpanded metric)
+ *                    `vd[m]` stores the total number of edges in the adjacency matrix.
+ *                    To skip computing degrees, pass a typed empty view,
+ *                    e.g. `raft::device_vector_view<int64_t, int64_t>{}`.
+ * @param[in]  eps    squared epsilon neighborhood radius (L2Unexpanded metric)
  * @param[in]  metric distance metric to use. Currently only L2Unexpanded is supported.
  */
 void compute(raft::resources const& handle,

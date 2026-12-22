@@ -23,7 +23,7 @@ float eps,
 cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded);
 ```
 
-Currently, only L2Unexpanded (L2-squared) distance metric is supported. Other metrics will throw an exception.
+Currently, only L2Unexpanded (L2-squared) distance metric is supported, so `eps` must be the squared neighborhood radius (e.g. pass 4 for a radius of 2). Other metrics will throw an exception.
 
 **Parameters**
 
@@ -33,8 +33,8 @@ Currently, only L2Unexpanded (L2-squared) distance metric is supported. Other me
 | `x` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | first matrix [row-major] [on device] [dim = m x k] |
 | `y` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | second matrix [row-major] [on device] [dim = n x k] |
 | `adj` | out | `raft::device_matrix_view<bool, int64_t, raft::row_major>` | adjacency matrix [row-major] [on device] [dim = m x n] |
-| `vd` | out | `raft::device_vector_view<int64_t, int64_t>` | vertex degree array [on device] [len = m + 1] `vd + m` stores the total number of edges in the adjacency matrix. Pass a nullptr if you don't need this info. |
-| `eps` | in | `float` | defines epsilon neighborhood radius (should be passed as squared when using L2Unexpanded metric) |
+| `vd` | out | `raft::device_vector_view<int64_t, int64_t>` | vertex degree array [on device] [len = m + 1] `vd[m]` stores the total number of edges in the adjacency matrix. To skip computing degrees, pass a typed empty view, e.g. `raft::device_vector_view<int64_t, int64_t>{}`. |
+| `eps` | in | `float` | squared epsilon neighborhood radius (L2Unexpanded metric) |
 | `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Currently only L2Unexpanded is supported.<br />Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
 
 **Returns**
