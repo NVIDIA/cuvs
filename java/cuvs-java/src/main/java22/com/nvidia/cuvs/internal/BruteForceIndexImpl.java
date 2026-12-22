@@ -21,6 +21,7 @@ import static com.nvidia.cuvs.internal.panama.headers_h.*;
 import com.nvidia.cuvs.BruteForceIndex;
 import com.nvidia.cuvs.BruteForceIndexParams;
 import com.nvidia.cuvs.BruteForceQuery;
+import com.nvidia.cuvs.CagraIndexParams.CuvsDistanceType;
 import com.nvidia.cuvs.CuVSMatrix;
 import com.nvidia.cuvs.CuVSResources;
 import com.nvidia.cuvs.SearchResults;
@@ -139,7 +140,11 @@ public class BruteForceIndexImpl implements BruteForceIndex {
         var returnValue = cuvsStreamSync(cuvsResources);
         checkCuVSError(returnValue, "cuvsStreamSync");
 
-        returnValue = cuvsBruteForceBuild(cuvsResources, datasetTensor, 0, 0.0f, index);
+        CuvsDistanceType metric =
+            bruteForceIndexParams != null
+                ? bruteForceIndexParams.getMetric()
+                : CuvsDistanceType.L2Expanded;
+        returnValue = cuvsBruteForceBuild(cuvsResources, datasetTensor, metric.value, 0.0f, index);
         checkCuVSError(returnValue, "cuvsBruteForceBuild");
 
         returnValue = cuvsStreamSync(cuvsResources);
