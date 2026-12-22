@@ -20,7 +20,19 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cmath>
+
 namespace cuvs::cluster::agglomerative::detail {
+
+/**
+ * Iterations that build_sorted_mst needs to connect any graph on m rows. Each join pass connects
+ * every component to another one, so it leaves at most half of them, and there are at most m.
+ * build_sorted_mst counts the initial MST as its first iteration.
+ */
+inline int max_connect_iters(size_t m)
+{
+  return static_cast<int>(std::ceil(std::log2(static_cast<double>(m)))) + 1;
+}
 
 /**
  * Constructs a linkage by computing the minimum spanning tree and dendrogram in the Mutual
@@ -133,7 +145,7 @@ void build_mr_linkage(
                                                  mr_coo.value().nnz,
                                                  reduction_op,
                                                  metric,
-                                                 10);
+                                                 max_connect_iters(m));
   }  // scope to drop mr_coo and mr_indptr early
   /**
    * Perform hierarchical labeling
@@ -221,7 +233,8 @@ void build_dist_linkage(raft::resources const& handle,
                                                color.data(),
                                                indices.size(),
                                                op,
-                                               metric);
+                                               metric,
+                                               max_connect_iters(m));
   pw_dists.release();
 
   /**
