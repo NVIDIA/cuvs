@@ -543,14 +543,11 @@ void brute_force_knn_impl(
 
     auto stream = raft::resource::get_next_usable_stream(handle, i);
 
-    // fusedL2Knn has no tensor-core path, so half expanded L2 is faster through the tiled GEMM
-    // below.
+    // Expanded L2 is faster through the tiled GEMM below. fusedL2Knn stays for unexpanded L2,
+    // which a GEMM can't compute.
     if (k <= 64 && rowMajorQuery == rowMajorIndex && rowMajorQuery == true &&
         (metric == cuvs::distance::DistanceType::L2Unexpanded ||
-         metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
-         (!std::is_same_v<value_t, half> &&
-          (metric == cuvs::distance::DistanceType::L2Expanded ||
-           metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
+         metric == cuvs::distance::DistanceType::L2SqrtUnexpanded)) {
       fusedL2Knn(D,
                  out_i_ptr,
                  out_d_ptr,
@@ -567,8 +564,7 @@ void brute_force_knn_impl(
                  search_norms);
 
       // Perform necessary post-processing
-      if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-          metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+      if (metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
           metric == cuvs::distance::DistanceType::LpUnexpanded) {
         DistType p = 0.5;  // standard l2
         if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
