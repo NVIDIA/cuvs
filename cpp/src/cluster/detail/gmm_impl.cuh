@@ -24,6 +24,7 @@
 #include <raft/random/rng.cuh>
 #include <raft/random/rng_state.hpp>
 #include <raft/random/sample_without_replacement.cuh>
+#include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
@@ -46,7 +47,7 @@ namespace cuvs::cluster::gmm::detail {
 constexpr int E_STEP_BLOCK          = 64;
 constexpr int E_STEP_LARGE64_TILE   = 64;
 constexpr int E_STEP_THREAD64_BLOCK = 512;
-constexpr int NORMALIZE_BLOCK       = 32;
+constexpr int NORMALIZE_BLOCK       = raft::WarpSize;
 constexpr int REDUCE_BLOCK          = 256;
 constexpr size_t DEFAULT_SMEM_LIMIT = 48 * 1024;
 

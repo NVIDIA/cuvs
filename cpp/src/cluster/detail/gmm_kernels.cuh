@@ -10,6 +10,9 @@
 
 #pragma once
 
+#include <raft/util/cuda_dev_essentials.cuh>
+#include <raft/util/cudart_utils.hpp>
+
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -278,8 +281,8 @@ __global__ void e_step_log_prob_from_y_kernel(const T* __restrict__ y,
 }
 
 // ---------------------------------------------------------------------------
-// Per-row log-sum-exp normalize: resp = exp(log_prob - logsumexp); also writes
-// the per-sample log-likelihood (= logsumexp) into log_prob_norm.
+// Each block uses one warp to normalize one row: resp = exp(log_prob - logsumexp).
+// The per-sample log-likelihood (logsumexp) is stored in log_prob_norm.
 // ---------------------------------------------------------------------------
 template <typename T>
 __global__ void e_step_normalize_kernel(
@@ -291,35 +294,41 @@ __global__ void e_step_normalize_kernel(
   // 64-bit row offset: n_idx * K overflows int32 once n * K exceeds 2^31.
   size_t row = (size_t)n_idx * K;
 
-  __shared__ T sh_max;
-  __shared__ T sh_sum;
-
+  // 1. Each lane scans a strided subset of the K components. Lanes with no
+  //    components contribute negative infinity to the maximum.
   T local_max = -CUDART_INF_F;
   for (int k = tid; k < K; k += blockDim.x) {
     T v = log_prob[row + k];
     if (v > local_max) local_max = v;
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    T other = __shfl_down_sync(0xffffffff, local_max, off);
+  for (int off = raft::WarpSize / 2; off > 0; off >>= 1) {
+    T other = __shfl_down_sync(raft::warp_full_mask(), local_max, off);
     if (other > local_max) local_max = other;
   }
-  if (tid == 0) sh_max = local_max;
-  __syncthreads();
-  T mx = sh_max;
+  // Lane 0 now holds the row maximum. Broadcast it to the whole warp.
+  const T mx = __shfl_sync(raft::warp_full_mask(), local_max, 0);
 
+  // 2. Subtract the maximum to prevent overflow in exp(), then reduce the
+  //    sum of the shifted exponentials into lane 0.
   T local_sum = T(0);
   for (int k = tid; k < K; k += blockDim.x) {
     local_sum += exp(log_prob[row + k] - mx);
   }
-  for (int off = 16; off > 0; off >>= 1)
-    local_sum += __shfl_down_sync(0xffffffff, local_sum, off);
-  if (tid == 0) {
-    sh_sum               = local_sum;
-    log_prob_norm[n_idx] = log(local_sum) + mx;
+  for (int off = raft::WarpSize / 2; off > 0; off >>= 1) {
+    local_sum += __shfl_down_sync(raft::warp_full_mask(), local_sum, off);
   }
-  __syncthreads();
-  T log_total = log(sh_sum) + mx;
 
+  // 3. Lane 0 adds the maximum back in log space to recover the sample's
+  //    log-likelihood. Broadcast it so the warp evaluates log() only once.
+  T log_total = T(0);
+  if (tid == 0) {
+    log_total            = log(local_sum) + mx;
+    log_prob_norm[n_idx] = log_total;
+  }
+  log_total = __shfl_sync(raft::warp_full_mask(), log_total, 0);
+
+  // 4. Normalize each component's score to get its posterior probability
+  //    (responsibility) for this sample.
   for (int k = tid; k < K; k += blockDim.x) {
     resp[row + k] = exp(log_prob[row + k] - log_total);
   }
