@@ -182,7 +182,7 @@ struct dataset_view {
   }
 
   /**
-   * @brief A non-owning view of the manifest, such as the two codebooks of a VPQ dataset.
+   * @brief A non-owning view of the manifest, such as the two codebooks of a PQ dataset.
    *
    * @return A view of the manifest.
    */

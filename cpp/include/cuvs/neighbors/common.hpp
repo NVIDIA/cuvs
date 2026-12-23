@@ -26,7 +26,7 @@
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/core/dataset/bbq.hpp>
 #include <cuvs/core/dataset/dense.hpp>
-#include <cuvs/core/dataset/vpq.hpp>
+#include <cuvs/core/dataset/pq.hpp>
 #include <cuvs/core/export.hpp>
 #include <raft/core/detail/macros.hpp>
 
@@ -69,8 +69,8 @@ namespace neighbors {
 /* Graph build algo used in cagra and all_neighbors */
 enum GRAPH_BUILD_ALGO { BRUTE_FORCE = 0, IVF_PQ = 1, NN_DESCENT = 2, ACE = 3 };
 
-/** Parameters for VPQ compression. */
-struct vpq_params {
+/** Parameters for PQ compression. */
+struct pq_params {
   /**
    * The bit length of the vector element after compression by PQ.
    *
@@ -168,7 +168,7 @@ enum class MergeStrategy {
  * Each container defines nested `owning_storage` then `view_storage` (aliases into `detail::*`
  * storage types shared by device/host). Accessibility (device vs host) is selected by the
  * `Accessor` template parameter on `dataset` / `dataset_view`, not by duplicating containers.
- * Layout kinds: empty, padded, standard, VPQ. `dataset` / `dataset_view` only express ownership
+ * Layout kinds: empty, padded, standard, PQ. `dataset` / `dataset_view` only express ownership
  * vs view.
  */
 
@@ -319,9 +319,9 @@ using host_standard_dataset = cuvs::host_contiguous_dataset<T, IdxT>;
 
 /* The former spelling carried the math type as an optional third argument. */
 template <typename T, typename IdxT, typename MathT = T>
-using device_vpq_dataset = cuvs::device_vpq_dataset<T, IdxT, MathT>;
+using device_pq_dataset = cuvs::device_pq_dataset<T, IdxT, MathT>;
 template <typename T, typename IdxT, typename MathT = T>
-using host_vpq_dataset = cuvs::host_vpq_dataset<T, IdxT, MathT>;
+using host_pq_dataset = cuvs::host_pq_dataset<T, IdxT, MathT>;
 using cuvs::device_bbq_dataset;
 
 /* The read-only views are the const views of the owning types. */
@@ -334,9 +334,9 @@ using device_standard_dataset_view = typename device_standard_dataset<T, IdxT>::
 template <typename T, typename IdxT>
 using host_standard_dataset_view = typename host_standard_dataset<T, IdxT>::const_view_type;
 template <typename T, typename IdxT, typename MathT = T>
-using device_vpq_dataset_view = typename device_vpq_dataset<T, IdxT, MathT>::const_view_type;
+using device_pq_dataset_view = typename device_pq_dataset<T, IdxT, MathT>::const_view_type;
 template <typename T, typename IdxT, typename MathT = T>
-using host_vpq_dataset_view = typename host_vpq_dataset<T, IdxT, MathT>::const_view_type;
+using host_pq_dataset_view = typename host_pq_dataset<T, IdxT, MathT>::const_view_type;
 template <typename T, typename IdxT>
 using device_bbq_dataset_view = typename device_bbq_dataset<T, IdxT>::const_view_type;
 
@@ -374,8 +374,8 @@ enum class dataset_view_kind {
   empty,
   padded,
   standard,
-  vpq_f16,
-  vpq_f32,
+  pq_f16,
+  pq_f32,
   bbq,
 };
 
@@ -416,11 +416,11 @@ template <template <typename, typename, typename> class DatasetT,
           typename MathT,
           typename BookPolicy,
           typename CodePolicy>
-struct dataset_view_kind_of<DatasetT<DataT, IdxT, vpq_spec<MathT, BookPolicy, CodePolicy>>> {
+struct dataset_view_kind_of<DatasetT<DataT, IdxT, pq_spec<MathT, BookPolicy, CodePolicy>>> {
   static_assert(std::is_same_v<MathT, half> || std::is_same_v<MathT, float>,
-                "VPQ dataset_view_kind_of expects MathT to be half or float");
+                "PQ dataset_view_kind_of expects MathT to be half or float");
   static constexpr dataset_view_kind value =
-    std::is_same_v<MathT, half> ? dataset_view_kind::vpq_f16 : dataset_view_kind::vpq_f32;
+    std::is_same_v<MathT, half> ? dataset_view_kind::pq_f16 : dataset_view_kind::pq_f32;
 };
 
 template <template <typename, typename, typename> class DatasetT, typename DataT, typename IdxT>
@@ -469,8 +469,8 @@ template <typename V>
 inline constexpr bool is_standard_dataset_v = dataset_view_kind_v<V> == dataset_view_kind::standard;
 
 template <typename V>
-inline constexpr bool is_vpq_dataset_v = dataset_view_kind_v<V> == dataset_view_kind::vpq_f16 ||
-                                         dataset_view_kind_v<V> == dataset_view_kind::vpq_f32;
+inline constexpr bool is_pq_dataset_v = dataset_view_kind_v<V> == dataset_view_kind::pq_f16 ||
+                                        dataset_view_kind_v<V> == dataset_view_kind::pq_f32;
 
 template <typename V>
 inline constexpr bool is_device_empty_dataset_view_v =
@@ -512,40 +512,40 @@ inline constexpr bool is_standard_dataset_view_v =
   is_device_standard_dataset_view_v<V> || is_host_standard_dataset_view_v<V>;
 
 template <typename V>
-inline constexpr bool is_device_vpq_f16_dataset_view_v =
-  dataset_view_kind_v<V> == dataset_view_kind::vpq_f16 && dataset_view_is_device_accessible_v<V>;
+inline constexpr bool is_device_pq_f16_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::pq_f16 && dataset_view_is_device_accessible_v<V>;
 
 template <typename V>
-inline constexpr bool is_host_vpq_f16_dataset_view_v =
-  dataset_view_kind_v<V> == dataset_view_kind::vpq_f16 && !dataset_view_is_device_accessible_v<V>;
+inline constexpr bool is_host_pq_f16_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::pq_f16 && !dataset_view_is_device_accessible_v<V>;
 
 template <typename V>
-inline constexpr bool is_vpq_f16_dataset_view_v =
-  is_device_vpq_f16_dataset_view_v<V> || is_host_vpq_f16_dataset_view_v<V>;
+inline constexpr bool is_pq_f16_dataset_view_v =
+  is_device_pq_f16_dataset_view_v<V> || is_host_pq_f16_dataset_view_v<V>;
 
 template <typename V>
-inline constexpr bool is_device_vpq_f32_dataset_view_v =
-  dataset_view_kind_v<V> == dataset_view_kind::vpq_f32 && dataset_view_is_device_accessible_v<V>;
+inline constexpr bool is_device_pq_f32_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::pq_f32 && dataset_view_is_device_accessible_v<V>;
 
 template <typename V>
-inline constexpr bool is_host_vpq_f32_dataset_view_v =
-  dataset_view_kind_v<V> == dataset_view_kind::vpq_f32 && !dataset_view_is_device_accessible_v<V>;
+inline constexpr bool is_host_pq_f32_dataset_view_v =
+  dataset_view_kind_v<V> == dataset_view_kind::pq_f32 && !dataset_view_is_device_accessible_v<V>;
 
 template <typename V>
-inline constexpr bool is_vpq_f32_dataset_view_v =
-  is_device_vpq_f32_dataset_view_v<V> || is_host_vpq_f32_dataset_view_v<V>;
+inline constexpr bool is_pq_f32_dataset_view_v =
+  is_device_pq_f32_dataset_view_v<V> || is_host_pq_f32_dataset_view_v<V>;
 
 template <typename V>
-inline constexpr bool is_device_vpq_dataset_view_v =
-  is_device_vpq_f16_dataset_view_v<V> || is_device_vpq_f32_dataset_view_v<V>;
+inline constexpr bool is_device_pq_dataset_view_v =
+  is_device_pq_f16_dataset_view_v<V> || is_device_pq_f32_dataset_view_v<V>;
 
 template <typename V>
-inline constexpr bool is_host_vpq_dataset_view_v =
-  is_host_vpq_f16_dataset_view_v<V> || is_host_vpq_f32_dataset_view_v<V>;
+inline constexpr bool is_host_pq_dataset_view_v =
+  is_host_pq_f16_dataset_view_v<V> || is_host_pq_f32_dataset_view_v<V>;
 
 template <typename V>
-inline constexpr bool is_vpq_dataset_view_v =
-  is_device_vpq_dataset_view_v<V> || is_host_vpq_dataset_view_v<V>;
+inline constexpr bool is_pq_dataset_view_v =
+  is_device_pq_dataset_view_v<V> || is_host_pq_dataset_view_v<V>;
 
 template <typename V>
 inline constexpr bool is_device_bbq_dataset_view_v =
@@ -569,12 +569,12 @@ template <typename V>
 inline constexpr bool is_host_dataset_view_v =
   dataset_view_kind_v<V> != dataset_view_kind::unknown && !dataset_view_is_device_accessible_v<V>;
 
-/** True for device padded or standard views accepted by dense graph build (VPQ excluded). */
+/** True for device padded or standard views accepted by dense graph build (PQ excluded). */
 template <typename V>
 inline constexpr bool is_dense_row_major_device_dataset_view_v =
   is_device_padded_dataset_view_v<V> || is_device_standard_dataset_view_v<V>;
 
-/** True for host or device padded/standard views (dense graph build; VPQ excluded). */
+/** True for host or device padded/standard views (dense graph build; PQ excluded). */
 template <typename V>
 inline constexpr bool is_dense_row_major_dataset_view_v =
   is_padded_dataset_view_v<V> || is_standard_dataset_view_v<V>;

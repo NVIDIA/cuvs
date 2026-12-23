@@ -8,7 +8,7 @@
 /**
  * The minimal viable dataset API: the owning dataset, its view, and the one spec that needs no
  * storage backend at all. A dataset that does keep data around takes the spec that describes how -
- * `cuvs/core/dataset/dense.hpp`, `sparse.hpp`, `vpq.hpp`, `sq.hpp` - so that including this header
+ * `cuvs/core/dataset/dense.hpp`, `sparse.hpp`, `pq.hpp`, `sq.hpp` - so that including this header
  * costs nothing beyond the types themselves.
  */
 
