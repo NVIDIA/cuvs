@@ -8,6 +8,7 @@ import static com.nvidia.cuvs.internal.common.Util.checkCuVSError;
 import static com.nvidia.cuvs.internal.panama.headers_h.*;
 
 import com.nvidia.cuvs.CagraSearchParams;
+import com.nvidia.cuvs.HnswSearchParams;
 import com.nvidia.cuvs.internal.common.CloseableHandle;
 import com.nvidia.cuvs.internal.panama.*;
 import java.lang.foreign.Arena;
@@ -28,11 +29,38 @@ public final class CuVSParamsHelper {
   private CuVSParamsHelper() {}
 
   /**
-   * Allocates and populates a {@code cuvsCagraSearchParams} struct into {@code arena}.
-   * The returned segment is valid for the lifetime of {@code arena}.
+   * Creates a {@code cuvsCagraSearchParams} struct with {@code cuvsCagraSearchParamsCreate} and
+   * fills in {@code params}.
+   *
+   * <p>The struct is allocated by libcuvs_c rather than in a Java arena, so that its size is the
+   * one libcuvs_c reads: a struct sized by this jar's generated layout would be too small for a
+   * newer libcuvs_c that appended a field to it.
    */
-  public static MemorySegment buildCagraSearchParams(Arena arena, CagraSearchParams params) {
-    MemorySegment seg = cuvsCagraSearchParams.allocate(arena);
+  public static CloseableHandle createCagraSearchParams(CagraSearchParams params) {
+    CloseableHandle handle;
+    try (var localArena = Arena.ofConfined()) {
+      var paramsPtrPtr = localArena.allocate(cuvsCagraSearchParams_t);
+      checkCuVSError(cuvsCagraSearchParamsCreate(paramsPtrPtr), "cuvsCagraSearchParamsCreate");
+      var paramsPtr = paramsPtrPtr.get(cuvsCagraSearchParams_t, 0L);
+      handle =
+          new CloseableHandle() {
+            @Override
+            public MemorySegment handle() {
+              return paramsPtr;
+            }
+
+            @Override
+            public void close() {
+              checkCuVSError(
+                  cuvsCagraSearchParamsDestroy(paramsPtr), "cuvsCagraSearchParamsDestroy");
+            }
+          };
+    }
+    populateCagraSearchParams(handle.handle(), params);
+    return handle;
+  }
+
+  private static void populateCagraSearchParams(MemorySegment seg, CagraSearchParams params) {
     cuvsCagraSearchParams.max_queries(seg, params.getMaxQueries());
     cuvsCagraSearchParams.itopk_size(seg, params.getITopKSize());
     cuvsCagraSearchParams.max_iterations(seg, params.getMaxIterations());
@@ -46,10 +74,35 @@ public final class CuVSParamsHelper {
     CagraSearchParams.HashMapMode hashMapMode = params.getHashMapMode();
     cuvsCagraSearchParams.hashmap_mode(
         seg, (hashMapMode != null ? hashMapMode : CagraSearchParams.HashMapMode.AUTO_HASH).value);
+    cuvsCagraSearchParams.hashmap_min_bitlen(seg, params.getHashmapMinBitlen());
     cuvsCagraSearchParams.hashmap_max_fill_rate(seg, params.getHashMapMaxFillRate());
     cuvsCagraSearchParams.num_random_samplings(seg, params.getNumRandomSamplings());
     cuvsCagraSearchParams.rand_xor_mask(seg, params.getRandXORMask());
-    return seg;
+  }
+
+  /**
+   * Creates a {@code cuvsHnswSearchParams} struct with {@code cuvsHnswSearchParamsCreate} and
+   * fills in {@code params}. See {@link #createCagraSearchParams} for why libcuvs_c allocates it.
+   */
+  static CloseableHandle createHnswSearchParams(HnswSearchParams params) {
+    try (var localArena = Arena.ofConfined()) {
+      var paramsPtrPtr = localArena.allocate(cuvsHnswSearchParams_t);
+      checkCuVSError(cuvsHnswSearchParamsCreate(paramsPtrPtr), "cuvsHnswSearchParamsCreate");
+      var paramsPtr = paramsPtrPtr.get(cuvsHnswSearchParams_t, 0L);
+      cuvsHnswSearchParams.ef(paramsPtr, params.ef());
+      cuvsHnswSearchParams.num_threads(paramsPtr, params.numThreads());
+      return new CloseableHandle() {
+        @Override
+        public MemorySegment handle() {
+          return paramsPtr;
+        }
+
+        @Override
+        public void close() {
+          checkCuVSError(cuvsHnswSearchParamsDestroy(paramsPtr), "cuvsHnswSearchParamsDestroy");
+        }
+      };
+    }
   }
 
   public static CloseableHandle createCagraIndexParams() {

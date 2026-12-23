@@ -6,6 +6,7 @@ package com.nvidia.cuvs.internal;
 
 import static com.nvidia.cuvs.internal.CuVSParamsHelper.createHnswAceParamsNative;
 import static com.nvidia.cuvs.internal.CuVSParamsHelper.createHnswIndexParams;
+import static com.nvidia.cuvs.internal.CuVSParamsHelper.createHnswSearchParams;
 import static com.nvidia.cuvs.internal.common.LinkerHelper.C_FLOAT;
 import static com.nvidia.cuvs.internal.common.LinkerHelper.C_LONG;
 import static com.nvidia.cuvs.internal.common.Util.buildMemorySegment;
@@ -20,14 +21,12 @@ import com.nvidia.cuvs.HnswAceParams;
 import com.nvidia.cuvs.HnswIndex;
 import com.nvidia.cuvs.HnswIndexParams;
 import com.nvidia.cuvs.HnswQuery;
-import com.nvidia.cuvs.HnswSearchParams;
 import com.nvidia.cuvs.SearchResults;
 import com.nvidia.cuvs.internal.common.CloseableHandle;
 import com.nvidia.cuvs.internal.panama.DLDataType;
 import com.nvidia.cuvs.internal.panama.cuvsHnswAceParams;
 import com.nvidia.cuvs.internal.panama.cuvsHnswIndex;
 import com.nvidia.cuvs.internal.panama.cuvsHnswIndexParams;
-import com.nvidia.cuvs.internal.panama.cuvsHnswSearchParams;
 import java.io.InputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemoryLayout;
@@ -124,7 +123,8 @@ public class HnswIndexImpl implements HnswIndex {
           prepareTensor(
               localArena, distancesMemorySegment, distancesShape, kDLFloat(), 32, kDLCPU());
 
-      try (var resourcesAccessor = query.getResources().access()) {
+      try (var resourcesAccessor = query.getResources().access();
+          var searchParams = createHnswSearchParams(query.getHnswSearchParams())) {
         var cuvsRes = resourcesAccessor.handle();
         int returnValue = cuvsStreamSync(cuvsRes);
         checkCuVSError(returnValue, "cuvsStreamSync");
@@ -132,7 +132,7 @@ public class HnswIndexImpl implements HnswIndex {
         returnValue =
             cuvsHnswSearch(
                 cuvsRes,
-                segmentFromSearchParams(localArena, query.getHnswSearchParams()),
+                searchParams.handle(),
                 hnswIndexReference.getMemorySegment(),
                 queriesTensor,
                 neighborsTensor,
@@ -226,16 +226,6 @@ public class HnswIndexImpl implements HnswIndex {
     cuvsHnswIndexParams.ef_construction(hnswParams.handle(), params.getEfConstruction());
     cuvsHnswIndexParams.num_threads(hnswParams.handle(), params.getNumThreads());
     return hnswParams;
-  }
-
-  /**
-   * Allocates the configured search parameters in the MemorySegment.
-   */
-  private static MemorySegment segmentFromSearchParams(Arena arena, HnswSearchParams params) {
-    MemorySegment seg = cuvsHnswSearchParams.allocate(arena);
-    cuvsHnswSearchParams.ef(seg, params.ef());
-    cuvsHnswSearchParams.num_threads(seg, params.numThreads());
-    return seg;
   }
 
   public static HnswIndex.Builder newBuilder(CuVSResources cuvsResources) {
