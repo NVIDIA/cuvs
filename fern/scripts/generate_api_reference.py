@@ -2530,8 +2530,12 @@ def render_native_function(
         symbol_links = {}
     signature = normalize_signature(entry.signature)
     if include_heading:
+        anchor = symbol_anchor(entry.name)
+        # Keep type links stable when a function name normalizes to the same anchor.
+        if any(url.endswith(f"#{anchor}") for url in symbol_links.values()):
+            anchor += "-function"
         lines = [
-            symbol_anchor_line(entry.name),
+            f'<a id="{anchor}"></a>',
             f"### {heading_text(entry.name)}",
             "",
         ]
