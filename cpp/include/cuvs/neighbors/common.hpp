@@ -1105,9 +1105,9 @@ struct bitset_filter : public base_filter {
  * @brief Filter CAGRA candidates with a global @c cuvs::core::bloom_filter over the index.
  *
  * Build the filter once on the host with bulk @c add() over the allowed dataset row ids and pass
- * the owning @c cuvs::core::bloom_filter to this wrapper. CAGRA internals build/cache the device
- * payload, similar to @ref bitset_filter, and the linked JIT-LTO fragment probes the same filter
- * for every query and candidate with probabilistic membership tests.
+ * the owning @c cuvs::core::bloom_filter to this wrapper. Like @ref bitset_filter, CAGRA passes
+ * the filter's device reference to the search kernels by value, and the linked JIT-LTO fragment
+ * probes the same filter for every query and candidate with probabilistic membership tests.
  *
  * Bloom filters have no false negatives: if a row was inserted, @c contains returns @c true. False
  * positives are possible, so highly selective predicates may still need a bitset or UDF for exact

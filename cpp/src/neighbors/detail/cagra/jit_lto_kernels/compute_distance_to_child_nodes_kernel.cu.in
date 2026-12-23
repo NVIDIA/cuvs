@@ -20,22 +20,23 @@ using cagra_sample_filter_t = cuvs::neighbors::cagra::detail::cagra_sample_filte
 
 namespace cuvs::neighbors::cagra::detail::multi_kernel_search {
 
-extern "C" __global__ void compute_distance_to_child_nodes(const index_t* const parent_node_list,
-                                                           index_t* const parent_candidates_ptr,
-                                                           distance_t* const parent_distance_ptr,
-                                                           const std::size_t lds,
-                                                           const std::uint32_t search_width,
-                                                           const dataset_desc_base* dataset_desc,
-                                                           const index_t* const neighbor_graph_ptr,
-                                                           const std::uint32_t graph_degree,
-                                                           const source_index_t* source_indices_ptr,
-                                                           const data_t* query_ptr,
-                                                           index_t* const visited_hashmap_ptr,
-                                                           const std::uint32_t hash_bitlen,
-                                                           index_t* const result_indices_ptr,
-                                                           distance_t* const result_distances_ptr,
-                                                           const std::uint32_t ldd,
-                                                           cagra_sample_filter_t filter_payload)
+extern "C" __global__ void compute_distance_to_child_nodes(
+  const index_t* const parent_node_list,
+  index_t* const parent_candidates_ptr,
+  distance_t* const parent_distance_ptr,
+  const std::size_t lds,
+  const std::uint32_t search_width,
+  const dataset_desc_base* dataset_desc,
+  const index_t* const neighbor_graph_ptr,
+  const std::uint32_t graph_degree,
+  const source_index_t* source_indices_ptr,
+  const data_t* query_ptr,
+  index_t* const visited_hashmap_ptr,
+  const std::uint32_t hash_bitlen,
+  index_t* const result_indices_ptr,
+  distance_t* const result_distances_ptr,
+  const std::uint32_t ldd,
+  const __grid_constant__ cagra_sample_filter_t filter_payload)
 {
   compute_distance_to_child_nodes_kernel_jit<data_t, index_t, distance_t, source_index_t>(
     parent_node_list,

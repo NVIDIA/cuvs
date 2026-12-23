@@ -108,7 +108,7 @@ __device__ void compute_distance_to_child_nodes_kernel_jit(
   IndexT* const result_indices_ptr,       // [num_queries, ldd]
   DistanceT* const result_distances_ptr,  // [num_queries, ldd]
   const std::uint32_t ldd,                // (*) ldd >= search_width * graph_degree
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   using INDEX_T    = IndexT;
   using DISTANCE_T = DistanceT;
@@ -190,7 +190,7 @@ __device__ void apply_filter_kernel_jit(
   const std::uint32_t result_buffer_size,
   const std::uint32_t num_queries,
   const std::uint32_t query_id_offset,
-  cagra_sample_filter<SourceIndexT> filter_payload)
+  const cagra_sample_filter<SourceIndexT>& filter_payload)
 {
   constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
   const auto tid                    = threadIdx.x + blockIdx.x * blockDim.x;

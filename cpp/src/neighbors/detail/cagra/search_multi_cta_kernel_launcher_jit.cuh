@@ -58,7 +58,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
                     SampleFilterT sample_filter,
                     cudaStream_t stream)
 {
-  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   std::shared_ptr<rtcx::algorithm_launcher> launcher =
