@@ -316,7 +316,6 @@ dependencies:
         packages:
           - *rapids_build_backend
           - &setuptools setuptools>=77.0.0
-          - &wheel wheel
   build_py_cuvs:
     common:
       - output_types: [conda]
@@ -599,7 +598,6 @@ dependencies:
     common:
       - output_types: [requirements, constraints, pyproject]
         packages:
-          - *wheel
           - *setuptools
   py_version:
     specific:

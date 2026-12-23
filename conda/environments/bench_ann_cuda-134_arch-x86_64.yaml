@@ -50,5 +50,4 @@ dependencies:
 - scikit-learn>=1.5
 - setuptools>=77.0.0
 - sysroot_linux-64==2.28
-- wheel
 name: bench_ann_cuda-134_arch-x86_64
