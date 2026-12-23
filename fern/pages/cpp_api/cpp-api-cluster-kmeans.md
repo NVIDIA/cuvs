@@ -119,6 +119,70 @@ enum class balanced_donor_selection {
 <a id="cluster-kmeans-fit"></a>
 ### cluster::kmeans::fit
 
+Fit single-GPU KMeans to native FP16 device input.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const half, int> X,
+std::optional<raft::device_vector_view<const float, int>> sample_weight,
+raft::device_matrix_view<float, int> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int> n_iter);
+```
+
+Centroids, sample weights, centroid accumulation, norms and inertia are FP32. Assignment uses AUTO with a reusable FP16 centroid shadow, refreshed after each centroid update. If native FP16 assignment is unavailable, bounded input chunks use the existing FP32 AUTO path. Final inertia uses the authoritative FP32 centroids. Array and Random initialization do not promote the full dataset; KMeans++ uses an initialization-only FP32 copy. ANN assignment and multi-GPU handles are unsupported.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const half, int>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int>>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
+Native FP16 single-GPU fit with int64 extents and FP32 centroid arithmetic.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const half, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<float, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
+```
+
+raft::device_matrix_view&lt;const half, int&gt;, std::optional&lt;raft::device_vector_view&lt;const float, int&gt;&gt;, raft::device_matrix_view&lt;float, int&gt;, raft::host_scalar_view&lt;float&gt;, raft::host_scalar_view&lt;int&gt;)
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const half, int64_t>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int64_t>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
 Find clusters with k-means algorithm using batched processing of host data.
 
 ```cpp
@@ -315,17 +379,19 @@ raft::host_scalar_view<int64_t> n_iter);
 
 **Additional overload:** `cluster::kmeans::fit`
 
-Find clusters with k-means algorithm. Initial centroids are chosen with k-means++ algorithm. Empty clusters are reinitialized by choosing new centroids with k-means++ algorithm.
+Fit single-GPU KMeans to int8 device input with FP32 centroids.
 
 ```cpp
 void fit(raft::resources const& handle,
 const cuvs::cluster::kmeans::params& params,
-raft::device_matrix_view<const int8_t, int> X,
-std::optional<raft::device_vector_view<const int8_t, int>> sample_weight,
-raft::device_matrix_view<int8_t, int> centroids,
-raft::host_scalar_view<int8_t> inertia,
-raft::host_scalar_view<int> n_iter);
+raft::device_matrix_view<const int8_t, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<float, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
 ```
+
+Rows are converted to the centroid type, without scaling, in chunks of up to 512 MiB (at least `params.batch_samples` rows), and the nearest-centroid search runs in that precision. Sample weights, centroid accumulation, norms and inertia are FP32. KMeans++ initialization uses an initialization-only FP32 copy of X; Array and Random initialization do not. ANN assignment and multi-GPU handles are unsupported.
 
 **Parameters**
 
@@ -333,11 +399,103 @@ raft::host_scalar_view<int> n_iter);
 | --- | --- | --- | --- |
 | `handle` | in | `raft::resources const&` | The raft handle. |
 | `params` | in | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) | Parameters for KMeans model. |
-| `X` | in | `raft::device_matrix_view<const int8_t, int>` | Training instances to cluster. The data must be in row-major format. [dim = n_samples x n_features] |
-| `sample_weight` | in | `std::optional<raft::device_vector_view<const int8_t, int>>` | Optional weights for each observation in X. [len = n_samples] |
-| `centroids` | inout | `raft::device_matrix_view<int8_t, int>` | [in] When init is InitMethod::Array, use centroids as the initial cluster centers. [out] The generated centroids from the kmeans algorithm are stored at the address pointed by 'centroids'. [dim = n_clusters x n_features] |
-| `inertia` | out | `raft::host_scalar_view<int8_t>` | Sum of squared distances of samples to their closest cluster center. |
-| `n_iter` | out | `raft::host_scalar_view<int>` | Number of iterations run. |
+| `X` | in | `raft::device_matrix_view<const int8_t, int64_t>` | Training instances to cluster, on device and row-major. [dim = n_samples x n_features] |
+| `sample_weight` | in | `std::optional<raft::device_vector_view<const float, int64_t>>` | Optional weights for each observation in X. [len = n_samples] |
+| `centroids` | inout | `raft::device_matrix_view<float, int64_t>` | [in] When init is InitMethod::Array, use centroids as the initial cluster centers. [out] The generated centroids. [dim = n_clusters x n_features] |
+| `inertia` | out | `raft::host_scalar_view<float>` | Sum of squared distances of samples to their closest cluster center. |
+| `n_iter` | out | `raft::host_scalar_view<int64_t>` | Number of iterations run. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
+Fit single-GPU KMeans to int8 device input with FP16 centroids.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const int8_t, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<half, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
+```
+
+Same as the FP32-centroid overload, except that rows are converted to FP16 and the nearest-centroid search runs in FP16 with FP32 accumulation. Centroids are updated in FP32 and rounded to FP16 at the end; inertia is reported for the rounded centroids. Builds without the native FP16 search use the FP32 search instead.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const int8_t, int64_t>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
+| `centroids` |  | `raft::device_matrix_view<half, int64_t>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int64_t>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
+Fit single-GPU KMeans to uint8 device input with FP32 centroids, as for int8 input.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const uint8_t, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<float, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const uint8_t, int64_t>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
+| `centroids` |  | `raft::device_matrix_view<float, int64_t>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int64_t>` |  |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `cluster::kmeans::fit`
+
+Fit single-GPU KMeans to uint8 device input with FP16 centroids, as for int8 input.
+
+```cpp
+void fit(raft::resources const& handle,
+const cuvs::cluster::kmeans::params& params,
+raft::device_matrix_view<const uint8_t, int64_t> X,
+std::optional<raft::device_vector_view<const float, int64_t>> sample_weight,
+raft::device_matrix_view<half, int64_t> centroids,
+raft::host_scalar_view<float> inertia,
+raft::host_scalar_view<int64_t> n_iter);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::cluster::kmeans::params&`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-params) |  |
+| `X` |  | `raft::device_matrix_view<const uint8_t, int64_t>` |  |
+| `sample_weight` |  | `std::optional<raft::device_vector_view<const float, int64_t>>` |  |
+| `centroids` |  | `raft::device_matrix_view<half, int64_t>` |  |
+| `inertia` |  | `raft::host_scalar_view<float>` |  |
+| `n_iter` |  | `raft::host_scalar_view<int64_t>` |  |
 
 **Returns**
 
