@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cuvs/core/export.hpp>
 #include <cuvs/neighbors/common.hpp>
+#include <memory>
+#include <mutex>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/util/integer_utils.hpp>
@@ -70,6 +72,34 @@ struct index_params : cuvs::neighbors::index_params {
  */
 
 /**
+ * Whether `search` uses the fast path for `k == 1`.
+ *
+ * The fast path groups the (query, list) pairs by list and scores each list against the queries
+ * that probe it with one fused tensor-core kernel. Larger query batches and larger numbers of
+ * lists favor it; for small batches the default path is faster.
+ *
+ * It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties
+ * it can differ from the default path's. The distance it returns is the winner's own, computed in
+ * fp32. The lists probed are the same as in the default path.
+ *
+ * For the L2 and cosine metrics the fast path needs the squared norm of every vector. The first
+ * call that uses it computes them with one pass over the index and the index keeps them (4 bytes
+ * per vector, not serialized) until its lists may change. Concurrent calls are safe. The scratch
+ * memory a call needs is bounded by the free workspace: large batches are processed in tiles.
+ */
+enum class fast_top1_mode {
+  /** Always use the default search. */
+  OFF = 0,
+  /**
+   * Use the fast path, and throw if it cannot serve the call: the index must hold float data with a
+   * dimension divisible by 4 and use the L2, L2 (sqrt), cosine or inner-product metric; `k` must
+   * be 1; no sample filter and no `metric_udf`; and the device must be sm_80 or newer with enough
+   * shared memory.
+   */
+  ON = 1
+};
+
+/**
  * @defgroup ivf_flat_cpp_search_params IVF-Flat index search parameters
  * @{
  */
@@ -78,6 +108,11 @@ struct search_params : cuvs::neighbors::search_params {
   uint32_t n_probes = 20;
   /** Custom metric UDF code. */
   std::optional<std::string> metric_udf = std::nullopt;
+  /**
+   * Fast path for `k == 1` (see `fast_top1_mode`). A per-call option: it is not stored in the
+   * index and does not affect build or extend.
+   */
+  fast_top1_mode fast_top1 = fast_top1_mode::OFF;
 };
 
 static_assert(std::is_aggregate_v<index_params>);
@@ -121,6 +156,23 @@ using list_data = ivf::list<list_spec, SizeT, ValueT, IdxT>;
 /**
  * @}
  */
+
+namespace detail {
+struct fast_top1_access;
+
+/** Data derived from the lists, computed on first use and dropped when the lists may change. */
+struct derived_slot {
+  derived_slot() = default;
+  derived_slot(derived_slot&& other) noexcept : value(std::move(other.value)) {}
+  auto operator=(derived_slot&& other) noexcept -> derived_slot&
+  {
+    value = std::move(other.value);
+    return *this;
+  }
+  std::mutex mutex;
+  std::shared_ptr<void> value;
+};
+}  // namespace detail
 
 /**
  * @defgroup ivf_flat_cpp_index IVF-Flat index
@@ -257,13 +309,19 @@ struct index : cuvs::neighbors::index {
 
   void allocate_center_norms(raft::resources const& res);
 
-  /** Lists' data and indices. */
+  /**
+   * Lists' data and indices. The non-const overload also discards what the index derived from the
+   * lists (such as the norms used by `fast_top1_mode::ON`), so call it before changing the lists,
+   * not once and then keep the reference across searches.
+   */
   std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() noexcept;
   const std::vector<std::shared_ptr<list_data<T, IdxT>>>& lists() const noexcept;
 
   void check_consistency();
 
  private:
+  friend struct detail::fast_top1_access;
+
   /**
    * TODO: in theory, we can lift this to the template parameter and keep it at hardware maximum
    * possible value by padding the `dim` of the data https://github.com/NVIDIA/raft/issues/711
@@ -276,6 +334,7 @@ struct index : cuvs::neighbors::index {
   raft::device_vector<uint32_t, uint32_t> list_sizes_;
   raft::device_matrix<float, uint32_t, raft::row_major> centers_;
   std::optional<raft::device_vector<float, uint32_t>> center_norms_;
+  mutable detail::derived_slot norms_cache_;
 
   // Computed members
   raft::device_vector<T*, uint32_t> data_ptrs_;
