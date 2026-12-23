@@ -77,36 +77,6 @@ struct index_params : cuvs::neighbors::index_params {
 | `M` | `size_t` | HNSW M parameter: number of bi-directional links per node (used when building with ACE). |
 | `graph_build_params` | `std::variant<std::monostate, graph_build_params::ace_params>` | Parameters to fine tune GPU graph building. By default we select the parameters based on dataset shape and HNSW build parameters. You can override these parameters to fine tune the graph building process as described in the CAGRA build docs.<br /><br />Set ace_params to configure ACE (Augmented Core Extraction) parameters for building a GPU-accelerated HNSW index. ACE enables building indexes for datasets too large to fit in GPU memory.<br /><br />When ACE writes to disk, `build_dir` may already exist, but ACE's named CAGRA artifacts and the selected HNSW output (`hnsw_index.bin` or `hnsw_index.cuvs`) must not already exist. Simultaneous builds must use different directories. The HNSW output is published only after it is fully serialized; however, the complete build is not transactional: if HNSW conversion fails after CAGRA succeeds, the completed CAGRA artifacts remain in the directory. |
 
-<a id="neighbors-hnsw-deprecated"></a>
-### neighbors::hnsw::[[deprecated
-
-Create a CAGRA index parameters compatible with HNSW index
-
-```cpp
-[[deprecated("Use cagra::index_params::from_hnsw_params instead")]]
-cuvs::neighbors::cagra::index_params to_cagra_params(
-raft::matrix_extent<int64_t> dataset,
-int M,
-int ef_construction,
-cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
-```
-
-* IMPORTANT NOTE *
-
-The reference HNSW index and the corresponding from-CAGRA generated HNSW index will NOT produce the same recalls and QPS for the same parameter `ef`. The graphs are different internally. For the same `ef`, the from-CAGRA index likely has a slightly higher recall and slightly lower QPS. However, the Recall-QPS curves should be similar (i.e. the points are just shifted along the curve).
-
-Usage example:
-
-**Parameters**
-
-| Name | Direction | Type | Description |
-| --- | --- | --- | --- |
-| `arg1` |  | [`"Use cagra::index_params::from_hnsw_params instead"`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index-params) |  |
-
-**Returns**
-
-`void`
-
 ## hnswlib index wrapper
 
 <a id="neighbors-hnsw-index"></a>

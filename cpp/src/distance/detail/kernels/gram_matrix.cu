@@ -3,30 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../../distance.cuh"
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/distance/grammian.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/detail/cublas_wrappers.hpp>
 #include <raft/linalg/gemm.cuh>
 #include <raft/sparse/linalg/spmm.hpp>
 
 namespace cuvs::distance::kernels {
-
-/**
- * Base class for general Gram matrices
- * A Gram matrix is the Hermitian matrix of inner probucts G_ik = <x_i, x_k>
- * Here, the  inner product is evaluated for all elements from vectors sets X1,
- * and X2.
- *
- * To be more precise, on exit the output buffer will store:
- * - if is_row_major == true: out[j+k*n1] = <x1_j, x2_k>,
- * - if is_row_major == false: out[j*n2 + k] = <x1_j, x2_k>,
- * where x1_j is the j-th vector from the x1 set and x2_k is the k-th vector
- * from the x2 set.
- */
 
 /** Convenience function to evaluate the Gram matrix for two vector sets.
  *  Vector sets are provided in Matrix format
@@ -149,143 +134,6 @@ void GramMatrixBase<math_t>::evaluate(raft::resources const& handle,
                                       math_t* norm_x2)
 {
   linear(handle, x1, x2, out);
-}
-
-/** Evaluate the Gram matrix for two vector sets using simple dot product.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1 (usually it is n1)
- * @param ld2 leading dimension of x2 (usually it is n2)
- * @param ld_out leading dimension of out (usually it is n1)
- */
-template <typename math_t>
-[[deprecated]] void GramMatrixBase<math_t>::evaluate(const math_t* x1,
-                                                     int n1,
-                                                     int n_cols,
-                                                     const math_t* x2,
-                                                     int n2,
-                                                     math_t* out,
-                                                     bool is_row_major,
-                                                     cudaStream_t stream,
-                                                     int ld1,
-                                                     int ld2,
-                                                     int ld_out)
-{
-  linear(x1, n1, n_cols, x2, n2, out, is_row_major, stream, ld1, ld2, ld_out);
-}
-
-/** Convenience function to evaluate the Gram matrix for two vector sets.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1
- * @param ld2 leading dimension of x2
- * @param ld_out leading dimension of out
- */
-template <typename math_t>
-[[deprecated]] void GramMatrixBase<math_t>::operator()(const math_t* x1,
-                                                       int n1,
-                                                       int n_cols,
-                                                       const math_t* x2,
-                                                       int n2,
-                                                       math_t* out,
-                                                       bool is_row_major,
-                                                       cudaStream_t stream,
-                                                       int ld1,
-                                                       int ld2,
-                                                       int ld_out)
-{
-  ASSERT(legacy_interface, "Legacy interface can only be used with legacy ctor.");
-  if (ld1 <= 0) { ld1 = is_row_major ? n_cols : n1; }
-  if (ld2 <= 0) { ld2 = is_row_major ? n_cols : n2; }
-  if (ld_out <= 0) { ld_out = is_row_major ? n2 : n1; }
-  evaluate(x1, n1, n_cols, x2, n2, out, is_row_major, stream, ld1, ld2, ld_out);
-}
-
-/** Calculates the Gram matrix using simple dot product between vector sets.
- *
- * out = x1 * x2
- *
- * Can be used as a building block for more complex kernel functions.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1
- * @param ld2 leading dimension of x2
- * @param ld_out leading dimension of out
- */
-template <typename math_t>
-[[deprecated]] void GramMatrixBase<math_t>::linear(const math_t* x1,
-                                                   int n1,
-                                                   int n_cols,
-                                                   const math_t* x2,
-                                                   int n2,
-                                                   math_t* out,
-                                                   bool is_row_major,
-                                                   cudaStream_t stream,
-                                                   int ld1,
-                                                   int ld2,
-                                                   int ld_out)
-{
-  math_t alpha = 1.0;
-  math_t beta  = 0.0;
-  if (is_row_major) {
-    // #TODO: Call from public API when ready
-    RAFT_CUBLAS_TRY(raft::linalg::detail::cublasgemm(cublas_handle,
-                                                     CUBLAS_OP_T,
-                                                     CUBLAS_OP_N,
-                                                     n2,
-                                                     n1,
-                                                     n_cols,
-                                                     &alpha,
-                                                     x2,
-                                                     ld2,
-                                                     x1,
-                                                     ld1,
-                                                     &beta,
-                                                     out,
-                                                     ld_out,
-                                                     stream));
-  } else {
-    // #TODO: Call from public API when ready
-    RAFT_CUBLAS_TRY(raft::linalg::detail::cublasgemm(cublas_handle,
-                                                     CUBLAS_OP_N,
-                                                     CUBLAS_OP_T,
-                                                     n1,
-                                                     n2,
-                                                     n_cols,
-                                                     &alpha,
-                                                     x1,
-                                                     ld1,
-                                                     x2,
-                                                     ld2,
-                                                     &beta,
-                                                     out,
-                                                     ld_out,
-                                                     stream));
-  }
 }
 
 template <typename math_t>
