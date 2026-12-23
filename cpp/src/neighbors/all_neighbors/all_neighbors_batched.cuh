@@ -142,6 +142,7 @@ void single_gpu_assign_clusters(
 
     // n_clusters is usually not large, so okay to do this brute-force
     cuvs::neighbors::brute_force::search(res,
+                                         cuvs::neighbors::brute_force::search_params{},
                                          brute_force_index,
                                          raft::make_const_mdspan(dataset_batch_d.view()),
                                          nearest_clusters_idx_d.view(),

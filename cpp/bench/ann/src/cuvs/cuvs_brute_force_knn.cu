@@ -96,7 +96,8 @@ class BruteForceKNNBenchmark {
 
   void runBenchmark()
   {
-    DistT metric_arg = 3.0;
+    const index_params build_params{params_.metric, 3.0f};
+    const search_params search_params{};
     rmm::device_uvector<char> workspace(0, stream_);
 
     std::chrono::duration<double, std::milli> build_dur;
@@ -112,12 +113,12 @@ class BruteForceKNNBenchmark {
       {
         auto idx_warm =
           cuvs::neighbors::brute_force::build(handle_,
+                                              build_params,
                                               raft::make_device_matrix_view<const T, int64_t>(
-                                                database.data(), params_.num_db_vecs, params_.dim),
-                                              params_.metric,
-                                              metric_arg);
+                                                database.data(), params_.num_db_vecs, params_.dim));
         cuvs::neighbors::brute_force::search(
           handle_,
+          search_params,
           idx_warm,
           raft::make_device_matrix_view<const T, int64_t>(
             search_queries.data(), params_.num_queries, params_.dim),
@@ -131,10 +132,9 @@ class BruteForceKNNBenchmark {
       auto start = std::chrono::high_resolution_clock::now();
       auto idx =
         cuvs::neighbors::brute_force::build(handle_,
+                                            build_params,
                                             raft::make_device_matrix_view<const T, int64_t>(
-                                              database.data(), params_.num_db_vecs, params_.dim),
-                                            params_.metric,
-                                            metric_arg);
+                                              database.data(), params_.num_db_vecs, params_.dim));
       raft::resource::sync_stream(handle_, stream_);
       auto end  = std::chrono::high_resolution_clock::now();
       build_dur = end - start;
@@ -142,6 +142,7 @@ class BruteForceKNNBenchmark {
       start = std::chrono::high_resolution_clock::now();
       cuvs::neighbors::brute_force::search(
         handle_,
+        search_params,
         idx,
         raft::make_device_matrix_view<const T, int64_t>(
           search_queries.data(), params_.num_queries, params_.dim),
@@ -156,12 +157,12 @@ class BruteForceKNNBenchmark {
       {
         auto idx_warm =
           cuvs::neighbors::brute_force::build(handle_,
+                                              build_params,
                                               raft::make_device_matrix_view<const T, int64_t>(
-                                                database.data(), params_.num_db_vecs, params_.dim),
-                                              params_.metric,
-                                              metric_arg);
+                                                database.data(), params_.num_db_vecs, params_.dim));
         cuvs::neighbors::brute_force::search(
           handle_,
+          search_params,
           idx_warm,
           raft::make_device_matrix_view<const T, int64_t, raft::col_major>(
             search_queries.data(), params_.num_queries, params_.dim),
@@ -175,10 +176,9 @@ class BruteForceKNNBenchmark {
       auto start = std::chrono::high_resolution_clock::now();
       auto idx   = cuvs::neighbors::brute_force::build(
         handle_,
+        build_params,
         raft::make_device_matrix_view<const T, int64_t, raft::col_major>(
-          database.data(), params_.num_db_vecs, params_.dim),
-        params_.metric,
-        metric_arg);
+          database.data(), params_.num_db_vecs, params_.dim));
       raft::resource::sync_stream(handle_, stream_);
       auto end  = std::chrono::high_resolution_clock::now();
       build_dur = end - start;
@@ -186,6 +186,7 @@ class BruteForceKNNBenchmark {
       start = std::chrono::high_resolution_clock::now();
       cuvs::neighbors::brute_force::search(
         handle_,
+        search_params,
         idx,
         raft::make_device_matrix_view<const T, int64_t, raft::col_major>(
           search_queries.data(), params_.num_queries, params_.dim),
