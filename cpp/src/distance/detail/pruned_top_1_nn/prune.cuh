@@ -49,8 +49,6 @@ constexpr float kAdsamplingEps0 = 1.5f;
 // Centroids per batch: one fused filter and pruning launch per row batch and centroid batch
 constexpr uint32_t kCentroidBatchSize = 1024;
 
-constexpr std::size_t kAlignment = 16;
-
 /**
  * ADSampling's pruning ratio for a partial distance over the first i of dim dims:
  * (i / dim) * (1 + eps0 / sqrt(i))^2, with eps0 ADSampling's margin. A partial distance over i
@@ -232,7 +230,8 @@ constexpr uint32_t kBitmapWordsPerRow = kCentroidBatchSize / kBitmapWordBits;
 constexpr int kCountWordsPerLane      = kBitmapWordsPerRow / kCountLanesPerRow;
 static_assert(kCentroidBatchSize == kBitmapWordBits * raft::warp_size());
 static_assert(kCountLanesPerRow * kCountWordsPerLane == kBitmapWordsPerRow);
-static_assert(kCountWordsPerLane * sizeof(uint32_t) == kAlignment);
+static_assert(kCountWordsPerLane * sizeof(uint32_t) == sizeof(uint4),
+              "Each survivor-counting lane loads one uint4 from the bitmap");
 
 RAFT_KERNEL count_bitmap_survivors_kernel(int64_t n_rows,
                                           int bitmap_words,
