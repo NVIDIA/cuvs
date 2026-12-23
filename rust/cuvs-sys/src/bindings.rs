@@ -229,6 +229,58 @@ unsafe extern "C" {
     #[must_use]
     pub fn cuvsRMMMemoryResourceReset() -> cuvsError_t;
 }
+pub type cuvsPinnedMemoryPool_t = usize;
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsPinnedMemoryPoolCreate(
+        pool: *mut cuvsPinnedMemoryPool_t,
+        initial_pool_size_bytes: usize,
+        max_pool_size_bytes: usize,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsPinnedMemoryPoolDestroy(pool: cuvsPinnedMemoryPool_t) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsPinnedMemoryPoolAlloc(
+        pool: cuvsPinnedMemoryPool_t,
+        ptr: *mut *mut ::std::os::raw::c_void,
+        bytes: usize,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsPinnedMemoryPoolFree(
+        pool: cuvsPinnedMemoryPool_t,
+        ptr: *mut ::std::os::raw::c_void,
+        bytes: usize,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsResourcesSetPinnedMemoryPool(
+        res: cuvsResources_t,
+        pool: cuvsPinnedMemoryPool_t,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsResourcesPinnedAlloc(
+        res: cuvsResources_t,
+        ptr: *mut *mut ::std::os::raw::c_void,
+        bytes: usize,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsResourcesPinnedFree(
+        res: cuvsResources_t,
+        ptr: *mut ::std::os::raw::c_void,
+        bytes: usize,
+    ) -> cuvsError_t;
+}
 unsafe extern "C" {
     #[must_use]
     pub fn cuvsRMMHostAlloc(ptr: *mut *mut ::std::os::raw::c_void, bytes: usize) -> cuvsError_t;
