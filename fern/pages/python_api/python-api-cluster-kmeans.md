@@ -218,9 +218,9 @@ fits. Configure both pools before calling ``fit``.
 | Name | Type | Description |
 | --- | --- | --- |
 | `params` | `KMeansParams` | Parameters to use to fit KMeans model.  For host data, ``params.device_buffer_samples`` controls how many samples are sent to the GPU per batch. |
-| `X` | `array-like` | Training instances, shape (m, k).  Accepts both device arrays (cupy / CUDA array interface) and host arrays (numpy). |
-| `centroids` | `Optional writable CUDA array interface compliant matrix` | shape (n_clusters, k) |
-| `sample_weights` | `Optional weights per observation.  Must reside on` | the same memory space as X (device or host).<br />default: None |
+| `X` | `array-like` | Training instances, shape (m, k).  Accepts both device arrays (cupy / CUDA array interface) and host arrays (numpy). Supported dtypes are float32, float64 and float16. float16 input must be on device; centroid updates, norms and inertia are then computed in float32, and the centroids are float32. |
+| `centroids` | `Optional writable CUDA array interface compliant matrix` | shape (n_clusters, k). Must be float32 when X is float16, otherwise the same dtype as X. |
+| `sample_weights` | `Optional weights per observation.  Must reside on` | the same memory space as X (device or host). Must be float32 when X is float16.<br />default: None |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Returns**
@@ -284,9 +284,9 @@ Predict clusters with the k-means algorithm
 | Name | Type | Description |
 | --- | --- | --- |
 | `params` | `KMeansParams` | Parameters to used in fitting KMeans model |
-| `X` | `Input CUDA array interface compliant matrix shape (m, k)` |  |
-| `centroids` | `CUDA array interface compliant matrix, calculated by fit` | shape (n_clusters, k) |
-| `sample_weights` | `Optional input CUDA array interface compliant matrix shape` | (n_clusters, 1) default: None |
+| `X` | `Input CUDA array interface compliant matrix shape (m, k)` | Supported dtypes are float32, float64 and float16. |
+| `centroids` | `CUDA array interface compliant matrix, calculated by fit` | shape (n_clusters, k). Must be float32 when X is float16, otherwise the same dtype as X. |
+| `sample_weights` | `Optional input CUDA array interface compliant matrix shape` | (n_clusters, 1). Must be float32 when X is float16.<br />default: None |
 | `labels` | `Optional preallocated CUDA array interface matrix shape (m, 1)` | to hold the output |
 | `normalize_weight` | `bool` | True if the weights should be normalized |
 | `resources` | `cuvs.common.Resources, optional` |  |

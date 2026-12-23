@@ -177,6 +177,11 @@ typedef enum { CUVS_KMEANS_TYPE_KMEANS = 0, CUVS_KMEANS_TYPE_KMEANS_BALANCED = 1
  *   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered
  *   mmap-backed input degrades throughput rapidly.
  *
+ *   Supported X dtypes are float32, float64 and float16. float16 X must be on
+ *   device; its centroids and sample_weight are float32 (centroid updates,
+ *   norms and inertia are computed in FP32). float16 does not support ANN
+ *   assignment.
+ *
  *   A memory pool is optional but recommended, especially for repeated fits:
  * @code{.c}
  *   cuvsResourcesSetMemoryPool(res, 80);
@@ -213,6 +218,9 @@ CUVS_EXPORT cuvsError_t cuvsKMeansFit(cuvsResources_t res,
 
 /**
  * @brief Predict the closest cluster each sample in X belongs to.
+ *
+ *   X may be float32, float64 or float16 and must be on device. For float16 X,
+ *   centroids and sample_weight are float32, as produced by cuvsKMeansFit.
  *
  * @param[in]     res              opaque C handle
  * @param[in]     params           Parameters for KMeans model.

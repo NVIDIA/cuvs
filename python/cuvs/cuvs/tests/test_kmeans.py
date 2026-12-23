@@ -49,6 +49,155 @@ def test_kmeans_fit(n_rows, n_cols, n_clusters, dtype, hierarchical):
     assert np.all(labels.copy_to_host() == np.arange(labels.shape[0]))
 
 
+def _make_blobs(n_rows, n_cols, n_clusters, seed=0):
+    rng = np.random.default_rng(seed)
+    centers = rng.uniform(-10, 10, size=(n_clusters, n_cols))
+    truth = rng.integers(0, n_clusters, size=n_rows)
+    X = centers[truth] + rng.normal(scale=1.0, size=(n_rows, n_cols))
+    return X, truth
+
+
+def _nearest(X, centroids):
+    d = ((X[:, None, :] - centroids[None, :, :]) ** 2).sum(-1)
+    return d.argmin(axis=1), d.min(axis=1)
+
+
+@pytest.mark.parametrize("n_rows", [2000])
+@pytest.mark.parametrize("n_cols", [8, 64])
+@pytest.mark.parametrize("n_clusters", [4, 16])
+@pytest.mark.parametrize("init_method", ["KMeansPlusPlus", "Random"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_kmeans_fp16_fit_predict(
+    n_rows, n_cols, n_clusters, init_method, weighted
+):
+    X64, _ = _make_blobs(n_rows, n_cols, n_clusters)
+    X_host = X64.astype(np.float16)
+    X = device_ndarray(X_host)
+    # The FP16 path must agree with the FP32 path on the FP16-rounded data.
+    X32 = device_ndarray(X_host.astype(np.float32))
+
+    weights_host = None
+    weights = None
+    if weighted:
+        weights_host = (
+            np.random.default_rng(1)
+            .uniform(0.5, 1.5, size=n_rows)
+            .astype(np.float32)
+        )
+        weights = device_ndarray(weights_host)
+
+    params = KMeansParams(
+        n_clusters=n_clusters, init_method=init_method, n_init=3
+    )
+    centroids, fit_inertia, n_iter = fit(params, X, sample_weights=weights)
+    assert n_iter >= 1
+    assert centroids.dtype == np.float32
+    assert centroids.shape == (n_clusters, n_cols)
+
+    # fit reports the (normalized-weight) cost against its FP32 centroids.
+    distances = pairwise_distance(X32, centroids, metric="sqeuclidean")
+    min_dist = distances.copy_to_host().min(axis=1).astype(np.float64)
+    w = (
+        1.0
+        if weights_host is None
+        else weights_host * n_rows / weights_host.sum()
+    )
+    assert np.isclose(fit_inertia, (min_dist * w).sum(), rtol=1e-4)
+
+    labels, inertia = predict(
+        params, X, centroids, sample_weights=weights, normalize_weight=False
+    )
+    labels32, inertia32 = predict(
+        params, X32, centroids, sample_weights=weights, normalize_weight=False
+    )
+    assert labels.dtype == np.int32
+    labels = labels.copy_to_host()
+    np.testing.assert_array_equal(labels, labels32.copy_to_host())
+    assert np.isclose(inertia, inertia32, rtol=1e-5)
+
+    ref_labels, _ = _nearest(
+        X_host.astype(np.float64), centroids.copy_to_host().astype(np.float64)
+    )
+    assert np.mean(labels == ref_labels) > 0.999
+
+
+def test_kmeans_fp16_matches_fp32():
+    X64, _ = _make_blobs(4000, 32, 8, seed=3)
+    X16 = X64.astype(np.float16)
+    init = X16[:: 4000 // 8][:8].astype(np.float32)
+
+    params = KMeansParams(n_clusters=8, init_method="Array", max_iter=50)
+    c16, i16, _ = fit(params, device_ndarray(X16), device_ndarray(init.copy()))
+    c32, i32, _ = fit(
+        params,
+        device_ndarray(X16.astype(np.float32)),
+        device_ndarray(init.copy()),
+    )
+    assert np.allclose(c16.copy_to_host(), c32.copy_to_host(), atol=1e-2)
+    assert np.isclose(i16, i32, rtol=1e-3)
+
+    l16, _ = predict(params, device_ndarray(X16), c16)
+    l32, _ = predict(params, device_ndarray(X16.astype(np.float32)), c32)
+    assert np.mean(l16.copy_to_host() == l32.copy_to_host()) > 0.999
+
+
+@pytest.mark.parametrize(
+    "n_rows,n_cols,n_clusters", [(2000, 16, 8), (20000, 13, 100)]
+)
+@pytest.mark.parametrize("metric", ["sqeuclidean", "inner_product"])
+def test_kmeans_fp16_hierarchical(n_rows, n_cols, n_clusters, metric):
+    X64, _ = _make_blobs(n_rows, n_cols, n_clusters, seed=5)
+    X16 = X64.astype(np.float16)
+    X = device_ndarray(X16)
+    # The FP16 path must agree with the FP32 path on the FP16-rounded data.
+    X32 = device_ndarray(X16.astype(np.float32))
+    params = KMeansParams(
+        n_clusters=n_clusters, hierarchical=True, metric=metric
+    )
+
+    centroids, inertia, n_iter = fit(params, X)
+    assert centroids.dtype == np.float32
+    assert centroids.shape == (n_clusters, n_cols)
+    assert np.isfinite(centroids.copy_to_host()).all()
+    assert n_iter == params.hierarchical_n_iters
+    # Balanced fit reports the cluster cost against its FP32 centroids, as for FP32 input.
+    assert inertia > 0
+    assert np.isclose(inertia, cluster_cost(X32, centroids), rtol=1e-4)
+
+    labels, _ = predict(params, X, centroids)
+    labels32, _ = predict(params, X32, centroids)
+    labels = labels.copy_to_host()
+    np.testing.assert_array_equal(labels, labels32.copy_to_host())
+    assert labels.min() >= 0 and labels.max() < n_clusters
+
+    if metric == "sqeuclidean":
+        ref_labels, _ = _nearest(
+            X16.astype(np.float64), centroids.copy_to_host().astype(np.float64)
+        )
+        assert np.mean(labels == ref_labels) > 0.999
+
+
+def test_kmeans_fp16_invalid_inputs():
+    X16 = np.random.random_sample((100, 8)).astype(np.float16)
+    params = KMeansParams(n_clusters=4)
+    with pytest.raises(ValueError, match="device"):
+        fit(params, X16)
+
+    X = device_ndarray(X16)
+    with pytest.raises(TypeError):
+        fit(params, X, device_ndarray(X16[:4].copy()))
+    centroids, _, _ = fit(params, X)
+    with pytest.raises(TypeError):
+        predict(params, X, device_ndarray(X16[:4].copy()))
+    with pytest.raises(TypeError):
+        predict(
+            params,
+            X,
+            centroids,
+            sample_weights=device_ndarray(np.ones(100, dtype=np.float16)),
+        )
+
+
 @pytest.mark.parametrize("n_rows", [100])
 @pytest.mark.parametrize("n_cols", [5, 25])
 @pytest.mark.parametrize("n_clusters", [4, 15])
