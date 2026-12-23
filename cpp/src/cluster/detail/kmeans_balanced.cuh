@@ -49,6 +49,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -299,56 +300,65 @@ inline void predict_bitwise_hamming(const raft::resources& handle,
  *
  * @tparam MathT type of the centroids and mapped data
  * @tparam IdxT  index type
+ * @tparam T     element type of the dataset
  *
+ * @param[in] dataset Pointer to the data [n_rows, dim]
+ * @param[in] centers Pointer to the cluster centers [n_clusters, dim]
  * @param[in] n_clusters number of clusters in kmeans clustering
  * @param[in] n_rows Number of samples in the dataset
  * @param[in] dim Number of features in the dataset
  * @param[in] metric Distance metric
- * @param[in] needs_conversion Whether the data needs to be converted to MathT
- * @return A suggested minibatch size and the expected memory cost per-row (in bytes)
+ * @return A suggested minibatch size
  */
-template <typename MathT, typename IdxT>
-auto calc_minibatch_size(const raft::resources& handle,
+template <typename MathT, typename IdxT, typename T>
+IdxT calc_minibatch_size(const raft::resources& handle,
+                         [[maybe_unused]] const T* dataset,
+                         const MathT* centers,
                          IdxT n_clusters,
                          IdxT n_rows,
                          IdxT dim,
-                         cuvs::distance::DistanceType metric,
-                         bool needs_conversion) -> std::tuple<IdxT, size_t>
+                         cuvs::distance::DistanceType metric)
 {
   n_clusters = std::max<IdxT>(1, n_clusters);
 
-  // Estimate memory needs per row (i.e element of the batch).
-  size_t mem_per_row = 0;
-  switch (metric) {
-    case distance::DistanceType::L2Expanded:
-    case distance::DistanceType::L2SqrtExpanded:
-    case distance::DistanceType::CosineExpanded: {
-      const cuvs::distance::detail::Top1nnTuning tuning{};
-      const auto candidates =
-        std::min<std::size_t>(tuning.unfused.candidate_tile, static_cast<std::size_t>(n_clusters));
-      mem_per_row += sizeof(MathT) * candidates;
-      mem_per_row += sizeof(raft::KeyValuePair<IdxT, MathT>);
-    } break;
-    // Other metrics require storing a distance matrix.
-    default: {
-      mem_per_row += sizeof(MathT) * n_clusters;
+  // Budget: 80% of the free workspace, at most 512 MiB (keeps allocations pool-friendly).
+  const size_t free_ws = raft::resource::get_workspace_free_bytes(handle);
+  const size_t budget  = std::min<size_t>(free_ws / 10 * 8, size_t{1} << 29);
+
+  // Allocated by predict for every row: the row norm, and the row converted to MathT.
+  size_t bytes_per_row = sizeof(MathT);
+  if constexpr (!std::is_same_v<T, MathT>) { bytes_per_row += sizeof(MathT) * size_t(dim); }
+
+  // Rows as the 1-NN probe will see them (it checks their alignment): the dataset itself, or,
+  // when converted, a fresh aligned buffer for which the centers stand in.
+  const MathT* probe_rows = centers;
+  if constexpr (std::is_same_v<T, MathT>) { probe_rows = dataset; }
+
+  const bool is_1nn = metric == distance::DistanceType::L2Expanded ||
+                      metric == distance::DistanceType::L2SqrtExpanded ||
+                      metric == distance::DistanceType::CosineExpanded;
+  // Total bytes of one predict call on `batch_rows` rows.
+  auto bytes_for = [&](size_t batch_rows) -> size_t {
+    if (!is_1nn) {
+      // [batch_rows, n_clusters] distance matrix.
+      return batch_rows * (bytes_per_row + sizeof(MathT) * size_t(n_clusters));
     }
-  }
+    const auto plan = cuvs::distance::probe_top_1_nn<MathT, IdxT>(
+      handle, probe_rows, centers, static_cast<IdxT>(batch_rows), n_clusters, dim, {}, metric);
+    const size_t centroid_norms = sizeof(MathT) * size_t(n_clusters);
+    return batch_rows * bytes_per_row + centroid_norms + plan.output_bytes + plan.workspace_bytes;
+  };
 
-  // If we need to convert to MathT, space required for the converted batch.
-  if (needs_conversion) { mem_per_row += sizeof(MathT) * size_t(dim); }
+  if (bytes_for(n_rows) <= budget) { return n_rows; }
 
-  // Include row norms in the workspace estimate. Cap large contiguous allocations at
-  // 80% of free workspace or 512 MiB, preserving upstream's pool-friendly allocation policy.
-  mem_per_row += sizeof(MathT);
-  const auto free_ws_size = raft::resource::get_workspace_free_bytes(handle);
-  const auto available_ws_size =
-    std::min<size_t>((free_ws_size / size_t{10}) * size_t{8}, size_t{1} << 29);
-  size_t minibatch_size = std::max<size_t>(1, available_ws_size / mem_per_row);
-  // Always make progress, including when fewer than 64 rows fit the budget.
-  if (minibatch_size >= 64) { minibatch_size = (minibatch_size / 64) * 64; }
-  IdxT batch_size = static_cast<IdxT>(std::min<size_t>(minibatch_size, size_t(n_rows)));
-  return std::make_tuple(batch_size, mem_per_row);
+  // Largest multiple of 64 rows that fits in the budget, at least one row.
+  constexpr size_t kRowStep = 64;
+  const auto steps          = std::views::iota(size_t{1}, size_t(n_rows) / kRowStep + 1);
+  const auto first_too_big  = std::ranges::partition_point(
+    steps, [&](size_t s) { return bytes_for(s * kRowStep) <= budget; });
+  const auto fitting_steps =
+    static_cast<size_t>(std::ranges::distance(steps.begin(), first_too_big));
+  return static_cast<IdxT>(std::max<size_t>(1, fitting_steps * kRowStep));
 }
 
 /**
@@ -543,16 +553,13 @@ void compute_norm(const raft::resources& handle,
     norm_fin_op);
 }
 
+/** Buffers for predict_core_half; they grow on demand and are reused across calls. */
 struct predict_core_half_workspace {
-  predict_core_half_workspace(std::size_t centers_size,
-                              std::size_t n_clusters,
-                              std::size_t max_minibatch_size,
-                              cuda::stream_ref stream,
-                              cuda::mr::device_resource_ref mr)
-    : centers(centers_size, stream, mr),
-      centers_norm(n_clusters, stream, mr),
-      distances(max_minibatch_size, stream, mr),
-      indices(max_minibatch_size, stream, mr),
+  predict_core_half_workspace(cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
+    : centers(0, stream, mr),
+      centers_norm(0, stream, mr),
+      distances(0, stream, mr),
+      indices(0, stream, mr),
       workspace(0, stream, mr)
   {
   }
@@ -591,6 +598,12 @@ bool predict_core_half(const raft::resources& handle,
   const auto native_rows     = static_cast<NativeIdxT>(n_rows);
   const auto native_clusters = static_cast<NativeIdxT>(n_clusters);
   const auto native_dim      = static_cast<NativeIdxT>(dim);
+  auto stream                = raft::resource::get_cuda_stream(handle);
+  // Grow-only: once sized, later calls reuse the allocations.
+  resize_scratch(scratch.centers, static_cast<std::size_t>(n_clusters) * dim, stream);
+  resize_scratch(scratch.centers_norm, n_clusters, stream);
+  resize_scratch(scratch.distances, n_rows, stream);
+  resize_scratch(scratch.indices, n_rows, stream);
   cuvs::distance::detail::Top1nnTuning tuning{};
   const auto plan = cuvs::distance::probe_top_1_nn(handle,
                                                    dataset,
@@ -602,7 +615,6 @@ bool predict_core_half(const raft::resources& handle,
                                                    params.metric);
   if (!plan.available) { return false; }
 
-  auto stream = raft::resource::get_cuda_stream(handle);
   if (!scratch.centers_ready) {
     raft::linalg::map(handle,
                       raft::make_device_vector_view<const float, IdxT>(
@@ -632,7 +644,7 @@ bool predict_core_half(const raft::resources& handle,
     compute_norm(handle, dataset_norm, dataset, dim, n_rows, mapping_op, raft::identity_op{}, mr);
   }
   if (scratch.workspace.size() < plan.workspace_bytes) {
-    scratch.workspace.resize(plan.workspace_bytes, stream);
+    resize_scratch(scratch.workspace, plan.workspace_bytes, stream);
   }
   constexpr bool labels_are_native =
     std::is_same_v<LabelT, int> || std::is_same_v<LabelT, uint32_t>;
@@ -664,6 +676,126 @@ bool predict_core_half(const raft::resources& handle,
       raft::cast_op<LabelT>{});
   }
   return true;
+}
+
+/** Buffers for predict, reused across calls (e.g. the EM iterations of balanced k-means). */
+template <typename T, typename MathT>
+struct predict_workspace {
+  static constexpr bool kNativeHalf = std::is_same_v<T, half> && std::is_same_v<MathT, float>;
+
+  predict_workspace(cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
+    : dataset(0, stream, mr), dataset_norm(0, stream, mr), core(stream, mr)
+  {
+    if constexpr (kNativeHalf) { half_core.emplace(stream, mr); }
+  }
+
+  rmm::device_uvector<MathT> dataset;       // minibatch mapped to MathT
+  rmm::device_uvector<MathT> dataset_norm;  // minibatch row norms
+  predict_core_workspace<MathT> core;
+  std::optional<predict_core_half_workspace> half_core;
+};
+
+/**
+ * @brief Predict labels for the dataset, reusing the buffers in `ws`.
+ */
+template <typename T, typename MathT, typename IdxT, typename LabelT, typename MappingOpT>
+void predict(const raft::resources& handle,
+             const cuvs::cluster::kmeans::balanced_params& params,
+             const MathT* centers,
+             IdxT n_clusters,
+             IdxT dim,
+             const T* dataset,
+             IdxT n_rows,
+             LabelT* labels,
+             MappingOpT mapping_op,
+             cuda::mr::device_resource_ref mem_res,
+             const MathT* dataset_norm,
+             predict_workspace<T, MathT>& ws)
+{
+  auto stream = raft::resource::get_cuda_stream(handle);
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "predict(%zu, %u)", static_cast<size_t>(n_rows), n_clusters);
+  IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
+  if (n_rows == 0) { return; }
+  const IdxT max_minibatch_size = calc_minibatch_size<MathT>(
+    handle, dataset, centers, n_clusters, n_rows, transformed_dim, params.metric);
+  constexpr bool native_half = predict_workspace<T, MathT>::kNativeHalf;
+  // Packed binary rows decode to +/-1, so every row norm is the decoded dimension: filled once.
+  const bool packed_norms = dataset_norm == nullptr && params.is_packed_binary &&
+                            (params.metric == cuvs::distance::DistanceType::L2Expanded ||
+                             params.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                             params.metric == cuvs::distance::DistanceType::CosineExpanded);
+  if (packed_norms || native_half) { resize_scratch(ws.dataset_norm, max_minibatch_size, stream); }
+  if (packed_norms) {
+    raft::matrix::fill(
+      handle,
+      raft::make_device_matrix_view<MathT, IdxT>(ws.dataset_norm.data(), max_minibatch_size, 1),
+      static_cast<MathT>(transformed_dim));
+  }
+  // The centers changed since the previous call: re-derive their FP16 copy.
+  if constexpr (native_half) { ws.half_core->centers_ready = false; }
+
+  for (IdxT offset = 0; offset < n_rows; offset += max_minibatch_size) {
+    IdxT minibatch_size = std::min<IdxT>(max_minibatch_size, n_rows - offset);
+
+    if constexpr (native_half) {
+      if (predict_core_half(handle,
+                            params,
+                            centers,
+                            n_clusters,
+                            dim,
+                            dataset + static_cast<std::size_t>(offset) * dim,
+                            minibatch_size,
+                            labels + offset,
+                            mapping_op,
+                            ws.dataset_norm.data(),
+                            *ws.half_core,
+                            mem_res)) {
+        continue;
+      }
+    }
+    const MathT* cur_dataset_ptr = nullptr;
+    if constexpr (std::is_same_v<T, MathT>) {
+      cur_dataset_ptr = dataset + offset * dim;
+    } else {
+      // Sized lazily: the native FP16 path never needs the mapped minibatch.
+      resize_scratch(
+        ws.dataset, static_cast<std::size_t>(max_minibatch_size) * transformed_dim, stream);
+      if (params.is_packed_binary) {
+        if constexpr (std::is_same_v<T, uint8_t>) {
+          raft::linalg::map_offset(
+            handle,
+            raft::make_device_matrix_view<MathT, IdxT>(
+              ws.dataset.data(), minibatch_size, transformed_dim),
+            cuvs::spatial::knn::detail::utils::bitwise_decode_op<MathT, IdxT>(dataset +
+                                                                              offset * dim));
+        }
+      } else {
+        raft::linalg::map(
+          handle,
+          raft::make_device_vector_view<const T, IdxT>(dataset + offset * dim,
+                                                       minibatch_size * dim),
+          raft::make_device_vector_view<MathT, IdxT>(ws.dataset.data(), minibatch_size * dim),
+          mapping_op);
+      }
+      cur_dataset_ptr = ws.dataset.data();
+    }
+
+    const MathT* dataset_norm_ptr = dataset_norm != nullptr ? dataset_norm + offset
+                                    : packed_norms          ? ws.dataset_norm.data()
+                                                            : nullptr;
+    predict_core(handle,
+                 params,
+                 centers,
+                 n_clusters,
+                 transformed_dim,
+                 cur_dataset_ptr,
+                 dataset_norm_ptr,
+                 minibatch_size,
+                 labels + offset,
+                 mem_res,
+                 ws.core);
+  }
 }
 
 /**
@@ -700,93 +832,20 @@ void predict(const raft::resources& handle,
              std::optional<cuda::mr::device_resource_ref> mr = std::nullopt,
              const MathT* dataset_norm                       = nullptr)
 {
-  auto stream = raft::resource::get_cuda_stream(handle);
-  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
-    "predict(%zu, %u)", static_cast<size_t>(n_rows), n_clusters);
-  auto mem_res         = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
-  IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
-  if (n_rows == 0) { return; }
-  auto [max_minibatch_size, _mem_per_row] = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
-  rmm::device_uvector<MathT> cur_dataset(
-    std::is_same_v<T, MathT> ? 0 : max_minibatch_size * transformed_dim, stream, mem_res);
-  constexpr bool native_half = std::is_same_v<T, half> && std::is_same_v<MathT, float>;
-  // Packed binary rows decode to +/-1, so every row norm is the decoded dimension: filled once.
-  const bool packed_norms = dataset_norm == nullptr && params.is_packed_binary &&
-                            (params.metric == cuvs::distance::DistanceType::L2Expanded ||
-                             params.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
-                             params.metric == cuvs::distance::DistanceType::CosineExpanded);
-  rmm::device_uvector<MathT> cur_dataset_norm(
-    packed_norms || native_half ? max_minibatch_size : 0, stream, mem_res);
-  if (packed_norms) {
-    raft::matrix::fill(
-      handle,
-      raft::make_device_matrix_view<MathT, IdxT>(cur_dataset_norm.data(), max_minibatch_size, 1),
-      static_cast<MathT>(transformed_dim));
-  }
-  const auto native_centers_size =
-    native_half ? static_cast<std::size_t>(n_clusters) * static_cast<std::size_t>(dim) : 0;
-  std::optional<predict_core_half_workspace> native_half_scratch;
-  if constexpr (native_half) {
-    native_half_scratch.emplace(
-      native_centers_size, n_clusters, max_minibatch_size, stream, mem_res);
-  }
-  auto cur_dataset_ptr = cur_dataset.data();
-
-  // Buffers reused by every minibatch, instead of allocated per predict_core call.
-  predict_core_workspace<MathT> core_scratch(stream, mem_res);
-  for (IdxT offset = 0; offset < n_rows; offset += max_minibatch_size) {
-    IdxT minibatch_size = std::min<IdxT>(max_minibatch_size, n_rows - offset);
-
-    if constexpr (native_half) {
-      if (predict_core_half(handle,
-                            params,
-                            centers,
-                            n_clusters,
-                            dim,
-                            dataset + static_cast<std::size_t>(offset) * dim,
-                            minibatch_size,
-                            labels + offset,
-                            mapping_op,
-                            cur_dataset_norm.data(),
-                            *native_half_scratch,
-                            mr)) {
-        continue;
-      }
-    }
-    if constexpr (std::is_same_v<T, MathT>) {
-      cur_dataset_ptr = const_cast<MathT*>(dataset + offset * dim);
-    } else if (params.is_packed_binary) {
-      if constexpr (std::is_same_v<T, uint8_t>) {
-        raft::linalg::map_offset(handle,
-                                 raft::make_device_matrix_view<MathT, IdxT>(
-                                   cur_dataset_ptr, minibatch_size, transformed_dim),
-                                 cuvs::spatial::knn::detail::utils::bitwise_decode_op<MathT, IdxT>(
-                                   dataset + offset * dim));
-      }
-    } else {
-      raft::linalg::map(
-        handle,
-        raft::make_device_vector_view<const T, IdxT>(dataset + offset * dim, minibatch_size * dim),
-        raft::make_device_vector_view<MathT, IdxT>(cur_dataset_ptr, minibatch_size * dim),
-        mapping_op);
-    }
-
-    const MathT* dataset_norm_ptr = dataset_norm != nullptr ? dataset_norm + offset
-                                    : packed_norms          ? cur_dataset_norm.data()
-                                                            : nullptr;
-    predict_core(handle,
-                 params,
-                 centers,
-                 n_clusters,
-                 transformed_dim,
-                 cur_dataset_ptr,
-                 dataset_norm_ptr,
-                 minibatch_size,
-                 labels + offset,
-                 mem_res,
-                 core_scratch);
-  }
+  auto mem_res = mr.value_or(raft::resource::get_workspace_resource_ref(handle));
+  predict_workspace<T, MathT> ws(raft::resource::get_cuda_stream(handle), mem_res);
+  predict(handle,
+          params,
+          centers,
+          n_clusters,
+          dim,
+          dataset,
+          n_rows,
+          labels,
+          mapping_op,
+          mem_res,
+          dataset_norm,
+          ws);
 }
 
 template <uint32_t BlockDimY,
@@ -1118,6 +1177,7 @@ auto adjust_centers(const raft::resources& handle,
  * @param[in] mapping_op Mapping operation from T to MathT
  * @param[inout] device_memory
  *   A memory resource for device allocations (makes sense to provide a memory pool here)
+ * @param[inout] predict_ws Buffers for the E steps; pass the same one to every call of a fit
  */
 template <typename T,
           typename MathT,
@@ -1140,7 +1200,8 @@ void balancing_em_iters(const raft::resources& handle,
                         MathT balance_lower_tolerance,
                         MathT balance_upper_tolerance,
                         MappingOpT mapping_op,
-                        cuda::mr::device_resource_ref device_memory)
+                        cuda::mr::device_resource_ref device_memory,
+                        predict_workspace<T, MathT>& predict_ws)
 {
   RAFT_EXPECTS(balance_lower_tolerance > MathT{0} && balance_lower_tolerance < MathT{1},
                "Balanced k-means lower balance tolerance must be in the range (0, 1)");
@@ -1215,7 +1276,8 @@ void balancing_em_iters(const raft::resources& handle,
             cluster_labels,
             mapping_op,
             device_memory,
-            dataset_norm);
+            dataset_norm,
+            predict_ws);
     // M: Maximization step - calculate optimal cluster centers
     calc_centers_and_sizes(handle,
                            cluster_centers,
@@ -1250,7 +1312,8 @@ void build_clusters(const raft::resources& handle,
                     CounterT* cluster_sizes,
                     MappingOpT mapping_op,
                     cuda::mr::device_resource_ref device_memory,
-                    const MathT* dataset_norm = nullptr)
+                    const MathT* dataset_norm,
+                    predict_workspace<T, MathT>& predict_ws)
 {
   // "randomly" initialize labels
   auto labels_view = raft::make_device_vector_view<LabelT, IdxT>(cluster_labels, n_rows);
@@ -1289,7 +1352,44 @@ void build_clusters(const raft::resources& handle,
                      static_cast<MathT>(params.balance_lower_tolerance),
                      static_cast<MathT>(params.balance_upper_tolerance),
                      mapping_op,
-                     device_memory);
+                     device_memory,
+                     predict_ws);
+}
+
+/** Randomly initialize cluster centers and then call `balancing_em_iters`. */
+template <typename T,
+          typename MathT,
+          typename IdxT,
+          typename LabelT,
+          typename CounterT,
+          typename MappingOpT>
+void build_clusters(const raft::resources& handle,
+                    const cuvs::cluster::kmeans::balanced_params& params,
+                    IdxT dim,
+                    const T* dataset,
+                    IdxT n_rows,
+                    IdxT n_clusters,
+                    MathT* cluster_centers,
+                    LabelT* cluster_labels,
+                    CounterT* cluster_sizes,
+                    MappingOpT mapping_op,
+                    cuda::mr::device_resource_ref device_memory,
+                    const MathT* dataset_norm = nullptr)
+{
+  predict_workspace<T, MathT> predict_ws(raft::resource::get_cuda_stream(handle), device_memory);
+  build_clusters(handle,
+                 params,
+                 dim,
+                 dataset,
+                 n_rows,
+                 n_clusters,
+                 cluster_centers,
+                 cluster_labels,
+                 cluster_sizes,
+                 mapping_op,
+                 device_memory,
+                 dataset_norm,
+                 predict_ws);
 }
 
 /** Calculate how many fine clusters should belong to each mesocluster. */
@@ -1395,7 +1495,8 @@ auto build_fine_clusters(const raft::resources& handle,
                          IdxT fine_clusters_nums_max,
                          MathT* cluster_centers,
                          MappingOpT mapping_op,
-                         cuda::mr::device_resource_ref device_memory) -> IdxT
+                         cuda::mr::device_resource_ref device_memory,
+                         predict_workspace<T, MathT>& predict_ws) -> IdxT
 {
   auto stream          = raft::resource::get_cuda_stream(handle);
   IdxT transformed_dim = centers_dim<T>(dim, params.is_packed_binary);
@@ -1500,7 +1601,8 @@ auto build_fine_clusters(const raft::resources& handle,
                    mc_trainset_csizes_tmp.data(),
                    mapping_op,
                    device_memory,
-                   mc_trainset_norm);
+                   mc_trainset_norm,
+                   predict_ws);
     raft::copy(
       handle,
       raft::make_device_vector_view(cluster_centers + (transformed_dim * fine_clusters_csum[i]),
@@ -1554,8 +1656,9 @@ void build_hierarchical(const raft::resources& handle,
   RAFT_LOG_DEBUG("build_hierarchical: n_mesoclusters: %u", n_mesoclusters);
 
   cuda::mr::device_resource_ref device_memory = raft::resource::get_workspace_resource_ref(handle);
-  auto [max_minibatch_size, mem_per_row]      = calc_minibatch_size<MathT>(
-    handle, n_clusters, n_rows, transformed_dim, params.metric, !std::is_same_v<T, MathT>);
+  const IdxT max_minibatch_size               = calc_minibatch_size<MathT>(
+    handle, dataset, cluster_centers, n_clusters, n_rows, transformed_dim, params.metric);
+  predict_workspace<T, MathT> predict_ws(stream, device_memory);
 
   // Precompute the L2 norm of the dataset if relevant and not yet computed.
   rmm::device_uvector<MathT> dataset_norm_buf(0, stream, device_memory);
@@ -1621,7 +1724,8 @@ void build_hierarchical(const raft::resources& handle,
                    mesocluster_sizes_buf.data(),
                    mapping_op,
                    device_memory,
-                   dataset_norm);
+                   dataset_norm,
+                   predict_ws);
   }
 
   std::vector<CounterT> mesocluster_sizes_host(n_mesoclusters);
@@ -1665,7 +1769,8 @@ void build_hierarchical(const raft::resources& handle,
                                              fine_clusters_nums_max,
                                              cluster_centers,
                                              mapping_op,
-                                             device_memory);
+                                             device_memory,
+                                             predict_ws);
   RAFT_EXPECTS(n_clusters_done == n_clusters, "Didn't process all clusters.");
 
   rmm::device_uvector<CounterT> cluster_sizes(n_clusters, stream, device_memory);
@@ -1701,19 +1806,19 @@ void build_hierarchical(const raft::resources& handle,
                      balance_lower_tolerance,
                      balance_upper_tolerance,
                      mapping_op,
-                     device_memory);
+                     device_memory,
+                     predict_ws);
 
-  // Compute inertia if requested (only supported when T == MathT)
   if (inertia != nullptr) {
-    if constexpr (std::is_same_v<T, MathT>) {
-      auto X_view = raft::make_device_matrix_view<const MathT, IdxT>(
-        reinterpret_cast<const MathT*>(dataset), n_rows, dim);
+    constexpr bool kHalfInput = std::is_same_v<T, half> && std::is_same_v<MathT, float>;
+    if constexpr (std::is_same_v<T, MathT> || kHalfInput) {
+      auto X_view = raft::make_device_matrix_view<const T, IdxT>(dataset, n_rows, dim);
       auto centroids_view =
         raft::make_device_matrix_view<const MathT, IdxT>(cluster_centers, n_clusters, dim);
       cuvs::cluster::kmeans::cluster_cost(
         handle, X_view, centroids_view, raft::make_host_scalar_view<MathT>(inertia));
     } else {
-      RAFT_LOG_WARN("Inertia is not computed for non float/double types");
+      RAFT_LOG_WARN("Inertia is not computed for non float/double/half types");
     }
   }
 }

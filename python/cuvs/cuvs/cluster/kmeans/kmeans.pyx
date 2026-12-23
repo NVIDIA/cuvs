@@ -45,6 +45,15 @@ INIT_METHOD_TYPES = {
 
 INIT_METHOD_NAMES = {v: k for k, v in INIT_METHOD_TYPES.items()}
 
+
+def _accumulator_dtype(x_dtype):
+    """dtype of the centroids and sample weights paired with input dtype.
+
+    float16 input keeps its centroids, sample weights and inertia in float32.
+    """
+    x_dtype = np.dtype(x_dtype)
+    return np.dtype('float32') if x_dtype == np.float16 else x_dtype
+
 cdef class KMeansParams:
     """
     Hyper-parameters for the kmeans algorithm
@@ -104,6 +113,14 @@ cdef class KMeansParams:
         Whether to use hierarchical (balanced) kmeans or not
     hierarchical_n_iters : int
         For hierarchical k-means , defines the number of training iterations
+    auto_pad_features : bool, default=True
+        Allow padding the features with zero columns to the next 16-byte row
+        (a multiple of 4 for float32, 8 for float16) when that is expected to
+        make the nearest-centroid assignment faster. Applies to standard k-means
+        with device data; results match the unpadded
+        computation up to floating-point rounding. Each padded call allocates
+        a temporary zero-padded copy of X on the GPU; set to False to never
+        allocate it, e.g. when GPU memory is tight.
     """
 
     def __cinit__(self):
@@ -125,7 +142,8 @@ cdef class KMeansParams:
                  init_size=None,
                  device_buffer_samples=None,
                  hierarchical=None,
-                 hierarchical_n_iters=None):
+                 hierarchical_n_iters=None,
+                 auto_pad_features=None):
         if metric is not None:
             self.params.metric = <cuvsDistanceType>DISTANCE_TYPES[metric]
         if n_clusters is not None:
@@ -156,6 +174,8 @@ cdef class KMeansParams:
                 raise ValueError("Setting hierarchical_n_iters requires"
                                  " `hierarchical` to be also set to True")
             self.params.hierarchical_n_iters = hierarchical_n_iters
+        if auto_pad_features is not None:
+            self.params.auto_pad_features = auto_pad_features
 
     @property
     def metric(self):
@@ -209,6 +229,10 @@ cdef class KMeansParams:
     def hierarchical_n_iters(self):
         return self.params.hierarchical_n_iters
 
+    @property
+    def auto_pad_features(self):
+        return self.params.auto_pad_features
+
 
 FitOutput = namedtuple("FitOutput", "centroids inertia n_iter")
 
@@ -249,11 +273,16 @@ def fit(
         GPU per batch.
     X : array-like
         Training instances, shape (m, k).  Accepts both device arrays
-        (cupy / CUDA array interface) and host arrays (numpy).
+        (cupy / CUDA array interface) and host arrays (numpy). Supported
+        dtypes are float32, float64 and float16. float16 input must be on
+        device; centroid updates, norms and inertia are then computed in
+        float32, and the centroids are float32.
     centroids : Optional writable CUDA array interface compliant matrix
-                shape (n_clusters, k)
+                shape (n_clusters, k). Must be float32 when X is float16,
+                otherwise the same dtype as X.
     sample_weights : Optional weights per observation.  Must reside on
-                     the same memory space as X (device or host).
+                     the same memory space as X (device or host). Must be
+                     float32 when X is float16.
                      default: None
     {resources_docstring}
 
@@ -331,8 +360,12 @@ def fit(
 
     x_ai = wrap_array(X)
     _check_input_array(
-        x_ai, [np.dtype('float32'), np.dtype('float64')]
+        x_ai, [np.dtype('float32'), np.dtype('float64'), np.dtype('float16')]
     )
+    if x_ai.dtype == np.float16 and is_host:
+        raise ValueError(
+            "float16 kmeans fit requires X to be on device memory")
+    acc_dtype = _accumulator_dtype(x_ai.dtype)
 
     cdef cydlpack.DLManagedTensor* x_dlpack = cydlpack.dlpack_c(x_ai)
     cdef cydlpack.DLManagedTensor* sample_weight_dlpack = NULL
@@ -344,16 +377,18 @@ def fit(
 
     if centroids is None:
         centroids = device_ndarray.empty(
-            (params.n_clusters, x_ai.shape[1]), dtype=x_ai.dtype
+            (params.n_clusters, x_ai.shape[1]), dtype=acc_dtype
         )
 
     centroids_ai = wrap_array(centroids)
+    _check_input_array(centroids_ai, [acc_dtype])
     cdef cydlpack.DLManagedTensor* centroids_dlpack = \
         cydlpack.dlpack_c(centroids_ai)
 
     if sample_weights is not None:
-        sample_weight_dlpack = \
-            cydlpack.dlpack_c(wrap_array(sample_weights))
+        sample_weights_ai = wrap_array(sample_weights)
+        _check_input_array(sample_weights_ai, [acc_dtype])
+        sample_weight_dlpack = cydlpack.dlpack_c(sample_weights_ai)
 
     with cuda_interruptible():
         check_cuvs(cuvsKMeansFit(
@@ -386,10 +421,13 @@ def predict(
     params : KMeansParams
         Parameters to used in fitting KMeans model
     X : Input CUDA array interface compliant matrix shape (m, k)
+        Supported dtypes are float32, float64 and float16.
     centroids : CUDA array interface compliant matrix, calculated by fit
-                shape (n_clusters, k)
+                shape (n_clusters, k). Must be float32 when X is float16,
+                otherwise the same dtype as X.
     sample_weights : Optional input CUDA array interface compliant matrix shape
-                     (n_clusters, 1) default: None
+                     (n_clusters, 1). Must be float32 when X is float16.
+                     default: None
     labels : Optional preallocated CUDA array interface matrix shape (m, 1)
         to hold the output
     normalize_weight: bool
@@ -424,12 +462,17 @@ def predict(
     """
 
     x_ai = wrap_array(X)
-    _check_input_array(x_ai, [np.dtype('float32'), np.dtype('float64')])
+    _check_input_array(
+        x_ai, [np.dtype('float32'), np.dtype('float64'), np.dtype('float16')]
+    )
+    acc_dtype = _accumulator_dtype(x_ai.dtype)
     cdef cydlpack.DLManagedTensor* x_dlpack = cydlpack.dlpack_c(x_ai)
 
     cdef cydlpack.DLManagedTensor* sample_weight_dlpack = NULL
     if sample_weights is not None:
-        sample_weight_dlpack = cydlpack.dlpack_c(wrap_array(sample_weights))
+        sample_weights_ai = wrap_array(sample_weights)
+        _check_input_array(sample_weights_ai, [acc_dtype])
+        sample_weight_dlpack = cydlpack.dlpack_c(sample_weights_ai)
 
     if labels is None:
         labels = device_ndarray.empty((x_ai.shape[0]), dtype='int32')
@@ -440,8 +483,7 @@ def predict(
         cydlpack.dlpack_c(labels_ai)
 
     centroids_ai = wrap_array(centroids)
-    _check_input_array(centroids_ai, [np.dtype('float32'),
-                                      np.dtype('float64')])
+    _check_input_array(centroids_ai, [acc_dtype])
     cdef cydlpack.DLManagedTensor * centroids_dlpack = \
         cydlpack.dlpack_c(centroids_ai)
 
@@ -471,14 +513,17 @@ def cluster_cost(X, centroids, resources=None):
     Parameters
     ----------
     X : Input CUDA array interface compliant matrix shape (m, k)
+        Supported dtypes are float32, float64 and float16.
     centroids : Input CUDA array interface compliant matrix shape
-                    (n_clusters, k)
+                    (n_clusters, k). Must be float32 when X is float16,
+                    otherwise the same dtype as X.
     {resources_docstring}
 
     Returns
     -------
     inertia : float
-        The cluster cost between the input matrix and existing centroids
+        The cluster cost between the input matrix and existing centroids.
+        For float16 X it is accumulated in float32.
 
     Examples
     --------
@@ -501,12 +546,14 @@ def cluster_cost(X, centroids, resources=None):
     """
 
     x_ai = wrap_array(X)
-    _check_input_array(x_ai, [np.dtype('float32'), np.dtype('float64')])
+    _check_input_array(
+        x_ai, [np.dtype('float32'), np.dtype('float64'), np.dtype('float16')]
+    )
+    acc_dtype = _accumulator_dtype(x_ai.dtype)
     cdef cydlpack.DLManagedTensor* x_dlpack = cydlpack.dlpack_c(x_ai)
 
     centroids_ai = wrap_array(centroids)
-    _check_input_array(centroids_ai, [np.dtype('float32'),
-                                      np.dtype('float64')])
+    _check_input_array(centroids_ai, [acc_dtype], exp_cols=x_ai.shape[1])
     cdef cydlpack.DLManagedTensor* centroids_dlpack = \
         cydlpack.dlpack_c(centroids_ai)
 

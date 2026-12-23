@@ -7,6 +7,7 @@
 #include "../../distance/distance.cuh"
 #include "../../distance/top_1_nn.cuh"
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
 
@@ -64,6 +65,20 @@ inline constexpr bool kmeans_may_require_tf32_norms_v = std::is_same_v<DataT, fl
 template <typename DataT>
 inline constexpr bool kmeans_may_require_tf32_norms_v = false;
 #endif
+
+template <typename DataT>
+using math_t = std::conditional_t<std::is_same_v<DataT, half>, float, DataT>;
+
+template <typename T>
+void resize_scratch(rmm::device_uvector<T>& buf, std::size_t n, cuda::stream_ref stream)
+{
+  if (n > buf.capacity()) {
+    // Free old allocation first and copy nothing, keeping the peak memory lower
+    buf.resize(0, stream);
+    buf.shrink_to_fit(stream);
+  }
+  buf.resize(n, stream);
+}
 
 template <typename IndexT>
 void compute_fp32_tf32_norms(raft::resources const& handle,
@@ -315,9 +330,9 @@ void computeClusterCost(raft::resources const& handle,
                      reduction_op);
 }
 
-template <typename DataT, typename IndexT>
+template <typename DataT, typename IndexT, typename InputT>
 void weightAndComputeClusterCost(raft::resources const& handle,
-                                 const MinClusterAndDistanceResult<DataT, IndexT>& result,
+                                 const MinClusterAndDistanceResult<InputT, IndexT>& result,
                                  raft::device_vector_view<const DataT, IndexT> weights,
                                  cuvs::distance::DistanceType metric,
                                  rmm::device_uvector<char>& workspace,
@@ -530,36 +545,38 @@ template <typename DataT, typename IndexT>
 void minClusterDistanceCompute(
   raft::resources const& handle,
   raft::device_matrix_view<const DataT, IndexT> X,
-  raft::device_matrix_view<DataT, IndexT> centroids,
-  raft::device_vector_view<DataT, IndexT> minClusterDistance,
-  raft::device_vector_view<const DataT, IndexT> L2NormX,
-  rmm::device_uvector<DataT>& L2NormBuf_OR_DistBuf,
+  raft::device_matrix_view<math_t<DataT>, IndexT> centroids,
+  raft::device_vector_view<math_t<DataT>, IndexT> minClusterDistance,
+  raft::device_vector_view<const math_t<DataT>, IndexT> L2NormX,
+  rmm::device_uvector<math_t<DataT>>& L2NormBuf_OR_DistBuf,
   cuvs::distance::DistanceType metric,
   int batch_samples,
   int batch_centroids,
   rmm::device_uvector<char>& workspace,
-  std::optional<raft::device_vector_view<const DataT, IndexT>> Tf32NormX = std::nullopt,
-  bool accurate_distances                                                = false);
+  std::optional<raft::device_vector_view<const math_t<DataT>, IndexT>> Tf32NormX = std::nullopt,
+  bool accurate_distances                                                        = false);
 
-#define EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(DataT, IndexT)       \
-  extern template void minClusterDistanceCompute<DataT, IndexT>(  \
-    raft::resources const& handle,                                \
-    raft::device_matrix_view<const DataT, IndexT> X,              \
-    raft::device_matrix_view<DataT, IndexT> centroids,            \
-    raft::device_vector_view<DataT, IndexT> minClusterDistance,   \
-    raft::device_vector_view<const DataT, IndexT> L2NormX,        \
-    rmm::device_uvector<DataT>& L2NormBuf_OR_DistBuf,             \
-    cuvs::distance::DistanceType metric,                          \
-    int batch_samples,                                            \
-    int batch_centroids,                                          \
-    rmm::device_uvector<char>& workspace,                         \
-    std::optional<raft::device_vector_view<const DataT, IndexT>>, \
+#define EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(DataT, IndexT)               \
+  extern template void minClusterDistanceCompute<DataT, IndexT>(          \
+    raft::resources const& handle,                                        \
+    raft::device_matrix_view<const DataT, IndexT> X,                      \
+    raft::device_matrix_view<math_t<DataT>, IndexT> centroids,            \
+    raft::device_vector_view<math_t<DataT>, IndexT> minClusterDistance,   \
+    raft::device_vector_view<const math_t<DataT>, IndexT> L2NormX,        \
+    rmm::device_uvector<math_t<DataT>>& L2NormBuf_OR_DistBuf,             \
+    cuvs::distance::DistanceType metric,                                  \
+    int batch_samples,                                                    \
+    int batch_centroids,                                                  \
+    rmm::device_uvector<char>& workspace,                                 \
+    std::optional<raft::device_vector_view<const math_t<DataT>, IndexT>>, \
     bool accurate_distances);
 
 EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(float, int64_t)
 EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(double, int64_t)
+EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(half, int64_t)
 EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(float, int)
 EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(double, int)
+EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE(half, int)
 
 #undef EXTERN_TEMPLATE_MIN_CLUSTER_DISTANCE
 
@@ -607,8 +624,8 @@ void countSamplesInCluster(raft::resources const& handle,
  * 1. Weighted sum of samples per cluster using reduce_rows_by_key
  * 2. Sum of weights per cluster using reduce_cols_by_key
  *
- * @tparam DataT Data type for samples and weights
- * @tparam IndexT Index type
+ * @tparam DataT          Type of the samples; weights and sums are math_t<DataT>
+ * @tparam IndexT         Index type
  * @tparam LabelsIterator Iterator type for cluster labels
  *
  * @param[in]    handle             RAFT resources handle
@@ -628,11 +645,11 @@ template <typename DataT, typename IndexT, typename LabelsIterator>
 void compute_centroid_adjustments(
   raft::resources const& handle,
   raft::device_matrix_view<const DataT, IndexT, raft::row_major> X,
-  raft::device_vector_view<const DataT, IndexT> sample_weights,
+  raft::device_vector_view<const math_t<DataT>, IndexT> sample_weights,
   LabelsIterator cluster_labels,
   IndexT n_clusters,
-  raft::device_matrix_view<DataT, IndexT, raft::row_major> centroid_sums,
-  raft::device_vector_view<DataT, IndexT> weight_per_cluster,
+  raft::device_matrix_view<math_t<DataT>, IndexT, raft::row_major> centroid_sums,
+  raft::device_vector_view<math_t<DataT>, IndexT> weight_per_cluster,
   rmm::device_uvector<char>& workspace,
   bool reset_sums = true)
 {
@@ -786,6 +803,7 @@ __device__ void check_convergence(raft::device_scalar_view<const DataT> clusteri
  * @param[inout]  weight_per_cluster   Running weight counts [n_clusters] (added into)
  * @param[inout]  clustering_cost      Running cost scalar (device) (added into)
  * @param[out]    batch_cost           Reusable scratch scalar for this batch's cost
+ * @param[out]    labels               Optional: nearest centroid of each sample [batch_size]
  */
 template <typename DataT, typename IndexT>
 void process_batch(
@@ -807,8 +825,13 @@ void process_batch(
   rmm::device_uvector<char>& batch_workspace,
   raft::device_scalar_view<DataT> batch_cost,
   cuvs::distance::detail::Top1nnBackend backend = cuvs::distance::detail::Top1nnBackend::Auto,
-  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index = nullptr)
+  const cuvs::distance::detail::top_1_nn_cagra_index* ann_index  = nullptr,
+  std::optional<raft::device_vector_view<IndexT, IndexT>> labels = std::nullopt)
 {
+  if (labels.has_value()) {
+    RAFT_EXPECTS(labels->extent(0) == batch_data.extent(0),
+                 "labels must have one entry per batch row");
+  }
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
 
   const auto result = minClusterAndDistanceCompute<DataT, IndexT>(handle,
@@ -825,11 +848,11 @@ void process_batch(
                                                                   backend,
                                                                   ann_index);
 
-  auto update_centroids = [&](auto labels) {
+  auto update_centroids = [&](auto assigned_labels) {
     compute_centroid_adjustments(handle,
                                  batch_data,
                                  batch_weights,
-                                 labels,
+                                 assigned_labels,
                                  static_cast<IndexT>(centroid_sums.extent(0)),
                                  centroid_sums,
                                  weight_per_cluster,
@@ -837,6 +860,7 @@ void process_batch(
                                  /*reset_sums=*/false);
   };
   result.visit_indices(update_centroids);
+  if (labels.has_value()) { copyClusterLabels(handle, result, labels->data_handle()); }
   weightAndComputeClusterCost(handle, result, batch_weights, metric, workspace, batch_cost);
   raft::linalg::add(clustering_cost.data_handle(),
                     clustering_cost.data_handle(),

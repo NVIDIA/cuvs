@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../src/cluster/detail/kmeans.cuh"
 #include "../../src/cluster/detail/kmeans_batch_loader.cuh"
 #include "../test_utils.cuh"
 #include "kmeans_test_blobs.cuh"
@@ -14,6 +15,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/random/rng.cuh>
 #include <raft/stats/adjusted_rand_index.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -27,6 +29,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace cuvs {
@@ -975,5 +978,58 @@ TEST_P(KmeansBatchLoaderTest, CyclicFourPasses)
 INSTANTIATE_TEST_CASE_P(WithAndWithoutPrefetch,
                         KmeansBatchLoaderTest,
                         ::testing::Values(false, true));
+
+TEST(KmeansAutoPadDryRun, PaddedCopy)
+{
+  constexpr int n_samples = 250000;
+  raft::resources handle;
+  raft::random::RngState rng(42ULL);
+  cuvs::cluster::kmeans::params params;
+  params.n_clusters        = 40;
+  params.auto_pad_features = true;
+
+  // Unaligned K <= 128 pads (to 20 / 64) when cuTile runs the 1-NN; aligned K = 32 never does.
+  for (int n_features : {17, 61, 32}) {
+    SCOPED_TRACE(n_features);
+    auto X = raft::make_device_matrix<float, int>(handle, n_samples, n_features);
+    raft::random::uniform(handle, rng, X.data_handle(), X.size(), -1.0f, 1.0f);
+
+    std::vector<int> decisions;
+    auto pad_x = [&](raft::resources const& res) {
+      const int padded = cuvs::cluster::kmeans::detail::kmeans_padded_features(
+        res, params, X.data_handle(), n_samples, n_features, false);
+      decisions.push_back(padded);
+      if (padded > 0) {
+        auto X_padded = cuvs::cluster::kmeans::detail::make_padded_copy(
+          res, raft::make_const_mdspan(X.view()), padded);
+      }
+    };
+    cuvs::execute_with_dry_run_check(handle, pad_x, alloc_behavior::ARGUMENT_DRIVEN);
+    ASSERT_EQ(decisions.size(), 2u);
+    EXPECT_EQ(decisions[0], decisions[1]);  // the dry run decides like the real run
+
+    // Padding only helps cuTile, which may be unavailable (e.g. CUDA 12 builds).
+    const int padded = raft::round_up_safe(n_features, 4);
+    const auto plan  = cuvs::cluster::kmeans::detail::probe_kmeans_top_1_nn(
+      handle,
+      X.data_handle(),
+      X.data_handle(),
+      n_samples,
+      params.n_clusters,
+      padded,
+      params.metric,
+      params.batch_samples,
+      params.batch_centroids,
+      cuvs::distance::detail::Top1nnBackend::Auto);
+    const bool cutile =
+      plan.available && plan.backend == cuvs::distance::detail::Top1nnBackend::Cutile;
+    const int expected = n_features % 4 == 0 || !cutile ? 0 : padded;
+    EXPECT_EQ(decisions[1], expected);
+    if (expected > 0) {
+      EXPECT_GE(raft::util::dry_run_execute(handle, pad_x).device_large_workspace,
+                sizeof(float) * static_cast<std::size_t>(n_samples) * expected);
+    }
+  }
+}
 
 }  // namespace cuvs

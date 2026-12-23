@@ -5,12 +5,15 @@
 
 #include "../../distance/top_1_nn.cuh"
 #include "kmeans_common.cuh"
+#include "kmeans_fp16_input.cuh"
 
 #include <raft/matrix/init.cuh>
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 
 #include <rmm/device_uvector.hpp>
+
+#include <thrust/copy.h>
 
 #include <mma.h>
 
@@ -438,7 +441,7 @@ INSTANTIATE_MIN_CLUSTER_AND_DISTANCE(double, int)
 #undef INSTANTIATE_MIN_CLUSTER_AND_DISTANCE
 
 template <typename DataT, typename IndexT>
-void minClusterDistanceCompute(
+void minClusterDistanceComputeFp32Fp64(
   raft::resources const& handle,
   raft::device_matrix_view<const DataT, IndexT> X,
   raft::device_matrix_view<DataT, IndexT> centroids,
@@ -601,25 +604,143 @@ void minClusterDistanceCompute(
   }
 }
 
-#define INSTANTIATE_MIN_CLUSTER_DISTANCE(DataT, IndexT)           \
-  template void minClusterDistanceCompute<DataT, IndexT>(         \
-    raft::resources const& handle,                                \
-    raft::device_matrix_view<const DataT, IndexT> X,              \
-    raft::device_matrix_view<DataT, IndexT> centroids,            \
-    raft::device_vector_view<DataT, IndexT> minClusterDistance,   \
-    raft::device_vector_view<const DataT, IndexT> L2NormX,        \
-    rmm::device_uvector<DataT>& L2NormBuf_OR_DistBuf,             \
-    cuvs::distance::DistanceType metric,                          \
-    int batch_samples,                                            \
-    int batch_centroids,                                          \
-    rmm::device_uvector<char>& workspace,                         \
-    std::optional<raft::device_vector_view<const DataT, IndexT>>, \
+template <typename IndexT>
+void minClusterDistanceComputeFp16(raft::resources const& handle,
+                                   raft::device_matrix_view<const half, IndexT> X,
+                                   raft::device_matrix_view<float, IndexT> centroids,
+                                   raft::device_vector_view<float, IndexT> minClusterDistance,
+                                   raft::device_vector_view<const float, IndexT> L2NormX,
+                                   rmm::device_uvector<float>& L2NormBuf_OR_DistBuf,
+                                   cuvs::distance::DistanceType metric,
+                                   int batch_samples,
+                                   int batch_centroids,
+                                   rmm::device_uvector<char>& workspace,
+                                   bool accurate_distances)
+{
+  const auto stream       = raft::resource::get_cuda_stream(handle);
+  const IndexT n_samples  = X.extent(0);
+  const IndexT n_features = X.extent(1);
+
+  expect_fp16_range(handle, raft::make_const_mdspan(centroids));
+  fp16_kmeans_input<IndexT> input(handle);
+  // accurate distances use the FP32 centroids.
+  if (!accurate_distances) { input.refresh(handle, raft::make_const_mdspan(centroids)); }
+  rmm::device_uvector<char> assignment_output(0, stream);
+
+  constexpr int kMaxTile = 32768;
+  const IndexT tile =
+    getDataBatchSize(batch_samples > 0 ? std::min(batch_samples, kMaxTile) : kMaxTile, n_samples);
+  for (IndexT offset = 0; offset < n_samples;) {
+    const IndexT rows = std::min(tile, n_samples - offset);
+    const auto chunk  = raft::make_device_matrix_view<const half, IndexT>(
+      X.data_handle() + static_cast<std::size_t>(offset) * n_features, rows, n_features);
+    const auto chunk_norms =
+      raft::make_device_vector_view<const float, IndexT>(L2NormX.data_handle() + offset, rows);
+    auto chunk_distance =
+      raft::make_device_vector_view<float, IndexT>(minClusterDistance.data_handle() + offset, rows);
+
+    bool done_natively = false;
+    if (!accurate_distances) {
+      if (const auto native = input.assign(handle,
+                                           chunk,
+                                           chunk_norms,
+                                           metric,
+                                           batch_samples,
+                                           batch_centroids,
+                                           assignment_output,
+                                           workspace)) {
+        native->visit_distances([&](auto distances) {
+          thrust::copy_n(raft::resource::get_thrust_policy(handle),
+                         distances,
+                         rows,
+                         chunk_distance.data_handle());
+        });
+        done_natively = true;
+      }
+    }
+    if (!done_natively) {
+      minClusterDistanceComputeFp32Fp64<float, IndexT>(handle,
+                                                       input.promote(handle, chunk),
+                                                       centroids,
+                                                       chunk_distance,
+                                                       chunk_norms,
+                                                       L2NormBuf_OR_DistBuf,
+                                                       metric,
+                                                       batch_samples,
+                                                       batch_centroids,
+                                                       workspace,
+                                                       std::nullopt,
+                                                       accurate_distances);
+    }
+    offset += rows;  // Not += tile: offset must not step past n_samples (int overflow).
+  }
+}
+
+template <typename DataT, typename IndexT>
+void minClusterDistanceCompute(
+  raft::resources const& handle,
+  raft::device_matrix_view<const DataT, IndexT> X,
+  raft::device_matrix_view<math_t<DataT>, IndexT> centroids,
+  raft::device_vector_view<math_t<DataT>, IndexT> minClusterDistance,
+  raft::device_vector_view<const math_t<DataT>, IndexT> L2NormX,
+  rmm::device_uvector<math_t<DataT>>& L2NormBuf_OR_DistBuf,
+  cuvs::distance::DistanceType metric,
+  int batch_samples,
+  int batch_centroids,
+  rmm::device_uvector<char>& workspace,
+  std::optional<raft::device_vector_view<const math_t<DataT>, IndexT>> Tf32NormX,
+  bool accurate_distances)
+{
+  if constexpr (std::is_same_v<DataT, half>) {
+    RAFT_EXPECTS(!Tf32NormX.has_value(), "TF32 norms do not apply to float16 input");
+    minClusterDistanceComputeFp16<IndexT>(handle,
+                                          X,
+                                          centroids,
+                                          minClusterDistance,
+                                          L2NormX,
+                                          L2NormBuf_OR_DistBuf,
+                                          metric,
+                                          batch_samples,
+                                          batch_centroids,
+                                          workspace,
+                                          accurate_distances);
+  } else {
+    minClusterDistanceComputeFp32Fp64<DataT, IndexT>(handle,
+                                                     X,
+                                                     centroids,
+                                                     minClusterDistance,
+                                                     L2NormX,
+                                                     L2NormBuf_OR_DistBuf,
+                                                     metric,
+                                                     batch_samples,
+                                                     batch_centroids,
+                                                     workspace,
+                                                     Tf32NormX,
+                                                     accurate_distances);
+  }
+}
+
+#define INSTANTIATE_MIN_CLUSTER_DISTANCE(DataT, IndexT)                   \
+  template void minClusterDistanceCompute<DataT, IndexT>(                 \
+    raft::resources const& handle,                                        \
+    raft::device_matrix_view<const DataT, IndexT> X,                      \
+    raft::device_matrix_view<math_t<DataT>, IndexT> centroids,            \
+    raft::device_vector_view<math_t<DataT>, IndexT> minClusterDistance,   \
+    raft::device_vector_view<const math_t<DataT>, IndexT> L2NormX,        \
+    rmm::device_uvector<math_t<DataT>>& L2NormBuf_OR_DistBuf,             \
+    cuvs::distance::DistanceType metric,                                  \
+    int batch_samples,                                                    \
+    int batch_centroids,                                                  \
+    rmm::device_uvector<char>& workspace,                                 \
+    std::optional<raft::device_vector_view<const math_t<DataT>, IndexT>>, \
     bool accurate_distances);
 
 INSTANTIATE_MIN_CLUSTER_DISTANCE(float, int64_t)
 INSTANTIATE_MIN_CLUSTER_DISTANCE(double, int64_t)
+INSTANTIATE_MIN_CLUSTER_DISTANCE(half, int64_t)
 INSTANTIATE_MIN_CLUSTER_DISTANCE(float, int)
 INSTANTIATE_MIN_CLUSTER_DISTANCE(double, int)
+INSTANTIATE_MIN_CLUSTER_DISTANCE(half, int)
 
 #undef INSTANTIATE_MIN_CLUSTER_DISTANCE
 
