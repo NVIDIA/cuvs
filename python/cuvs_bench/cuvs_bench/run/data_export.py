@@ -53,6 +53,10 @@ metrics = {
 }
 
 
+# Range-mode quality column: share of queries with recall >= 0.99.
+RANGE_SHARE_COLUMN = "share_q_recall_ge_0.99"
+
+
 def write_results_to_csv(results, dataset, dataset_path, count, batch_size):
     """Write Python-backend results using the existing plotting CSV schema."""
     grouped = defaultdict(list)
@@ -348,6 +352,11 @@ def convert_json_to_csv_search(dataset, dataset_path):
             )
             algo_name = clean_algo_name(algo_name)
             df["name"] = df["name"].str.split("/").str[0]
+            if "Recall" not in df.columns:
+                # Open-loop serving results have no quality counters: only
+                # the raw table is written.
+                df.to_csv(file.replace(".json", ",raw.csv"), index=False)
+                continue
             write = pd.DataFrame(
                 {
                     "algo_name": [algo_name] * len(df),
@@ -394,6 +403,13 @@ def convert_json_to_csv_search(dataset, dataset_path):
             write.to_csv(file.replace(".json", ",raw.csv"), index=False)
             write_frontier(file, write, "throughput")
             write_frontier(file, write, "latency")
+            # Range-mode results: also the frontiers against the share of
+            # queries with recall >= 0.99 (`<mode>_share`).
+            if RANGE_SHARE_COLUMN in write.columns:
+                for mode in ("throughput", "latency"):
+                    write_frontier(
+                        file, write, mode, x_column=RANGE_SHARE_COLUMN
+                    )
         except Exception as e:
             print(f"Error processing search file {file}: {e}. Skipping...")
             traceback.print_exc()
@@ -438,7 +454,7 @@ def create_pointset(data, xn, yn):
     return lines
 
 
-def get_frontier(df, metric):
+def get_frontier(df, metric, x_column="recall"):
     """
     Get the frontier of the data for a given metric.
 
@@ -448,17 +464,25 @@ def get_frontier(df, metric):
         The DataFrame containing the data.
     metric : str
         The metric for which to compute the frontier.
+    x_column : str
+        The quality column on the x-axis (default: the recall).
 
     Returns
     -------
     pandas.DataFrame
         DataFrame containing the frontier points for the given metric.
     """
-    lines = create_pointset(df.values.tolist(), "k-nn", metric)
-    return pd.DataFrame(lines, columns=df.columns)
+    if x_column == "recall":
+        lines = create_pointset(df.values.tolist(), "k-nn", metric)
+        return pd.DataFrame(lines, columns=df.columns)
+    # Same frontier with another quality column in the x position.
+    view = df[["algo_name", "index_name", x_column, "throughput", "latency"]]
+    view = view.assign(_row=range(len(df)))
+    lines = create_pointset(view.values.tolist(), "k-nn", metric)
+    return df.iloc[[int(line[-1]) for line in lines]]
 
 
-def write_frontier(file, write_data, metric):
+def write_frontier(file, write_data, metric, x_column="recall"):
     """
     Write the frontier data to CSV for a given metric.
 
@@ -471,6 +495,10 @@ def write_frontier(file, write_data, metric):
     metric : str
         The metric for which the frontier is computed
         (e.g., "throughput", "latency").
+    x_column : str
+        The quality column of the frontier; other than "recall", the file
+        is named `<metric>_share` (range-mode share of queries).
     """
-    frontier_data = get_frontier(write_data, metric)
-    frontier_data.to_csv(file.replace(".json", f",{metric}.csv"), index=False)
+    frontier_data = get_frontier(write_data, metric, x_column)
+    suffix = metric if x_column == "recall" else f"{metric}_share"
+    frontier_data.to_csv(file.replace(".json", f",{suffix}.csv"), index=False)

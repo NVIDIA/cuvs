@@ -30,9 +30,11 @@ These pages are generated from the Python and Cython sources under `python/cuvs/
 - [HNSW](/api-reference/python-api-neighbors-hnsw)
 - [IVF Flat](/api-reference/python-api-neighbors-ivf-flat)
 - [IVF PQ](/api-reference/python-api-neighbors-ivf-pq)
+- [IVF Rabitq](/api-reference/python-api-neighbors-ivf-rabitq)
 - [IVF SQ](/api-reference/python-api-neighbors-ivf-sq)
 - [NN Descent](/api-reference/python-api-neighbors-nn-descent)
 - [Neighbors](/api-reference/python-api-neighbors)
+- [Range Calibration](/api-reference/python-api-neighbors-range-calibration)
 - [Tiered Index](/api-reference/python-api-neighbors-tiered-index)
 - [Vamana](/api-reference/python-api-neighbors-vamana)
 

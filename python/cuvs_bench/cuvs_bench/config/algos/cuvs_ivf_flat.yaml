@@ -1,4 +1,6 @@
 name: cuvs_ivf_flat
+constraints:
+  search: cuvs_bench.config.algos.constraints.cuvs_ivf_flat_search
 groups:
   base:
     build:
@@ -14,3 +16,70 @@ groups:
       niter: [20]
     search:
       nprobe: [1, 5]
+  # Range search (--range-radius). Every list is probed unless a probe margin
+  # is given: a list is probed when its gap to the radius is at most the
+  # margin (for inner product, the radius minus the query's similarity to the
+  # normalized list center).
+  range:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+    search:
+      probe_margin: [0.05, 0.1, 0.15, 0.2, 0.3]
+  range_all_lists:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+    search: {}
+  # Range search with probe margins calibrated at build time from the
+  # dataset's tuning queries (range.tune_query_file and tune_groundtruth_file),
+  # at the dataset's radii.
+  range_calibrated:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      cuda_graph: [false, true]
+  # Range search through the IVF-Flat top-k search (the top-k path, see
+  # cuvs_ivf_pq).
+  range_topk:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+    search:
+      nprobe: [64, 256, 1024]
+      topk: [1024, 16384, 262144]
+      refine: [false, true]
+  # Result cap (`max_k`) of the calibrated range search: without a cap (0) and capped at 1, 10 and
+  # 100 times the tuning queries' median answer size (`median_x<N>`, resolved at run time),
+  # keeping any `max_k` pairs or the `max_k` best (`select`).
+  range_cap:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+      calibrate: [true]
+      calib_coverage: [0.995]
+      calib_alpha: [0.008]
+    search:
+      calibrated: [true]
+      max_k: [0, median_x1, median_x10, median_x100]
+      select: [any, best]
+  # The top-k path at topk = the same caps: the stock baseline of `range_cap`.
+  range_topk_cap:
+    build:
+      nlist: [16384]
+      ratio: [10]
+      niter: [20]
+    search:
+      nprobe: [256, 1024]
+      topk: [median_x1, median_x10, median_x100]
+      refine: [true]

@@ -12,6 +12,7 @@
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT
 #include "cuvs_ivf_flat_wrapper.h"
 extern template class cuvs::bench::cuvs_ivf_flat<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_flat<half, int64_t>;
 extern template class cuvs::bench::cuvs_ivf_flat<uint8_t, int64_t>;
 extern template class cuvs::bench::cuvs_ivf_flat<int8_t, int64_t>;
 #endif
@@ -27,8 +28,17 @@ extern template class cuvs::bench::cuvs_ivf_pq<int8_t, int64_t>;
 #if defined(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ)
 #include "cuvs_ivf_rabitq_wrapper.h"
 #endif
+#ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+#include "cuvs_ivf_rabitq_bitplane_shards.h"
+#include "cuvs_ivf_rabitq_bitplane_wrapper.h"
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane<half, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane_shards<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq_bitplane_shards<half, int64_t>;
+#endif
 #ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ
 extern template class cuvs::bench::cuvs_ivf_rabitq<float, int64_t>;
+extern template class cuvs::bench::cuvs_ivf_rabitq<half, int64_t>;
 #endif
 #if defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA) || defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB) || \
   defined(CUVS_ANN_BENCH_USE_CUVS_CAGRA_DISKANN)
@@ -55,6 +65,36 @@ extern template class cuvs::bench::cuvs_ivf_sq<half>;
 
 #include "cuvs_cagra_wrapper.h"
 #include "cuvs_mg_cagra_wrapper.h"
+#endif
+
+#include <algorithm>
+#include <initializer_list>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#if defined(CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT) || defined(CUVS_ANN_BENCH_USE_CUVS_MG) || \
+  defined(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE)
+/** Range-search calibration of an IVF index at build time (`calibrate` and `calib_*` keys). */
+inline auto parse_range_calibration_params(const nlohmann::json& conf)
+  -> std::optional<cuvs::neighbors::range_calibration_params>
+{
+  if (!conf.value("calibrate", false)) { return std::nullopt; }
+  cuvs::neighbors::range_calibration_params p;
+  if (conf.contains("calib_coverage")) { p.coverage = conf.at("calib_coverage"); }
+  if (conf.contains("calib_alpha")) { p.alpha = conf.at("calib_alpha"); }
+  return p;
+}
+
+/** The pairs a capped range-search row holds (`select: any | best`). */
+inline auto parse_range_select(const std::string& s) -> cuvs::neighbors::range_select
+{
+  if (s == "any") { return cuvs::neighbors::range_select::any; }
+  if (s == "best") { return cuvs::neighbors::range_select::best; }
+  throw std::runtime_error("invalid select: '" + s + "' (any or best)");
+}
 #endif
 
 template <typename ParamT>
@@ -93,7 +133,15 @@ template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_ivf_flat<T, IdxT>::search_param& param)
 {
-  param.ivf_flat_params.n_probes = conf.at("nprobe");
+  // Range search probes by margin, not by count: `nprobe` is only needed by top-k search.
+  if (conf.contains("nprobe")) { param.ivf_flat_params.n_probes = conf.at("nprobe"); }
+  if (conf.contains("probe_margin")) { param.probe_margin = conf.at("probe_margin").get<float>(); }
+  if (conf.contains("calibrated")) { param.calibrated = conf.at("calibrated"); }
+  param.cuda_graph = conf.value("cuda_graph", false);
+  param.max_k      = conf.value("max_k", int64_t{0});
+  if (conf.contains("select")) {
+    param.select = parse_range_select(conf.at("select").get<std::string>());
+  }
 }
 #endif
 
@@ -548,5 +596,239 @@ void parse_search_param(const nlohmann::json& conf,
 
   // enable dynamic batching
   parse_dynamic_batching_params(conf, param);
+}
+#endif
+
+#ifdef CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ_BITPLANE
+/**
+ * Warn (once per key) about the keys of a bit-plane build or search configuration that no parser
+ * reads: a misspelt key would otherwise have no effect. `k`, `n_queries` and `override_suffix` are
+ * the benchmark's own keys.
+ */
+inline void warn_unknown_bitplane_keys(const nlohmann::json& conf,
+                                       std::initializer_list<std::string_view> known,
+                                       const char* what)
+{
+  static std::mutex mutex;
+  static std::set<std::string> warned;
+  for (const auto& item : conf.items()) {
+    const auto& key = item.key();
+    if (key == "k" || key == "n_queries" || key == "override_suffix") { continue; }
+    if (std::find(known.begin(), known.end(), key) != known.end()) { continue; }
+    std::lock_guard<std::mutex> guard(mutex);
+    if (warned.insert(std::string(what) + "/" + key).second) {
+      cuvs::bench::log_warn(
+        "cuvs_ivf_rabitq_bitplane: unknown %s key '%s' is ignored", what, key.c_str());
+    }
+  }
+}
+
+/** A bit-plane `io_mode` value; `key` names the key in the error. */
+inline auto parse_bitplane_io_mode(const std::string& m, const char* key)
+  -> cuvs::neighbors::ivf_rabitq::io_mode
+{
+  if (m == "pinned") { return cuvs::neighbors::ivf_rabitq::io_mode::pinned; }
+  if (m == "buffered") { return cuvs::neighbors::ivf_rabitq::io_mode::buffered; }
+  if (m == "direct") { return cuvs::neighbors::ivf_rabitq::io_mode::direct; }
+  throw std::runtime_error(std::string("invalid ") + key + ": '" + m +
+                           "' (pinned, buffered or direct)");
+}
+
+template <typename T, typename IdxT>
+void parse_build_param(const nlohmann::json& conf,
+                       typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::build_param& param)
+{
+  warn_unknown_bitplane_keys(
+    conf,
+    {"nlist",          "bits_per_dim",      "niter",         "max_train_points_per_cluster",
+     "rotation",       "fast_quantize",     "seed",          "level_bits",
+     "level0_factors", "refine_records",    "device_levels", "kmeans_type",
+     "id_map",         "encode_batch_size", "calibrate",     "calib_coverage",
+     "calib_alpha",    "row_file_path",     "reorder",       "level_file_path",
+     "shards"},
+    "build");
+  if (conf.contains("nlist")) { param.n_lists = conf.at("nlist"); }
+  if (conf.contains("bits_per_dim")) { param.bits_per_dim = conf.at("bits_per_dim"); }
+  if (conf.contains("niter")) { param.kmeans_n_iters = conf.at("niter"); }
+  if (conf.contains("max_train_points_per_cluster")) {
+    param.max_train_points_per_cluster = conf.at("max_train_points_per_cluster");
+  }
+  if (conf.contains("rotation")) {
+    const std::string r = conf.at("rotation");
+    if (r == "haar") {
+      param.rotation = cuvs::neighbors::ivf_rabitq::rotation_kind::haar;
+    } else if (r == "fht_kac") {
+      param.rotation = cuvs::neighbors::ivf_rabitq::rotation_kind::fht_kac;
+    } else {
+      throw std::runtime_error("invalid rotation: '" + r + "'");
+    }
+  }
+  if (conf.contains("fast_quantize")) { param.fast_quantize = conf.at("fast_quantize"); }
+  if (conf.contains("seed")) { param.seed = conf.at("seed"); }
+  if (conf.contains("level_bits")) {
+    // "1,3,2" or [1, 3, 2]: the bits of each code level, most significant first
+    param.level_bits.clear();
+    const auto& lb = conf.at("level_bits");
+    if (lb.is_array()) {
+      for (const auto& v : lb) {
+        param.level_bits.push_back(v.get<uint32_t>());
+      }
+    } else {
+      std::stringstream ss(lb.get<std::string>());
+      for (std::string item; std::getline(ss, item, ',');) {
+        param.level_bits.push_back(static_cast<uint32_t>(std::stoul(item)));
+      }
+    }
+  }
+  if (conf.contains("level0_factors")) {
+    const std::string f = conf.at("level0_factors");
+    if (f == "float32") {
+      param.level0_factors = cuvs::neighbors::ivf_rabitq::factor_dtype::float32;
+    } else if (f == "float16") {
+      param.level0_factors = cuvs::neighbors::ivf_rabitq::factor_dtype::float16;
+    } else {
+      throw std::runtime_error("invalid level0_factors: '" + f + "'");
+    }
+  }
+  if (conf.contains("refine_records")) {
+    const std::string r = conf.at("refine_records");
+    if (r == "aligned") {
+      param.refine_records = cuvs::neighbors::ivf_rabitq::record_layout::aligned;
+    } else if (r == "packed") {
+      param.refine_records = cuvs::neighbors::ivf_rabitq::record_layout::packed;
+    } else {
+      throw std::runtime_error("invalid refine_records: '" + r + "' (aligned or packed)");
+    }
+  }
+  if (conf.contains("device_levels")) { param.device_levels = conf.at("device_levels"); }
+  if (conf.contains("kmeans_type")) {
+    const std::string k = conf.at("kmeans_type");
+    if (k == "balanced") {
+      param.kmeans_type = cuvs::cluster::kmeans::kmeans_type::KMeansBalanced;
+    } else if (k == "lloyd") {
+      param.kmeans_type = cuvs::cluster::kmeans::kmeans_type::KMeans;
+    } else {
+      throw std::runtime_error("invalid kmeans_type: '" + k + "' (balanced or lloyd)");
+    }
+  }
+  if (conf.contains("id_map")) {
+    const std::string m = conf.at("id_map");
+    if (m == "device") {
+      param.id_map = cuvs::neighbors::ivf_rabitq::memory_placement::device;
+    } else if (m == "host") {
+      param.id_map = cuvs::neighbors::ivf_rabitq::memory_placement::host;
+    } else {
+      throw std::runtime_error("invalid id_map: '" + m + "'");
+    }
+  }
+  if (conf.contains("encode_batch_size")) { param.batch_size = conf.at("encode_batch_size"); }
+  if (conf.contains("row_file_path")) {
+    param.row_file_path = conf.at("row_file_path").get<std::string>();
+  }
+  if (conf.contains("reorder")) { param.reorder = conf.at("reorder"); }
+  if (param.reorder && param.row_file_path.empty()) {
+    throw std::runtime_error("reorder writes the file row_file_path names: give row_file_path");
+  }
+  if (conf.contains("level_file_path")) {
+    param.level_file_path = conf.at("level_file_path").get<std::string>();
+    if (param.device_levels == 0) {
+      throw std::runtime_error(
+        "level_file_path holds the refine levels past device_levels: give device_levels (0 keeps "
+        "every level in GPU memory)");
+    }
+  }
+}
+
+template <typename T, typename IdxT>
+void parse_search_param(
+  const nlohmann::json& conf,
+  typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::search_param& param)
+{
+  warn_unknown_bitplane_keys(
+    conf,
+    {"failure_probability", "exact",         "band_capacity",  "max_batch",
+     "scan_group_size",     "rows",          "io_mode",        "io_threads",
+     "row_order",           "host_levels",   "levels_io_mode", "kernel",
+     "probe_margin",        "calibrated",    "cuda_graph",     "max_k",
+     "exact_totals",        "exact_regroup", "select",         "max_k_median_multiple",
+     "tune_median_answer",  "timed_queries", "cache"},
+    "search");
+  auto& p = param.params;
+  if (conf.contains("failure_probability")) {
+    p.failure_probability = conf.at("failure_probability");
+  }
+  if (conf.contains("exact")) { p.exact = conf.at("exact"); }
+  if (conf.contains("band_capacity")) { p.band_capacity = conf.at("band_capacity"); }
+  if (conf.contains("max_batch")) { p.max_batch = conf.at("max_batch"); }
+  if (conf.contains("scan_group_size")) { p.scan_group_size = conf.at("scan_group_size"); }
+  if (conf.contains("max_k")) {
+    p.max_k = conf.at("max_k");
+    if (p.max_k < 0) { throw std::runtime_error("max_k must not be negative (0: no cap)"); }
+  }
+  if (conf.contains("exact_totals")) { p.exact_totals = conf.at("exact_totals"); }
+  if (conf.contains("exact_regroup")) { p.exact_regroup = conf.at("exact_regroup"); }
+  if (conf.contains("select")) {
+    p.select = parse_range_select(conf.at("select").get<std::string>());
+  }
+  if (conf.contains("rows")) {
+    using rs            = typename cuvs::bench::cuvs_ivf_rabitq_bitplane<T, IdxT>::rows_source;
+    const std::string r = conf.at("rows");
+    if (r == "device") {
+      param.rows = rs::device;
+    } else if (r == "host") {
+      param.rows = rs::host;
+    } else if (r == "file") {
+      param.rows = rs::file;
+    } else if (r == "mapped") {
+      param.rows = rs::mapped;
+    } else {
+      throw std::runtime_error("invalid rows: '" + r + "'");
+    }
+  }
+  if (conf.contains("io_mode")) {
+    param.io_mode = parse_bitplane_io_mode(conf.at("io_mode").get<std::string>(), "io_mode");
+  }
+  if (conf.contains("io_threads")) { param.io_threads = conf.at("io_threads"); }
+  if (conf.contains("host_levels")) {
+    const int64_t h = conf.at("host_levels").get<int64_t>();
+    if (h < 0) {
+      throw std::runtime_error("host_levels must not be negative (0: every refine level on file)");
+    }
+    param.host_levels = static_cast<uint32_t>(h);
+  }
+  if (conf.contains("levels_io_mode")) {
+    param.levels_io_mode =
+      parse_bitplane_io_mode(conf.at("levels_io_mode").get<std::string>(), "levels_io_mode");
+    if (param.levels_io_mode == cuvs::neighbors::ivf_rabitq::io_mode::pinned) {
+      throw std::runtime_error(
+        "levels_io_mode is buffered or direct: host_levels gives the refine levels kept in pinned "
+        "host memory");
+    }
+  }
+  if (conf.contains("row_order")) {
+    const std::string o = conf.at("row_order");
+    if (o == "dataset") {
+      param.row_order = cuvs::neighbors::ivf_rabitq::row_order::dataset;
+    } else if (o == "index") {
+      param.row_order = cuvs::neighbors::ivf_rabitq::row_order::index;
+    } else {
+      throw std::runtime_error("invalid row_order: '" + o + "' (dataset or index)");
+    }
+  }
+  if (conf.contains("kernel")) {
+    const std::string k = conf.at("kernel");
+    if (k == "auto") {
+      p.kernel = cuvs::neighbors::ivf_rabitq::scan_kernel::automatic;
+    } else if (k == "dp4a") {
+      p.kernel = cuvs::neighbors::ivf_rabitq::scan_kernel::dp4a;
+    } else if (k == "mma") {
+      p.kernel = cuvs::neighbors::ivf_rabitq::scan_kernel::mma;
+    } else {
+      throw std::runtime_error("invalid kernel: '" + k + "'");
+    }
+  }
+  if (conf.contains("probe_margin")) { param.probe_margin = conf.at("probe_margin").get<float>(); }
+  if (conf.contains("calibrated")) { param.calibrated = conf.at("calibrated"); }
+  param.cuda_graph = conf.value("cuda_graph", false);
 }
 #endif

@@ -92,7 +92,9 @@ add_library(
   $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/mg_kmeans.cpp>
   src/neighbors/brute_force.cpp
   src/neighbors/ivf_flat.cpp
+  src/neighbors/range_search.cpp
   src/neighbors/ivf_pq.cpp
+  src/neighbors/ivf_rabitq_bitplane.cpp
   src/neighbors/ivf_sq.cpp
   src/neighbors/cagra.cpp
   $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>

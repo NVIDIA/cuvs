@@ -3,3 +3,15 @@ groups:
   base:
     build:
     search:
+  # Range search (--range-radius) through the top-k path: exact top-k, cut at
+  # the radius. Only `topk` limits the answer.
+  range_topk:
+    build:
+    search:
+      topk: [1024, 16384, 262144]
+  # The top-k path at topk = 1, 10 and 100 times the tuning queries' median answer size
+  # (`median_x<N>`, resolved at run time): a baseline of the range searches' result cap.
+  range_topk_cap:
+    build:
+    search:
+      topk: [median_x1, median_x10, median_x100]

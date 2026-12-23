@@ -1308,6 +1308,415 @@ Usage example:
 
 `void`
 
+## IVF-Flat index range search
+
+<a id="neighbors-ivf-flat-range-search-params"></a>
+### neighbors::ivf_flat::range_search_params
+
+Parameters of an IVF-Flat range search.
+
+```cpp
+struct range_search_params : cuvs::neighbors::search_params {
+  int64_t capacity_hint;
+  raft::device_vector_view<const float, int64_t> probe_list_spreads;
+  int64_t max_k;
+  cuvs::neighbors::range_select select;
+  raft::device_vector_view<int64_t, int64_t> total_neighbors;
+  raft::device_vector_view<cuvs::neighbors::range_status, int64_t> query_status;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `capacity_hint` | `int64_t` | Owning overloads only: pairs reserved for the first pass (0: 65536 per query, at least 2^16, at most what one call can stage with its output slots: the free workspace, less 25 bytes per query and 3088, over 52 bytes per pair, 76 with `range_select::best`). It does not change the result: queries whose rows do not fit are searched again with exactly the space they need. The owning form's workspace: see the owning `range_search`. |
+| `probe_list_spreads` | `raft::device_vector_view<const float, int64_t>` | The per-list spreads of a cap-rule calibration (`range_calibration::list_spreads`, one per list of the index), on the device: the probe margins are then cap-rule margins (see "Probe margins" in `cuvs/neighbors/range_search.hpp`). Empty (the default): gap-rule margins. A calibration whose `rule` is `range_probe_rule::cap` must be searched with its spreads. |
+| `max_k` | `int64_t` | At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of `max_k` of them (see `select`) and the status `range_status::truncated`. IVF-Flat still scans every probed row (the cap saves staging and output, not distance computations), so its counts stay exact. |
+| `select` | [`cuvs::neighbors::range_select`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-select) | Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the<br />default), or the `max_k` best, sorted from the best (every row is then sorted that way, also without a cap). With `best`, a call stages all of its pairs, so that it can rank them. |
+| `total_neighbors` | `raft::device_vector_view<int64_t, int64_t>` | Optional output (empty, the default: none): the number of in-range pairs of every query [n_queries], on the device, exact (also for truncated rows). The view must outlive the call; both the caller-owned and the owning forms fill it. |
+| `query_status` | [`raft::device_vector_view<cuvs::neighbors::range_status, int64_t>`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-status) | Optional output of the owning form (empty, the default: none): the status of every query [n_queries], on the device: `complete`, or `truncated` under a cap (see "Owning output" in `cuvs/neighbors/range_search.hpp`). The view must outlive the call. The caller-owned form takes its statuses as an argument, and rejects this field. |
+
+## IVF-Flat range search calibration
+
+<a id="neighbors-ivf-flat-calibrate-range"></a>
+### neighbors::ivf_flat::calibrate_range
+
+Calibrates the probe margins of an index from tuning queries and their ground truth.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<float, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+The ground truth is a CSR matrix of the true neighbors of every tuning query (dataset indices and distances), at a radius at least as loose as the loosest calibration radius; neighbors that are not in the index are ignored. Indexes with adaptive centers are rejected: their centroids move on `extend`, which would invalidate the margins.
+
+Memory: the device workspace (`raft::resource::get_workspace_resource`) the calibration takes does not grow with the number of ground-truth pairs. It walks the tuning queries in chunks whose pairs fit half of the workspace still free, at up to 40 B per pair (the pair's list, found by sorting the chunk's indices against the index's lists, its distance and gaps), besides buffers of the queries (centroid scores of up to 1024 queries at a time, the fp32 queries); a query with more pairs than a chunk holds is processed alone in several chunks. The ground truth itself may stay in device-accessible host memory (pinned or managed, e.g. when it does not fit on the device next to the index): the views below may point to it, and every chunk is read from it in place. The result does not depend on the workspace size. Host memory: 8 B per tuning query, and 4 B per tuning query, calibration point and probe rule (the per-query margins); none per pair.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft resources |
+| `params` | in | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) | calibration parameters |
+| `index` | in | [`const index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | the index |
+| `queries` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | tuning queries [n_queries, index.dim()] |
+| `gt_offsets` | in | `raft::device_vector_view<const int64_t, int64_t>` | ground-truth CSR row offsets [n_queries + 1], on the device or in device-accessible host memory |
+| `gt_indices` | in | `raft::device_vector_view<const int64_t, int64_t>` | ground-truth dataset indices, on the device or in device-accessible host memory |
+| `gt_distances` | in | `raft::device_vector_view<const float, int64_t>` | ground-truth distances (same size as gt_indices), on the device or in device-accessible host memory |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries and their ground truth: half-precision data and queries.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<half, int64_t>& index,
+raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const half, int64_t, raft::row_major>` |  |
+| `gt_offsets` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_indices` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_distances` |  | `raft::device_vector_view<const float, int64_t>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries and their ground truth: half-precision data, fp32 queries.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<half, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const float, int64_t, raft::row_major>` |  |
+| `gt_offsets` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_indices` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_distances` |  | `raft::device_vector_view<const float, int64_t>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries and their ground truth: int8 data.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<int8_t, int64_t>& index,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<int8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` |  |
+| `gt_offsets` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_indices` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_distances` |  | `raft::device_vector_view<const float, int64_t>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries and their ground truth: uint8 data.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<uint8_t, int64_t>& index,
+raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+raft::device_vector_view<const int64_t, int64_t> gt_indices,
+raft::device_vector_view<const float, int64_t> gt_distances)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<uint8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const uint8_t, int64_t, raft::row_major>` |  |
+| `gt_offsets` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_indices` |  | `raft::device_vector_view<const int64_t, int64_t>` |  |
+| `gt_distances` |  | `raft::device_vector_view<const float, int64_t>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins of an index from tuning queries alone.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<float, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries)
+-> cuvs::neighbors::range_calibration;
+```
+
+The ground truth is an exact range search of every list at the loosest calibration radius, held on the device (12 B per pair) during the calibration; with more pairs than fit next to the index, pass a ground truth in host memory to the overload above instead.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft resources |
+| `params` | in | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) | calibration parameters |
+| `index` | in | [`const index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | the index |
+| `queries` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | tuning queries [n_queries, index.dim()] |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries alone: half-precision data and queries.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<half, int64_t>& index,
+raft::device_matrix_view<const half, int64_t, raft::row_major> queries)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const half, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries alone: half-precision data, fp32 queries.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<half, int64_t>& index,
+raft::device_matrix_view<const float, int64_t, raft::row_major> queries)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const float, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries alone: int8 data.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<int8_t, int64_t>& index,
+raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<int8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const int8_t, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+**Additional overload:** `neighbors::ivf_flat::calibrate_range`
+
+Calibrates the probe margins from tuning queries alone: uint8 data.
+
+```cpp
+auto calibrate_range(raft::resources const& handle,
+const cuvs::neighbors::range_calibration_params& params,
+const index<uint8_t, int64_t>& index,
+raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries)
+-> cuvs::neighbors::range_calibration;
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::range_calibration_params&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration-params) |  |
+| `index` |  | [`const index<uint8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+| `queries` |  | `raft::device_matrix_view<const uint8_t, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+[`cuvs::neighbors::range_calibration`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration)
+
+<a id="neighbors-ivf-flat-is-calibration-of"></a>
+### neighbors::ivf_flat::is_calibration_of
+
+Whether a calibration was computed for this index (same metric, number of lists, dimension and centroids), or applies to any index (a uniform margin).
+
+```cpp
+bool is_calibration_of(raft::resources const& handle,
+const cuvs::neighbors::range_calibration& calibration,
+const index<float, int64_t>& index);
+```
+
+Compares a checksum of the centroids, computed on the device: it synchronizes with the host.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` | in | `raft::resources const&` | raft resources |
+| `calibration` | in | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) | a calibration |
+| `index` | in | [`const index<float, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) | the index |
+
+**Returns**
+
+`bool`
+
+**Additional overload:** `neighbors::ivf_flat::is_calibration_of`
+
+Whether a calibration was computed for this index (see the float overload).
+
+```cpp
+bool is_calibration_of(raft::resources const& handle,
+const cuvs::neighbors::range_calibration& calibration,
+const index<half, int64_t>& index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `calibration` |  | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) |  |
+| `index` |  | [`const index<half, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+
+**Returns**
+
+`bool`
+
+**Additional overload:** `neighbors::ivf_flat::is_calibration_of`
+
+Whether a calibration was computed for this index (see the float overload).
+
+```cpp
+bool is_calibration_of(raft::resources const& handle,
+const cuvs::neighbors::range_calibration& calibration,
+const index<int8_t, int64_t>& index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `calibration` |  | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) |  |
+| `index` |  | [`const index<int8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+
+**Returns**
+
+`bool`
+
+**Additional overload:** `neighbors::ivf_flat::is_calibration_of`
+
+Whether a calibration was computed for this index (see the float overload).
+
+```cpp
+bool is_calibration_of(raft::resources const& handle,
+const cuvs::neighbors::range_calibration& calibration,
+const index<uint8_t, int64_t>& index);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `handle` |  | `raft::resources const&` |  |
+| `calibration` |  | [`const cuvs::neighbors::range_calibration&`](/api-reference/cpp-api-neighbors-range-search#neighbors-range-calibration) |  |
+| `index` |  | [`const index<uint8_t, int64_t>&`](/api-reference/cpp-api-neighbors-ivf-flat#neighbors-ivf-flat-index) |  |
+
+**Returns**
+
+`bool`
+
 ## IVF-Flat index serialize
 
 <a id="neighbors-ivf-flat-serialize"></a>

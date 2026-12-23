@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cuvs/core/export.hpp>
 #include <cuvs/neighbors/common.hpp>
+#include <cuvs/neighbors/range_search.hpp>
+#include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/util/integer_utils.hpp>
@@ -1581,6 +1583,629 @@ void search(raft::resources const& handle,
             raft::device_matrix_view<float, int64_t, raft::row_major> distances,
             const cuvs::neighbors::filtering::base_filter& sample_filter =
               cuvs::neighbors::filtering::none_sample_filter{});
+
+/**
+ * @}
+ */
+
+/**
+ * @defgroup ivf_flat_cpp_range_search IVF-Flat index range search
+ * @{
+ *
+ * Range search returns, for every query, every indexed vector within the query's radius (see
+ * `cuvs/neighbors/range_search.hpp` for the contract shared by every index). IVF-Flat scans the
+ * lists whose gap to the query's radius is within the query's probe margin, or every list without
+ * margins, and returns every scanned vector within the radius, as decided by the arithmetic
+ * below.
+ *
+ * Arithmetic: float data uses fp32 arithmetic, so pairs within fp32 rounding of the radius may go
+ * either way; half data is accumulated in fp32, with fp32 (or half) queries, which deliberately
+ * differs from `search` (it accumulates half data in half precision); int8 and uint8 data (with
+ * int8 / uint8 queries) are decided exactly on the integer accumulator (L2SqrtExpanded compares
+ * squared values; CosineExpanded is evaluated in fp64), and only the returned distances are
+ * rounded to fp32.
+ *
+ * The half, int8 and uint8 overloads take the same parameters as the float overloads, with
+ * queries of the index's data type (or fp32 queries for half data).
+ *
+ * Supported metrics: L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded.
+ *
+ * The caller-owned overloads do not synchronize with the host. They can be captured in a CUDA
+ * graph after a first (warm-up) call, if the workspace resource is stream-ordered (for example
+ * `rmm::mr::cuda_async_memory_resource`) and the radii and margins are on the device. The
+ * allocations made during the capture become graph memory nodes, which take their memory from
+ * CUDA's graph memory pool, not from the workspace resource's pool: memory that pool keeps from the
+ * warm-up call is not available to the graph (`cuda_async_memory_resource` keeps freed memory by
+ * default). Before the capture, synchronize the warm-up call, then trim the pool
+ * (`cudaMemPoolTrimTo`). A release threshold of 0 also works, but then the pool maps freed memory
+ * again on every later call, which slows them down. `cudaDeviceGraphMemTrim` returns the memory of
+ * destroyed graphs.
+ */
+
+/** Parameters of an IVF-Flat range search. */
+struct range_search_params : cuvs::neighbors::search_params {
+  /**
+   * Owning overloads only: pairs reserved for the first pass (0: 65536 per query, at least 2^16,
+   * at most what one call can stage with its output slots: the free workspace, less 25 bytes per
+   * query and 3088, over 52 bytes per pair, 76 with `range_select::best`). It does not change the
+   * result: queries whose rows do not fit are searched again with exactly the space they need. The
+   * owning form's workspace: see the owning `range_search`.
+   */
+  int64_t capacity_hint = 0;
+  /**
+   * The per-list spreads of a cap-rule calibration (`range_calibration::list_spreads`, one per
+   * list of the index), on the device: the probe margins are then cap-rule margins (see "Probe
+   * margins" in `cuvs/neighbors/range_search.hpp`). Empty (the default): gap-rule margins. A
+   * calibration whose `rule` is `range_probe_rule::cap` must be searched with its spreads.
+   */
+  raft::device_vector_view<const float, int64_t> probe_list_spreads{};
+  /**
+   * At most `max_k` pairs per query (0, the default: no cap). See "Result cap" in
+   * `cuvs/neighbors/range_search.hpp`: a query with more pairs gets a row of `max_k` of them (see
+   * `select`) and the status `range_status::truncated`. IVF-Flat still scans every probed row (the
+   * cap saves staging and output, not distance computations), so its counts stay exact.
+   */
+  int64_t max_k = 0;
+  /**
+   * Which pairs a capped row holds (see `cuvs::neighbors::range_select`): any `max_k` (the
+   * default), or the `max_k` best, sorted from the best (every row is then sorted that way, also
+   * without a cap). With `best`, a call stages all of its pairs, so that it can rank them.
+   */
+  cuvs::neighbors::range_select select = cuvs::neighbors::range_select::any;
+  /**
+   * Optional output (empty, the default: none): the number of in-range pairs of every query
+   * [n_queries], on the device, exact (also for truncated rows). The view must outlive the call;
+   * both the caller-owned and the owning forms fill it.
+   */
+  raft::device_vector_view<int64_t, int64_t> total_neighbors{};
+  /**
+   * Optional output of the owning form (empty, the default: none): the status of every query
+   * [n_queries], on the device: `complete`, or `truncated` under a cap (see "Owning output" in
+   * `cuvs/neighbors/range_search.hpp`). The view must outlive the call. The caller-owned form
+   * takes its statuses as an argument, and rejects this field.
+   */
+  raft::device_vector_view<cuvs::neighbors::range_status, int64_t> query_status{};
+};
+
+static_assert(std::is_aggregate_v<range_search_params>);
+
+/**
+ * @brief Range search into buffers the caller owns.
+ *
+ * For every query `q`, every indexed vector `x` within `radii[q]` (`distance(q, x) >= radius` for
+ * InnerProduct, `<= radius` otherwise; L2Expanded radii are squared distances) in the probed lists
+ * is appended to row `q` of a CSR matrix, sorted by increasing dataset index, with its distance.
+ *
+ * - `n_neighbors` is the first slot to write on entry and is increased by the number of pairs
+ *   found; `row_offsets` are absolute slots (`row_offsets[0]` is the entry value of
+ *   `n_neighbors`), so several searches can append to one CSR matrix.
+ * - The capacity is `indices.extent(0)`. A row is written only if it fits entirely; its offsets are
+ *   always exact, so a call with `n_neighbors == capacity` only counts. `query_status` tells which
+ *   rows were written; when the capacity is exceeded, which of the rows that would fit are written
+ *   may vary between runs.
+ * - List `L` is probed for query `q` if `gap(q, L) <= probe_margins[q]` (see "Probe margins" in
+ *   `cuvs/neighbors/range_search.hpp` for the gap; with `params.probe_list_spreads`, the gap of
+ *   the cap rule); without margins every list is probed.
+ *
+ * @code{.cpp}
+ *   using namespace cuvs::neighbors;
+ *   auto index = ivf_flat::build(res, ivf_flat::index_params{}, dataset);
+ *   ivf_flat::range_search_params params;
+ *   auto row_offsets = raft::make_device_vector<int64_t, int64_t>(res, n_queries + 1);
+ *   auto indices     = raft::make_device_vector<int64_t, int64_t>(res, capacity);
+ *   auto distances   = raft::make_device_vector<float, int64_t>(res, capacity);
+ *   auto n_neighbors = raft::make_device_scalar<int64_t>(res, 0);
+ *   ivf_flat::range_search(res, params, index, queries, 0.8f, std::nullopt, row_offsets.view(),
+ *                          indices.view(), distances.view(), n_neighbors.view());
+ * @endcode
+ *
+ * @param[in] handle raft resources
+ * @param[in] params range search parameters
+ * @param[in] index the index
+ * @param[in] queries a device matrix view [n_queries, index.dim()]
+ * @param[in] radii one radius per query [n_queries], or one radius for every query [1]
+ * @param[in] probe_margins optional probe margins, one per query [n_queries] or one for every
+ *            query [1] (e.g. from `compute_probe_margins`); nullopt: every list is probed
+ * @param[out] row_offsets absolute CSR row offsets [n_queries + 1]
+ * @param[out] indices dataset indices of the pairs [capacity]
+ * @param[out] distances optional distances of the pairs [capacity]
+ * @param[inout] n_neighbors the first slot on entry, the first free slot on exit
+ * @param[out] query_status optional `range_status` of every query [n_queries]
+ * @param[in] sample_filter an optional device filter (`none_sample_filter` or
+ *            `bitset_filter<uint32_t, int64_t>`); filtered vectors are never returned
+ */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<float, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<float, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into buffers the caller owns: half-precision data and queries (see the float
+ * overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into buffers the caller owns: half-precision data, fp32 queries (see the
+ * float overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into buffers the caller owns: int8 data (see the float overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<int8_t, int64_t>& index,
+                  raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<int8_t, int64_t>& index,
+                  raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into buffers the caller owns: uint8 data (see the float overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<uint8_t, int64_t>& index,
+                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<uint8_t, int64_t>& index,
+                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_vector_view<int64_t, int64_t> row_offsets,
+                  raft::device_vector_view<int64_t, int64_t> indices,
+                  std::optional<raft::device_vector_view<float, int64_t>> distances,
+                  raft::device_scalar_view<int64_t> n_neighbors,
+                  std::optional<raft::device_vector_view<cuvs::neighbors::range_status, int64_t>>
+                    query_status = std::nullopt,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/**
+ * @brief Range search into an owning CSR matrix.
+ *
+ * As the caller-owned overload, but the output is sized by the call: `result` must have one row
+ * per query (e.g. `raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries,
+ * index.size())`) and is resized to the answer. Its
+ * values are the distances and its column indices the dataset indices. The call searches every
+ * query once, then searches again only the queries whose rows did not fit, with exactly the space
+ * they need. The result is deterministic. It synchronizes with the host.
+ *
+ * Memory (see "Owning output" in `cuvs/neighbors/range_search.hpp`): the result comes from the
+ * current device resource, the rest from the workspace. Besides the workspace of the search it
+ * runs, the call holds that search's outputs: 12 bytes per slot (`capacity_hint` in the first
+ * search, the exact row lengths of the queries a later one searches again) and 25 bytes per query
+ * (33 under a cap with `range_select::best`; a later search 8 more per query, with the query,
+ * radius and margin it gathers). IVF-Flat counts are exact, so completed rows go straight into the
+ * result; each copy of rows takes 24 bytes per row while it runs. One search stages at most the
+ * free workspace, less its per-query and fixed bytes, over 52 bytes per pair (76 with `best`): a
+ * single query with more pairs is an error.
+ *
+ * @param[in] handle raft resources
+ * @param[in] params range search parameters
+ * @param[in] index the index
+ * @param[in] queries a device matrix view [n_queries, index.dim()]
+ * @param[in] radii one radius per query [n_queries], or one radius for every query [1]
+ * @param[in] probe_margins optional probe margins [n_queries] or [1]; nullopt: every list
+ * @param[out] result CSR matrix [n_queries, index.size()]
+ * @param[in] sample_filter an optional device filter
+ */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<float, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<float, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into an owning CSR matrix: half-precision data and queries (see the float
+ * overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into an owning CSR matrix: half-precision data, fp32 queries (see the float
+ * overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<half, int64_t>& index,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into an owning CSR matrix: int8 data (see the float overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<int8_t, int64_t>& index,
+                  raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<int8_t, int64_t>& index,
+                  raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief Range search into an owning CSR matrix: uint8 data (see the float overload). */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<uint8_t, int64_t>& index,
+                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+                  raft::device_vector_view<const float, int64_t> radii,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/** @brief As the overload above, with one radius for every query. */
+void range_search(raft::resources const& handle,
+                  const range_search_params& params,
+                  const index<uint8_t, int64_t>& index,
+                  raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+                  float radius,
+                  std::optional<raft::device_vector_view<const float, int64_t>> probe_margins,
+                  raft::device_csr_matrix<float, int64_t, int64_t, int64_t>& result,
+                  const cuvs::neighbors::filtering::base_filter& sample_filter =
+                    cuvs::neighbors::filtering::none_sample_filter{});
+
+/**
+ * @}
+ */
+
+/**
+ * @defgroup ivf_flat_cpp_range_calibration IVF-Flat range search calibration
+ * @{
+ *
+ * Probe margins for `range_search`, calibrated from tuning queries (see the calibration section of
+ * `cuvs/neighbors/range_search.hpp` for the rule and what it guarantees).
+ *
+ * @code{.cpp}
+ *   range_calibration_params cp;
+ *   cp.radii = {0.70f, 0.65f, 0.60f};  // inner product: radii the index will be searched with
+ *   auto cal = ivf_flat::calibrate_range(res, cp, index, tuning_queries);
+ *   auto margins = raft::make_device_vector<float, int64_t>(res, n_queries);
+ *   compute_probe_margins(res, cal, radii.view(), margins.view());
+ *   ivf_flat::range_search_params params;
+ *   auto spreads = raft::make_device_vector<float, int64_t>(res, cal.list_spreads.size());
+ *   if (cal.rule == range_probe_rule::cap) {  // the margins are multiples of the list spreads
+ *     raft::copy(spreads.data_handle(), cal.list_spreads.data(), cal.list_spreads.size(), stream);
+ *     params.probe_list_spreads = raft::make_const_mdspan(spreads.view());
+ *   }
+ *   ivf_flat::range_search(res, params, index, queries, radii.view(), margins.view(), ...);
+ * @endcode
+ *
+ * The calibration computes the margins of both probe rules (the gap rule, and the cap rule with the
+ * `list_spread_quantile` of every list's row spreads: the angles of its rows to the centroid for
+ * InnerProduct / CosineExpanded, their distances to it for the L2 metrics, from up to 1024 rows
+ * per list) and keeps the rule whose margins probe fewer rows for the tuning queries.
+ */
+
+/**
+ * @brief Calibrates the probe margins of an index from tuning queries and their ground truth.
+ *
+ * The ground truth is a CSR matrix of the true neighbors of every tuning query (dataset indices and
+ * distances), at a radius at least as loose as the loosest calibration radius; neighbors that are
+ * not in the index are ignored. Indexes with adaptive centers are rejected: their centroids move on
+ * `extend`, which would invalidate the margins.
+ *
+ * Memory: the device workspace (`raft::resource::get_workspace_resource`) the calibration takes
+ * does not grow with the number of ground-truth pairs. It walks the tuning queries in chunks whose
+ * pairs fit half of the workspace still free, at up to 40 B per pair (the pair's list, found by
+ * sorting the chunk's indices against the index's lists, its distance and gaps), besides buffers of
+ * the queries (centroid scores of up to 1024 queries at a time, the fp32 queries); a query with
+ * more pairs than a chunk holds is processed alone in several chunks. The ground truth itself may
+ * stay in device-accessible host memory (pinned or managed, e.g. when it does not fit on the device
+ * next to the index): the views below may point to it, and every chunk is read from it in place.
+ * The result does not depend on the workspace size. Host memory: 8 B per tuning query, and 4 B per
+ * tuning query, calibration point and probe rule (the per-query margins); none per pair.
+ *
+ * @param[in] handle raft resources
+ * @param[in] params calibration parameters
+ * @param[in] index the index
+ * @param[in] queries tuning queries [n_queries, index.dim()]
+ * @param[in] gt_offsets ground-truth CSR row offsets [n_queries + 1], on the device or in
+ *            device-accessible host memory
+ * @param[in] gt_indices ground-truth dataset indices, on the device or in device-accessible host
+ *            memory
+ * @param[in] gt_distances ground-truth distances (same size as gt_indices), on the device or in
+ *            device-accessible host memory
+ * @return the calibration, with the fingerprint of the index
+ */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<float, int64_t>& index,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                     raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+                     raft::device_vector_view<const int64_t, int64_t> gt_indices,
+                     raft::device_vector_view<const float, int64_t> gt_distances)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries and their ground truth: half-precision
+ * data and queries. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<half, int64_t>& index,
+                     raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+                     raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+                     raft::device_vector_view<const int64_t, int64_t> gt_indices,
+                     raft::device_vector_view<const float, int64_t> gt_distances)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries and their ground truth: half-precision
+ * data, fp32 queries. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<half, int64_t>& index,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+                     raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+                     raft::device_vector_view<const int64_t, int64_t> gt_indices,
+                     raft::device_vector_view<const float, int64_t> gt_distances)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries and their ground truth: int8 data. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<int8_t, int64_t>& index,
+                     raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+                     raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+                     raft::device_vector_view<const int64_t, int64_t> gt_indices,
+                     raft::device_vector_view<const float, int64_t> gt_distances)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries and their ground truth: uint8 data. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<uint8_t, int64_t>& index,
+                     raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries,
+                     raft::device_vector_view<const int64_t, int64_t> gt_offsets,
+                     raft::device_vector_view<const int64_t, int64_t> gt_indices,
+                     raft::device_vector_view<const float, int64_t> gt_distances)
+  -> cuvs::neighbors::range_calibration;
+
+/**
+ * @brief Calibrates the probe margins of an index from tuning queries alone.
+ *
+ * The ground truth is an exact range search of every list at the loosest calibration radius, held
+ * on the device (12 B per pair) during the calibration; with more pairs than fit next to the index,
+ * pass a ground truth in host memory to the overload above instead.
+ *
+ * @param[in] handle raft resources
+ * @param[in] params calibration parameters
+ * @param[in] index the index
+ * @param[in] queries tuning queries [n_queries, index.dim()]
+ * @return the calibration, with the fingerprint of the index
+ */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<float, int64_t>& index,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> queries)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries alone: half-precision data and queries.
+ */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<half, int64_t>& index,
+                     raft::device_matrix_view<const half, int64_t, raft::row_major> queries)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries alone: half-precision data, fp32
+ * queries. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<half, int64_t>& index,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> queries)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries alone: int8 data. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<int8_t, int64_t>& index,
+                     raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries)
+  -> cuvs::neighbors::range_calibration;
+
+/** @brief Calibrates the probe margins from tuning queries alone: uint8 data. */
+auto calibrate_range(raft::resources const& handle,
+                     const cuvs::neighbors::range_calibration_params& params,
+                     const index<uint8_t, int64_t>& index,
+                     raft::device_matrix_view<const uint8_t, int64_t, raft::row_major> queries)
+  -> cuvs::neighbors::range_calibration;
+
+/**
+ * @brief Whether a calibration was computed for this index (same metric, number of lists,
+ * dimension and centroids), or applies to any index (a uniform margin).
+ *
+ * Compares a checksum of the centroids, computed on the device: it synchronizes with the host.
+ *
+ * @param[in] handle raft resources
+ * @param[in] calibration a calibration
+ * @param[in] index the index
+ */
+bool is_calibration_of(raft::resources const& handle,
+                       const cuvs::neighbors::range_calibration& calibration,
+                       const index<float, int64_t>& index);
+
+/** @brief Whether a calibration was computed for this index (see the float overload). */
+bool is_calibration_of(raft::resources const& handle,
+                       const cuvs::neighbors::range_calibration& calibration,
+                       const index<half, int64_t>& index);
+
+/** @brief Whether a calibration was computed for this index (see the float overload). */
+bool is_calibration_of(raft::resources const& handle,
+                       const cuvs::neighbors::range_calibration& calibration,
+                       const index<int8_t, int64_t>& index);
+
+/** @brief Whether a calibration was computed for this index (see the float overload). */
+bool is_calibration_of(raft::resources const& handle,
+                       const cuvs::neighbors::range_calibration& calibration,
+                       const index<uint8_t, int64_t>& index);
 
 /**
  * @}

@@ -77,7 +77,7 @@ class cuvs_gpu : public algo<T>, public algo_gpu {
  protected:
   // handle_ must go first to make sure it dies last and all memory allocated in pool
   configured_raft_resources handle_{};
-  std::shared_ptr<cuvs::neighbors::brute_force::index<T>> index_;
+  std::shared_ptr<cuvs::neighbors::brute_force::index<T, float>> index_;
   cuvs::distance::DistanceType metric_type_;
   int device_;
   const T* dataset_;
@@ -90,8 +90,8 @@ template <typename T>
 cuvs_gpu<T>::cuvs_gpu(Metric metric, int dim)
   : algo<T>(metric, dim), metric_type_(raft_temp::parse_metric_type(metric))
 {
-  static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
-                "raft bfknn only supports float/double");
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, half>,
+                "cuVS brute force supports float and half");
   RAFT_CUDA_TRY(cudaGetDevice(&device_));
 }
 
@@ -99,7 +99,7 @@ template <typename T>
 void cuvs_gpu<T>::build(const T* dataset, size_t nrow)
 {
   auto dataset_view = raft::make_device_matrix_view<const T, int64_t>(dataset, nrow, this->dim_);
-  index_            = std::make_shared<cuvs::neighbors::brute_force::index<T>>(
+  index_            = std::make_shared<cuvs::neighbors::brute_force::index<T, float>>(
     std::move(cuvs::neighbors::brute_force::build(handle_, dataset_view, metric_type_)));
 }
 
@@ -116,7 +116,7 @@ void cuvs_gpu<T>::set_search_dataset(const T* dataset, size_t nrow)
   nrow_    = nrow;
   // Wrap the dataset with an index.
   auto dataset_view = raft::make_device_matrix_view<const T, int64_t>(dataset, nrow, this->dim_);
-  index_            = std::make_shared<cuvs::neighbors::brute_force::index<T>>(
+  index_            = std::make_shared<cuvs::neighbors::brute_force::index<T, float>>(
     std::move(cuvs::neighbors::brute_force::build(handle_, dataset_view, metric_type_)));
 }
 

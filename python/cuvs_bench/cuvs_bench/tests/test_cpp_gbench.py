@@ -441,3 +441,170 @@ class TestDatasetValidation:
 
         finally:
             temp_exec.unlink(missing_ok=True)
+
+
+class TestRunTimeout:
+    """The time limit of a run of the executable: --timeout per index."""
+
+    @staticmethod
+    def _timeouts(tmp_path, monkeypatch, extra, n_indexes=2):
+        """The timeouts that build and search pass to subprocess.run."""
+        import json
+
+        exe = tmp_path / "bench"
+        exe.write_text("")
+        exe.chmod(0o755)
+        backend = CppGoogleBenchmarkBackend(
+            {
+                "name": "b",
+                "executable_path": str(exe),
+                "data_prefix": str(tmp_path),
+                "dataset": "ds",
+                "output_filename": ("a,g", "a,g,k10,bs10"),
+                **extra,
+            }
+        )
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(kwargs["timeout"])
+            out = next(
+                a.split("=", 1)[1]
+                for a in cmd
+                if a.startswith("--benchmark_out=")
+            )
+            bench = [{"name": "a.x", "real_time": 1.0}]
+            with open(out, "w") as f:
+                json.dump({"context": {}, "benchmarks": bench}, f)
+
+        monkeypatch.setattr(
+            "cuvs_bench.backends.cpp_gbench.subprocess.run", fake_run
+        )
+        dataset = Dataset(
+            name="ds",
+            training_vectors=np.empty((0, 0)),
+            query_vectors=np.empty((0, 0)),
+            base_file="ds/base.fbin",
+            query_file="ds/query.fbin",
+        )
+        indexes = [
+            IndexConfig(
+                name=f"a.x{i}",
+                algo="a",
+                build_param={},
+                search_params=[{}],
+                file=str(tmp_path / "ds" / "index" / f"a.x{i}"),
+            )
+            for i in range(n_indexes)
+        ]
+        assert backend.build(dataset=dataset, indexes=indexes).success
+        results = backend.search(
+            dataset=dataset, indexes=indexes, k=10, batch_size=10
+        )
+        assert results[0].success
+        return seen
+
+    def test_build_and_search_timeouts(self, tmp_path, monkeypatch):
+        """Build and search scale the per-index timeout; 0 is no limit."""
+        # The default is an hour per index.
+        assert self._timeouts(tmp_path, monkeypatch, {}) == [7200, 7200]
+        override = {"timeout_per_index": 5400}
+        assert self._timeouts(tmp_path, monkeypatch, override) == [
+            10800,
+            10800,
+        ]
+        # 0: no limit.
+        none = {"timeout_per_index": 0}
+        assert self._timeouts(tmp_path, monkeypatch, none) == [None, None]
+
+    def test_negative_timeout_is_rejected(self, tmp_path):
+        """A negative per-index timeout is rejected."""
+        exe = tmp_path / "bench"
+        exe.write_text("")
+        exe.chmod(0o755)
+        with pytest.raises(ValueError, match="timeout_per_index"):
+            CppGoogleBenchmarkBackend(
+                {
+                    "name": "b",
+                    "executable_path": str(exe),
+                    "timeout_per_index": -1,
+                }
+            )
+
+    def test_cli_timeout_reaches_the_orchestrator(self, tmp_path, monkeypatch):
+        """--timeout reaches the orchestrator and needs the C++ backend."""
+        from click.testing import CliRunner
+
+        from cuvs_bench.run import __main__ as run_main
+
+        seen = {}
+
+        class FakeOrchestrator:
+            def __init__(self, backend_type):
+                seen["backend_type"] = backend_type
+
+            def run_benchmark(self, **kwargs):
+                seen.update(kwargs)
+                return []
+
+        monkeypatch.setattr(
+            run_main, "BenchmarkOrchestrator", FakeOrchestrator
+        )
+        args = [
+            "--dataset",
+            "ds",
+            "--dataset-path",
+            str(tmp_path),
+            "-k",
+            "10",
+            "-bs",
+            "10",
+            "--algorithms",
+            "a",
+            "--groups",
+            "g",
+            "--search-mode",
+            "latency",
+            "--dry-run",
+        ]
+        res = CliRunner().invoke(run_main.main, args)
+        assert res.exit_code == 0, res.output
+        assert seen["timeout_per_index"] is None  # the backend's default
+        res = CliRunner().invoke(run_main.main, args + ["--timeout", "14400"])
+        assert res.exit_code == 0, res.output
+        assert seen["timeout_per_index"] == 14400
+        res = CliRunner().invoke(run_main.main, args + ["--timeout", "-1"])
+        assert res.exit_code != 0
+        other = tmp_path / "backend.yaml"
+        other.write_text("backend: opensearch\n")
+        res = CliRunner().invoke(
+            run_main.main,
+            args + ["--backend-config", str(other), "--timeout", "60"],
+        )
+        assert res.exit_code != 0 and "C++ backend" in res.output
+
+    def test_loader_passes_the_timeout_to_the_backend(self, tmp_path):
+        """The config loader passes the timeout to the backend config."""
+        from cuvs_bench.orchestrator.config_loaders import (
+            CppGBenchConfigLoader,
+        )
+
+        executable_dir = tmp_path / "bin"
+        executable_dir.mkdir()
+        (executable_dir / "FAISS_CPU_HNSW_FLAT_ANN_BENCH").touch()
+        loader = CppGBenchConfigLoader()
+        loader._gpu_present = False
+        for value in (None, 14400.0):
+            _, configs = loader.load(
+                dataset="sift-128-euclidean",
+                dataset_path=str(tmp_path),
+                algorithms="faiss_cpu_hnsw_flat",
+                groups="base",
+                count=10,
+                batch_size=10,
+                executable_dir=str(executable_dir),
+                timeout_per_index=value,
+            )
+            assert configs
+            for config in configs:
+                assert config.backend_config["timeout_per_index"] == value

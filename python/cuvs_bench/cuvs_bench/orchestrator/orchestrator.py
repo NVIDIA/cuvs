@@ -670,7 +670,10 @@ class BenchmarkOrchestrator:
             groundtruth_neighbors_file=dataset_config.groundtruth_neighbors_file,
             groundtruth_distances_file=dataset_config.groundtruth_distances_file,
             distance_metric=dataset_config.distance,
-            metadata={"subset_size": dataset_config.subset_size},
+            metadata={
+                "subset_size": dataset_config.subset_size,
+                "range": dataset_config.range,
+            },
         )
 
     @staticmethod

@@ -192,6 +192,21 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_FLAT_RANGE_TEST
+  PATH neighbors/ann_ivf_flat_range/test_range_detail.cu
+       neighbors/ann_ivf_flat_range/test_float.cu
+       neighbors/ann_ivf_flat_range/test_half.cu
+       neighbors/ann_ivf_flat_range/test_int8.cu
+       neighbors/ann_ivf_flat_range/test_uint8.cu
+       neighbors/ann_ivf_flat_range/test_special.cu
+       neighbors/ann_ivf_flat_range/test_range_calibration.cu
+       neighbors/ann_ivf_flat_range/test_properties.cu
+       neighbors/ann_ivf_flat_range/test_best_properties.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
   PATH neighbors/ann_ivf_binary.cu
   GPUS 1
@@ -216,6 +231,24 @@ ConfigureTest(
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_TEST
   PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cu neighbors/ann_ivf_rabitq/test_exact_match.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_RABITQ_BITPLANE_TEST
+  PATH neighbors/ann_ivf_rabitq_bitplane/test_index.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_RABITQ_RANGE_TEST
+  PATH neighbors/ann_ivf_rabitq_bitplane/test_range.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_row_file.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_exact_regroup.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_range_properties.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_best_properties.cu
   GPUS 1
   PERCENT 100
 )

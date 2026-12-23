@@ -103,6 +103,8 @@ def create_plot_search(
     mode,
     time_unit,
     x_start,
+    x_label="Recall",
+    title=None,
 ):
     xn = "k-nn"
     xm, ym = (metrics[xn], metrics[mode])
@@ -146,7 +148,7 @@ def create_plot_search(
     if mode == "latency":
         y_description = y_description.replace("(s)", f"({time_unit})")
     ax.set_ylabel(y_description)
-    ax.set_xlabel("Recall")
+    ax.set_xlabel(x_label)
     # Custom scales of the type --x-scale a3
     if x_scale[0] == "a":
         alpha = float(x_scale[1:])
@@ -171,7 +173,7 @@ def create_plot_search(
     else:
         ax.set_xscale(x_scale)
     ax.set_yscale(y_scale)
-    ax.set_title(f"{dataset} k={k} batch_size={batch_size}")
+    ax.set_title(title or f"{dataset} k={k} batch_size={batch_size}")
     plt.gca().get_position()
     # plt.gca().set_position([box.x0, box.y0, box.width * 0.8, box.height])
     ax.legend(
@@ -281,7 +283,15 @@ def create_plot_build(
     fig.savefig(fn_out)
 
 
-def load_lines(results_path, result_files, method, index_key, mode, time_unit):
+def load_lines(
+    results_path,
+    result_files,
+    method,
+    index_key,
+    mode,
+    time_unit,
+    x_column="recall",
+):
     results = dict()
 
     for result_filename in result_files:
@@ -290,11 +300,15 @@ def load_lines(results_path, result_files, method, index_key, mode, time_unit):
                 lines = f.readlines()
                 lines = lines[:-1] if lines[-1] == "\n" else lines
 
+                header = lines[0].strip().split(",")
                 if method == "build":
                     key_idx = [2]
                 elif method == "search":
                     y_idx = 3 if mode == "throughput" else 4
-                    key_idx = [2, y_idx]
+                    x_idx = 2
+                    if x_column != "recall" and x_column in header:
+                        x_idx = header.index(x_column)
+                    key_idx = [x_idx, y_idx]
 
                 for line in lines[1:]:
                     split_lines = line.split(",")
@@ -343,6 +357,8 @@ def load_all_results(
     raw,
     mode,
     time_unit,
+    range_radius=None,
+    x_column="recall",
 ):
     results_path = os.path.join(dataset_path, "result", method)
     result_files = os.listdir(results_path)
@@ -355,6 +371,8 @@ def load_all_results(
     elif method == "search":
         if raw:
             suffix = ",raw"
+        elif x_column != "recall":
+            suffix = f",{mode}_share"
         else:
             suffix = f",{mode}"
         result_files = [
@@ -369,10 +387,16 @@ def load_all_results(
         filter_k_bs = []
         for result_filename in result_files:
             filename_split = result_filename.split(",")
-            if (
-                int(filename_split[-3][1:]) == k
-                and int(filename_split[-2][2:]) == batch_size
-            ):
+            if range_radius is not None:
+                # Range-mode results: <algo>,<group>,<radius>,bs<b>,<mode>.csv
+                matches = filename_split[-3] == range_radius
+            else:
+                matches = (
+                    filename_split[-3][:1] == "k"
+                    and filename_split[-3][1:].isdigit()
+                    and int(filename_split[-3][1:]) == k
+                )
+            if matches and int(filename_split[-2][2:]) == batch_size:
                 filter_k_bs.append(result_filename)
         result_files = filter_k_bs
 
@@ -411,7 +435,13 @@ def load_all_results(
         final_results = set(final_results)
 
     results = load_lines(
-        results_path, final_results, method, index_key, mode, time_unit
+        results_path,
+        final_results,
+        method,
+        index_key,
+        mode,
+        time_unit,
+        x_column if method == "search" else "recall",
     )
 
     return results
@@ -502,6 +532,19 @@ def load_all_results(
     is_flag=True,
     help="Show raw results (not just Pareto frontier) of the mode argument.",
 )
+@click.option(
+    "--range-radius",
+    default=None,
+    help="Plot range-search results of this radius of the dataset's range "
+    "configuration (instead of k).",
+)
+@click.option(
+    "--x-metric",
+    type=click.Choice(["recall", "share"], case_sensitive=False),
+    default="recall",
+    help="Quality on the X-axis: the (pair) recall, or, for range search, "
+    "the share of queries whose recall is at least 0.99.",
+)
 def main(
     dataset: str,
     dataset_path: str,
@@ -519,6 +562,8 @@ def main(
     mode: str,
     time_unit: str,
     raw: bool,
+    range_radius: str,
+    x_metric: str,
 ) -> None:
     args = locals()
 
@@ -540,13 +585,27 @@ def main(
         build = args["build"]
         search = args["search"]
 
+    x_column = "share_q_recall_ge_0.99" if x_metric == "share" else "recall"
+    if range_radius is not None:
+        tag = f"{range_radius}-batch_size{batch_size}"
+        if x_metric == "share":
+            tag += "-share"
+        x_label = (
+            "Share of queries with recall >= 0.99"
+            if x_metric == "share"
+            else "Recall (pairs)"
+        )
+        title = (
+            f"{args['dataset']} radius={range_radius} batch_size={batch_size}"
+        )
+    else:
+        tag = f"k{k}-batch_size{batch_size}"
+        x_label, title = "Recall", None
     search_output_filepath = os.path.join(
-        args["output_filepath"],
-        f"search-{args['dataset']}-k{k}-batch_size{batch_size}.png",
+        args["output_filepath"], f"search-{args['dataset']}-{tag}.png"
     )
     build_output_filepath = os.path.join(
-        args["output_filepath"],
-        f"build-{args['dataset']}-k{k}-batch_size{batch_size}.png",
+        args["output_filepath"], f"build-{args['dataset']}-{tag}.png"
     )
 
     search_results = load_all_results(
@@ -561,6 +620,8 @@ def main(
         args["raw"],
         args["mode"],
         args["time_unit"],
+        range_radius,
+        x_column,
     )
     linestyles = create_linestyles(sorted(search_results.keys()))
     if search:
@@ -576,6 +637,8 @@ def main(
             args["mode"],
             args["time_unit"],
             args["x_start"],
+            x_label,
+            title,
         )
     if build:
         build_results = load_all_results(
@@ -590,6 +653,7 @@ def main(
             args["raw"],
             args["mode"],
             args["time_unit"],
+            range_radius,
         )
         create_plot_build(
             build_results,
