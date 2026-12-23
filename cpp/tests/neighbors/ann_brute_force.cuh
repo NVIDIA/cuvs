@@ -77,9 +77,7 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
           (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
 
         return brute_force::build(
-          handle_,
-          cuvs::neighbors::brute_force::index_params{ps.metric, ps.metric_arg},
-          database_view);
+          handle_, brute_force::index_params{ps.metric, ps.metric_arg}, database_view);
       }();
 
       auto search_queries_view = raft::make_device_matrix_view<const DataT, IdxT>(

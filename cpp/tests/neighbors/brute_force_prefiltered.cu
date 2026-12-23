@@ -534,8 +534,8 @@ class PrefilteredBruteForceOnBitmapTest
     auto queries = raft::make_device_matrix_view<const value_t, index_t, raft::row_major>(
       (const value_t*)queries_d.data(), params.n_queries, params.dim);
 
-    auto dataset = brute_force::build(
-      handle, cuvs::neighbors::brute_force::index_params{params.metric, 0.0f}, dataset_raw);
+    auto dataset =
+      brute_force::build(handle, brute_force::index_params{params.metric, 0.0f}, dataset_raw);
 
     auto filter = cuvs::core::bitmap_view<bitmap_t, index_t>(
       (bitmap_t*)filter_d.data(), params.n_queries, params.n_dataset);
@@ -917,8 +917,8 @@ class PrefilteredBruteForceOnBitsetTest
     auto queries = raft::make_device_matrix_view<const value_t, index_t, raft::row_major>(
       (const value_t*)queries_d.data(), params.n_queries, params.dim);
 
-    auto dataset = brute_force::build(
-      handle, cuvs::neighbors::brute_force::index_params{params.metric, 0.0f}, dataset_raw);
+    auto dataset =
+      brute_force::build(handle, brute_force::index_params{params.metric, 0.0f}, dataset_raw);
 
     auto filter =
       cuvs::core::bitset_view<bitset_t, index_t>((bitset_t*)filter_d.data(), params.n_dataset);
