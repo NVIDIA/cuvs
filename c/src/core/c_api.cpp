@@ -13,6 +13,7 @@
 #include <raft/core/resource/device_id.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
+#include <raft/core/resource/pinned_memory_resource.hpp>
 #include <raft/core/resource/resource_types.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
@@ -27,11 +28,11 @@
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_pool>
 #include <cuda/stream>
 
 #include "../core/exceptions.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <list>
@@ -357,134 +358,106 @@ rmm::mr::pinned_host_memory_resource& pinned_mr()
   return mr;
 }
 
-// Process-wide pinned host pool set by cuvsRMMPinnedHostPoolEnable. Like any stream-ordered RMM
-// resource it may only be used on the device that was current when it was created.
-struct pinned_host_pool_t {
-  std::shared_ptr<rmm::mr::pool_memory_resource> pool;  // null: unpooled
-  rmm::cuda_device_id device{0};
-};
-std::mutex pinned_host_mutex;
-pinned_host_pool_t pinned_host_pool;
-// Outstanding cuvsRMMHostAlloc allocations, pooled or not. The pool is only switched while this is
-// 0, so every outstanding allocation belongs to the current mode and HostFree routes it correctly.
-// Increments and the Enable/Disable check happen under pinned_host_mutex; decrements are lock-free.
-std::atomic<std::size_t> pinned_host_allocations{0};
-
-// Holds a pool reference with the pool's device current, and drops the reference (possibly
-// destroying the pool) before restoring the caller's device.
-class pinned_host_pool_ref {
- public:
-  explicit pinned_host_pool_ref(pinned_host_pool_t p) : p_{std::move(p)}
-  {
-    if (p_.pool) { on_device_.emplace(p_.device); }
-  }
-  ~pinned_host_pool_ref() { p_.pool.reset(); }  // before on_device_ restores the device
-  pinned_host_pool_ref(pinned_host_pool_ref const&)            = delete;
-  pinned_host_pool_ref& operator=(pinned_host_pool_ref const&) = delete;
-
-  explicit operator bool() const { return static_cast<bool>(p_.pool); }
-  rmm::mr::pool_memory_resource* operator->() const { return p_.pool.get(); }
-
- private:
-  pinned_host_pool_t p_;
-  std::optional<rmm::cuda_set_device_raii> on_device_;
+// Owns one cuda::shared_pinned_memory_pool. Copies share the underlying cudaMemPool_t.
+struct pinned_memory_pool_handle {
+  cuda::shared_pinned_memory_pool pool;
 };
 
-// Called with pinned_host_mutex held.
-void expect_no_pinned_host_allocations()
+pinned_memory_pool_handle* pinned_pool_from_handle(cuvsPinnedMemoryPool_t pool)
 {
-  // acquire: pairs with the release decrement, so a Free counted out here has finished.
-  auto const outstanding = pinned_host_allocations.load(std::memory_order_acquire);
-  RAFT_EXPECTS(outstanding == 0,
-               "the pinned host pool can only be enabled or disabled when every allocation from "
-               "cuvsRMMHostAlloc has been freed (%zu outstanding)",
-               outstanding);
+  auto* handle = reinterpret_cast<pinned_memory_pool_handle*>(pool);
+  RAFT_EXPECTS(handle != nullptr, "pool must not be NULL");
+  return handle;
 }
 
-// The pool for a new allocation, which is counted as outstanding.
-pinned_host_pool_t pinned_host_pool_for_alloc()
+cuda::shared_pinned_memory_pool make_shared_pinned_pool(size_t initial_pool_size_bytes,
+                                                        size_t max_pool_size_bytes)
 {
-  std::lock_guard<std::mutex> lock(pinned_host_mutex);
-  pinned_host_allocations.fetch_add(1, std::memory_order_relaxed);
-  return pinned_host_pool;
+  RAFT_EXPECTS(max_pool_size_bytes > 0 && max_pool_size_bytes >= initial_pool_size_bytes,
+               "max_pool_size_bytes must be positive and at least initial_pool_size_bytes");
+  cuda::memory_pool_properties props{};
+  props.initial_pool_size = initial_pool_size_bytes;
+  props.max_pool_size     = max_pool_size_bytes;
+#if _CCCL_CTK_AT_LEAST(13, 0)
+  return cuda::shared_pinned_memory_pool{props};
+#else
+  // CTK 12.9 has no host-location constructor. CCCL's own default pool uses NUMA node 0.
+  return cuda::shared_pinned_memory_pool{0, props};
+#endif
 }
 
-// The pool for a free. The allocation stays counted until decrement_pinned_host_allocation, so a
-// free that throws leaves it outstanding.
-pinned_host_pool_t pinned_host_pool_for_free()
+raft::resources* resources_from_handle(cuvsResources_t res)
 {
-  std::lock_guard<std::mutex> lock(pinned_host_mutex);
-  RAFT_EXPECTS(pinned_host_allocations.load(std::memory_order_relaxed) > 0,
-               "cuvsRMMHostFree called with no outstanding cuvsRMMHostAlloc allocation");
-  return pinned_host_pool;
-}
-
-// Lock-free: outside the lock the count only moves toward 0, so a concurrent Enable/Disable can at
-// worst see a stale non-zero count and refuse.
-void decrement_pinned_host_allocation()
-{
-  pinned_host_allocations.fetch_sub(1, std::memory_order_release);
+  auto* res_ptr = reinterpret_cast<raft::resources*>(res);
+  RAFT_EXPECTS(res_ptr != nullptr, "res must not be NULL");
+  return res_ptr;
 }
 }  // namespace
 
-extern "C" cuvsError_t cuvsRMMPinnedHostPoolEnable(size_t initial_pool_size_bytes,
-                                                   size_t max_pool_size_bytes)
+extern "C" cuvsError_t cuvsPinnedMemoryPoolCreate(cuvsPinnedMemoryPool_t* pool,
+                                                  size_t initial_pool_size_bytes,
+                                                  size_t max_pool_size_bytes)
 {
   return cuvs::core::translate_exceptions([=] {
-    pinned_host_pool_t p;
-    {
-      // Checked before the pool pins any memory; if creating it fails, nothing changes.
-      std::lock_guard<std::mutex> lock(pinned_host_mutex);
-      expect_no_pinned_host_allocations();
-      p = {std::make_shared<rmm::mr::pool_memory_resource>(
-             rmm::mr::pinned_host_memory_resource{}, initial_pool_size_bytes, max_pool_size_bytes),
-           rmm::get_current_cuda_device()};
-      std::swap(pinned_host_pool, p);
-    }
-    pinned_host_pool_ref previous{std::move(p)};  // destroyed on its own device
+    RAFT_EXPECTS(pool != nullptr, "pool must not be NULL");
+    auto* handle = new pinned_memory_pool_handle{
+      make_shared_pinned_pool(initial_pool_size_bytes, max_pool_size_bytes)};
+    *pool = reinterpret_cast<uintptr_t>(handle);
   });
 }
 
-extern "C" cuvsError_t cuvsRMMPinnedHostPoolDisable()
+extern "C" cuvsError_t cuvsPinnedMemoryPoolDestroy(cuvsPinnedMemoryPool_t pool)
+{
+  return cuvs::core::translate_exceptions([=] { delete pinned_pool_from_handle(pool); });
+}
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolAlloc(cuvsPinnedMemoryPool_t pool, void** ptr, size_t bytes)
 {
   return cuvs::core::translate_exceptions([=] {
-    pinned_host_pool_t p;
-    {
-      std::lock_guard<std::mutex> lock(pinned_host_mutex);
-      if (!pinned_host_pool.pool) { return; }  // already unpooled
-      expect_no_pinned_host_allocations();
-      std::swap(pinned_host_pool, p);
-    }
-    pinned_host_pool_ref previous{std::move(p)};  // destroyed on its own device
+    RAFT_EXPECTS(ptr != nullptr, "ptr must not be NULL");
+    *ptr = pinned_pool_from_handle(pool)->pool.allocate_sync(bytes);
+  });
+}
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolFree(cuvsPinnedMemoryPool_t pool, void* ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions(
+    [=] { pinned_pool_from_handle(pool)->pool.deallocate_sync(ptr, bytes); });
+}
+
+extern "C" cuvsError_t cuvsResourcesSetPinnedMemoryPool(cuvsResources_t res, cuvsPinnedMemoryPool_t pool)
+{
+  return cuvs::core::translate_exceptions([=] {
+    raft::resource::set_pinned_memory_resource(*resources_from_handle(res),
+                                               pinned_pool_from_handle(pool)->pool);
+  });
+}
+
+extern "C" cuvsError_t cuvsResourcesPinnedAlloc(cuvsResources_t res, void** ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(ptr != nullptr, "ptr must not be NULL");
+    auto mr = raft::resource::get_pinned_memory_resource_ref(*resources_from_handle(res));
+    *ptr    = mr.allocate_sync(bytes, cuda::mr::default_cuda_malloc_alignment);
+  });
+}
+
+extern "C" cuvsError_t cuvsResourcesPinnedFree(cuvsResources_t res, void* ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    auto mr = raft::resource::get_pinned_memory_resource_ref(*resources_from_handle(res));
+    mr.deallocate_sync(ptr, bytes, cuda::mr::default_cuda_malloc_alignment);
   });
 }
 
 extern "C" cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes)
 {
-  return cuvs::core::translate_exceptions([=] {
-    pinned_host_pool_ref pool{pinned_host_pool_for_alloc()};
-    try {
-      *ptr = pool ? pool->allocate_sync(bytes) : pinned_mr().allocate_sync(bytes);
-    } catch (...) {
-      decrement_pinned_host_allocation();
-      throw;
-    }
-  });
+  return cuvs::core::translate_exceptions([=] { *ptr = pinned_mr().allocate_sync(bytes); });
 }
 
 extern "C" cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes)
 {
-  return cuvs::core::translate_exceptions([=] {
-    {
-      pinned_host_pool_ref pool{pinned_host_pool_for_free()};
-      if (pool) {
-        pool->deallocate_sync(ptr, bytes);
-      } else {
-        pinned_mr().deallocate_sync(ptr, bytes);
-      }
-    }
-    decrement_pinned_host_allocation();
-  });
+  return cuvs::core::translate_exceptions([=] { pinned_mr().deallocate_sync(ptr, bytes); });
 }
 
 thread_local std::string last_error_text = "";
