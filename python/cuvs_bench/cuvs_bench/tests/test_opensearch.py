@@ -152,6 +152,46 @@ class TestOpenSearchConfigLoader:
         assert bc.backend_config["group"] == "test"
         assert len(bc.indexes[0].search_params) == 2  # ef_search: [50, 100]
 
+    def test_custom_configuration(self, tmp_path):
+        """A custom configuration is given for opensearch_faiss_hnsw."""
+        algo = "opensearch_faiss_hnsw"
+        (tmp_path / "configs").mkdir()
+        user_conf = tmp_path / "configs" / f"{algo}_custom.yaml"
+        user_conf.write_text(
+            f"""\
+            name: {algo}
+            groups:
+                base:
+                    build:
+                        m: [67]
+                    search:
+                        ef_search: [67]
+                extra:
+                    search:
+                        ef_search: [50]
+            """
+        )
+        loader = OpenSearchConfigLoader()
+
+        _, configs = loader.load(
+            dataset="sift-128-euclidean",
+            dataset_path=str(tmp_path),
+            algorithms=algo,
+            algorithm_configuration=str(user_conf),
+        )
+
+        names = [index.name for config in configs for index in config.indexes]
+
+        base_group_name = [n for n in names if n.startswith(f"{algo}.")]
+        assert len(base_group_name) == 1
+        assert "m67" in base_group_name[0]
+
+        test_group_name = (n for n in names if n.startswith(f"{algo}_test"))
+        assert any(test_group_name)
+
+        extra_group_name = (n for n in names if n.startswith(f"{algo}_extra"))
+        assert any(extra_group_name)
+
     def test_load_forwards_remote_build_kwargs(self, config_dir):
         loader = OpenSearchConfigLoader(config_path=config_dir)
         _, configs = loader.load(
