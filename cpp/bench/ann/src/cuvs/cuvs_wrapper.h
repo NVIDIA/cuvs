@@ -100,7 +100,8 @@ void cuvs_gpu<T>::build(const T* dataset, size_t nrow)
 {
   auto dataset_view = raft::make_device_matrix_view<const T, int64_t>(dataset, nrow, this->dim_);
   index_            = std::make_shared<cuvs::neighbors::brute_force::index<T>>(
-    std::move(cuvs::neighbors::brute_force::build(handle_, dataset_view, metric_type_)));
+    std::move(cuvs::neighbors::brute_force::build(
+      handle_, cuvs::neighbors::brute_force::index_params{metric_type_, 0.0f}, dataset_view)));
 }
 
 template <typename T>
@@ -117,7 +118,8 @@ void cuvs_gpu<T>::set_search_dataset(const T* dataset, size_t nrow)
   // Wrap the dataset with an index.
   auto dataset_view = raft::make_device_matrix_view<const T, int64_t>(dataset, nrow, this->dim_);
   index_            = std::make_shared<cuvs::neighbors::brute_force::index<T>>(
-    std::move(cuvs::neighbors::brute_force::build(handle_, dataset_view, metric_type_)));
+    std::move(cuvs::neighbors::brute_force::build(
+      handle_, cuvs::neighbors::brute_force::index_params{metric_type_, 0.0f}, dataset_view)));
 }
 
 template <typename T>
@@ -148,8 +150,13 @@ void cuvs_gpu<T>::search(
     raft::make_device_matrix_view<algo_base::index_type, int64_t>(neighbors, batch_size, k);
   auto distances_view = raft::make_device_matrix_view<float, int64_t>(distances, batch_size, k);
 
-  cuvs::neighbors::brute_force::search(
-    handle_, *index_, queries_view, neighbors_view, distances_view, *filter_);
+  cuvs::neighbors::brute_force::search(handle_,
+                                       cuvs::neighbors::brute_force::search_params{},
+                                       *index_,
+                                       queries_view,
+                                       neighbors_view,
+                                       distances_view,
+                                       *filter_);
 }
 
 template <typename T>

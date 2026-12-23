@@ -90,10 +90,12 @@ void run_knn(const raft::resources& h,
              math_t* distances)
 {
   auto input_view = raft::make_device_matrix_view<const math_t, int64_t>(input, n, d);
-  auto index      = cuvs::neighbors::brute_force::build(h, input_view, metric);
+  auto index      = cuvs::neighbors::brute_force::build(
+    h, cuvs::neighbors::brute_force::index_params{metric, 0.0f}, input_view);
 
   cuvs::neighbors::brute_force::search(
     h,
+    cuvs::neighbors::brute_force::search_params{},
     index,
     input_view,
     raft::make_device_matrix_view<int64_t, int64_t>(indices, n, n_neighbors),

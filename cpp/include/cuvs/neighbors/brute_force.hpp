@@ -254,11 +254,6 @@ auto build(raft::resources const& handle,
            raft::host_matrix_view<const float, int64_t, raft::row_major> dataset)
   -> cuvs::neighbors::brute_force::index<float, float>;
 
-[[deprecated]] auto build(
-  raft::resources const& handle,
-  raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
-  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded,
-  float metric_arg                    = 0) -> cuvs::neighbors::brute_force::index<float, float>;
 /**
  * @brief Build the index from the dataset for efficient search.
  *
@@ -295,12 +290,6 @@ auto build(raft::resources const& handle,
            raft::host_matrix_view<const half, int64_t, raft::row_major> dataset)
   -> cuvs::neighbors::brute_force::index<half, float>;
 
-[[deprecated]] auto build(
-  raft::resources const& handle,
-  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded,
-  float metric_arg                    = 0) -> cuvs::neighbors::brute_force::index<half, float>;
-
 /**
  * @brief Build the index from the dataset for efficient search.
  *
@@ -320,12 +309,6 @@ auto build(raft::resources const& handle,
            const cuvs::neighbors::brute_force::index_params& index_params,
            raft::device_matrix_view<const float, int64_t, raft::col_major> dataset)
   -> cuvs::neighbors::brute_force::index<float, float>;
-
-[[deprecated]] auto build(
-  raft::resources const& handle,
-  raft::device_matrix_view<const float, int64_t, raft::col_major> dataset,
-  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded,
-  float metric_arg                    = 0) -> cuvs::neighbors::brute_force::index<float, float>;
 
 /**
  * @brief Build the index from the dataset for efficient search.
@@ -347,11 +330,6 @@ auto build(raft::resources const& handle,
            raft::device_matrix_view<const half, int64_t, raft::col_major> dataset)
   -> cuvs::neighbors::brute_force::index<half, float>;
 
-[[deprecated]] auto build(
-  raft::resources const& handle,
-  raft::device_matrix_view<const half, int64_t, raft::col_major> dataset,
-  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded,
-  float metric_arg                    = 0) -> cuvs::neighbors::brute_force::index<half, float>;
 /**
  * @}
  */
@@ -420,14 +398,6 @@ void search(raft::resources const& handle,
             const cuvs::neighbors::filtering::base_filter& sample_filter =
               cuvs::neighbors::filtering::none_sample_filter{});
 
-[[deprecated]] void search(raft::resources const& handle,
-                           const cuvs::neighbors::brute_force::index<float, float>& index,
-                           raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
-                           raft::device_matrix_view<int64_t, int64_t, raft::row_major> neighbors,
-                           raft::device_matrix_view<float, int64_t, raft::row_major> distances,
-                           const cuvs::neighbors::filtering::base_filter& sample_filter =
-                             cuvs::neighbors::filtering::none_sample_filter{});
-
 /**
  * @brief Search ANN using the constructed index.
  *
@@ -488,13 +458,6 @@ void search(raft::resources const& handle,
             const cuvs::neighbors::filtering::base_filter& sample_filter =
               cuvs::neighbors::filtering::none_sample_filter{});
 
-[[deprecated]] void search(raft::resources const& handle,
-                           const cuvs::neighbors::brute_force::index<half, float>& index,
-                           raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
-                           raft::device_matrix_view<int64_t, int64_t, raft::row_major> neighbors,
-                           raft::device_matrix_view<float, int64_t, raft::row_major> distances,
-                           const cuvs::neighbors::filtering::base_filter& sample_filter =
-                             cuvs::neighbors::filtering::none_sample_filter{});
 /**
  * @brief Search ANN using the constructed index.
  *
@@ -555,13 +518,6 @@ void search(raft::resources const& handle,
             const cuvs::neighbors::filtering::base_filter& sample_filter =
               cuvs::neighbors::filtering::none_sample_filter{});
 
-[[deprecated]] void search(raft::resources const& handle,
-                           const cuvs::neighbors::brute_force::index<float, float>& index,
-                           raft::device_matrix_view<const float, int64_t, raft::col_major> queries,
-                           raft::device_matrix_view<int64_t, int64_t, raft::row_major> neighbors,
-                           raft::device_matrix_view<float, int64_t, raft::row_major> distances,
-                           const cuvs::neighbors::filtering::base_filter& sample_filter =
-                             cuvs::neighbors::filtering::none_sample_filter{});
 /**
  * @brief Search ANN using the constructed index.
  *
@@ -622,13 +578,6 @@ void search(raft::resources const& handle,
             const cuvs::neighbors::filtering::base_filter& sample_filter =
               cuvs::neighbors::filtering::none_sample_filter{});
 
-[[deprecated]] void search(raft::resources const& handle,
-                           const cuvs::neighbors::brute_force::index<half, float>& index,
-                           raft::device_matrix_view<const half, int64_t, raft::col_major> queries,
-                           raft::device_matrix_view<int64_t, int64_t, raft::row_major> neighbors,
-                           raft::device_matrix_view<float, int64_t, raft::row_major> distances,
-                           const cuvs::neighbors::filtering::base_filter& sample_filter =
-                             cuvs::neighbors::filtering::none_sample_filter{});
 /**
  * @}
  */

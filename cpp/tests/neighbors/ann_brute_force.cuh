@@ -76,7 +76,8 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
         auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
           (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
 
-        return brute_force::build(handle_, database_view, ps.metric, ps.metric_arg);
+        return brute_force::build(
+          handle_, brute_force::index_params{ps.metric, ps.metric_arg}, database_view);
       }();
 
       auto search_queries_view = raft::make_device_matrix_view<const DataT, IdxT>(
@@ -87,6 +88,7 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
         distances_bruteforce_dev.data(), ps.num_queries, ps.k);
 
       brute_force::search(handle_,
+                          brute_force::search_params{},
                           idx,
                           search_queries_view,
                           indices_out_view,
@@ -111,6 +113,7 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
       brute_force::deserialize(handle_, index_file.filename, &index_loaded);
 
       brute_force::search(handle_,
+                          brute_force::search_params{},
                           index_loaded,
                           search_queries_view,
                           indices_out_view,
