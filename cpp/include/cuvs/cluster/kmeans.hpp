@@ -327,9 +327,10 @@ struct balanced_params : base_params {
  * Multiple batches are double-buffered when an auxiliary stream is available.
  * Without a stream pool, the fit uses one input buffer and remains correct but
  * serialized. One auxiliary stream is sufficient to overlap transfer and compute.
- * Pageable and unregistered `mmap`-backed input is read through
- * one batch-sized pinned host staging buffer per device buffer. The complete input is
- * never registered or copied into pinned memory. Already pinned input is transferred directly.
+ * When an auxiliary stream is used to overlap multiple batches, pageable and unregistered
+ * `mmap`-backed input uses one batch-sized pinned host staging buffer per device buffer.
+ * The loader never registers the full input. A single batch, serialized execution, and
+ * already pinned input use direct transfers.
  * Overlap depends on the host reader supplying batches fast enough for the GPU.
  *
  * A pool memory resource is optional but recommended, especially for repeated
@@ -1826,10 +1827,10 @@ void cluster_cost(
  * Host partitions spanning multiple batches are double-buffered when an auxiliary stream
  * is available. Each rank needs one auxiliary stream for transfer/compute overlap;
  * otherwise execution uses one input buffer and is correct but serialized. Pageable and
- * unregistered `mmap`-backed partitions use bounded pinned host staging buffers;
- * already pinned partitions are transferred directly. Overlap depends on the
- * host reader supplying batches fast enough for the GPU. A per-device memory pool is also
- * recommended.
+ * unregistered `mmap`-backed partitions use bounded pinned host staging buffers when
+ * overlapping batches. A single batch, serialized execution, and already pinned partitions
+ * use direct transfers. Overlap depends on the host reader supplying batches fast enough
+ * for the GPU. A per-device memory pool is also recommended.
  * With `raft::device_resources_snmg`, configure these before `fit` with
  * `handle.set_stream_pool(1)` and `handle.set_memory_pool(percent)`; both calls
  * apply the setting to every device managed by the handle. With independently
