@@ -4,7 +4,7 @@
 #
 # cython: language_level=3
 
-from libc.stdint cimport int64_t, uintptr_t
+from libc.stdint cimport int64_t, uint32_t, uintptr_t
 from libcpp cimport bool
 
 from cuvs.common.c_api cimport cuvsError_t, cuvsResources_t
@@ -35,7 +35,8 @@ cdef extern from "cuvs/cluster/kmeans.h" nogil:
         bool hierarchical,
         int hierarchical_n_iters,
         int64_t device_buffer_samples,
-        int64_t init_size
+        int64_t init_size,
+        uint32_t n_mesoclusters
 
     ctypedef cuvsKMeansParams* cuvsKMeansParams_t
 

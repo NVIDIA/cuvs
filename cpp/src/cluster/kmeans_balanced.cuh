@@ -29,9 +29,9 @@ namespace cuvs::cluster::kmeans_balanced {
  *  - Expectation: predict the labels (i.e find closest cluster centroid to each point)
  *  - Maximization: calculate optimal centroids (i.e find the center of gravity of each cluster)
  *
- * The number of mesoclusters is chosen by rounding the square root of the number of clusters. E.g
- * for 512 clusters, we would have 23 mesoclusters. The number of fine clusters per mesocluster is
- * chosen proportionally to the number of points in each mesocluster.
+ * By default, the number of mesoclusters is the rounded square root of the number of fine
+ * clusters. Set params.n_mesoclusters to override it. The number of fine clusters per
+ * mesocluster is proportional to the number of points in that mesocluster.
  *
  * This variant of k-means uses random initialization and a fixed number of iterations, though
  * iterations can be repeated if the balancing step moved the centroids.

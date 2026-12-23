@@ -183,6 +183,7 @@ def fit(
     params_c.hierarchical_n_iters = params.params.hierarchical_n_iters
     params_c.device_buffer_samples = params.device_buffer_samples
     params_c.init_size = params.params.init_size
+    params_c.n_mesoclusters = params.params.n_mesoclusters
 
     with cuda_interruptible():
         check_cuvs(cuvsMultiGpuKMeansFit(
