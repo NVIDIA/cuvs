@@ -177,6 +177,9 @@ typedef enum { CUVS_KMEANS_TYPE_KMEANS = 0, CUVS_KMEANS_TYPE_KMEANS_BALANCED = 1
  *   cuvsRMMHostAlloc) is crucial for OOC performance; pageable or unregistered
  *   mmap-backed input degrades throughput rapidly.
  *
+ *   Currently supported X dtypes are float32, float64 and float16. float16 is
+ *   supported only for device memory so far.
+ *
  *   A memory pool is optional but recommended, especially for repeated fits:
  * @code{.c}
  *   cuvsResourcesSetMemoryPool(res, 80);
