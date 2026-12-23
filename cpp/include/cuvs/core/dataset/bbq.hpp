@@ -169,5 +169,7 @@ using bbq_dataset = dataset<T, IdxT, bbq_spec>;
 /** BBQ is a device-side dataset: the kernels read the codes in the device memory. */
 template <typename T, typename IdxT>
 using device_bbq_dataset = bbq_dataset<T, IdxT>;
+template <typename T, typename IdxT>
+using device_bbq_dataset_view = typename device_bbq_dataset<T, IdxT>::const_view_type;
 
 }  // namespace CUVS_EXPORT cuvs
