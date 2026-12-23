@@ -7,6 +7,8 @@
 #include "compute_distance.hpp"
 
 #include <cuvs/distance/distance.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <type_traits>
 
@@ -53,6 +55,12 @@ struct standard_descriptor_spec : public instance_spec<DataT, IndexT, DistanceT>
     // If explicit team_size is specified and doesn't match the instance, discard it
     if (params.team_size != 0 && TeamSize != params.team_size) { return -1.0; }
     if (Metric != metric) { return -1.0; }
+    if (raft::getComputeCapability().first >= 10) {
+      // Least row padding, ties to the larger block dim (dim 768 -> 256, 1536 -> 512).
+      const auto padding = raft::round_up_safe<uint32_t>(dataset.dim(), DatasetBlockDim) -
+                           static_cast<uint32_t>(dataset.dim());
+      return 1.0 / (1.0 + double(padding) + (1.0 - double(DatasetBlockDim) / 1024.0));
+    }
     // Otherwise, favor the closest dataset dimensionality.
     return 1.0 / (0.1 + std::abs(double(dataset.dim()) - double(DatasetBlockDim)));
   }
