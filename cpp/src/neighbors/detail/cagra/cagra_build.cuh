@@ -8,6 +8,8 @@
 #include "../../../util/kvikio_io.hpp"
 #include "../../ivf_pq/ivf_pq_fp16_overflow.cuh"
 #include "cagra_ace.cuh"
+#include "cagra_build_brute_force.cuh"
+#include "cagra_helpers.hpp"
 #include "cagra_search.cuh"
 #include "graph_core.cuh"
 #include <cuvs/preprocessing/quantize/pq.hpp>
@@ -42,7 +44,7 @@
 // TODO: This shouldn't be calling spatial/knn APIs
 #include "../ann_utils.cuh"
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <array>
@@ -88,30 +90,6 @@ void check_graph_degree(size_t& intermediate_degree, size_t& graph_degree, size_
   }
 }
 
-template <typename IdxT>
-void write_to_graph(raft::host_matrix_view<IdxT, int64_t, raft::row_major> knn_graph,
-                    raft::host_matrix_view<int64_t, int64_t, raft::row_major> neighbors_host_view,
-                    size_t& num_self_included,
-                    size_t batch_size,
-                    size_t batch_offset)
-{
-  uint32_t node_degree = knn_graph.extent(1);
-  size_t top_k         = neighbors_host_view.extent(1);
-  // omit itself & write out
-  for (std::size_t i = 0; i < batch_size; i++) {
-    size_t vec_idx = i + batch_offset;
-    for (std::size_t j = 0, num_added = 0; j < top_k && num_added < node_degree; j++) {
-      const auto v = neighbors_host_view(i, j);
-      if (static_cast<size_t>(v) == vec_idx) {
-        num_self_included++;
-        continue;
-      }
-      knn_graph(vec_idx, num_added) = v;
-      num_added++;
-    }
-  }
-}
-
 template <typename DataT, typename IdxT, typename accessor>
 void refine_host_and_write_graph(
   raft::resources const& res,
@@ -154,7 +132,7 @@ void refine_host_and_write_graph(
     }
   }
 
-  write_to_graph(
+  helpers::write_to_graph(
     knn_graph, refined_neighbors_host_view, num_self_included, batch_size, batch_offset);
 }
 
@@ -267,7 +245,7 @@ void build_knn_graph(
   }
 
   // If the workspace is smaller than desired, put the I/O buffers into the large workspace.
-  rmm::device_async_resource_ref workspace_mr =
+  cuda::mr::device_resource_ref workspace_mr =
     use_large_workspace ? raft::resource::get_large_workspace_resource_ref(res)
                         : raft::resource::get_workspace_resource_ref(res);
 
@@ -403,7 +381,7 @@ void build_knn_graph(
 
       auto refined_neighbors_host_view = raft::make_host_matrix_view<int64_t, int64_t>(
         refined_neighbors_host.data_handle(), batch.size(), top_k);
-      write_to_graph(
+      helpers::write_to_graph(
         knn_graph, refined_neighbors_host_view, num_self_included, batch.size(), batch.offset());
     }
 
@@ -621,8 +599,8 @@ void reconstruct_vpq_queries(raft::resources const& res,
 // Query source:
 //   - omitted VPQ arguments: queries are read directly from `dev_query_view`
 //     (uncompressed build; the view is a slice of the resident padded device dataset, including
-//     CAGRA row padding). `cagra::detail::search_main` accepts that padded row width so search
-//     does not depad/re-pad the chunk.
+//     CAGRA row padding). `cagra::detail::search_main` accepts that padded row width and packs
+//     each search batch into a dense workspace buffer before the batched search.
 //   - VPQ arguments present: `dev_query_view` is ignored and each chunk of queries is reconstructed
 //     on the fly from the VPQ codes into `reconstructed_batch_queries` with CAGRA row padding,
 //     so we never materialize the whole (up to N x stride) reconstructed dataset.
@@ -1113,11 +1091,12 @@ inline void validate_cagra_knn_graph_build_constraints(index_params const& param
       std::holds_alternative<cagra::graph_build_params::iterative_search_params>(
         knn_build_params) ||
       std::holds_alternative<cagra::graph_build_params::nn_descent_params>(knn_build_params),
-    "IVF_PQ for CAGRA graph build does not support BitwiseHamming as a metric. Please "
+    "The selected CAGRA graph builder does not support BitwiseHamming as a metric. Please "
     "use nn-descent or the iterative CAGRA search build.");
   RAFT_EXPECTS(
     params.metric != cuvs::distance::DistanceType::CosineExpanded ||
       std::holds_alternative<cagra::graph_build_params::ivf_pq_params>(knn_build_params) ||
+      std::holds_alternative<cagra::graph_build_params::brute_force_params>(knn_build_params) ||
       std::holds_alternative<cagra::graph_build_params::nn_descent_params>(knn_build_params) ||
       std::holds_alternative<cagra::graph_build_params::gpipnn_params>(knn_build_params),
     "CosineExpanded distance is not supported for iterative CAGRA graph build.");
@@ -1148,7 +1127,8 @@ inline void validate_cagra_knn_graph_build_constraints(index_params const& param
 }
 
 /**
- * Iterative / IVF-PQ / NN-descent KNN graph construction and `optimize` → final host CAGRA graph.
+ * Iterative / IVF-PQ / NN-descent / brute-force KNN graph construction and `optimize` → final host
+ * CAGRA graph.
  *
  * @param knn_graph_dataset  mdspan passed to IVF-PQ / NN-descent `build_knn_graph` (any stride).
  */
@@ -1177,6 +1157,10 @@ auto build_cagra_host_graph_from_knn_params(raft::resources const& res,
       ivf_pq_params.build_params.metric = params.metric;
     }
     build_knn_graph(res, knn_graph_dataset, knn_graph->view(), ivf_pq_params);
+  } else if (std::holds_alternative<graph_build_params::brute_force_params>(knn_build_params)) {
+    auto brute_force_params = std::get<graph_build_params::brute_force_params>(knn_build_params);
+    brute_force_params.build_params.metric = params.metric;
+    build_knn_graph(res, knn_graph_dataset, knn_graph->view(), brute_force_params);
   } else {
     auto nn_descent_params =
       std::get<cagra::graph_build_params::nn_descent_params>(knn_build_params);
