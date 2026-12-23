@@ -518,7 +518,8 @@ public class CagraIndexImpl implements CagraIndex {
             var neighborsDP = allocateRMMSegment(cuvsRes, neighborsBytes);
             var distancesDP = allocateRMMSegment(cuvsRes, distancesBytes);
             var prefilterDP =
-                Prefilters.fill(cuvsRes, localArena, prefilter, prefilters, query.getNumDocs())) {
+                Prefilters.fill(cuvsRes, localArena, prefilter, prefilters, query.getNumDocs());
+            var searchParams = createCagraSearchParams(query.getCagraSearchParameters())) {
 
           var queryTensor = deviceQueryVectors.toTensor(localArena);
           long[] neighborsShape = {numQueries, topK};
@@ -536,7 +537,7 @@ public class CagraIndexImpl implements CagraIndex {
           var returnValue =
               cuvsCagraSearch(
                   cuvsRes,
-                  segmentFromSearchParams(localArena, query.getCagraSearchParameters()),
+                  searchParams.handle(),
                   cagraIndexReference.getMemorySegment(),
                   queryTensor,
                   neighborsTensor,
@@ -1035,6 +1036,9 @@ public class CagraIndexImpl implements CagraIndex {
 
   /**
    * Allocates the native CagraIndexParams data structures and fills the configured index parameters in.
+   *
+   * <p>The structs are allocated by libcuvs_c rather than in a Java arena, so that their size is the
+   * one libcuvs_c reads (see {@link CuVSParamsHelper#createCagraSearchParams}).
    */
   private static CloseableHandle segmentFromIndexParams(CagraIndexParams params) {
     var handles = new ArrayList<CloseableHandle>();
@@ -1050,9 +1054,11 @@ public class CagraIndexImpl implements CagraIndex {
     return new CompositeCloseableHandle(indexPtr, handles);
   }
 
-  private static void populateNativeIndexParams(
-      MemorySegment indexPtr, CagraIndexParams params, List<CloseableHandle> handles) {
-
+  /**
+   * Fills in the fields of {@code cuvsCagraIndexParams} itself, leaving {@code graph_build_params}
+   * as it is. Also used by {@link TieredIndexImpl} for the CAGRA part of a tiered index.
+   */
+  static void populateIndexParamsFields(MemorySegment indexPtr, CagraIndexParams params) {
     cuvsCagraIndexParams.intermediate_graph_degree(indexPtr, params.getIntermediateGraphDegree());
     cuvsCagraIndexParams.graph_degree(indexPtr, params.getGraphDegree());
     cuvsCagraIndexParams.variable_graph_degree_fraction(
@@ -1061,6 +1067,12 @@ public class CagraIndexImpl implements CagraIndex {
     cuvsCagraIndexParams.build_algo(indexPtr, params.getCagraGraphBuildAlgo().value);
     cuvsCagraIndexParams.nn_descent_niter(indexPtr, params.getNNDescentNumIterations());
     cuvsCagraIndexParams.metric(indexPtr, params.getCuvsDistanceType().value);
+  }
+
+  private static void populateNativeIndexParams(
+      MemorySegment indexPtr, CagraIndexParams params, List<CloseableHandle> handles) {
+
+    populateIndexParamsFields(indexPtr, params);
 
     if (params.getCagraGraphBuildAlgo().equals(CagraGraphBuildAlgo.IVF_PQ)) {
 
@@ -1140,30 +1152,6 @@ public class CagraIndexImpl implements CagraIndex {
 
       cuvsCagraIndexParams.graph_build_params(indexPtr, cuvsAceParamsMemorySegment);
     }
-  }
-
-  /**
-   * Allocates the configured search parameters in the MemorySegment.
-   */
-  private MemorySegment segmentFromSearchParams(Arena arena, CagraSearchParams params) {
-    MemorySegment seg = cuvsCagraSearchParams.allocate(arena);
-    cuvsCagraSearchParams.max_queries(seg, params.getMaxQueries());
-    cuvsCagraSearchParams.itopk_size(seg, params.getITopKSize());
-    cuvsCagraSearchParams.max_iterations(seg, params.getMaxIterations());
-    if (params.getCagraSearchAlgo() != null) {
-      cuvsCagraSearchParams.algo(seg, params.getCagraSearchAlgo().value);
-    }
-    cuvsCagraSearchParams.team_size(seg, params.getTeamSize());
-    cuvsCagraSearchParams.search_width(seg, params.getSearchWidth());
-    cuvsCagraSearchParams.min_iterations(seg, params.getMinIterations());
-    cuvsCagraSearchParams.thread_block_size(seg, params.getThreadBlockSize());
-    if (params.getHashMapMode() != null) {
-      cuvsCagraSearchParams.hashmap_mode(seg, params.getHashMapMode().value);
-    }
-    cuvsCagraSearchParams.hashmap_max_fill_rate(seg, params.getHashMapMaxFillRate());
-    cuvsCagraSearchParams.num_random_samplings(seg, params.getNumRandomSamplings());
-    cuvsCagraSearchParams.rand_xor_mask(seg, params.getRandXORMask());
-    return seg;
   }
 
   public static CagraIndex.Builder newBuilder(CuVSResources cuvsResources) {

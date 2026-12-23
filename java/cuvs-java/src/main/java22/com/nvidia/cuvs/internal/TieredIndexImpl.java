@@ -4,6 +4,8 @@
  */
 package com.nvidia.cuvs.internal;
 
+import static com.nvidia.cuvs.internal.CuVSParamsHelper.createCagraIndexParams;
+import static com.nvidia.cuvs.internal.CuVSParamsHelper.createCagraSearchParams;
 import static com.nvidia.cuvs.internal.CuVSParamsHelper.createTieredIndexParams;
 import static com.nvidia.cuvs.internal.common.CloseableRMMAllocation.allocateRMMSegment;
 import static com.nvidia.cuvs.internal.common.LinkerHelper.C_FLOAT;
@@ -18,12 +20,13 @@ import static com.nvidia.cuvs.internal.common.Util.prepareTensor;
 import static com.nvidia.cuvs.internal.panama.headers_h.*;
 
 import com.nvidia.cuvs.*;
+import com.nvidia.cuvs.CagraIndexParams.CagraGraphBuildAlgo;
 import com.nvidia.cuvs.CuVSMatrix;
 import com.nvidia.cuvs.internal.common.CloseableHandle;
+import com.nvidia.cuvs.internal.common.CompositeCloseableHandle;
 import com.nvidia.cuvs.internal.common.Prefilters;
 import com.nvidia.cuvs.internal.common.Util;
 import com.nvidia.cuvs.internal.panama.cuvsCagraIndexParams;
-import com.nvidia.cuvs.internal.panama.cuvsCagraSearchParams;
 import com.nvidia.cuvs.internal.panama.cuvsFilter;
 import com.nvidia.cuvs.internal.panama.cuvsTieredIndexParams;
 import java.io.InputStream;
@@ -31,6 +34,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SequenceLayout;
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Objects;
 
@@ -113,7 +117,7 @@ public class TieredIndexImpl implements TieredIndex {
       try (var resourceAccess = resources.access();
           var indexParamsHandle =
               tieredIndexParameters != null
-                  ? segmentFromIndexParams(localArena, tieredIndexParameters)
+                  ? segmentFromIndexParams(tieredIndexParameters)
                   : CloseableHandle.NULL) {
 
         MemorySegment indexParamsMemorySegment = indexParamsHandle.handle();
@@ -192,7 +196,8 @@ public class TieredIndexImpl implements TieredIndex {
 
         MemorySegment prefilter = cuvsFilter.allocate(localArena);
         // Allocate DEVICE memory for all data
-        try (var queriesDP = allocateRMMSegment(cuvsRes, queriesBytes);
+        try (var searchParams = createCagraSearchParams(query.getCagraSearchParameters());
+            var queriesDP = allocateRMMSegment(cuvsRes, queriesBytes);
             var neighborsDP = allocateRMMSegment(cuvsRes, neighborsBytes);
             var distancesDP = allocateRMMSegment(cuvsRes, distancesBytes);
             var prefilterDP =
@@ -237,7 +242,7 @@ public class TieredIndexImpl implements TieredIndex {
           returnValue =
               cuvsTieredIndexSearch(
                   cuvsRes,
-                  segmentFromSearchParams(query.getCagraSearchParameters(), localArena),
+                  searchParams.handle(),
                   tieredIndexReference.getMemorySegment(),
                   queriesTensor,
                   neighborsTensor,
@@ -348,80 +353,64 @@ public class TieredIndexImpl implements TieredIndex {
   }
 
   /**
-   * Allocates the configured index parameters in the MemorySegment.
+   * Creates the native tiered index parameters and fills the configured ones in.
+   *
+   * <p>The CAGRA parameters are allocated by libcuvs_c, like those of a {@link CagraIndex}: a struct
+   * allocated in Java would be sized by this jar's generated layout, too small for a newer libcuvs_c
+   * that appended a field to it. {@code cuvsTieredIndexParamsDestroy} does not free {@code
+   * cagra_params}, so the returned handle frees them itself.
+   *
+   * <p>The graph build parameters (IVF-PQ, ACE) of the {@link CagraIndexParams} are not passed on:
+   * libcuvs_c picks them, for IVF-PQ from the size of the dataset.
    */
+  private static CloseableHandle segmentFromIndexParams(TieredIndexParams params) {
+    var handles = new ArrayList<CloseableHandle>();
+    try {
+      CloseableHandle paramsHandle = createTieredIndexParams();
+      handles.add(paramsHandle);
+      MemorySegment seg = paramsHandle.handle();
 
-  /**
-   * Allocates the configured index parameters in a MemorySegment and returns a CloseableHandle
-   * for safe resource management.
-   */
-  private static CloseableHandle segmentFromIndexParams(Arena arena, TieredIndexParams params) {
-    CloseableHandle paramsHandle = createTieredIndexParams();
-    MemorySegment seg = paramsHandle.handle();
+      // Get the metric from CagraParams if available, otherwise use TieredIndex metric
+      CagraIndexParams cagraParams = params.getCagraParams();
+      int metric;
+      if (cagraParams != null) {
+        metric = cagraParams.getCuvsDistanceType().value;
+      } else {
+        metric =
+            switch (params.getMetric()) {
+              case L2 -> 0;
+              case INNER_PRODUCT -> 1;
+              default ->
+                  throw new IllegalArgumentException("Unsupported metric: " + params.getMetric());
+            };
+      }
+      cuvsTieredIndexParams.metric(seg, metric);
+      int algo = 0; // CUVS_TIERED_INDEX_ALGO_CAGRA
+      cuvsTieredIndexParams.algo(seg, algo);
+      cuvsTieredIndexParams.min_ann_rows(seg, params.getMinAnnRows());
+      cuvsTieredIndexParams.create_ann_index_on_extend(seg, params.isCreateAnnIndexOnExtend());
 
-    // Get the metric from CagraParams if available, otherwise use TieredIndex metric
-    int metric;
-    if (params.getCagraParams() != null) {
-      metric = params.getCagraParams().getCuvsDistanceType().value;
-    } else {
-      metric =
-          switch (params.getMetric()) {
-            case L2 -> 0;
-            case INNER_PRODUCT -> 1;
-            default ->
-                throw new IllegalArgumentException("Unsupported metric: " + params.getMetric());
-          };
+      if (cagraParams != null) {
+        CloseableHandle cagraParamsHandle = createCagraIndexParams();
+        handles.add(cagraParamsHandle);
+        MemorySegment cagraParamsSeg = cagraParamsHandle.handle();
+        CagraIndexImpl.populateIndexParamsFields(cagraParamsSeg, cagraParams);
+        if (cagraParams.getCagraGraphBuildAlgo() != CagraGraphBuildAlgo.IVF_PQ) {
+          // cuvsCagraIndexParamsCreate allocates empty IVF-PQ parameters here, which libcuvs_c
+          // would
+          // misread as those of another algorithm.
+          cuvsCagraIndexParams.graph_build_params(cagraParamsSeg, MemorySegment.NULL);
+        }
+        cuvsTieredIndexParams.cagra_params(seg, cagraParamsSeg);
+      }
+      cuvsTieredIndexParams.ivf_flat_params(seg, MemorySegment.NULL);
+      cuvsTieredIndexParams.ivf_pq_params(seg, MemorySegment.NULL);
+
+      return new CompositeCloseableHandle(seg, handles);
+    } catch (RuntimeException | Error e) {
+      new CompositeCloseableHandle(MemorySegment.NULL, handles).close();
+      throw e;
     }
-    cuvsTieredIndexParams.metric(seg, metric);
-    int algo = 0; // CUVS_TIERED_INDEX_ALGO_CAGRA
-    cuvsTieredIndexParams.algo(seg, algo);
-    cuvsTieredIndexParams.min_ann_rows(seg, params.getMinAnnRows());
-    cuvsTieredIndexParams.create_ann_index_on_extend(seg, params.isCreateAnnIndexOnExtend());
-
-    CagraIndexParams cagraParams = params.getCagraParams();
-    if (cagraParams != null) {
-      MemorySegment cagraParamsSeg = cuvsCagraIndexParams.allocate(arena);
-      cuvsCagraIndexParams.intermediate_graph_degree(
-          cagraParamsSeg, cagraParams.getIntermediateGraphDegree());
-      cuvsCagraIndexParams.graph_degree(cagraParamsSeg, cagraParams.getGraphDegree());
-      cuvsCagraIndexParams.variable_graph_degree_fraction(
-          cagraParamsSeg, cagraParams.getVariableGraphDegreeFraction());
-      cuvsCagraIndexParams.guarantee_connectivity(
-          cagraParamsSeg, cagraParams.isGuaranteeConnectivity());
-      cuvsCagraIndexParams.build_algo(cagraParamsSeg, cagraParams.getCagraGraphBuildAlgo().value);
-      cuvsCagraIndexParams.nn_descent_niter(
-          cagraParamsSeg, cagraParams.getNNDescentNumIterations());
-      cuvsCagraIndexParams.metric(cagraParamsSeg, metric);
-      cuvsTieredIndexParams.cagra_params(seg, cagraParamsSeg);
-    }
-    cuvsTieredIndexParams.ivf_flat_params(seg, MemorySegment.NULL);
-    cuvsTieredIndexParams.ivf_pq_params(seg, MemorySegment.NULL);
-
-    return paramsHandle;
-  }
-
-  /**
-   * Allocates the configured search parameters in the MemorySegment.
-   */
-  private MemorySegment segmentFromSearchParams(CagraSearchParams params, Arena arena) {
-    MemorySegment seg = cuvsCagraSearchParams.allocate(arena);
-    cuvsCagraSearchParams.max_queries(seg, params.getMaxQueries());
-    cuvsCagraSearchParams.itopk_size(seg, params.getITopKSize());
-    cuvsCagraSearchParams.max_iterations(seg, params.getMaxIterations());
-    if (params.getCagraSearchAlgo() != null) {
-      cuvsCagraSearchParams.algo(seg, params.getCagraSearchAlgo().value);
-    }
-    cuvsCagraSearchParams.team_size(seg, params.getTeamSize());
-    cuvsCagraSearchParams.search_width(seg, params.getSearchWidth());
-    cuvsCagraSearchParams.min_iterations(seg, params.getMinIterations());
-    cuvsCagraSearchParams.thread_block_size(seg, params.getThreadBlockSize());
-    if (params.getHashMapMode() != null) {
-      cuvsCagraSearchParams.hashmap_mode(seg, params.getHashMapMode().value);
-    }
-    cuvsCagraSearchParams.hashmap_max_fill_rate(seg, params.getHashMapMaxFillRate());
-    cuvsCagraSearchParams.num_random_samplings(seg, params.getNumRandomSamplings());
-    cuvsCagraSearchParams.rand_xor_mask(seg, params.getRandXORMask());
-    return seg;
   }
 
   /**
