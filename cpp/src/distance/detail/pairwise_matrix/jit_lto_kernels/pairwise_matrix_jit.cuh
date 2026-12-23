@@ -9,7 +9,6 @@
 
 #include <cuvs/detail/jit_lto/common_fragments.hpp>
 #include <distance/detail/distance_ops/all_ops.cuh>
-#include <distance/detail/kernels/rbf_fin_op.cuh>
 #include <distance/detail/pairwise_distance_base.cuh>
 #include <distance/detail/pairwise_matrix/dispatch_layout.cuh>
 #include <distance/detail/pairwise_matrix/params.cuh>
@@ -72,11 +71,6 @@ struct pairwise_fin_op_tag {
 template <>
 struct pairwise_fin_op_tag<raft::identity_op> {
   using type = tag_fin_op_identity;
-};
-
-template <typename OutT>
-struct pairwise_fin_op_tag<cuvs::distance::kernels::rbf_fin_op<OutT>> {
-  using type = tag_fin_op_rbf;
 };
 
 template <typename FinOpT>

@@ -11,7 +11,6 @@ struct tag_layout_row {};
 struct tag_layout_col {};
 
 struct tag_fin_op_identity {};
-struct tag_fin_op_rbf {};
 
 struct tag_distance_bitwise_hamming {};
 struct tag_distance_canberra {};

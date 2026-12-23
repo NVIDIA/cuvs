@@ -1,9 +1,8 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "detail/kernels/rbf_fin_op.cuh"  // rbf_fin_op
 #include "distance-inl.cuh"
 
 /*
@@ -106,38 +105,6 @@ instantiate_cuvs_distance_distance(
 
 #undef instantiate_cuvs_distance_distance_by_algo
 #undef instantiate_cuvs_distance_distance
-
-// The following two instances are used in test/distance/gram.cu. Note the use
-// of int64_t for the index type.
-#define instantiate_cuvs_distance_distance_extra(DistT, DataT, AccT, OutT, FinalLambda, IdxT) \
-  template void cuvs::distance::distance<DistT, DataT, AccT, OutT, FinalLambda, IdxT>(        \
-    raft::resources const& handle,                                                            \
-    const DataT* x,                                                                           \
-    const DataT* y,                                                                           \
-    OutT* dist,                                                                               \
-    IdxT m,                                                                                   \
-    IdxT n,                                                                                   \
-    IdxT k,                                                                                   \
-    void* workspace,                                                                          \
-    size_t worksize,                                                                          \
-    FinalLambda fin_op,                                                                       \
-    bool isRowMajor,                                                                          \
-    DataT metric_arg)
-
-instantiate_cuvs_distance_distance_extra(cuvs::distance::DistanceType::L2Unexpanded,
-                                         float,
-                                         float,
-                                         float,
-                                         cuvs::distance::kernels::rbf_fin_op<float>,
-                                         int64_t);
-instantiate_cuvs_distance_distance_extra(cuvs::distance::DistanceType::L2Unexpanded,
-                                         double,
-                                         double,
-                                         double,
-                                         cuvs::distance::kernels::rbf_fin_op<double>,
-                                         int64_t);
-
-#undef instantiate_cuvs_distance_distance_extra
 
 #define instantiate_cuvs_distance_getWorkspaceSize(DistT, DataT, AccT, OutT, IdxT)             \
   template size_t cuvs::distance::getWorkspaceSize<DistT, DataT, AccT, OutT, IdxT>(            \

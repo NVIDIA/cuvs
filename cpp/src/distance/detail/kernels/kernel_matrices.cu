@@ -3,15 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../../../distance/distance.cuh"
 #include <cuvs/distance/grammian.hpp>
 
-#include "rbf_fin_op.cuh"
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/gemm.cuh>
 #include <raft/linalg/norm.cuh>
 #include <raft/sparse/linalg/norm.cuh>
 #include <raft/util/cuda_utils.cuh>
+#include <rmm/device_uvector.hpp>
 
 namespace cuvs::distance::kernels {
 
@@ -261,41 +259,6 @@ void PolynomialKernel<math_t, exp_t>::evaluate(raft::resources const& handle,
               raft::resource::get_cuda_stream(handle).get());
 }
 
-/** Evaluate the Gram matrix using the legacy interface.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1 (usually it is n1)
- * @param ld2 leading dimension of x2 (usually it is n2)
- * @param ld_out leading dimension of out (usually it is n1)
- */
-template <typename math_t, typename exp_t>
-[[deprecated]] void PolynomialKernel<math_t, exp_t>::evaluate(const math_t* x1,
-                                                              int n1,
-                                                              int n_cols,
-                                                              const math_t* x2,
-                                                              int n2,
-                                                              math_t* out,
-                                                              bool is_row_major,
-                                                              cudaStream_t stream,
-                                                              int ld1,
-                                                              int ld2,
-                                                              int ld_out)
-{
-  ASSERT(GramMatrixBase<math_t>::legacy_interface,
-         "Legacy interface can only be used with legacy ctor.");
-  GramMatrixBase<math_t>::linear(
-    x1, n1, n_cols, x2, n2, out, is_row_major, stream, ld1, ld2, ld_out);
-  applyKernel(out, ld_out, n1, n2, is_row_major, stream);
-}
-
 /**
  * Create a kernel matrix using tanh kernel function.
  */
@@ -410,41 +373,6 @@ void TanhKernel<math_t>::evaluate(raft::resources const& handle,
               out.extent(1),
               is_row_major,
               raft::resource::get_cuda_stream(handle).get());
-}
-
-/** Evaluate the Gram matrix using the legacy interface.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1 (usually it is n1)
- * @param ld2 leading dimension of x2 (usually it is n2)
- * @param ld_out leading dimension of out (usually it is n1)
- */
-template <typename math_t>
-[[deprecated]] void TanhKernel<math_t>::evaluate(const math_t* x1,
-                                                 int n1,
-                                                 int n_cols,
-                                                 const math_t* x2,
-                                                 int n2,
-                                                 math_t* out,
-                                                 bool is_row_major,
-                                                 cudaStream_t stream,
-                                                 int ld1,
-                                                 int ld2,
-                                                 int ld_out)
-{
-  ASSERT(GramMatrixBase<math_t>::legacy_interface,
-         "Legacy interface can only be used with legacy ctor.");
-  GramMatrixBase<math_t>::linear(
-    x1, n1, n_cols, x2, n2, out, is_row_major, stream, ld1, ld2, ld_out);
-  applyKernel(out, ld_out, n1, n2, is_row_major, stream);
 }
 
 /**
@@ -660,69 +588,6 @@ void RBFKernel<math_t>::evaluate(raft::resources const& handle,
               norm_x2,
               is_row_major,
               raft::resource::get_cuda_stream(handle).get());
-}
-
-/** Evaluate the Gram matrix using the legacy interface.
- *
- * @param [in] x1 device array of vectors, size [n1*n_cols]
- * @param [in] n1 number vectors in x1
- * @param [in] n_cols number of columns (features) in x1 and x2
- * @param [in] x2 device array of vectors, size [n2*n_cols]
- * @param [in] n2 number vectors in x2
- * @param [out] out device buffer to store the Gram matrix, size [n1*n2]
- * @param [in] is_row_major whether the input and output matrices are in row
- *        major format
- * @param [in] stream cuda stream
- * @param ld1 leading dimension of x1 (usually it is n1)
- * @param ld2 leading dimension of x2 (usually it is n2)
- * @param ld_out leading dimension of out (usually it is n1)
- */
-template <typename math_t>
-[[deprecated]] void RBFKernel<math_t>::evaluate(const math_t* x1,
-                                                int n1,
-                                                int n_cols,
-                                                const math_t* x2,
-                                                int n2,
-                                                math_t* out,
-                                                bool is_row_major,
-                                                cudaStream_t stream,
-                                                int ld1,
-                                                int ld2,
-                                                int ld_out)
-{
-  ASSERT(GramMatrixBase<math_t>::legacy_interface,
-         "Legacy interface can only be used with legacy ctor.");
-  int minor1    = is_row_major ? n_cols : n1;
-  int minor2    = is_row_major ? n_cols : n2;
-  int minor_out = is_row_major ? n2 : n1;
-  ASSERT(ld1 == minor1, "RBF Kernel distance does not support ld1 parameter");
-  ASSERT(ld2 == minor2, "RBF Kernel distance does not support ld2 parameter");
-  ASSERT(ld_out == minor_out, "RBF Kernel distance does not support ld_out parameter");
-
-  math_t gain   = this->gain;
-  using index_t = int64_t;
-
-  rbf_fin_op fin_op{gain};
-
-  raft::resources handle;
-  raft::resource::set_cuda_stream(handle, stream);
-
-  cuvs::distance::distance<cuvs::distance::DistanceType::L2Unexpanded,
-                           math_t,
-                           math_t,
-                           math_t,
-                           decltype(fin_op),
-                           index_t>(handle,
-                                    const_cast<math_t*>(x1),
-                                    const_cast<math_t*>(x2),
-                                    out,
-                                    n1,
-                                    n2,
-                                    n_cols,
-                                    NULL,
-                                    0,
-                                    fin_op,
-                                    is_row_major);
 }
 
 template class PolynomialKernel<float, int>;

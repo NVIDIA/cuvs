@@ -6,7 +6,6 @@
 
 #include "../distance_ops/all_ops.cuh"    // ops::*
 #include "../distance_ops/cutlass.cuh"    // ops::has_cutlass_op
-#include "../kernels/rbf_fin_op.cuh"      // rbf_fin_op
 #include "../pairwise_matrix/params.cuh"  // pairwise_matrix_params
 #include <raft/core/operators.hpp>        // raft::identity_op
 #include <raft/util/raft_explicit.hpp>    // RAFT_EXPLICIT
@@ -59,14 +58,6 @@ void pairwise_matrix_dispatch(OpT distance_op,
   instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
     OpT, half, float, float, raft::identity_op, IdxT);
 
-#define instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo(OpT, IdxT, FinOpT) \
-  instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
-    OpT, float, float, float, FinOpT<float>, IdxT);                                          \
-  instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
-    OpT, double, double, double, FinOpT<double>, IdxT);                                      \
-  instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
-    OpT, half, float, float, FinOpT<float>, IdxT);
-
 #define instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_bitwise_hamming(OpT,  \
                                                                                           IdxT) \
   instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                    \
@@ -81,8 +72,6 @@ void pairwise_matrix_dispatch(OpT distance_op,
  * After adding an instance here, make sure to also add the instance there.
  */
 
-// The following two instances are used in the RBF kernel object. Note the use of int64_t for the
-// index type.
 instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default(
   cuvs::distance::detail::ops::canberra_distance_op, int);
 instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default(
@@ -111,8 +100,6 @@ instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default(
   cuvs::distance::detail::ops::lp_unexp_distance_op, int);
 instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default(
   cuvs::distance::detail::ops::russel_rao_distance_op, int);
-instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo(
-  cuvs::distance::detail::ops::l2_unexp_distance_op, int64_t, cuvs::distance::kernels::rbf_fin_op);
 
 instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default(
   cuvs::distance::detail::ops::l2_exp_distance_op, int64_t);
@@ -121,5 +108,5 @@ instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_bitwise_hammin
   cuvs::distance::detail::ops::bitwise_hamming_distance_op, int64_t);
 
 #undef instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_bitwise_hamming
-#undef instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo
+#undef instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_default
 #undef instantiate_cuvs_distance_detail_pairwise_matrix_dispatch
