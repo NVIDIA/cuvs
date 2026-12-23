@@ -32,6 +32,7 @@
 #include <raft/random/permute.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -481,6 +482,62 @@ void shuffleAndGather(raft::resources const& handle,
                        stream);
 }
 
+inline void* reserve_aligned_workspace(rmm::device_uvector<char>& workspace,
+                                       std::size_t workspace_bytes,
+                                       std::size_t alignment,
+                                       cuda::stream_ref stream)
+{
+  RAFT_EXPECTS(alignment > 0, "top_1_nn workspace alignment must be positive");
+  if (workspace_bytes == 0) { return nullptr; }
+  const auto required_bytes = workspace_bytes + alignment - 1;
+  if (workspace.size() < required_bytes) { workspace.resize(required_bytes, stream); }
+  const auto candidate = reinterpret_cast<std::uintptr_t>(workspace.data());
+  const auto aligned   = (candidate + alignment - 1) / alignment * alignment;
+  return reinterpret_cast<void*>(aligned);
+}
+
+/** Packed workspace for one nearest-centroid assignment shape. */
+struct min_cluster_1nn_layout {
+  bool compute_x_norms;
+  bool need_y_norms;
+  std::size_t alignment;
+  std::size_t workspace_offset;
+  std::size_t x_norm_offset;
+  std::size_t y_norm_offset;
+  std::size_t storage_bytes;
+};
+
+template <typename DataT, typename IndexT>
+min_cluster_1nn_layout make_min_cluster_1nn_layout(
+  const cuvs::distance::detail::Top1nnPlan<IndexT>& plan,
+  bool has_native_x_norms,
+  bool has_tf32_x_norms)
+{
+  using cuvs::distance::detail::Top1nnNormPolicy;
+  const bool compute_x_norms =
+    plan.norm_policy == Top1nnNormPolicy::Tf32
+      ? !has_tf32_x_norms
+      : plan.norm_policy == Top1nnNormPolicy::Native && !has_native_x_norms;
+  const bool need_y_norms = plan.norm_policy != Top1nnNormPolicy::None;
+  const auto alignment    = std::max<std::size_t>(
+    {256, plan.output_alignment, plan.workspace_alignment, plan.norm_alignment});
+  const auto workspace_offset = raft::round_up_safe(plan.output_bytes, alignment);
+  const auto x_norm_offset =
+    raft::round_up_safe(workspace_offset + plan.workspace_bytes, alignment);
+  const auto y_norm_offset = raft::round_up_safe(
+    x_norm_offset + (compute_x_norms ? sizeof(DataT) * static_cast<std::size_t>(plan.m) : 0),
+    alignment);
+  const auto storage_bytes =
+    y_norm_offset + (need_y_norms ? sizeof(DataT) * static_cast<std::size_t>(plan.n) : 0);
+  return {compute_x_norms,
+          need_y_norms,
+          alignment,
+          workspace_offset,
+          x_norm_offset,
+          y_norm_offset,
+          storage_bytes};
+}
+
 // Calculates the nearest centroid and distance for every sample in X. The result owns no storage;
 // its pointers refer to backend-native data in output_storage.
 template <typename DataT, typename IndexT>
@@ -499,7 +556,8 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
   cuvs::distance::detail::Top1nnBackend backend = cuvs::distance::detail::Top1nnBackend::Auto,
   // Required (and only used) with Top1nnBackend::Cagra: index built over `centroids`.
   const cuvs::distance::detail::top_1_nn_cagra_index* ann_index = nullptr,
-  bool need_compute_distance                                    = true);
+  bool need_compute_distance                                    = true,
+  const min_cluster_1nn_layout* workspace_layout                = nullptr);
 
 #define EXTERN_TEMPLATE_MIN_CLUSTER_AND_DISTANCE(DataT, IndexT)   \
   extern template MinClusterAndDistanceResult<DataT, IndexT>      \
@@ -517,7 +575,8 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
     std::optional<raft::device_vector_view<const DataT, IndexT>>, \
     cuvs::distance::detail::Top1nnBackend,                        \
     const cuvs::distance::detail::top_1_nn_cagra_index*,          \
-    bool);
+    bool,                                                         \
+    const min_cluster_1nn_layout*);
 
 EXTERN_TEMPLATE_MIN_CLUSTER_AND_DISTANCE(float, int64_t)
 EXTERN_TEMPLATE_MIN_CLUSTER_AND_DISTANCE(float, int)
