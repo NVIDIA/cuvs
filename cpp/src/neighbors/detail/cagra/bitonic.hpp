@@ -6,6 +6,8 @@
 
 // TODO: This shouldn't be calling RAFT detail APIs
 #include <raft/core/detail/macros.hpp>
+#include <raft/util/cuda_dev_essentials.cuh>
+#include <raft/util/cudart_utils.hpp>
 
 #include <cstdint>
 
@@ -33,15 +35,15 @@ RAFT_DEVICE_INLINE_FUNCTION void swap_if_needed(K& k0,
                                                 const unsigned lane_offset,
                                                 const bool asc)
 {
-  auto k1 = __shfl_xor_sync(~0u, k0, lane_offset);
-  auto v1 = __shfl_xor_sync(~0u, v0, lane_offset);
+  auto k1 = __shfl_xor_sync(raft::warp_full_mask(), k0, lane_offset);
+  auto v1 = __shfl_xor_sync(raft::warp_full_mask(), v0, lane_offset);
   if ((k0 != k1) && ((k0 < k1) != asc)) {
     k0 = k1;
     v0 = v1;
   }
 }
 
-template <class K, class V, unsigned N, unsigned warp_size = 32>
+template <class K, class V, unsigned N, unsigned warp_size = raft::WarpSize>
 struct warp_merge_core {
   RAFT_DEVICE_INLINE_FUNCTION void operator()(K k[N],
                                               V v[N],
@@ -217,13 +219,13 @@ struct warp_merge_core<K, V, 1, warp_size> {
 
 }  // namespace detail
 
-template <class K, class V, unsigned N, unsigned warp_size = 32>
+template <class K, class V, unsigned N, unsigned warp_size = raft::WarpSize>
 RAFT_DEVICE_INLINE_FUNCTION void warp_merge(K k[N], V v[N], unsigned range, const bool asc = true)
 {
   detail::warp_merge_core<K, V, N, warp_size>{}(k, v, range, asc);
 }
 
-template <class K, class V, unsigned N, unsigned warp_size = 32>
+template <class K, class V, unsigned N, unsigned warp_size = raft::WarpSize>
 RAFT_DEVICE_INLINE_FUNCTION void warp_sort(K k[N], V v[N], const bool asc = true)
 {
 #pragma unroll
