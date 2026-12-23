@@ -5,8 +5,8 @@ fixed in this series, and how the fix was re-checked. A finding that turned out 
 kept, with the reason.
 
 IDs are local to this file: BK best-k pruning and finalize, RR the owning form's re-runs, ST statuses,
-HA host arithmetic, DW the deferred exact level's memory, SZ serialization, CA calibration, PR a probe
-rule that is not part of this code, FD the file reader's descriptors.
+HA host arithmetic, DW the deferred exact level's memory, SZ serialization, CA calibration, FD the
+file reader's descriptors.
 
 **Severity:**
 - critical: wrong results reported as correct, or a memory-safety problem;
@@ -30,8 +30,6 @@ rule that is not part of this code, FD the file reader's descriptors.
 | SZ-2 | code reading | level files: serialize | SZ-1's truncation through the states with neither host levels nor a level file. | minor | fixed, re-verified |
 | SZ-3 | code reading | row files: reorder from a serialized index | `reorder_rows(res, index_path, in, out_path)` did not refuse an `out_path` naming the index file, so the finished row file replaced the serialized index. | minor | fixed, re-verified |
 | CA-1 | code reading | calibration identity | The calibration of int8 / uint8 IVF-Flat indexes worked in other units than the planner. | major | fixed, re-verified |
-| PR-1 | exact rounding | a per-list radius probe rule | For cosine distance, an upper bound divided by a lower bound whatever the numerator's sign, so a list holding an in-range row could be skipped. | critical | fixed; the rule is not part of this code |
-| PR-2 | fp error analysis | a per-list radius probe rule | The fp64 margins of the list radii hold only up to about 1.8e5 dimensions, with no check. | minor | fixed; the rule is not part of this code |
 | FD-1 | host test | file reader descriptors | With per-thread descriptors and no cap, a reader opened `io_threads` descriptors until an open failed, so near `RLIMIT_NOFILE` it took every free one, and other opens in the process then failed with EMFILE. | minor | fixed, re-verified |
 | FD-2 | host test | file reader descriptors | With FD-1's cap computed by each reader on its own, readers whose first reads start together counted the same free descriptors and together took the reserve, then every descriptor. | minor | fixed, re-verified |
 
@@ -150,18 +148,6 @@ rule that is not part of this code, FD the file reader's descriptors.
   - The excess over the rows reaches 3 · 4096 − 2 · sizeof(T) bytes. For example, one 1026-dimension
     float row at offset 4092 gets 16,384 bytes.
 - **Fix:** the docs say "plus less than 12 KiB", which is `alloc_lt`.
-
-## PR-1 and PR-2: a per-list radius probe rule (not part of this code)
-
-- A rule that probes IVF-Flat lists by a certified per-list radius was checked; it is not part of
-  this code.
-- **PR-1, found by** an exact-rounding simulation: for cosine distance the rule divided by the lower
-  bound of the denominator whatever the numerator's sign. With a centroid more than 90° from the
-  query, the quotient was pushed down, so the rule could skip a list holding an in-range row and still
-  report the row complete. Fix: the denominator's bound chosen by the numerator's sign, with a test.
-- **PR-2:** the list radii's fp64 margins hold only up to about 1.8e5 dimensions. Fix: a dimension
-  cap.
-- The bit-plane certified probe rule has no such division (`fp/bitplane_certified_check.py`).
 
 ## DW-1, DW-2, DW-3 and DW-4: the deferred exact level's memory
 

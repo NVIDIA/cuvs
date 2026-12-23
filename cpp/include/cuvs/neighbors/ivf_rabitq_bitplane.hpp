@@ -131,24 +131,20 @@ struct bitplane_index_params : cuvs::neighbors::index_params {
   factor_dtype level0_factors = factor_dtype::float32;
   /**
    * The padding of the refine levels' records (see `record_layout`; `bitplane_index` gives the
-   * memory each layout takes and the speed it buys with refine levels in pinned host memory). With
-   * every level in device memory, the layout does not change the search speed (within 1%).
+   * memory each layout takes and the speed it buys with refine levels in pinned host memory).
    */
   record_layout refine_records = record_layout::aligned;
   /** The number of iterations searching for k-means centers. */
   uint32_t kmeans_n_iters = 20;
   /**
-   * The k-means that trains the list centers: balanced (`KMeansBalanced`, the default: lists of
-   * about equal size) or Lloyd's (`KMeans`: random initial centers from the training sample, at
-   * most `kmeans_n_iters` iterations, squared L2 distances for every metric, rows normalized for
-   * cosine; rows are then assigned to their nearest center in L2).
+   * The k-means that trains the list centers: balanced (`KMeansBalanced`, the default: cuVS's
+   * balanced k-means) or Lloyd's (`KMeans`: standard k-means, whose centers follow the data's
+   * clusters: random initial centers from the training sample, at most `kmeans_n_iters`
+   * iterations, squared L2 distances for every metric, rows normalized for cosine; rows are then
+   * assigned to their nearest center in L2).
    *
-   * A range search may prefer Lloyd's on clustered data: its centers follow the clusters, so
-   * each query's answer lies in fewer lists, the calibrated probe margins are tighter, and fewer
-   * rows are scanned for the same recall. The price is list-size skew: the work of a query
-   * depends on how large the lists it probes are, which widens the latency tail, and a batch
-   * whose queries probe the same large lists scans them in fewer, longer work units; the skew
-   * grows with the dataset, so check the list sizes (`list_sizes()`) at very large sizes.
+   * A search scans level 0 of every list it probes, so its work grows with the sizes of those
+   * lists: check the list sizes (`list_sizes()`) of a large index.
    */
   cuvs::cluster::kmeans::kmeans_type kmeans_type =
     cuvs::cluster::kmeans::kmeans_type::KMeansBalanced;
@@ -461,10 +457,9 @@ enum class io_mode : uint8_t {
  *
  * Both orders give the same answers. The positions go list by list, so in the index's order the
  * rows of a list are contiguous, and the rows a batch takes from a list share pages and coalesce
- * into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads
- * (on Deep-100M with 192-byte rows, {2,2,2} levels and batches of 128, about 2x fewer). `build`
- * writes an index-ordered file (`bitplane_index_params::row_file_path`), and `reorder_rows` writes
- * one from a dataset-order file; `row_positions` finds the rows of dataset ids in it.
+ * into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads.
+ * `build` writes an index-ordered file (`bitplane_index_params::row_file_path`), and `reorder_rows`
+ * writes one from a dataset-order file; `row_positions` finds the rows of dataset ids in it.
  */
 enum class row_order : uint8_t {
   dataset = 0,  ///< row i is the dataset's row i
@@ -517,12 +512,9 @@ struct row_file {
  * `host_levels` in pinned host memory (read from the file when it is attached), and the rest read
  * from the file while searching. A level file is a capacity option, not a speed option: use it when
  * the refine levels do not fit in host RAM. Refine-level reads are not pruned, so a search reads
- * far more from the drive. On Deep-100M {2,2,2} (batches of 128 queries, rows read `direct` in the
- * index's order) a level file read `direct` ran at 0.26-0.28x the speed of pinned levels uncapped
- * and 0.06x for best-k 100, limited by the drive's reads per second and bandwidth; read `buffered`
- * from a warm page cache it ran at 0.67-0.86x. It frees the pinned host memory of the levels it
- * serves (12.8 GB there). `host_levels` makes it a middle tier: the leading refine levels stay in
- * pinned host memory and only the later ones, which see fewer pairs, are read from the drive.
+ * far more from the drive. It frees the pinned host memory of the levels it serves. `host_levels`
+ * makes it a middle tier: the leading refine levels stay in pinned host memory and only the later
+ * ones, which see fewer pairs, are read from the drive.
  *
  * Building and loading: the build keeps every level in memory, the levels past `device_levels` in
  * pinned host memory (`bitplane_memory` estimates them: at a billion rows of 96 dimensions with
@@ -1576,8 +1568,8 @@ void row_positions(raft::resources const& res,
  *
  * Probing: with `probe_margins`, list `L` is probed for a query when its gap is within the
  * query's margin (see `cuvs::neighbors::compute_probe_margins`; +inf probes every list). Without
- * them, the certified rule probes exactly the lists that can hold a row within the radius (from
- * each list's largest residual norm), so probing loses nothing.
+ * them, the certified rule probes every list that can hold a row within the radius (an upper bound
+ * from each list's largest residual norm), so probing loses nothing.
  *
  * Stream-ordered, no host synchronization (when the rows are in device-accessible memory and no
  * refine level is read from a level file with `io_mode::buffered` or `io_mode::direct`). Then it

@@ -1880,7 +1880,7 @@ void range_search(raft::resources const& handle,
  *
  * As the caller-owned overload, but the output is sized by the call: `result` must have one row
  * per query (e.g. `raft::make_device_csr_matrix<float, int64_t, int64_t, int64_t>(res, n_queries,
- * index.size())`) and is resized, as `epsilon_neighborhood::compute` resizes its COO matrix. Its
+ * index.size())`) and is resized to the answer. Its
  * values are the distances and its column indices the dataset indices. The call searches every
  * query once, then searches again only the queries whose rows did not fit, with exactly the space
  * they need. The result is deterministic. It synchronizes with the host.

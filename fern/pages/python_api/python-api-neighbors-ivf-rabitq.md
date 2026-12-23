@@ -192,9 +192,9 @@ Every parameter left as None keeps the library default.
 | `bits_per_dim` | `int, default = 6` | The number of code bits per dimension, in [1, 8]. |
 | `level_bits` | `sequence of int, default = 2-bit levels` | The bits of every code level, most significant first, summing to ``bits_per_dim`` (the default needs an even ``bits_per_dim``). Level 0, the scanned level, has 1, 2 or 4 bits; later levels 1 to 4 bits. |
 | `level0_factors` | `str, default = "float32"` | Storage type of the level-0 correction factors, "float32" (16 bytes per row) or "float16" (8 bytes per row; the bounds stay rigorous). |
-| `refine_records` | `str, default = "aligned"` | The padding of the records of the refine levels (the levels after the first, which store one record of codes and factors per row): "aligned" (a multiple of 32 bytes, the sector the device reads: the fastest reads) or "packed" (a multiple of 16 bytes: almost no memory over the codes and factors, slightly slower reads). With 2-bit levels and 65 to 128 dimensions a record takes 64 bytes aligned and 48 bytes packed. With the refine levels in pinned host memory aligned records search fastest and packed ones slightly slower; with every level in device memory the layout does not change the search speed (within 1%). |
+| `refine_records` | `str, default = "aligned"` | The padding of the records of the refine levels (the levels after the first, which store one record of codes and factors per row): "aligned" (a multiple of 32 bytes, the sector the device reads: the fastest reads) or "packed" (a multiple of 16 bytes: almost no memory over the codes and factors, slightly slower reads). With 2-bit levels and 65 to 128 dimensions a record takes 64 bytes aligned and 48 bytes packed. With the refine levels in pinned host memory aligned records search fastest and packed ones slightly slower. |
 | `kmeans_n_iters` | `int, default = 20` | The number of iterations searching for k-means centers. |
-| `kmeans_type` | `str, default = "balanced"` | The k-means flavour: "balanced" (lists of equal sizes) or "lloyd" (centers that follow the clusters: on clustered data each answer lies in fewer lists, at the price of list-size skew). |
+| `kmeans_type` | `str, default = "balanced"` | The k-means flavour: "balanced" (cuVS's balanced k-means) or "lloyd" (standard k-means, whose centers follow the data's clusters). |
 | `max_train_points_per_cluster` | `int, default = 256` | The number of vectors per cluster used to train the k-means centers. |
 | `rotation` | `str, default = "haar"` | "haar" (a Haar-random orthogonal matrix, for which the failure probabilities of a search hold) or "fht_kac" (a fast Hadamard transform with Kac's walk: cheaper, not Haar distributed). |
 | `fast_quantize` | `bool, default = True` | Quantize every vector with one pre-estimated scaling factor; False searches a scaling factor per vector (slightly tighter codes). |
@@ -357,15 +357,10 @@ The levels are placed in level order: levels ``[0, device_levels)`` in
 device memory, the next ``host_levels`` in pinned host memory (read from
 the file when it is attached), and the rest read from the file while
 searching. A level file is a capacity option, not a speed option: use it
-when the refine levels do not fit in host RAM. Refine-level reads are
-not pruned, so a search reads far more from the drive. On Deep-100M with
-2-bit levels (batches of 128 queries, rows read "direct" in the index's
-order) a level file read "direct" ran at 0.26-0.28x the speed of pinned
-levels uncapped and 0.06x for best-k 100, limited by the drive's reads
-per second and bandwidth; read "buffered" from a warm page cache it ran
-at 0.67-0.86x. It frees the pinned host memory of the levels it serves
-(12.8 GB there). ``host_levels`` makes it a middle tier: the leading
-refine levels stay in pinned host memory and only the later ones,
+when the refine levels do not fit in host RAM. Refine-level reads are not
+pruned, so a search reads far more from the drive. It frees the pinned host
+memory of the levels it serves. ``host_levels`` makes it a middle tier: the
+leading refine levels stay in pinned host memory and only the later ones,
 which see fewer pairs, are read from the drive.
 
 Building and loading: the build keeps every level in memory, the levels
@@ -546,7 +541,7 @@ offsets, dtypes and row permutations, and every file in the wrong order.
 | `path` | `str, bytes or os.PathLike` | The file. It is opened when attached; the path is never written into a saved index. |
 | `offset` | `int, default = 0` | Byte offset of the first row (a multiple of the element size). |
 | `io_mode` | `str, default = "buffered"` | How a search gets the rows: "buffered" reads the rows it needs through the page cache, "direct" bypasses the page cache (O_DIRECT, where the file system supports it), and "pinned" reads the whole range into pinned host memory the index owns when the file is attached (and then reads nothing from the file). Every mode gives the same answers; they trade RAM for latency and its predictability. "pinned" holds every row in pinned RAM, so a search takes as long cold as warm. "buffered" holds what the page cache keeps (reclaimable, shared with other processes): rows that later queries need again come from RAM, so a warm cache is much faster than a cold one, and every row read costs one more copy. "direct" holds nothing: every row comes from the drive, cold or warm. With "buffered", every reader thread reads through a descriptor of its own on the same file (opened together on the reader's first buffered read, through ``/proc/self/fd``, or by path with an inode check where ``/proc`` is not mounted, with ``O_NOATIME`` where permitted), so that the threads do not contend on one open file: the file is open up to ``io_threads`` more times while it is attached (fewer near the process's limit of open descriptors or where a reopen fails, the other threads then sharing the reader's descriptor; none with one thread). |
-| `order` | `str, default = "dataset"` | The order of the rows in the file: "dataset" (row ``i`` is the dataset's row ``i``) or "index" (row ``p`` is the row at the index's position ``p``, as build_bitplane with ``row_file_path`` and reorder_rows write it). Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous and a search reads fewer pages (on Deep-100M with 192-byte rows, 2-bit levels and batches of 128 queries, about 2x fewer); row_positions finds the rows of dataset ids in such a file. |
+| `order` | `str, default = "dataset"` | The order of the rows in the file: "dataset" (row ``i`` is the dataset's row ``i``) or "index" (row ``p`` is the row at the index's position ``p``, as build_bitplane with ``row_file_path`` and reorder_rows write it). Both orders give the same answers. The positions go list by list, so in the index's order the rows of a list are contiguous and a search reads fewer pages; row_positions finds the rows of dataset ids in such a file. |
 | `io_threads` | `int, default = 0` | The most threads (each with one read in flight) that read the rows of one search call (with "pinned": the rows of the attach): the searching thread and io_threads - 1 threads of the file's reader, kept with the file and shared by concurrent searches; 0 picks four times the hardware threads, between 16 and 64. |
 
 **Constructor**
@@ -788,8 +783,9 @@ Find, for every query, every indexed vector within the query's radius.
 The distance must be at most the radius for the "sqeuclidean" and
 "cosine" metrics, and the similarity at least the radius for
 "inner_product". Without probe margins, the certified probe rule scans
-exactly the lists that can hold a vector within the radius; with them,
-the lists within the margins (see calibrate_range). Code
+every list that can hold a vector within the radius (an upper bound
+from each list's largest residual norm); with them, the lists within
+the margins (see calibrate_range). Code
 decisions follow ``search_params.failure_probability``; with
 ``search_params.exact`` every returned pair is within the radius. The
 result is a CSR matrix: the pairs of query ``q`` are

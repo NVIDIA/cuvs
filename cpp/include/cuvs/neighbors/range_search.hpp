@@ -37,7 +37,7 @@ namespace neighbors {
  *   inclusive side matches every scanned vector. Under `CosineExpanded` a zero-norm query or a
  *   zero-norm vector has no defined cosine and is never in range, whatever the radius. Radii are a
  *   device vector with one radius per query, or a single radius for every query.
- * - **Caller-owned output, appended as in `epsilon_neighborhood::compute`.** `n_neighbors` (a
+ * - **Caller-owned output, appended.** `n_neighbors` (a
  *   device scalar) is read as the first slot to write and increased by the number of pairs found.
  *   `row_offsets` (`n_queries + 1` elements) receives absolute slot offsets:
  *   `row_offsets[0] == n_neighbors` on entry, and row `q` occupies slots

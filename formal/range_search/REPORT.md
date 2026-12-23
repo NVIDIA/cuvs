@@ -130,9 +130,8 @@ and models by reading, and where named with a simulation of its own; none change
   (`HostArith.pinned_alloc_sizes` covers the codes and factors only).
   Targets 6 and 9.
 
-**Findings:** [FINDINGS.md](FINDINGS.md) lists nineteen:
+**Findings:** [FINDINGS.md](FINDINGS.md) lists seventeen:
 - BK-1 (critical), SZ-1 (major) and CA-1 (major), all fixed and re-verified;
-- PR-1 (critical) and PR-2, in a per-list radius probe rule that is not part of this code;
 - HA-1, theoretical and not a bug;
 - the rest minor or documentation, all fixed and re-verified.
 

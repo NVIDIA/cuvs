@@ -13,8 +13,8 @@ operation (round to nearest) and every __double2float_ru / _rd evaluated exactly
         reach = -rd(gap gap); slack = up(kappa (R_L^2 + 2 (R_L + |c|)(uq + qn + |c|)))
   probe iff ru(reach + slack) >= t_out (IP: r; cosine: rd(1 - r); L2: -r).
 
-No division by a bounded quantity appears, so no sign-of-numerator issue (FINDINGS.md, PR-1) can
-arise; this script checks the bound itself on tight constructions, including negative <q, c> and
+No division by a bounded quantity appears, so no sign-of-numerator issue can arise;
+this script checks the bound itself on tight constructions, including negative <q, c> and
 centers nearly antipodal to the query. Inputs as the kernels form them: cq an fmaf chain (the shared
 centroid-score kernel), qn2 a double sum, qn = ru(sqrt(qn2)), |c| the fp32 norm, R_L =
 ru(sqrt(double sum of the fp32 residuals^2)) (identity rotation; kappa at its floor 2^-22, below

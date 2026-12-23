@@ -127,15 +127,14 @@ struct cuvsIvfRabitqBitplaneIndexParams {
   /**
    * The padding of the refine levels' records (CUVS_IVF_RABITQ_BITPLANE_RECORD_ALIGNED by default;
    * see cuvsIvfRabitqBitplaneRecordLayout for the memory each layout takes and the speed it buys
-   * with refine levels in pinned host memory). With every level in device memory, the layout does
-   * not change the search speed (within 1%).
+   * with refine levels in pinned host memory).
    */
   enum cuvsIvfRabitqBitplaneRecordLayout refine_records;
   /** The number of iterations searching for k-means centers. */
   uint32_t kmeans_n_iters;
   /**
-   * The k-means flavour of the coarse quantizer: balanced (equal-sized lists) or Lloyd's (centers
-   * that follow the clusters: fewer lists per answer on clustered data, more list-size skew).
+   * The k-means flavour of the coarse quantizer: balanced (cuVS's balanced k-means, the default)
+   * or Lloyd's (standard k-means, whose centers follow the data's clusters).
    */
   cuvsKMeansType kmeans_type;
   /** The number of data vectors per cluster used to train the k-means centers (at least 1). */
@@ -526,9 +525,8 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneBuild(cuvsResources_t res,
  *
  * Both orders give the same answers. The positions go list by list, so in the index's order the
  * rows of a list are contiguous, and the rows a batch takes from a list share pages and coalesce
- * into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads
- * (on Deep-100M with 192-byte rows, {2,2,2} levels and batches of 128, about 2x fewer). The build
- * writes an index-ordered file (`row_file_path` of cuvsIvfRabitqBitplaneIndexParams), and
+ * into fewer reads: with rows much smaller than a page on file, this cuts the exact level's reads.
+ * The build writes an index-ordered file (`row_file_path` of cuvsIvfRabitqBitplaneIndexParams), and
  * cuvsIvfRabitqBitplaneReorderRows writes one from a dataset-order file;
  * cuvsIvfRabitqBitplaneRowPositions finds the rows of dataset ids in it.
  */
@@ -730,16 +728,11 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneRowPositions(cuvsResources_t res,
  *
  * The levels are placed in level order: levels [0, device_levels) in device memory, the next
  * `host_levels` in pinned host memory (read from the file when it is attached), and the rest read
- * from the file while searching. A level file is a capacity option, not a speed option: use it
- * when the refine levels do not fit in host RAM. Refine-level reads are not pruned, so a search
- * reads far more from the drive. On Deep-100M {2,2,2} (batches of 128 queries, rows read with
- * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT in the index's order) a level file read with
- * CUVS_IVF_RABITQ_BITPLANE_IO_DIRECT ran at 0.26-0.28x the speed of pinned levels uncapped and
- * 0.06x for best-k 100, limited by the drive's reads per second and bandwidth; read with
- * CUVS_IVF_RABITQ_BITPLANE_IO_BUFFERED from a warm page cache it ran at 0.67-0.86x. It frees the
- * pinned host memory of the levels it serves (12.8 GB there). `host_levels` makes it a middle
- * tier: the leading refine levels stay in pinned host memory and only the later ones, which see
- * fewer pairs, are read from the drive.
+ * from the file while searching. A level file is a capacity option, not a speed option: use it when
+ * the refine levels do not fit in host RAM. Refine-level reads are not pruned, so a search reads
+ * far more from the drive. It frees the pinned host memory of the levels it serves. `host_levels`
+ * makes it a middle tier: the leading refine levels stay in pinned host memory and only the later
+ * ones, which see fewer pairs, are read from the drive.
  *
  * Building and loading: the build keeps every level in memory, the levels past `device_levels` in
  * pinned host memory (cuvsIvfRabitqBitplaneEstimateMemory estimates them: at a billion rows of 96
@@ -854,8 +847,9 @@ CUVS_EXPORT cuvsError_t cuvsIvfRabitqBitplaneIndexGetPinnedBytes(cuvsIvfRabitqBi
  * @{
  *
  * Range search returns, for every query, every indexed vector within the query's radius (see
- * `cuvs/neighbors/range_search.h`). Without probe margins, the certified probe rule scans exactly
- * the lists that can hold a vector within the radius; with them, the lists within the margins.
+ * `cuvs/neighbors/range_search.h`). Without probe margins, the certified probe rule scans every
+ * list that can hold a vector within the radius (an upper bound from each list's largest residual
+ * norm); with them, the lists within the margins.
  */
 /**
  * @brief Range search of a bit-plane IVF-RaBitQ index into caller-owned buffers.
