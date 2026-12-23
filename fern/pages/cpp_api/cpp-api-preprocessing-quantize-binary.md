@@ -251,7 +251,7 @@ The number of dimensions (bits) of the quantized vectors.
 
 `uint32_t`
 
-<a id="preprocessing-quantize-binary-quantizer-view"></a>
+<a id="preprocessing-quantize-binary-quantizer-view-function"></a>
 ### preprocessing::quantize::binary::quantizer::view
 
 A non-owning view of the quantizer.

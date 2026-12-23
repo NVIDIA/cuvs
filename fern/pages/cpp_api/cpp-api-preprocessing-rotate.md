@@ -172,7 +172,7 @@ Checks the state shape and device support. The working width is derived from the
 
 `void`
 
-<a id="preprocessing-rotation-rotator-kind"></a>
+<a id="preprocessing-rotation-rotator-kind-function"></a>
 ### preprocessing::rotation::rotator::kind
 
 The implementation is determined by the active state.
@@ -185,7 +185,7 @@ The implementation is determined by the active state.
 
 [`rotator_kind`](/api-reference/cpp-api-preprocessing-rotate#preprocessing-rotation-rotator-kind)
 
-<a id="preprocessing-rotation-rotator-view"></a>
+<a id="preprocessing-rotation-rotator-view-function"></a>
 ### preprocessing::rotation::rotator::view
 
 A non-owning view of the rotator.
@@ -228,9 +228,9 @@ Zero-padding is implicit in the matrix multiplication or fused into the FHT inpu
 
 Reuse the same rotator to apply an identical transform to other rows, such as queries or centroids.
 
-Usage example:
-
 Power-of-two FHT warp execution requires 16-byte aligned output and, for full-width input, 16-byte aligned input. Unsupported alignment throws.
+
+Usage example:
 
 **Parameters**
 

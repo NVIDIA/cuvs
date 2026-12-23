@@ -182,6 +182,9 @@ struct rotator {
  * Reuse the same rotator to apply an identical transform to other rows, such as
  * queries or centroids.
  *
+ * Power-of-two FHT warp execution requires 16-byte aligned output and,
+ * for full-width input, 16-byte aligned input. Unsupported alignment throws.
+ *
  * Usage example:
  * @code{.cpp}
  * auto rotated = raft::make_device_matrix<float, int64_t>(res, n_queries, rotator.padded_dim);
@@ -192,9 +195,6 @@ struct rotator {
  * @param[in] rotator a rotation state
  * @param[in] in a row-major `n_rows x dim` matrix view on device, `1 <= dim <= padded_dim`
  * @param[out] out a row-major `n_rows x padded_dim` matrix view on device
- *
- * Power-of-two FHT warp execution requires 16-byte aligned output and,
- * for full-width input, 16-byte aligned input. Unsupported alignment throws.
  */
 void rotate(raft::resources const& res,
             rotator_view<const float> rotator,

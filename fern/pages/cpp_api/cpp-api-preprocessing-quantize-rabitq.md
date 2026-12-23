@@ -154,7 +154,7 @@ struct quantizer {
 | `rotator` | `rabitq::rotator<T>` | Rotation applied before encoding. |
 | `encoder` | [`rabitq::encoder`](/api-reference/cpp-api-preprocessing-quantize-rabitq#preprocessing-quantize-rabitq-encoder) | Encoder applied to the rotated residuals. |
 
-<a id="preprocessing-quantize-rabitq-quantizer-view"></a>
+<a id="preprocessing-quantize-rabitq-quantizer-view-function"></a>
 ### preprocessing::quantize::rabitq::quantizer::view
 
 A non-owning view of the quantizer.
