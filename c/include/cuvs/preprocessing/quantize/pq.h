@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,7 @@
 
 #include <cuvs/cluster/kmeans.h>
 #include <cuvs/core/c_api.h>
+#include <cuvs/core/dataset.h>
 #include <dlpack/dlpack.h>
 #include <stdint.h>
 
@@ -221,6 +222,27 @@ CUVS_EXPORT cuvsError_t cuvsProductQuantizerGetEncodedDim(cuvsProductQuantizer_t
  * @param[out] use_vq whether VQ is used
  */
 CUVS_EXPORT cuvsError_t cuvsProductQuantizerGetUseVq(cuvsProductQuantizer_t quantizer, bool* use_vq);
+
+/**
+ * @brief Train an owning device PQ dataset (CAGRA-Q) from a dense source dataset.
+ *
+ * The source may have STANDARD or PADDED layout and may reside in host or device memory. The PQ
+ * dataset is always allocated on the device. Host sources are subsampled for training and encoded
+ * in bounded batches, so they are never staged on the device in full; a host source must be
+ * tightly packed (row stride equal to the dimension). Supported element types are float32,
+ * float16, int8 and uint8.
+ *
+ * @param[in] res cuVS resources
+ * @param[in] source_dataset standard or padded dataset (owning or view), on host or device
+ * @param[in] params product quantizer parameters; NULL selects defaults (VQ with a heuristic
+ * number of centers). CAGRA-Q requires subspace product quantization (`use_subspaces = true`).
+ * @param[out] pq_dataset newly allocated owning PQ dataset handle
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsDatasetMakePq(cuvsResources_t res,
+                                          cuvsDataset_t source_dataset,
+                                          cuvsProductQuantizerParams_t params,
+                                          cuvsDataset_t* pq_dataset);
 /**
  * @}
  */

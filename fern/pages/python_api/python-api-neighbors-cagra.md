@@ -642,4 +642,5 @@ def update_dataset(Index index, dataset, resources=None)
 
 Update a CAGRA index with a device-padded or device-PQ dataset.
 
-Arrays are converted to device-padded datasets. A PQ ``Dataset`` is attached directly.
+Accepts a ``Dataset`` (padded or ``pq``) or array (promoted to padded).
+The index becomes search-ready in the matching layout.
