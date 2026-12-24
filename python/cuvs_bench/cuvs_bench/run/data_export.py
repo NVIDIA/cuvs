@@ -370,22 +370,31 @@ def convert_json_to_csv_search(dataset, dataset_path):
                 # "build " prefix; any other build column whose name is
                 # already a search column (e.g. a parameter used in both
                 # build and search) gets a "build_" prefix so it does not
-                # overwrite the search value.
-                build_cols = {
-                    col: f"build {col}"
-                    for col in ("time", "threads", "cpu_time", "GPU")
-                    if col in build_df.columns
-                }
-                for col_name in build_df.columns:
-                    if col_name in build_cols or col_name in (
-                        "algo_name",
-                        "index_name",
-                    ):
-                        continue
-                    if col_name in write.columns:
-                        build_cols[col_name] = f"build_{col_name}"
+                # overwrite the search value. A name that is still taken, by
+                # a search column or another build column, is prefixed again
+                # until it is unique.
+                timing_cols = ("time", "threads", "cpu_time", "GPU")
+                other_cols = [
+                    col
+                    for col in build_df.columns
+                    if col not in timing_cols
+                    and col not in ("algo_name", "index_name")
+                ]
+                taken = set(write.columns)
+                build_cols = {}
+                for col_name in [
+                    c for c in timing_cols if c in build_df.columns
+                ] + other_cols:
+                    if col_name in timing_cols:
+                        write_col = f"build {col_name}"
+                    elif col_name in write.columns:
+                        write_col = f"build_{col_name}"
                     else:
-                        build_cols[col_name] = col_name
+                        write_col = col_name
+                    while write_col in taken:
+                        write_col = f"build_{write_col}"
+                    taken.add(write_col)
+                    build_cols[col_name] = write_col
                 for write_col in build_cols.values():
                     write[write_col] = None
                 for s_index, search_row in write.iterrows():

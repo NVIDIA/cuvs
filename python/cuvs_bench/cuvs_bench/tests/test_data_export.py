@@ -279,3 +279,45 @@ def test_convert_json_to_csv_search_cpu_build_params(
         assert row["num_threads"] == search_num_threads
         assert row["build_num_threads"] == 32
     assert (search_dir / "algo,base,k10,bs100,latency.csv").exists()
+
+
+def _export_one_row(tmp_path, build_params, search_params):
+    build_dir = tmp_path / "ds" / "result" / "build"
+    search_dir = tmp_path / "ds" / "result" / "search"
+    build_dir.mkdir(parents=True)
+    search_dir.mkdir(parents=True)
+    build = [_gbench_entry("algo.R64", index_size=1, **build_params)]
+    (build_dir / "algo,base.json").write_text(
+        json.dumps({"benchmarks": build})
+    )
+    search = [
+        _gbench_entry(
+            "algo.R64/0/process_time/real_time",
+            Recall=0.9,
+            items_per_second=1000.0,
+            Latency=0.001,
+            **search_params,
+        )
+    ]
+    (search_dir / "algo,base,k10,bs100.json").write_text(
+        json.dumps({"benchmarks": search})
+    )
+    convert_json_to_csv_build("ds", str(tmp_path))
+    convert_json_to_csv_search("ds", str(tmp_path))
+    raw = pd.read_csv(search_dir / "algo,base,k10,bs100,raw.csv")
+    assert len(raw) == 1
+    return raw.iloc[0]
+
+
+def test_convert_json_to_csv_search_build_col_collisions(tmp_path):
+    # The "build_" name of a build column can itself be a search column, or
+    # the name of another build column; neither value may be overwritten.
+    row = _export_one_row(
+        tmp_path,
+        build_params={"num_threads": 32, "build_num_threads": 64},
+        search_params={"num_threads": 8, "build_num_threads": 16},
+    )
+    assert row["num_threads"] == 8
+    assert row["build_num_threads"] == 16
+    assert row["build_build_num_threads"] == 32
+    assert row["build_build_build_num_threads"] == 64
