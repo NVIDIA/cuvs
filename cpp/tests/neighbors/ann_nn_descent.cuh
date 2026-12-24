@@ -77,8 +77,8 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
 
   static void TearDownTestSuite()
   {
-    cached_dataset_.reset();
-    naive_cache_.clear();
+    cached_dataset().reset();
+    naive_cache().clear();
   }
 
  protected:
@@ -109,9 +109,9 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
   void ensureDataset()
   {
     const DatasetKey key{ps.n_rows, ps.dim};
-    if (cached_dataset_ && cached_dataset_->key == key) { return; }
-    naive_cache_.clear();
-    cached_dataset_.reset();
+    if (cached_dataset() && cached_dataset()->key == key) { return; }
+    naive_cache().clear();
+    cached_dataset().reset();
 
     raft::resources cache_res;
     auto cache_stream = raft::resource::get_cuda_stream(cache_res);
@@ -128,32 +128,32 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
         cache_res, r, db.data(), static_cast<size_t>(ps.n_rows) * ps.dim, DataT(0), DataT(5));
     }
     raft::resource::sync_stream(cache_res);
-    cached_dataset_ = std::make_unique<CachedDataset>(key, std::move(cache_res), std::move(db));
+    cached_dataset() = std::make_unique<CachedDataset>(key, std::move(cache_res), std::move(db));
   }
 
   const std::vector<DataT>& getHostDatabase()
   {
-    if (cached_dataset_->database_host.empty()) {
-      const size_t n = cached_dataset_->database.size();
-      cached_dataset_->database_host.resize(n);
+    if (cached_dataset()->database_host.empty()) {
+      const size_t n = cached_dataset()->database.size();
+      cached_dataset()->database_host.resize(n);
       raft::copy(
-        cached_dataset_->database_host.data(), cached_dataset_->database.data(), n, stream_);
+        cached_dataset()->database_host.data(), cached_dataset()->database.data(), n, stream_);
       raft::resource::sync_stream(handle_);
     }
-    return cached_dataset_->database_host;
+    return cached_dataset()->database_host;
   }
 
   const CachedNaive& getOrComputeNaive(cuvs::distance::DistanceType metric, int min_k)
   {
     const int k_compute = std::max(64, min_k);
-    auto it             = naive_cache_.find(metric);
-    if (it != naive_cache_.end() && it->second.k >= min_k) { return it->second; }
+    auto it             = naive_cache().find(metric);
+    if (it != naive_cache().end() && it->second.k >= min_k) { return it->second; }
 
     // L2SqrtExpanded is strictly monotonic in L2Expanded; derive directly from cached L2Expanded
     // when available to avoid a redundant all-pairs brute-force GPU pass.
     if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-      auto l2_it = naive_cache_.find(cuvs::distance::DistanceType::L2Expanded);
-      if (l2_it != naive_cache_.end() && l2_it->second.k >= min_k) {
+      auto l2_it = naive_cache().find(cuvs::distance::DistanceType::L2Expanded);
+      if (l2_it != naive_cache().end() && l2_it->second.k >= min_k) {
         CachedNaive entry;
         entry.k       = l2_it->second.k;
         entry.indices = l2_it->second.indices;
@@ -162,7 +162,7 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
           const auto d       = l2_it->second.distances[i];
           entry.distances[i] = d > DistanceT(0) ? std::sqrt(d) : DistanceT(0);
         }
-        return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+        return naive_cache().insert_or_assign(metric, std::move(entry)).first->second;
       }
     }
 
@@ -177,8 +177,8 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
     naive_knn<DistanceT, DataT, IdxT>(handle_,
                                       distances_naive_dev.data(),
                                       indices_naive_dev.data(),
-                                      cached_dataset_->database.data(),
-                                      cached_dataset_->database.data(),
+                                      cached_dataset()->database.data(),
+                                      cached_dataset()->database.data(),
                                       ps.n_rows,
                                       ps.n_rows,
                                       ps.dim,
@@ -187,7 +187,7 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), total, stream_);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), total, stream_);
     raft::resource::sync_stream(handle_);
-    return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+    return naive_cache().insert_or_assign(metric, std::move(entry)).first->second;
   }
 
   void testNNDescent()
@@ -233,7 +233,7 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
         index_params.return_distances          = true;
 
         auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          (const DataT*)cached_dataset_->database.data(), ps.n_rows, ps.dim);
+          (const DataT*)cached_dataset()->database.data(), ps.n_rows, ps.dim);
 
         {
           if (ps.host_dataset) {
@@ -285,8 +285,16 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnNNDescentInputs ps;
-  static inline std::unique_ptr<CachedDataset> cached_dataset_{};
-  static inline std::map<cuvs::distance::DistanceType, CachedNaive> naive_cache_{};
+  static std::unique_ptr<CachedDataset>& cached_dataset()
+  {
+    static std::unique_ptr<CachedDataset> cache;
+    return cache;
+  }
+  static std::map<cuvs::distance::DistanceType, CachedNaive>& naive_cache()
+  {
+    static std::map<cuvs::distance::DistanceType, CachedNaive> cache;
+    return cache;
+  }
 };
 
 // getting mutual reachability using nn descent should be done through all_neighbors
@@ -301,7 +309,7 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
   {
   }
 
-  static void TearDownTestSuite() { cached_dataset_.reset(); }
+  static void TearDownTestSuite() { cached_dataset().reset(); }
 
  protected:
   struct DatasetKey {
@@ -327,8 +335,8 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
 
   void testNNDescent()
   {
-    const auto& database      = cached_dataset_->database;
-    const auto& database_host = cached_dataset_->database_host;
+    const auto& database      = cached_dataset()->database;
+    const auto& database_host = cached_dataset()->database_host;
     size_t queries_size       = static_cast<size_t>(ps.n_rows) * ps.graph_degree;
     std::vector<IdxT> indices_NNDescent(queries_size);
     std::vector<DistanceT> distances_NNDescent(queries_size);
@@ -450,8 +458,8 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
   void SetUp() override
   {
     const DatasetKey key{ps.n_rows, ps.dim};
-    if (cached_dataset_ && cached_dataset_->key == key) { return; }
-    cached_dataset_.reset();
+    if (cached_dataset() && cached_dataset()->key == key) { return; }
+    cached_dataset().reset();
 
     raft::resources cache_res;
     auto cache_stream = raft::resource::get_cuda_stream(cache_res);
@@ -462,7 +470,7 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
     std::vector<DataT> db_h(n);
     raft::copy(db_h.data(), db.data(), n, cache_stream);
     raft::resource::sync_stream(cache_res);
-    cached_dataset_ =
+    cached_dataset() =
       std::make_unique<CachedDataset>(key, std::move(cache_res), std::move(db), std::move(db_h));
   }
 
@@ -472,7 +480,11 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnNNDescentInputs ps;
-  static inline std::unique_ptr<CachedDataset> cached_dataset_{};
+  static std::unique_ptr<CachedDataset>& cached_dataset()
+  {
+    static std::unique_ptr<CachedDataset> cache;
+    return cache;
+  }
 };
 
 template <typename DistanceT, typename DataT, typename IdxT>

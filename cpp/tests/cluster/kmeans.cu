@@ -372,7 +372,7 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   //  }
 
  public:
-  static void TearDownTestSuite() { blob_cache_.clear(); }
+  static void TearDownTestSuite() { blob_cache().clear(); }
 
  protected:
   struct CachedBlobs {
@@ -389,14 +389,14 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   static const kmeans_blob_inputs<T>& getOrMakeBlobs(int n_samples, int n_features, int n_clusters)
   {
     const BlobKey key{n_samples, n_features, n_clusters};
-    auto it = blob_cache_.find(key);
-    if (it != blob_cache_.end()) { return it->second->inputs; }
+    auto it = blob_cache().find(key);
+    if (it != blob_cache().end()) { return it->second->inputs; }
     raft::resources cache_res;
     auto bi = make_kmeans_blob_inputs<T>(
       cache_res, n_samples, n_features, n_clusters, /* with_host_mirror */ false);
     raft::resource::sync_stream(cache_res);
     auto entry = std::make_unique<CachedBlobs>(std::move(cache_res), std::move(bi));
-    return blob_cache_.emplace(key, std::move(entry)).first->second->inputs;
+    return blob_cache().emplace(key, std::move(entry)).first->second->inputs;
   }
 
   void basicTest()
@@ -479,7 +479,11 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   rmm::device_uvector<T> d_sample_weight;
   double score;
   cuvs::cluster::kmeans::params params;
-  static inline std::map<BlobKey, std::unique_ptr<CachedBlobs>> blob_cache_{};
+  static std::map<BlobKey, std::unique_ptr<CachedBlobs>>& blob_cache()
+  {
+    static std::map<BlobKey, std::unique_ptr<CachedBlobs>> cache;
+    return cache;
+  }
 };
 
 const std::vector<KmeansInputs<float>> inputsf2 = {{1000, 32, 5, 0.0001f, true},

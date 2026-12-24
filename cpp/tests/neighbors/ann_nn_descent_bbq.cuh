@@ -63,9 +63,9 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
 
   static void TearDownTestSuite()
   {
-    quantized_cache_.clear();
-    naive_cache_.clear();
-    cached_dataset_.reset();
+    quantized_cache().clear();
+    naive_cache().clear();
+    cached_dataset().reset();
   }
 
  protected:
@@ -102,10 +102,10 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
   void ensureDataset()
   {
     const DatasetKey key{ps.n_rows, ps.dim};
-    if (cached_dataset_ && cached_dataset_->key == key) { return; }
-    quantized_cache_.clear();
-    naive_cache_.clear();
-    cached_dataset_.reset();
+    if (cached_dataset() && cached_dataset()->key == key) { return; }
+    quantized_cache().clear();
+    naive_cache().clear();
+    cached_dataset().reset();
 
     raft::resources cache_res;
     auto cache_stream = raft::resource::get_cuda_stream(cache_res);
@@ -116,18 +116,18 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     std::vector<float> host_data(static_cast<size_t>(ps.n_rows) * ps.dim);
     raft::update_host(host_data.data(), db.data_handle(), host_data.size(), cache_stream);
     raft::resource::sync_stream(cache_res);
-    cached_dataset_ = std::make_unique<CachedDataset>(
+    cached_dataset() = std::make_unique<CachedDataset>(
       key, std::move(cache_res), std::move(db), std::move(host_data));
   }
 
   const CachedNaive& getOrComputeNaive(cuvs::distance::DistanceType metric, int k)
   {
-    auto it = naive_cache_.find(metric);
-    if (it != naive_cache_.end() && it->second.k == k) { return it->second; }
+    auto it = naive_cache().find(metric);
+    if (it != naive_cache().end() && it->second.k == k) { return it->second; }
 
     if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-      auto l2_it = naive_cache_.find(cuvs::distance::DistanceType::L2Expanded);
-      if (l2_it != naive_cache_.end() && l2_it->second.k == k) {
+      auto l2_it = naive_cache().find(cuvs::distance::DistanceType::L2Expanded);
+      if (l2_it != naive_cache().end() && l2_it->second.k == k) {
         CachedNaive entry;
         entry.k       = k;
         entry.indices = l2_it->second.indices;
@@ -136,7 +136,7 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
           const float d      = l2_it->second.distances[i];
           entry.distances[i] = d > 0.0f ? std::sqrt(d) : 0.0f;
         }
-        return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+        return naive_cache().insert_or_assign(metric, std::move(entry)).first->second;
       }
     }
 
@@ -151,8 +151,8 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     naive_knn<float, float, uint32_t>(handle_,
                                       distances_naive_dev.data(),
                                       indices_naive_dev.data(),
-                                      cached_dataset_->database.data_handle(),
-                                      cached_dataset_->database.data_handle(),
+                                      cached_dataset()->database.data_handle(),
+                                      cached_dataset()->database.data_handle(),
                                       ps.n_rows,
                                       ps.n_rows,
                                       ps.dim,
@@ -161,25 +161,25 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
-    return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+    return naive_cache().insert_or_assign(metric, std::move(entry)).first->second;
   }
 
   const cuvs::neighbors::device_bbq_dataset<float, int64_t>& getOrQuantize(
     cuvs::distance::DistanceType metric, cuvs::preprocessing::quantize::bbq::bbq_code_layout layout)
   {
     const QuantKey key{metric, layout};
-    auto it = quantized_cache_.find(key);
-    if (it != quantized_cache_.end()) { return *it->second; }
+    auto it = quantized_cache().find(key);
+    if (it != quantized_cache().end()) { return *it->second; }
 
     auto ds = std::make_unique<cuvs::neighbors::device_bbq_dataset<float, int64_t>>(
-      quantize_to_device(cached_dataset_->res,
-                         cached_dataset_->host_data.data(),
+      quantize_to_device(cached_dataset()->res,
+                         cached_dataset()->host_data.data(),
                          ps.n_rows,
                          ps.dim,
                          metric,
                          layout));
-    raft::resource::sync_stream(cached_dataset_->res);
-    return *quantized_cache_.emplace(key, std::move(ds)).first->second;
+    raft::resource::sync_stream(cached_dataset()->res);
+    return *quantized_cache().emplace(key, std::move(ds)).first->second;
   }
 
   void testNNDescent()
@@ -250,11 +250,23 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnNNDescentBbqInputs ps;
-  static inline std::unique_ptr<CachedDataset> cached_dataset_{};
-  static inline std::map<cuvs::distance::DistanceType, CachedNaive> naive_cache_{};
-  static inline std::map<QuantKey,
-                         std::unique_ptr<cuvs::neighbors::device_bbq_dataset<float, int64_t>>>
-    quantized_cache_{};
+  static std::unique_ptr<CachedDataset>& cached_dataset()
+  {
+    static std::unique_ptr<CachedDataset> cache;
+    return cache;
+  }
+  static std::map<cuvs::distance::DistanceType, CachedNaive>& naive_cache()
+  {
+    static std::map<cuvs::distance::DistanceType, CachedNaive> cache;
+    return cache;
+  }
+  static std::map<QuantKey, std::unique_ptr<cuvs::neighbors::device_bbq_dataset<float, int64_t>>>&
+  quantized_cache()
+  {
+    static std::map<QuantKey, std::unique_ptr<cuvs::neighbors::device_bbq_dataset<float, int64_t>>>
+      cache;
+    return cache;
+  }
 };
 
 // Estimated recall based on bruteforce (InnerProduct): 1: 0.23, 2: 0.52, 4: 0.85, 7: 0.98, 8: 0.99.
