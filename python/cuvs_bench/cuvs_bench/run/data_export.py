@@ -366,29 +366,35 @@ def convert_json_to_csv_search(dataset, dataset_path):
                     ]
             if os.path.exists(build_file):
                 build_df = pd.read_csv(build_file)
-                write_ncols = len(write.columns)
-                write["build time"] = None
-                write["build threads"] = None
-                write["build cpu_time"] = None
-
-                start_idx = 5
-                if "GPU" in build_df.columns:
-                    start_idx = 6
-                    write["build GPU"] = None
-                for col_idx in range(start_idx, len(build_df.columns)):
-                    col_name = build_df.columns[col_idx]
-                    write[col_name] = None
-                    if col_name == "num_threads":
-                        write["build_num_threads"] = None
+                # Copy the build columns by name. The timing columns get a
+                # "build " prefix; any other build column whose name is
+                # already a search column (e.g. a parameter used in both
+                # build and search) gets a "build_" prefix so it does not
+                # overwrite the search value.
+                build_cols = {
+                    col: f"build {col}"
+                    for col in ("time", "threads", "cpu_time", "GPU")
+                    if col in build_df.columns
+                }
+                for col_name in build_df.columns:
+                    if col_name in build_cols or col_name in (
+                        "algo_name",
+                        "index_name",
+                    ):
+                        continue
+                    if col_name in write.columns:
+                        build_cols[col_name] = f"build_{col_name}"
+                    else:
+                        build_cols[col_name] = col_name
+                for write_col in build_cols.values():
+                    write[write_col] = None
                 for s_index, search_row in write.iterrows():
                     for b_index, build_row in build_df.iterrows():
                         if search_row["index_name"] == build_row["index_name"]:
-                            write.iloc[s_index, write_ncols] = build_df.iloc[
-                                b_index, 2
-                            ]
-                            write.iloc[s_index, write_ncols + 1 :] = (
-                                build_df.iloc[b_index, 3:]
-                            )
+                            for build_col, write_col in build_cols.items():
+                                write.at[s_index, write_col] = build_df.at[
+                                    b_index, build_col
+                                ]
                             break
             # Write search data and compute frontiers
             write.to_csv(file.replace(".json", ",raw.csv"), index=False)
