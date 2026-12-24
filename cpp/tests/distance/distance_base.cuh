@@ -479,7 +479,6 @@ void distanceLauncher(raft::resources const& handle,
                       DataType* x,
                       DataType* y,
                       OutputType* dist,
-                      OutputType* dist2,
                       std::int64_t m,
                       std::int64_t n,
                       std::int64_t k,
@@ -507,8 +506,7 @@ class DistanceTest : public ::testing::TestWithParam<DistanceInputs<DataType, Ou
       x(params.m * params.k, stream),
       y(params.n * params.k, stream),
       dist_ref(params.m * params.n, stream),
-      dist(params.m * params.n, stream),
-      dist2(params.m * params.n, stream)
+      dist(params.m * params.n, stream)
   {
   }
 
@@ -546,30 +544,12 @@ class DistanceTest : public ::testing::TestWithParam<DistanceInputs<DataType, Ou
     OutputType threshold = -10000.f;
 
     if (isRowMajor) {
-      distanceLauncher<distanceType, DataType, raft::layout_c_contiguous, OutputType>(handle,
-                                                                                      x.data(),
-                                                                                      y.data(),
-                                                                                      dist.data(),
-                                                                                      dist2.data(),
-                                                                                      m,
-                                                                                      n,
-                                                                                      k,
-                                                                                      params,
-                                                                                      threshold,
-                                                                                      metric_arg);
+      distanceLauncher<distanceType, DataType, raft::layout_c_contiguous, OutputType>(
+        handle, x.data(), y.data(), dist.data(), m, n, k, params, threshold, metric_arg);
 
     } else {
-      distanceLauncher<distanceType, DataType, raft::layout_f_contiguous, OutputType>(handle,
-                                                                                      x.data(),
-                                                                                      y.data(),
-                                                                                      dist.data(),
-                                                                                      dist2.data(),
-                                                                                      m,
-                                                                                      n,
-                                                                                      k,
-                                                                                      params,
-                                                                                      threshold,
-                                                                                      metric_arg);
+      distanceLauncher<distanceType, DataType, raft::layout_f_contiguous, OutputType>(
+        handle, x.data(), y.data(), dist.data(), m, n, k, params, threshold, metric_arg);
     }
     raft::resource::sync_stream(handle, stream);
   }
@@ -580,7 +560,7 @@ class DistanceTest : public ::testing::TestWithParam<DistanceInputs<DataType, Ou
 
   DistanceInputs<OutputType> params;
   rmm::device_uvector<DataType> x, y;
-  rmm::device_uvector<OutputType> dist_ref, dist, dist2;
+  rmm::device_uvector<OutputType> dist_ref, dist;
 };
 
 /*
@@ -602,8 +582,7 @@ class DistanceTestSameBuffer
       stream(raft::resource::get_cuda_stream(handle).get()),
       x(params.m * params.k, stream),
       dist_ref({dev_vector(params.m * params.m, stream), dev_vector(params.m * params.m, stream)}),
-      dist({dev_vector(params.m * params.m, stream), dev_vector(params.m * params.m, stream)}),
-      dist2({dev_vector(params.m * params.m, stream), dev_vector(params.m * params.m, stream)})
+      dist({dev_vector(params.m * params.m, stream), dev_vector(params.m * params.m, stream)})
   {
   }
 
@@ -651,31 +630,11 @@ class DistanceTestSameBuffer
 
       if (isRowMajor) {
         distanceLauncher<distanceType, DataType, raft::layout_c_contiguous, OutputType>(
-          handle,
-          x.data(),
-          x.data(),
-          dist[i].data(),
-          dist2[i].data(),
-          m,
-          n,
-          k,
-          params,
-          threshold,
-          metric_arg);
+          handle, x.data(), x.data(), dist[i].data(), m, n, k, params, threshold, metric_arg);
 
       } else {
         distanceLauncher<distanceType, DataType, raft::layout_f_contiguous, OutputType>(
-          handle,
-          x.data(),
-          x.data(),
-          dist[i].data(),
-          dist2[i].data(),
-          m,
-          n,
-          k,
-          params,
-          threshold,
-          metric_arg);
+          handle, x.data(), x.data(), dist[i].data(), m, n, k, params, threshold, metric_arg);
       }
     }
     raft::resource::sync_stream(handle, stream);
@@ -688,7 +647,7 @@ class DistanceTestSameBuffer
   DistanceInputs<OutputType> params;
   rmm::device_uvector<DataType> x;
   static const std::int64_t N = 2;
-  std::array<dev_vector, N> dist_ref, dist, dist2;
+  std::array<dev_vector, N> dist_ref, dist;
 };
 
 template <cuvs::distance::DistanceType distanceType>
