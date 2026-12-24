@@ -28,7 +28,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -150,12 +152,60 @@ auto band(const eta_set& s, double f) -> float
   return static_cast<float>(f * std::max(1e-3, std::max(std::abs(lo), std::abs(hi))));
 }
 
+/**
+ * Two capped `any` answers of one search, against its uncapped answer `u`: which pairs a truncated
+ * row holds is not deterministic (range_search.hpp "Result cap"), so the rows agree in size
+ * (min(count, k)), a row of at most k pairs is the uncapped row in both, and a truncated row holds
+ * pairs of the uncapped row (the same distance bits), by increasing index. Counts the truncated
+ * rows and those whose pairs differ between `a` and `b`.
+ */
+void expect_capped_any(const rt::host_csr& a,
+                       const rt::host_csr& b,
+                       const rt::host_csr& u,
+                       int64_t k,
+                       int64_t& truncated,
+                       int64_t& differing)
+{
+  ASSERT_EQ(a.offsets, b.offsets);
+  ASSERT_EQ(a.n_rows(), u.n_rows());
+  for (int64_t q = 0; q < a.n_rows(); q++) {
+    const int64_t n  = a.offsets[q + 1] - a.offsets[q];
+    const int64_t cu = u.offsets[q + 1] - u.offsets[q];
+    ASSERT_EQ(n, std::min(cu, k)) << "query " << q;
+    std::map<int64_t, float> want;
+    for (int64_t e = u.offsets[q]; e < u.offsets[q + 1]; e++) {
+      want[u.indices[e]] = u.distances[e];
+    }
+    for (const auto* r : {&a, &b}) {
+      for (int64_t e = r->offsets[q]; e < r->offsets[q + 1]; e++) {
+        const auto it = want.find(r->indices[e]);
+        ASSERT_TRUE(it != want.end()) << "query " << q << ": a pair outside the uncapped row";
+        EXPECT_EQ(std::memcmp(&it->second, &r->distances[e], sizeof(float)), 0) << "query " << q;
+        if (e > r->offsets[q]) { ASSERT_LT(r->indices[e - 1], r->indices[e]) << "query " << q; }
+      }
+    }
+    const bool same = std::equal(a.indices.begin() + a.offsets[q],
+                                 a.indices.begin() + a.offsets[q + 1],
+                                 b.indices.begin() + b.offsets[q]);
+    if (cu <= k) {
+      EXPECT_TRUE(same) << "query " << q << ": a row of at most max_k pairs differs";
+    } else {
+      truncated++;
+      differing += same ? 0 : 1;
+    }
+  }
+}
+
 }  // namespace
 
 /**
- * An explicit eta = 0 is the default search, bit for bit, in every mode, on this build (the
- * identity with the search before eta is checked across builds, by a driver that never sets eta
- * run on the unpatched and the patched library); a negative or non-finite eta is refused.
+ * An explicit eta = 0 is the default search (eta defaults to 0), in every mode, on this build:
+ * bit for bit where the search is deterministic (modes 0, 1 and 3); with a capped `any` (modes 2
+ * and 4) on every output the contract fixes, since which pairs a truncated row holds is not
+ * deterministic (range_search.hpp "Result cap"); the truncated rows that differ between the two
+ * searches are counted and printed. The identity with the search before eta is checked across
+ * builds, by a driver that never sets eta, run on the unpatched and the patched library. A
+ * negative or non-finite eta is refused.
  */
 TEST(IvfRabitqBitplaneRangeEta, ExplicitZeroIsTheDefault)
 {
@@ -164,15 +214,33 @@ TEST(IvfRabitqBitplaneRangeEta, ExplicitZeroIsTheDefault)
     SCOPED_TRACE(static_cast<int>(m));
     const eta_set s(res, m, 60);
     for (int mode = 0; mode < 5; mode++) {
+      SCOPED_TRACE("mode " + std::to_string(mode));
       range_search_params sp;
       sp.exact = mode == 1 || mode == 4;
       if (mode >= 2) { sp.max_k = 10; }
       if (mode == 3) { sp.select = cuvs::neighbors::range_select::best; }
       if (mode == 4) { sp.exact_totals = true; }
-      auto zero = sp;
-      zero.eta  = 0.0f;
-      rt::expect_identical(search(res, zero, *s.index, s.qv(), s.rv()),
-                           search(res, sp, *s.index, s.qv(), s.rv()));
+      auto zero    = sp;
+      zero.eta     = 0.0f;
+      const auto a = search(res, zero, *s.index, s.qv(), s.rv());
+      const auto b = search(res, sp, *s.index, s.qv(), s.rv());
+      if (mode == 2 || mode == 4) {
+        auto uncapped         = sp;
+        uncapped.max_k        = 0;
+        uncapped.exact_totals = false;
+        int64_t truncated = 0, differing = 0;
+        const auto u = search(res, uncapped, *s.index, s.qv(), s.rv());
+        expect_capped_any(a, b, u, sp.max_k, truncated, differing);
+        std::printf(
+          "ETA_ANY_TRUNCATED metric %d mode %d: %lld of %lld truncated rows differ "
+          "between the two searches\n",
+          static_cast<int>(m),
+          mode,
+          static_cast<long long>(differing),
+          static_cast<long long>(truncated));
+      } else {
+        rt::expect_identical(a, b);
+      }
     }
     for (const float bad : {-1e-3f,
                             std::numeric_limits<float>::quiet_NaN(),
