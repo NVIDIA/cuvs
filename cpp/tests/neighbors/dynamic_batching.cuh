@@ -164,8 +164,10 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
                       neighbors_upsm->view(),
                       distances_upsm->view(),
                       filtering::none_sample_filter{});
-      raft::resource::sync_stream(res);
     }
+    // Always sync res so async dataset/query RNG fills in SetUp() finish before worker streams read
+    // them.
+    raft::resource::sync_stream(res);
 
     // Search with dynamic batching
     // Streaming scenario: reuse concurrent worker streams across parameterizations
