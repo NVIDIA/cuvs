@@ -18,9 +18,11 @@
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <rmm/device_scalar.hpp>
 #include <rmm/exec_policy.hpp>
 #include <thrust/for_each.h>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +32,78 @@
 #include <vector>
 
 namespace cuvs {
+
+namespace detail {
+
+template <typename T>
+RAFT_KERNEL find_first_mismatch_approx_kernel(
+  const T* expected, const T* actual, size_t size, T eps, unsigned long long* first_mismatch)
+{
+  const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+       idx < size;
+       idx += stride) {
+    const T a     = expected[idx];
+    const T b     = actual[idx];
+    const T diff  = raft::abs(a - b);
+    const T abs_a = raft::abs(a);
+    const T abs_b = raft::abs(b);
+    const T m     = abs_a < abs_b ? abs_b : abs_a;
+    const T ratio = diff > eps ? diff / m : diff;
+    if (!(ratio <= eps)) { atomicMin(first_mismatch, static_cast<unsigned long long>(idx)); }
+  }
+}
+
+inline bool is_device_accessible_ptr(const void* ptr)
+{
+  cudaPointerAttributes attrs{};
+  const cudaError_t err = cudaPointerGetAttributes(&attrs, ptr);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return attrs.type == cudaMemoryTypeDevice || attrs.type == cudaMemoryTypeManaged;
+}
+
+template <typename T>
+bool try_find_first_mismatch_approx_gpu(const T* expected,
+                                        const T* actual,
+                                        size_t size,
+                                        T eps,
+                                        cudaStream_t stream,
+                                        size_t& mismatch_idx,
+                                        T& exp_val,
+                                        T& act_val)
+{
+  constexpr size_t kMinGpuElements = size_t{1} << 20;
+  if (size < kMinGpuElements || !is_device_accessible_ptr(expected) ||
+      !is_device_accessible_ptr(actual)) {
+    return false;
+  }
+
+  static_assert(sizeof(unsigned long long) >= sizeof(size_t));
+  rmm::device_scalar<unsigned long long> d_first(static_cast<unsigned long long>(size), stream);
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+    static_cast<unsigned int>(std::min<size_t>(raft::ceildiv<size_t>(size, kThreads), 65535));
+  find_first_mismatch_approx_kernel<T>
+    <<<blocks, kThreads, 0, stream>>>(expected, actual, size, eps, d_first.data());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+  unsigned long long h_first = 0;
+  raft::update_host(&h_first, d_first.data(), 1, stream);
+  RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+
+  mismatch_idx = static_cast<size_t>(h_first);
+  if (mismatch_idx < size) {
+    raft::update_host(&exp_val, expected + mismatch_idx, 1, stream);
+    raft::update_host(&act_val, actual + mismatch_idx, 1, stream);
+    RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+  }
+  return true;
+}
+
+}  // namespace detail
 
 /*
  * @brief Helper function to compare 2 device n-D arrays with custom comparison
@@ -46,6 +120,17 @@ template <typename T, typename L>
 testing::AssertionResult devArrMatch(
   const T* expected, const T* actual, size_t size, L eq_compare, cudaStream_t stream = 0)
 {
+  if constexpr (std::is_floating_point_v<T> && std::is_same_v<L, CompareApprox<T>>) {
+    size_t mismatch_idx = size;
+    T exp{};
+    T act{};
+    if (detail::try_find_first_mismatch_approx_gpu(
+          expected, actual, size, eq_compare.tolerance(), stream, mismatch_idx, exp, act)) {
+      if (mismatch_idx == size) { return testing::AssertionSuccess(); }
+      return testing::AssertionFailure()
+             << "actual=" << act << " != expected=" << exp << " @" << mismatch_idx;
+    }
+  }
   std::unique_ptr<T[]> exp_h(new T[size]);
   std::unique_ptr<T[]> act_h(new T[size]);
   raft::update_host<T>(exp_h.get(), expected, size, stream);
@@ -93,6 +178,19 @@ testing::AssertionResult devArrMatch(const T* expected,
                                      cudaStream_t stream = 0)
 {
   size_t size = rows * cols;
+  if constexpr (std::is_floating_point_v<T> && std::is_same_v<L, CompareApprox<T>>) {
+    size_t mismatch_idx = size;
+    T exp{};
+    T act{};
+    if (detail::try_find_first_mismatch_approx_gpu(
+          expected, actual, size, eq_compare.tolerance(), stream, mismatch_idx, exp, act)) {
+      if (mismatch_idx == size) { return testing::AssertionSuccess(); }
+      const size_t i = mismatch_idx / cols;
+      const size_t j = mismatch_idx % cols;
+      return testing::AssertionFailure()
+             << "actual=" << act << " != expected=" << exp << " @" << i << "," << j;
+    }
+  }
   std::unique_ptr<T[]> exp_h(new T[size]);
   std::unique_ptr<T[]> act_h(new T[size]);
   raft::update_host<T>(exp_h.get(), expected, size, stream);
