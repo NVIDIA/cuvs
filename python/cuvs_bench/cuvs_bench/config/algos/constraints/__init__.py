@@ -151,3 +151,7 @@ def diskann_ssd_build(params, dim):
     if "QD" in params:
         ret = params["QD"] <= dim
     return ret
+
+
+def cuvs_jasper_search(params, build_params, k, batch_size):
+    return params["beam_width"] >= k
