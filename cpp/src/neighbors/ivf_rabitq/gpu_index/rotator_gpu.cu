@@ -21,10 +21,11 @@
 
 namespace cuvs::neighbors::ivf_rabitq::detail {
 
-RotatorGPU::RotatorGPU(raft::resources const& handle, uint32_t dim)
+RotatorGPU::RotatorGPU(raft::resources const& handle, uint32_t dim, bool init_random)
   : D(raft::round_up_safe<uint32_t>(dim, 64u)),
     rotation_matrix_(raft::make_device_matrix<float, int64_t, raft::row_major>(handle, D, D))
 {
+  if (!init_random) { return; }
   raft::random::RngState rng(7ULL);
   raft::random::normal(handle, rng, rotation_matrix_.data_handle(), D * D, 0.0f, 1.0f);
   raft::linalg::detail::qrGetQ_inplace(
