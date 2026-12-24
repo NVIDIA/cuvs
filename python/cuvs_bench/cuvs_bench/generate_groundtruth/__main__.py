@@ -165,8 +165,6 @@ def cpu_search(dataset, queries, k, metric="squeclidean"):
         distances = xp.take_along_axis(dist_sq, indices, axis=1)
 
         sorted_idx = xp.argsort(distances, axis=1)
-        distances = xp.take_along_axis(distances, sorted_idx, axis=1)
-        indices = xp.take_along_axis(indices, sorted_idx, axis=1)
 
     elif metric == "inner_product":
         similarities = xp.dot(
