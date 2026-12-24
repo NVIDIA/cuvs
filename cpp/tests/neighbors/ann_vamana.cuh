@@ -89,6 +89,7 @@ inline void CheckGraph(vamana::index<DataT, IdxT>* index_,
   // Copy graph to host
   auto h_graph = raft::make_host_matrix<IdxT, int64_t>(inputs.n_rows, inputs.graph_degree);
   raft::copy(h_graph.data_handle(), index_->graph().data_handle(), index_->graph().size(), stream);
+  RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
 
   size_t edge_count = 0;
   int max_degree    = 0;
@@ -122,7 +123,8 @@ template <typename DistanceT, typename DataT, typename IdxT>
 class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
  public:
   AnnVamanaTest()
-    : stream_(raft::resource::get_cuda_stream(handle_)),
+    : handle_(*suite_handle_),
+      stream_(raft::resource::get_cuda_stream(handle_)),
       ps(::testing::TestWithParam<AnnVamanaInputs>::GetParam())
   {
     const char* ci = std::getenv("CI");
@@ -135,10 +137,15 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     }
   }
 
+  static void SetUpTestSuite() { suite_handle_ = std::make_unique<raft::resources>(); }
+
   static void TearDownTestSuite()
   {
+    if (suite_handle_) { raft::resource::sync_stream(*suite_handle_); }
     dataset_cache_.clear();
     naive_cache_.clear();
+    codebooks_cache_.reset();
+    suite_handle_.reset();
   }
 
  protected:
@@ -153,12 +160,20 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     index_params.vamana_iters      = ps.insert_iters;
 
     // use randomized codebooks to test serialization & quantization code path
-    if (ps.dim == 384 && std::is_same_v<DataT, int8_t>)
-      index_params.codebooks = vamana::deserialize_codebooks(
-        test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/384_int8", ps.dim);
-    if (ps.dim == 64 && std::is_same_v<DataT, float>)
-      index_params.codebooks = vamana::deserialize_codebooks(
-        test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/64_float", ps.dim);
+    if (ps.dim == 384 && std::is_same_v<DataT, int8_t>) {
+      if (!codebooks_cache_) {
+        codebooks_cache_ = vamana::deserialize_codebooks(
+          test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/384_int8", ps.dim);
+      }
+      index_params.codebooks = codebooks_cache_;
+    }
+    if (ps.dim == 64 && std::is_same_v<DataT, float>) {
+      if (!codebooks_cache_) {
+        codebooks_cache_ = vamana::deserialize_codebooks(
+          test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/64_float", ps.dim);
+      }
+      index_params.codebooks = codebooks_cache_;
+    }
 
     const auto& database       = dataset_->database;
     const auto& search_queries = dataset_->search_queries;
@@ -182,13 +197,17 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
 
     tmp_index_file index_file;
     vamana::serialize(handle_, index_file.filename, index);
+    std::error_code ec;
+    std::filesystem::remove(index_file.filename + ".data", ec);
     if (index_params.codebooks) {
-      vamana::serialize(handle_, index_file.filename + "_sector_aligned", index, true, true);
-      EXPECT_TRUE(std::filesystem::file_size(index_file.filename + "_sector_aligned_disk.index") >
-                  0u);
-      EXPECT_TRUE(std::filesystem::file_size(index_file.filename + "_sector_aligned.data") > 0u);
-      EXPECT_TRUE(
-        std::filesystem::file_size(index_file.filename + "_sector_aligned_pq_compressed.bin") > 0u);
+      const std::string sa_prefix = index_file.filename + "_sector_aligned";
+      vamana::serialize(handle_, sa_prefix, index, true, true);
+      EXPECT_TRUE(std::filesystem::file_size(sa_prefix + "_disk.index") > 0u);
+      EXPECT_TRUE(std::filesystem::file_size(sa_prefix + ".data") > 0u);
+      EXPECT_TRUE(std::filesystem::file_size(sa_prefix + "_pq_compressed.bin") > 0u);
+      std::filesystem::remove(sa_prefix + "_disk.index", ec);
+      std::filesystem::remove(sa_prefix + ".data", ec);
+      std::filesystem::remove(sa_prefix + "_pq_compressed.bin", ec);
     }
 
     // Test recall by searching with CAGRA search
@@ -249,17 +268,15 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
 
   struct cached_dataset {
     dataset_key key;
-    raft::resources res;
     rmm::device_uvector<DataT> database;
     rmm::device_uvector<DataT> search_queries;
     cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> cagra_base;
 
     cached_dataset(dataset_key k,
-                   raft::resources r,
+                   raft::resources const& res,
                    rmm::device_uvector<DataT>&& db,
                    rmm::device_uvector<DataT>&& q)
       : key(k),
-        res(r),
         database(std::move(db)),
         search_queries(std::move(q)),
         cagra_base(
@@ -285,8 +302,10 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     std::vector<DistanceT> distances;
   };
 
+  inline static std::unique_ptr<raft::resources> suite_handle_;
   inline static std::vector<std::shared_ptr<const cached_dataset>> dataset_cache_;
   inline static std::vector<cached_naive> naive_cache_;
+  inline static std::optional<vamana::codebook_params<float>> codebooks_cache_;
 
   std::shared_ptr<const cached_dataset> get_dataset()
   {
@@ -296,8 +315,8 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     });
     if (it != dataset_cache_.end()) { return *it; }
 
-    raft::resources res;
-    auto s = raft::resource::get_cuda_stream(res);
+    auto& res = handle_;
+    auto s    = raft::resource::get_cuda_stream(res);
     rmm::device_uvector<DataT> db(static_cast<size_t>(ps.n_rows) * ps.dim, s);
     rmm::device_uvector<DataT> q(static_cast<size_t>(ps.n_queries) * ps.dim, s);
     raft::random::RngState r(1234ULL);
@@ -373,7 +392,7 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
   }
 
  private:
-  raft::resources handle_;
+  raft::resources& handle_;
   cuda::stream_ref stream_;
   AnnVamanaInputs ps;
   std::shared_ptr<const cached_dataset> dataset_;
