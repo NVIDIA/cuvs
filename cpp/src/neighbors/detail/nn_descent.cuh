@@ -1949,7 +1949,11 @@ int insert_to_ordered_list(InternalID_t<Index_t>* list,
 
 inline int omp_threads_for_rows(size_t nrow)
 {
-  const int max_threads = std::max(1, cuvs::core::omp::get_max_threads());
+#if defined(_OPENMP)
+  const int max_threads = std::max(1, omp_get_max_threads());
+#else
+  const int max_threads = 1;
+#endif
   if (nrow < 1024 || max_threads <= 1) { return 1; }
   // Bucket to coarse powers of 2 (~256-512 rows/thread) so libgomp reuses its cached worker team
   // across similar-sized calls while avoiding 36+ thread barrier thrashing on small graphs.
