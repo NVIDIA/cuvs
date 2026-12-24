@@ -36,12 +36,15 @@ using key_t = unsigned long long;
 
 /** Per-query constants of a batch. */
 struct query_params {
-  float t_in;    ///< score threshold for "in" decisions (rounded up)
-  float t_out;   ///< score threshold for "out" decisions (rounded down)
-  float sq;      ///< scale of the int8 query
-  float qe;      ///< bound on |P q - sq q8| (quantization, plus the rounding of the rotation)
-  float qn;      ///< upper bound on |q| (the query the scores use)
-  float radius;  ///< the query's radius (distance form)
+  float t_in;      ///< score threshold for "in" decisions: t - eta, rounded up (t_strict at eta 0)
+  float t_out;     ///< score threshold of the list probe: t, rounded down (eta does not move it)
+  float t_strict;  ///< t, rounded up: the estimate's threshold for a pair in both bands, and the
+                   ///< capped selection's acceptance (its pairs are checked by the exact rule)
+  float t_reject;  ///< score threshold for "out" decisions: t + eta, rounded down (t_out at eta 0)
+  float sq;        ///< scale of the int8 query
+  float qe;        ///< bound on |P q - sq q8| (quantization, plus the rounding of the rotation)
+  float qn;        ///< upper bound on |q| (the query the scores use)
+  float radius;    ///< the query's radius (distance form)
 };
 
 /** Per-(query, list) terms of a code-level estimate. */
@@ -241,8 +244,16 @@ __device__ inline auto decide(const float4& f,
     return 0;
   }
   interval = make_float2(__fsub_rd(elo, hw), __fadd_ru(ehi, hw));
-  if (interval.x >= qp.t_in) { return 1; }
-  if (interval.y >= qp.t_out) { return 0; }
+  if (interval.x >= qp.t_in) {
+    // with eta > 0 (t_reject > t_in), a pair whose interval is also below t + eta is in both bands:
+    // either decision keeps the eta contract, and the estimate against t takes it; at eta 0
+    // t_reject <= t_in, so every decision is as without eta
+    if (qp.t_reject > qp.t_in && !(interval.y >= qp.t_reject)) {
+      return estimate >= qp.t_strict ? 1 : -1;
+    }
+    return 1;
+  }
+  if (interval.y >= qp.t_reject) { return 0; }
   return -1;
 }
 

@@ -90,6 +90,7 @@ RAFT_KERNEL __launch_bounds__(BlockSize) quantize_queries_kernel(const float* __
                                                                  uint32_t level0_bits,
                                                                  bool l2,
                                                                  bool cosine,
+                                                                 double eta,
                                                                  int8_t* __restrict__ q8,
                                                                  query_params* __restrict__ qp)
 {
@@ -119,22 +120,18 @@ RAFT_KERNEL __launch_bounds__(BlockSize) quantize_queries_kernel(const float* __
   e2 = reduce_d(tmp_d).Sum(e2);
   if (threadIdx.x == 0) {
     const float r = radii[n_radii == 1 ? 0 : q];
+    // the score threshold t (score form, larger = closer): -r for squared L2, 1 - r for cosine, r
+    // for the inner product. eta (range_search_params::eta, score units) moves the decision
+    // thresholds outward, rounded inward (t_in up, t_reject down); the list probe stays at t
+    const double t = l2 ? -static_cast<double>(r) : cosine ? 1.0 - static_cast<double>(r) : r;
     query_params p;
-    if (l2) {
-      p.t_in  = -r;
-      p.t_out = -r;
-    } else if (cosine) {
-      const double t = 1.0 - static_cast<double>(r);
-      p.t_in         = up(t);
-      p.t_out        = down(t);
-      if (!(qn2[q] > 0)) {
-        // a zero-norm query has no cosine: never in range, nothing probed
-        p.t_in  = cuda::std::numeric_limits<float>::infinity();
-        p.t_out = cuda::std::numeric_limits<float>::infinity();
-      }
-    } else {
-      p.t_in  = r;
-      p.t_out = r;
+    p.t_strict = up(t);
+    p.t_out    = down(t);
+    p.t_in     = up(t - eta);
+    p.t_reject = down(t + eta);
+    if (cosine && !(qn2[q] > 0)) {
+      // a zero-norm query has no cosine: never in range, nothing probed
+      p.t_in = p.t_out = p.t_strict = p.t_reject = cuda::std::numeric_limits<float>::infinity();
     }
     p.sq     = s_sq;
     p.qe     = up(sqrt(e2) * (1.0 + 1e-9) + 1e-30);

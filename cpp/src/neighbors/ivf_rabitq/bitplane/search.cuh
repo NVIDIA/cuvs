@@ -96,6 +96,8 @@ void check_search_inputs(const range_search_params& params,
   RAFT_EXPECTS(params.band_capacity >= 0 && params.max_batch >= 0,
                "ivf_rabitq range_search: band_capacity and max_batch must be >= 0");
   RAFT_EXPECTS(params.max_k >= 0, "ivf_rabitq range_search: max_k must not be negative");
+  RAFT_EXPECTS(std::isfinite(params.eta) && params.eta >= 0,
+               "ivf_rabitq range_search: eta must be finite and >= 0");
   RAFT_EXPECTS(params.select == cuvs::neighbors::range_select::any ||
                  params.select == cuvs::neighbors::range_select::best,
                "ivf_rabitq range_search: select must be range_select::any or range_select::best");
@@ -582,9 +584,10 @@ constexpr int kPruneThreads = 256;
 
 /**
  * range_select::best under a cap, before the exact level, for one query of the batch (a block):
- * B, the max_k-th largest lower bound of the code-accepted pairs (lower >= t_in) of the exact
- * level's buffer, by radix selection. At least max_k pairs are then in range with a score of at
- * least B (as code levels decide), so a pair whose upper bound is below B - 2 e (e bounds the
+ * B, the max_k-th largest lower bound of the code-accepted pairs (lower >= t_strict, which the
+ * exact rule keeps; with eta > 0 a pair accepted within eta of t counts as undecided here) of the
+ * exact level's buffer, by radix selection. At least max_k pairs are then in range with a score of
+ * at least B (as code levels decide), so a pair whose upper bound is below B - 2 e (e bounds the
  * exact level's rounding of an in-range score: the returned distances) ranks after them, and
  * leaves the buffer: it takes no row read. A code-accepted pair that leaves is still counted as in
  * range; with `exact_totals` only those leave (the other pairs are decided at their rows), else a
@@ -612,7 +615,7 @@ RAFT_KERNEL __launch_bounds__(kPruneThreads) prune_kernel(key_sink in,
   const uint32_t q   = blockIdx.x;
   const uint64_t m   = min(in.counts[q], static_cast<unsigned long long>(in.per_query));
   const int64_t base = static_cast<int64_t>(q) * in.per_query;
-  const float t_in   = qp[q].t_in;
+  const float t_in   = qp[q].t_strict;  // t_in at eta 0
   if (threadIdx.x == 0) {
     s_prefix = 0;
     s_mask   = 0;
@@ -1611,8 +1614,18 @@ void search_into_sink(raft::resources const& res,
     queries.data_handle(), b, dim, pd, cosine, qs, qn2);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   rotate_rows(res, index, qs, u, b);
-  quantize_queries_kernel<256><<<static_cast<unsigned>(b), 256, 0, stream.get()>>>(
-    u, qn2, radii.data_handle(), radii.extent(0), pd, layout.bits[0], l2, cosine, q8, qp);
+  quantize_queries_kernel<256>
+    <<<static_cast<unsigned>(b), 256, 0, stream.get()>>>(u,
+                                                         qn2,
+                                                         radii.data_handle(),
+                                                         radii.extent(0),
+                                                         pd,
+                                                         layout.bits[0],
+                                                         l2,
+                                                         cosine,
+                                                         params.eta,
+                                                         q8,
+                                                         qp);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   // the queries of the centroid scores: as given, or normalized (compact [b, dim])
   if (cosine) {

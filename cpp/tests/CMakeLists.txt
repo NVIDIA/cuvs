@@ -249,6 +249,7 @@ ConfigureTest(
        neighbors/ann_ivf_rabitq_bitplane/test_exact_regroup.cu
        neighbors/ann_ivf_rabitq_bitplane/test_range_properties.cu
        neighbors/ann_ivf_rabitq_bitplane/test_best_properties.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_range_eta.cu
   GPUS 1
   PERCENT 100
 )

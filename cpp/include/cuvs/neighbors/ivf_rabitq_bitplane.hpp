@@ -260,6 +260,23 @@ struct range_search_params : cuvs::neighbors::search_params {
   /** Compare every pair accepted by a code level with its row (see above). */
   bool exact = false;
   /**
+   * Decision band, in the score units of the metric (those of the radius: the inner product, the
+   * cosine distance or the squared distance), at least 0 and finite. With the score s of a pair
+   * (larger = closer: the inner product, 1 - the cosine distance, minus the squared distance) and
+   * the threshold t of the radius, a code level decides a pair in range when its lower bound is at
+   * least t - eta and out of range when its upper bound is below t + eta; a pair that meets both
+   * (possible only for eta > 0) is decided by the level's estimate against t. So, subject to
+   * `failure_probability`, every returned pair has s >= t - eta and every pair of a probed list
+   * that is not returned has s < t + eta, and fewer pairs reach the later levels and the rows: with
+   * eta more than the half-width of the last code level's bounds, none needs its row.
+   *
+   * The lists are probed as with eta = 0 (the probe rule and its calibrated margins are against t),
+   * and the exact comparison with the rows (`exact`, `range_select::best`) stays exact: with it,
+   * eta only lets code levels reject pairs earlier, and every returned pair has s >= t. The
+   * default, 0, decides every pair as before.
+   */
+  float eta = 0;
+  /**
    * Capacity, per query and per buffer, of the buffers of undecided pairs between the levels, at
    * most 2^30. Each of the (at most three) buffers takes 8 bytes per pair, i.e.
    * `24 * band_capacity` bytes per query of a batch; only their per-query counters are
