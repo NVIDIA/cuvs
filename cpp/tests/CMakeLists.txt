@@ -130,7 +130,7 @@ ConfigureTest(
        neighbors/distance_nn.cu
        neighbors/knn_merge_parts.cu
   GPUS 1
-  PERCENT 25
+  PERCENT 10
 )
 target_compile_definitions(NEIGHBORS_TEST PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUTILE_ENABLED})
 
@@ -538,7 +538,7 @@ ConfigureTest(
        sparse/gram.cu
        sparse/neighbors/cross_component_nn.cu
   GPUS 1
-  PERCENT 80
+  PERCENT 60
 )
 
 ConfigureTest(
