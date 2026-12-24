@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -1946,7 +1947,15 @@ void bench_range_search(::benchmark::State& state,
     log << j.dump() << "\n";
   }
   if (pairs_out) {
-    std::string tag = state.name() + "." + inputs->radius_name + ".b" + std::to_string(n_queries);
+    // <radius>.b<batch>.<16 hex digits of the FNV-1a hash of the benchmark name>: a benchmark name
+    // can be longer than a file name may be; the sidecar holds the name
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char ch : state.name()) {
+      h = (h ^ ch) * 1099511628211ULL;
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    std::string tag = inputs->radius_name + ".b" + std::to_string(n_queries) + "." + hex;
     for (auto& ch : tag) {
       if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '.' && ch != '-' && ch != '=') {
         ch = '_';
@@ -2191,8 +2200,8 @@ inline void printf_usage()
     "    answer sizes (n_true, n_hard), pairs returned (returned, unique), tp_hard and recall as\n"
     "    one JSON line.\n"
     "  --range_pairs_out=<prefix> range search mode: write, per benchmark, the pairs of its\n"
-    "    untimed quality pass to <prefix>.<benchmark>.<radius>.b<batch>.bin (the range\n"
-    "    ground-truth layout) and a .json sidecar.\n"
+    "    untimed quality pass to <prefix>.<radius>.b<batch>.<hash of its name>.bin (the range\n"
+    "    ground-truth layout) and a .json sidecar that names it.\n"
     "\n"
     "Range search mode: when the configuration's search_basic_param has a \"radius\" entry, the"
     " search benchmarks run range search with that radius of the dataset's \"range\" block and "
