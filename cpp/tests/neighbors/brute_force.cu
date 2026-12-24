@@ -520,10 +520,10 @@ class RandomBruteForceKNNTest : public ::testing::TestWithParam<RandomKNNInputs>
           std::nullopt,
           raft::make_device_matrix_view(ref_distances_.data() + offset * static_cast<size_t>(k_),
                                         static_cast<int64_t>(batch_size),
-                                        k_),
+                                        static_cast<int64_t>(k_)),
           raft::make_device_matrix_view(ref_indices_.data() + offset * static_cast<size_t>(k_),
                                         static_cast<int64_t>(batch_size),
-                                        k_),
+                                        static_cast<int64_t>(k_)),
           cuvs::distance::is_min_close(metric),
           true);
       }
