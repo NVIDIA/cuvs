@@ -267,13 +267,17 @@ struct range_search_params : cuvs::neighbors::search_params {
    * least t - eta and out of range when its upper bound is below t + eta; a pair that meets both
    * (possible only for eta > 0) is decided by the level's estimate against t. So, subject to
    * `failure_probability`, every returned pair has s >= t - eta and every pair of a probed list
-   * that is not returned has s < t + eta, and fewer pairs reach the later levels and the rows: with
-   * eta more than the half-width of the last code level's bounds, none needs its row.
+   * that is not returned has s < t + eta, and fewer pairs reach the later levels and the rows: the
+   * pairs left undecided shrink as eta grows, and with eta more than every pair's half-width of
+   * its last code level's bounds (up to the inward rounding of t - eta and t + eta), none needs its
+   * row.
    *
    * The lists are probed as with eta = 0 (the probe rule and its calibrated margins are against t),
    * and the exact comparison with the rows (`exact`, `range_select::best`) stays exact: with it,
-   * eta only lets code levels reject pairs earlier, and every returned pair has s >= t. The
-   * default, 0, decides every pair as before.
+   * every returned pair has s >= t, and eta moves both code-level decisions, so pairs within eta
+   * below t can be accepted by a code level and then read and rejected at their rows, and pairs
+   * within eta above t can be rejected by a code level without a read. The default, 0, decides
+   * every pair as before.
    */
   float eta = 0;
   /**

@@ -271,7 +271,12 @@ class range_groundtruth {
   {
     return compare(q, ids, n, tie_tolerance_);
   }
-  /** As above, with the tolerance `tol` (at most `widening()`) in place of the tie tolerance. */
+  /**
+   * As above, with the tolerance `tol` (at most `widening()`) in place of the tie tolerance. The
+   * pairs are classified by their stored float32 distances, so the counts are exact up to the
+   * float32 rounding of a distance within an ulp of a bound (unless the file's writer kept each
+   * stored distance on its float64 side of every bound).
+   */
   [[nodiscard]] auto compare(size_t q, const int64_t* ids, size_t n, double tol) const
     -> query_counts
   {

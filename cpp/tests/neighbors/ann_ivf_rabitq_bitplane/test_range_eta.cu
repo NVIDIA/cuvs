@@ -152,9 +152,12 @@ auto band(const eta_set& s, double f) -> float
 
 }  // namespace
 
-/** eta = 0 is the search without it, bit for bit, in every mode; a negative or non-finite eta is
- * refused. */
-TEST(IvfRabitqBitplaneRangeEta, ZeroIsTheDefault)
+/**
+ * An explicit eta = 0 is the default search, bit for bit, in every mode, on this build (the
+ * identity with the search before eta is checked across builds, by a driver that never sets eta
+ * run on the unpatched and the patched library); a negative or non-finite eta is refused.
+ */
+TEST(IvfRabitqBitplaneRangeEta, ExplicitZeroIsTheDefault)
 {
   raft::resources res;
   for (const auto m : kMetrics) {
@@ -203,8 +206,10 @@ TEST(IvfRabitqBitplaneRangeEta, BandContract)
         SCOPED_TRACE("exact " + std::to_string(exact) + ", eta " + std::to_string(sp.eta));
         const auto got = search(res, sp, *s.index, s.qv(), s.rv());
         EXPECT_GT(s.check(got, sp.eta, exact ? 0.0 : sp.eta), 0);
-        // without exact, the pairs left after the code levels (lower < t - eta, upper >= t + eta at
-        // every level) shrink as eta grows
+        // without exact, the pairs left after the code levels shrink as eta grows: a pair left
+        // undecided at a level under eta2 >= eta1 is left undecided under eta1 too (lower <
+        // up(t - eta2) <= up(t - eta1), upper >= down(t + eta2) >= down(t + eta1)), so the pairs
+        // reaching each level, and the rows, do not grow
         if (!exact) {
           const auto tr = detail::bitplane::trace_range_search(res, sp, *s.index, s.qv(), s.rv());
           EXPECT_LE(tr.level_counts.back(), prev);
@@ -220,7 +225,9 @@ TEST(IvfRabitqBitplaneRangeEta, BandContract)
  * bound of a level (eta = 1e37 >= |t| + every finite interval end, so every pair with finite bounds
  * meets both thresholds at level 0 and is decided by its estimate), no pair reaches the exact level
  * and no row is read. Between them, the smallest band of a doubling sweep that reads no row is
- * found, and every wider one reads none either.
+ * found, and every wider one reads none either: the pairs left undecided shrink as eta grows (see
+ * BandContract), so from the first eta that reads no row every larger one reads none, which the
+ * sweep samples.
  */
 TEST(IvfRabitqBitplaneRangeEta, WideBandReadsNoRows)
 {

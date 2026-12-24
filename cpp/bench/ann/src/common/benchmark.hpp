@@ -2081,6 +2081,7 @@ void bench_range_search(::benchmark::State& state,
   if (eta > 0 && eta <= gt.widening()) {
     for (const auto& [name, value] :
          {std::pair<const char*, double>{"pair_recall_eta", metrics_eta.pair_recall()},
+          std::pair<const char*, double>{"recall_mean_eta", metrics_eta.recall_mean()},
           std::pair<const char*, double>{"precision_eta", metrics_eta.precision()}}) {
       state.counters.insert({{name, value}});
       extra_names.push_back(name);
