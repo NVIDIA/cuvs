@@ -286,6 +286,32 @@ def test_yaml_eta_reads_as_a_float(tmp_path):
     assert yaml.safe_load(textwrap.dedent(block))["range"]["eta"] == 1e-5
 
 
+def test_yaml_tie_tolerance_reads_as_a_float(tmp_path):
+    """The yaml block's tie tolerance reads as a float, below 1e-4 too.
+
+    Every tolerance of at least 1e-4 is written as before (Python's repr),
+    so the yaml block of a ground truth written so far is unchanged.
+    """
+    import textwrap
+
+    import yaml
+
+    x, q = _data(19, n=300, nq=4)
+    kw = dict(_kw("inner_product"), tie_tolerance=1e-5)
+    m = generate_range_groundtruth(x, q, str(tmp_path), **kw)
+    block = dataset_yaml_block(m, "ds")
+    assert "\n    tie_tolerance: 0.00001\n" in block
+    loaded = yaml.safe_load(textwrap.dedent(block))
+    assert loaded["range"]["tie_tolerance"] == 1e-5
+    rng = np.random.default_rng(5)
+    tols = [1e-4, 2e-4, 5e-4, 1e-3, 0.01, 0.05, 0.1, 1.0, 10.0]
+    tols += [float(v) for v in np.logspace(-4, 3, 200)]
+    tols += [float(v) for v in rng.uniform(1e-4, 1.0, 200)]
+    for tol in tols:
+        block = dataset_yaml_block(dict(m, tie_tolerance=tol), "ds")
+        assert f"\n    tie_tolerance: {tol}\n" in block, tol
+
+
 def test_eta_shards_merge_to_the_same_files(tmp_path):
     """Row-range shards with an eta list merge into one run's files.
 

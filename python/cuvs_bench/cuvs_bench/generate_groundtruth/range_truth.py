@@ -687,7 +687,10 @@ def dataset_yaml_block(meta: dict, prefix: str) -> str:
             else r["radius"] > meta["radii"][loosest]["radius"]
         ):
             loosest = name
-    lines = ["  range:", f"    tie_tolerance: {meta['tie_tolerance']}"]
+    # positional, so that YAML reads a float (it reads 1e-05 as a string);
+    # every tolerance of at least 1e-4 is written as Python's repr writes it
+    tol = np.format_float_positional(meta["tie_tolerance"], trim="0")
+    lines = ["  range:", f"    tie_tolerance: {tol}"]
     if meta.get("eta"):
         # the widest eta: the files' widening (the benchmark scores each
         # search's own eta, up to it); positional, so that YAML reads a
