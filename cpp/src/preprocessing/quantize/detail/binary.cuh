@@ -242,7 +242,7 @@ auto train(raft::resources const& res,
                                            static_cast<int64_t>(dim_chunk),
                                            segment_offsets,
                                            segment_offsets + 1,
-                                           stream.value()));
+                                           stream.get()));
       auto sort_ws = raft::make_device_mdarray<char, int64_t>(
         res, mr, raft::make_extents<int64_t>(std::max<size_t>(sort_ws_bytes, 1)));
       RAFT_CUDA_TRY(
@@ -254,7 +254,7 @@ auto train(raft::resources const& res,
                                            static_cast<int64_t>(dim_chunk),
                                            segment_offsets,
                                            segment_offsets + 1,
-                                           stream.value()));
+                                           stream.get()));
 
       raft::copy_matrix(threshold_ptr + dim_offset,
                         size_t(1),
