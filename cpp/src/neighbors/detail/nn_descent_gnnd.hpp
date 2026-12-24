@@ -311,6 +311,8 @@ class CUVS_EXPORT GNND {
   raft::pinned_matrix<Index_t, size_t> h_graph_old_;
   raft::pinned_matrix<Index_t, size_t> h_rev_graph_old_;
   // int2.x is the number of forward edges, int2.y is the number of reverse edges
+  raft::pinned_vector<int2, size_t> h_list_sizes_new_;
+  raft::pinned_vector<int2, size_t> h_list_sizes_old_;
 
   raft::device_vector<int2, size_t> d_list_sizes_new_;
   raft::device_vector<int2, size_t> d_list_sizes_old_;
