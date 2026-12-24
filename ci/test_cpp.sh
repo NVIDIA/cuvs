@@ -73,11 +73,6 @@ fi
 # path covered.
 export KVIKIO_COMPAT_MODE="${KVIKIO_COMPAT_MODE:-ON}"
 
-# Under parallel ctest (-j8), multiple OpenMP-enabled test binaries run concurrently on the same
-# host. GNU libgomp defaults to active busy-spinning between parallel regions, which oversubscribes
-# CPU cores and stalls concurrent tests. Passive waiting yields idle worker threads immediately.
-export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
-
 # Run libcuvs gtests from libcuvs-tests package
 rapids-logger "Run libcuvs tests (shard ${SHARD} of ${NUM_SHARDS})"
 pushd "$CONDA_PREFIX"/bin/gtests/libcuvs
