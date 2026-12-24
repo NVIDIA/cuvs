@@ -19,8 +19,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,42 +54,131 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
  public:
   AnnHNSWTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnHNSWInputs>::GetParam()),
-      database(0, stream_),
-      queries(0, stream_)
+      ps(::testing::TestWithParam<AnnHNSWInputs>::GetParam())
   {
   }
 
+  static void TearDownTestSuite()
+  {
+    cached_dataset_.reset();
+    naive_cache_.clear();
+  }
+
  protected:
+  struct DatasetKey {
+    int n_rows;
+    int dim;
+    int n_queries;
+    bool operator==(const DatasetKey&) const = default;
+  };
+
+  struct CachedDataset {
+    DatasetKey key;
+    raft::resources res;
+    rmm::device_uvector<DataT> database;
+    rmm::device_uvector<DataT> queries;
+    std::vector<DataT> queries_h;
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> padded;
+
+    CachedDataset(DatasetKey k,
+                  raft::resources r,
+                  rmm::device_uvector<DataT>&& db,
+                  rmm::device_uvector<DataT>&& q,
+                  std::vector<DataT>&& q_h)
+      : key(k),
+        res(r),
+        database(std::move(db)),
+        queries(std::move(q)),
+        queries_h(std::move(q_h)),
+        padded(
+          res,
+          raft::make_device_matrix_view<const DataT, int64_t>(database.data(), k.n_rows, k.dim))
+    {
+      raft::resource::sync_stream(res);
+    }
+  };
+
+  struct NaiveKey {
+    int n_rows;
+    int dim;
+    int n_queries;
+    int k;
+    cuvs::distance::DistanceType metric;
+    bool operator==(const NaiveKey&) const = default;
+  };
+
+  struct CachedNaive {
+    NaiveKey key;
+    std::vector<IdxT> indices;
+    std::vector<DistanceT> distances;
+  };
+
+  // Single-entry dataset cache: inputs iterate (graph_degree, metric) consecutively per (n_rows,
+  // dim).
+  inline static std::shared_ptr<const CachedDataset> cached_dataset_;
+  inline static std::vector<CachedNaive> naive_cache_;
+
+  std::shared_ptr<const CachedDataset> get_dataset()
+  {
+    const DatasetKey key{ps.n_rows, ps.dim, ps.n_queries};
+    if (cached_dataset_ && cached_dataset_->key == key) { return cached_dataset_; }
+
+    naive_cache_.clear();
+    raft::resources res;
+    auto s = raft::resource::get_cuda_stream(res);
+    rmm::device_uvector<DataT> db(static_cast<size_t>(ps.n_rows) * ps.dim, s);
+    rmm::device_uvector<DataT> q(static_cast<size_t>(ps.n_queries) * ps.dim, s);
+    raft::random::RngState r(1234ULL);
+    if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
+      raft::random::uniform(res, r, db.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
+      raft::random::uniform(res, r, q.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
+    } else {
+      raft::random::uniformInt(res, r, db.data(), ps.n_rows * ps.dim, DataT(1), DataT(100));
+      raft::random::uniformInt(res, r, q.data(), ps.n_queries * ps.dim, DataT(1), DataT(100));
+    }
+    std::vector<DataT> q_h(static_cast<size_t>(ps.n_queries) * ps.dim);
+    raft::update_host(q_h.data(), q.data(), q_h.size(), s);
+    raft::resource::sync_stream(res);
+
+    cached_dataset_ =
+      std::make_shared<CachedDataset>(key, res, std::move(db), std::move(q), std::move(q_h));
+    return cached_dataset_;
+  }
+
+  const CachedNaive& get_naive_knn()
+  {
+    const NaiveKey key{ps.n_rows, ps.dim, ps.n_queries, ps.k, ps.metric};
+    auto it = std::find_if(
+      naive_cache_.begin(), naive_cache_.end(), [&](const auto& e) { return e.key == key; });
+    if (it != naive_cache_.end()) { return *it; }
+
+    const size_t queries_size = static_cast<size_t>(ps.n_queries) * ps.k;
+    CachedNaive entry{key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(queries_size)};
+    rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
+    rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
+    naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                      distances_naive_dev.data(),
+                                      indices_naive_dev.data(),
+                                      dataset_->queries.data(),
+                                      dataset_->database.data(),
+                                      ps.n_queries,
+                                      ps.n_rows,
+                                      ps.dim,
+                                      ps.k,
+                                      ps.metric);
+    raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
+    raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    raft::resource::sync_stream(handle_);
+
+    naive_cache_.push_back(std::move(entry));
+    return naive_cache_.back();
+  }
+
   void testHNSW()
   {
     std::vector<IdxT> indices_HNSW(ps.n_queries * ps.k);
     std::vector<DistanceT> distances_HNSW(ps.n_queries * ps.k);
-    std::vector<IdxT> indices_naive(ps.n_queries * ps.k);
-    std::vector<DistanceT> distances_naive(ps.n_queries * ps.k);
-
-    std::vector<DataT> queries_h(ps.n_queries * ps.dim);
-    raft::update_host(queries_h.data(), queries.data(), ps.n_queries * ps.dim, stream_);
-
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(ps.n_queries * ps.k, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(ps.n_queries * ps.k, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        queries.data(),
-                                        database.data(),
-                                        ps.n_queries,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.k,
-                                        ps.metric);
-      raft::update_host(
-        indices_naive.data(), indices_naive_dev.data(), ps.n_queries * ps.k, stream_);
-      raft::update_host(
-        distances_naive.data(), distances_naive_dev.data(), ps.n_queries * ps.k, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    const auto& naive = get_naive_knn();
 
     {
       cuvs::neighbors::cagra::index_params index_params;
@@ -95,20 +186,17 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
       index_params.graph_degree              = ps.graph_degree;
       index_params.intermediate_graph_degree = 2 * ps.graph_degree;
 
-      auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
-        (const DataT*)database.data(), ps.n_rows, ps.dim);
-      cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> padded(handle_, database_view);
-
-      auto index = cuvs::neighbors::cagra::build(handle_, index_params, padded.view);
-      index      = cuvs::neighbors::cagra::update_dataset(handle_, std::move(index), padded.view);
+      auto index = cuvs::neighbors::cagra::build(handle_, index_params, dataset_->padded.view);
+      index =
+        cuvs::neighbors::cagra::update_dataset(handle_, std::move(index), dataset_->padded.view);
       raft::resource::sync_stream(handle_);
 
       cuvs::neighbors::hnsw::search_params search_params;
       search_params.ef = ps.ef;
       cuvs::neighbors::hnsw::index_params hnsw_params;
-      auto hnsw_index = cuvs::neighbors::hnsw::from_cagra(handle_, hnsw_params, index);
-      auto queries_HNSW_view =
-        raft::make_host_matrix_view<DataT, int64_t>(queries_h.data(), ps.n_queries, ps.dim);
+      auto hnsw_index        = cuvs::neighbors::hnsw::from_cagra(handle_, hnsw_params, index);
+      auto queries_HNSW_view = raft::make_host_matrix_view<const DataT, int64_t>(
+        dataset_->queries_h.data(), ps.n_queries, ps.dim);
       auto indices_HNSW_view =
         raft::make_host_matrix_view<uint64_t, int64_t>(indices_HNSW.data(), ps.n_queries, ps.k);
       auto distances_HNSW_view =
@@ -122,9 +210,9 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
     }
 
     double min_recall = ps.min_recall;
-    EXPECT_TRUE(eval_neighbours(indices_naive,
+    EXPECT_TRUE(eval_neighbours(naive.indices,
                                 indices_HNSW,
-                                distances_naive,
+                                naive.distances,
                                 distances_HNSW,
                                 ps.n_queries,
                                 ps.k,
@@ -132,38 +220,19 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
                                 min_recall));
   }
 
-  void SetUp() override
-  {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
-      raft::random::uniform(
-        handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
-        handle_, r, queries.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
-    } else {
-      raft::random::uniformInt(
-        handle_, r, database.data(), ps.n_rows * ps.dim, DataT(1), DataT(100));
-      raft::random::uniformInt(
-        handle_, r, queries.data(), ps.n_queries * ps.dim, DataT(1), DataT(100));
-    }
-    raft::resource::sync_stream(handle_);
-  }
+  void SetUp() override { dataset_ = get_dataset(); }
 
   void TearDown() override
   {
     raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    queries.resize(0, stream_);
+    dataset_.reset();
   }
 
  private:
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnHNSWInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> queries;
+  std::shared_ptr<const CachedDataset> dataset_;
 };
 
 const std::vector<AnnHNSWInputs> inputs = raft::util::itertools::product<AnnHNSWInputs>(
