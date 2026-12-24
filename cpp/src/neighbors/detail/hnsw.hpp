@@ -60,6 +60,28 @@
 
 namespace cuvs::neighbors::hnsw::detail {
 
+inline int hnsw_omp_threads_for_rows(int64_t n_rows, int requested_threads = 0)
+{
+  if (requested_threads > 0) { return requested_threads; }
+  const int max_t = std::max(1, cuvs::core::omp::get_max_threads());
+  if (n_rows < 1024) { return 1; }
+  if (n_rows < 2048) { return std::min(4, max_t); }
+  if (n_rows < 8192) { return std::min(8, max_t); }
+  if (n_rows < 16384) { return std::min(16, max_t); }
+  return max_t;
+}
+
+inline int hnsw_omp_threads_for_work(int64_t n_items, int requested_threads = 0)
+{
+  if (requested_threads > 0) { return requested_threads; }
+  const int max_t = std::max(1, cuvs::core::omp::get_max_threads());
+  if (n_items < 16) { return 1; }
+  if (n_items <= 512) { return std::min(4, max_t); }
+  if (n_items <= 2048) { return std::min(8, max_t); }
+  if (n_items <= 8192) { return std::min(16, max_t); }
+  return max_t;
+}
+
 // Writes to a sibling temp path and publishes with link(2) only after the write succeeds.
 class exclusive_hnsw_temp_file {
  public:
@@ -442,9 +464,9 @@ from_cagra(raft::resources const& res,
     (cagra_index.graph().extent(1) + 1) / 2,
     params.ef_construction);
   appr_algo->base_layer_init = false;  // tell hnswlib to build upper layers only
-  [[maybe_unused]] auto num_threads =
-    params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
-#pragma omp parallel for num_threads(num_threads)
+  [[maybe_unused]] const int nt_add =
+    hnsw_omp_threads_for_work(host_dataset_view.extent(0), params.num_threads);
+#pragma omp parallel for if (nt_add > 1) num_threads(nt_add)
   for (int64_t i = 0; i < host_dataset_view.extent(0); i++) {
     appr_algo->addPoint((void*)(host_dataset_view.data_handle() + i * host_dataset_view.extent(1)),
                         i);
@@ -464,8 +486,10 @@ from_cagra(raft::resources const& res,
     host_graph_view = host_graph.view();
   }
 
-// copy cagra graph to hnswlib base layer
-#pragma omp parallel for num_threads(num_threads)
+  // copy cagra graph to hnswlib base layer
+  [[maybe_unused]] const int nt_copy =
+    hnsw_omp_threads_for_rows(host_graph_view.extent(0), params.num_threads);
+#pragma omp parallel for if (nt_copy > 1) num_threads(nt_copy)
   for (size_t i = 0; i < static_cast<size_t>(host_graph_view.extent(0)); ++i) {
     auto hnsw_internal_id = appr_algo->label_lookup_.find(i)->second;
     auto ll_i             = appr_algo->get_linklist0(hnsw_internal_id);
@@ -1010,8 +1034,9 @@ void write_layered_base_links_from_disk(const CagraIndexT& index_,
   const auto base_node_row_bytes    = sizeof(IdxT);
   const auto base_topology_row_size = graph_row_bytes + base_node_row_bytes + base_link_row_bytes;
   const size_t target_batch_bytes   = 64 * 1024 * 1024;
-  const size_t batch_size = std::max<size_t>(1, target_batch_bytes / base_topology_row_size);
-  auto graph_buffer       = raft::make_host_matrix<IdxT, int64_t>(static_cast<int64_t>(batch_size),
+  const size_t batch_size =
+    std::min(n_rows, std::max<size_t>(1, target_batch_bytes / base_topology_row_size));
+  auto graph_buffer = raft::make_host_matrix<IdxT, int64_t>(static_cast<int64_t>(batch_size),
                                                             static_cast<int64_t>(degree));
   std::vector<IdxT> base_node_buffer(batch_size);
   std::vector<char> base_link_buffer(batch_size * base_link_row_bytes);
@@ -1039,8 +1064,9 @@ void write_layered_base_links_from_disk(const CagraIndexT& index_,
     // Rows stay in source (ACE-reordered) order so the artifact is written sequentially on the
     // build node. Each row records its original ID in base_nodes and remaps its neighbors to
     // original IDs. The search node scatters each row into get_linklist0(original_id) on load.
-    bool invalid_neighbor = false;
-#pragma omp parallel for reduction(|| : invalid_neighbor)
+    bool invalid_neighbor         = false;
+    [[maybe_unused]] const int nt = hnsw_omp_threads_for_rows(current_batch_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(|| : invalid_neighbor)
     for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size); ++batch_idx) {
       const auto source_row       = source_start + static_cast<size_t>(batch_idx);
       const auto original_id      = static_cast<size_t>(reordered_to_original[source_row]);
@@ -1263,7 +1289,8 @@ auto serialize_to_layered_hnswlib_from_disk(
     const auto gather_start_time = std::chrono::steady_clock::now();
     auto host_query_set =
       raft::make_host_matrix<T, int64_t>(static_cast<int64_t>(hierarchy.promoted_count()), dim);
-#pragma omp parallel for
+    [[maybe_unused]] const int nt_gather = hnsw_omp_threads_for_rows(n_rows);
+#pragma omp parallel for if (nt_gather > 1) num_threads(nt_gather)
     for (int64_t i = 0; i < static_cast<int64_t>(n_rows); i++) {
       if (hierarchy.levels(i) > 0) {
         const auto query_row = hierarchy.position_by_row_id(i) - hierarchy.hist[0];
@@ -1297,7 +1324,8 @@ auto serialize_to_layered_hnswlib_from_disk(
         const auto layer_write_start_time = std::chrono::steady_clock::now();
         const size_t target_batch_bytes   = 64 * 1024 * 1024;
         const size_t row_bytes            = sizeof(IdxT) + metadata.upper_link_row_bytes;
-        const size_t batch_size           = std::max<size_t>(1, target_batch_bytes / row_bytes);
+        const size_t batch_size =
+          std::min(layer.row_count, std::max<size_t>(1, target_batch_bytes / row_bytes));
         std::vector<IdxT> node_buffer(batch_size);
         std::vector<char> link_buffer(batch_size * metadata.upper_link_row_bytes);
         for (size_t batch_start = 0; batch_start < layer.row_count; batch_start += batch_size) {
@@ -1305,10 +1333,11 @@ auto serialize_to_layered_hnswlib_from_disk(
           std::fill(link_buffer.begin(),
                     link_buffer.begin() + current_batch_size * metadata.upper_link_row_bytes,
                     0);
-        // Upper-layer rows stay in promoted (per-level) order for sequential writes. node_buffer
-        // records each node's original ID and neighbors are remapped to original IDs. The search
-        // node scatters each row into get_linklist(original_id, level) on load.
-#pragma omp parallel for
+          // Upper-layer rows stay in promoted (per-level) order for sequential writes. node_buffer
+          // records each node's original ID and neighbors are remapped to original IDs. The search
+          // node scatters each row into get_linklist(original_id, level) on load.
+          [[maybe_unused]] const int nt_layer = hnsw_omp_threads_for_rows(current_batch_size);
+#pragma omp parallel for if (nt_layer > 1) num_threads(nt_layer)
           for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size);
                ++batch_idx) {
             const auto row         = batch_start + static_cast<size_t>(batch_idx);
@@ -1928,8 +1957,10 @@ void serialize_to_hnswlib_from_inmem(
                         raft::host_matrix_view<T, int64_t, raft::row_major> dataset_buf,
                         raft::host_vector_view<uint32_t, int64_t> label_buf) {
     // graph rows
+    [[maybe_unused]] const int nt_batch =
+      hnsw_omp_threads_for_rows(rows_to_read, params.num_threads);
     if (graph_host_accessible) {
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_batch > 1) num_threads(nt_batch)
       for (int64_t r = 0; r < rows_to_read; r++) {
         std::copy(graph_ptr + (start_row + r) * degree,
                   graph_ptr + (start_row + r + 1) * degree,
@@ -1948,7 +1979,7 @@ void serialize_to_hnswlib_from_inmem(
 
     // dataset rows (drop any device-side row padding via the source stride)
     if (!device_dataset) {
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_batch > 1) num_threads(nt_batch)
       for (int64_t r = 0; r < rows_to_read; r++) {
         std::copy(source_dataset + (start_row + r) * source_stride,
                   source_dataset + (start_row + r) * source_stride + dim,
@@ -2050,17 +2081,22 @@ from_cagra(raft::resources const& res,
     The batching is completely disabled if the source dataset is on the host.
     */
     const int64_t max_batch_size =
-      device_copy ? raft::div_rounding_up_safe<int64_t>(64 * 1024 * 1024, source_stride * sizeof(T))
-                  : n_rows;
-    T* bufs[2]                                                  = {nullptr, nullptr};
+      device_copy
+        ? std::max<int64_t>(1,
+                            std::min<int64_t>(n_rows,
+                                              raft::div_rounding_up_safe<int64_t>(
+                                                64 * 1024 * 1024, source_stride * sizeof(T))))
+        : n_rows;
+    auto n_batches = raft::div_rounding_up_safe<int64_t>(n_rows, max_batch_size);
+    T* bufs[2]     = {nullptr, nullptr};
     std::optional<raft::pinned_matrix<T, int64_t>> bufs_storage = std::nullopt;
     if (device_copy) {
-      bufs_storage.emplace(
-        std::move(raft::make_pinned_matrix<T, int64_t>(res, max_batch_size * 2, source_stride)));
+      const int64_t n_bufs = n_batches > 1 ? 2 : 1;
+      bufs_storage.emplace(std::move(
+        raft::make_pinned_matrix<T, int64_t>(res, max_batch_size * n_bufs, source_stride)));
       bufs[0] = bufs_storage->data_handle();
-      bufs[1] = bufs[0] + max_batch_size * source_stride;
+      bufs[1] = n_bufs > 1 ? bufs[0] + max_batch_size * source_stride : bufs[0];
     }
-    auto n_batches = raft::div_rounding_up_safe<int64_t>(n_rows, max_batch_size);
     for (int64_t batch_i = -1; batch_i < n_batches; batch_i++) {
       if (device_copy) {
         if (batch_i >= 0) {
@@ -2079,9 +2115,10 @@ from_cagra(raft::resources const& res,
         }
       }
       if (batch_i < 0) { continue; }
-      const auto i0 = batch_i * max_batch_size;
-      const auto i1 = std::min(i0 + max_batch_size, n_rows);
-#pragma omp parallel for num_threads(num_threads)
+      const auto i0                   = batch_i * max_batch_size;
+      const auto i1                   = std::min(i0 + max_batch_size, n_rows);
+      [[maybe_unused]] const int nt_b = hnsw_omp_threads_for_rows(i1 - i0, params.num_threads);
+#pragma omp parallel for if (nt_b > 1) num_threads(nt_b)
       for (int64_t i = i0; i < i1; i++) {
         // clear the storage (TODO: it's not clear if this is necessary)
         memset(appr_algo->get_linklist0(i), 0, appr_algo->size_links_level0_);
@@ -2154,7 +2191,9 @@ from_cagra(raft::resources const& res,
     auto host_query_set = raft::make_host_matrix<T, int64_t>(num_pts, dim);
     // TODO: Use `raft::matrix::gather` when available as a public API
     // Issue: https://github.com/NVIDIA/raft/issues/2572
-#pragma omp parallel for num_threads(num_threads)
+    [[maybe_unused]] const int nt_lvl =
+      hnsw_omp_threads_for_rows(static_cast<int64_t>(num_pts), params.num_threads);
+#pragma omp parallel for if (nt_lvl > 1) num_threads(nt_lvl)
     for (auto i = start_idx; i < end_idx; i++) {
       auto pt_id = order[i];
       auto* src  = reinterpret_cast<const T*>(appr_algo->getDataByInternalId(pt_id));
@@ -2182,7 +2221,7 @@ from_cagra(raft::resources const& res,
       common::nvtx::range<common::nvtx::domain::cuvs> copy_scope(
         "get_linklist(%zu, %zu)", start_idx, end_idx);
       // add points to the HNSW index upper layers
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_lvl > 1) num_threads(nt_lvl)
       for (auto i = start_idx; i < end_idx; i++) {
         auto pt_id  = order[i];
         auto ll_cur = appr_algo->get_linklist(pt_id, pt_level);
@@ -2209,9 +2248,10 @@ from_cagra(raft::resources const& res,
   }
 
   // copy cagra graph to hnswlib base layer
+  [[maybe_unused]] const int nt_base = hnsw_omp_threads_for_rows(n_rows, params.num_threads);
   if (is_host_accessible) {
     common::nvtx::range<common::nvtx::domain::cuvs> copy_scope("get_linklist0<host>");
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_base > 1) num_threads(nt_base)
     for (int64_t i = 0; i < n_rows; i++) {
       auto ll_i            = appr_algo->get_linklist0(i);
       auto* data           = (uint32_t*)(ll_i + 1);
@@ -2235,7 +2275,7 @@ from_cagra(raft::resources const& res,
                                     cudaMemcpyDefault,
                                     raft::resource::get_cuda_stream(res).get()));
     raft::resource::sync_stream(res);
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_base > 1) num_threads(nt_base)
     for (int64_t i = 0; i < n_rows; i++) {
       auto ll_i            = appr_algo->get_linklist0(i);
       auto* data           = (uint32_t*)(ll_i + 1);
@@ -2481,11 +2521,11 @@ void extend(raft::resources const& res,
     const_cast<void*>(idx.get_index()));
   auto current_element_count = hnswlib_index->getCurrentElementCount();
   auto new_element_count     = additional_dataset.extent(0);
-  [[maybe_unused]] auto num_threads =
-    params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
+  [[maybe_unused]] const int nt_ext =
+    hnsw_omp_threads_for_work(new_element_count, params.num_threads);
 
   hnswlib_index->resizeIndex(current_element_count + new_element_count);
-#pragma omp parallel for num_threads(num_threads)
+#pragma omp parallel for if (nt_ext > 1) num_threads(nt_ext)
   for (int64_t i = 0; i < additional_dataset.extent(0); i++) {
     hnswlib_index->addPoint(
       (void*)(additional_dataset.data_handle() + i * additional_dataset.extent(1)),
@@ -2536,25 +2576,16 @@ void search(raft::resources const& res,
     reinterpret_cast<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type> const*>(
       idx.get_index());
 
-  // when num_threads == 0, automatically maximize parallelism
-  if (params.num_threads) {
-#pragma omp parallel for num_threads(params.num_threads)
-    for (int64_t i = 0; i < queries.extent(0); ++i) {
-      get_search_knn_results(hnswlib_index,
-                             queries.data_handle() + i * queries.extent(1),
-                             neighbors.extent(1),
-                             neighbors.data_handle() + i * neighbors.extent(1),
-                             distances.data_handle() + i * distances.extent(1));
-    }
-  } else {
-#pragma omp parallel for
-    for (int64_t i = 0; i < queries.extent(0); ++i) {
-      get_search_knn_results(hnswlib_index,
-                             queries.data_handle() + i * queries.extent(1),
-                             neighbors.extent(1),
-                             neighbors.data_handle() + i * neighbors.extent(1),
-                             distances.data_handle() + i * distances.extent(1));
-    }
+  // When num_threads == 0, scale OpenMP thread count to query count to avoid oversubscription on
+  // small batches while saturating all cores on large query batches.
+  [[maybe_unused]] const int nt = hnsw_omp_threads_for_work(queries.extent(0), params.num_threads);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
+  for (int64_t i = 0; i < queries.extent(0); ++i) {
+    get_search_knn_results(hnswlib_index,
+                           queries.data_handle() + i * queries.extent(1),
+                           neighbors.extent(1),
+                           neighbors.data_handle() + i * neighbors.extent(1),
+                           distances.data_handle() + i * distances.extent(1));
   }
 }
 
@@ -2779,7 +2810,8 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
 
   const size_t target_batch_bytes = 64 * 1024 * 1024;
   const size_t dataset_row_bytes  = metadata.dim * sizeof(T);
-  const size_t batch_size         = std::max<size_t>(1, target_batch_bytes / dataset_row_bytes);
+  const size_t batch_size =
+    std::min(metadata.n_rows, std::max<size_t>(1, target_batch_bytes / dataset_row_bytes));
   auto dataset_buffer =
     raft::make_host_matrix<T, int64_t>(static_cast<int64_t>(batch_size), metadata.dim);
 
@@ -2798,9 +2830,11 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
     dataset_read_time += std::chrono::steady_clock::now() - batch_timer;
     dataset_bytes_read += current_dataset_bytes;
 
-    bool link_list_allocation_failed = false;
-    batch_timer                      = std::chrono::steady_clock::now();
-#pragma omp parallel for num_threads(num_threads) reduction(|| : link_list_allocation_failed)
+    bool link_list_allocation_failed  = false;
+    batch_timer                       = std::chrono::steady_clock::now();
+    [[maybe_unused]] const int nt_cur = hnsw_omp_threads_for_rows(current_batch_size);
+#pragma omp parallel for if (nt_cur > 1) num_threads(nt_cur) \
+  reduction(|| : link_list_allocation_failed)
     for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size); ++batch_idx) {
       const auto i                  = batch_start + static_cast<size_t>(batch_idx);
       auto level                    = static_cast<int32_t>(levels_u8[i]);
@@ -2844,7 +2878,7 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
   size_t base_topology_bytes_read      = 0;
   const size_t base_topology_row_bytes = sizeof(uint32_t) + metadata.base_link_row_bytes;
   const size_t base_topology_batch_size =
-    std::max<size_t>(1, target_batch_bytes / base_topology_row_bytes);
+    std::min(metadata.n_rows, std::max<size_t>(1, target_batch_bytes / base_topology_row_bytes));
   std::vector<uint32_t> base_node_buffer(base_topology_batch_size);
   std::vector<char> base_link_buffer(base_topology_batch_size * metadata.base_link_row_bytes);
   for (size_t batch_start = 0; batch_start < metadata.n_rows;
@@ -2865,9 +2899,10 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
     base_topology_read_time += std::chrono::steady_clock::now() - batch_timer;
     base_topology_bytes_read += current_base_topology_bytes;
 
-    batch_timer          = std::chrono::steady_clock::now();
-    bool invalid_node_id = false;
-#pragma omp parallel for num_threads(num_threads) reduction(|| : invalid_node_id)
+    batch_timer                       = std::chrono::steady_clock::now();
+    bool invalid_node_id              = false;
+    [[maybe_unused]] const int nt_cur = hnsw_omp_threads_for_rows(current_batch_size);
+#pragma omp parallel for if (nt_cur > 1) num_threads(nt_cur) reduction(|| : invalid_node_id)
     for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size); ++batch_idx) {
       const auto node_id = static_cast<size_t>(base_node_buffer[batch_idx]);
       if (node_id >= metadata.n_rows) {
@@ -2920,10 +2955,11 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
         upper_links_offset + (layer.link_offset + batch_start) * metadata.upper_link_row_bytes);
       upper_read_time += std::chrono::steady_clock::now() - batch_timer;
       upper_bytes_read += current_upper_bytes;
-      batch_timer             = std::chrono::steady_clock::now();
-      bool invalid_node_id    = false;
-      bool invalid_node_level = false;
-#pragma omp parallel for num_threads(num_threads) \
+      batch_timer                       = std::chrono::steady_clock::now();
+      bool invalid_node_id              = false;
+      bool invalid_node_level           = false;
+      [[maybe_unused]] const int nt_cur = hnsw_omp_threads_for_rows(current_batch_size);
+#pragma omp parallel for if (nt_cur > 1) num_threads(nt_cur) \
   reduction(|| : invalid_node_id, invalid_node_level)
       for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size);
            ++batch_idx) {
