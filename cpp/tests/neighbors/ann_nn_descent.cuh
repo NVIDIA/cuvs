@@ -7,7 +7,6 @@
 #include "../../src/neighbors/detail/knn_brute_force.cuh"
 #include "../../src/neighbors/detail/nn_descent_gnnd.hpp"
 #include "../../src/neighbors/detail/reachability.cuh"
-#include "../test_utils.cuh"
 #include "ann_utils.cuh"
 #include "naive_knn.cuh"
 
@@ -25,7 +24,6 @@
 
 #include <cstddef>
 #include <iostream>
-#include <string>
 #include <vector>
 
 namespace cuvs::neighbors::nn_descent {
@@ -80,6 +78,10 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
         !(std::is_same_v<DataT, uint8_t> || std::is_same_v<DataT, int8_t>)) {
       GTEST_SKIP();
     }
+    if (ps.metric == cuvs::distance::DistanceType::BitwiseJaccard &&
+        !std::is_same_v<DataT, uint8_t>) {
+      GTEST_SKIP();
+    }
     size_t queries_size = ps.n_rows * ps.graph_degree;
     std::vector<IdxT> indices_NNDescent(queries_size);
     std::vector<DistanceT> distances_NNDescent(queries_size);
@@ -110,6 +112,7 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
         index_params.graph_degree              = ps.graph_degree;
         index_params.intermediate_graph_degree = 2 * ps.graph_degree;
         index_params.max_iterations            = 100;
+        index_params.termination_threshold     = 0.002f;
         index_params.return_distances          = true;
 
         auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
@@ -468,6 +471,7 @@ const std::vector<AnnNNDescentInputs> inputs =
                                                      {4, 16, 31, 64, 256, 1024},  // dim
                                                      {32, 64},                    // graph_degree
                                                      {cuvs::distance::DistanceType::BitwiseHamming,
+                                                      cuvs::distance::DistanceType::BitwiseJaccard,
                                                       cuvs::distance::DistanceType::L2Expanded,
                                                       cuvs::distance::DistanceType::L2SqrtExpanded,
                                                       cuvs::distance::DistanceType::InnerProduct,

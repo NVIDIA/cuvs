@@ -23,10 +23,153 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <vector>
 
 namespace cuvs {
+
+template <typename T>
+class KmeansTransformTest : public ::testing::Test {};
+
+using KmeansTransformTypes = ::testing::Types<float, double>;
+TYPED_TEST_SUITE(KmeansTransformTest, KmeansTransformTypes);
+
+TYPED_TEST(KmeansTransformTest, DistancesAndBatching)
+{
+  using T                  = TypeParam;
+  constexpr int n_samples  = 5;
+  constexpr int n_clusters = 3;
+  constexpr int n_features = 100;
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+  std::vector<T> centers(n_clusters * n_features);
+  std::vector<T> samples(n_samples * n_features);
+  // Duplicate centers also exercise exact zero distances off the diagonal.
+  for (int center = 0; center < n_clusters; ++center) {
+    for (int col = 0; col < n_features; ++col) {
+      centers[center * n_features + col] = T(center == 2 ? 300 : 100) + T(col) / T{10};
+    }
+  }
+  auto X         = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
+  auto C         = raft::make_device_matrix<T, int>(handle, n_clusters, n_features);
+  auto distances = raft::make_device_matrix<T, int>(handle, n_samples, n_clusters);
+  raft::update_device(C.data_handle(), centers.data(), centers.size(), stream);
+
+  for (auto metric : {distance::DistanceType::L2Expanded,
+                      distance::DistanceType::L2SqrtExpanded,
+                      distance::DistanceType::L2Unexpanded,
+                      distance::DistanceType::L2SqrtUnexpanded}) {
+    bool unexpanded = metric == distance::DistanceType::L2Unexpanded ||
+                      metric == distance::DistanceType::L2SqrtUnexpanded;
+    // Keep a well-separated smoke case for expanded metrics. Unexpanded metrics
+    // must also handle copied centers and small, nonzero distances accurately.
+    for (int row = 0; row < n_samples; ++row) {
+      auto offset = row < n_clusters ? T{0} : std::sqrt(std::numeric_limits<T>::epsilon());
+      for (int col = 0; col < n_features; ++col) {
+        samples[row * n_features + col] =
+          unexpanded ? centers[((row + 1) % n_clusters) * n_features + col] + offset : T(row - col);
+      }
+    }
+    raft::update_device(X.data_handle(), samples.data(), samples.size(), stream);
+    // Five rows leave a partial final batch when batch_samples is two.
+    for (int batch_samples : {2, 32768}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "metric=" << static_cast<int>(metric) << " batch=" << batch_samples);
+      cluster::kmeans::params params;
+      params.n_clusters    = n_clusters;
+      params.metric        = metric;
+      params.batch_samples = batch_samples;
+      cluster::kmeans::transform(handle,
+                                 params,
+                                 raft::make_const_mdspan(X.view()),
+                                 raft::make_const_mdspan(C.view()),
+                                 distances.view());
+      std::vector<T> actual(distances.size());
+      raft::update_host(actual.data(), distances.data_handle(), actual.size(), stream);
+      raft::resource::sync_stream(handle);
+      for (int row = 0; row < n_samples; ++row) {
+        for (int center = 0; center < n_clusters; ++center) {
+          long double expected = 0;
+          for (int col = 0; col < n_features; ++col) {
+            auto delta = static_cast<long double>(samples[row * n_features + col]) -
+                         static_cast<long double>(centers[center * n_features + col]);
+            expected += delta * delta;
+          }
+          if (metric == distance::DistanceType::L2SqrtExpanded ||
+              metric == distance::DistanceType::L2SqrtUnexpanded) {
+            expected = std::sqrt(expected);
+          }
+          auto value = actual[row * n_clusters + center];
+          if (expected == 0) {
+            EXPECT_EQ(value, T{0}) << "row=" << row << " center=" << center;
+          } else {
+            auto tolerance = expected * (n_features + 2) * std::numeric_limits<T>::epsilon();
+            EXPECT_NEAR(value, expected, tolerance) << "row=" << row << " center=" << center;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+class KmeansScalableSeedingTest : public ::testing::Test {};
+
+TYPED_TEST_SUITE(KmeansScalableSeedingTest, KmeansTransformTypes);
+
+// k-means|| weights each candidate by the number of samples closest to it, so the single seed must
+// be the dense point: neither one of the outliers nor an average of the candidates.
+TYPED_TEST(KmeansScalableSeedingTest, PicksDenseCandidate)
+{
+  using T                  = TypeParam;
+  constexpr int n_dense    = 10000;
+  constexpr int n_outliers = 4;
+  constexpr int n_samples  = n_dense + n_outliers;
+  constexpr int n_features = 2;
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  // n_dense copies of the origin, then outliers at (100, 100), (200, 100), ...
+  std::vector<T> h_X(n_samples * n_features, T{0});
+  for (int i = 0; i < n_outliers; ++i) {
+    h_X[(n_dense + i) * n_features]     = T(100 * (i + 1));
+    h_X[(n_dense + i) * n_features + 1] = T{100};
+  }
+  auto X        = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
+  auto centroid = raft::make_device_matrix<T, int>(handle, 1, n_features);
+  raft::update_device(X.data_handle(), h_X.data(), h_X.size(), stream);
+
+  for (uint64_t seed : {0, 1, 2}) {
+    SCOPED_TRACE(::testing::Message() << "seed=" << seed);
+    cluster::kmeans::params params;
+    params.n_clusters = 1;
+    params.init       = cluster::kmeans::params::KMeansPlusPlus;
+    // Large enough to sample every outlier as a candidate
+    params.oversampling_factor = 100;
+    // Without Lloyd iterations, fit returns the seeds
+    params.max_iter       = 0;
+    params.rng_state.seed = seed;
+
+    T inertia  = 0;
+    int n_iter = 0;
+    cluster::kmeans::fit(handle,
+                         params,
+                         raft::make_const_mdspan(X.view()),
+                         std::optional<raft::device_vector_view<const T, int>>{std::nullopt},
+                         centroid.view(),
+                         raft::make_host_scalar_view(&inertia),
+                         raft::make_host_scalar_view(&n_iter));
+
+    std::vector<T> h_centroid(n_features);
+    raft::update_host(h_centroid.data(), centroid.data_handle(), n_features, stream);
+    raft::resource::sync_stream(handle);
+    EXPECT_EQ(h_centroid[0], T{0});
+    EXPECT_EQ(h_centroid[1], T{0});
+  }
+}
 
 template <typename T>
 struct KmeansInputs {
@@ -35,6 +178,7 @@ struct KmeansInputs {
   int n_clusters;
   T tol;
   bool weighted;
+  bool use_ann = false;  // CAGRA ANN nearest-centroid assignment (float data only)
 };
 
 // template <typename DataT, typename IndexT>
@@ -227,13 +371,14 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   {
     testparams = ::testing::TestWithParam<KmeansInputs<T>>::GetParam();
 
-    int n_samples              = testparams.n_row;
-    int n_features             = testparams.n_col;
-    params.n_clusters          = testparams.n_clusters;
-    params.tol                 = testparams.tol;
-    params.n_init              = 5;
-    params.rng_state.seed      = 1;
-    params.oversampling_factor = 0;
+    int n_samples                 = testparams.n_row;
+    int n_features                = testparams.n_col;
+    params.n_clusters             = testparams.n_clusters;
+    params.tol                    = testparams.tol;
+    params.use_ann_for_assignment = testparams.use_ann;
+    params.n_init                 = 5;
+    params.rng_state.seed         = 1;
+    params.oversampling_factor    = 0;
 
     auto stream = raft::resource::get_cuda_stream(handle);
     auto bi     = make_kmeans_blob_inputs<T>(
@@ -314,7 +459,16 @@ const std::vector<KmeansInputs<float>> inputsf2 = {{1000, 32, 5, 0.0001f, true},
                                                    {10000, 100, 50, 0.0001f, true},
                                                    {10000, 100, 50, 0.0001f, false},
                                                    {10000, 500, 100, 0.0001f, true},
-                                                   {10000, 500, 100, 0.0001f, false}};
+                                                   {10000, 500, 100, 0.0001f, false},
+                                                   // CAGRA ANN assignment (aligned and unaligned
+                                                   // number of features)
+                                                   {1000, 32, 5, 0.0001f, true, true},
+                                                   {1000, 32, 5, 0.0001f, false, true},
+                                                   {1000, 10, 20, 0.0001f, false, true},
+                                                   {10000, 32, 10, 0.0001f, true, true},
+                                                   {10000, 100, 50, 0.0001f, false, true},
+                                                   {10000, 30, 100, 0.0001f, true, true},
+                                                   {10000, 500, 100, 0.0001f, false, true}};
 
 const std::vector<KmeansInputs<double>> inputsd2 = {{1000, 32, 5, 0.0001, true},
                                                     {1000, 32, 5, 0.0001, false},
@@ -345,6 +499,7 @@ struct KmeansBatchedInputs {
   T tol;
   bool weighted;
   int device_buffer_samples;
+  bool use_ann = false;  // CAGRA ANN nearest-centroid assignment (float data only)
 };
 
 template <typename T>
@@ -380,12 +535,13 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
 
   void fitBatchedTest()
   {
-    int n_samples              = testparams.n_row;
-    int n_features             = testparams.n_col;
-    params.n_clusters          = testparams.n_clusters;
-    params.tol                 = testparams.tol;
-    params.rng_state.seed      = 1;
-    params.oversampling_factor = 0;
+    int n_samples                 = testparams.n_row;
+    int n_features                = testparams.n_col;
+    params.n_clusters             = testparams.n_clusters;
+    params.tol                    = testparams.tol;
+    params.use_ann_for_assignment = testparams.use_ann;
+    params.rng_state.seed         = 1;
+    params.oversampling_factor    = 0;
 
     auto stream = raft::resource::get_cuda_stream(handle);
 
@@ -495,34 +651,48 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     }
   }
 
-  T fitHostWithInitSize(int64_t init_size_value)
+  T fitWithInitSize(bool data_on_host, int64_t init_size_value, int max_iter = 20)
   {
     int n_features = testparams.n_col;
     int n_clusters = testparams.n_clusters;
     auto stream    = raft::resource::get_cuda_stream(handle);
 
     cuvs::cluster::kmeans::params p;
-    p.n_clusters            = n_clusters;
-    p.tol                   = testparams.tol;
-    p.n_init                = 1;
-    p.init                  = cuvs::cluster::kmeans::params::KMeansPlusPlus;
-    p.max_iter              = 20;
-    p.rng_state.seed        = 1;
-    p.oversampling_factor   = 0;
-    p.device_buffer_samples = testparams.device_buffer_samples;
-    p.init_size             = init_size_value;
+    p.n_clusters             = n_clusters;
+    p.tol                    = testparams.tol;
+    p.use_ann_for_assignment = testparams.use_ann;
+    p.n_init                 = 3;
+    p.init                   = cuvs::cluster::kmeans::params::KMeansPlusPlus;
+    p.max_iter               = max_iter;
+    p.rng_state.seed         = 1;
+    p.oversampling_factor    = 0;
+    p.device_buffer_samples  = testparams.device_buffer_samples;
+    p.init_size              = init_size_value;
 
     auto d_centroids_buf = raft::make_device_matrix<T, int64_t>(handle, n_clusters, n_features);
     T inertia            = 0;
     int64_t n_iter       = 0;
-    cuvs::cluster::kmeans::fit(
-      handle,
-      p,
-      raft::make_const_mdspan(h_X->view()),
-      std::optional<raft::host_vector_view<const T, int64_t>>{std::nullopt},
-      d_centroids_buf.view(),
-      raft::make_host_scalar_view<T>(&inertia),
-      raft::make_host_scalar_view<int64_t>(&n_iter));
+    if (data_on_host) {
+      cuvs::cluster::kmeans::fit(
+        handle,
+        p,
+        raft::make_const_mdspan(h_X->view()),
+        std::optional<raft::host_vector_view<const T, int64_t>>{std::nullopt},
+        d_centroids_buf.view(),
+        raft::make_host_scalar_view<T>(&inertia),
+        raft::make_host_scalar_view<int64_t>(&n_iter));
+    } else {
+      auto d_X_view = raft::make_device_matrix_view<const T, int64_t>(
+        d_X->data_handle(), testparams.n_row, n_features);
+      cuvs::cluster::kmeans::fit(
+        handle,
+        p,
+        d_X_view,
+        std::optional<raft::device_vector_view<const T, int64_t>>{std::nullopt},
+        d_centroids_buf.view(),
+        raft::make_host_scalar_view<T>(&inertia),
+        raft::make_host_scalar_view<int64_t>(&n_iter));
+    }
     raft::resource::sync_stream(handle, stream);
     return inertia;
   }
@@ -533,16 +703,22 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     int n_clusters        = testparams.n_clusters;
     int default_init_size = std::min(3 * n_clusters, n_samples);
 
-    T inertia_default  = fitHostWithInitSize(0);
-    T inertia_explicit = fitHostWithInitSize(default_init_size);
-    T inertia_full     = fitHostWithInitSize(n_samples);
+    T inertia_default          = fitWithInitSize(true, 0);
+    T inertia_explicit         = fitWithInitSize(true, default_init_size);
+    T inertia_full             = fitWithInitSize(true, n_samples);
+    T inertia_full_host_init   = fitWithInitSize(true, n_samples, 0);
+    T inertia_full_device_init = fitWithInitSize(false, n_samples, 0);
 
     ASSERT_TRUE(std::isfinite(inertia_default));
     ASSERT_TRUE(std::isfinite(inertia_explicit));
     ASSERT_TRUE(std::isfinite(inertia_full));
+    ASSERT_TRUE(std::isfinite(inertia_full_host_init));
+    ASSERT_TRUE(std::isfinite(inertia_full_device_init));
     ASSERT_GT(inertia_default, T(0));
     ASSERT_GT(inertia_explicit, T(0));
     ASSERT_GT(inertia_full, T(0));
+    ASSERT_GT(inertia_full_host_init, T(0));
+    ASSERT_GT(inertia_full_device_init, T(0));
 
     // cuTile's TF32 assignment path can introduce small FP32 convergence variation between
     // otherwise equivalent runs; keep the original tighter tolerance for double precision.
@@ -552,9 +728,14 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     // feeding that value explicitly should reproduce the same inertia.
     ASSERT_NEAR(inertia_default, inertia_explicit, std::abs(inertia_default) * rel);
 
-    // Full-dataset seeding has at least as much information as the subsample
-    // default, so the converged inertia should not be worse.
-    ASSERT_LE(inertia_full, inertia_default * (T(1) + rel));
+    // Lloyd iterations should not increase inertia from the same initialization.
+    // Different init_size values can converge to different local minima.
+    ASSERT_LE(inertia_full, inertia_full_host_init * (T(1) + rel));
+
+    // With the full dataset, host and device initialization use the same rows
+    // in the same order and select the same seeded centers.
+    ASSERT_NEAR(
+      inertia_full_host_init, inertia_full_device_init, std::abs(inertia_full_device_init) * rel);
   }
 
   T fitKMeansPlusPlus(int n_init_value)
@@ -666,6 +847,10 @@ const std::vector<KmeansBatchedInputs<float>> batched_inputsf2 = {
   {1000, 10, 20, 0.0001f, false, 30},
   {10000, 16, 10, 0.00001f, true, 1000},
   {10000, 96, 10, 0.0001f, false, 10000},
+  // CAGRA ANN assignment (aligned and unaligned number of features)
+  {1000, 32, 5, 0.0001f, true, 256, true},
+  {1000, 10, 20, 0.0001f, false, 30, true},
+  {10000, 96, 10, 0.0001f, false, 1000, true},
 };
 
 const std::vector<KmeansBatchedInputs<double>> batched_inputsd2 = {

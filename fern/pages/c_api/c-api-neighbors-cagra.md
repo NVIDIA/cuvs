@@ -16,7 +16,10 @@ Enum to denote which ANN algorithm is used to build CAGRA graph
 ```c
 enum cuvsCagraGraphBuildAlgo {
   AUTO_SELECT = 0,
-  IVF_PQ = 1
+  IVF_PQ = 1,
+  NN_DESCENT = 2,
+  ITERATIVE_CAGRA_SEARCH = 3,
+  ACE = 4
 };
 ```
 
@@ -26,6 +29,9 @@ enum cuvsCagraGraphBuildAlgo {
 | --- | --- |
 | `AUTO_SELECT` | `0` |
 | `IVF_PQ` | `1` |
+| `NN_DESCENT` | `2` |
+| `ITERATIVE_CAGRA_SEARCH` | `3` |
+| `ACE` | `4` |
 
 <a id="cuvscagrahnswheuristictype"></a>
 ### cuvsCagraHnswHeuristicType
@@ -35,8 +41,18 @@ A strategy for selecting the graph build parameters based on similar HNSW index 
 Define how cuvsCagraIndexParamsFromHnswParams should construct a graph to construct a graph that is to be converted to (used by) a CPU HNSW index.
 
 ```c
-enum cuvsCagraHnswHeuristicType;
+enum cuvsCagraHnswHeuristicType {
+  CUVS_CAGRA_HEURISTIC_SIMILAR_SEARCH_PERFORMANCE = 0,
+  CUVS_CAGRA_HEURISTIC_SAME_GRAPH_FOOTPRINT = 1
+};
 ```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_CAGRA_HEURISTIC_SIMILAR_SEARCH_PERFORMANCE` | `0` |
+| `CUVS_CAGRA_HEURISTIC_SAME_GRAPH_FOOTPRINT` | `1` |
 
 <a id="cuvscagracompressionparams"></a>
 ### cuvsCagraCompressionParams
@@ -113,6 +129,8 @@ struct cuvsCagraIndexParams {
   enum cuvsCagraGraphBuildAlgo build_algo;
   size_t nn_descent_niter;
   void* graph_build_params;
+  double variable_graph_degree_fraction;
+  bool guarantee_connectivity;
 };
 ```
 
@@ -126,6 +144,8 @@ struct cuvsCagraIndexParams {
 | `build_algo` | [`enum cuvsCagraGraphBuildAlgo`](/api-reference/c-api-neighbors-cagra#cuvscagragraphbuildalgo) | ANN algorithm to build knn graph. |
 | `nn_descent_niter` | `size_t` | Number of Iterations to run if building with NN_DESCENT |
 | `graph_build_params` | `void*` | Optional: specify graph build params based on build_algo<br />- IVF_PQ: cuvsIvfPqParams_t<br />- ACE: cuvsAceParams_t<br />- Others: nullptr |
+| `variable_graph_degree_fraction` | `double` | Fraction of `graph_degree` to define the minimum output graph degree, allowing variable-degree neighbor graphs.<br /><br />Must be in [0, 1]. The default value of 1.0 disables the variable-degree logic (normal CAGRA behavior). Values &lt; 1.0 enable variable-degree graphs: the optimize step finds the minimum detour threshold that covers at least ceil(graph_degree * fraction) edges per node, then lets reverse edges expand the degree further. Unused slots are filled with an invalid-neighbor sentinel (all bits set, i.e. `UINT32_MAX` for the 32-bit graph indices).<br /><br />This is intended for the CAGRA-to-HNSW conversion pipeline (see `cuvsCagraIndexParamsFromHnswParams`). Do not use this with CAGRA's native GPU search. |
+| `guarantee_connectivity` | `bool` | Whether to use MST optimization to guarantee graph connectivity.<br /><br />When true, the optimize step keeps the edges of an approximate, degree-constrained minimum spanning tree of the kNN graph in the output graph. If the kNN graph itself is disconnected, for example for well separated clusters, nodes outside its largest component are also linked to that component. Default: false. |
 
 <a id="cuvscagramergealgo"></a>
 ### cuvsCagraMergeAlgo
@@ -735,13 +755,14 @@ cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int64_t* graph_
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvscagraindexgetdataset"></a>
-### cuvsCagraIndexGetDataset
+<a id="cuvscagraindexgetdatasetasdltensor"></a>
+### cuvsCagraIndexGetDatasetAsDLTensor
 
 Returns a view of the CAGRA dataset
 
 ```c
-cuvsError_t cuvsCagraIndexGetDataset(cuvsCagraIndex_t index, DLManagedTensor* dataset);
+cuvsError_t cuvsCagraIndexGetDatasetAsDLTensor(cuvsCagraIndex_t index,
+DLManagedTensor* dataset);
 ```
 
 This function returns a non-owning view of the CAGRA dataset. The output will be referencing device memory that is directly used in CAGRA, without copying the dataset at all. This means that the output is only valid as long as the CAGRA index is alive, and once cuvsCagraIndexDestroy is called on the cagra index - the returned dataset view will be invalid.
@@ -754,6 +775,31 @@ Note that the DLManagedTensor dataset returned will have an associated 'deleter'
 | --- | --- | --- | --- |
 | `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | CAGRA index |
 | `dataset` | out | `DLManagedTensor*` | the dataset used in cagra |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvscagraindexgetdatasethandle"></a>
+### cuvsCagraIndexGetDatasetHandle
+
+Return a non-owning cuvsDataset_t handle for the dataset of a built CAGRA index.
+
+```c
+cuvsError_t cuvsCagraIndexGetDatasetHandle(cuvsCagraIndex_t index,
+cuvsDataset_t* dataset);
+```
+
+The returned handle wraps the same device memory the index uses internally; no data is copied. The handle's lifetime is bounded by the index's lifetime — do not use it after `cuvsCagraIndexDestroy`. Destroy the handle with `cuvsDatasetDestroy` when no longer needed.
+
+Only padded and standard device layouts are supported; VPQ, BBQ, and host-backed indices return an error.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Built CAGRA index |
+| `dataset` | out | `cuvsDataset_t*` | Non-owning cuvsDataset_t handle for the index's dataset |
 
 **Returns**
 
@@ -877,7 +923,7 @@ cuvsFilter filter);
 | `queries` | in | `DLManagedTensor*` | DLManagedTensor* queries dataset to search |
 | `neighbors` | out | `DLManagedTensor*` | DLManagedTensor* output `k` neighbors for queries |
 | `distances` | out | `DLManagedTensor*` | DLManagedTensor* output `k` distances for queries |
-| `filter` | in | [`cuvsFilter`](/api-reference/c-api-neighbors-common#cuvsfilter) | cuvsFilter input filter that can be used to filter queries and neighbors based on the given bitset. |
+| `filter` | in | [`cuvsFilter`](/api-reference/c-api-core-filter#cuvsfilter) | cuvsFilter input filter that can be used to filter queries and neighbors based on the given bitset. |
 
 **Returns**
 
@@ -916,7 +962,7 @@ The index element type may be float32, float16, int8, or uint8. All partitions m
 | `partition_ids` | out | `DLManagedTensor*` | DLManagedTensor* (device, uint32, [n_queries, k]); which partition each returned neighbor came from |
 | `neighbors` | out | `DLManagedTensor*` | DLManagedTensor* (device, uint32 or int64, [n_queries, k]); ordinal in the corresponding partition's dataset |
 | `distances` | out | `DLManagedTensor*` | DLManagedTensor* (device, float32, [n_queries, k]); post-processed distance for each (query, neighbor) |
-| `filters` | in | [`cuvsFilter*`](/api-reference/c-api-neighbors-common#cuvsfilter) | array of `num_partitions` filters, one per partition (or NULL for a fully unfiltered search). `filters[i]` applies to partition `i`: use \{.type=NO_FILTER, .addr=0\} for no filter on that partition, or \{.type=BITSET, .addr=ptr\} where ptr is a uintptr_t-cast DLManagedTensor* holding that partition's own bitset (one bit per vector in that partition; standard 32-bit packing). |
+| `filters` | in | [`cuvsFilter*`](/api-reference/c-api-core-filter#cuvsfilter) | array of `num_partitions` filters, one per partition (or NULL for a fully unfiltered search). `filters[i]` applies to partition `i`: use \{.type=NO_FILTER, .addr=0\} for no filter on that partition, or \{.type=BITSET, .addr=ptr\} where ptr is a uintptr_t-cast DLManagedTensor* holding that partition's own bitset (one bit per vector in that partition; standard 32-bit packing). |
 
 **Returns**
 
@@ -1100,10 +1146,11 @@ cuvsError_t cuvsCagraMerge(cuvsResources_t res,
 cuvsCagraIndexParams_t params,
 cuvsCagraIndex_t* indices,
 size_t num_indices,
-cuvsFilter filter,
 cuvsDataset_t merged_dataset,
 cuvsCagraIndex_t output_index);
 ```
+
+The caller is responsible for concatenating every input index's dataset into a single `merged_dataset` buffer before calling this (see `cuvsConcatenateDatasets`). This function only builds/merges the graph and rebinds the output index to `merged_dataset` -- it never allocates or copies dataset rows itself. This mirrors the `cuvsCagraExtend` contract.
 
 All input indices must have been built with the same data type (`index.dtype`) and have the same dimensionality (`index.dims`). The merged index uses the output parameters specified in `cuvsCagraIndexParams`. The merge algorithm is selected automatically.
 
@@ -1124,8 +1171,7 @@ Example:
 | `params` | in | [`cuvsCagraIndexParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindexparams) | cuvsCagraIndexParams_t parameters for the output index |
 | `indices` | in | [`cuvsCagraIndex_t*`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Array of input cuvsCagraIndex_t handles to merge |
 | `num_indices` | in | `size_t` | Number of input indices |
-| `filter` | in | [`cuvsFilter`](/api-reference/c-api-neighbors-common#cuvsfilter) | Filter that can be used to filter out vectors from the merged index |
-| `merged_dataset` | out | `cuvsDataset_t` | Empty owning dataset handle. Merge first attempts to allocate and populate device storage with the same layout as the input indices. For an unfiltered merge, if device allocation fails, it falls back to host storage and returns a host-backed output index. Keep this dataset alive while using `output_index`. A host-backed output index must be updated with `cuvsCagraUpdateDataset` before device search. |
+| `merged_dataset` | in | `cuvsDataset_t` | Caller-owned dataset handle already containing the concatenated dataset, with the same layout as the input indices. Keep this dataset alive while using `output_index`. A host-backed dataset must be updated with `cuvsCagraUpdateDataset` before device search. |
 | `output_index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle that will store the merged index. Must be initialized using `cuvsCagraIndexCreate` before use. |
 
 **Returns**
@@ -1143,10 +1189,11 @@ cuvsCagraIndexParams_t params,
 cuvsCagraMergeParams_t merge_params,
 cuvsCagraIndex_t* indices,
 size_t num_indices,
-cuvsFilter filter,
 cuvsDataset_t merged_dataset,
 cuvsCagraIndex_t output_index);
 ```
+
+See `cuvsCagraMerge` for the full `merged_dataset` contract.
 
 **Parameters**
 
@@ -1157,8 +1204,7 @@ cuvsCagraIndex_t output_index);
 | `merge_params` | in | [`cuvsCagraMergeParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagramergeparams) | cuvsCagraMergeParams_t parameters controlling the merge algorithm, or NULL to use AUTO defaults |
 | `indices` | in | [`cuvsCagraIndex_t*`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Array of input cuvsCagraIndex_t handles to merge |
 | `num_indices` | in | `size_t` | Number of input indices |
-| `filter` | in | [`cuvsFilter`](/api-reference/c-api-neighbors-common#cuvsfilter) | Filter that can be used to filter out vectors from the merged index |
-| `merged_dataset` | out | `cuvsDataset_t` | Empty owning dataset handle. Merge first attempts to allocate and populate device storage with the same layout as the input indices. For an unfiltered merge, AUTO and REBUILD can fall back to host storage if device allocation fails; explicit FASTENER reports the allocation failure instead. Keep this dataset alive while using `output_index`. A host-backed output index must be updated with `cuvsCagraUpdateDataset` before device search. |
+| `merged_dataset` | in | `cuvsDataset_t` | Caller-owned dataset handle already containing the concatenated dataset. Keep this dataset alive while using `output_index`. A host-backed dataset must be updated with `cuvsCagraUpdateDataset` before device search. |
 | `output_index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle initialized with `cuvsCagraIndexCreate` |
 
 **Returns**

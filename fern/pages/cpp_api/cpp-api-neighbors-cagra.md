@@ -62,7 +62,7 @@ struct vpq_params {
 | `kmeans_n_iters` | `uint32_t` | The number of iterations searching for kmeans centers (both VQ & PQ phases). |
 | `vq_kmeans_trainset_fraction` | `double` | The fraction of data to use during iterative kmeans building (VQ phase). When zero, an optimal value is selected using a heuristic. |
 | `pq_kmeans_trainset_fraction` | `double` | The fraction of data to use during iterative kmeans building (PQ phase). When zero, an optimal value is selected using a heuristic. |
-| `pq_kmeans_type` | [`cuvs::cluster::kmeans::kmeans_type`](/api-reference/cpp-api-cluster-kmeans#cluster-kmeans-kmeans-type) | Type of k-means algorithm for PQ training. Balanced k-means tends to be faster than regular k-means for PQ training, for problem sets where the number of points per cluster are approximately equal. Regular k-means may be better for skewed cluster distributions. |
+| `pq_kmeans_type` | [`cuvs::cluster::kmeans::kmeans_type`](/api-reference/cpp-api-neighbors-common#cluster-kmeans-kmeans-type) | Type of k-means algorithm for PQ training. Balanced k-means tends to be faster than regular k-means for PQ training, for problem sets where the number of points per cluster are approximately equal. Regular k-means may be better for skewed cluster distributions. |
 | `max_train_points_per_pq_code` | `uint32_t` | The max number of data points to use per PQ code during PQ codebook training. Using more data points per PQ code may increase the quality of PQ codebook but may also increase the build time. We will use `pq_n_centers * max_train_points_per_pq_code` training points to train each PQ codebook. |
 | `max_train_points_per_vq_cluster` | `uint32_t` | The max number of data points to use per VQ cluster during training. |
 
@@ -76,7 +76,9 @@ using graph_build_params_t = std::variant<std::monostate,
 graph_build_params::ivf_pq_params,
 graph_build_params::nn_descent_params,
 graph_build_params::ace_params,
-graph_build_params::iterative_search_params>;
+graph_build_params::iterative_search_params,
+graph_build_params::brute_force_params,
+graph_build_params::gpipnn_params>;
 ```
 
 <a id="neighbors-cagra-hnsw-heuristic-type"></a>
@@ -87,8 +89,18 @@ A strategy for selecting the graph build parameters based on similar HNSW index 
 Define how `cagra::index_params::from_hnsw_params` should construct a graph to construct a graph that is to be converted to (used by) a CPU HNSW index.
 
 ```cpp
-enum class hnsw_heuristic_type : uint32_t;
+enum class hnsw_heuristic_type : uint32_t {
+  SIMILAR_SEARCH_PERFORMANCE = 0,
+  SAME_GRAPH_FOOTPRINT = 1
+};
 ```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `SIMILAR_SEARCH_PERFORMANCE` | `0` |
+| `SAME_GRAPH_FOOTPRINT` | `1` |
 
 <a id="neighbors-cagra-index-params-graph-build-heuristic"></a>
 ### neighbors::cagra::index_params::graph_build_heuristic
@@ -676,7 +688,7 @@ Build directly from a device VPQ dataset view with FP16 codebooks.
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_vpq_dataset_view<half, int64_t> const& dataset)
+cuvs::neighbors::device_vpq_dataset_view<half, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_pq_index<float, uint32_t, half>;
 ```
 
@@ -690,13 +702,13 @@ The returned index accepts float queries and stores a non-owning copy of `datase
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_vpq_dataset_view<half, int64_t> const&` | device VPQ dataset view |
+| `dataset` | in | `cuvs::neighbors::device_vpq_dataset_view<half, int64_t>` | device VPQ dataset view |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_pq_index<float, uint32_t, half>`
 
-built `index&lt;float, uint32_t, device_vpq_dataset_view&lt;half, int64_t&gt;&gt;`
+built `index<float, uint32_t, device_vpq_dataset_view<half, int64_t>>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -705,7 +717,7 @@ Build from a device padded dataset view (`float`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_padded_dataset_view<float, int64_t> const& dataset)
+cuvs::neighbors::device_padded_dataset_view<float, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_padded_index<float, uint32_t>;
 ```
 
@@ -715,13 +727,13 @@ cuvs::neighbors::device_padded_dataset_view<float, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<float, int64_t> const&` | device padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<float, int64_t>` | device padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_padded_index<float, uint32_t>`
 
-built `device_padded_index&lt;float, uint32_t&gt;`
+built `device_padded_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -730,7 +742,7 @@ Build from a device standard dataset view (`float`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_standard_dataset_view<float, int64_t> const& dataset)
+cuvs::neighbors::device_standard_dataset_view<float, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_standard_index<float, uint32_t>;
 ```
 
@@ -740,13 +752,13 @@ cuvs::neighbors::device_standard_dataset_view<float, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<float, int64_t> const&` | device standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<float, int64_t>` | device standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_standard_index<float, uint32_t>`
 
-built `device_standard_index&lt;float, uint32_t&gt;`
+built `device_standard_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -755,7 +767,7 @@ Build from a host padded dataset view (`float`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_padded_dataset_view<float, int64_t> const& dataset)
+cuvs::neighbors::host_padded_dataset_view<float, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_padded_index<float, uint32_t>;
 ```
 
@@ -765,13 +777,13 @@ cuvs::neighbors::host_padded_dataset_view<float, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<float, int64_t> const&` | host padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<float, int64_t>` | host padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_padded_index<float, uint32_t>`
 
-built `host_padded_index&lt;float, uint32_t&gt;`
+built `host_padded_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -780,7 +792,7 @@ Build from a host standard dataset view (`float`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_standard_dataset_view<float, int64_t> const& dataset)
+cuvs::neighbors::host_standard_dataset_view<float, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_standard_index<float, uint32_t>;
 ```
 
@@ -790,13 +802,13 @@ cuvs::neighbors::host_standard_dataset_view<float, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<float, int64_t> const&` | host standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<float, int64_t>` | host standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_standard_index<float, uint32_t>`
 
-built `host_standard_index&lt;float, uint32_t&gt;`
+built `host_standard_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -805,7 +817,7 @@ Build from a device padded dataset view (`half`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_padded_dataset_view<half, int64_t> const& dataset)
+cuvs::neighbors::device_padded_dataset_view<half, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_padded_index<half, uint32_t>;
 ```
 
@@ -815,13 +827,13 @@ cuvs::neighbors::device_padded_dataset_view<half, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<half, int64_t> const&` | device padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<half, int64_t>` | device padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_padded_index<half, uint32_t>`
 
-built `device_padded_index&lt;half, uint32_t&gt;`
+built `device_padded_index<half, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -830,7 +842,7 @@ Build from a device standard dataset view (`half`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_standard_dataset_view<half, int64_t> const& dataset)
+cuvs::neighbors::device_standard_dataset_view<half, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_standard_index<half, uint32_t>;
 ```
 
@@ -840,13 +852,13 @@ cuvs::neighbors::device_standard_dataset_view<half, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<half, int64_t> const&` | device standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<half, int64_t>` | device standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_standard_index<half, uint32_t>`
 
-built `device_standard_index&lt;half, uint32_t&gt;`
+built `device_standard_index<half, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -855,7 +867,7 @@ Build from a host padded dataset view (`half`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_padded_dataset_view<half, int64_t> const& dataset)
+cuvs::neighbors::host_padded_dataset_view<half, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_padded_index<half, uint32_t>;
 ```
 
@@ -865,13 +877,13 @@ cuvs::neighbors::host_padded_dataset_view<half, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<half, int64_t> const&` | host padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<half, int64_t>` | host padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_padded_index<half, uint32_t>`
 
-built `host_padded_index&lt;half, uint32_t&gt;`
+built `host_padded_index<half, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -880,7 +892,7 @@ Build from a host standard dataset view (`half`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_standard_dataset_view<half, int64_t> const& dataset)
+cuvs::neighbors::host_standard_dataset_view<half, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_standard_index<half, uint32_t>;
 ```
 
@@ -890,13 +902,13 @@ cuvs::neighbors::host_standard_dataset_view<half, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<half, int64_t> const&` | host standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<half, int64_t>` | host standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_standard_index<half, uint32_t>`
 
-built `host_standard_index&lt;half, uint32_t&gt;`
+built `host_standard_index<half, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -905,7 +917,7 @@ Build from a device padded dataset view (`int8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> const& dataset)
+cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>;
 ```
 
@@ -915,13 +927,13 @@ cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> const&` | device padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t>` | device padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>`
 
-built `device_padded_index&lt;int8_t, uint32_t&gt;`
+built `device_padded_index<int8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -930,7 +942,7 @@ Build from a device standard dataset view (`int8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> const& dataset)
+cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>;
 ```
 
@@ -940,13 +952,13 @@ cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> const&` | device standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t>` | device standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>`
 
-built `device_standard_index&lt;int8_t, uint32_t&gt;`
+built `device_standard_index<int8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -955,7 +967,7 @@ Build from a host padded dataset view (`int8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_padded_dataset_view<int8_t, int64_t> const& dataset)
+cuvs::neighbors::host_padded_dataset_view<int8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_padded_index<int8_t, uint32_t>;
 ```
 
@@ -965,13 +977,13 @@ cuvs::neighbors::host_padded_dataset_view<int8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<int8_t, int64_t> const&` | host padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<int8_t, int64_t>` | host padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_padded_index<int8_t, uint32_t>`
 
-built `host_padded_index&lt;int8_t, uint32_t&gt;`
+built `host_padded_index<int8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -980,7 +992,7 @@ Build from a host standard dataset view (`int8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_standard_dataset_view<int8_t, int64_t> const& dataset)
+cuvs::neighbors::host_standard_dataset_view<int8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_standard_index<int8_t, uint32_t>;
 ```
 
@@ -990,13 +1002,13 @@ cuvs::neighbors::host_standard_dataset_view<int8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<int8_t, int64_t> const&` | host standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<int8_t, int64_t>` | host standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_standard_index<int8_t, uint32_t>`
 
-built `host_standard_index&lt;int8_t, uint32_t&gt;`
+built `host_standard_index<int8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -1005,7 +1017,7 @@ Build from a device padded dataset view (`uint8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> const& dataset)
+cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>;
 ```
 
@@ -1015,13 +1027,13 @@ cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> const&` | device padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t>` | device padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>`
 
-built `device_padded_index&lt;uint8_t, uint32_t&gt;`
+built `device_padded_index<uint8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -1030,7 +1042,7 @@ Build from a device standard dataset view (`uint8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> const& dataset)
+cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>;
 ```
 
@@ -1040,13 +1052,13 @@ cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> const&` | device standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t>` | device standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>`
 
-built `device_standard_index&lt;uint8_t, uint32_t&gt;`
+built `device_standard_index<uint8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -1055,7 +1067,7 @@ Build from a host padded dataset view (`uint8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_padded_dataset_view<uint8_t, int64_t> const& dataset)
+cuvs::neighbors::host_padded_dataset_view<uint8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_padded_index<uint8_t, uint32_t>;
 ```
 
@@ -1065,13 +1077,13 @@ cuvs::neighbors::host_padded_dataset_view<uint8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<uint8_t, int64_t> const&` | host padded dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_padded_dataset_view<uint8_t, int64_t>` | host padded dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_padded_index<uint8_t, uint32_t>`
 
-built `host_padded_index&lt;uint8_t, uint32_t&gt;`
+built `host_padded_index<uint8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
@@ -1080,7 +1092,7 @@ Build from a host standard dataset view (`uint8_t`).
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::host_standard_dataset_view<uint8_t, int64_t> const& dataset)
+cuvs::neighbors::host_standard_dataset_view<uint8_t, int64_t> dataset)
 -> cuvs::neighbors::cagra::host_standard_index<uint8_t, uint32_t>;
 ```
 
@@ -1090,28 +1102,31 @@ cuvs::neighbors::host_standard_dataset_view<uint8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<uint8_t, int64_t> const&` | host standard dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::host_standard_dataset_view<uint8_t, int64_t>` | host standard dataset view [n_rows, dim] |
 
 **Returns**
 
 `cuvs::neighbors::cagra::host_standard_index<uint8_t, uint32_t>`
 
-built `host_standard_index&lt;uint8_t, uint32_t&gt;`
+built `host_standard_index<uint8_t, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
-Build from a device BBQ-quantized dataset view.
+Build from a device BBQ-quantized dataset view, optionally against a second, wider encoding of the same rows.
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<float, int64_t> const& dataset)
--> cuvs::neighbors::cagra::device_bbq_index<float, uint32_t>;
+cuvs::neighbors::device_bbq_dataset_view<float, int64_t> dataset,
+std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> dataset_query =
+std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<float, uint32_t>;
 ```
 
-The kNN graph is built from the quantized codes alone, so the uncompressed vectors are never needed and peak memory is driven by the code size. Only nn-descent graph construction is available (IVF-PQ, iterative CAGRA search, and ACE all read uncompressed vectors), and the metric must be one of L2Expanded, L2SqrtExpanded, CosineExpanded, or InnerProduct and must match the metric the quantizer corrections were generated for.
+The kNN graph is built from the quantized codes alone, so the uncompressed vectors are never needed and peak memory is driven by the code size. Without `dataset_query`, distances are symmetric between the codes of `dataset`; with it, they are asymmetric between the codes of (dataset, dataset_query) layout pairs are (packed_1b, packed_4b), (packed_1b, transposed_2b), (packed_1b, transposed_4b) and (transposed_2b, transposed_4b); both datasets must hold the same rows, encoded against the same centroid.
 
-The returned index cannot be searched: CAGRA has no BBQ search kernels. Call the type-changing `update_dataset` with an uncompressed device-padded dataset to search the resulting graph.
+Only nn-descent graph construction is available (IVF-PQ, iterative CAGRA search, and ACE all read uncompressed vectors), and the metric must be one of L2Expanded, L2SqrtExpanded, CosineExpanded, or InnerProduct and must match the metric the quantizer corrections were generated for.
+
+The returned index refers to `dataset` when `params.attach_dataset_on_build` is set, and cannot be searched: CAGRA has no BBQ search kernels. Call the type-changing `update_dataset` with an uncompressed device-padded dataset to search the resulting graph.
 
 **Parameters**
 
@@ -1119,24 +1134,28 @@ The returned index cannot be searched: CAGRA has no BBQ search kernels. Call the
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | `const cuvs::neighbors::cagra::index_params&` | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<float, int64_t> const&` | device BBQ dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<float, int64_t>` | device BBQ dataset view read on the document side [n_rows, dim] |
+| `dataset_query` | in | `std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>>` | optional device BBQ dataset view read on the query side [n_rows, dim]<br />Default: `std::nullopt`. |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_bbq_index<float, uint32_t>`
 
-built `device_bbq_index&lt;float, uint32_t&gt;`
+built `device_bbq_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; const& dataset)
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<half, int64_t> const& dataset)
--> cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>;
+cuvs::neighbors::device_bbq_dataset_view<half, int64_t> dataset,
+std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>> dataset_query =
+std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>;
 ```
+
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1144,7 +1163,8 @@ cuvs::neighbors::device_bbq_dataset_view<half, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<half, int64_t> const&` |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<half, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1152,14 +1172,17 @@ cuvs::neighbors::device_bbq_dataset_view<half, int64_t> const& dataset)
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; const& dataset)
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> const& dataset)
--> cuvs::neighbors::cagra::device_bbq_index<int8_t, uint32_t>;
+cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> dataset,
+std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>> dataset_query =
+std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<int8_t, uint32_t>;
 ```
+
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1167,7 +1190,8 @@ cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> const&` |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
@@ -1175,14 +1199,17 @@ cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t> const& dataset)
 
 **Additional overload:** `neighbors::cagra::build`
 
-cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; const& dataset)
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
 const cuvs::neighbors::cagra::index_params& params,
-cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t> const& dataset)
--> cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>;
+cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t> dataset,
+std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>> dataset_query =
+std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>;
 ```
+
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
@@ -1190,11 +1217,117 @@ cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t> const& dataset)
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `params` |  | `const cuvs::neighbors::cagra::index_params&` |  |
-| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t> const&` |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>` |  |
+| `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>`
+
+<a id="neighbors-cagra-build-knn-graph"></a>
+### neighbors::cagra::build_knn_graph
+
+Build an exact kNN graph using brute-force search.
+
+```cpp
+void build_knn_graph(raft::resources const& res,
+raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+graph_build_params::brute_force_params build_params);
+```
+
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The full dataset is copied to device memory and must fit alongside the search workspace.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | RAFT resources. |
+| `dataset` | in | `raft::host_matrix_view<const float, int64_t, raft::row_major>` | Row-major host dataset of float values, with shape [n_rows, dim]. |
+| `knn_graph` | out | `raft::host_matrix_view<uint32_t, int64_t, raft::row_major>` | Host output with shape [n_rows, degree], where degree is in [1, n_rows - 1]. |
+| `build_params` | in | `graph_build_params::brute_force_params` | Brute-force index and search parameters. Supported metrics are L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::cagra::build_knn_graph`
+
+Build an exact kNN graph using brute-force search.
+
+```cpp
+void build_knn_graph(raft::resources const& res,
+raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+graph_build_params::brute_force_params build_params);
+```
+
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The dataset is processed in chunks, allowing graphs larger than available device memory to be built.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | RAFT resources. |
+| `dataset` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | Row-major device dataset of float values, with shape [n_rows, dim]. |
+| `knn_graph` | out | `raft::host_matrix_view<uint32_t, int64_t, raft::row_major>` | Host output with shape [n_rows, degree], where degree is in [1, n_rows - 1]. |
+| `build_params` | in | `graph_build_params::brute_force_params` | Brute-force index and search parameters. Supported metrics are L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::cagra::build_knn_graph`
+
+Build an exact kNN graph using brute-force search.
+
+```cpp
+void build_knn_graph(raft::resources const& res,
+raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+graph_build_params::brute_force_params build_params);
+```
+
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The full dataset is copied to device memory and must fit alongside the search workspace.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | RAFT resources. |
+| `dataset` | in | `raft::host_matrix_view<const half, int64_t, raft::row_major>` | Row-major host dataset of half values, with shape [n_rows, dim]. |
+| `knn_graph` | out | `raft::host_matrix_view<uint32_t, int64_t, raft::row_major>` | Host output with shape [n_rows, degree], where degree is in [1, n_rows - 1]. |
+| `build_params` | in | `graph_build_params::brute_force_params` | Brute-force index and search parameters. Supported metrics are L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded. |
+
+**Returns**
+
+`void`
+
+**Additional overload:** `neighbors::cagra::build_knn_graph`
+
+Build an exact kNN graph using brute-force search.
+
+```cpp
+void build_knn_graph(raft::resources const& res,
+raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+graph_build_params::brute_force_params build_params);
+```
+
+Each row of the output contains the nearest neighbor indices for the corresponding dataset point, ordered by distance and excluding the point itself. The graph is stored in host memory. The dataset is processed in chunks, allowing graphs larger than available device memory to be built.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | `raft::resources const&` | RAFT resources. |
+| `dataset` | in | `raft::device_matrix_view<const half, int64_t, raft::row_major>` | Row-major device dataset of half values, with shape [n_rows, dim]. |
+| `knn_graph` | out | `raft::host_matrix_view<uint32_t, int64_t, raft::row_major>` | Host output with shape [n_rows, degree], where degree is in [1, n_rows - 1]. |
+| `build_params` | in | `graph_build_params::brute_force_params` | Brute-force index and search parameters. Supported metrics are L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded. |
+
+**Returns**
+
+`void`
 
 ## CAGRA extend functions
 
@@ -2605,6 +2738,7 @@ CAGRA index build functions
 
 ```cpp
 enum class merge_algo {
+  AUTO,
   FASTENER,
   REBUILD
 };
@@ -2614,6 +2748,7 @@ enum class merge_algo {
 
 | Name | Value |
 | --- | --- |
+| `AUTO` | `` |
 | `FASTENER` | `` |
 | `REBUILD` | `` |
 

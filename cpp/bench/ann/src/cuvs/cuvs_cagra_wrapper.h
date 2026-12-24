@@ -8,6 +8,7 @@
 #include "../common/ann_types.hpp"
 #include "../common/cuda_huge_page_resource.hpp"
 #include "cuvs_ann_bench_utils.h"
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuvs/distance/distance.hpp>
@@ -21,12 +22,13 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/logger.hpp>
+#include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
+#include <cuda/memory_resource>
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -69,10 +71,7 @@ inline void maybe_log_cagra_persistent_concurrency_hint(bool persistent_search)
 /** Whether the GPU can dereference this pointer: device, managed or mapped host memory. */
 inline auto is_device_accessible(const void* ptr) -> bool
 {
-  cudaPointerAttributes attrs{};
-  RAFT_CUDA_TRY(cudaPointerGetAttributes(&attrs, ptr));
-  return attrs.type == cudaMemoryTypeDevice || attrs.type == cudaMemoryTypeManaged ||
-         attrs.devicePointer != nullptr;
+  return raft::get_pointer_memory_info(ptr).device_pointer != nullptr;
 }
 
 /**
@@ -93,7 +92,12 @@ auto make_padded_view(const raft::resources& res,
     }
   }
   cuvs::neighbors::cagra::detail::copy_with_padding(res, buffer, src);
-  return {raft::make_const_mdspan(buffer.view()), static_cast<uint32_t>(src.extent(1))};
+  return cuvs::neighbors::detail::make_dense_view<
+    cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(
+    buffer.data_handle(),
+    buffer.extent(0),
+    static_cast<uint32_t>(src.extent(1)),
+    static_cast<uint32_t>(buffer.extent(1)));
 }
 
 /** Grow `buffers` to `size` empty matrices (device matrices are not default-constructible). */
@@ -270,7 +274,7 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<cuvs::neighbors::device_vpq_dataset<half, int64_t>> vpq_dataset_;
   std::shared_ptr<cuvs::neighbors::cagra::device_pq_index<T, IdxT, half>> vpq_index_;
 
-  inline rmm::device_async_resource_ref get_mr(AllocatorType mem_type)
+  inline cuda::mr::device_resource_ref get_mr(AllocatorType mem_type)
   {
     switch (mem_type) {
       case (AllocatorType::kHostPinned): return mr_pinned_;
@@ -365,23 +369,17 @@ void cuvs_cagra<T, IdxT>::build(const T* dataset, size_t nrow)
         indices.push_back(ptr.get());
       }
 
-      cuvs::neighbors::filtering::none_sample_filter merge_row_filter;
-      int64_t merged_rows = 0;
-      for (auto* index : indices) {
-        merged_rows += static_cast<int64_t>(index->size());
-      }
-      auto const stride = static_cast<int64_t>(
-        cuvs::neighbors::cagra_required_row_width<T>(static_cast<uint32_t>(dim_)));
-      *dataset_                = raft::make_device_matrix<T, int64_t>(handle_, merged_rows, stride);
-      auto merged_dataset_view = cuvs::neighbors::device_padded_dataset_view<T, int64_t>(
-        raft::make_const_mdspan(dataset_->view()), static_cast<uint32_t>(dim_));
-      index_ =
-        std::make_shared<index_type>(cuvs::neighbors::cagra::merge(handle_,
-                                                                   params,
-                                                                   indices,
-                                                                   merged_dataset_view,
-                                                                   index_params_.merge_params,
-                                                                   merge_row_filter));
+      // Each sub_index was built from a contiguous row-range slice of the single, original
+      // `dataset` buffer (see the split loop above), so the concatenation of the splits in
+      // `indices` order is exactly the original, unsplit `dataset`. Reuse the same padded-view
+      // helper the no-split branch above uses (branching on `dataset_is_on_host` the same way) to
+      // build `merged_dataset_view` directly from `dataset`, instead of letting `merge()`
+      // allocate an empty buffer and copy into it internally.
+      auto merged_dataset_view =
+        dataset_is_on_host ? detail::make_padded_view<T>(handle_, dataset_view_host, *dataset_)
+                           : detail::make_padded_view<T>(handle_, dataset_view_device, *dataset_);
+      index_ = std::make_shared<index_type>(cuvs::neighbors::cagra::merge(
+        handle_, params, indices, merged_dataset_view, index_params_.merge_params));
       // The merged index holds all the rows now; drop the splits rather than keep a second copy
       // of the dataset on the device for the rest of the run.
       sub_indices_.clear();
@@ -413,11 +411,11 @@ void cuvs_cagra<T, IdxT>::compress_dataset(const T* dataset, size_t nrow)
   vpq_dataset_ = std::make_shared<cuvs::neighbors::device_vpq_dataset<half, int64_t>>(
     cuvs::preprocessing::quantize::pq::make_vpq_dataset(handle_, *index_params_.compression, src));
   vpq_index_ = std::make_shared<cuvs::neighbors::cagra::device_pq_index<T, IdxT, half>>(
-    handle_, parse_metric_type(metric_), vpq_dataset_->as_dataset_view(), index_->graph());
+    handle_, parse_metric_type(metric_), vpq_dataset_->view(), index_->graph());
 
   // Search runs on the compressed rows and the graph, so release the dense copy of the dataset.
-  cuvs::neighbors::device_padded_dataset_view<T, int64_t> empty_dv(
-    raft::make_device_matrix_view(static_cast<T const*>(nullptr), 0, this->dim_), this->dim_);
+  auto empty_dv = cuvs::neighbors::detail::make_empty_dataset_view<
+    cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(this->dim_);
   *index_   = cuvs::neighbors::cagra::update_dataset(handle_, std::move(*index_), empty_dv);
   *dataset_ = raft::make_device_matrix<T, int64_t>(handle_, 0, 0);
   need_dataset_update_ = false;
@@ -482,9 +480,9 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
     dataset_mem_ = sp.dataset_mem;
 
     // First free up existing memory
-    *dataset_ = raft::make_device_matrix<T, int64_t>(handle_, 0, 0);
-    cuvs::neighbors::device_padded_dataset_view<T, int64_t> empty_dv(
-      raft::make_device_matrix_view(static_cast<T const*>(nullptr), 0, this->dim_), this->dim_);
+    *dataset_     = raft::make_device_matrix<T, int64_t>(handle_, 0, 0);
+    auto empty_dv = cuvs::neighbors::detail::make_empty_dataset_view<
+      cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(this->dim_);
     *index_ = cuvs::neighbors::cagra::update_dataset(handle_, std::move(*index_), empty_dv);
 
     // Allocate space using the correct memory resource.
@@ -494,10 +492,9 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
     auto mr = get_mr(dataset_mem_);
     cuvs::neighbors::cagra::detail::copy_with_padding(handle_, *dataset_, *input_dataset_v_, mr);
 
-    cuvs::neighbors::device_padded_dataset_view<T, int64_t> dv(
-      raft::make_device_matrix_view(
-        dataset_->data_handle(), dataset_->extent(0), dataset_->extent(1)),
-      this->dim_);
+    auto dv = cuvs::neighbors::detail::make_dense_view<
+      cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(
+      dataset_->data_handle(), dataset_->extent(0), this->dim_, dataset_->extent(1));
     *index_ = cuvs::neighbors::cagra::update_dataset(handle_, std::move(*index_), dv);
 
     need_dataset_update_         = false;

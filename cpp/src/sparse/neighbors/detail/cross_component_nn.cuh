@@ -92,7 +92,7 @@ struct FixConnectivitiesRedOp {
 
   /** The gather and scatter ensure that operator() is still consistent after rearranging the data.
    * TODO (tarang-jain): refactor cross_component_nn API to separate out the gather and scatter
-   * functions from the reduction op. Reference: https://github.com/rapidsai/raft/issues/1614 */
+   * functions from the reduction op. Reference: https://github.com/NVIDIA/raft/issues/1614 */
   void gather(const raft::resources& handle, value_idx* map) {}
 
   void scatter(const raft::resources& handle, value_idx* map) {}
@@ -617,8 +617,14 @@ void cross_component_nn(
   raft::sparse::COO<value_t, value_idx, nnz_t> min_edges(stream.get());
   min_edges.allocate(size, n_rows, n_rows, true, stream.get());
 
-  min_components_by_color(
-    min_edges, out_index.data(), src_indices.data(), temp_inds_dists.data(), n_rows, stream.get());
+  // out_index[i + 1] is the group (color, nn_color pair) of entry i: the exclusive scan of the
+  // mask of group starts is one behind.
+  min_components_by_color(min_edges,
+                          out_index.data() + 1,
+                          src_indices.data(),
+                          temp_inds_dists.data(),
+                          n_rows,
+                          stream.get());
 
   /**
    * Symmetrize resulting edge list

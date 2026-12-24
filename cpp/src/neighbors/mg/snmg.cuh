@@ -129,11 +129,20 @@ void build(const raft::resources& clique,
     // Restore original OpenMP settings
     cuvs::core::omp::set_nested(saved_nested);
   } else if (index.mode_ == SHARDED) {
-    int64_t n_rows           = index_dataset.extent(0);
-    int64_t n_cols           = index_dataset.extent(1);
-    int64_t n_rows_per_shard = raft::ceildiv(n_rows, (int64_t)index.num_ranks_);
+    int64_t n_rows = index_dataset.extent(0);
+    int64_t n_cols = index_dataset.extent(1);
+    RAFT_EXPECTS(n_rows >= index.num_ranks_,
+                 "SHARDED build requires at least one row per rank (n_rows=%" PRId64
+                 ", num_ranks=%d)",
+                 n_rows,
+                 index.num_ranks_);
+    int64_t n_rows_per_shard = n_rows / (int64_t)index.num_ranks_;
+    int64_t n_remain         = n_rows % (int64_t)index.num_ranks_;
 
-    RAFT_LOG_DEBUG("SHARDED BUILD: %d*%drows", index.num_ranks_, n_rows_per_shard);
+    RAFT_LOG_DEBUG("SHARDED BUILD: %d*%" PRId64 "+%" PRId64 " rows",
+                   index.num_ranks_,
+                   n_rows_per_shard,
+                   n_remain);
 
     index.ann_interfaces_.resize(index.num_ranks_);
 
@@ -147,14 +156,15 @@ void build(const raft::resources& clique,
     cuvs::core::omp::check_threads(index.num_ranks_);
 #pragma omp parallel for num_threads(index.num_ranks_)
     for (int rank = 0; rank < index.num_ranks_; rank++) {
+      int64_t n_rows_of_current_shard = n_rows_per_shard + (rank < n_remain ? 1 : 0);
+      int64_t offset                  = rank * n_rows_per_shard + std::min<int64_t>(rank, n_remain);
+
       // Set thread limit for this rank's nested OpenMP regions
       cuvs::core::omp::set_num_threads(threads_per_rank);
 
-      const raft::resources& dev_res  = raft::resource::set_current_device_to_rank(clique, rank);
-      int64_t offset                  = rank * n_rows_per_shard;
-      int64_t n_rows_of_current_shard = std::min(n_rows_per_shard, n_rows - offset);
-      const T* partition_ptr          = index_dataset.data_handle() + (offset * n_cols);
-      auto partition                  = raft::make_host_matrix_view<const T, int64_t, row_major>(
+      const raft::resources& dev_res = raft::resource::set_current_device_to_rank(clique, rank);
+      const T* partition_ptr         = index_dataset.data_handle() + (offset * n_cols);
+      auto partition                 = raft::make_host_matrix_view<const T, int64_t, row_major>(
         partition_ptr, n_rows_of_current_shard, n_cols);
       auto& ann_if = index.ann_interfaces_[rank];
       cuvs::neighbors::build(dev_res, ann_if, index_params, partition);
@@ -205,9 +215,13 @@ void extend(const raft::resources& clique,
     cuvs::core::omp::set_nested(saved_nested);
   } else if (index.mode_ == SHARDED) {
     int64_t n_cols           = new_vectors.extent(1);
-    int64_t n_rows_per_shard = raft::ceildiv(n_rows, (int64_t)index.num_ranks_);
+    int64_t n_rows_per_shard = n_rows / (int64_t)index.num_ranks_;
+    int64_t n_remain         = n_rows % (int64_t)index.num_ranks_;
 
-    RAFT_LOG_DEBUG("SHARDED EXTEND: %d*%drows", index.num_ranks_, n_rows_per_shard);
+    RAFT_LOG_DEBUG("SHARDED EXTEND: %d*%" PRId64 "+%" PRId64 " rows",
+                   index.num_ranks_,
+                   n_rows_per_shard,
+                   n_remain);
 
     // Enable nested parallelism
     int saved_nested = cuvs::core::omp::get_nested();
@@ -219,14 +233,16 @@ void extend(const raft::resources& clique,
     cuvs::core::omp::check_threads(index.num_ranks_);
 #pragma omp parallel for num_threads(index.num_ranks_)
     for (int rank = 0; rank < index.num_ranks_; rank++) {
+      int64_t n_rows_of_current_shard = n_rows_per_shard + (rank < n_remain ? 1 : 0);
+      int64_t offset                  = rank * n_rows_per_shard + std::min<int64_t>(rank, n_remain);
+      if (n_rows_of_current_shard <= 0) { continue; }
+
       // Set thread limit for this rank's nested OpenMP regions
       cuvs::core::omp::set_num_threads(threads_per_rank);
 
-      const raft::resources& dev_res  = raft::resource::set_current_device_to_rank(clique, rank);
-      int64_t offset                  = rank * n_rows_per_shard;
-      int64_t n_rows_of_current_shard = std::min(n_rows_per_shard, n_rows - offset);
-      const T* new_vectors_ptr        = new_vectors.data_handle() + (offset * n_cols);
-      auto new_vectors_part           = raft::make_host_matrix_view<const T, int64_t, row_major>(
+      const raft::resources& dev_res = raft::resource::set_current_device_to_rank(clique, rank);
+      const T* new_vectors_ptr       = new_vectors.data_handle() + (offset * n_cols);
+      auto new_vectors_part          = raft::make_host_matrix_view<const T, int64_t, row_major>(
         new_vectors_ptr, n_rows_of_current_shard, n_cols);
 
       std::optional<raft::host_vector_view<const IdxT, int64_t>> new_indices_part = std::nullopt;
@@ -654,7 +670,7 @@ void search(const raft::resources& clique,
       cuvs::core::omp::check_threads(index.num_ranks_);
 // Each rank gets its own thread; that thread handles all batches for that rank sequentially.
 // This prevents concurrent access to the same GPU from multiple threads. (see
-// https://github.com/nvidia/cuvs/issues/1720)
+// https://github.com/NVIDIA/cuvs/issues/1720)
 #pragma omp parallel for num_threads(index.num_ranks_)
       for (int rank = 0; rank < index.num_ranks_; rank++) {
         for (int64_t batch_idx = rank; batch_idx < n_batches; batch_idx += index.num_ranks_) {
