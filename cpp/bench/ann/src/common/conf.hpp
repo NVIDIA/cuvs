@@ -48,6 +48,7 @@ class configuration {
      * if it is outside by more than the tolerance.
      */
     double tie_tolerance{0.0};
+    double eta{0.0};  ///< the ground truth's eta widening (written with it; 0: none)
     /** Queries of the range mode, if not the dataset's query file (e.g. float queries for a half
      * base set). */
     std::optional<std::string> query_file{std::nullopt};
@@ -157,6 +158,7 @@ class configuration {
   {
     range_conf r;
     if (conf.contains("tie_tolerance")) { r.tie_tolerance = conf.at("tie_tolerance"); }
+    if (conf.contains("eta")) { r.eta = conf.at("eta"); }
     if (conf.contains("query_file")) {
       r.query_file = combine_path(data_prefix, conf.at("query_file"));
     }

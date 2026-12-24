@@ -208,8 +208,11 @@ class range_groundtruth {
                     bool larger_is_better,
                     double tie_tolerance,
                     std::optional<float> radius,
-                    const std::optional<std::string>& radii_file)
-    : larger_is_better_{larger_is_better}, tie_tolerance_{tie_tolerance}
+                    const std::optional<std::string>& radii_file,
+                    double eta = 0.0)
+    : larger_is_better_{larger_is_better},
+      tie_tolerance_{tie_tolerance},
+      widening_{std::max(tie_tolerance, eta)}
   {
     read(file);
     if (radii_file.has_value()) {
@@ -224,6 +227,8 @@ class range_groundtruth {
   }
 
   [[nodiscard]] auto n_queries() const -> size_t { return offsets_.size() - 1; }
+  /** How far past the radius the stored pairs reach: max(tie tolerance, the file's eta). */
+  [[nodiscard]] auto widening() const -> double { return widening_; }
   /** The radius of each query (float, as passed to the search). */
   [[nodiscard]] auto radii() const -> const std::vector<float>& { return radii_; }
 
@@ -264,12 +269,17 @@ class range_groundtruth {
    */
   [[nodiscard]] auto compare(size_t q, const int64_t* ids, size_t n) const -> query_counts
   {
+    return compare(q, ids, n, tie_tolerance_);
+  }
+  /** As above, with the tolerance `tol` (at most `widening()`) in place of the tie tolerance. */
+  [[nodiscard]] auto compare(size_t q, const int64_t* ids, size_t n, double tol) const
+    -> query_counts
+  {
     query_counts c;
     c.returned       = n;
     const auto begin = offsets_[q];
     const auto end   = offsets_[q + 1];
     const float r    = radii_[q];
-    const double tol = tie_tolerance_;
     for (auto e = begin; e < end; e++) {
       if (within(dist_[e], r, 0.0)) { c.n_true++; }
       if (within(dist_[e], r, -tol)) { c.n_hard++; }
@@ -404,6 +414,7 @@ class range_groundtruth {
 
   bool larger_is_better_;
   double tie_tolerance_;
+  double widening_;
   std::vector<int64_t> offsets_;
   std::vector<int64_t> ids_;
   std::vector<float> dist_;

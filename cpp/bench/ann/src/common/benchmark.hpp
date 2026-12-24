@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -740,7 +741,8 @@ auto make_range_inputs(const configuration::dataset_conf& dataset_conf,
                                                         dataset_conf.distance == "inner_product",
                                                         rc.tie_tolerance,
                                                         it->radius,
-                                                        it->radii_file);
+                                                        it->radii_file,
+                                                        rc.eta);
   size_t n_rows = 0, n_cols = 0;
   auto host_queries =
     read_range_queries<QT>(rc.query_file.value_or(dataset_conf.query_file), n_rows, n_cols);
@@ -796,6 +798,8 @@ inline auto process_io() -> io_counts
 
 /** The per-query quality log of the range mode (`--range_query_log=<file>`; empty: none). */
 inline std::string range_query_log;  // NOLINT
+/** The returned pairs of the range quality pass (`--range_pairs_out=<prefix>`; empty: none). */
+inline std::string range_pairs_out;  // NOLINT
 
 /**
  * The page-cache protocol of the files a range search reads while it searches (`cache: cold |
@@ -1819,6 +1823,14 @@ void bench_range_search(::benchmark::State& state,
   std::vector<int64_t> row;
   std::vector<int64_t> h_offsets(n_queries + 1);
   std::vector<int64_t> h_indices;
+  // eta-tolerant metrics (the search's `eta` > 0): the tie tolerance replaced by eta
+  const double eta = sp_json.value("eta", 0.0);
+  range_metrics metrics_eta;
+  // `--range_pairs_out`: the returned pairs (duplicates and order as returned), in the range
+  // ground-truth layout, written after the pass (not timed)
+  const bool pairs_out = !detail::range_pairs_out.empty();
+  std::vector<int64_t> p_counts, p_ids;
+  std::vector<float> p_dist, h_dist;
   // Optional per-query quality log (`--range_query_log=<file>`, one JSON line per benchmark): for
   // every query of the quality pass, its index, its true answer size (strict and tie-tolerant), the
   // pairs returned (with and without duplicates), the tie-tolerant true positives and its recall.
@@ -1874,6 +1886,17 @@ void bench_range_search(::benchmark::State& state,
     detail::copy_to_host(h_offsets.data(), out.row_offsets, h_offsets.size() * sizeof(int64_t));
     h_indices.resize(out.n_neighbors);
     detail::copy_to_host(h_indices.data(), out.indices, h_indices.size() * sizeof(int64_t));
+    if (pairs_out) {
+      h_dist.assign(out.n_neighbors, std::numeric_limits<float>::quiet_NaN());
+      if (out.distances != nullptr) {
+        detail::copy_to_host(h_dist.data(), out.distances, h_dist.size() * sizeof(float));
+      }
+      for (size_t i = 0; i < n_queries; i++) {
+        p_counts.push_back(h_offsets[i + 1] - h_offsets[i]);
+      }
+      p_ids.insert(p_ids.end(), h_indices.begin(), h_indices.end());
+      p_dist.insert(p_dist.end(), h_dist.begin(), h_dist.end());
+    }
     for (size_t i = 0; i < n_queries; i++) {
       const auto row_begin = h_offsets[i] - h_offsets[0];
       const auto row_len   = h_offsets[i + 1] - h_offsets[i];
@@ -1885,6 +1908,7 @@ void bench_range_search(::benchmark::State& state,
       n_duplicates += row_len - n_unique;
       const auto counts = gt.compare(b + i, row.data(), n_unique);
       metrics.add(counts);
+      if (eta > 0) { metrics_eta.add(gt.compare(b + i, row.data(), n_unique, eta)); }
       if (cap_k > 0) { capped.add(counts, static_cast<size_t>(cap_k)); }
       if (best_k) {
         const auto [num, den] =
@@ -1920,6 +1944,49 @@ void bench_range_search(::benchmark::State& state,
     j["unique"]     = q_unique;        // distinct pairs returned
     j["recall"]     = metrics.recall;  // tp_hard / n_hard (1 when n_hard is 0)
     log << j.dump() << "\n";
+  }
+  if (pairs_out) {
+    std::string tag = state.name() + "." + inputs->radius_name + ".b" + std::to_string(n_queries);
+    for (auto& ch : tag) {
+      if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '.' && ch != '-' && ch != '=') {
+        ch = '_';
+      }
+    }
+    const auto path = detail::range_pairs_out + "." + tag;
+    if (std::ifstream(path + ".bin").good()) {
+      state.SkipWithError("--range_pairs_out: " + path + ".bin exists");
+      return;
+    }
+    const bool wide = p_counts.size() > INT32_MAX || p_ids.size() > INT32_MAX;
+    std::ofstream f(path + ".bin", std::ios::binary);
+    auto put = [&](int64_t v) {
+      const int32_t v32 = static_cast<int32_t>(v);
+      f.write(wide ? reinterpret_cast<const char*>(&v) : reinterpret_cast<const char*>(&v32),
+              wide ? 8 : 4);
+    };
+    put(static_cast<int64_t>(p_counts.size()));
+    put(static_cast<int64_t>(p_ids.size()));
+    for (auto v : p_counts) {
+      put(v);
+    }
+    for (auto v : p_ids) {
+      put(v);
+    }
+    f.write(reinterpret_cast<const char*>(p_dist.data()),
+            static_cast<std::streamsize>(p_dist.size() * sizeof(float)));
+    nlohmann::json side = {{"name", state.name()},
+                           {"radius", inputs->radius_name},
+                           {"batch_size", n_queries},
+                           {"n_queries", p_counts.size()},
+                           {"n_pairs", p_ids.size()},
+                           {"eta", eta},
+                           {"search", sp_json},
+                           {"file", tag + ".bin"}};
+    std::ofstream(path + ".json") << side.dump() << "\n";
+    if (!f) {
+      state.SkipWithError("--range_pairs_out: cannot write " + path + ".bin");
+      return;
+    }
   }
   const double nq = static_cast<double>(std::max<size_t>(metrics.n_queries, 1));
   state.counters.insert({{"Recall", metrics.pair_recall()}});
@@ -2010,6 +2077,19 @@ void bench_range_search(::benchmark::State& state,
     state.counters.insert({{name, value}});
     extra_names.push_back(name);
   }
+  // eta-tolerant pair recall and precision: exact only on ground truth widened by at least eta
+  if (eta > 0 && eta <= gt.widening()) {
+    for (const auto& [name, value] :
+         {std::pair<const char*, double>{"pair_recall_eta", metrics_eta.pair_recall()},
+          std::pair<const char*, double>{"precision_eta", metrics_eta.precision()}}) {
+      state.counters.insert({{name, value}});
+      extra_names.push_back(name);
+    }
+  } else if (eta > 0) {
+    log_warn("eta %g: no eta-tolerant metrics, the ground truth reaches only %g past the radius",
+             eta,
+             gt.widening());
+  }
   auto& cached = eval_cache[eval_key];
   for (const auto& name : extra_names) {
     cached.emplace_back(name, state.counters.at(name).value);
@@ -2065,6 +2145,7 @@ inline void printf_usage()
     "          [--threads=min[:max]]\n"
     "          [--no-lap-sync]\n"
     "          [--range_query_log=<file>]\n"
+    "          [--range_pairs_out=<prefix>]\n"
     "          [--latency_log=<file>]\n"
     "          [--arrival_rate=<qps> --duration=<s> --warmup=<s> --seed=<n>] (open_loop)\n"
     "          <conf>.json\n"
@@ -2108,6 +2189,9 @@ inline void printf_usage()
     "  --range_query_log=<file> range search mode: append, per benchmark, every query's index,\n"
     "    answer sizes (n_true, n_hard), pairs returned (returned, unique), tp_hard and recall as\n"
     "    one JSON line.\n"
+    "  --range_pairs_out=<prefix> range search mode: write, per benchmark, the pairs of its\n"
+    "    untimed quality pass to <prefix>.<benchmark>.<radius>.b<batch>.bin (the range\n"
+    "    ground-truth layout) and a .json sidecar.\n"
     "\n"
     "Range search mode: when the configuration's search_basic_param has a \"radius\" entry, the"
     " search benchmarks run range search with that radius of the dataset's \"range\" block and "
@@ -2355,7 +2439,8 @@ inline auto run_main(int argc, char** argv) -> int
 
   // --range_query_log=<file>: the per-query quality log of the range mode.
   for (int i = 1; i < argc; i++) {
-    if (parse_string_flag(argv[i], "--range_query_log", detail::range_query_log)) {
+    if (parse_string_flag(argv[i], "--range_query_log", detail::range_query_log) ||
+        parse_string_flag(argv[i], "--range_pairs_out", detail::range_pairs_out)) {
       for (int j = i; j < argc - 1; j++) {
         argv[j] = argv[j + 1];
       }

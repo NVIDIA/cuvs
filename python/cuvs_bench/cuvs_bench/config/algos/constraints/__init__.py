@@ -117,6 +117,10 @@ def cuvs_ivf_rabitq_bitplane_search(params, build_params, k, batch_size):
     # applies to a result cap only (max_k > 0).
     if params.get("exact_totals") and not params.get("max_k"):
         return False
+    # `eta`, the decision band (the radius' units), is at least 0; 0 is the
+    # search without it.
+    if params.get("eta", 0) < 0:
+        return False
     # `exact_regroup` applies to rows in device memory, no cap, select `any`,
     # batches of at least 64 queries and no CUDA graph (the regroup is not
     # captured); elsewhere it is the same search as without it. In open-loop

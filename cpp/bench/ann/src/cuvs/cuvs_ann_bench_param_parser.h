@@ -68,6 +68,7 @@ extern template class cuvs::bench::cuvs_ivf_sq<half>;
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <mutex>
 #include <set>
@@ -751,13 +752,20 @@ void parse_search_param(
      "row_order",           "host_levels",   "levels_io_mode", "kernel",
      "probe_margin",        "calibrated",    "cuda_graph",     "max_k",
      "exact_totals",        "exact_regroup", "select",         "max_k_median_multiple",
-     "tune_median_answer",  "timed_queries", "cache"},
+     "tune_median_answer",  "timed_queries", "cache",          "eta"},
     "search");
   auto& p = param.params;
   if (conf.contains("failure_probability")) {
     p.failure_probability = conf.at("failure_probability");
   }
   if (conf.contains("exact")) { p.exact = conf.at("exact"); }
+  if (conf.contains("eta")) {
+    const double eta = conf.at("eta");
+    if (!(std::isfinite(eta) && eta >= 0)) {
+      throw std::runtime_error("eta must be finite and >= 0 (the radius' units; 0: no band)");
+    }
+    p.eta = static_cast<float>(eta);
+  }
   if (conf.contains("band_capacity")) { p.band_capacity = conf.at("band_capacity"); }
   if (conf.contains("max_batch")) { p.max_batch = conf.at("max_batch"); }
   if (conf.contains("scan_group_size")) { p.scan_group_size = conf.at("scan_group_size"); }
