@@ -1505,6 +1505,7 @@ void balancing_em_iters(const raft::resources& handle,
     if (iter > 0) {
       auto adjust = [&](auto data, auto data_mapping) {
         if (random_donor) {
+          if (!random_donor_active) { return false; }
           adjust_centers_random(handle,
                                 cluster_centers,
                                 n_clusters,
