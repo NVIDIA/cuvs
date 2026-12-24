@@ -18,6 +18,7 @@
 #include <rmm/cuda_stream_pool.hpp>
 #include <thrust/sequence.h>
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -222,39 +223,104 @@ class last_index_cache {
   std::unique_ptr<index<IdxT>> index_;
 };
 
+struct dataset_key {
+  uint32_t num_db_vecs;
+  uint32_t num_queries;
+  uint32_t dim;
+
+  auto operator==(const dataset_key&) const -> bool = default;
+};
+
+template <typename DataT>
+struct cached_dataset {
+  dataset_key key;
+  rmm::device_uvector<DataT> database;
+  rmm::device_uvector<DataT> search_queries;
+  std::vector<DataT> host_database;
+
+  cached_dataset(dataset_key k, cuda::stream_ref stream)
+    : key(k),
+      database(size_t{k.num_db_vecs} * size_t{k.dim}, stream),
+      search_queries(size_t{k.num_queries} * size_t{k.dim}, stream)
+  {
+  }
+};
+
+struct ref_key {
+  uint32_t num_db_vecs;
+  uint32_t num_queries;
+  uint32_t dim;
+  uint32_t k;
+  cuvs::distance::DistanceType metric;
+
+  auto operator<(const ref_key& other) const -> bool
+  {
+    return std::tie(num_db_vecs, num_queries, dim, k, metric) <
+           std::tie(other.num_db_vecs, other.num_queries, other.dim, other.k, other.metric);
+  }
+};
+
+template <typename EvalT, typename IdxT>
+struct ref_result {
+  std::vector<IdxT> indices;
+  std::vector<EvalT> distances;
+};
+
 template <typename EvalT, typename DataT, typename IdxT>
 class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
  public:
   ivf_pq_test()
-    : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<ivf_pq_inputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+    : handle_(get_shared_handle()),
+      stream_(raft::resource::get_cuda_stream(handle_)),
+      ps(::testing::TestWithParam<ivf_pq_inputs>::GetParam())
   {
   }
 
-  void gen_data()
+  auto ensure_data() -> cached_dataset<DataT>&
   {
-    database.resize(size_t{ps.num_db_vecs} * size_t{ps.dim}, stream_);
-    search_queries.resize(size_t{ps.num_queries} * size_t{ps.dim}, stream_);
+    dataset_key key{ps.num_db_vecs, ps.num_queries, ps.dim};
+    if (dataset_cache_ && dataset_cache_->key == key) { return *dataset_cache_; }
+
+    // Release the previous dataset before allocating a new one to bound peak GPU memory.
+    dataset_cache_.reset();
+    auto ds = std::make_unique<cached_dataset<DataT>>(key, stream_);
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
       raft::random::uniform(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
+        handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
       raft::random::uniform(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
+        handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
       raft::random::uniformInt(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
+        handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
       raft::random::uniformInt(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
+        handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);
+    dataset_cache_ = std::move(ds);
+    return *dataset_cache_;
   }
 
-  void calc_ref()
+  auto ensure_host_database() -> raft::host_matrix_view<const DataT, int64_t>
   {
+    auto& ds = ensure_data();
+    if (ds.host_database.empty()) {
+      const size_t n_elems = size_t{ps.num_db_vecs} * size_t{ps.dim};
+      ds.host_database.resize(n_elems);
+      raft::copy(ds.host_database.data(), ds.database.data(), n_elems, stream_);
+      raft::resource::sync_stream(handle_);
+    }
+    return raft::make_host_matrix_view<const DataT, int64_t>(
+      ds.host_database.data(), ps.num_db_vecs, ps.dim);
+  }
+
+  auto ensure_ref() -> const ref_result<EvalT, IdxT>&
+  {
+    ref_key key{ps.num_db_vecs, ps.num_queries, ps.dim, ps.k, ps.index_params.metric};
+    if (auto it = ref_cache_.find(key); it != ref_cache_.end()) { return it->second; }
+
+    auto& ds            = ensure_data();
     size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
     rmm::device_uvector<EvalT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
@@ -262,27 +328,30 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       handle_,
       distances_naive_dev.data(),
       indices_naive_dev.data(),
-      search_queries.data(),
-      database.data(),
+      ds.search_queries.data(),
+      ds.database.data(),
       ps.num_queries,
       ps.num_db_vecs,
       ps.dim,
       ps.k,
       static_cast<cuvs::distance::DistanceType>((int)ps.index_params.metric));
-    distances_ref.resize(queries_size);
-    raft::update_host(distances_ref.data(), distances_naive_dev.data(), queries_size, stream_);
-    indices_ref.resize(queries_size);
-    raft::update_host(indices_ref.data(), indices_naive_dev.data(), queries_size, stream_);
+    ref_result<EvalT, IdxT> ref;
+    ref.distances.resize(queries_size);
+    raft::update_host(ref.distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    ref.indices.resize(queries_size);
+    raft::update_host(ref.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
+    return ref_cache_.emplace(key, std::move(ref)).first->second;
   }
 
   auto build_only()
   {
+    auto& ds                = ensure_data();
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = true;
 
-    auto index_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.num_db_vecs, ps.dim);
+    auto index_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      ds.database.data(), ps.num_db_vecs, ps.dim);
     return cuvs::neighbors::ivf_pq::build(handle_, ipams, index_view);
   }
 
@@ -291,10 +360,7 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = true;
 
-    auto host_database = raft::make_host_matrix<DataT, int64_t>(ps.num_db_vecs, ps.dim);
-    raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
-    auto index_view = raft::make_host_matrix_view<const DataT, int64_t>(
-      host_database.data_handle(), ps.num_db_vecs, ps.dim);
+    auto index_view = ensure_host_database();
     return cuvs::neighbors::ivf_pq::build(handle_, ipams, index_view);
   }
 
@@ -303,33 +369,31 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = true;
 
-    size_t n_streams = 1;
-    raft::resource::set_cuda_stream_pool(handle_,
-                                         std::make_shared<rmm::cuda_stream_pool>(n_streams));
-    auto host_database = raft::make_host_matrix<DataT, int64_t>(ps.num_db_vecs, ps.dim);
-    raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
-    auto index_view = raft::make_host_matrix_view<const DataT, int64_t>(
-      host_database.data_handle(), ps.num_db_vecs, ps.dim);
-    return cuvs::neighbors::ivf_pq::build(handle_, ipams, index_view);
+    auto& overlap_handle = get_overlap_handle();
+    auto index_view      = ensure_host_database();
+    auto idx             = cuvs::neighbors::ivf_pq::build(overlap_handle, ipams, index_view);
+    raft::resource::sync_stream(overlap_handle);
+    return idx;
   }
 
   auto build_2_extends()
   {
+    auto& ds        = ensure_data();
     auto db_indices = raft::make_device_vector<IdxT>(handle_, ps.num_db_vecs);
     raft::linalg::map_offset(handle_, db_indices.view(), raft::identity_op{});
     raft::resource::sync_stream(handle_);
     auto size_1 = IdxT(ps.num_db_vecs) / 2;
     auto size_2 = IdxT(ps.num_db_vecs) - size_1;
-    auto vecs_1 = database.data();
-    auto vecs_2 = database.data() + size_t(size_1) * size_t(ps.dim);
+    auto vecs_1 = ds.database.data();
+    auto vecs_2 = ds.database.data() + size_t(size_1) * size_t(ps.dim);
     auto inds_1 = db_indices.data_handle();
     auto inds_2 = db_indices.data_handle() + size_t(size_1);
 
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = false;
 
-    auto database_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.num_db_vecs, ps.dim);
+    auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      ds.database.data(), ps.num_db_vecs, ps.dim);
     auto idx = cuvs::neighbors::ivf_pq::build(handle_, ipams, database_view);
 
     auto vecs_2_view = raft::make_device_matrix_view<const DataT, int64_t>(vecs_2, size_2, ps.dim);
@@ -362,10 +426,11 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       GTEST_SKIP() << "Same as the previous case: this test does not use the search parameters.";
     }
 
+    auto& ds                = ensure_data();
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = false;
-    auto database_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.num_db_vecs, ps.dim);
+    auto database_view      = raft::make_device_matrix_view<const DataT, int64_t>(
+      ds.database.data(), ps.num_db_vecs, ps.dim);
     const auto& base_index = cuvs::neighbors::ivf_pq::build(handle_, ipams, database_view);
 
     auto view_index = cuvs::neighbors::ivf_pq::build(handle_,
@@ -390,8 +455,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     auto db_indices = raft::make_device_vector<IdxT>(handle_, ps.num_db_vecs);
     raft::linalg::map_offset(handle_, db_indices.view(), raft::identity_op{});
 
-    auto vecs_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.num_db_vecs, ps.dim);
+    auto vecs_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      ds.database.data(), ps.num_db_vecs, ps.dim);
     auto inds_view =
       raft::make_device_vector_view<const IdxT, int64_t>(db_indices.data_handle(), ps.num_db_vecs);
 
@@ -429,13 +494,14 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
 
     if (n_take == 0) { return; }
 
+    auto& ds       = ensure_data();
     auto rec_data  = raft::make_device_matrix<DataT>(handle_, n_take, dim);
     auto orig_data = raft::make_device_matrix<DataT>(handle_, n_take, dim);
 
     ivf_pq::helpers::codepacker::reconstruct_list_data(
       handle_, index, rec_data.view(), label, n_skip);
 
-    raft::matrix::gather(database.data(),
+    raft::matrix::gather(ds.database.data(),
                          IdxT{dim},
                          IdxT{n_take},
                          rec_list->indices.data_handle() + n_skip,
@@ -568,8 +634,9 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
 
   void check_flat_layout_codes()
   {
-    auto database_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.num_db_vecs, ps.dim);
+    auto& ds           = ensure_data();
+    auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      ds.database.data(), ps.num_db_vecs, ps.dim);
 
     // Step 1: Build INTERLEAVED index WITHOUT data (just train the codebooks)
     auto ipams_interleaved              = ps.index_params;
@@ -646,8 +713,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     rmm::device_uvector<IdxT> indices_from_flat(queries_size, stream_);
     rmm::device_uvector<EvalT> distances_from_flat(queries_size, stream_);
 
-    auto query_view =
-      raft::make_device_matrix_view<DataT, uint32_t>(search_queries.data(), ps.num_queries, ps.dim);
+    auto query_view = raft::make_device_matrix_view<DataT, uint32_t>(
+      ds.search_queries.data(), ps.num_queries, ps.dim);
     auto inds_orig_view =
       raft::make_device_matrix_view<IdxT, uint32_t>(indices_original.data(), ps.num_queries, ps.k);
     auto dists_orig_view = raft::make_device_matrix_view<EvalT, uint32_t>(
@@ -718,6 +785,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
   template <typename BuildIndex>
   void run(BuildIndex build_index)
   {
+    auto& ds        = ensure_data();
+    const auto& ref = ensure_ref();
     // If this case differs from the previous one only in the search parameters, search the index
     // that the previous case built and checked. Each TEST_P passes its own lambda, so the lambda
     // type identifies the build path.
@@ -746,8 +815,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     rmm::device_uvector<EvalT> distances_ivf_pq_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_ivf_pq_dev(queries_size, stream_);
 
-    auto query_view =
-      raft::make_device_matrix_view<DataT, uint32_t>(search_queries.data(), ps.num_queries, ps.dim);
+    auto query_view = raft::make_device_matrix_view<DataT, uint32_t>(
+      ds.search_queries.data(), ps.num_queries, ps.dim);
     auto inds_view = raft::make_device_matrix_view<IdxT, uint32_t>(
       indices_ivf_pq_dev.data(), ps.num_queries, ps.k);
     auto dists_view = raft::make_device_matrix_view<EvalT, uint32_t>(
@@ -769,9 +838,9 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     // Use explicit per-test min recall value if provided.
     min_recall = ps.min_recall.value_or(min_recall);
 
-    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(indices_ref,
+    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(ref.indices,
                                                  indices_ivf_pq,
-                                                 distances_ref,
+                                                 ref.distances,
                                                  distances_ivf_pq,
                                                  ps.num_queries,
                                                  ps.k,
@@ -813,32 +882,49 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     }
   }
 
-  void SetUp() override  // NOLINT
-  {
-    gen_data();
-    calc_ref();
-  }
-
   void TearDown() override  // NOLINT
   {
     cudaGetLastError();
     raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
   }
 
-  static void TearDownTestSuite() { index_cache_.clear(); }  // NOLINT
+  static void TearDownTestSuite()  // NOLINT
+  {
+    if (shared_handle_) { raft::resource::sync_stream(*shared_handle_); }
+    if (overlap_handle_) { raft::resource::sync_stream(*overlap_handle_); }
+    index_cache_.clear();
+    dataset_cache_.reset();
+    ref_cache_.clear();
+    overlap_handle_.reset();
+    shared_handle_.reset();
+  }
 
  private:
-  raft::resources handle_;
-  cuda::stream_ref stream_;
-  ivf_pq_inputs ps;                           // NOLINT
-  rmm::device_uvector<DataT> database;        // NOLINT
-  rmm::device_uvector<DataT> search_queries;  // NOLINT
-  std::vector<IdxT> indices_ref;              // NOLINT
-  std::vector<EvalT> distances_ref;           // NOLINT
+  static auto get_shared_handle() -> raft::resources&
+  {
+    if (!shared_handle_) { shared_handle_ = std::make_unique<raft::resources>(); }
+    return *shared_handle_;
+  }
 
-  static inline last_index_cache<IdxT> index_cache_;  // NOLINT
+  static auto get_overlap_handle() -> raft::resources&
+  {
+    if (!overlap_handle_) {
+      overlap_handle_ = std::make_unique<raft::resources>();
+      raft::resource::set_cuda_stream_pool(*overlap_handle_,
+                                           std::make_shared<rmm::cuda_stream_pool>(1));
+    }
+    return *overlap_handle_;
+  }
+
+  raft::resources& handle_;
+  cuda::stream_ref stream_;
+  ivf_pq_inputs ps;  // NOLINT
+
+  static inline std::unique_ptr<raft::resources> shared_handle_;        // NOLINT
+  static inline std::unique_ptr<raft::resources> overlap_handle_;       // NOLINT
+  static inline std::unique_ptr<cached_dataset<DataT>> dataset_cache_;  // NOLINT
+  static inline std::map<ref_key, ref_result<EvalT, IdxT>> ref_cache_;  // NOLINT
+  static inline last_index_cache<IdxT> index_cache_;                    // NOLINT
 };
 
 /**
@@ -853,35 +939,43 @@ template <typename EvalT, typename DataT, typename IdxT>
 class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
  public:
   ivf_pq_filter_test()
-    : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<ivf_pq_inputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+    : handle_(get_shared_handle()),
+      stream_(raft::resource::get_cuda_stream(handle_)),
+      ps(::testing::TestWithParam<ivf_pq_inputs>::GetParam())
   {
   }
 
-  void gen_data()
+  auto ensure_data() -> cached_dataset<DataT>&
   {
-    database.resize(size_t{ps.num_db_vecs} * size_t{ps.dim}, stream_);
-    search_queries.resize(size_t{ps.num_queries} * size_t{ps.dim}, stream_);
+    dataset_key key{ps.num_db_vecs, ps.num_queries, ps.dim};
+    if (dataset_cache_ && dataset_cache_->key == key) { return *dataset_cache_; }
+
+    dataset_cache_.reset();
+    auto ds = std::make_unique<cached_dataset<DataT>>(key, stream_);
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
       raft::random::uniform(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
+        handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
       raft::random::uniform(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
+        handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
       raft::random::uniformInt(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
+        handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
       raft::random::uniformInt(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
+        handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);
+    dataset_cache_ = std::move(ds);
+    return *dataset_cache_;
   }
 
-  void calc_ref()
+  auto ensure_ref() -> const ref_result<EvalT, IdxT>&
   {
+    ref_key key{ps.num_db_vecs, ps.num_queries, ps.dim, ps.k, ps.index_params.metric};
+    if (auto it = ref_cache_.find(key); it != ref_cache_.end()) { return it->second; }
+
+    auto& ds            = ensure_data();
     size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
     rmm::device_uvector<EvalT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
@@ -889,8 +983,8 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       handle_,
       distances_naive_dev.data(),
       indices_naive_dev.data(),
-      search_queries.data(),
-      database.data() + test_ivf_sample_filter::offset * ps.dim,
+      ds.search_queries.data(),
+      ds.database.data() + test_ivf_sample_filter::offset * ps.dim,
       ps.num_queries,
       ps.num_db_vecs - test_ivf_sample_filter::offset,
       ps.dim,
@@ -901,26 +995,31 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
                             IdxT(test_ivf_sample_filter::offset),
                             queries_size,
                             stream_.get());
-    distances_ref.resize(queries_size);
-    raft::update_host(distances_ref.data(), distances_naive_dev.data(), queries_size, stream_);
-    indices_ref.resize(queries_size);
-    raft::update_host(indices_ref.data(), indices_naive_dev.data(), queries_size, stream_);
+    ref_result<EvalT, IdxT> ref;
+    ref.distances.resize(queries_size);
+    raft::update_host(ref.distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    ref.indices.resize(queries_size);
+    raft::update_host(ref.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
+    return ref_cache_.emplace(key, std::move(ref)).first->second;
   }
 
   auto build_only()
   {
+    auto& ds                = ensure_data();
     auto ipams              = ps.index_params;
     ipams.add_data_on_build = true;
 
     auto index_view =
-      raft::make_device_matrix_view<const DataT, IdxT>(database.data(), ps.num_db_vecs, ps.dim);
+      raft::make_device_matrix_view<const DataT, IdxT>(ds.database.data(), ps.num_db_vecs, ps.dim);
     return cuvs::neighbors::ivf_pq::build(handle_, ipams, index_view);
   }
 
   template <typename BuildIndex>
   void run(BuildIndex build_index)
   {
+    auto& ds        = ensure_data();
+    const auto& ref = ensure_ref();
     // If this case differs from the previous one only in the search parameters, search the index
     // that the previous case built. Each TEST_P passes its own lambda, so the lambda type
     // identifies the build path.
@@ -939,8 +1038,8 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     rmm::device_uvector<EvalT> distances_ivf_pq_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_ivf_pq_dev(queries_size, stream_);
 
-    auto query_view =
-      raft::make_device_matrix_view<DataT, uint32_t>(search_queries.data(), ps.num_queries, ps.dim);
+    auto query_view = raft::make_device_matrix_view<DataT, uint32_t>(
+      ds.search_queries.data(), ps.num_queries, ps.dim);
     auto inds_view = raft::make_device_matrix_view<IdxT, uint32_t>(
       indices_ivf_pq_dev.data(), ps.num_queries, ps.k);
     auto dists_view = raft::make_device_matrix_view<EvalT, uint32_t>(
@@ -953,7 +1052,6 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       raft::resource::get_thrust_policy(handle_),
       thrust::device_pointer_cast(removed_indices.data_handle()),
       thrust::device_pointer_cast(removed_indices.data_handle() + test_ivf_sample_filter::offset));
-    raft::resource::sync_stream(handle_);
 
     cuvs::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
       handle_, removed_indices.view(), ps.num_db_vecs);
@@ -975,9 +1073,9 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     // Use explicit per-test min recall value if provided.
     min_recall = ps.min_recall.value_or(min_recall);
 
-    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(indices_ref,
+    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(ref.indices,
                                                  indices_ivf_pq,
-                                                 distances_ref,
+                                                 ref.distances,
                                                  distances_ivf_pq,
                                                  ps.num_queries,
                                                  ps.k,
@@ -986,32 +1084,36 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       << ps;
   }
 
-  void SetUp() override  // NOLINT
-  {
-    gen_data();
-    calc_ref();
-  }
-
   void TearDown() override  // NOLINT
   {
     cudaGetLastError();
     raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
   }
 
-  static void TearDownTestSuite() { index_cache_.clear(); }  // NOLINT
+  static void TearDownTestSuite()  // NOLINT
+  {
+    if (shared_handle_) { raft::resource::sync_stream(*shared_handle_); }
+    index_cache_.clear();
+    dataset_cache_.reset();
+    ref_cache_.clear();
+    shared_handle_.reset();
+  }
 
  private:
-  raft::resources handle_;
-  cuda::stream_ref stream_;
-  ivf_pq_inputs ps;                           // NOLINT
-  rmm::device_uvector<DataT> database;        // NOLINT
-  rmm::device_uvector<DataT> search_queries;  // NOLINT
-  std::vector<IdxT> indices_ref;              // NOLINT
-  std::vector<EvalT> distances_ref;           // NOLINT
+  static auto get_shared_handle() -> raft::resources&
+  {
+    if (!shared_handle_) { shared_handle_ = std::make_unique<raft::resources>(); }
+    return *shared_handle_;
+  }
 
-  static inline last_index_cache<IdxT> index_cache_;  // NOLINT
+  raft::resources& handle_;
+  cuda::stream_ref stream_;
+  ivf_pq_inputs ps;  // NOLINT
+
+  static inline std::unique_ptr<raft::resources> shared_handle_;        // NOLINT
+  static inline std::unique_ptr<cached_dataset<DataT>> dataset_cache_;  // NOLINT
+  static inline std::map<ref_key, ref_result<EvalT, IdxT>> ref_cache_;  // NOLINT
+  static inline last_index_cache<IdxT> index_cache_;                    // NOLINT
 };
 
 /* Test cases */
