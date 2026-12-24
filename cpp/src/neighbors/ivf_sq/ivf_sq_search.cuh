@@ -34,9 +34,14 @@
 
 #include <cuda/memory_resource>
 
+#include <rmm/exec_policy.hpp>
 #include <thrust/fill.h>
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 
 namespace cuvs::neighbors::ivf_sq::detail {
 
@@ -101,15 +106,63 @@ constexpr auto get_filter_type_tag()
   }
 }
 
+inline int get_cached_device_attr(int dev_id, cudaDeviceAttr attr, std::atomic<int> (&cache)[64])
+{
+  if (dev_id >= 0 && dev_id < 64) {
+    int val = cache[dev_id].load(std::memory_order_relaxed);
+    if (val == 0) {
+      RAFT_CUDA_TRY(cudaDeviceGetAttribute(&val, attr, dev_id));
+      cache[dev_id].store(val, std::memory_order_relaxed);
+    }
+    return val;
+  }
+  int val = 0;
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&val, attr, dev_id));
+  return val;
+}
+
+inline void ensure_sq_scan_max_smem(cudaKernel_t kernel, int dev_id, size_t smem)
+{
+  struct smem_cache_state {
+    std::atomic<uint64_t> last_kernel_bits{0};
+    std::atomic<int> last_dev_id{-1};
+    std::atomic<size_t> last_smem{0};
+    std::mutex mutex;
+    std::unordered_map<uint64_t, size_t> per_kernel_smem;
+  };
+  static smem_cache_state state;
+
+  const uint64_t kernel_bits = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(kernel));
+  if (smem <= state.last_smem.load(std::memory_order_acquire) &&
+      kernel_bits == state.last_kernel_bits.load(std::memory_order_relaxed) &&
+      dev_id == state.last_dev_id.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> guard(state.mutex);
+  const uint64_t map_key = kernel_bits ^ (static_cast<uint64_t>(dev_id) * 0x9e3779b97f4a7c15ull);
+  auto& high_water       = state.per_kernel_smem[map_key];
+  if (smem > high_water) {
+    RAFT_CUDA_TRY(cudaKernelSetAttributeForDevice(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem), dev_id));
+    high_water = smem;
+  }
+  state.last_kernel_bits.store(kernel_bits, std::memory_order_relaxed);
+  state.last_dev_id.store(dev_id, std::memory_order_relaxed);
+  state.last_smem.store(high_water, std::memory_order_release);
+}
+
 // Choose grid.x to saturate the GPU. Mirrors the previous static
 // configure_grid_dim_x but takes the JIT-linked cudaKernel_t.
-inline uint32_t configure_grid_dim_x(
-  uint32_t n_queries, uint32_t n_probes, int smem_size, int block_size, cudaKernel_t kernel)
+inline uint32_t configure_grid_dim_x(uint32_t n_queries,
+                                     uint32_t n_probes,
+                                     int smem_size,
+                                     int block_size,
+                                     cudaKernel_t kernel,
+                                     int dev_id)
 {
-  int dev_id;
-  RAFT_CUDA_TRY(cudaGetDevice(&dev_id));
-  int num_sms;
-  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+  static std::atomic<int> cached_num_sms[64]{};
+  int num_sms = get_cached_device_attr(dev_id, cudaDevAttrMultiProcessorCount, cached_num_sms);
   int num_blocks_per_sm = 0;
   RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
     &num_blocks_per_sm, kernel, block_size, smem_size));
@@ -188,12 +241,12 @@ void launch_kernel(const index<CodeT>& idx,
 
   size_t smem = sq_scan_total_smem<Capacity>(dim, k);
 
+  int dev_id = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&dev_id));
   {
-    int dev_id;
-    RAFT_CUDA_TRY(cudaGetDevice(&dev_id));
-    int max_smem;
-    RAFT_CUDA_TRY(
-      cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id));
+    static std::atomic<int> cached_max_smem[64]{};
+    int max_smem =
+      get_cached_device_attr(dev_id, cudaDevAttrMaxSharedMemoryPerBlockOptin, cached_max_smem);
     RAFT_EXPECTS(smem <= size_t(max_smem),
                  "IVF-SQ scan kernel requires %zu bytes of shared memory (dim=%u, k=%u), "
                  "but the device supports at most %d bytes per block.",
@@ -203,21 +256,18 @@ void launch_kernel(const index<CodeT>& idx,
                  max_smem);
   }
 
-  {
-    int dev_id;
-    RAFT_CUDA_TRY(cudaGetDevice(&dev_id));
-    RAFT_CUDA_TRY(cudaKernelSetAttributeForDevice(kernel_launcher->get_kernel(),
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  static_cast<int>(smem),
-                                                  dev_id));
-  }
+  ensure_sq_scan_max_smem(kernel_launcher->get_kernel(), dev_id, smem);
 
   constexpr uint32_t kMaxGridY = 65535;
 
   if constexpr (kManageLocalTopK) {
     if (grid_dim_x == 0) {
-      grid_dim_x = configure_grid_dim_x(
-        std::min(kMaxGridY, n_queries), n_probes, smem, kThreads, kernel_launcher->get_kernel());
+      grid_dim_x = configure_grid_dim_x(std::min(kMaxGridY, n_queries),
+                                        n_probes,
+                                        smem,
+                                        kThreads,
+                                        kernel_launcher->get_kernel(),
+                                        dev_id);
       return;
     }
   }
@@ -585,14 +635,14 @@ void search_impl(raft::resources const& handle,
     rmm::device_uvector<uint32_t> all_indices(
       std::size_t(n_queries) * max_samples, stream, search_mr);
 
-    thrust::fill_n(raft::resource::get_thrust_policy(handle),
+    thrust::fill_n(rmm::exec_policy_nosync(stream),
                    all_distances.data(),
                    std::size_t(n_queries) * max_samples,
                    std::numeric_limits<float>::max());
-    thrust::fill_n(raft::resource::get_thrust_policy(handle),
-                   all_indices.data(),
-                   std::size_t(n_queries) * max_samples,
-                   uint32_t(0xFFFFFFFF));
+    RAFT_CUDA_TRY(cudaMemsetAsync(all_indices.data(),
+                                  0xFF,
+                                  std::size_t(n_queries) * max_samples * sizeof(uint32_t),
+                                  stream.get()));
 
     // grid_dim_x is unused for the non-fused path; set to n_probes so each
     // block in the (n_probes, n_queries) grid processes exactly one probe

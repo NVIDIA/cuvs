@@ -9,6 +9,7 @@
 #include "naive_knn.cuh"
 
 #include <cuda/stream>
+#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/ivf_sq.hpp>
 #include <raft/core/bitset.cuh>
 #include <raft/linalg/add.cuh>
@@ -51,6 +52,33 @@ template <typename IdxT>
   return os;
 }
 
+template <typename IdxT>
+struct ivf_sq_index_key {
+  IdxT num_db_vecs;
+  IdxT dim;
+  IdxT nlist;
+  cuvs::distance::DistanceType metric;
+  bool host_dataset;
+
+  bool operator==(const ivf_sq_index_key&) const = default;
+};
+
+template <typename IdxT>
+struct ivf_sq_naive_key {
+  IdxT num_queries;
+  IdxT num_db_vecs;
+  IdxT dim;
+  IdxT k;
+  cuvs::distance::DistanceType metric;
+
+  bool operator==(const ivf_sq_naive_key&) const = default;
+};
+
+template <typename DataT, typename IdxT>
+auto ivf_sq_index_key_uses(const ivf_sq_index_key<IdxT>& key) -> size_t;
+template <typename DataT, typename IdxT>
+auto ivf_sq_naive_key_uses(const ivf_sq_naive_key<IdxT>& key) -> size_t;
+
 template <typename T, typename DataT, typename IdxT>
 class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
  public:
@@ -64,16 +92,17 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
 
   void testAll()
   {
-    auto naive   = compute_naive_knn();
-    auto indices = get_indices();
+    auto naive         = get_naive_reference(/*filtered=*/false);
+    auto indices       = get_indices();
+    auto built_results = search_index(indices->built);
 
     {
       SCOPED_TRACE("Search");
-      checkSearch(indices->built, naive);
+      checkSearch(built_results, *naive);
     }
     {
       SCOPED_TRACE("Serialize");
-      checkSerialize(indices->built, indices->loaded);
+      checkSerialize(indices->built, indices->loaded, built_results);
     }
     {
       SCOPED_TRACE("Filter");
@@ -81,7 +110,7 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
     }
     {
       SCOPED_TRACE("Extend");
-      checkExtend(indices->extended, naive);
+      checkExtend(indices->extended, *naive);
     }
   }
 
@@ -91,22 +120,8 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
     std::vector<T> distances;
   };
 
-  /**
-   * Everything that determines the indices of a case. SetUp draws the database first from a fixed
-   * seed, so it depends only on (num_db_vecs, dim); the data type is fixed per fixture
-   * instantiation, each of which has its own cache. The remaining parameters (num_queries, k,
-   * nprobe) only affect the queries and the searches. Extend this key when adding inputs that
-   * affect the database or the index parameters.
-   */
-  struct index_key {
-    IdxT num_db_vecs;
-    IdxT dim;
-    IdxT nlist;
-    cuvs::distance::DistanceType metric;
-    bool host_dataset;
-
-    bool operator==(const index_key&) const = default;
-  };
+  using index_key = ivf_sq_index_key<IdxT>;
+  using naive_key = ivf_sq_naive_key<IdxT>;
 
   /** The indices built for one `index_key`. None of them is modified after construction. */
   struct built_indices {
@@ -120,22 +135,34 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
     /** An empty index with the quantizer of `built`, filled with `extend`. */
     cuvs::neighbors::ivf_sq::index<uint8_t> extended;
     size_t device_bytes;
+    size_t remaining_uses;
+  };
+
+  struct cached_naive_reference {
+    naive_key key;
+    bool filtered;
+    SearchResults results;
+    size_t remaining_uses;
   };
 
   /**
-   * Least-recently-used cache of indices shared by the cases of one test suite, so cases that
-   * differ only in the search parameters do not rebuild them. The device memory held by the cache
-   * is bounded by kIndexCacheBytes; it is released in TearDownTestSuite.
+   * Reuse-aware LRU cache of indices shared by the cases of one test suite, so cases that
+   * differ only in the search parameters do not rebuild them. Single-use keys are skipped and
+   * entries are evicted after their final use. Bounded by kIndexCacheBytes and cleared in
+   * TearDownTestSuite.
    */
   static constexpr size_t kIndexCacheBytes = size_t{128} << 20;
-  inline static std::vector<std::shared_ptr<const built_indices>> index_cache_;
+  inline static std::vector<std::shared_ptr<built_indices>> index_cache_;
+  inline static std::vector<std::shared_ptr<cached_naive_reference>> naive_cache_;
 
-  static void TearDownTestSuite() { index_cache_.clear(); }
-
-  void checkSearch(const cuvs::neighbors::ivf_sq::index<uint8_t>& idx, const SearchResults& naive)
+  static void TearDownTestSuite()
   {
-    auto results = search_index(idx);
+    index_cache_.clear();
+    naive_cache_.clear();
+  }
 
+  void checkSearch(const SearchResults& results, const SearchResults& naive)
+  {
     float eps = 0.1;
     ASSERT_TRUE(eval_neighbours(naive.indices,
                                 results.indices,
@@ -148,13 +175,13 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
   }
 
   void checkSerialize(const cuvs::neighbors::ivf_sq::index<uint8_t>& idx,
-                      const cuvs::neighbors::ivf_sq::index<uint8_t>& index_loaded)
+                      const cuvs::neighbors::ivf_sq::index<uint8_t>& index_loaded,
+                      const SearchResults& results_orig)
   {
     ASSERT_EQ(idx.size(), index_loaded.size());
     ASSERT_EQ(idx.dim(), index_loaded.dim());
     ASSERT_EQ(idx.n_lists(), index_loaded.n_lists());
 
-    auto results_orig   = search_index(idx);
     auto results_loaded = search_index(index_loaded);
 
     float eps = 0.001;
@@ -192,33 +219,11 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
 
     size_t queries_size = ps.num_queries * ps.k;
     std::vector<IdxT> indices_ivfsq(queries_size);
-    std::vector<IdxT> indices_naive(queries_size);
     std::vector<T> distances_ivfsq(queries_size);
-    std::vector<T> distances_naive(queries_size);
 
-    {
-      rmm::device_uvector<T> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      auto* database_filtered_ptr = database.data() + test_ivf_sample_filter::offset * ps.dim;
-      cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                                 distances_naive_dev.data(),
-                                                 indices_naive_dev.data(),
-                                                 search_queries.data(),
-                                                 database_filtered_ptr,
-                                                 ps.num_queries,
-                                                 ps.num_db_vecs - test_ivf_sample_filter::offset,
-                                                 ps.dim,
-                                                 ps.k,
-                                                 ps.metric);
-      raft::linalg::addScalar(indices_naive_dev.data(),
-                              indices_naive_dev.data(),
-                              IdxT(test_ivf_sample_filter::offset),
-                              queries_size,
-                              stream_.get());
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    auto naive                  = get_naive_reference(/*filtered=*/true);
+    const auto& indices_naive   = naive->indices;
+    const auto& distances_naive = naive->distances;
 
     {
       double min_recall =
@@ -234,7 +239,6 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
         auto removed_indices =
           raft::make_device_vector<IdxT, int64_t>(handle_, test_ivf_sample_filter::offset);
         raft::linalg::map_offset(handle_, removed_indices.view(), raft::identity_op{});
-        raft::resource::sync_stream(handle_);
 
         cuvs::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
           handle_, removed_indices.view(), ps.num_db_vecs);
@@ -300,29 +304,98 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
     return std::min(1.0, static_cast<double>(ps.nprobe) / static_cast<double>(ps.nlist));
   }
 
-  SearchResults compute_naive_knn()
+  std::shared_ptr<const SearchResults> get_naive_reference(bool filtered)
   {
-    size_t queries_size = ps.num_queries * ps.k;
-    SearchResults results;
-    results.indices.resize(queries_size);
-    results.distances.resize(queries_size);
+    const naive_key key{ps.num_queries, ps.num_db_vecs, ps.dim, ps.k, ps.metric};
+    const size_t uses = ivf_sq_naive_key_uses<DataT, IdxT>(key);
+    if (uses > 1) {
+      auto it =
+        std::find_if(naive_cache_.begin(), naive_cache_.end(), [&key, filtered](const auto& e) {
+          return e->key == key && e->filtered == filtered;
+        });
+      if (it != naive_cache_.end()) {
+        auto holder = *it;
+        if (holder->remaining_uses > 0 && --holder->remaining_uses == 0) { naive_cache_.erase(it); }
+        return std::shared_ptr<const SearchResults>(holder, &holder->results);
+      }
+    }
+
+    const size_t queries_size = static_cast<size_t>(ps.num_queries) * static_cast<size_t>(ps.k);
+    auto holder               = std::make_shared<cached_naive_reference>(cached_naive_reference{
+      key,
+      filtered,
+      SearchResults{std::vector<IdxT>(queries_size), std::vector<T>(queries_size)},
+      uses > 1 ? uses - 1 : 0});
 
     rmm::device_uvector<T> distances_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_dev(queries_size, stream_);
-    cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                               distances_dev.data(),
-                                               indices_dev.data(),
-                                               search_queries.data(),
-                                               database.data(),
-                                               ps.num_queries,
-                                               ps.num_db_vecs,
-                                               ps.dim,
-                                               ps.k,
-                                               ps.metric);
-    raft::update_host(results.distances.data(), distances_dev.data(), queries_size, stream_);
-    raft::update_host(results.indices.data(), indices_dev.data(), queries_size, stream_);
+    const DataT* db_ptr =
+      filtered ? database.data() + test_ivf_sample_filter::offset * ps.dim : database.data();
+    const IdxT db_rows =
+      filtered ? ps.num_db_vecs - test_ivf_sample_filter::offset : ps.num_db_vecs;
+
+    const bool bf_metric = ps.metric == cuvs::distance::DistanceType::L2Expanded ||
+                           ps.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                           ps.metric == cuvs::distance::DistanceType::InnerProduct ||
+                           ps.metric == cuvs::distance::DistanceType::CosineExpanded;
+    if constexpr ((std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) &&
+                  std::is_same_v<T, float> && std::is_same_v<IdxT, int64_t>) {
+      if (bf_metric) {
+        cuvs::neighbors::brute_force::index_params bf_ip;
+        bf_ip.metric    = ps.metric;
+        auto bf_db_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+          db_ptr, static_cast<int64_t>(db_rows), static_cast<int64_t>(ps.dim));
+        auto bf_index = cuvs::neighbors::brute_force::build(handle_, bf_ip, bf_db_view);
+        cuvs::neighbors::brute_force::search_params bf_sp;
+        auto bf_q_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+          search_queries.data(),
+          static_cast<int64_t>(ps.num_queries),
+          static_cast<int64_t>(ps.dim));
+        auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+          indices_dev.data(), static_cast<int64_t>(ps.num_queries), static_cast<int64_t>(ps.k));
+        auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          distances_dev.data(), static_cast<int64_t>(ps.num_queries), static_cast<int64_t>(ps.k));
+        cuvs::neighbors::brute_force::search(
+          handle_, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+      } else {
+        cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
+                                                   distances_dev.data(),
+                                                   indices_dev.data(),
+                                                   search_queries.data(),
+                                                   db_ptr,
+                                                   ps.num_queries,
+                                                   db_rows,
+                                                   ps.dim,
+                                                   ps.k,
+                                                   ps.metric);
+      }
+    } else {
+      cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
+                                                 distances_dev.data(),
+                                                 indices_dev.data(),
+                                                 search_queries.data(),
+                                                 db_ptr,
+                                                 ps.num_queries,
+                                                 db_rows,
+                                                 ps.dim,
+                                                 ps.k,
+                                                 ps.metric);
+    }
+
+    if (filtered) {
+      raft::linalg::addScalar(indices_dev.data(),
+                              indices_dev.data(),
+                              IdxT(test_ivf_sample_filter::offset),
+                              queries_size,
+                              stream_.get());
+    }
+    raft::update_host(
+      holder->results.distances.data(), distances_dev.data(), queries_size, stream_);
+    raft::update_host(holder->results.indices.data(), indices_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
-    return results;
+
+    if (uses > 1) { naive_cache_.push_back(holder); }
+    return std::shared_ptr<const SearchResults>(holder, &holder->results);
   }
 
   cuvs::neighbors::ivf_sq::index_params make_index_params(bool add_data_on_build)
@@ -348,23 +421,30 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
   std::shared_ptr<const built_indices> get_indices()
   {
     const index_key key{ps.num_db_vecs, ps.dim, ps.nlist, ps.metric, ps.host_dataset};
-    auto it = std::find_if(index_cache_.begin(), index_cache_.end(), [&key](const auto& entry) {
-      return entry->key == key;
-    });
-    if (it != index_cache_.end()) {
-      auto entry = *it;
-      index_cache_.erase(it);
-      index_cache_.push_back(entry);
-      return entry;
+    const size_t uses = ivf_sq_index_key_uses<DataT, IdxT>(key);
+    if (uses > 1) {
+      auto it = std::find_if(index_cache_.begin(), index_cache_.end(), [&key](const auto& entry) {
+        return entry->key == key;
+      });
+      if (it != index_cache_.end()) {
+        auto entry = *it;
+        if (entry->remaining_uses > 0 && --entry->remaining_uses == 0) {
+          index_cache_.erase(it);
+        } else {
+          index_cache_.erase(it);
+          index_cache_.push_back(entry);
+        }
+        return entry;
+      }
     }
 
-    auto entry = build_indices(key);
-    if (entry->device_bytes <= kIndexCacheBytes) {
+    auto entry = build_indices(key, uses > 1 ? uses - 1 : 0);
+    if (uses > 1 && entry->device_bytes <= kIndexCacheBytes) {
       size_t cached_bytes = entry->device_bytes;
       for (const auto& e : index_cache_) {
         cached_bytes += e->device_bytes;
       }
-      while (cached_bytes > kIndexCacheBytes) {
+      while (cached_bytes > kIndexCacheBytes && !index_cache_.empty()) {
         cached_bytes -= index_cache_.front()->device_bytes;
         index_cache_.erase(index_cache_.begin());
       }
@@ -373,9 +453,16 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
     return entry;
   }
 
-  std::shared_ptr<const built_indices> build_indices(const index_key& key)
+  std::shared_ptr<built_indices> build_indices(const index_key& key, size_t remaining_uses)
   {
-    auto built = build_index(true);
+    std::vector<DataT> host_database;
+    if (ps.host_dataset) {
+      host_database.resize(static_cast<size_t>(ps.num_db_vecs) * static_cast<size_t>(ps.dim));
+      raft::copy(host_database.data(), database.data(), host_database.size(), stream_);
+      raft::resource::sync_stream(handle_);
+    }
+
+    auto built = build_index(true, host_database);
 
     cuvs::neighbors::ivf_sq::index<uint8_t> loaded(handle_);
     {
@@ -400,15 +487,21 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
                built.sq_delta().data_handle(),
                built.sq_delta().size(),
                stream_);
-    extend_index(&extended);
+    extend_index(&extended, host_database);
     raft::resource::sync_stream(handle_);
 
     auto bytes = device_bytes(built) + device_bytes(loaded) + device_bytes(extended);
-    return std::shared_ptr<const built_indices>(new built_indices{
-      key, handle_, std::move(built), std::move(loaded), std::move(extended), bytes});
+    return std::shared_ptr<built_indices>(new built_indices{key,
+                                                            handle_,
+                                                            std::move(built),
+                                                            std::move(loaded),
+                                                            std::move(extended),
+                                                            bytes,
+                                                            remaining_uses});
   }
 
-  cuvs::neighbors::ivf_sq::index<uint8_t> build_index(bool add_data_on_build)
+  cuvs::neighbors::ivf_sq::index<uint8_t> build_index(bool add_data_on_build,
+                                                      const std::vector<DataT>& host_database)
   {
     auto index_params = make_index_params(add_data_on_build);
 
@@ -417,22 +510,20 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
         (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
       return cuvs::neighbors::ivf_sq::build(handle_, index_params, database_view);
     } else {
-      auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
-      raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
-      raft::resource::sync_stream(handle_);
-      return cuvs::neighbors::ivf_sq::build(
-        handle_, index_params, raft::make_const_mdspan(host_database.view()));
+      auto host_view = raft::make_host_matrix_view<const DataT, IdxT>(
+        host_database.data(), ps.num_db_vecs, ps.dim);
+      return cuvs::neighbors::ivf_sq::build(handle_, index_params, host_view);
     }
   }
 
-  void extend_index(cuvs::neighbors::ivf_sq::index<uint8_t>* idx)
+  void extend_index(cuvs::neighbors::ivf_sq::index<uint8_t>* idx,
+                    const std::vector<DataT>& host_database)
   {
     if (!ps.host_dataset) {
       auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
         (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
       auto vector_indices = raft::make_device_vector<IdxT, IdxT>(handle_, ps.num_db_vecs);
       raft::linalg::map_offset(handle_, vector_indices.view(), raft::identity_op{});
-      raft::resource::sync_stream(handle_);
 
       auto indices_view = raft::make_device_vector_view<const IdxT, IdxT>(
         vector_indices.data_handle(), ps.num_db_vecs);
@@ -442,10 +533,6 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
         std::make_optional<raft::device_vector_view<const IdxT, IdxT>>(indices_view),
         idx);
     } else {
-      auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
-      raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
-      raft::resource::sync_stream(handle_);
-
       auto vector_indices = raft::make_host_vector<IdxT>(handle_, ps.num_db_vecs);
       std::iota(
         vector_indices.data_handle(), vector_indices.data_handle() + ps.num_db_vecs, IdxT(0));
@@ -453,7 +540,7 @@ class AnnIVFSQTest : public ::testing::TestWithParam<AnnIvfSqInputs<IdxT>> {
       auto indices_view =
         raft::make_host_vector_view<const IdxT, IdxT>(vector_indices.data_handle(), ps.num_db_vecs);
       auto host_database_view = raft::make_host_matrix_view<const DataT, IdxT>(
-        host_database.data_handle(), ps.num_db_vecs, ps.dim);
+        host_database.data(), ps.num_db_vecs, ps.dim);
       cuvs::neighbors::ivf_sq::extend(
         handle_,
         host_database_view,
@@ -688,5 +775,39 @@ const std::vector<AnnIvfSqInputs<int64_t>> inputs_half = {
   {1000, 10000, 16, 10, 40, 1024, cuvs::distance::DistanceType::CosineExpanded, true},
   {1000, 10000, 128, 10, 40, 1024, cuvs::distance::DistanceType::InnerProduct, true},
 };
+
+template <typename DataT, typename IdxT>
+auto ivf_sq_index_key_uses(const ivf_sq_index_key<IdxT>& key) -> size_t
+{
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    const auto& table = std::is_same_v<DataT, half> ? inputs_half : inputs;
+    size_t count      = 0;
+    for (const auto& p : table) {
+      if (ivf_sq_index_key<IdxT>{p.num_db_vecs, p.dim, p.nlist, p.metric, p.host_dataset} == key) {
+        ++count;
+      }
+    }
+    return count;
+  } else {
+    return 2;
+  }
+}
+
+template <typename DataT, typename IdxT>
+auto ivf_sq_naive_key_uses(const ivf_sq_naive_key<IdxT>& key) -> size_t
+{
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    const auto& table = std::is_same_v<DataT, half> ? inputs_half : inputs;
+    size_t count      = 0;
+    for (const auto& p : table) {
+      if (ivf_sq_naive_key<IdxT>{p.num_queries, p.num_db_vecs, p.dim, p.k, p.metric} == key) {
+        ++count;
+      }
+    }
+    return count;
+  } else {
+    return 2;
+  }
+}
 
 }  // namespace cuvs::neighbors::ivf_sq
