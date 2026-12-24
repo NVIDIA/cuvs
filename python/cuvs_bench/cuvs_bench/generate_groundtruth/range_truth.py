@@ -270,13 +270,21 @@ def range_scan(
 def _eta_values(eta) -> Tuple[float, ...]:
     """The distinct positive values of ``eta``, sorted.
 
-    ``eta`` is a number or a sequence of numbers; each must be finite and
-    not negative. Each value is taken as a float64, so ``np.float32(0.05)``
-    and ``0.05`` are two different values.
+    ``eta`` is a number or a flat sequence of numbers (not a bool); each
+    must be finite and not negative. Each value is taken as a float64, so
+    ``np.float32(0.05)`` and ``0.05`` are two different values.
     """
-    values = [eta] if np.ndim(eta) == 0 else list(eta)
+    bad = ValueError(
+        f"eta must be a number or a sequence of numbers, not {eta!r}"
+    )
+    try:
+        values = [eta] if np.ndim(eta) == 0 else list(eta)
+    except ValueError:  # a ragged sequence
+        raise bad from None
     out = []
     for v in values:
+        if isinstance(v, (bool, np.bool_)):
+            raise bad
         try:
             v = float(v)
         except (TypeError, ValueError):

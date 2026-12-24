@@ -346,10 +346,19 @@ def test_eta_shards_merge_to_the_same_files(tmp_path):
 
 @pytest.mark.parametrize(
     "eta",
-    [-1e-3, float("nan"), float("inf"), [0.01, -1e-3], [float("nan")], None],
+    [
+        -1e-3,
+        float("nan"),
+        float("inf"),
+        [0.01, -1e-3],
+        [float("nan")],
+        None,
+        True,
+        [0.01, [0.02, 0.03]],
+    ],
 )
 def test_eta_must_be_finite_and_not_negative(tmp_path, eta):
-    """A bad eta (or None) is refused before the output dir is created."""
+    """A bad eta (None, a bool, a ragged list) is refused before any file."""
     x, q = _data(1, n=200, nq=4)
     out = tmp_path / "out"
     with pytest.raises(ValueError):
