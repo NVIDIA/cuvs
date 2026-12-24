@@ -343,6 +343,27 @@ class TestGroundtruthNeighborFormat:
         np.testing.assert_array_equal(dataset.groundtruth_neighbors, gt)
 
 
+def test_cpu_search_euclidean_sorted_by_distance(monkeypatch):
+    """CPU ground truth must be ordered nearest-first for L2."""
+    gt_main = pytest.importorskip("cuvs_bench.generate_groundtruth.__main__")
+    monkeypatch.setattr(gt_main, "xp", np)
+
+    rng = np.random.default_rng(0)
+    dataset = rng.random((50, 4), dtype=np.float32)
+    queries = rng.random((3, 4), dtype=np.float32)
+    k = 5
+
+    # Default metric selects the squared-L2 branch.
+    distances, indices = gt_main.cpu_search(dataset, queries, k)
+
+    dist_sq = ((queries[:, None, :] - dataset[None, :, :]) ** 2).sum(-1)
+    expected = np.argsort(dist_sq, axis=1, kind="stable")[:, :k]
+    np.testing.assert_array_equal(indices, expected)
+    np.testing.assert_allclose(
+        distances, np.take_along_axis(dist_sq, expected, axis=1), rtol=1e-6
+    )
+
+
 class TestBinHeaderHelpers:
     """Tests for ``cuvs_bench._bin_format.read_bin_header`` / ``write_bin_header``."""
 
