@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -13,7 +13,25 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/matrix/gather.cuh>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+
 namespace cuvs::neighbors::experimental::scann::detail {
+
+inline int choose_gather_threads(size_t total_bytes)
+{
+  constexpr size_t kMinBytesPerThread = size_t{1} << 20;
+  int max_threads                     = std::min<int>(cuvs::core::omp::get_max_threads(), 32);
+  if (max_threads <= 1 || total_bytes < kMinBytesPerThread) { return 1; }
+  size_t desired =
+    std::min<size_t>(static_cast<size_t>(max_threads), total_bytes / kMinBytesPerThread);
+  int n_threads = 1;
+  while (static_cast<size_t>(n_threads * 2) <= desired) {
+    n_threads *= 2;
+  }
+  return n_threads;
+}
 
 template <typename T, typename IdxT>
 struct gather_functor {
@@ -42,14 +60,13 @@ struct gather_functor {
 
     raft::resource::sync_stream(res, stream);
 
-    int n_threads = std::min<int>(cuvs::core::omp::get_max_threads(), 32);
+    int n_threads = choose_gather_threads(sizeof(T) * pinned_cluster.size());
 
-#pragma omp parallel for num_threads(n_threads)
-    for (int i = 0; i < h_cluster_ids.extent(0); i++) {
-      // std::
-      memcpy(pinned_cluster.data_handle() + i * pinned_cluster.extent(1),
-             dataset.data_handle() + h_cluster_ids(i) * dataset.extent(1),
-             sizeof(T) * dataset.extent(1));
+#pragma omp parallel for if (n_threads > 1) num_threads(n_threads)
+    for (int64_t i = 0; i < h_cluster_ids.extent(0); i++) {
+      std::memcpy(pinned_cluster.data_handle() + i * pinned_cluster.extent(1),
+                  dataset.data_handle() + h_cluster_ids(i) * dataset.extent(1),
+                  sizeof(T) * dataset.extent(1));
     }
 
     raft::copy(

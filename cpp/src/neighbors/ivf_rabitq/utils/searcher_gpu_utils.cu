@@ -8,6 +8,7 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
+#include <rmm/exec_policy.hpp>
 
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -48,7 +49,7 @@ void get_max_probed_cluster_size_and_vectors_count(
 
   auto count = thrust::make_counting_iterator<int64_t>(0);
   thrust::for_each(
-    raft::resource::get_thrust_policy(handle), count, count + num_pairs, [=] __device__(int64_t i) {
+    rmm::exec_policy_nosync(stream), count, count + num_pairs, [=] __device__(int64_t i) {
       auto [cluster_idx, query_idx] = d_cluster_query_pairs[i];
       auto cluster_size             = d_cluster_meta[cluster_idx].num;
       atomicMax(d_max_probed_cluster_size_ptr, cluster_size);
@@ -63,6 +64,8 @@ void get_max_probed_cluster_size_and_vectors_count(
                                               d_probed_vectors_count_ptr + num_queries,
                                               0,
                                               thrust::maximum<size_t>());
+  } else {
+    raft::resource::sync_stream(handle);
   }
 }
 

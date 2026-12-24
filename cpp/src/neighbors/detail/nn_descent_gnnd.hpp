@@ -16,13 +16,11 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 
-#include <condition_variable>
-#include <exception>
-#include <functional>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <limits>
-#include <mutex>
-#include <thread>
-#include <utility>
+#include <vector>
 
 namespace cuvs::neighbors::nn_descent::detail {
 
@@ -76,56 +74,82 @@ template <typename Index_t>
 class BloomFilter {
  public:
   BloomFilter(size_t nrow, size_t num_sets_per_list, size_t num_hashs)
-    : nrow_(nrow),
+    : bitsets_(nrow * num_words_per_set_ * num_sets_per_list, 0),
+      nrow_(nrow),
       num_sets_per_list_(num_sets_per_list),
-      num_hashs_(num_hashs),
-      bitsets_(nrow * num_bits_per_set_ * num_sets_per_list)
+      num_hashs_(num_hashs)
   {
   }
 
   void add(size_t list_id, Index_t key)
   {
-    if (is_cleared) { is_cleared = false; }
-    uint32_t hash         = hash_0(key);
-    size_t global_set_idx = list_id * num_bits_per_set_ * num_sets_per_list_ +
-                            key % num_sets_per_list_ * num_bits_per_set_;
-    bitsets_[global_set_idx + hash % num_bits_per_set_] = 1;
+    if (is_cleared_.load(std::memory_order_relaxed)) {
+      is_cleared_.store(false, std::memory_order_relaxed);
+    }
+    uint32_t hash = hash_0(key);
+    const size_t set_word_base =
+      (list_id * num_sets_per_list_ + static_cast<size_t>(key) % num_sets_per_list_) *
+      num_words_per_set_;
+    set_bit(set_word_base, hash);
     for (size_t i = 1; i < num_hashs_; i++) {
-      hash                                                = hash + hash_1(key);
-      bitsets_[global_set_idx + hash % num_bits_per_set_] = 1;
+      hash = hash + hash_1(key);
+      set_bit(set_word_base, hash);
     }
   }
 
-  void set_nrow(size_t nrow) { nrow_ = nrow; }
+  void set_nrow(size_t nrow)
+  {
+    if (!is_cleared_.load(std::memory_order_relaxed)) {
+      dirty_nrow_ = std::max(dirty_nrow_, nrow_);
+    }
+    nrow_ = nrow;
+  }
 
   bool check(size_t list_id, Index_t key)
   {
-    bool is_present       = true;
-    uint32_t hash         = hash_0(key);
-    size_t global_set_idx = list_id * num_bits_per_set_ * num_sets_per_list_ +
-                            key % num_sets_per_list_ * num_bits_per_set_;
-    is_present &= bitsets_[global_set_idx + hash % num_bits_per_set_];
-
-    if (!is_present) return false;
+    uint32_t hash = hash_0(key);
+    const size_t set_word_base =
+      (list_id * num_sets_per_list_ + static_cast<size_t>(key) % num_sets_per_list_) *
+      num_words_per_set_;
+    if (!test_bit(set_word_base, hash)) { return false; }
     for (size_t i = 1; i < num_hashs_; i++) {
       hash = hash + hash_1(key);
-      is_present &= bitsets_[global_set_idx + hash % num_bits_per_set_];
-      if (!is_present) return false;
+      if (!test_bit(set_word_base, hash)) { return false; }
     }
     return true;
   }
 
-  void clear()
+  void clear(int n_threads = 0)
   {
-    if (is_cleared) return;
-#pragma omp parallel for
-    for (size_t i = 0; i < nrow_ * num_bits_per_set_ * num_sets_per_list_; i++) {
-      bitsets_[i] = 0;
+    if (is_cleared_.load(std::memory_order_relaxed)) return;
+    const size_t rows_to_clear = std::max(dirty_nrow_, nrow_);
+    const size_t num_words =
+      std::min(bitsets_.size(), rows_to_clear * num_words_per_set_ * num_sets_per_list_);
+    if (n_threads <= 1) {
+      std::fill_n(bitsets_.data(), num_words, uint64_t{0});
+    } else {
+#pragma omp parallel for num_threads(n_threads)
+      for (size_t i = 0; i < num_words; i++) {
+        bitsets_[i] = 0;
+      }
     }
-    is_cleared = true;
+    dirty_nrow_ = 0;
+    is_cleared_.store(true, std::memory_order_relaxed);
   }
 
  private:
+  void set_bit(size_t set_word_base, uint32_t hash)
+  {
+    const size_t bit_idx = hash % num_bits_per_set_;
+    bitsets_[set_word_base + (bit_idx >> 6)] |= (uint64_t{1} << (bit_idx & 63));
+  }
+
+  bool test_bit(size_t set_word_base, uint32_t hash) const
+  {
+    const size_t bit_idx = hash % num_bits_per_set_;
+    return (bitsets_[set_word_base + (bit_idx >> 6)] & (uint64_t{1} << (bit_idx & 63))) != 0;
+  }
+
   uint32_t hash_0(uint32_t value)
   {
     value *= 1103515245;
@@ -146,10 +170,14 @@ class BloomFilter {
     return value;
   }
 
-  static constexpr int num_bits_per_set_ = 512;
-  bool is_cleared{true};
-  std::vector<bool> bitsets_;
+  static constexpr size_t num_bits_per_set_  = 512;
+  static constexpr size_t num_words_per_set_ = num_bits_per_set_ / 64;
+  static_assert(num_bits_per_set_ % 64 == 0);
+  std::atomic<bool> is_cleared_{true};
+  // Word-addressed storage avoids std::vector<bool> word-tearing races in parallel clear().
+  std::vector<uint64_t> bitsets_;
   size_t nrow_;
+  size_t dirty_nrow_{0};
   size_t num_sets_per_list_;
   size_t num_hashs_;
 };
@@ -190,82 +218,13 @@ struct CUVS_EXPORT GnndGraph {
                     const DistData_t* new_dists,
                     const size_t width,
                     size_t& update_counter);
+  void update_and_sample_old(const InternalID_t<Index_t>* new_neighbors,
+                             const DistData_t* new_dists,
+                             const size_t width,
+                             size_t& update_counter);
   void sort_lists();
   void clear();
   ~GnndGraph();
-};
-
-/**
- * A single long-lived host thread that runs one job at a time.
- *
- * Spawning a fresh std::thread per GNND iteration forces libgomp to build a new OpenMP team
- * (one pthread_create per core) every time, because its worker pool is only reused by the thread
- * that created it. Keeping one thread alive lets that team be created once and reused.
- */
-class host_worker {
- public:
-  host_worker() : thread_(&host_worker::run, this) {}
-  host_worker(const host_worker&)            = delete;
-  host_worker& operator=(const host_worker&) = delete;
-
-  ~host_worker()
-  {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_ = true;
-    }
-    cv_.notify_all();
-    thread_.join();  // finishes any job that is still in flight
-  }
-
-  /** Start `job` on the worker thread. The previous job must have been wait()ed on. */
-  void submit(std::function<void()> job)
-  {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      job_  = std::move(job);
-      busy_ = true;
-    }
-    cv_.notify_all();
-  }
-
-  /** Block until the submitted job is done; rethrows any exception it raised. */
-  void wait()
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait(lock, [this] { return !busy_; });
-    if (error_) { std::rethrow_exception(std::exchange(error_, nullptr)); }
-  }
-
- private:
-  void run()
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    while (true) {
-      cv_.wait(lock, [this] { return busy_ || stop_; });
-      if (!busy_) { return; }  // stop_ requested and nothing pending
-      auto job = std::move(job_);
-      lock.unlock();
-      std::exception_ptr error;
-      try {
-        job();
-      } catch (...) {
-        error = std::current_exception();
-      }
-      lock.lock();
-      error_ = error;
-      busy_  = false;
-      cv_.notify_all();
-    }
-  }
-
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  std::function<void()> job_;
-  std::exception_ptr error_;
-  bool busy_{false};
-  bool stop_{false};
-  std::thread thread_;  // declared last: starts after all other members are initialized
 };
 
 template <typename Data_t = float, typename Index_t = int>
@@ -352,6 +311,8 @@ class CUVS_EXPORT GNND {
   raft::pinned_matrix<Index_t, size_t> h_graph_old_;
   raft::pinned_matrix<Index_t, size_t> h_rev_graph_old_;
   // int2.x is the number of forward edges, int2.y is the number of reverse edges
+  raft::pinned_vector<int2, size_t> h_list_sizes_new_;
+  raft::pinned_vector<int2, size_t> h_list_sizes_old_;
 
   raft::device_vector<int2, size_t> d_list_sizes_new_;
   raft::device_vector<int2, size_t> d_list_sizes_old_;

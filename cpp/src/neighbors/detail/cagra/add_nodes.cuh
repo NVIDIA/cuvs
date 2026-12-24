@@ -146,7 +146,15 @@ void add_node_core(
     }
 
     // Step 2: rank-based reordering
-#pragma omp parallel
+    const int omp_max = std::max(1, cuvs::core::omp::get_max_threads());
+    const int nt =
+      batch.size() < 64
+        ? 1
+        : std::min(omp_max,
+                   batch.size() < 512
+                     ? 4
+                     : (batch.size() < 2048 ? 8 : (batch.size() < 8192 ? 16 : omp_max)));
+#pragma omp parallel if (nt > 1) num_threads(nt)
     {
       std::vector<std::pair<IdxT, std::size_t>> detourable_node_count_list(base_degree);
       for (std::size_t vec_i = cuvs::core::omp::get_thread_num(); vec_i < batch.size();

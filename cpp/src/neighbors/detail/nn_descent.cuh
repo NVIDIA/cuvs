@@ -42,6 +42,7 @@
 
 #include <mma.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
@@ -49,6 +50,7 @@
 #include <queue>
 #include <random>
 #include <type_traits>
+#include <utility>
 
 namespace cuvs::neighbors::nn_descent::detail {
 
@@ -553,8 +555,10 @@ __device__ __forceinline__ void calculate_metric(float* s_distances,
         int n1         = row_neighbors[row_id];
         int n2         = col_neighbors[col_id];
         // TODO: https://github.com/NVIDIA/cuvs/issues/1127
-        const uint8_t* data_n1 = reinterpret_cast<const uint8_t*>(data) + n1 * data_dim;
-        const uint8_t* data_n2 = reinterpret_cast<const uint8_t*>(data) + n2 * data_dim;
+        const uint8_t* data_n1 =
+          reinterpret_cast<const uint8_t*>(data) + static_cast<size_t>(n1) * data_dim;
+        const uint8_t* data_n2 =
+          reinterpret_cast<const uint8_t*>(data) + static_cast<size_t>(n2) * data_dim;
         for (int d = 0; d < data_dim; d++) {
           s_distances[i] += __popc(static_cast<uint32_t>(data_n1[d] ^ data_n2[d]) & 0xff);
         }
@@ -586,6 +590,116 @@ __device__ __forceinline__ void calculate_metric(float* s_distances,
       s_distances[i] = dist_epilogue(s_distances[i], row_neighbors[row_id], col_neighbors[col_id]);
     } else {
       s_distances[i] = std::numeric_limits<float>::max();
+    }
+  }
+}
+
+template <typename Index_t, typename DistEpilogue_t>
+__device__ __forceinline__ void compute_bitwise_distances_tiled(float* s_distances,
+                                                                uint32_t* s_row_buf,
+                                                                uint32_t* s_col_buf,
+                                                                const Index_t* row_neighbors,
+                                                                int list_row_size,
+                                                                const Index_t* col_neighbors,
+                                                                int list_col_size,
+                                                                const uint8_t* data,
+                                                                int data_dim,
+                                                                cuvs::distance::DistanceType metric,
+                                                                DistEpilogue_t dist_epilogue,
+                                                                bool symmetric,
+                                                                bool reload_row_if_single_tile)
+{
+  constexpr int TILE_WORDS       = 32;
+  constexpr int TILE_BYTES       = TILE_WORDS * static_cast<int>(sizeof(uint32_t));
+  constexpr int TILE_STRIDE_W    = TILE_WORDS + 1;
+  constexpr int NUM_WARPS        = BLOCK_SIZE / 32;
+  constexpr int PAIRS_PER_THREAD = (MAX_NUM_BI_SAMPLES * MAX_NUM_BI_SAMPLES) / BLOCK_SIZE;
+
+  const int warp_id     = threadIdx.x / 32;
+  const int lane_id     = threadIdx.x % 32;
+  const int n_steps     = raft::ceildiv(data_dim, TILE_BYTES);
+  const bool is_jaccard = (metric == cuvs::distance::DistanceType::BitwiseJaccard);
+
+  uint32_t diff_acc[PAIRS_PER_THREAD];
+  uint32_t union_acc[PAIRS_PER_THREAD];
+#pragma unroll
+  for (int k = 0; k < PAIRS_PER_THREAD; ++k) {
+    diff_acc[k]  = 0;
+    union_acc[k] = 0;
+  }
+
+  auto load_tile =
+    [&](uint32_t* s_buf, const Index_t* neighbors, int list_size, int byte_offset, int tile_bytes) {
+      const int tile_words = raft::ceildiv(tile_bytes, 4);
+#pragma unroll
+      for (int i = 0; i < MAX_NUM_BI_SAMPLES / NUM_WARPS; ++i) {
+        int idx = i * NUM_WARPS + warp_id;
+        if (idx < list_size && lane_id < tile_words) {
+          const uint8_t* row_ptr =
+            data + static_cast<size_t>(neighbors[idx]) * data_dim + byte_offset;
+          const int b0  = lane_id * 4;
+          uint32_t word = 0;
+          if (b0 + 4 <= tile_bytes && (reinterpret_cast<uintptr_t>(row_ptr + b0) & 3u) == 0u) {
+            word = *reinterpret_cast<const uint32_t*>(row_ptr + b0);
+          } else {
+            for (int b = 0; b < 4 && b0 + b < tile_bytes; ++b) {
+              word |= static_cast<uint32_t>(row_ptr[b0 + b]) << (b * 8);
+            }
+          }
+          s_buf[idx * TILE_STRIDE_W + lane_id] = word;
+        }
+      }
+    };
+
+  for (int step = 0; step < n_steps; ++step) {
+    const int byte_offset = step * TILE_BYTES;
+    const int tile_bytes  = min(TILE_BYTES, data_dim - byte_offset);
+    const int tile_words  = raft::ceildiv(tile_bytes, 4);
+
+    if (n_steps > 1 || reload_row_if_single_tile) {
+      load_tile(s_row_buf, row_neighbors, list_row_size, byte_offset, tile_bytes);
+    }
+    if (!symmetric) { load_tile(s_col_buf, col_neighbors, list_col_size, byte_offset, tile_bytes); }
+    __syncthreads();
+
+    const uint32_t* col_src = symmetric ? s_row_buf : s_col_buf;
+#pragma unroll
+    for (int k = 0; k < PAIRS_PER_THREAD; ++k) {
+      const int pair_idx = threadIdx.x + k * BLOCK_SIZE;
+      const int row_id   = pair_idx / MAX_NUM_BI_SAMPLES;
+      const int col_id   = pair_idx % MAX_NUM_BI_SAMPLES;
+      if (row_id < list_row_size && col_id < list_col_size) {
+        const uint32_t* r_ptr = s_row_buf + row_id * TILE_STRIDE_W;
+        const uint32_t* c_ptr = col_src + col_id * TILE_STRIDE_W;
+        for (int w = 0; w < tile_words; ++w) {
+          const uint32_t a = r_ptr[w];
+          const uint32_t b = c_ptr[w];
+          diff_acc[k] += __popc(a ^ b);
+          if (is_jaccard) { union_acc[k] += __popc(a | b); }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  for (int i = threadIdx.x; i < MAX_NUM_BI_SAMPLES * SKEWED_MAX_NUM_BI_SAMPLES; i += BLOCK_SIZE) {
+    s_distances[i] = std::numeric_limits<float>::max();
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int k = 0; k < PAIRS_PER_THREAD; ++k) {
+    const int pair_idx = threadIdx.x + k * BLOCK_SIZE;
+    const int row_id   = pair_idx / MAX_NUM_BI_SAMPLES;
+    const int col_id   = pair_idx % MAX_NUM_BI_SAMPLES;
+    if (row_id < list_row_size && col_id < list_col_size) {
+      float dist =
+        is_jaccard
+          ? (union_acc[k] > 0u ? static_cast<float>(diff_acc[k]) / static_cast<float>(union_acc[k])
+                               : 0.0f)
+          : static_cast<float>(diff_acc[k]);
+      s_distances[row_id * SKEWED_MAX_NUM_BI_SAMPLES + col_id] =
+        dist_epilogue(dist, row_neighbors[row_id], col_neighbors[col_id]);
     }
   }
 }
@@ -915,10 +1029,12 @@ __launch_bounds__(BLOCK_SIZE)
   constexpr int APAD           = 8;
   constexpr int BPAD           = 8;
   constexpr int TILE_COL_WIDTH = 128;
-  __shared__ __half s_nv[MAX_NUM_BI_SAMPLES][TILE_COL_WIDTH + APAD];  // New vectors
-  __shared__ __half s_ov[MAX_NUM_BI_SAMPLES][TILE_COL_WIDTH + BPAD];  // Old vectors
+  __shared__ alignas(4) __half s_nv[MAX_NUM_BI_SAMPLES][TILE_COL_WIDTH + APAD];  // New vectors
+  __shared__ alignas(4) __half s_ov[MAX_NUM_BI_SAMPLES][TILE_COL_WIDTH + BPAD];  // Old vectors
   static_assert(sizeof(float) * MAX_NUM_BI_SAMPLES * SKEWED_MAX_NUM_BI_SAMPLES <=
                 sizeof(__half) * MAX_NUM_BI_SAMPLES * (TILE_COL_WIDTH + BPAD));
+  static_assert(sizeof(uint32_t) * MAX_NUM_BI_SAMPLES * 33 <=
+                sizeof(__half) * MAX_NUM_BI_SAMPLES * (TILE_COL_WIDTH + APAD));
   // s_distances: MAX_NUM_BI_SAMPLES x SKEWED_MAX_NUM_BI_SAMPLES, reuse the space of s_ov
   float* s_distances    = (float*)&s_ov[0][0];
   int* s_unique_counter = (int*)&s_ov[0][0];
@@ -985,8 +1101,9 @@ __launch_bounds__(BLOCK_SIZE)
   // starts past either extent only produces cells calculate_metric discards -- skip its MMA and
   // its store. Staging is cooperative, so this must not skip the barriers.
   const bool warp_active = warp_id_y * WMMA_M < list_new_size && warp_id_x * WMMA_N < list_new_size;
-  if (metric != cuvs::distance::DistanceType::BitwiseHamming &&
-      metric != cuvs::distance::DistanceType::BitwiseJaccard) {
+  const bool is_bitwise  = metric == cuvs::distance::DistanceType::BitwiseHamming ||
+                          metric == cuvs::distance::DistanceType::BitwiseJaccard;
+  if (!is_bitwise) {
     wmma::fill_fragment(c_frag, 0.0);
 
     for (int step = 0; step < raft::ceildiv(data_dim, TILE_COL_WIDTH); step++) {
@@ -1026,19 +1143,33 @@ __launch_bounds__(BLOCK_SIZE)
         SKEWED_MAX_NUM_BI_SAMPLES,
         wmma::mem_row_major);
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  calculate_metric(s_distances,
-                   new_neighbors,
-                   list_new_size,
-                   new_neighbors,
-                   list_new_size,
-                   data,
-                   data_dim,
-                   l2_norms,
-                   metric,
-                   dist_epilogue);
+    calculate_metric(s_distances,
+                     new_neighbors,
+                     list_new_size,
+                     new_neighbors,
+                     list_new_size,
+                     data,
+                     data_dim,
+                     l2_norms,
+                     metric,
+                     dist_epilogue);
+  } else if constexpr (sizeof(Data_t) == 1) {
+    compute_bitwise_distances_tiled(s_distances,
+                                    reinterpret_cast<uint32_t*>(&s_nv[0][0]),
+                                    reinterpret_cast<uint32_t*>(&s_ov[0][0]),
+                                    new_neighbors,
+                                    list_new_size,
+                                    new_neighbors,
+                                    list_new_size,
+                                    reinterpret_cast<const uint8_t*>(data),
+                                    data_dim,
+                                    metric,
+                                    dist_epilogue,
+                                    true,
+                                    true);
+  }
   __syncthreads();
 
   for (int step = 0; step < raft::ceildiv(list_new_size, num_warps); step++) {
@@ -1058,8 +1189,7 @@ __launch_bounds__(BLOCK_SIZE)
   // starts past either extent only produces cells calculate_metric discards
   const bool warp_active_2 =
     warp_id_y * WMMA_M < list_new_size && warp_id_x * WMMA_N < list_old_size;
-  if (metric != cuvs::distance::DistanceType::BitwiseHamming &&
-      metric != cuvs::distance::DistanceType::BitwiseJaccard) {
+  if (!is_bitwise) {
     wmma::fill_fragment(c_frag, 0.0);
     for (int step = 0; step < raft::ceildiv(data_dim, TILE_COL_WIDTH); step++) {
       int num_load_elems = (step == raft::ceildiv(data_dim, TILE_COL_WIDTH) - 1)
@@ -1113,18 +1243,32 @@ __launch_bounds__(BLOCK_SIZE)
         wmma::mem_row_major);
     }
     __syncthreads();
-  }
 
-  calculate_metric(s_distances,
-                   new_neighbors,
-                   list_new_size,
-                   old_neighbors,
-                   list_old_size,
-                   data,
-                   data_dim,
-                   l2_norms,
-                   metric,
-                   dist_epilogue);
+    calculate_metric(s_distances,
+                     new_neighbors,
+                     list_new_size,
+                     old_neighbors,
+                     list_old_size,
+                     data,
+                     data_dim,
+                     l2_norms,
+                     metric,
+                     dist_epilogue);
+  } else if constexpr (sizeof(Data_t) == 1) {
+    compute_bitwise_distances_tiled(s_distances,
+                                    reinterpret_cast<uint32_t*>(&s_nv[0][0]),
+                                    reinterpret_cast<uint32_t*>(&s_ov[0][0]),
+                                    new_neighbors,
+                                    list_new_size,
+                                    old_neighbors,
+                                    list_old_size,
+                                    reinterpret_cast<const uint8_t*>(data),
+                                    data_dim,
+                                    metric,
+                                    dist_epilogue,
+                                    false,
+                                    false);
+  }
 
   __syncthreads();
 
@@ -1947,6 +2091,27 @@ int insert_to_ordered_list(InternalID_t<Index_t>* list,
   return idx_insert;
 };
 
+inline int omp_threads_for_rows(size_t nrow)
+{
+#if defined(_OPENMP)
+  const int max_threads = std::max(1, omp_get_max_threads());
+#else
+  const int max_threads = 1;
+#endif
+  if (nrow < 1024 || max_threads <= 1) { return 1; }
+  // Bucket to coarse powers of 2 (~256-512 rows/thread) so libgomp reuses its cached worker team
+  // across similar-sized calls while avoiding 36+ thread barrier thrashing on small graphs.
+  int target = 4;
+  if (nrow >= 16384) {
+    target = max_threads;
+  } else if (nrow >= 8192) {
+    target = 16;
+  } else if (nrow >= 2048) {
+    target = 8;
+  }
+  return std::min(max_threads, target);
+}
+
 // Copies `h_graph` (stride `in_degree`) into `out` (stride `out_degree`), dropping self-edges and
 // repeated ids, then pads each short list with distinct random ids.
 //
@@ -1966,7 +2131,8 @@ void shrink_graph_removing_duplicates(Index_t* out,
   // immediately after that row is done, so beyond the one-time zero-initialization when each
   // thread starts, no reset across the full array is ever needed.
   const size_t num_dedup_words = (nrow + 63) / 64;
-#pragma omp parallel
+  const int nt                 = omp_threads_for_rows(nrow);
+#pragma omp parallel if (nt > 1) num_threads(nt)
   {
     std::vector<uint64_t> seen_bits(num_dedup_words, 0);
 
@@ -2055,12 +2221,14 @@ GnndGraph<Index_t>::GnndGraph(raft::resources const& res,
 template <typename Index_t>
 void GnndGraph<Index_t>::sample_graph_new(InternalID_t<Index_t>* new_neighbors, const size_t width)
 {
-  std::fill_n(h_graph_new.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-#pragma omp parallel for
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_new_ptr      = h_graph_new.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < nrow; i++) {
-    auto list_new                       = h_graph_new.data_handle() + i * num_samples;
-    h_list_sizes_new.data_handle()[i].x = 0;
-    h_list_sizes_new.data_handle()[i].y = 0;
+    auto* list_new = graph_new_ptr + i * num_samples;
+    int count_new  = 0;
 
     for (size_t j = 0; j < width; j++) {
       auto new_neighb_id = new_neighbors[i * width + j].id();
@@ -2068,9 +2236,14 @@ void GnndGraph<Index_t>::sample_graph_new(InternalID_t<Index_t>* new_neighbors, 
       if (bloom_filter.check(i, new_neighb_id)) { continue; }
       bloom_filter.add(i, new_neighb_id);
       new_neighbors[i * width + j].mark_old();
-      list_new[h_list_sizes_new.data_handle()[i].x++] = new_neighb_id;
-      if (h_list_sizes_new.data_handle()[i].x == num_samples) break;
+      list_new[count_new++] = new_neighb_id;
+      if (count_new == num_samples) break;
     }
+    for (int k = count_new; k < num_samples; k++) {
+      list_new[k] = max_idx;
+    }
+    list_sizes_new_ptr[i].x = count_new;
+    list_sizes_new_ptr[i].y = 0;
   }
 }
 
@@ -2083,17 +2256,25 @@ void GnndGraph<Index_t>::init_random_graph()
 {
   const auto extended_nrows =
     raft::round_up_safe(static_cast<uint32_t>(nrow), static_cast<uint32_t>(num_segments));
+  std::vector<uint64_t> actual_seg_sizes(num_segments);
+  std::vector<uint64_t> strides(num_segments);
   for (uint32_t seg_id = 0; seg_id < static_cast<uint32_t>(num_segments); seg_id++) {
-    const auto actual_segment_size =
+    actual_seg_sizes[seg_id] =
       std::min(static_cast<uint64_t>(segment_size), node_degree - seg_id * segment_size);
-
     uint64_t stride = nrow / segment_size;
-    while (std::gcd(extended_nrows, stride) != 1 || std::gcd(actual_segment_size, stride) != 1) {
+    while (std::gcd(extended_nrows, stride) != 1 ||
+           std::gcd(actual_seg_sizes[seg_id], stride) != 1) {
       stride++;
     }
+    strides[seg_id] = stride;
+  }
 
-#pragma omp parallel for
-    for (uint64_t i = 0; i < nrow; i++) {
+  const int nt = omp_threads_for_rows(nrow);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
+  for (uint64_t i = 0; i < nrow; i++) {
+    for (uint32_t seg_id = 0; seg_id < static_cast<uint32_t>(num_segments); seg_id++) {
+      const auto actual_segment_size = actual_seg_sizes[seg_id];
+      const auto stride              = strides[seg_id];
       // Generate a starting index. The node ((i + 1) % nrow) will be included in the neighbor list
       // of node i. This rule guarantees the connectivity of the graph.
       uint64_t id;
@@ -2123,45 +2304,49 @@ void GnndGraph<Index_t>::init_random_graph()
 template <typename Index_t>
 void GnndGraph<Index_t>::sample_graph(bool sample_new)
 {
-  std::fill_n(h_graph_old.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-  if (sample_new) {
-    std::fill_n(h_graph_new.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-  }
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_old_ptr      = h_graph_old.data_handle();
+  auto* graph_new_ptr      = h_graph_new.data_handle();
+  auto* list_sizes_old_ptr = h_list_sizes_old.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
 
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < nrow; i++) {
-    h_list_sizes_old.data_handle()[i].x = 0;
-    h_list_sizes_old.data_handle()[i].y = 0;
-    h_list_sizes_new.data_handle()[i].x = 0;
-    h_list_sizes_new.data_handle()[i].y = 0;
+    int count_old = 0;
+    int count_new = 0;
 
-    auto list     = h_graph + i * node_degree;
-    auto list_old = h_graph_old.data_handle() + i * num_samples;
-    auto list_new = h_graph_new.data_handle() + i * num_samples;
+    auto* list     = h_graph + i * node_degree;
+    auto* list_old = graph_old_ptr + i * num_samples;
+    auto* list_new = graph_new_ptr + i * num_samples;
     for (int j = 0; j < segment_size; j++) {
       for (int k = 0; k < num_segments; k++) {
         auto neighbor = list[k * segment_size + j];
         if ((size_t)neighbor.id() >= nrow) continue;
         if (!neighbor.is_new()) {
-          if (h_list_sizes_old.data_handle()[i].x < num_samples) {
-            list_old[h_list_sizes_old.data_handle()[i].x++] = neighbor.id();
-          }
+          if (count_old < num_samples) { list_old[count_old++] = neighbor.id(); }
         } else if (sample_new) {
-          if (h_list_sizes_new.data_handle()[i].x < num_samples) {
+          if (count_new < num_samples) {
             list[k * segment_size + j].mark_old();
-            list_new[h_list_sizes_new.data_handle()[i].x++] = neighbor.id();
+            list_new[count_new++] = neighbor.id();
           }
         }
-        if (h_list_sizes_old.data_handle()[i].x == num_samples &&
-            h_list_sizes_new.data_handle()[i].x == num_samples) {
-          break;
-        }
+        if (count_old == num_samples && (!sample_new || count_new == num_samples)) { break; }
       }
-      if (h_list_sizes_old.data_handle()[i].x == num_samples &&
-          h_list_sizes_new.data_handle()[i].x == num_samples) {
-        break;
+      if (count_old == num_samples && (!sample_new || count_new == num_samples)) { break; }
+    }
+    for (int k = count_old; k < num_samples; k++) {
+      list_old[k] = max_idx;
+    }
+    list_sizes_old_ptr[i].x = count_old;
+    list_sizes_old_ptr[i].y = 0;
+    if (sample_new) {
+      for (int k = count_new; k < num_samples; k++) {
+        list_new[k] = max_idx;
       }
     }
+    list_sizes_new_ptr[i].x = count_new;
+    list_sizes_new_ptr[i].y = 0;
   }
 }
 
@@ -2172,7 +2357,8 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
                                       size_t& update_counter)
 {
   size_t n_updates = 0;
-#pragma omp parallel for reduction(+ : n_updates)
+  const int nt     = omp_threads_for_rows(nrow);
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : n_updates)
   for (size_t i = 0; i < nrow; i++) {
     for (size_t j = 0; j < width; j++) {
       auto new_neighb_id = new_neighbors[i * width + j];
@@ -2191,19 +2377,76 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
 }
 
 template <typename Index_t>
+void GnndGraph<Index_t>::update_and_sample_old(const InternalID_t<Index_t>* new_neighbors,
+                                               const DistData_t* new_dists,
+                                               const size_t width,
+                                               size_t& update_counter)
+{
+  size_t n_updates         = 0;
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_old_ptr      = h_graph_old.data_handle();
+  auto* list_sizes_old_ptr = h_list_sizes_old.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : n_updates)
+  for (size_t i = 0; i < nrow; i++) {
+    auto* row_graph = h_graph + i * node_degree;
+    auto* row_dists = h_dists.data_handle() + i * node_degree;
+    for (size_t j = 0; j < width; j++) {
+      auto new_neighb_id = new_neighbors[i * width + j];
+      auto new_dist      = new_dists[i * width + j];
+      if (new_dist == std::numeric_limits<DistData_t>::max()) break;
+      if ((size_t)new_neighb_id.id() == i) continue;
+      int seg_idx    = new_neighb_id.id() % num_segments;
+      auto list      = row_graph + seg_idx * segment_size;
+      auto dist_list = row_dists + seg_idx * segment_size;
+      int insert_pos =
+        insert_to_ordered_list(list, dist_list, segment_size, new_neighb_id, new_dist);
+      if (insert_pos != segment_size) { n_updates++; }
+    }
+
+    int count_old  = 0;
+    auto* list_old = graph_old_ptr + i * num_samples;
+    for (int j = 0; j < segment_size; j++) {
+      for (int k = 0; k < num_segments; k++) {
+        auto neighbor = row_graph[k * segment_size + j];
+        if ((size_t)neighbor.id() >= nrow) continue;
+        if (!neighbor.is_new()) {
+          list_old[count_old++] = neighbor.id();
+          if (count_old == num_samples) { break; }
+        }
+      }
+      if (count_old == num_samples) { break; }
+    }
+    for (int k = count_old; k < num_samples; k++) {
+      list_old[k] = max_idx;
+    }
+    list_sizes_old_ptr[i].x = count_old;
+    list_sizes_old_ptr[i].y = 0;
+    list_sizes_new_ptr[i].x = 0;
+    list_sizes_new_ptr[i].y = 0;
+  }
+  update_counter = n_updates;
+}
+
+template <typename Index_t>
 void GnndGraph<Index_t>::sort_lists()
 {
-#pragma omp parallel for
-  for (size_t i = 0; i < nrow; i++) {
-    std::vector<std::pair<DistData_t, Index_t>> new_list;
-    for (size_t j = 0; j < node_degree; j++) {
-      new_list.emplace_back(h_dists.data_handle()[i * node_degree + j],
-                            h_graph[i * node_degree + j].id());
-    }
-    std::sort(new_list.begin(), new_list.end());
-    for (size_t j = 0; j < node_degree; j++) {
-      h_graph[i * node_degree + j].id_with_flag() = new_list[j].second;
-      h_dists.data_handle()[i * node_degree + j]  = new_list[j].first;
+  const int nt = omp_threads_for_rows(nrow);
+#pragma omp parallel if (nt > 1) num_threads(nt)
+  {
+    std::vector<std::pair<DistData_t, Index_t>> new_list(node_degree);
+#pragma omp for
+    for (size_t i = 0; i < nrow; i++) {
+      for (size_t j = 0; j < node_degree; j++) {
+        new_list[j] = {h_dists.data_handle()[i * node_degree + j],
+                       h_graph[i * node_degree + j].id()};
+      }
+      std::sort(new_list.begin(), new_list.end());
+      for (size_t j = 0; j < node_degree; j++) {
+        h_graph[i * node_degree + j].id_with_flag() = new_list[j].second;
+        h_dists.data_handle()[i * node_degree + j]  = new_list[j].first;
+      }
     }
   }
 }
@@ -2211,7 +2454,7 @@ void GnndGraph<Index_t>::sort_lists()
 template <typename Index_t>
 void GnndGraph<Index_t>::clear()
 {
-  bloom_filter.clear();
+  bloom_filter.clear(omp_threads_for_rows(nrow));
 }
 
 template <typename Index_t>
@@ -2247,6 +2490,8 @@ GNND<Data_t, Index_t>::GNND(raft::resources const& res, const BuildConfig& build
       raft::make_pinned_matrix<Index_t, size_t, raft::row_major>(res, nrow_, NUM_SAMPLES)),
     h_rev_graph_old_{
       raft::make_pinned_matrix<Index_t, size_t, raft::row_major>(res, nrow_, NUM_SAMPLES)},
+    h_list_sizes_new_{raft::make_pinned_vector<int2, size_t>(res, nrow_)},
+    h_list_sizes_old_{raft::make_pinned_vector<int2, size_t>(res, nrow_)},
     d_list_sizes_new_{raft::make_device_vector<int2, size_t>(res, nrow_)},
     d_list_sizes_old_{raft::make_device_vector<int2, size_t>(res, nrow_)}
 {
@@ -2603,38 +2848,46 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
                               stream>>>(
       static_cast<const input_t*>(d_data_ptr_), build_config_.dataset_dim, l2_norms_.data_handle());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    raft::resource::sync_stream(res);
   }
 
   graph_.clear();
   graph_.init_random_graph();
   graph_.sample_graph(true);
 
+  // Tensor operations from `mma.h` require __CUDA_ARCH__ >= 700; check once before the loop.
+  auto kernel       = compute_l2_norms_kernel<input_t>;
+  void* kernel_ptr  = reinterpret_cast<void*>(kernel);
+  auto runtime_arch = raft::util::arch::kernel_virtual_arch(kernel_ptr);
+  auto wmma_range =
+    raft::util::arch::SM_range(raft::util::arch::SM_70(), raft::util::arch::SM_future());
+  if (!wmma_range.contains(runtime_arch)) {
+    THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700");
+  }
+
   bool converged         = false;
   auto update_and_sample = [&](bool update_graph) {
     if (update_graph) {
       update_counter_ = 0;
-      graph_.update_graph(graph_host_buffer_.data_handle(),
-                          dists_host_buffer_.data_handle(),
-                          DEGREE_ON_DEVICE,
-                          update_counter_);
+      graph_.update_and_sample_old(graph_host_buffer_.data_handle(),
+                                   dists_host_buffer_.data_handle(),
+                                   DEGREE_ON_DEVICE,
+                                   update_counter_);
       converged =
         update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
+    } else {
+      graph_.sample_graph(false);
     }
-    graph_.sample_graph(false);
   };
-
-  // One persistent thread for all iterations so the OpenMP team is created only once.
-  host_worker worker;
 
   for (size_t it = 0; it < build_config_.max_iterations; it++) {
     num_iterations_ = it + 1;
-    raft::copy(res, d_list_sizes_new_.view(), graph_.h_list_sizes_new.view());
-    raft::copy(res, h_graph_old_.view(), graph_.h_graph_old.view());
-    raft::copy(res, d_list_sizes_old_.view(), graph_.h_list_sizes_old.view());
-    raft::resource::sync_stream(res);
-
-    worker.submit([&update_and_sample, it] { update_and_sample(it); });
+    // Double-buffer pinned host inputs by O(1) swap so async H2D copies and GPU kernels read
+    // disjoint storage while update_and_sample() writes into graph_'s buffers on CPU.
+    std::swap(h_graph_old_, graph_.h_graph_old);
+    std::swap(h_list_sizes_new_, graph_.h_list_sizes_new);
+    std::swap(h_list_sizes_old_, graph_.h_list_sizes_old);
+    raft::copy(res, d_list_sizes_new_.view(), h_list_sizes_new_.view());
+    raft::copy(res, d_list_sizes_old_.view(), h_list_sizes_old_.view());
 
     RAFT_LOG_DEBUG("# GNND iteration: %lu / %lu", it + 1, build_config_.max_iterations);
 
@@ -2653,23 +2906,11 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
                       d_list_sizes_old_.data_handle(),
                       stream);
 
-    // Tensor operations from `mma.h` are guarded with archicteture
-    // __CUDA_ARCH__ >= 700. Since RAFT supports compilation for ARCH 600,
-    // we need to ensure that `local_join_kernel` (which uses tensor) operations
-    // is not only not compiled, but also a runtime error is presented to the user
-    auto kernel       = compute_l2_norms_kernel<input_t>;
-    void* kernel_ptr  = reinterpret_cast<void*>(kernel);
-    auto runtime_arch = raft::util::arch::kernel_virtual_arch(kernel_ptr);
-    auto wmma_range =
-      raft::util::arch::SM_range(raft::util::arch::SM_70(), raft::util::arch::SM_future());
+    local_join(stream, dist_epilogue);
 
-    if (wmma_range.contains(runtime_arch)) {
-      local_join(stream, dist_epilogue);
-    } else {
-      THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700");
-    }
-
-    worker.wait();
+    // Overlaps with the asynchronous device work enqueued above (disjoint buffers)
+    // while reusing the calling thread's single OpenMP team.
+    update_and_sample(it > 0);
 
     if (converged) { break; }
     raft::copy(res, graph_host_buffer_.view(), graph_buffer_.view());
@@ -2693,8 +2934,9 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
     auto graph_h_dists = raft::make_host_matrix<DistData_t, int64_t, raft::row_major>(
       nrow_, build_config_.output_graph_degree);
 
-// slice on host
-#pragma omp parallel for
+    // slice on host
+    const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < (size_t)nrow_; i++) {
       for (size_t j = 0; j < build_config_.output_graph_degree; j++) {
         graph_h_dists(i, j) = graph_.h_dists(i, j);
@@ -2730,7 +2972,8 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
     graph_shrink_buffer, graph_.h_graph, nrow_, graph_.node_degree, build_config_.node_degree);
   graph_.h_graph = nullptr;
 
-#pragma omp parallel for
+  const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < (size_t)nrow_; i++) {
     for (size_t j = 0; j < build_config_.node_degree; j++) {
       output_graph[i * build_config_.node_degree + j] =
@@ -2766,27 +3009,27 @@ void GNND<Data_t, Index_t>::build(
   auto update_and_sample = [&](bool update_graph) {
     if (update_graph) {
       update_counter_ = 0;
-      graph_.update_graph(graph_host_buffer_.data_handle(),
-                          dists_host_buffer_.data_handle(),
-                          DEGREE_ON_DEVICE,
-                          update_counter_);
+      graph_.update_and_sample_old(graph_host_buffer_.data_handle(),
+                                   dists_host_buffer_.data_handle(),
+                                   DEGREE_ON_DEVICE,
+                                   update_counter_);
       converged =
         update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
+    } else {
+      graph_.sample_graph(false);
     }
-    graph_.sample_graph(false);
   };
-
-  // One persistent thread for all iterations so the OpenMP team is created only once.
-  host_worker worker;
 
   for (size_t it = 0; it < build_config_.max_iterations; ++it) {
     num_iterations_ = it + 1;
-    raft::copy(res, d_list_sizes_new_.view(), graph_.h_list_sizes_new.view());
-    raft::copy(res, h_graph_old_.view(), graph_.h_graph_old.view());
-    raft::copy(res, d_list_sizes_old_.view(), graph_.h_list_sizes_old.view());
-    raft::resource::sync_stream(res);
+    // Double-buffer pinned host inputs by O(1) swap so async H2D copies and GPU kernels read
+    // disjoint storage while update_and_sample() writes into graph_'s buffers on CPU.
+    std::swap(h_graph_old_, graph_.h_graph_old);
+    std::swap(h_list_sizes_new_, graph_.h_list_sizes_new);
+    std::swap(h_list_sizes_old_, graph_.h_list_sizes_old);
+    raft::copy(res, d_list_sizes_new_.view(), h_list_sizes_new_.view());
+    raft::copy(res, d_list_sizes_old_.view(), h_list_sizes_old_.view());
 
-    worker.submit([&update_and_sample, it] { update_and_sample(it); });
     RAFT_LOG_DEBUG("# GNND iteration: %lu / %lu", it + 1, build_config_.max_iterations);
 
     static_assert(DEGREE_ON_DEVICE * sizeof(*(dists_buffer_.data_handle())) >=
@@ -2803,7 +3046,9 @@ void GNND<Data_t, Index_t>::build(
                       stream);
 
     local_join(stream, document, query, dist_epilogue);
-    worker.wait();
+    // Overlaps with the asynchronous device work enqueued above (disjoint buffers)
+    // while reusing the calling thread's single OpenMP team.
+    update_and_sample(it > 0);
     if (converged) { break; }
     raft::copy(res, graph_host_buffer_.view(), graph_buffer_.view());
     raft::copy(res, dists_host_buffer_.view(), dists_buffer_.view());
@@ -2822,7 +3067,8 @@ void GNND<Data_t, Index_t>::build(
   if (return_distances) {
     auto graph_h_dists = raft::make_host_matrix<DistData_t, int64_t, raft::row_major>(
       nrow_, build_config_.output_graph_degree);
-#pragma omp parallel for
+    const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < nrow_; ++i) {
       for (size_t j = 0; j < build_config_.output_graph_degree; ++j) {
         graph_h_dists(i, j) = graph_.h_dists(i, j);
@@ -2856,7 +3102,8 @@ void GNND<Data_t, Index_t>::build(
     graph_shrink_buffer, graph_.h_graph, nrow_, graph_.node_degree, build_config_.node_degree);
   graph_.h_graph = nullptr;
 
-#pragma omp parallel for
+  const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < nrow_; ++i) {
     for (size_t j = 0; j < build_config_.node_degree; ++j) {
       output_graph[i * build_config_.node_degree + j] =
@@ -2950,7 +3197,8 @@ void build_bbq(raft::resources const& res,
       "distance view to be allocated.");
   }
 
-#pragma omp parallel for
+  const int nt = omp_threads_for_rows(static_cast<size_t>(document.n_rows()));
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < static_cast<size_t>(document.n_rows()); ++i) {
     for (size_t j = 0; j < graph_degree; ++j) {
       idx.graph()(i, j) = int_graph(i, j);
@@ -3005,8 +3253,9 @@ void build(raft::resources const& res,
 
   // When the graph will be a complete graph, output it without NND process for better performance.
   if (static_cast<size_t>(dataset.extent(0) - 1) == graph_degree && (!params.return_distances)) {
-    auto graph = idx.graph().data_handle();
-#pragma omp parallel for
+    auto graph   = idx.graph().data_handle();
+    const int nt = omp_threads_for_rows(static_cast<size_t>(dataset.extent(0)));
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < static_cast<size_t>(dataset.extent(0)); i++) {
       for (size_t j = 0; j < graph_degree; j++) {
         graph[i * graph_degree + j] = (i + j + 1) % dataset.extent(0);
@@ -3031,7 +3280,8 @@ void build(raft::resources const& res,
                  "distance view to be allocated.");
   }
 
-#pragma omp parallel for
+  const int nt = omp_threads_for_rows(static_cast<size_t>(dataset.extent(0)));
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < static_cast<size_t>(dataset.extent(0)); i++) {
     for (size_t j = 0; j < graph_degree; j++) {
       auto graph                  = idx.graph().data_handle();

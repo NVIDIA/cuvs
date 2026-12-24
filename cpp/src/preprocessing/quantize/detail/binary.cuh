@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cub/device/device_segmented_sort.cuh>
+#include <cuda/iterator>
 #include <cuvs/preprocessing/quantize/binary.hpp>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdspan.hpp>
@@ -19,9 +21,8 @@
 #include <raft/stats/mean.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cudart_utils.hpp>
-#include <thrust/execution_policy.h>
-#include <thrust/sort.h>
 
+#include <algorithm>
 #include <limits>
 
 namespace cuvs::preprocessing::quantize::binary::detail {
@@ -149,6 +150,11 @@ void mean_f16_in_f32(raft::resources const& res,
     result_ptr, f32_result_vec.data_handle(), dataset_dim, dataset_size);
 }
 
+struct segment_offset_op {
+  int64_t stride;
+  _RAFT_HOST_DEVICE auto operator()(int64_t i) const noexcept -> int64_t { return i * stride; }
+};
+
 template <typename T>
 auto train(raft::resources const& res,
            const cuvs::preprocessing::quantize::binary::params& params,
@@ -220,10 +226,35 @@ auto train(raft::resources const& res,
         transposed_sampled_dataset_chunk.data_handle(), dim_chunk, num_samples);
       raft::linalg::transpose(res, sampled_view, transposed_sampled_view);
 
-      for (uint32_t i = 0; i < dim_chunk; i++) {
-        auto start_ptr = transposed_sampled_dataset_chunk.data_handle() + i * num_samples;
-        thrust::sort(thrust::device, start_ptr, start_ptr + num_samples);
-      }
+      // Sort all sampled columns in one stream-ordered segmented sort rather than one default-
+      // stream thrust::sort per dimension.
+      const auto stream    = raft::resource::get_cuda_stream(res);
+      const auto num_items = static_cast<int64_t>(dim_chunk) * static_cast<int64_t>(num_samples);
+      auto segment_offsets = cuda::transform_iterator(
+        cuda::counting_iterator<int64_t>(0), segment_offset_op{static_cast<int64_t>(num_samples)});
+      size_t sort_ws_bytes = 0;
+      RAFT_CUDA_TRY(
+        cub::DeviceSegmentedSort::SortKeys(nullptr,
+                                           sort_ws_bytes,
+                                           transposed_sampled_dataset_chunk.data_handle(),
+                                           sampled_dataset_chunk.data_handle(),
+                                           num_items,
+                                           static_cast<int64_t>(dim_chunk),
+                                           segment_offsets,
+                                           segment_offsets + 1,
+                                           stream.get()));
+      auto sort_ws = raft::make_device_mdarray<char, int64_t>(
+        res, mr, raft::make_extents<int64_t>(std::max<size_t>(sort_ws_bytes, 1)));
+      RAFT_CUDA_TRY(
+        cub::DeviceSegmentedSort::SortKeys(sort_ws.data_handle(),
+                                           sort_ws_bytes,
+                                           transposed_sampled_dataset_chunk.data_handle(),
+                                           sampled_dataset_chunk.data_handle(),
+                                           num_items,
+                                           static_cast<int64_t>(dim_chunk),
+                                           segment_offsets,
+                                           segment_offsets + 1,
+                                           stream.get()));
 
       raft::copy_matrix(threshold_ptr + dim_offset,
                         size_t(1),
@@ -231,7 +262,7 @@ auto train(raft::resources const& res,
                         num_samples,
                         size_t(1),
                         dim_chunk,
-                        raft::resource::get_cuda_stream(res));
+                        stream);
     }
   }
   return quantizer_t(std::move(threshold_vec));

@@ -35,7 +35,7 @@ class RotatorGPU {
           * The constructor generates a random rotation matrix on the CPU (using Eigen) and then
           * copies it into                    device memory in column-major order.
           */
-  explicit RotatorGPU(raft::resources const& handle, uint32_t dim);
+  explicit RotatorGPU(raft::resources const& handle, uint32_t dim, bool init_random = true);
 
   // Disable copy assignment
   RotatorGPU& operator=(const RotatorGPU& other) = delete;

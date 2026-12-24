@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/cagra.hpp>
 
 #include <raft/core/host_mdarray.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/random/rng.cuh>
 
@@ -19,6 +20,7 @@
 #include <cuda/stream>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <tuple>
@@ -65,8 +67,78 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
   {
   }
 
+  /** Drop the graphs and reference recalls shared between the cases of this suite. */
+  static void TearDownTestSuite()
+  {
+    bbq_builds_.clear();
+    dense_graphs_.clear();
+    dense_reference_recalls_.clear();
+  }
+
  protected:
-  using bbq_dataset_t = cuvs::neighbors::device_bbq_dataset<float, int64_t>;
+  using bbq_code_layout = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
+  using bbq_dataset_t   = cuvs::neighbors::device_bbq_dataset<float, int64_t>;
+
+  /** Seed of the generator SetUp() draws the database and the queries from. */
+  static constexpr uint64_t kDataSeed = 1234ULL;
+
+  /**
+   * Everything the database and default_index_params() depend on; this keys the dense graph
+   * build. SetUp() draws the database first from kDataSeed, so n_queries and k do not affect
+   * the database or the built graphs.
+   */
+  using dense_graph_key_type = std::tuple<uint64_t, int, int, int, cuvs::distance::DistanceType>;
+  /** dense_graph_key_type plus (n_queries, k): everything the dense reference recall uses. */
+  using dense_recall_key_type = std::tuple<dense_graph_key_type, int, int>;
+  /** dense_graph_key_type plus the code layouts: everything the BBQ graph depends on. */
+  using bbq_key_type =
+    std::tuple<dense_graph_key_type, bbq_code_layout, std::optional<bbq_code_layout>>;
+
+  [[nodiscard]] auto dense_graph_key() const -> dense_graph_key_type
+  {
+    return {kDataSeed, ps.n_rows, ps.dim, ps.graph_degree, ps.metric};
+  }
+
+  [[nodiscard]] auto dense_recall_key() const -> dense_recall_key_type
+  {
+    return {dense_graph_key(), ps.n_queries, ps.k};
+  }
+
+  [[nodiscard]] auto bbq_key() const -> bbq_key_type
+  {
+    return {dense_graph_key(), ps.layout, ps.second_layout};
+  }
+
+  /** What the single dense `cagra::build` of a graph key returned. */
+  struct dense_graph_result {
+    std::vector<uint32_t> graph;
+    cuvs::distance::DistanceType metric;
+    uint32_t graph_size;
+    uint32_t graph_degree;
+
+    [[nodiscard]] auto graph_view() const
+    {
+      return raft::make_host_matrix_view<const uint32_t, int64_t>(
+        graph.data(), graph_size, graph_degree);
+    }
+  };
+
+  /** What the single BBQ `cagra::build` of a graph key returned. */
+  struct bbq_build_result {
+    /** The optimized graph. Kept on the host, so every test binds its own device copy. */
+    std::vector<uint32_t> graph;
+    cuvs::distance::DistanceType metric;
+    uint32_t graph_size;
+    uint32_t graph_degree;
+    int64_t dataset_rows;
+    bool codes_null;
+
+    [[nodiscard]] auto graph_view() const
+    {
+      return raft::make_host_matrix_view<const uint32_t, int64_t>(
+        graph.data(), graph_size, graph_degree);
+    }
+  };
 
   /** The document side: the coarser second layout when set, `layout` otherwise. */
   [[nodiscard]] auto document_layout() const { return ps.second_layout.value_or(ps.layout); }
@@ -112,6 +184,91 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
     params.graph_build_params =
       cagra::graph_build_params::nn_descent_params(params.intermediate_graph_degree, ps.metric);
     return params;
+  }
+
+  /**
+   * The BBQ graph of the current graph key. Graph construction dominates this suite's run time
+   * and does not depend on the test or query count, so cases with the same bbq_key() share one
+   * `cagra::build`.
+   *
+   * It runs with `attach_dataset_on_build = false`, the path testGraphOnlyBuild() checks; the
+   * graph does not depend on that flag. bbq_index() then binds the codes through the same
+   * constructor the default path uses. Only a host copy of the graph is cached: the cache holds
+   * no device memory, and every test builds, moves and serializes its own index.
+   */
+  auto bbq_build() -> bbq_build_result const&
+  {
+    const auto key = bbq_key();
+    if (auto it = bbq_builds_.find(key); it != bbq_builds_.end()) { return it->second; }
+
+    auto params                    = default_index_params();
+    params.attach_dataset_on_build = false;
+
+    auto document = quantize_database(document_layout());
+    auto query    = quantize_query_database();
+    auto index    = build_bbq_index(params, document, query);
+
+    bbq_build_result result{std::vector<uint32_t>(index.graph().size()),
+                            index.metric(),
+                            index.graph_size(),
+                            index.graph_degree(),
+                            index.dataset().n_rows(),
+                            index.dataset().data_view().codes.data_handle() == nullptr};
+    raft::copy(result.graph.data(), index.graph().data_handle(), result.graph.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    return bbq_builds_.emplace(key, std::move(result)).first->second;
+  }
+
+  /**
+   * The index `cagra::build` returns by default (`attach_dataset_on_build = true`): the graph
+   * of @p built bound to @p document through the same constructor the build uses for that.
+   * @p document backs the view held by the index, so it must outlive it.
+   */
+  auto bbq_index(bbq_build_result const& built, bbq_dataset_t const& document)
+    -> device_bbq_index<float>
+  {
+    return device_bbq_index<float>(handle_, built.metric, document.view(), built.graph_view());
+  }
+
+  /**
+   * Host copy of the full-precision CAGRA graph for dense_graph_key(). Shared across code
+   * layouts and query counts so the dense NN-descent build runs once per metric.
+   */
+  auto dense_graph(cuvs::neighbors::device_padded_dataset_view<float, int64_t> const& dataset)
+    -> dense_graph_result const&
+  {
+    const auto key = dense_graph_key();
+    if (auto it = dense_graphs_.find(key); it != dense_graphs_.end()) { return it->second; }
+
+    auto dense_index = cagra::build(handle_, default_index_params(), dataset);
+    dense_graph_result result{std::vector<uint32_t>(dense_index.graph().size()),
+                              dense_index.metric(),
+                              dense_index.graph_size(),
+                              dense_index.graph_degree()};
+    raft::copy(
+      result.graph.data(), dense_index.graph().data_handle(), result.graph.size(), stream_);
+    raft::resource::sync_stream(handle_);
+    return dense_graphs_.emplace(key, std::move(result)).first->second;
+  }
+
+  /**
+   * Recall of the full-precision CAGRA baseline for dense_recall_key(). Does not depend on the
+   * code layouts, so it is searched once per (metric, n_queries, k) over dense_graph().
+   */
+  auto dense_reference_recall(
+    cuvs::neighbors::device_padded_dataset_view<float, int64_t> const& dataset,
+    std::vector<uint32_t> const& ground_truth) -> double
+  {
+    const auto key = dense_recall_key();
+    if (auto it = dense_reference_recalls_.find(key); it != dense_reference_recalls_.end()) {
+      return it->second;
+    }
+
+    auto const& built = dense_graph(dataset);
+    device_padded_index<float> dense_index(handle_, built.metric, dataset, built.graph_view());
+    const double recall = search_recall(dense_index, ground_truth);
+    dense_reference_recalls_.emplace(key, recall);
+    return recall;
   }
 
   /** Brute-force top-k over the current database, as the ground truth for recall. */
@@ -189,19 +346,14 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
     cuvs::neighbors::test::padded_device_matrix_for_cagra<float> device_padded(handle_,
                                                                                database_view);
 
-    double reference_recall = 0.0;
-    {
-      auto dense_index = cagra::build(handle_, default_index_params(), device_padded.view);
-      dense_index      = cagra::update_dataset(handle_, std::move(dense_index), device_padded.view);
-      reference_recall = search_recall(dense_index, ground_truth);
-    }
+    const double reference_recall = dense_reference_recall(device_padded.view, ground_truth);
 
     double bbq_recall = 0.0;
     {
+      auto const& built = bbq_build();
       // `document` backs the view held by the built index, so it must outlive it.
       auto document    = quantize_database(document_layout());
-      auto query       = quantize_query_database();
-      auto graph_index = build_bbq_index(default_index_params(), document, query);
+      auto graph_index = bbq_index(built, document);
       ASSERT_EQ(graph_index.graph_size(), static_cast<uint32_t>(ps.n_rows));
 
       // Rebinding the uncompressed vectors is what makes the BBQ-built graph searchable.
@@ -232,9 +384,9 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
   /** The optimized graph has the requested shape and refers only to existing rows. */
   void testGraphShape()
   {
-    auto document = quantize_database(document_layout());
-    auto query    = quantize_query_database();
-    auto index    = build_bbq_index(default_index_params(), document, query);
+    auto const& built = bbq_build();
+    auto document     = quantize_database(document_layout());
+    auto index        = bbq_index(built, document);
 
     ASSERT_EQ(index.graph_size(), static_cast<uint32_t>(ps.n_rows));
     ASSERT_EQ(index.graph_degree(), static_cast<uint32_t>(ps.graph_degree));
@@ -270,9 +422,9 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
     cuvs::neighbors::test::padded_device_matrix_for_cagra<float> device_padded(handle_,
                                                                                database_view);
 
-    auto document    = quantize_database(document_layout());
-    auto query       = quantize_query_database();
-    auto graph_index = build_bbq_index(default_index_params(), document, query);
+    auto const& built = bbq_build();
+    auto document     = quantize_database(document_layout());
+    auto graph_index  = bbq_index(built, document);
 
     std::stringstream stored;
     cagra::serialize(handle_, stored, graph_index);
@@ -299,17 +451,13 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
   /** `attach_dataset_on_build = false` yields a graph without any dataset binding. */
   void testGraphOnlyBuild()
   {
-    auto params                    = default_index_params();
-    params.attach_dataset_on_build = false;
+    // bbq_build() is that build; check what it returned.
+    auto const& built = bbq_build();
 
-    auto document = quantize_database(document_layout());
-    auto query    = quantize_query_database();
-    auto index    = build_bbq_index(params, document, query);
-
-    ASSERT_EQ(index.graph_size(), static_cast<uint32_t>(ps.n_rows));
-    ASSERT_EQ(index.graph_degree(), static_cast<uint32_t>(ps.graph_degree));
-    EXPECT_EQ(index.dataset().n_rows(), 0);
-    EXPECT_EQ(index.dataset().data_view().codes.data_handle(), nullptr);
+    ASSERT_EQ(built.graph_size, static_cast<uint32_t>(ps.n_rows));
+    ASSERT_EQ(built.graph_degree, static_cast<uint32_t>(ps.graph_degree));
+    EXPECT_EQ(built.dataset_rows, 0);
+    EXPECT_TRUE(built.codes_null);
   }
 
   /** Only NN-descent graph construction and the four BBQ metrics are accepted. */
@@ -341,7 +489,7 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
     }
     database.resize(static_cast<size_t>(ps.n_rows) * ps.dim, stream_);
     search_queries.resize(static_cast<size_t>(ps.n_queries) * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
+    raft::random::RngState r(kDataSeed);
     InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
     InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
     raft::resource::sync_stream(handle_);
@@ -360,6 +508,14 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
   AnnCagraBbqInputs ps;
   rmm::device_uvector<float> database;
   rmm::device_uvector<float> search_queries;
+
+  // Shared between the cases of this suite and cleared in TearDownTestSuite(). Host memory
+  // only: one graph_size x graph_degree graph per unique graph key (~0.5 MiB each here) and
+  // one recall per dense_recall_key(). gtest runs all parameter sets of one TEST_P before
+  // the next TEST_P, so a single-entry cache would never hit.
+  static inline std::map<bbq_key_type, bbq_build_result> bbq_builds_{};
+  static inline std::map<dense_graph_key_type, dense_graph_result> dense_graphs_{};
+  static inline std::map<dense_recall_key_type, double> dense_reference_recalls_{};
 };
 
 /**

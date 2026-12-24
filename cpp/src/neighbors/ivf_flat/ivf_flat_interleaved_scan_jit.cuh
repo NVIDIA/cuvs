@@ -8,6 +8,7 @@
 #include "../ivf_common.cuh"
 #include "detail/jit_lto_kernels/interleaved_scan_planner.hpp"
 #include "detail/jit_lto_kernels/kernel_def.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cuvs/detail/jit_lto/common_fragments.hpp>
 #include <cuvs/detail/jit_lto/ivf_flat/interleaved_scan_fragments.hpp>
@@ -114,8 +115,17 @@ inline uint32_t configure_launch_x(uint32_t numQueries,
 {
   int dev_id;
   RAFT_CUDA_TRY(cudaGetDevice(&dev_id));
-  int num_sms;
-  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+  static std::atomic<int> cached_num_sms[64]{};
+  int num_sms = 0;
+  if (dev_id >= 0 && dev_id < 64) {
+    num_sms = cached_num_sms[dev_id].load(std::memory_order_relaxed);
+    if (num_sms == 0) {
+      RAFT_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+      cached_num_sms[dev_id].store(num_sms, std::memory_order_relaxed);
+    }
+  } else {
+    RAFT_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+  }
   int num_blocks_per_sm = 0;
   RAFT_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
     &num_blocks_per_sm, func, kThreadsPerBlock, sMemSize));

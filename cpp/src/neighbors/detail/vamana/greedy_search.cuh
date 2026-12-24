@@ -54,15 +54,23 @@ __forceinline__ __device__ void sort_visited(
   __syncthreads();
 }
 
+// Exact shared-memory bitset threshold shared between vamana_build.cuh and greedy_search.cuh.
+// Used by GreedySearchBlockKernel when N <= kGreedyBlockBitsetMaxN (zero collisions, zero SMEM
+// overhead in the high-occupancy 4-warp GreedySearchKernel for large-N production builds).
+static constexpr int kGreedyBlockBitsetMaxN = 16384;
+static constexpr int kGreedyBlockMaxSmem    = 48 * 1024;
+
+__host__ __device__ inline int greedy_block_seen_words(int n_rows)
+{
+  return (n_rows <= kGreedyBlockBitsetMaxN) ? ((n_rows + 31) / 32) : 0;
+}
+
 namespace {
 
 template <typename T, typename accT, typename IdxT = uint32_t>
 __global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
 {
-  union ShmemLayout {
-    typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, 1>::TempStorage sort_mem;
-  };
-  extern __shared__ __align__(alignof(ShmemLayout)) char smem[];
+  extern __shared__ __align__(16) char smem[];
 
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
@@ -136,8 +144,8 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
 
   // Per-warp shared memory layout: coords, neighbor_array, candidate_queue
   const int coords_size      = (dim + align_padding) * greedy_search_query_smem_elem_size<T>(dim);
-  const int neighbor_size    = degree * sizeof(IdxT);
-  const int queue_size_bytes = max_queue_size * sizeof(DistPair<IdxT, accT>);
+  const int neighbor_size    = degree * static_cast<int>(sizeof(IdxT));
+  const int queue_size_bytes = max_queue_size * static_cast<int>(sizeof(DistPair<IdxT, accT>));
   const int per_warp_size    = (coords_size + neighbor_size + queue_size_bytes + 15) & ~15;
 
   char* warp_smem       = &smem[warpIdx * per_warp_size];
@@ -170,7 +178,7 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
     heap_queue.initialize(candidate_queue_smem, max_queue_size, &cand_q_size[warpIdx]);
   }
 
-  Node<accT>* topk_pq = &topk_pq_mem[(blockIdx.x * 4 + warpIdx) * topk];
+  Node<accT>* topk_pq = &topk_pq_mem[static_cast<size_t>(blockIdx.x * 4 + warpIdx) * topk];
   const T* vec_ptr    = &dataset(0, 0);
 
   for (int i = blockIdx.x * 4 + warpIdx; i < num_queries; i += gridDim.x * 4) {
@@ -278,6 +286,7 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
       }
       __syncwarp();
 
+      const bool can_prune = (topk_q_size[warpIdx] == topk && query_list[i].size >= topk);
       enqueue_all_neighbors_warp(num_neighbors[warpIdx],
                                  fp16_query_smem,
                                  s_coords_half,
@@ -287,6 +296,8 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
                                  heap_queue,
                                  dim,
                                  metric,
+                                 can_prune,
+                                 cur_k_max[warpIdx],
                                  laneId);
     }
 
@@ -311,6 +322,280 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
   return;
 }
 #undef VAMANA_GREEDY_MIN_BLOCKS_PER_SM
+
+// Cooperative multi-warp GreedySearch kernel: 1 query per threadblock (4 or 8 warps).
+// Used for small batches (improves SM occupancy) and when visited_size > queue_size (shares one
+// larger candidate heap, query vector, and seen-set across the block).
+template <typename T,
+          typename accT,
+          typename IdxT = uint32_t,
+          typename Accessor =
+            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
+__global__ __launch_bounds__(256) void GreedySearchBlockKernel(
+  raft::device_matrix_view<IdxT, int64_t> graph,
+  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
+  void* query_list_ptr,
+  int num_queries,
+  int medoid_id,
+  int topk,
+  cuvs::distance::DistanceType metric,
+  int max_queue_size,
+  Node<accT>* topk_pq_mem)
+{
+  const int warpId    = threadIdx.x >> 5;
+  const int laneId    = threadIdx.x & 31;
+  const int num_warps = blockDim.x >> 5;
+
+  const int n_rows = static_cast<int>(dataset.extent(0));
+  const int dim    = static_cast<int>(dataset.extent(1));
+  const int degree = static_cast<int>(graph.extent(1));
+
+  QueryCandidates<IdxT, accT>* query_list =
+    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
+
+  using QueryCoordT = typename greedy_search_query_coord<T>::type;
+
+  const int align_padding    = raft::alignTo(dim, 16) - dim;
+  const bool fp16_query_smem = greedy_search_use_fp16_query_smem<T>(dim);
+
+  extern __shared__ __align__(16) char smem[];
+
+  const int coords_size   = (dim + align_padding) * greedy_search_query_smem_elem_size<T>(dim);
+  const int neighbor_size = (degree * static_cast<int>(sizeof(IdxT)) + 15) & ~15;
+  const int neighbor_dists_size = (degree * static_cast<int>(sizeof(accT)) + 15) & ~15;
+  const int queue_size_bytes =
+    (max_queue_size * static_cast<int>(sizeof(DistPair<IdxT, accT>)) + 15) & ~15;
+  const int seen_words_count = greedy_block_seen_words(n_rows);
+
+  __half* s_coords_half = reinterpret_cast<__half*>(smem);
+  QueryCoordT* s_coords = reinterpret_cast<QueryCoordT*>(smem);
+  IdxT* neighbor_array  = reinterpret_cast<IdxT*>(smem + coords_size);
+  accT* neighbor_dists  = reinterpret_cast<accT*>(smem + coords_size + neighbor_size);
+  DistPair<IdxT, accT>* candidate_queue_smem = reinterpret_cast<DistPair<IdxT, accT>*>(
+    smem + coords_size + neighbor_size + neighbor_dists_size);
+  uint32_t* seen_words = reinterpret_cast<uint32_t*>(smem + coords_size + neighbor_size +
+                                                     neighbor_dists_size + queue_size_bytes);
+
+  GreedySeenSet<IdxT> seen{seen_words, seen_words_count, n_rows <= kGreedyBlockBitsetMaxN};
+
+  static __shared__ int s_topk_q_size;
+  static __shared__ int s_cand_q_size;
+  static __shared__ accT s_cur_k_max;
+  static __shared__ int s_k_max_idx;
+  static __shared__ int s_cand_num;
+  static __shared__ int s_action;  // 0 = expand, 1 = skip, 2 = break
+  static __shared__ int s_warp_counts[8];
+  static __shared__ int s_self_found;
+
+  PriorityQueue<IdxT, accT> heap_queue;
+  heap_queue.init_ptrs(candidate_queue_smem, max_queue_size, &s_cand_q_size);
+
+  Node<accT>* topk_pq = &topk_pq_mem[static_cast<size_t>(blockIdx.x) * topk];
+  const T* vec_ptr    = &dataset(0, 0);
+
+  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
+    query_list[i].reset();
+    heap_queue.reset_parallel(threadIdx.x, blockDim.x);
+    seen.reset(threadIdx.x, blockDim.x);
+
+    const int cur_query_id = query_list[i].queryId;
+    if constexpr (is_cuda_fp16_v<T>) {
+      Point<float, accT> s_query{cur_query_id, dim, s_coords};
+      update_shared_point_half_to_float<accT>(&s_query, vec_ptr, cur_query_id, dim);
+    } else if (fp16_query_smem) {
+      const size_t base = static_cast<size_t>(cur_query_id) * static_cast<size_t>(dim);
+      if constexpr (std::is_same_v<T, float>) {
+        if ((dim & 1) != 0) {
+          for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            s_coords_half[d] = __float2half(vec_ptr[base + d]);
+          }
+        } else {
+          for (int d = threadIdx.x * 2; d + 1 < dim; d += blockDim.x * 2) {
+            float2 v = *reinterpret_cast<const float2*>(&vec_ptr[base + d]);
+            *reinterpret_cast<half2*>(&s_coords_half[d]) = __float22half2_rn(v);
+          }
+        }
+      } else {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+          s_coords_half[d] = __float2half(static_cast<float>(vec_ptr[base + d]));
+        }
+      }
+    } else {
+      Point<T, accT> s_query{cur_query_id, dim, s_coords};
+      update_shared_point<T, accT>(&s_query, vec_ptr, cur_query_id, dim);
+    }
+
+    if (threadIdx.x == 0) {
+      s_topk_q_size = 0;
+      s_cand_q_size = 0;
+      s_cur_k_max   = 0;
+      s_k_max_idx   = 0;
+      s_self_found  = 0;
+    }
+    __syncthreads();
+
+    if (warpId == 0) {
+      accT medoid_dist;
+      const T* med_ptr = &vec_ptr[static_cast<size_t>(medoid_id) * static_cast<size_t>(dim)];
+      if constexpr (is_cuda_fp16_v<T>) {
+        medoid_dist = dist_warp<accT>(s_coords, med_ptr, dim, metric, laneId);
+      } else if (fp16_query_smem) {
+        medoid_dist = dist_warp_half_query<accT, T>(s_coords_half, med_ptr, dim, metric, laneId);
+      } else {
+        medoid_dist = dist_warp<T, accT>(s_coords, med_ptr, dim, metric, laneId);
+      }
+      if (laneId == 0) {
+        seen.test_and_set(static_cast<IdxT>(medoid_id));
+        heap_queue.insert_back(medoid_dist, static_cast<IdxT>(medoid_id));
+      }
+    }
+    __syncthreads();
+
+    while (true) {
+      if (warpId == 0) {
+        if (s_cand_q_size == 0) {
+          if (laneId == 0) { s_action = 2; }
+        } else {
+          int cand_num;
+          accT cur_distance;
+          if (laneId == 0) {
+            DistPair<IdxT, accT> test_cand_out = heap_queue.pop();
+            cand_num                           = static_cast<int>(test_cand_out.idx);
+            cur_distance                       = test_cand_out.dist;
+            s_cand_num                         = cand_num;
+            s_action                           = 0;
+          }
+          cand_num     = raft::shfl(cand_num, 0);
+          cur_distance = raft::shfl(cur_distance, 0);
+
+          bool skip         = false;
+          bool was_appended = false;
+          if (seen.exact_bitset) {
+            if (laneId == 0 && query_list[i].size < query_list[i].maxSize) {
+              query_list[i].ids[query_list[i].size]   = static_cast<IdxT>(cand_num);
+              query_list[i].dists[query_list[i].size] = cur_distance;
+              query_list[i].size++;
+            }
+            __syncwarp();
+          } else {
+            const int prev_size = query_list[i].size;
+            if (query_list[i].check_visited_warp(
+                  static_cast<IdxT>(cand_num), cur_distance, laneId)) {
+              skip = true;
+            } else {
+              was_appended = (prev_size < query_list[i].maxSize);
+            }
+          }
+
+          if (skip) {
+            if (laneId == 0) { s_action = 1; }
+          } else {
+            bool pass_flag = false;
+            bool do_break  = false;
+            if (s_topk_q_size == topk && s_cur_k_max <= cur_distance) {
+              if (query_list[i].size < topk) {
+                pass_flag = true;
+              } else {
+                do_break = true;
+              }
+            }
+            if (do_break) {
+              if (laneId == 0) { s_action = 2; }
+            } else {
+              Node<accT> new_cand;
+              new_cand.distance              = cur_distance;
+              new_cand.nodeid                = cand_num;
+              const bool need_topk_dup_check = !seen.exact_bitset && !was_appended;
+              if (need_topk_dup_check &&
+                  check_duplicate_warp(topk_pq, s_topk_q_size, new_cand, laneId)) {
+                if (laneId == 0) { s_action = 1; }
+              } else if (!pass_flag) {
+                parallel_pq_max_enqueue_warp<accT>(
+                  topk_pq, &s_topk_q_size, topk, new_cand, &s_cur_k_max, &s_k_max_idx, laneId);
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+
+      const int action = s_action;
+      if (action == 2) { break; }
+      if (action == 1) {
+        __syncthreads();
+        continue;
+      }
+
+      const int cand_num = s_cand_num;
+      int num_new        = 0;
+      for (int base = 0; base < degree; base += blockDim.x) {
+        const int j = base + threadIdx.x;
+        IdxT nbr    = raft::upper_bound<IdxT>();
+        bool take   = false;
+        if (j < degree) {
+          nbr = graph(cand_num, j);
+          if (nbr != raft::upper_bound<IdxT>()) { take = seen.test_and_set(nbr); }
+        }
+        const unsigned warp_mask = __ballot_sync(FULL_BITMASK, take);
+        const int lane_rank      = __popc(warp_mask & ((1u << laneId) - 1u));
+        if (laneId == 0) { s_warp_counts[warpId] = __popc(warp_mask); }
+        __syncthreads();
+        int warp_offset = num_new;
+        int round_total = 0;
+        for (int w = 0; w < num_warps; ++w) {
+          if (w < warpId) { warp_offset += s_warp_counts[w]; }
+          round_total += s_warp_counts[w];
+        }
+        if (take) { neighbor_array[warp_offset + lane_rank] = nbr; }
+        num_new += round_total;
+        __syncthreads();
+      }
+
+      if (num_new > 0) {
+        for (int j = warpId; j < num_new; j += num_warps) {
+          const T* nbr_ptr =
+            &vec_ptr[static_cast<size_t>(neighbor_array[j]) * static_cast<size_t>(dim)];
+          accT d;
+          if constexpr (is_cuda_fp16_v<T>) {
+            d = dist_warp<accT>(s_coords, nbr_ptr, dim, metric, laneId);
+          } else if (fp16_query_smem) {
+            d = dist_warp_half_query<accT, T>(s_coords_half, nbr_ptr, dim, metric, laneId);
+          } else {
+            d = dist_warp<T, accT>(s_coords, nbr_ptr, dim, metric, laneId);
+          }
+          if (laneId == 0) { neighbor_dists[j] = d; }
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+          const bool can_prune = (s_topk_q_size == topk && query_list[i].size >= topk);
+          const accT cutoff    = s_cur_k_max;
+          for (int j = 0; j < num_new; ++j) {
+            const accT d = neighbor_dists[j];
+            if (!can_prune || d < cutoff) { heap_queue.insert_back(d, neighbor_array[j]); }
+          }
+        }
+        __syncthreads();
+      }
+    }
+
+    const int final_size = query_list[i].size;
+    for (int j = threadIdx.x; j < final_size; j += blockDim.x) {
+      if (query_list[i].ids[j] == static_cast<IdxT>(cur_query_id)) {
+        query_list[i].dists[j] = raft::upper_bound<accT>();
+        query_list[i].ids[j]   = raft::upper_bound<IdxT>();
+        s_self_found           = 1;
+      }
+    }
+    for (int j = final_size + threadIdx.x; j < query_list[i].maxSize; j += blockDim.x) {
+      query_list[i].ids[j]   = raft::upper_bound<IdxT>();
+      query_list[i].dists[j] = raft::upper_bound<accT>();
+    }
+    __syncthreads();
+    if (s_self_found && threadIdx.x == 0) { query_list[i].size--; }
+    __syncthreads();
+  }
+}
 
 }  // namespace
 
