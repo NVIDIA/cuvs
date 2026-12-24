@@ -85,11 +85,16 @@ function(ConfigureTest)
     )
 
     foreach(CODEBOOK ${CODEBOOKS})
-      file(
-        DOWNLOAD
-        https://data.rapids.ai/cuvs/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
-        ${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
+      set(_CODEBOOK_DEST
+          "${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}"
       )
+      if(NOT EXISTS "${_CODEBOOK_DEST}")
+        file(
+          DOWNLOAD
+          https://data.rapids.ai/cuvs/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
+          "${_CODEBOOK_DEST}"
+        )
+      endif()
     endforeach()
 
     target_compile_definitions(${TEST_NAME} PRIVATE TEST_DATA_DIR="${CUVS_BINARY_DIR}/tests/data/")
@@ -352,9 +357,32 @@ ConfigureTest(
 )
 
 ConfigureTest(
-  NAME NEIGHBORS_ANN_VAMANA_TEST
-  PATH neighbors/ann_vamana/test_float_uint32_t.cu neighbors/ann_vamana/test_int8_t_uint32_t.cu
-       neighbors/ann_vamana/test_uint8_t_uint32_t.cu neighbors/ann_vamana/test_half_uint32_t.cu
+  NAME NEIGHBORS_ANN_VAMANA_FLOAT_UINT32_TEST
+  PATH neighbors/ann_vamana/test_float_uint32_t.cu
+  GPUS 1
+  PERCENT 5
+  FETCH_CODEBOOKS
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_VAMANA_INT8_UINT32_TEST
+  PATH neighbors/ann_vamana/test_int8_t_uint32_t.cu
+  GPUS 1
+  PERCENT 5
+  FETCH_CODEBOOKS
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_VAMANA_UINT8_UINT32_TEST
+  PATH neighbors/ann_vamana/test_uint8_t_uint32_t.cu
+  GPUS 1
+  PERCENT 5
+  FETCH_CODEBOOKS
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_VAMANA_HALF_UINT32_TEST
+  PATH neighbors/ann_vamana/test_half_uint32_t.cu
   GPUS 1
   PERCENT 5
   FETCH_CODEBOOKS
