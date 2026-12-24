@@ -149,7 +149,65 @@ RAFT_KERNEL build_index_kernel(const LabelT* labels,
   // NB: such `veclen` is selected, that `dim % veclen == 0`
   for (uint32_t l = 0; l < dim; l += veclen) {
     for (uint32_t j = 0; j < veclen; j++) {
-      list_data[l * kIndexGroupSize + ingroup_id + j] = source_vecs[l + j];
+      list_data[size_t(l) * kIndexGroupSize + ingroup_id + j] = source_vecs[l + j];
+    }
+  }
+}
+
+template <int BlockSize,
+          typename T,
+          typename IdxT,
+          typename LabelT,
+          typename SourceIdxT,
+          bool gather_src = false>
+__launch_bounds__(BlockSize) RAFT_KERNEL build_index_warp_kernel(const LabelT* labels,
+                                                                 const T* source_vecs,
+                                                                 const SourceIdxT* source_ixs,
+                                                                 T** list_data_ptrs,
+                                                                 IdxT** list_index_ptrs,
+                                                                 uint32_t* list_sizes_ptr,
+                                                                 IdxT n_rows,
+                                                                 uint32_t dim,
+                                                                 uint32_t veclen,
+                                                                 IdxT batch_offset = 0)
+{
+  constexpr uint32_t kWarpSize      = kIndexGroupSize;
+  constexpr uint32_t kWarpsPerBlock = BlockSize / kWarpSize;
+  const uint32_t lane_id            = threadIdx.x % kWarpSize;
+  const IdxT i = IdxT(blockIdx.x) * IdxT(kWarpsPerBlock) + IdxT(threadIdx.x / kWarpSize);
+  if (i >= n_rows) { return; }
+
+  auto source_ix =
+    source_ixs == nullptr ? static_cast<SourceIdxT>(i + batch_offset) : source_ixs[i];
+  if (source_ix == ivf::kInvalidRecord<SourceIdxT> ||
+      source_ix == raft::upper_bound<SourceIdxT>()) {
+    return;
+  }
+
+  LabelT list_id     = 0;
+  uint32_t inlist_id = 0;
+  if (lane_id == 0) {
+    list_id                             = labels[i];
+    inlist_id                           = atomicAdd(list_sizes_ptr + list_id, 1);
+    list_index_ptrs[list_id][inlist_id] = source_ix;
+  }
+  list_id   = __shfl_sync(0xFFFFFFFFu, list_id, 0);
+  inlist_id = __shfl_sync(0xFFFFFFFFu, inlist_id, 0);
+
+  using interleaved_group = raft::Pow2<kIndexGroupSize>;
+  auto group_offset       = interleaved_group::roundDown(inlist_id);
+  auto ingroup_id         = interleaved_group::mod(inlist_id) * veclen;
+
+  auto* list_data = list_data_ptrs[list_id] + size_t(group_offset) * dim;
+  if constexpr (gather_src) {
+    source_vecs += size_t(source_ix) * dim;
+  } else {
+    source_vecs += size_t(i) * dim;
+  }
+
+  for (uint32_t l = lane_id * veclen; l < dim; l += kWarpSize * veclen) {
+    for (uint32_t j = 0; j < veclen; j++) {
+      list_data[size_t(l) * kIndexGroupSize + ingroup_id + j] = source_vecs[l + j];
     }
   }
 }
@@ -210,6 +268,8 @@ void extend(raft::resources const& handle,
                                        enable_prefetch);
   vec_batches.prefetch_next_batch();
 
+  const bool needs_prefetch_sync = enable_prefetch && vec_batches.does_copy();
+
   for (const auto& batch : vec_batches) {
     auto batch_data_view =
       raft::make_device_matrix_view<const T, IdxT>(batch.data(), batch.size(), index->dim());
@@ -220,7 +280,7 @@ void extend(raft::resources const& handle,
     vec_batches.prefetch_next_batch();
     // User needs to make sure kernel finishes its work before we overwrite batch in the next
     // iteration if different streams are used for kernel and copy.
-    raft::resource::sync_stream(handle);
+    if (needs_prefetch_sync) { raft::resource::sync_stream(handle); }
   }
 
   auto* list_sizes_ptr    = index->list_sizes().data_handle();
@@ -253,7 +313,7 @@ void extend(raft::resources const& handle,
                                                                       utils::mapping<float>{});
       vec_batches.prefetch_next_batch();
       // The copy stream must not overwrite a batch while the main stream still reads it.
-      if (enable_prefetch) { raft::resource::sync_stream(handle); }
+      if (needs_prefetch_sync) { raft::resource::sync_stream(handle); }
     }
   } else {
     raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
@@ -313,23 +373,41 @@ void extend(raft::resources const& handle,
     auto batch_data_view =
       raft::make_device_matrix_view<const T, IdxT>(batch.data(), batch.size(), index->dim());
     // Kernel to insert the new vectors
-    const dim3 block_dim(256);
-    const dim3 grid_dim(raft::ceildiv<IdxT>(batch.size(), block_dim.x));
-    build_index_kernel<T, IdxT, LabelT>
-      <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data_handle() + batch.offset(),
-                                                 batch_data_view.data_handle(),
-                                                 idx_batch->data(),
-                                                 index->data_ptrs().data_handle(),
-                                                 index->inds_ptrs().data_handle(),
-                                                 list_sizes_ptr,
-                                                 batch.size(),
-                                                 dim,
-                                                 index->veclen(),
-                                                 batch.offset());
+    constexpr int kBuildBlockSize = 256;
+    if (dim >= kIndexGroupSize * index->veclen()) {
+      constexpr int kWarpsPerBlock = kBuildBlockSize / kIndexGroupSize;
+      const dim3 block_dim(kBuildBlockSize);
+      const dim3 grid_dim(raft::ceildiv<IdxT>(batch.size(), IdxT(kWarpsPerBlock)));
+      build_index_warp_kernel<kBuildBlockSize, T, IdxT, LabelT>
+        <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data_handle() + batch.offset(),
+                                                   batch_data_view.data_handle(),
+                                                   idx_batch->data(),
+                                                   index->data_ptrs().data_handle(),
+                                                   index->inds_ptrs().data_handle(),
+                                                   list_sizes_ptr,
+                                                   batch.size(),
+                                                   dim,
+                                                   index->veclen(),
+                                                   batch.offset());
+    } else {
+      const dim3 block_dim(kBuildBlockSize);
+      const dim3 grid_dim(raft::ceildiv<IdxT>(batch.size(), block_dim.x));
+      build_index_kernel<T, IdxT, LabelT>
+        <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data_handle() + batch.offset(),
+                                                   batch_data_view.data_handle(),
+                                                   idx_batch->data(),
+                                                   index->data_ptrs().data_handle(),
+                                                   index->inds_ptrs().data_handle(),
+                                                   list_sizes_ptr,
+                                                   batch.size(),
+                                                   dim,
+                                                   index->veclen(),
+                                                   batch.offset());
+    }
     vec_batches.prefetch_next_batch();
     // User needs to make sure kernel finishes its work before we overwrite batch in the next
     // iteration if different streams are used for kernel and copy.
-    raft::resource::sync_stream(handle);
+    if (needs_prefetch_sync) { raft::resource::sync_stream(handle); }
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
     if (batch.offset() > next_report_offset) {
@@ -499,18 +577,35 @@ inline void fill_refinement_index(raft::resources const& handle,
 
   raft::matrix::fill(handle, raft::make_device_vector_view(list_sizes_ptr, n_lists), uint32_t(0));
 
-  const dim3 block_dim(256);
-  const dim3 grid_dim(raft::ceildiv<IdxT>(n_queries * n_candidates, block_dim.x));
-  build_index_kernel<T, IdxT, LabelT, CandidateIdxT, true>
-    <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data(),
-                                               dataset,
-                                               candidate_idx,
-                                               refinement_index->data_ptrs().data_handle(),
-                                               refinement_index->inds_ptrs().data_handle(),
-                                               list_sizes_ptr,
-                                               n_queries * n_candidates,
-                                               refinement_index->dim(),
-                                               refinement_index->veclen());
+  constexpr int kBuildBlockSize = 256;
+  if (refinement_index->dim() >= kIndexGroupSize * refinement_index->veclen()) {
+    constexpr int kWarpsPerBlock = kBuildBlockSize / kIndexGroupSize;
+    const dim3 block_dim(kBuildBlockSize);
+    const dim3 grid_dim(raft::ceildiv<IdxT>(n_queries * n_candidates, IdxT(kWarpsPerBlock)));
+    build_index_warp_kernel<kBuildBlockSize, T, IdxT, LabelT, CandidateIdxT, true>
+      <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data(),
+                                                 dataset,
+                                                 candidate_idx,
+                                                 refinement_index->data_ptrs().data_handle(),
+                                                 refinement_index->inds_ptrs().data_handle(),
+                                                 list_sizes_ptr,
+                                                 n_queries * n_candidates,
+                                                 refinement_index->dim(),
+                                                 refinement_index->veclen());
+  } else {
+    const dim3 block_dim(kBuildBlockSize);
+    const dim3 grid_dim(raft::ceildiv<IdxT>(n_queries * n_candidates, block_dim.x));
+    build_index_kernel<T, IdxT, LabelT, CandidateIdxT, true>
+      <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data(),
+                                                 dataset,
+                                                 candidate_idx,
+                                                 refinement_index->data_ptrs().data_handle(),
+                                                 refinement_index->inds_ptrs().data_handle(),
+                                                 list_sizes_ptr,
+                                                 n_queries * n_candidates,
+                                                 refinement_index->dim(),
+                                                 refinement_index->veclen());
+  }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 

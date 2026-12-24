@@ -15,8 +15,10 @@
 #include <cuvs/neighbors/ivf_flat.hpp>
 #include <raft/linalg/normalize.cuh>
 
+#include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/linalg/add.cuh>
+#include <raft/linalg/map.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/util/fast_int_div.cuh>
 #include <raft/util/pow2_utils.cuh>
@@ -32,31 +34,6 @@ namespace cuvs::neighbors::ivf_flat {
 struct test_ivf_sample_filter {
   static constexpr unsigned offset = 300;
 };
-
-template <typename Pred>
-RAFT_KERNEL count_if_kernel(uint32_t n, Pred pred, uint32_t* count)
-{
-  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  // All threads of the block must take part, including those past the end.
-  auto n_true = __syncthreads_count(i < n && pred(i));
-  if (threadIdx.x == 0 && n_true > 0) { atomicAdd(count, static_cast<uint32_t>(n_true)); }
-}
-
-/**
- * Adds to `*count` (in device memory) the number of `i < n` for which `pred(i)` holds. It does not
- * synchronize the stream, so many counts can be read back with a single copy.
- */
-template <typename Pred>
-void count_if_async(const raft::resources& res, uint32_t n, Pred pred, uint32_t* count)
-{
-  if (n == 0) { return; }
-  constexpr uint32_t kBlockSize = 256;
-  count_if_kernel<<<raft::ceildiv(n, kBlockSize),
-                    kBlockSize,
-                    0,
-                    raft::resource::get_cuda_stream(res).get()>>>(n, pred, count);
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
-}
 
 /**
  * Computes the mean vector of every non-empty inverted list in a single launch, using the same
@@ -104,6 +81,109 @@ struct interleaved_list_mask {
     return ingroup_id < (list_size - max_group_offset);
   }
 };
+
+template <typename DataT, typename IdxT>
+RAFT_KERNEL gather_lists_batch_kernel(const DataT* database,
+                                      const uint32_t* list_sizes,
+                                      const uint32_t* list_offsets,
+                                      IdxT* const* list_indices,
+                                      uint32_t batch_begin,
+                                      uint32_t n_batch_lists,
+                                      uint32_t batch_row_start,
+                                      uint32_t dim,
+                                      DataT* flat_codes)
+{
+  for (uint32_t bi = blockIdx.y; bi < n_batch_lists; bi += gridDim.y) {
+    const uint32_t label = batch_begin + bi;
+    const uint32_t size  = list_sizes[label];
+    if (size == 0) { continue; }
+    const uint32_t row_base = list_offsets[label] - batch_row_start;
+    const IdxT* inds        = list_indices[label];
+    for (uint32_t r = 0; r < size; ++r) {
+      const size_t src_row = static_cast<size_t>(inds[r]);
+      const size_t dst_row = static_cast<size_t>(row_base + r);
+      for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < dim;
+           j += gridDim.x * blockDim.x) {
+        flat_codes[dst_row * dim + j] = database[src_row * dim + j];
+      }
+    }
+  }
+}
+
+template <typename DataT>
+RAFT_KERNEL check_unpacked_batch_kernel(const DataT* flat_codes,
+                                        const DataT* unpacked_codes,
+                                        const uint32_t* list_sizes,
+                                        const uint32_t* list_offsets,
+                                        uint32_t batch_begin,
+                                        uint32_t n_batch_lists,
+                                        uint32_t batch_row_start,
+                                        uint32_t dim,
+                                        uint32_t num_counts,
+                                        uint32_t unpack_count_col,
+                                        uint32_t* counts)
+{
+  const uint32_t stride = gridDim.x * blockDim.x;
+  for (uint32_t bi = blockIdx.y; bi < n_batch_lists; bi += gridDim.y) {
+    const uint32_t label = batch_begin + bi;
+    const uint32_t size  = list_sizes[label];
+    if (size == 0) { continue; }
+    const size_t base_elem  = static_cast<size_t>(list_offsets[label] - batch_row_start) * dim;
+    const uint32_t n_elems  = size * dim;
+    const uint32_t n_iters  = raft::ceildiv(n_elems, stride);
+    uint32_t local_mismatch = 0;
+    for (uint32_t it = 0; it < n_iters; ++it) {
+      const uint32_t i = (it * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+      const bool mismatch =
+        (i < n_elems) && !(flat_codes[base_elem + i] == unpacked_codes[base_elem + i]);
+      local_mismatch += static_cast<uint32_t>(__syncthreads_count(mismatch));
+    }
+    if (threadIdx.x == 0 && local_mismatch > 0) {
+      atomicAdd(counts + static_cast<size_t>(label) * num_counts + unpack_count_col,
+                local_mismatch);
+    }
+  }
+}
+
+template <typename DataT>
+RAFT_KERNEL check_packed_lists_kernel(DataT* const* idx_data_ptrs,
+                                      DataT* const* extend_data_ptrs,
+                                      const uint32_t* list_sizes,
+                                      uint32_t n_lists,
+                                      uint32_t dim,
+                                      raft::util::FastIntDiv<int32_t> veclen_div,
+                                      uint32_t num_counts,
+                                      uint32_t masked_col,
+                                      uint32_t pack_mismatch_col,
+                                      uint32_t* counts)
+{
+  using interleaved_group = raft::Pow2<kIndexGroupSize>;
+  const uint32_t stride   = gridDim.x * blockDim.x;
+  for (uint32_t label = blockIdx.y; label < n_lists; label += gridDim.y) {
+    const uint32_t size = list_sizes[label];
+    if (size == 0) { continue; }
+    const uint32_t padded_size = interleaved_group::roundUp(size);
+    const uint32_t n_elems     = padded_size * dim;
+    const uint32_t n_iters     = raft::ceildiv(n_elems, stride);
+    const DataT* idx_data      = idx_data_ptrs[label];
+    const DataT* extend_data   = extend_data_ptrs[label];
+    interleaved_list_mask mask{dim, size, veclen_div};
+    uint32_t local_masked   = 0;
+    uint32_t local_mismatch = 0;
+    for (uint32_t it = 0; it < n_iters; ++it) {
+      const uint32_t i    = (it * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+      const bool m        = (i < n_elems) && mask(i);
+      const bool mismatch = m && !(idx_data[i] == extend_data[i]);
+      local_masked += static_cast<uint32_t>(__syncthreads_count(m));
+      local_mismatch += static_cast<uint32_t>(__syncthreads_count(mismatch));
+    }
+    if (threadIdx.x == 0) {
+      auto* list_counts = counts + static_cast<size_t>(label) * num_counts;
+      if (local_masked > 0) { atomicAdd(list_counts + masked_col, local_masked); }
+      if (local_mismatch > 0) { atomicAdd(list_counts + pack_mismatch_col, local_mismatch); }
+    }
+  }
+}
 
 template <typename IdxT>
 struct AnnIvfFlatInputs {
@@ -293,7 +373,6 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
       idx                 = cuvs::neighbors::ivf_flat::build(handle_, index_params, database_view);
       auto vector_indices = raft::make_device_vector<IdxT, IdxT>(handle_, ps.num_db_vecs);
       raft::linalg::map_offset(handle_, vector_indices.view(), raft::identity_op{});
-      raft::resource::sync_stream(handle_);
 
       IdxT half_of_data = ps.num_db_vecs / 2;
 
@@ -461,72 +540,117 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
 
     uint32_t max_list_size =
       *std::max_element(list_sizes.data_handle(), list_sizes.data_handle() + list_sizes.extent(0));
-    auto flat_codes = raft::make_device_matrix<DataT, uint32_t>(handle_, max_list_size, idx.dim());
-    auto unpacked_flat_codes =
-      raft::make_device_matrix<DataT, uint32_t>(handle_, max_list_size, idx.dim());
-
+    std::vector<uint32_t> list_offsets_host(idx.n_lists() + 1, 0);
     for (uint32_t label = 0; label < idx.n_lists(); label++) {
-      uint32_t list_size = list_sizes.data_handle()[label];
+      list_offsets_host[label + 1] = list_offsets_host[label] + list_sizes.data_handle()[label];
+    }
+    const uint32_t total_rows = list_offsets_host.back();
 
-      if (list_size > 0) {
-        uint32_t padded_list_size = interleaved_group::roundUp(list_size);
-        uint32_t n_elems          = padded_list_size * idx.dim();
-        auto& list_data           = lists[label]->data;
-        auto& list_inds           = extend_index.lists()[label]->indices;
-        auto* list_counts         = counts.data_handle() + label * kNumCounts;
+    if (total_rows > 0) {
+      auto list_offsets_dev =
+        raft::make_device_vector<uint32_t, uint32_t>(handle_, idx.n_lists() + 1);
+      raft::copy(list_offsets_dev.data_handle(),
+                 list_offsets_host.data(),
+                 list_offsets_host.size(),
+                 stream_);
 
-        // fetch the flat codes
-        auto flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
-          flat_codes.data_handle(), list_size, idx.dim());
+      // Cap staging to ~16 MiB across flat + unpacked buffers so peak RMM stays bounded on large
+      // dims.
+      constexpr size_t kMaxStagingBytes = size_t{16} << 20;
+      const size_t row_bytes       = std::max<size_t>(1, size_t{2} * idx.dim() * sizeof(DataT));
+      const uint32_t batch_row_cap = std::min<uint32_t>(
+        total_rows,
+        std::max<uint32_t>(max_list_size, static_cast<uint32_t>(kMaxStagingBytes / row_bytes)));
 
-        raft::matrix::gather(
-          handle_,
-          raft::make_device_matrix_view<const DataT, uint32_t>(
-            (const DataT*)database.data(), static_cast<uint32_t>(ps.num_db_vecs), idx.dim()),
-          raft::make_device_vector_view<const IdxT, uint32_t>((const IdxT*)list_inds.data_handle(),
-                                                              list_size),
-          flat_codes_view);
+      auto flat_codes =
+        raft::make_device_matrix<DataT, uint32_t>(handle_, batch_row_cap, idx.dim());
+      auto unpacked_flat_codes =
+        raft::make_device_matrix<DataT, uint32_t>(handle_, batch_row_cap, idx.dim());
 
-        helpers::codepacker::pack(
-          handle_, make_const_mdspan(flat_codes_view), idx.veclen(), 0, list_data.view());
+      constexpr uint32_t kBlockSize = 256;
+      const uint32_t gather_grid_x  = std::min<uint32_t>(64u, raft::ceildiv(idx.dim(), kBlockSize));
 
-        interleaved_list_mask mask{
-          idx.dim(),
-          list_size,
-          raft::util::FastIntDiv<int32_t>(static_cast<int32_t>(idx.veclen()))};
+      uint32_t batch_begin = 0;
+      while (batch_begin < idx.n_lists()) {
+        const uint32_t batch_row_start = list_offsets_host[batch_begin];
+        uint32_t batch_end             = batch_begin;
+        uint32_t batch_max_list        = 0;
+        while (batch_end < idx.n_lists()) {
+          const uint32_t next_rows = list_offsets_host[batch_end + 1] - batch_row_start;
+          if (batch_end > batch_begin && next_rows > batch_row_cap) { break; }
+          batch_max_list = std::max(batch_max_list, list_sizes.data_handle()[batch_end]);
+          ++batch_end;
+        }
+        const uint32_t n_batch_lists = batch_end - batch_begin;
+        const uint32_t batch_rows    = list_offsets_host[batch_end] - batch_row_start;
 
-        // ensure that the correct number of indices are masked out
-        count_if_async(handle_, n_elems, mask, list_counts + kMasked);
+        if (batch_rows > 0) {
+          dim3 gather_grid(gather_grid_x, std::min<uint32_t>(n_batch_lists, 65535u));
+          gather_lists_batch_kernel<DataT, IdxT>
+            <<<gather_grid, kBlockSize, 0, stream_.get()>>>(database.data(),
+                                                            extend_index.list_sizes().data_handle(),
+                                                            list_offsets_dev.data_handle(),
+                                                            extend_index.inds_ptrs().data_handle(),
+                                                            batch_begin,
+                                                            n_batch_lists,
+                                                            batch_row_start,
+                                                            idx.dim(),
+                                                            flat_codes.data_handle());
+          RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-        // The packed data must match the data of the list built by `extend` where the mask is set.
-        // (The padding is not compared.)
-        auto& extend_data = extend_index.lists()[label]->data;
-        count_if_async(
-          handle_,
-          n_elems,
-          [mask,
-           list_data   = list_data.data_handle(),
-           extend_data = extend_data.data_handle()] __device__(uint32_t i) {
-            return mask(i) && !(list_data[i] == extend_data[i]);
-          },
-          list_counts + kPackMismatches);
+          for (uint32_t label = batch_begin; label < batch_end; label++) {
+            uint32_t list_size = list_sizes.data_handle()[label];
+            if (list_size == 0) { continue; }
+            const size_t elem_off =
+              static_cast<size_t>(list_offsets_host[label] - batch_row_start) * idx.dim();
+            auto& list_data      = lists[label]->data;
+            auto flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
+              flat_codes.data_handle() + elem_off, list_size, idx.dim());
+            auto unpacked_flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
+              unpacked_flat_codes.data_handle() + elem_off, list_size, idx.dim());
 
-        auto unpacked_flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
-          unpacked_flat_codes.data_handle(), list_size, idx.dim());
+            helpers::codepacker::pack(
+              handle_, make_const_mdspan(flat_codes_view), idx.veclen(), 0, list_data.view());
+            helpers::codepacker::unpack(
+              handle_, list_data.view(), idx.veclen(), 0, unpacked_flat_codes_view);
+          }
 
-        helpers::codepacker::unpack(
-          handle_, list_data.view(), idx.veclen(), 0, unpacked_flat_codes_view);
-
-        // The unpacked rows must match the flat codes that were packed.
-        count_if_async(
-          handle_,
-          list_size * idx.dim(),
-          [flat_codes          = flat_codes_view.data_handle(),
-           unpacked_flat_codes = unpacked_flat_codes_view.data_handle()] __device__(uint32_t i) {
-            return !(flat_codes[i] == unpacked_flat_codes[i]);
-          },
-          list_counts + kUnpackMismatches);
+          const uint32_t unpack_grid_x =
+            std::min<uint32_t>(64u, raft::ceildiv(batch_max_list * idx.dim(), kBlockSize));
+          dim3 unpack_grid(unpack_grid_x, std::min<uint32_t>(n_batch_lists, 65535u));
+          check_unpacked_batch_kernel<DataT>
+            <<<unpack_grid, kBlockSize, 0, stream_.get()>>>(flat_codes.data_handle(),
+                                                            unpacked_flat_codes.data_handle(),
+                                                            extend_index.list_sizes().data_handle(),
+                                                            list_offsets_dev.data_handle(),
+                                                            batch_begin,
+                                                            n_batch_lists,
+                                                            batch_row_start,
+                                                            idx.dim(),
+                                                            kNumCounts,
+                                                            kUnpackMismatches,
+                                                            counts.data_handle());
+          RAFT_CUDA_TRY(cudaPeekAtLastError());
+        }
+        batch_begin = batch_end;
       }
+
+      const uint32_t max_padded_elems = interleaved_group::roundUp(max_list_size) * idx.dim();
+      const uint32_t packed_grid_x =
+        std::min<uint32_t>(64u, raft::ceildiv(max_padded_elems, kBlockSize));
+      dim3 packed_grid(packed_grid_x, std::min<uint32_t>(idx.n_lists(), 65535u));
+      check_packed_lists_kernel<DataT><<<packed_grid, kBlockSize, 0, stream_.get()>>>(
+        idx.data_ptrs().data_handle(),
+        extend_index.data_ptrs().data_handle(),
+        extend_index.list_sizes().data_handle(),
+        idx.n_lists(),
+        idx.dim(),
+        raft::util::FastIntDiv<int32_t>(static_cast<int32_t>(idx.veclen())),
+        kNumCounts,
+        kMasked,
+        kPackMismatches,
+        counts.data_handle());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
     }
 
     auto counts_host = raft::make_host_matrix<uint32_t, uint32_t>(idx.n_lists(), kNumCounts);
@@ -593,7 +717,6 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
         auto removed_indices =
           raft::make_device_vector<IdxT, int64_t>(handle_, test_ivf_sample_filter::offset);
         raft::linalg::map_offset(handle_, removed_indices.view(), raft::identity_op{});
-        raft::resource::sync_stream(handle_);
 
         cuvs::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
           handle_, removed_indices.view(), ps.num_db_vecs);
@@ -748,16 +871,95 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
       filtered ? database.data() + test_ivf_sample_filter::offset * ps.dim : database.data();
     const IdxT db_rows =
       filtered ? ps.num_db_vecs - test_ivf_sample_filter::offset : ps.num_db_vecs;
-    cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                               distances_naive_dev.data(),
-                                               indices_naive_dev.data(),
-                                               search_queries.data(),
-                                               db_ptr,
-                                               ps.num_queries,
-                                               db_rows,
-                                               ps.dim,
-                                               ps.k,
-                                               ps.metric);
+    const bool bf_metric = ps.metric == cuvs::distance::DistanceType::L2Expanded ||
+                           ps.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                           ps.metric == cuvs::distance::DistanceType::InnerProduct ||
+                           ps.metric == cuvs::distance::DistanceType::CosineExpanded;
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<IdxT, int64_t>) {
+      if (bf_metric) {
+        cuvs::neighbors::brute_force::index_params bf_ip;
+        bf_ip.metric = ps.metric;
+        cuvs::neighbors::brute_force::search_params bf_sp;
+        if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
+          auto bf_db_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+            db_ptr, static_cast<int64_t>(db_rows), static_cast<int64_t>(ps.dim));
+          auto bf_index  = cuvs::neighbors::brute_force::build(handle_, bf_ip, bf_db_view);
+          auto bf_q_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+            search_queries.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.dim));
+          auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+            indices_naive_dev.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.k));
+          auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+            distances_naive_dev.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.k));
+          cuvs::neighbors::brute_force::search(
+            handle_, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+        } else {
+          // Cast integral inputs with plain static_cast<float> to match naive_distance.
+          const int64_t db_elems = static_cast<int64_t>(db_rows) * static_cast<int64_t>(ps.dim);
+          rmm::device_uvector<float> db_f(db_elems, stream_);
+          raft::linalg::map(handle_,
+                            raft::make_device_vector_view<float, int64_t>(db_f.data(), db_elems),
+                            raft::cast_op<float>{},
+                            raft::make_device_vector_view<const DataT, int64_t>(db_ptr, db_elems));
+          auto bf_db_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+            db_f.data(), static_cast<int64_t>(db_rows), static_cast<int64_t>(ps.dim));
+          auto bf_index = cuvs::neighbors::brute_force::build(handle_, bf_ip, bf_db_view);
+
+          constexpr size_t kMaxQueryCastBytes = size_t{16} << 20;
+          const int64_t q_batch_max           = std::max<int64_t>(
+            1, static_cast<int64_t>(kMaxQueryCastBytes / (size_t(ps.dim) * sizeof(float))));
+          const int64_t q_batch_rows =
+            std::min<int64_t>(static_cast<int64_t>(ps.num_queries), q_batch_max);
+          rmm::device_uvector<float> q_f(q_batch_rows * static_cast<int64_t>(ps.dim), stream_);
+          for (int64_t q_off = 0; q_off < static_cast<int64_t>(ps.num_queries);
+               q_off += q_batch_rows) {
+            const int64_t cur_q =
+              std::min<int64_t>(q_batch_rows, static_cast<int64_t>(ps.num_queries) - q_off);
+            const int64_t q_elems = cur_q * static_cast<int64_t>(ps.dim);
+            raft::linalg::map(handle_,
+                              raft::make_device_vector_view<float, int64_t>(q_f.data(), q_elems),
+                              raft::cast_op<float>{},
+                              raft::make_device_vector_view<const DataT, int64_t>(
+                                search_queries.data() + q_off * ps.dim, q_elems));
+            auto bf_q_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+              q_f.data(), cur_q, static_cast<int64_t>(ps.dim));
+            auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+              indices_naive_dev.data() + q_off * ps.k, cur_q, static_cast<int64_t>(ps.k));
+            auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+              distances_naive_dev.data() + q_off * ps.k, cur_q, static_cast<int64_t>(ps.k));
+            cuvs::neighbors::brute_force::search(
+              handle_, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+          }
+        }
+      } else {
+        cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
+                                                   distances_naive_dev.data(),
+                                                   indices_naive_dev.data(),
+                                                   search_queries.data(),
+                                                   db_ptr,
+                                                   ps.num_queries,
+                                                   db_rows,
+                                                   ps.dim,
+                                                   ps.k,
+                                                   ps.metric);
+      }
+    } else {
+      cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
+                                                 distances_naive_dev.data(),
+                                                 indices_naive_dev.data(),
+                                                 search_queries.data(),
+                                                 db_ptr,
+                                                 ps.num_queries,
+                                                 db_rows,
+                                                 ps.dim,
+                                                 ps.k,
+                                                 ps.metric);
+    }
     if (filtered) {
       raft::linalg::addScalar(indices_naive_dev.data(),
                               indices_naive_dev.data(),
