@@ -4,12 +4,6 @@
 
 set -euo pipefail
 
-# Usage: ci/test_cpp.sh [SHARD NUM_SHARDS]
-# With SHARD and NUM_SHARDS (1 <= SHARD <= NUM_SHARDS), only every NUM_SHARDS-th libcuvs test is
-# run, starting from test number SHARD, so the tests can be split across several CI jobs.
-SHARD=${1:-1}
-NUM_SHARDS=${2:-1}
-
 . /opt/conda/etc/profile.d/conda.sh
 
 rapids-logger "Configuring conda strict channel priority"
@@ -59,11 +53,9 @@ EXITCODE=0
 trap "EXITCODE=1" ERR
 set +e
 
-# Run Python build utilities tests (once, in the first shard)
-if [[ "${SHARD}" == "1" ]]; then
-  rapids-logger "Run libcuvs Python build utilities tests"
-  pytest cpp/tests/python
-fi
+# Run Python build utilities tests
+rapids-logger "Run libcuvs Python build utilities tests"
+pytest cpp/tests/python
 
 # Unless KvikIO's compatibility mode is ON, libcuvs opens files for device I/O through cuFile. That
 # initializes the cuFile driver, about 1 s in every test process that saves or loads an index, and
@@ -74,10 +66,10 @@ fi
 export KVIKIO_COMPAT_MODE="${KVIKIO_COMPAT_MODE:-ON}"
 
 # Run libcuvs gtests from libcuvs-tests package
-rapids-logger "Run libcuvs tests (shard ${SHARD} of ${NUM_SHARDS})"
+rapids-logger "Run libcuvs tests"
 pushd "$CONDA_PREFIX"/bin/gtests/libcuvs
-timeout -v --signal=SIGINT --kill-after=60s 100m ctest -j8 --output-on-failure -I "${SHARD},,${NUM_SHARDS}"
-if [[ "${SHARD}" == "1" && "${KVIKIO_COMPAT_MODE}" == "ON" ]]; then
+timeout -v --signal=SIGINT --kill-after=60s 100m ctest -j8 --output-on-failure
+if [[ "${KVIKIO_COMPAT_MODE}" == "ON" ]]; then
   rapids-logger "Run libcuvs file I/O tests with KVIKIO_COMPAT_MODE=AUTO"
   KVIKIO_COMPAT_MODE=AUTO ctest --output-on-failure -R '^UTIL_TEST$'
 fi
