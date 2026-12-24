@@ -18,8 +18,13 @@
 #include <cuda/stream>
 
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <optional>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <raft/core/logger.hpp>
@@ -52,12 +57,131 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
  public:
   AnnNNDescentBbqTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnNNDescentBbqInputs>::GetParam()),
-      database(raft::make_device_matrix<float, int64_t>(handle_, ps.n_rows, ps.dim))
+      ps(::testing::TestWithParam<AnnNNDescentBbqInputs>::GetParam())
   {
   }
 
+  static void TearDownTestSuite()
+  {
+    quantized_cache_.clear();
+    naive_cache_.clear();
+    cached_dataset_.reset();
+  }
+
  protected:
+  struct DatasetKey {
+    int n_rows;
+    int dim;
+    bool operator==(const DatasetKey&) const = default;
+  };
+
+  struct CachedDataset {
+    DatasetKey key;
+    raft::resources res;
+    raft::device_matrix<float, int64_t> database;
+    std::vector<float> host_data;
+
+    CachedDataset(DatasetKey k,
+                  raft::resources r,
+                  raft::device_matrix<float, int64_t>&& db,
+                  std::vector<float>&& h)
+      : key(k), res(std::move(r)), database(std::move(db)), host_data(std::move(h))
+    {
+    }
+  };
+
+  struct CachedNaive {
+    int k;
+    std::vector<uint32_t> indices;
+    std::vector<float> distances;
+  };
+
+  using QuantKey =
+    std::tuple<cuvs::distance::DistanceType, cuvs::preprocessing::quantize::bbq::bbq_code_layout>;
+
+  void ensureDataset()
+  {
+    const DatasetKey key{ps.n_rows, ps.dim};
+    if (cached_dataset_ && cached_dataset_->key == key) { return; }
+    quantized_cache_.clear();
+    naive_cache_.clear();
+    cached_dataset_.reset();
+
+    raft::resources cache_res;
+    auto cache_stream = raft::resource::get_cuda_stream(cache_res);
+    auto db           = raft::make_device_matrix<float, int64_t>(cache_res, ps.n_rows, ps.dim);
+    raft::random::RngState r(1234ULL);
+    raft::random::normal(
+      cache_res, r, db.data_handle(), static_cast<size_t>(ps.n_rows) * ps.dim, 0.1f, 2.0f);
+    std::vector<float> host_data(static_cast<size_t>(ps.n_rows) * ps.dim);
+    raft::update_host(host_data.data(), db.data_handle(), host_data.size(), cache_stream);
+    raft::resource::sync_stream(cache_res);
+    cached_dataset_ = std::make_unique<CachedDataset>(
+      key, std::move(cache_res), std::move(db), std::move(host_data));
+  }
+
+  const CachedNaive& getOrComputeNaive(cuvs::distance::DistanceType metric, int k)
+  {
+    auto it = naive_cache_.find(metric);
+    if (it != naive_cache_.end() && it->second.k == k) { return it->second; }
+
+    if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      auto l2_it = naive_cache_.find(cuvs::distance::DistanceType::L2Expanded);
+      if (l2_it != naive_cache_.end() && l2_it->second.k == k) {
+        CachedNaive entry;
+        entry.k       = k;
+        entry.indices = l2_it->second.indices;
+        entry.distances.resize(l2_it->second.distances.size());
+        for (size_t i = 0; i < entry.distances.size(); ++i) {
+          const float d      = l2_it->second.distances[i];
+          entry.distances[i] = d > 0.0f ? std::sqrt(d) : 0.0f;
+        }
+        return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+      }
+    }
+
+    const size_t queries_size = static_cast<size_t>(ps.n_rows) * k;
+    CachedNaive entry;
+    entry.k = k;
+    entry.indices.resize(queries_size);
+    entry.distances.resize(queries_size);
+
+    rmm::device_uvector<float> distances_naive_dev(queries_size, stream_);
+    rmm::device_uvector<uint32_t> indices_naive_dev(queries_size, stream_);
+    naive_knn<float, float, uint32_t>(handle_,
+                                      distances_naive_dev.data(),
+                                      indices_naive_dev.data(),
+                                      cached_dataset_->database.data_handle(),
+                                      cached_dataset_->database.data_handle(),
+                                      ps.n_rows,
+                                      ps.n_rows,
+                                      ps.dim,
+                                      k,
+                                      metric);
+    raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
+    raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    raft::resource::sync_stream(handle_);
+    return naive_cache_.insert_or_assign(metric, std::move(entry)).first->second;
+  }
+
+  const cuvs::neighbors::device_bbq_dataset<float, int64_t>& getOrQuantize(
+    cuvs::distance::DistanceType metric, cuvs::preprocessing::quantize::bbq::bbq_code_layout layout)
+  {
+    const QuantKey key{metric, layout};
+    auto it = quantized_cache_.find(key);
+    if (it != quantized_cache_.end()) { return *it->second; }
+
+    auto ds = std::make_unique<cuvs::neighbors::device_bbq_dataset<float, int64_t>>(
+      quantize_to_device(cached_dataset_->res,
+                         cached_dataset_->host_data.data(),
+                         ps.n_rows,
+                         ps.dim,
+                         metric,
+                         layout));
+    raft::resource::sync_stream(cached_dataset_->res);
+    return *quantized_cache_.emplace(key, std::move(ds)).first->second;
+  }
+
   void testNNDescent()
   {
     // nn-descent rejects packed_4b below sm_75.
@@ -76,47 +200,22 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
                      << " and second bits=" << second_bits;
       }
     }
-    size_t queries_size = ps.n_rows * ps.graph_degree;
+    ensureDataset();
+
+    size_t queries_size = static_cast<size_t>(ps.n_rows) * ps.graph_degree;
     std::vector<uint32_t> indices_NNDescent(queries_size);
     std::vector<float> distances_NNDescent(queries_size);
-    std::vector<uint32_t> indices_naive(queries_size);
-    std::vector<float> distances_naive(queries_size);
+    const auto& naive = getOrComputeNaive(ps.metric, ps.graph_degree);
 
     {
-      rmm::device_uvector<float> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<uint32_t> indices_naive_dev(queries_size, stream_);
-      naive_knn<float, float, uint32_t>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        database.data_handle(),
-                                        database.data_handle(),
-                                        ps.n_rows,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.graph_degree,
-                                        ps.metric);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
-
-    {
-      std::vector<float> host_data(static_cast<size_t>(ps.n_rows) * ps.dim);
-      raft::update_host(host_data.data(), database.data_handle(), host_data.size(), stream_);
-      raft::resource::sync_stream(handle_);
-
       // The second layout, when set, is the coarser document side; `layout` is then the query.
       const auto document_layout = ps.second_dataset_layout.value_or(ps.layout);
       validate_layout_pair(ps.layout, document_layout);
-      const auto document = quantize_to_device(
-        handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, document_layout);
-      std::optional<cuvs::neighbors::device_bbq_dataset<float, int64_t>> query;
-      if (ps.second_dataset_layout.has_value()) {
-        query =
-          quantize_to_device(handle_, host_data.data(), ps.n_rows, ps.dim, ps.metric, ps.layout);
-      }
+      const auto& document = getOrQuantize(ps.metric, document_layout);
       std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> query_view;
-      if (query.has_value()) { query_view = query->view(); }
+      if (ps.second_dataset_layout.has_value()) {
+        query_view = getOrQuantize(ps.metric, ps.layout).view();
+      }
       nn_descent::index_params index_params;
       index_params.metric                    = ps.metric;
       index_params.graph_degree              = ps.graph_degree;
@@ -133,9 +232,9 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
       raft::resource::sync_stream(handle_);
     }
 
-    EXPECT_TRUE(eval_neighbours(indices_naive,
+    EXPECT_TRUE(eval_neighbours(naive.indices,
                                 indices_NNDescent,
-                                distances_naive,
+                                naive.distances,
                                 distances_NNDescent,
                                 ps.n_rows,
                                 ps.graph_degree,
@@ -143,12 +242,7 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
                                 ps.min_recall));
   }
 
-  void SetUp() override
-  {
-    raft::random::RngState r(1234ULL);
-    raft::random::normal(handle_, r, database.data_handle(), ps.n_rows * ps.dim, 0.1f, 2.0f);
-    raft::resource::sync_stream(handle_);
-  }
+  void SetUp() override {}
 
   void TearDown() override { raft::resource::sync_stream(handle_); }
 
@@ -156,7 +250,11 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnNNDescentBbqInputs ps;
-  raft::device_matrix<float, int64_t> database;
+  static inline std::unique_ptr<CachedDataset> cached_dataset_{};
+  static inline std::map<cuvs::distance::DistanceType, CachedNaive> naive_cache_{};
+  static inline std::map<QuantKey,
+                         std::unique_ptr<cuvs::neighbors::device_bbq_dataset<float, int64_t>>>
+    quantized_cache_{};
 };
 
 // Estimated recall based on bruteforce (InnerProduct): 1: 0.23, 2: 0.52, 4: 0.85, 7: 0.98, 8: 0.99.
