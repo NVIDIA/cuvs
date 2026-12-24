@@ -32,9 +32,11 @@
 
 #include <thrust/sequence.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -121,9 +123,7 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
  public:
   AnnVamanaTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnVamanaInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnVamanaInputs>::GetParam())
   {
     const char* ci = std::getenv("CI");
     if (ci && std::string(ci) == "true") {
@@ -133,6 +133,12 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     } else {
       test_data_dir_ = std::string(TEST_DATA_DIR);
     }
+  }
+
+  static void TearDownTestSuite()
+  {
+    dataset_cache_.clear();
+    naive_cache_.clear();
   }
 
  protected:
@@ -154,15 +160,18 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
       index_params.codebooks = vamana::deserialize_codebooks(
         test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/64_float", ps.dim);
 
-    auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
-      (const DataT*)database.data(), ps.n_rows, ps.dim);
+    const auto& database       = dataset_->database;
+    const auto& search_queries = dataset_->search_queries;
+    auto database_view =
+      raft::make_device_matrix_view<const DataT, int64_t>(database.data(), ps.n_rows, ps.dim);
 
     vamana::index<DataT, IdxT> index(handle_);
     if (ps.host_dataset) {
       auto database_host = raft::make_host_matrix<DataT, int64_t>(ps.n_rows, ps.dim);
       raft::copy(database_host.data_handle(), database.data(), database.size(), stream_);
+      raft::resource::sync_stream(handle_);
       auto database_host_view = raft::make_host_matrix_view<const DataT, int64_t>(
-        (const DataT*)database_host.data_handle(), ps.n_rows, ps.dim);
+        database_host.data_handle(), ps.n_rows, ps.dim);
 
       index = vamana::build(handle_, index_params, database_host_view);
     } else {
@@ -186,39 +195,16 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     if (ps.graph_degree < 256) {  // CAGRA search result buffer cannot support larger graph degree
       size_t queries_size = ps.n_queries * ps.k;
       std::vector<IdxT> indices_Cagra(queries_size);
-      std::vector<IdxT> indices_naive(queries_size);
       std::vector<DistanceT> distances_Cagra(queries_size);
-      std::vector<DistanceT> distances_naive(queries_size);
-
-      {
-        rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-        rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-
-        cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                           distances_naive_dev.data(),
-                                                           indices_naive_dev.data(),
-                                                           search_queries.data(),
-                                                           database.data(),
-                                                           ps.n_queries,
-                                                           ps.n_rows,
-                                                           ps.dim,
-                                                           ps.k,
-                                                           ps.metric);
-        raft::update_host(
-          distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-        raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-        raft::resource::sync_stream(handle_);
-      }
+      const auto& naive = get_naive_knn();
 
       // Replace invalid edges with an edge to node 0
       auto graph_valid = raft::make_device_matrix<IdxT, int64_t>(
         handle_, index.graph().extent(0), index.graph().extent(1));
       raft::linalg::map(handle_, graph_valid.view(), edge_op{}, index.graph());
 
-      cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> cagra_base(handle_,
-                                                                              database_view);
       auto cagra_index = cagra::device_padded_index<DataT, IdxT>(
-        handle_, ps.metric, cagra_base.view, raft::make_const_mdspan(graph_valid.view()));
+        handle_, ps.metric, dataset_->cagra_base.view, raft::make_const_mdspan(graph_valid.view()));
 
       cagra::search_params search_params;
       search_params.algo        = ps.algo;
@@ -243,9 +229,9 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
       raft::resource::sync_stream(handle_);
 
       double min_recall = ps.min_recall;
-      EXPECT_TRUE(eval_neighbours(indices_naive,
+      EXPECT_TRUE(eval_neighbours(naive.indices,
                                   indices_Cagra,
-                                  distances_naive,
+                                  naive.distances,
                                   distances_Cagra,
                                   ps.n_queries,
                                   ps.k,
@@ -254,56 +240,143 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     }
   }
 
-  void SetUp() override
+  struct dataset_key {
+    int n_rows;
+    int dim;
+    int n_queries;
+    bool operator==(const dataset_key&) const = default;
+  };
+
+  struct cached_dataset {
+    dataset_key key;
+    raft::resources res;
+    rmm::device_uvector<DataT> database;
+    rmm::device_uvector<DataT> search_queries;
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> cagra_base;
+
+    cached_dataset(dataset_key k,
+                   raft::resources r,
+                   rmm::device_uvector<DataT>&& db,
+                   rmm::device_uvector<DataT>&& q)
+      : key(k),
+        res(r),
+        database(std::move(db)),
+        search_queries(std::move(q)),
+        cagra_base(
+          res,
+          raft::make_device_matrix_view<const DataT, int64_t>(database.data(), k.n_rows, k.dim))
+    {
+      raft::resource::sync_stream(res);
+    }
+  };
+
+  struct naive_key {
+    int n_rows;
+    int dim;
+    int n_queries;
+    int k;
+    cuvs::distance::DistanceType metric;
+    bool operator==(const naive_key&) const = default;
+  };
+
+  struct cached_naive {
+    naive_key key;
+    std::vector<IdxT> indices;
+    std::vector<DistanceT> distances;
+  };
+
+  inline static std::vector<std::shared_ptr<const cached_dataset>> dataset_cache_;
+  inline static std::vector<cached_naive> naive_cache_;
+
+  std::shared_ptr<const cached_dataset> get_dataset()
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
+    const dataset_key key{ps.n_rows, ps.dim, ps.n_queries};
+    auto it = std::find_if(dataset_cache_.begin(), dataset_cache_.end(), [&](const auto& entry) {
+      return entry->key == key;
+    });
+    if (it != dataset_cache_.end()) { return *it; }
+
+    raft::resources res;
+    auto s = raft::resource::get_cuda_stream(res);
+    rmm::device_uvector<DataT> db(static_cast<size_t>(ps.n_rows) * ps.dim, s);
+    rmm::device_uvector<DataT> q(static_cast<size_t>(ps.n_queries) * ps.dim, s);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::normal(
-        handle_, r, search_queries.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
+      raft::random::normal(res, r, db.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
+      raft::random::normal(res, r, q.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else if constexpr (std::is_same_v<DataT, half>) {
       // raft::random::normal requires std::is_floating_point (excludes half), so generate
       // the data as fp32 using the same distribution as the float path and cast to fp16.
-      rmm::device_uvector<float> database_f32(ps.n_rows * ps.dim, stream_);
-      rmm::device_uvector<float> queries_f32(ps.n_queries * ps.dim, stream_);
-      raft::random::normal(handle_, r, database_f32.data(), ps.n_rows * ps.dim, 0.1f, 2.0f);
-      raft::random::normal(handle_, r, queries_f32.data(), ps.n_queries * ps.dim, 0.1f, 2.0f);
+      rmm::device_uvector<float> database_f32(static_cast<size_t>(ps.n_rows) * ps.dim, s);
+      rmm::device_uvector<float> queries_f32(static_cast<size_t>(ps.n_queries) * ps.dim, s);
+      raft::random::normal(res, r, database_f32.data(), ps.n_rows * ps.dim, 0.1f, 2.0f);
+      raft::random::normal(res, r, queries_f32.data(), ps.n_queries * ps.dim, 0.1f, 2.0f);
       raft::linalg::map(
-        handle_,
-        raft::make_device_vector_view<half, int64_t>(database.data(), (int64_t)ps.n_rows * ps.dim),
+        res,
+        raft::make_device_vector_view<half, int64_t>(db.data(), (int64_t)ps.n_rows * ps.dim),
         cast_to_half_op{},
         raft::make_device_vector_view<const float, int64_t>(database_f32.data(),
                                                             (int64_t)ps.n_rows * ps.dim));
-      raft::linalg::map(handle_,
-                        raft::make_device_vector_view<half, int64_t>(
-                          search_queries.data(), (int64_t)ps.n_queries * ps.dim),
-                        cast_to_half_op{},
-                        raft::make_device_vector_view<const float, int64_t>(
-                          queries_f32.data(), (int64_t)ps.n_queries * ps.dim));
+      raft::linalg::map(
+        res,
+        raft::make_device_vector_view<half, int64_t>(q.data(), (int64_t)ps.n_queries * ps.dim),
+        cast_to_half_op{},
+        raft::make_device_vector_view<const float, int64_t>(queries_f32.data(),
+                                                            (int64_t)ps.n_queries * ps.dim));
     } else {
-      raft::random::uniformInt(
-        handle_, r, database.data(), ps.n_rows * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
-        handle_, r, search_queries.data(), ps.n_queries * ps.dim, DataT(1), DataT(20));
+      raft::random::uniformInt(res, r, db.data(), ps.n_rows * ps.dim, DataT(1), DataT(20));
+      raft::random::uniformInt(res, r, q.data(), ps.n_queries * ps.dim, DataT(1), DataT(20));
     }
-    raft::resource::sync_stream(handle_);
+
+    auto entry = std::make_shared<cached_dataset>(key, res, std::move(db), std::move(q));
+    dataset_cache_.push_back(entry);
+    return entry;
   }
+
+  const cached_naive& get_naive_knn()
+  {
+    const naive_key key{ps.n_rows, ps.dim, ps.n_queries, ps.k, ps.metric};
+    auto it = std::find_if(naive_cache_.begin(), naive_cache_.end(), [&](const auto& entry) {
+      return entry.key == key;
+    });
+    if (it != naive_cache_.end()) { return *it; }
+
+    size_t queries_size = static_cast<size_t>(ps.n_queries) * ps.k;
+    cached_naive entry{key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(queries_size)};
+    rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
+    rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
+
+    cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                       distances_naive_dev.data(),
+                                                       indices_naive_dev.data(),
+                                                       dataset_->search_queries.data(),
+                                                       dataset_->database.data(),
+                                                       ps.n_queries,
+                                                       ps.n_rows,
+                                                       ps.dim,
+                                                       ps.k,
+                                                       ps.metric);
+    raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
+    raft::resource::sync_stream(handle_);
+
+    naive_cache_.push_back(std::move(entry));
+    return naive_cache_.back();
+  }
+
+  void SetUp() override { dataset_ = get_dataset(); }
 
   void TearDown() override
   {
     raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
+    dataset_.reset();
   }
 
  private:
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnVamanaInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  std::shared_ptr<const cached_dataset> dataset_;
   std::string test_data_dir_;
 };
 
@@ -328,7 +401,7 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
     {100},
     {10},
     {cagra::search_algo::AUTO},
-    {10},
+    {100},
     {64},
     {1},
     {0.2});
@@ -356,7 +429,7 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
     {100},
     {10},
     {cagra::search_algo::AUTO},
-    {10},
+    {100},
     {32},
     {1},
     {0.2});
@@ -375,7 +448,7 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
     {100},
     {10},
     {cagra::search_algo::AUTO},
-    {10},
+    {100},
     {64},
     {1},
     {0.2});
@@ -394,7 +467,7 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
     {100},
     {10},
     {cagra::search_algo::AUTO},
-    {10},
+    {100},
     {64},
     {1},
     {0.2});
