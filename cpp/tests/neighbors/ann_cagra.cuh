@@ -51,6 +51,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -372,7 +373,12 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
   }
 
  protected:
-  template <typename SearchIdxT = IdxT>
+  /**
+   * Builds the index for `ps`, runs the serialize / deserialize round trip once, and then searches
+   * the loaded index and checks the results once per output index type: `SearchIdxT` and each of
+   * `MoreSearchIdxT`.
+   */
+  template <typename SearchIdxT = IdxT, typename... MoreSearchIdxT>
   void testCagra()
   {
     if constexpr (!std::is_same_v<DataT, float> && !std::is_same_v<DataT, half>) {
@@ -414,6 +420,98 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
         ((ps.n_rows < 33) || raft::round_up_safe(ps.n_rows, 32) <= ps.graph_degree * 3))
       GTEST_SKIP();
 
+    cagra::index_params index_params;
+    index_params.metric = ps.metric;  // Note: currently ony the cagra::index_params metric is
+                                      // not used for knn_graph building.
+    index_params.graph_degree              = ps.graph_degree;
+    index_params.intermediate_graph_degree = ps.graph_degree * 2;
+    switch (ps.build_algo) {
+      case graph_build_algo::IVF_PQ:
+        index_params.graph_build_params = graph_build_params::ivf_pq_params(
+          raft::matrix_extent<int64_t>(ps.n_rows, ps.dim), index_params.metric);
+        if (ps.ivf_pq_search_refine_ratio) {
+          std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            index_params.graph_build_params)
+            .refinement_rate = *ps.ivf_pq_search_refine_ratio;
+        }
+        break;
+      case graph_build_algo::NN_DESCENT: {
+        index_params.graph_build_params = graph_build_params::nn_descent_params(
+          index_params.intermediate_graph_degree, index_params.metric);
+        break;
+      }
+      case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
+        index_params.graph_build_params = graph_build_params::iterative_search_params();
+        break;
+      }
+      case graph_build_algo::BRUTE_FORCE:
+        index_params.graph_build_params = graph_build_params::brute_force_params{};
+        break;
+      case graph_build_algo::GPIPNN: {
+        index_params.graph_build_params = graph_build_params::gpipnn_params();
+        break;
+      }
+      case graph_build_algo::AUTO:
+        // do nothing
+        break;
+    };
+
+    cagra::search_params search_params;
+    search_params.algo        = ps.algo;
+    search_params.max_queries = ps.max_queries;
+    search_params.team_size   = ps.team_size;
+    search_params.smem_dtype  = ps.smem_dtype;
+
+    auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      (const DataT*)database.data(), ps.n_rows, ps.dim);
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> device_padded(handle_,
+                                                                               database_view);
+
+    tmp_index_file index_file;
+    {
+      std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
+      std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host_dataset;
+      cagra::device_padded_index<DataT, IdxT> built(handle_, index_params.metric);
+      if (ps.host_dataset) {
+        database_host.emplace(raft::make_host_matrix<DataT, int64_t>(ps.n_rows, ps.dim));
+        raft::copy(database_host->data_handle(), database.data(), database.size(), stream_);
+        raft::resource::sync_stream(handle_);
+        if (std::holds_alternative<cagra::graph_build_params::ace_params>(
+              index_params.graph_build_params)) {
+          ace_host_dataset.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
+            database_host->data_handle(), ps.n_rows, ps.dim));
+        }
+      }
+      cagra_build_into_index(handle_, index_params, ace_host_dataset, device_padded.view, built);
+
+      if (ps.use_source_indices) {
+        auto source_indices =
+          raft::make_device_vector<IdxT, int64_t>(handle_, static_cast<int64_t>(built.size()));
+        raft::linalg::map_offset(handle_, source_indices.view(), raft::cast_op<IdxT>{});
+        built.update_source_indices(handle_, raft::make_const_mdspan(source_indices.view()));
+      }
+
+      cagra::serialize(handle_, index_file.filename, built, ps.include_serialized_dataset);
+    }
+
+    cagra::device_padded_index<DataT, IdxT> index(handle_);
+    std::unique_ptr<cuvs::neighbors::device_padded_dataset<DataT, int64_t>> loaded_dataset;
+    cagra::deserialize(handle_, index_file.filename, &index, &loaded_dataset);
+
+    if (!ps.include_serialized_dataset) {
+      index = cagra::update_dataset(handle_, std::move(index), device_padded.view);
+    }
+    reference_recall = 1;
+
+    searchAndCheck<SearchIdxT>(search_params, index);
+    (searchAndCheck<MoreSearchIdxT>(search_params, index), ...);
+  }
+
+  /** Searches `index` into `SearchIdxT` outputs and checks the results against naive_knn. */
+  template <typename SearchIdxT>
+  void searchAndCheck(cagra::search_params const& search_params,
+                      cagra::device_padded_index<DataT, IdxT> const& index)
+  {
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<SearchIdxT> indices_Cagra(queries_size);
     std::vector<SearchIdxT> indices_naive(queries_size);
@@ -444,89 +542,6 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
       rmm::device_uvector<SearchIdxT> indices_dev(queries_size, stream_);
 
       {
-        cagra::index_params index_params;
-        index_params.metric = ps.metric;  // Note: currently ony the cagra::index_params metric is
-                                          // not used for knn_graph building.
-        index_params.graph_degree              = ps.graph_degree;
-        index_params.intermediate_graph_degree = ps.graph_degree * 2;
-        switch (ps.build_algo) {
-          case graph_build_algo::IVF_PQ:
-            index_params.graph_build_params = graph_build_params::ivf_pq_params(
-              raft::matrix_extent<int64_t>(ps.n_rows, ps.dim), index_params.metric);
-            if (ps.ivf_pq_search_refine_ratio) {
-              std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
-                index_params.graph_build_params)
-                .refinement_rate = *ps.ivf_pq_search_refine_ratio;
-            }
-            break;
-          case graph_build_algo::NN_DESCENT: {
-            index_params.graph_build_params = graph_build_params::nn_descent_params(
-              index_params.intermediate_graph_degree, index_params.metric);
-            break;
-          }
-          case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
-            index_params.graph_build_params = graph_build_params::iterative_search_params();
-            break;
-          }
-          case graph_build_algo::BRUTE_FORCE:
-            index_params.graph_build_params = graph_build_params::brute_force_params{};
-            break;
-          case graph_build_algo::GPIPNN: {
-            index_params.graph_build_params = graph_build_params::gpipnn_params();
-            break;
-          }
-          case graph_build_algo::AUTO:
-            // do nothing
-            break;
-        };
-
-        cagra::search_params search_params;
-        search_params.algo        = ps.algo;
-        search_params.max_queries = ps.max_queries;
-        search_params.team_size   = ps.team_size;
-        search_params.smem_dtype  = ps.smem_dtype;
-
-        auto database_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          (const DataT*)database.data(), ps.n_rows, ps.dim);
-        cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> device_padded(handle_,
-                                                                                   database_view);
-
-        tmp_index_file index_file;
-        {
-          std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
-          std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host_dataset;
-          cagra::device_padded_index<DataT, IdxT> index(handle_, index_params.metric);
-          if (ps.host_dataset) {
-            database_host.emplace(raft::make_host_matrix<DataT, int64_t>(ps.n_rows, ps.dim));
-            raft::copy(database_host->data_handle(), database.data(), database.size(), stream_);
-            raft::resource::sync_stream(handle_);
-            if (std::holds_alternative<cagra::graph_build_params::ace_params>(
-                  index_params.graph_build_params)) {
-              ace_host_dataset.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
-                database_host->data_handle(), ps.n_rows, ps.dim));
-            }
-          }
-          cagra_build_into_index(
-            handle_, index_params, ace_host_dataset, device_padded.view, index);
-
-          if (ps.use_source_indices) {
-            auto source_indices =
-              raft::make_device_vector<IdxT, int64_t>(handle_, static_cast<int64_t>(index.size()));
-            raft::linalg::map_offset(handle_, source_indices.view(), raft::cast_op<IdxT>{});
-            index.update_source_indices(handle_, raft::make_const_mdspan(source_indices.view()));
-          }
-
-          cagra::serialize(handle_, index_file.filename, index, ps.include_serialized_dataset);
-        }
-
-        cagra::device_padded_index<DataT, IdxT> index(handle_);
-        std::unique_ptr<cuvs::neighbors::device_padded_dataset<DataT, int64_t>> loaded_dataset;
-        cagra::deserialize(handle_, index_file.filename, &index, &loaded_dataset);
-
-        if (!ps.include_serialized_dataset) {
-          index = cagra::update_dataset(handle_, std::move(index), device_padded.view);
-        }
-
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
           search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view = raft::make_device_matrix_view<SearchIdxT, int64_t>(
@@ -540,8 +555,6 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
         raft::update_host(indices_Cagra.data(), indices_dev.data(), queries_size, stream_);
 
         raft::resource::sync_stream(handle_);
-
-        reference_recall = 1;
       }
 
       // for (int i = 0; i < min(ps.n_queries, 10); i++) {
@@ -1520,7 +1533,12 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
   }
 
  protected:
-  template <typename SearchIdxT = IdxT>
+  /**
+   * Builds the two half-indices for `ps`, merges them with `ps.merge_strategy`, and then searches
+   * the merged index and checks the results once per output index type: `SearchIdxT` and each of
+   * `MoreSearchIdxT`.
+   */
+  template <typename SearchIdxT = IdxT, typename... MoreSearchIdxT>
   void testCagra()
   {
     if constexpr (!std::is_same_v<DataT, float> && !std::is_same_v<DataT, half>) {
@@ -1581,6 +1599,119 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     // IVF_PQ requires the `n_rows >= n_lists`.
     if (ps.n_rows < 8 && ps.build_algo == graph_build_algo::IVF_PQ) GTEST_SKIP();
 
+    cagra::index_params index_params;
+    index_params.metric = ps.metric;  // Note: currently ony the cagra::index_params metric is
+                                      // not used for knn_graph building.
+    index_params.graph_degree              = ps.graph_degree;
+    index_params.intermediate_graph_degree = ps.graph_degree * 2;
+
+    switch (ps.build_algo) {
+      case graph_build_algo::IVF_PQ:
+        index_params.graph_build_params = graph_build_params::ivf_pq_params(
+          raft::matrix_extent<int64_t>(ps.n_rows, ps.dim), index_params.metric);
+        if (ps.ivf_pq_search_refine_ratio) {
+          std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            index_params.graph_build_params)
+            .refinement_rate = *ps.ivf_pq_search_refine_ratio;
+        }
+        break;
+      case graph_build_algo::NN_DESCENT: {
+        index_params.graph_build_params =
+          graph_build_params::nn_descent_params(index_params.intermediate_graph_degree);
+        break;
+      }
+      case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
+        index_params.graph_build_params = graph_build_params::iterative_search_params();
+        break;
+      }
+      case graph_build_algo::BRUTE_FORCE:
+        index_params.graph_build_params = graph_build_params::brute_force_params{};
+        break;
+      case graph_build_algo::GPIPNN: {
+        index_params.graph_build_params = graph_build_params::gpipnn_params();
+        break;
+      }
+      case graph_build_algo::AUTO:
+        // do nothing
+        break;
+    };
+
+    auto database0_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      (const DataT*)database.data(), database0_size, ps.dim);
+    auto database1_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      (const DataT*)database.data() + database0_view.size(), database1_size, ps.dim);
+
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> merge_padded0(handle_,
+                                                                               database0_view);
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> merge_padded1(handle_,
+                                                                               database1_view);
+
+    cagra::device_padded_index<DataT, IdxT> index0(handle_, index_params.metric);
+    cagra::device_padded_index<DataT, IdxT> index1(handle_, index_params.metric);
+    std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
+    std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host0, ace_host1;
+    if (ps.host_dataset) {
+      database_host.emplace(raft::make_host_matrix<DataT, int64_t>(handle_, ps.n_rows, ps.dim));
+      raft::copy(database_host->data_handle(), database.data(), database.size(), stream_);
+      raft::resource::sync_stream(handle_);
+      if (std::holds_alternative<cagra::graph_build_params::ace_params>(
+            index_params.graph_build_params)) {
+        ace_host0.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
+          database_host->data_handle(), database0_size, ps.dim));
+        ace_host1.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
+          database_host->data_handle() + database0_size * ps.dim, database1_size, ps.dim));
+      }
+    }
+    cagra_build_into_index(handle_, index_params, ace_host0, merge_padded0.view, index0);
+    cagra_build_into_index(handle_, index_params, ace_host1, merge_padded1.view, index1);
+
+    cagra::search_params search_params;
+    search_params.algo        = ps.algo;
+    search_params.max_queries = ps.max_queries;
+    search_params.team_size   = ps.team_size;
+    search_params.itopk_size  = ps.itopk_size;
+
+    std::vector<cagra::device_padded_index<DataT, IdxT>*> indices_to_merge{&index0, &index1};
+
+    if (ps.merge_strategy == cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL) {
+      // The merged index holds only a view, so merged_dataset must outlive it.
+      // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
+      // and index1's own device dataset storage, in indices_to_merge order.
+      std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
+      for (auto* idx : indices_to_merge) {
+        ds_views.push_back(idx->dataset());
+      }
+      auto merged_dataset = cuvs::neighbors::concatenate_datasets<DataT>(handle_, ds_views);
+      auto merged_view    = std::as_const(*merged_dataset).view();
+      auto merged_idx =
+        ps.physical_merge_params.has_value()
+          ? cagra::merge(
+              handle_, index_params, indices_to_merge, merged_view, *ps.physical_merge_params)
+          : cagra::merge(handle_, index_params, indices_to_merge, merged_view);
+      auto search = [&](auto queries, auto neighbors, auto distances) {
+        cagra::search(handle_, search_params, merged_idx, queries, neighbors, distances);
+      };
+      searchAndCheck<SearchIdxT>(search);
+      (searchAndCheck<MoreSearchIdxT>(search), ...);
+    } else {
+      auto search = [&](auto queries, auto neighbors, auto distances) {
+        using out_index_type = typename decltype(neighbors)::value_type;
+        cuvs::neighbors::composite::composite_index<DataT, IdxT, out_index_type> composite(
+          indices_to_merge);
+        composite.search(handle_, search_params, queries, neighbors, distances);
+      };
+      searchAndCheck<SearchIdxT>(search);
+      (searchAndCheck<MoreSearchIdxT>(search), ...);
+    }
+  }
+
+  /**
+   * Runs `search(queries, neighbors, distances)` into `SearchIdxT` outputs and checks the results
+   * against naive_knn over the whole (unsplit) database.
+   */
+  template <typename SearchIdxT, typename SearchFn>
+  void searchAndCheck(SearchFn&& search)
+  {
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<SearchIdxT> indices_Cagra(queries_size);
     std::vector<SearchIdxT> indices_naive(queries_size);
@@ -1611,77 +1742,6 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
       rmm::device_uvector<SearchIdxT> indices_dev(queries_size, stream_);
 
       {
-        cagra::index_params index_params;
-        index_params.metric = ps.metric;  // Note: currently ony the cagra::index_params metric is
-                                          // not used for knn_graph building.
-        index_params.graph_degree              = ps.graph_degree;
-        index_params.intermediate_graph_degree = ps.graph_degree * 2;
-
-        switch (ps.build_algo) {
-          case graph_build_algo::IVF_PQ:
-            index_params.graph_build_params = graph_build_params::ivf_pq_params(
-              raft::matrix_extent<int64_t>(ps.n_rows, ps.dim), index_params.metric);
-            if (ps.ivf_pq_search_refine_ratio) {
-              std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
-                index_params.graph_build_params)
-                .refinement_rate = *ps.ivf_pq_search_refine_ratio;
-            }
-            break;
-          case graph_build_algo::NN_DESCENT: {
-            index_params.graph_build_params =
-              graph_build_params::nn_descent_params(index_params.intermediate_graph_degree);
-            break;
-          }
-          case graph_build_algo::ITERATIVE_CAGRA_SEARCH: {
-            index_params.graph_build_params = graph_build_params::iterative_search_params();
-            break;
-          }
-          case graph_build_algo::BRUTE_FORCE:
-            index_params.graph_build_params = graph_build_params::brute_force_params{};
-            break;
-          case graph_build_algo::GPIPNN: {
-            index_params.graph_build_params = graph_build_params::gpipnn_params();
-            break;
-          }
-          case graph_build_algo::AUTO:
-            // do nothing
-            break;
-        };
-
-        const double split_ratio         = 0.55;
-        const std::size_t database0_size = ps.n_rows * split_ratio;
-        const std::size_t database1_size = ps.n_rows - database0_size;
-
-        auto database0_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          (const DataT*)database.data(), database0_size, ps.dim);
-
-        auto database1_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          (const DataT*)database.data() + database0_view.size(), database1_size, ps.dim);
-
-        cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> merge_padded0(handle_,
-                                                                                   database0_view);
-        cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> merge_padded1(handle_,
-                                                                                   database1_view);
-
-        cagra::device_padded_index<DataT, IdxT> index0(handle_, index_params.metric);
-        cagra::device_padded_index<DataT, IdxT> index1(handle_, index_params.metric);
-        std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
-        std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host0, ace_host1;
-        if (ps.host_dataset) {
-          database_host.emplace(raft::make_host_matrix<DataT, int64_t>(handle_, ps.n_rows, ps.dim));
-          raft::copy(database_host->data_handle(), database.data(), database.size(), stream_);
-          raft::resource::sync_stream(handle_);
-          if (std::holds_alternative<cagra::graph_build_params::ace_params>(
-                index_params.graph_build_params)) {
-            ace_host0.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
-              database_host->data_handle(), database0_size, ps.dim));
-            ace_host1.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
-              database_host->data_handle() + database0_size * ps.dim, database1_size, ps.dim));
-          }
-        }
-        cagra_build_into_index(handle_, index_params, ace_host0, merge_padded0.view, index0);
-        cagra_build_into_index(handle_, index_params, ace_host1, merge_padded1.view, index1);
-
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
           search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view = raft::make_device_matrix_view<SearchIdxT, int64_t>(
@@ -1689,41 +1749,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
           distances_dev.data(), ps.n_queries, ps.k);
 
-        cagra::search_params search_params;
-        search_params.algo        = ps.algo;
-        search_params.max_queries = ps.max_queries;
-        search_params.team_size   = ps.team_size;
-        search_params.itopk_size  = ps.itopk_size;
-
-        std::vector<cagra::device_padded_index<DataT, IdxT>*> indices_to_merge{&index0, &index1};
-
-        if (ps.merge_strategy == cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL) {
-          // The merged index holds only a view, so merged_dataset must outlive it.
-          // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
-          // and index1's own device dataset storage, in indices_to_merge order.
-          std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
-          for (auto* idx : indices_to_merge) {
-            ds_views.push_back(idx->dataset());
-          }
-          auto merged_dataset = cuvs::neighbors::concatenate_datasets<DataT>(handle_, ds_views);
-          auto merged_view    = std::as_const(*merged_dataset).view();
-          auto merged_idx =
-            ps.physical_merge_params.has_value()
-              ? cagra::merge(
-                  handle_, index_params, indices_to_merge, merged_view, *ps.physical_merge_params)
-              : cagra::merge(handle_, index_params, indices_to_merge, merged_view);
-          cagra::search(handle_,
-                        search_params,
-                        merged_idx,
-                        search_queries_view,
-                        indices_out_view,
-                        dists_out_view);
-        } else {
-          cuvs::neighbors::composite::composite_index<DataT, IdxT, SearchIdxT> composite(
-            indices_to_merge);
-          composite.search(
-            handle_, search_params, search_queries_view, indices_out_view, dists_out_view);
-        }
+        search(search_queries_view, indices_out_view, dists_out_view);
 
         raft::update_host(distances_Cagra.data(), distances_dev.data(), queries_size, stream_);
         raft::update_host(indices_Cagra.data(), indices_dev.data(), queries_size, stream_);
@@ -2213,6 +2239,88 @@ inline std::vector<AnnCagraInputs> generate_filtering_inputs()
 const std::vector<AnnCagraInputs> inputs           = generate_inputs();
 const std::vector<AnnCagraInputs> inputs_addnode   = generate_addnode_inputs();
 const std::vector<AnnCagraInputs> inputs_filtering = generate_filtering_inputs();
+
+/**
+ * Returns `in` without the entries whose `key(entry)` equals that of an earlier entry. The first
+ * occurrence is kept, and the order is preserved.
+ */
+template <typename KeyFn>
+auto unique_inputs(std::vector<AnnCagraInputs> const& in, KeyFn key) -> std::vector<AnnCagraInputs>
+{
+  std::vector<AnnCagraInputs> out;
+  for (auto const& p : in) {
+    if (std::none_of(
+          out.begin(), out.end(), [&](AnnCagraInputs const& q) { return key(q) == key(p); })) {
+      out.push_back(p);
+    }
+  }
+  return out;
+}
+
+/**
+ * Inputs of AnnCagraTest: `inputs` without the cases AnnCagraTest cannot tell apart. The fixture
+ * does not read merge_strategy, physical_merge_params, search_width or itopk_size (it leaves
+ * search_params.itopk_size at its default), and host_dataset only adds an unused device-to-host
+ * copy because no input selects ACE.
+ */
+inline auto generate_cagra_test_inputs() -> std::vector<AnnCagraInputs>
+{
+  return unique_inputs(inputs, [](AnnCagraInputs const& p) {
+    return std::make_tuple(p.n_queries,
+                           p.n_rows,
+                           p.dim,
+                           p.k,
+                           p.graph_degree,
+                           p.build_algo,
+                           p.algo,
+                           p.max_queries,
+                           p.team_size,
+                           p.metric,
+                           p.include_serialized_dataset,
+                           p.use_source_indices,
+                           p.min_recall,
+                           p.ivf_pq_search_refine_ratio,
+                           p.smem_dtype);
+  });
+}
+
+/**
+ * Inputs of AnnCagraIndexMergeTest: `inputs` without the cases the fixture cannot tell apart. It
+ * does not read include_serialized_dataset, use_source_indices, search_width or smem_dtype, and
+ * host_dataset only adds an unused device-to-host copy. PHYSICAL / LOGICAL pairs stay separate.
+ */
+inline auto generate_index_merge_inputs() -> std::vector<AnnCagraInputs>
+{
+  return unique_inputs(inputs, [](AnnCagraInputs const& p) {
+    auto const& mp = p.physical_merge_params;
+    return std::make_tuple(p.n_queries,
+                           p.n_rows,
+                           p.dim,
+                           p.k,
+                           p.graph_degree,
+                           p.build_algo,
+                           p.algo,
+                           p.max_queries,
+                           p.team_size,
+                           p.itopk_size,
+                           p.metric,
+                           p.min_recall,
+                           p.ivf_pq_search_refine_ratio,
+                           p.merge_strategy,
+                           mp.has_value() ? std::optional{std::make_tuple(mp->algo,
+                                                                          mp->levels,
+                                                                          mp->root_fanout,
+                                                                          mp->lower_fanout,
+                                                                          mp->leader_fraction,
+                                                                          mp->max_leaders,
+                                                                          mp->leaf_size,
+                                                                          mp->leaf_degree)}
+                                          : std::nullopt);
+  });
+}
+
+const std::vector<AnnCagraInputs> inputs_cagra_test  = generate_cagra_test_inputs();
+const std::vector<AnnCagraInputs> inputs_index_merge = generate_index_merge_inputs();
 
 // ===================================================================================
 // Multi-partition CAGRA search (cagra::search over a std::vector<const index*>).
