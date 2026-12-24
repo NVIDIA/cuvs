@@ -50,12 +50,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -194,6 +196,17 @@ RAFT_KERNEL GenerateRoundingErrorFreeDataset_kernel(T* const ptr,
 
   const float u32 = *reinterpret_cast<const typename fpi_mapper<T>::type*>(ptr + tid);
   ptr[tid]        = u32 / resolution;
+}
+
+template <typename T>
+inline bool is_rounding_error_free_supported(uint32_t dim, bool diff_flag = true)
+{
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
+    const auto bitshift = (fpi_mapper<T>::kBitshiftBase - std::log2(dim) - (diff_flag ? 1 : 0)) / 2;
+    return bitshift > 1;
+  } else {
+    return true;
+  }
 }
 
 template <typename T>
@@ -388,16 +401,22 @@ class test_index_cache {
                     KeyT const& key,
                     DataT const* dataset,
                     std::size_t size,
-                    BuildFn&& build) -> ValueT&
+                    BuildFn&& build,
+                    bool immutable_source = false) -> ValueT&
   {
     for (auto& e : entries_) {
       if (e->key == key && e->dataset.size() == size &&
-          bitwise_equal(res, e->dataset.data(), dataset, size)) {
+          ((immutable_source && e->immutable_src_ptr == dataset) ||
+           bitwise_equal(res, e->dataset.data(), dataset, size))) {
+        if (immutable_source) { e->immutable_src_ptr = dataset; }
         return *e->value;
       }
     }
     cuda::stream_ref stream = raft::resource::get_cuda_stream(res);
-    auto e = std::make_unique<entry>(entry{key, rmm::device_uvector<DataT>(size, stream), nullptr});
+    auto e                  = std::make_unique<entry>(entry{key,
+                                           immutable_source ? dataset : nullptr,
+                                           rmm::device_uvector<DataT>(size, stream),
+                                           nullptr});
     raft::copy(e->dataset.data(), dataset, size, stream);
     e->value = std::make_unique<ValueT>(build(static_cast<DataT const*>(e->dataset.data())));
     raft::resource::sync_stream(res);
@@ -410,6 +429,7 @@ class test_index_cache {
  private:
   struct entry {
     KeyT key;
+    DataT const* immutable_src_ptr;
     rmm::device_uvector<DataT> dataset;
     std::unique_ptr<ValueT> value;
   };
@@ -429,6 +449,131 @@ class test_index_cache {
 };
 
 /**
+ * Per-test-suite cache of deterministically generated (database, search_queries) pairs and
+ * exact brute-force naive_knn ground truths. Cleared in TearDownTestSuite().
+ */
+template <typename DistanceT, typename DataT, typename IdxT>
+class test_dataset_and_naive_cache {
+ public:
+  using dataset_key = std::tuple<int, int, int, bool>;  // n_rows, dim, n_queries, is_inner_product
+  using naive_key =
+    std::tuple<int, int, int, int, cuvs::distance::DistanceType, int64_t, bool>;  // n_rows, dim,
+                                                                                  // n_queries, k,
+                                                                                  // metric,
+                                                                                  // filter_offset,
+                                                                                  // shift_indices
+
+  struct dataset_entry {
+    raft::resources res;
+    rmm::device_uvector<DataT> database;
+    rmm::device_uvector<DataT> search_queries;
+
+    dataset_entry(raft::resources&& r,
+                  rmm::device_uvector<DataT>&& db,
+                  rmm::device_uvector<DataT>&& q)
+      : res(std::move(r)), database(std::move(db)), search_queries(std::move(q))
+    {
+    }
+  };
+
+  struct naive_entry {
+    std::vector<IdxT> indices;
+    std::vector<DistanceT> distances;
+  };
+
+  auto get_or_init_dataset(int n_rows, int dim, int n_queries, cuvs::distance::DistanceType metric)
+    -> dataset_entry const&
+  {
+    const dataset_key key{
+      n_rows, dim, n_queries, metric == cuvs::distance::DistanceType::InnerProduct};
+    auto it = datasets_.find(key);
+    if (it != datasets_.end()) { return *it->second; }
+
+    raft::resources cache_res;
+    auto cache_stream = raft::resource::get_cuda_stream(cache_res);
+    rmm::device_uvector<DataT> db(static_cast<size_t>(n_rows) * dim, cache_stream);
+    rmm::device_uvector<DataT> q(static_cast<size_t>(n_queries) * dim, cache_stream);
+    raft::random::RngState r(1234ULL);
+    InitDataset(cache_res, db.data(), n_rows, dim, metric, r);
+    InitDataset(cache_res, q.data(), n_queries, dim, metric, r);
+    raft::resource::sync_stream(cache_res);
+
+    auto entry = std::make_unique<dataset_entry>(std::move(cache_res), std::move(db), std::move(q));
+    return *datasets_.emplace(key, std::move(entry)).first->second;
+  }
+
+  template <typename SearchIdxT>
+  void get_or_compute_naive(raft::resources const& handle,
+                            DataT const* database_ptr,
+                            DataT const* queries_ptr,
+                            int n_rows,
+                            int dim,
+                            int n_queries,
+                            int k,
+                            cuvs::distance::DistanceType metric,
+                            std::vector<SearchIdxT>& indices_out,
+                            std::vector<DistanceT>& distances_out,
+                            int64_t filter_offset = 0,
+                            bool shift_indices    = false)
+  {
+    const naive_key key{n_rows, dim, n_queries, k, metric, filter_offset, shift_indices};
+    auto it = naive_.find(key);
+    if (it == naive_.end()) {
+      const size_t queries_size = static_cast<size_t>(n_queries) * k;
+      naive_entry entry;
+      entry.indices.resize(queries_size);
+      entry.distances.resize(queries_size);
+
+      auto stream = raft::resource::get_cuda_stream(handle);
+      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream);
+      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream);
+      auto const* db_ptr = database_ptr + static_cast<size_t>(filter_offset) * dim;
+      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle,
+                                                         distances_naive_dev.data(),
+                                                         indices_naive_dev.data(),
+                                                         queries_ptr,
+                                                         db_ptr,
+                                                         n_queries,
+                                                         static_cast<int>(n_rows - filter_offset),
+                                                         dim,
+                                                         k,
+                                                         metric);
+      if (shift_indices && filter_offset > 0) {
+        raft::linalg::addScalar(indices_naive_dev.data(),
+                                indices_naive_dev.data(),
+                                static_cast<IdxT>(filter_offset),
+                                queries_size,
+                                stream.get());
+      }
+      raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream);
+      raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream);
+      raft::resource::sync_stream(handle);
+      it = naive_.emplace(key, std::move(entry)).first;
+    }
+
+    distances_out = it->second.distances;
+    if constexpr (std::is_same_v<SearchIdxT, IdxT>) {
+      indices_out = it->second.indices;
+    } else {
+      indices_out.resize(it->second.indices.size());
+      for (size_t i = 0; i < it->second.indices.size(); ++i) {
+        indices_out[i] = static_cast<SearchIdxT>(it->second.indices[i]);
+      }
+    }
+  }
+
+  void clear()
+  {
+    naive_.clear();
+    datasets_.clear();
+  }
+
+ private:
+  std::map<dataset_key, std::unique_ptr<dataset_entry>> datasets_;
+  std::map<naive_key, naive_entry> naive_;
+};
+
+/**
  * Key of an index the AnnCagraInputs fixtures build: the fields their index_params and build steps
  * are derived from. The dataset itself is compared by test_index_cache.
  */
@@ -441,6 +586,17 @@ using cagra_build_key = std::tuple<int,                           // n_rows
                                    bool,                          // host_dataset
                                    bool>;                         // use_source_indices
 
+using cagra_physical_merge_key = std::tuple<cagra_build_key,
+                                            bool,               // has physical_merge_params
+                                            cagra::merge_algo,  // algo
+                                            uint32_t,           // levels
+                                            uint32_t,           // root_fanout
+                                            uint32_t,           // lower_fanout
+                                            double,             // leader_fraction
+                                            uint32_t,           // max_leaders
+                                            uint32_t,           // leaf_size
+                                            uint32_t>;          // leaf_degree
+
 inline auto make_cagra_build_key(AnnCagraInputs const& ps) -> cagra_build_key
 {
   return {ps.n_rows,
@@ -452,6 +608,28 @@ inline auto make_cagra_build_key(AnnCagraInputs const& ps) -> cagra_build_key
           ps.host_dataset,
           ps.use_source_indices};
 }
+
+inline auto make_cagra_physical_merge_key(AnnCagraInputs const& ps) -> cagra_physical_merge_key
+{
+  const auto mp = ps.physical_merge_params.value_or(cagra::merge_params{});
+  return {make_cagra_build_key(ps),
+          ps.physical_merge_params.has_value(),
+          mp.algo,
+          mp.levels,
+          mp.root_fanout,
+          mp.lower_fanout,
+          mp.leader_fraction,
+          mp.max_leaders,
+          mp.leaf_size,
+          mp.leaf_degree};
+}
+
+/** Cached physically merged CAGRA index and its owning concatenated dataset. */
+template <typename DataT, typename IdxT>
+struct cagra_merged_index {
+  std::unique_ptr<cuvs::neighbors::device_padded_dataset<DataT, int64_t>> dataset;
+  cagra::device_padded_index<DataT, IdxT> index;
+};
 
 /** The two half-indices merged by AnnCagraIndexMergeTest and AnnCagraIndexFilteredMergeTest. */
 template <typename DataT, typename IdxT>
@@ -510,9 +688,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
  public:
   AnnCagraTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam())
   {
   }
 
@@ -635,8 +811,12 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
     };
     // Built once per distinct build and shared with the cases that only differ in search
     // parameters (see build_cache()); serialize and search below do not modify it.
-    auto const& built = build_cache().get_or_build(
-      handle_, make_cagra_build_key(ps), database.data(), database.size(), build_index);
+    auto const& built = build_cache().get_or_build(handle_,
+                                                   make_cagra_build_key(ps),
+                                                   dataset_->database.data(),
+                                                   dataset_->database.size(),
+                                                   build_index,
+                                                   true);
 
     tmp_index_file index_file;
     cagra::serialize(handle_, index_file.filename, built.index, ps.include_serialized_dataset);
@@ -661,28 +841,20 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
   {
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<SearchIdxT> indices_Cagra(queries_size);
-    std::vector<SearchIdxT> indices_naive(queries_size);
+    std::vector<SearchIdxT> indices_naive;
     std::vector<DistanceT> distances_Cagra(queries_size);
-    std::vector<DistanceT> distances_naive(queries_size);
+    std::vector<DistanceT> distances_naive;
 
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<SearchIdxT> indices_naive_dev(queries_size, stream_);
-
-      cuvs::neighbors::naive_knn<DistanceT, DataT, SearchIdxT>(handle_,
-                                                               distances_naive_dev.data(),
-                                                               indices_naive_dev.data(),
-                                                               search_queries.data(),
-                                                               database.data(),
-                                                               ps.n_queries,
-                                                               ps.n_rows,
-                                                               ps.dim,
-                                                               ps.k,
-                                                               ps.metric);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
+                                                     dataset_->database.data(),
+                                                     dataset_->search_queries.data(),
+                                                     ps.n_rows,
+                                                     ps.dim,
+                                                     ps.n_queries,
+                                                     ps.k,
+                                                     ps.metric,
+                                                     indices_naive,
+                                                     distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -690,7 +862,7 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
       {
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          search_queries.data(), ps.n_queries, ps.dim);
+          dataset_->search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view = raft::make_device_matrix_view<SearchIdxT, int64_t>(
           indices_dev.data(), ps.n_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
@@ -727,8 +899,8 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
                                   min_recall));
       // Don't evaluate distances for CAGRA-Q for now as the error can be somewhat large
       EXPECT_TRUE(eval_distances(handle_,
-                                 database.data(),
-                                 search_queries.data(),
+                                 dataset_->database.data(),
+                                 dataset_->search_queries.data(),
                                  indices_dev.data(),
                                  distances_dev.data(),
                                  ps.n_rows,
@@ -742,23 +914,18 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
   void SetUp() override
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(ps.n_queries * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
-  {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
-  }
+  void TearDown() override { raft::resource::sync_stream(handle_); }
 
  public:
-  static void TearDownTestSuite() { build_cache().clear(); }
+  static void TearDownTestSuite()
+  {
+    build_cache().clear();
+    dataset_cache().clear();
+  }
 
  private:
   /** An index built by testCagra (source indices already applied) and the storage it views. */
@@ -766,18 +933,23 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
     cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> padded;
     cagra::device_padded_index<DataT, IdxT> index;
   };
-  using build_cache_t = test_index_cache<cagra_build_key, DataT, cached_index>;
+  using build_cache_t   = test_index_cache<cagra_build_key, DataT, cached_index>;
+  using dataset_cache_t = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
   static auto build_cache() -> build_cache_t&
   {
     static build_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
     return cache;
   }
 
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
   double reference_recall;
 };
 
@@ -786,9 +958,7 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
  public:
   AnnCagraAddNodesTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam())
   {
   }
 
@@ -835,28 +1005,20 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<IdxT> indices_Cagra(queries_size);
-    std::vector<IdxT> indices_naive(queries_size);
+    std::vector<IdxT> indices_naive;
     std::vector<DistanceT> distances_Cagra(queries_size);
-    std::vector<DistanceT> distances_naive(queries_size);
+    std::vector<DistanceT> distances_naive;
 
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indices_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    dataset_cache().get_or_compute_naive<IdxT>(handle_,
+                                               dataset_->database.data(),
+                                               dataset_->search_queries.data(),
+                                               ps.n_rows,
+                                               ps.dim,
+                                               ps.n_queries,
+                                               ps.k,
+                                               ps.metric,
+                                               indices_naive,
+                                               distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -909,30 +1071,53 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
         const double initial_dataset_ratio      = 0.90;
         const std::size_t initial_database_size = ps.n_rows * initial_dataset_ratio;
 
-        auto initial_database_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          (const DataT*)database.data(), initial_database_size, ps.dim);
-        cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> initial_padded(
-          handle_, initial_database_view);
-
-        std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
-        std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host_dataset;
-        cagra::device_padded_index<DataT, IdxT> index(handle_);
-        if (ps.host_dataset) {
-          database_host.emplace(raft::make_host_matrix<DataT, int64_t>(ps.n_rows, ps.dim));
-          raft::copy(
-            database_host->data_handle(), database.data(), initial_database_view.size(), stream_);
-          raft::resource::sync_stream(handle_);
-          if (std::holds_alternative<cagra::graph_build_params::ace_params>(
-                index_params.graph_build_params)) {
-            ace_host_dataset.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
-              database_host->data_handle(), initial_database_size, ps.dim));
+        auto build_initial = [&](DataT const* data) {
+          auto initial_database_view = raft::make_device_matrix_view<const DataT, int64_t>(
+            data, initial_database_size, ps.dim);
+          cached_index c{{handle_, initial_database_view},
+                         cagra::device_padded_index<DataT, IdxT>(handle_, index_params.metric)};
+          std::optional<raft::host_matrix<DataT, int64_t>> database_host{std::nullopt};
+          std::optional<raft::host_matrix_view<const DataT, int64_t>> ace_host_dataset;
+          if (ps.host_dataset) {
+            database_host.emplace(raft::make_host_matrix<DataT, int64_t>(ps.n_rows, ps.dim));
+            raft::copy(database_host->data_handle(), data, initial_database_view.size(), stream_);
+            raft::resource::sync_stream(handle_);
+            if (std::holds_alternative<cagra::graph_build_params::ace_params>(
+                  index_params.graph_build_params)) {
+              ace_host_dataset.emplace(raft::make_host_matrix_view<const DataT, int64_t>(
+                database_host->data_handle(), initial_database_size, ps.dim));
+            }
           }
+          cagra_build_into_index(handle_, index_params, ace_host_dataset, c.padded.view, c.index);
+          return c;
+        };
+
+        auto init_key = make_cagra_build_key(ps);
+        // host_dataset only changes the build path when ACE is selected.
+        if (!std::holds_alternative<cagra::graph_build_params::ace_params>(
+              index_params.graph_build_params)) {
+          std::get<6>(init_key) = false;
         }
-        cagra_build_into_index(handle_, index_params, ace_host_dataset, initial_padded.view, index);
+        auto const& built_initial = initial_build_cache().get_or_build(handle_,
+                                                                       init_key,
+                                                                       dataset_->database.data(),
+                                                                       dataset_->database.size(),
+                                                                       build_initial,
+                                                                       true);
+        // Clone the cached device graph because cagra::extend mutates index in place.
+        auto graph_copy = raft::make_device_matrix<IdxT, int64_t>(
+          handle_, built_initial.index.graph().extent(0), built_initial.index.graph().extent(1));
+        raft::copy(graph_copy.data_handle(),
+                   built_initial.index.graph().data_handle(),
+                   built_initial.index.graph().size(),
+                   stream_);
+        cagra::device_padded_index<DataT, IdxT> index(handle_, index_params.metric);
+        index.update_graph(handle_, std::move(graph_copy));
+        index = cagra::update_dataset(handle_, std::move(index), built_initial.padded.view);
 
         cagra::extend_params extend_params;
         auto all_database_device_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          static_cast<const DataT*>(database.data()), ps.n_rows, ps.dim);
+          static_cast<const DataT*>(dataset_->database.data()), ps.n_rows, ps.dim);
         // Caller owns concatenation: extended_padded already holds old || new.
         cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> extended_padded(
           handle_, all_database_device_view);
@@ -943,7 +1128,7 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
                       index);
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          search_queries.data(), ps.n_queries, ps.dim);
+          dataset_->search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view =
           raft::make_device_matrix_view<IdxT, int64_t>(indices_dev.data(), ps.n_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
@@ -973,8 +1158,8 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
                                   0.006,
                                   min_recall));
       EXPECT_TRUE(eval_distances(handle_,
-                                 database.data(),
-                                 search_queries.data(),
+                                 dataset_->database.data(),
+                                 dataset_->search_queries.data(),
                                  indices_dev.data(),
                                  distances_dev.data(),
                                  ps.n_rows,
@@ -988,27 +1173,41 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
   void SetUp() override
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(ps.n_queries * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
+  void TearDown() override { raft::resource::sync_stream(handle_); }
+
+ public:
+  static void TearDownTestSuite()
   {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
+    initial_build_cache().clear();
+    dataset_cache().clear();
   }
 
  private:
+  struct cached_index {
+    cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> padded;
+    cagra::device_padded_index<DataT, IdxT> index;
+  };
+  using build_cache_t   = test_index_cache<cagra_build_key, DataT, cached_index>;
+  using dataset_cache_t = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
+  static auto initial_build_cache() -> build_cache_t&
+  {
+    static build_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
+    return cache;
+  }
+
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
 };
 
 template <typename DistanceT, typename DataT, typename IdxT>
@@ -1016,9 +1215,7 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
  public:
   AnnCagraFilterTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam())
   {
   }
 
@@ -1065,34 +1262,22 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<IdxT> indices_Cagra(queries_size);
-    std::vector<IdxT> indices_naive(queries_size);
+    std::vector<IdxT> indices_naive;
     std::vector<DistanceT> distances_Cagra(queries_size);
-    std::vector<DistanceT> distances_naive(queries_size);
+    std::vector<DistanceT> distances_naive;
 
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      auto* database_filtered_ptr = database.data() + test_cagra_sample_filter::offset * ps.dim;
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(
-        handle_,
-        distances_naive_dev.data(),
-        indices_naive_dev.data(),
-        search_queries.data(),
-        database_filtered_ptr,
-        ps.n_queries,
-        ps.n_rows - test_cagra_sample_filter::offset,
-        ps.dim,
-        ps.k,
-        ps.metric);
-      raft::linalg::addScalar(indices_naive_dev.data(),
-                              indices_naive_dev.data(),
-                              IdxT(test_cagra_sample_filter::offset),
-                              queries_size,
-                              stream_.get());
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    dataset_cache().get_or_compute_naive<IdxT>(handle_,
+                                               dataset_->database.data(),
+                                               dataset_->search_queries.data(),
+                                               ps.n_rows,
+                                               ps.dim,
+                                               ps.n_queries,
+                                               ps.k,
+                                               ps.metric,
+                                               indices_naive,
+                                               distances_naive,
+                                               test_cagra_sample_filter::offset,
+                                               true);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1171,14 +1356,17 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
         };
         // Built once per distinct build and shared with the cases that only differ in search
         // parameters (see build_cache()); the searches below do not modify it.
-        auto const& index =
-          build_cache()
-            .get_or_build(
-              handle_, make_cagra_build_key(ps), database.data(), database.size(), build_index)
-            .index;
+        auto const& index = build_cache()
+                              .get_or_build(handle_,
+                                            make_cagra_build_key(ps),
+                                            dataset_->database.data(),
+                                            dataset_->database.size(),
+                                            build_index,
+                                            true)
+                              .index;
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          search_queries.data(), ps.n_queries, ps.dim);
+          dataset_->search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view =
           raft::make_device_matrix_view<IdxT, int64_t>(indices_dev.data(), ps.n_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
@@ -1384,8 +1572,8 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
                                   false));
       // Don't evaluate distances for CAGRA-Q for now as the error can be somewhat large
       EXPECT_TRUE(eval_distances(handle_,
-                                 database.data(),
-                                 search_queries.data(),
+                                 dataset_->database.data(),
+                                 dataset_->search_queries.data(),
                                  indices_dev.data(),
                                  distances_dev.data(),
                                  ps.n_rows,
@@ -1399,23 +1587,18 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
   void SetUp() override
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(ps.n_queries * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
-  {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
-  }
+  void TearDown() override { raft::resource::sync_stream(handle_); }
 
  public:
-  static void TearDownTestSuite() { build_cache().clear(); }
+  static void TearDownTestSuite()
+  {
+    build_cache().clear();
+    dataset_cache().clear();
+  }
 
  private:
   /** An index built by testCagra (source indices already applied) and the storage it views. */
@@ -1423,18 +1606,23 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
     cuvs::neighbors::test::padded_device_matrix_for_cagra<DataT> padded;
     cagra::device_padded_index<DataT, IdxT> index;
   };
-  using build_cache_t = test_index_cache<cagra_build_key, DataT, cached_index>;
+  using build_cache_t   = test_index_cache<cagra_build_key, DataT, cached_index>;
+  using dataset_cache_t = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
   static auto build_cache() -> build_cache_t&
   {
     static build_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
     return cache;
   }
 
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
 };
 
 template <typename DistanceT, typename DataT, typename IdxT>
@@ -1442,9 +1630,7 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
  public:
   AnnCagraIndexFilteredMergeTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam())
   {
   }
 
@@ -1503,45 +1689,22 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
 
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<SearchIdxT> indices_Cagra(queries_size);
-    std::vector<SearchIdxT> indices_naive(queries_size);
+    std::vector<SearchIdxT> indices_naive;
     std::vector<DistanceT> distances_Cagra(queries_size);
-    std::vector<DistanceT> distances_naive(queries_size);
+    std::vector<DistanceT> distances_naive;
 
-    // Create a bitset filter to test out the merge
-    auto removed_indices =
-      raft::make_device_vector<int64_t, int64_t>(handle_, test_cagra_sample_filter::offset);
-    thrust::sequence(
-      raft::resource::get_thrust_policy(handle_),
-      thrust::device_pointer_cast(removed_indices.data_handle()),
-      thrust::device_pointer_cast(removed_indices.data_handle() + removed_indices.extent(0)));
-    raft::resource::sync_stream(handle_);
-    cuvs::core::bitset<std::uint32_t, int64_t> removed_indices_bitset(
-      handle_, removed_indices.view(), ps.n_rows);
-    auto bitset_filter_obj =
-      cuvs::neighbors::filtering::bitset_filter(removed_indices_bitset.view());
-
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<SearchIdxT> indices_naive_dev(queries_size, stream_);
-
-      auto* database_filtered_ptr = database.data() + test_cagra_sample_filter::offset * ps.dim;
-
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(
-        handle_,
-        distances_naive_dev.data(),
-        indices_naive_dev.data(),
-        search_queries.data(),
-        database_filtered_ptr,
-        ps.n_queries,
-        ps.n_rows - test_cagra_sample_filter::offset,
-        ps.dim,
-        ps.k,
-        ps.metric);
-
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
+                                                     dataset_->database.data(),
+                                                     dataset_->search_queries.data(),
+                                                     ps.n_rows,
+                                                     ps.dim,
+                                                     ps.n_queries,
+                                                     ps.k,
+                                                     ps.metric,
+                                                     indices_naive,
+                                                     distances_naive,
+                                                     test_cagra_sample_filter::offset,
+                                                     false);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1585,32 +1748,57 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
             break;
         };
 
-        // The halves are built once per distinct build and shared with the cases that only differ
-        // in search parameters (see halves_cache()); cagra::merge does not modify its inputs.
+        // The halves and filtered merged index are built once per distinct build and shared across
+        // cases that only differ in search parameters (cagra::search does not modify merge_idx).
         auto build_halves = [&](DataT const* data) {
           return build_cagra_merge_halves<DataT, IdxT>(handle_, index_params, ps, data);
         };
-        auto& halves = halves_cache().get_or_build(
-          handle_, make_cagra_build_key(ps), database.data(), database.size(), build_halves);
+        auto& halves = halves_cache().get_or_build(handle_,
+                                                   make_cagra_build_key(ps),
+                                                   dataset_->database.data(),
+                                                   dataset_->database.size(),
+                                                   build_halves,
+                                                   true);
 
-        std::vector<cuvs::neighbors::cagra::device_padded_index<DataT, IdxT>*> indices;
-        indices.push_back(&halves.index0);
-        indices.push_back(&halves.index1);
+        auto build_merged = [&](DataT const*) {
+          auto removed_indices =
+            raft::make_device_vector<int64_t, int64_t>(handle_, test_cagra_sample_filter::offset);
+          thrust::sequence(
+            raft::resource::get_thrust_policy(handle_),
+            thrust::device_pointer_cast(removed_indices.data_handle()),
+            thrust::device_pointer_cast(removed_indices.data_handle() + removed_indices.extent(0)));
+          cuvs::core::bitset<std::uint32_t, int64_t> removed_indices_bitset(
+            handle_, removed_indices.view(), ps.n_rows);
+          auto bitset_filter_obj =
+            cuvs::neighbors::filtering::bitset_filter(removed_indices_bitset.view());
 
-        std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> dataset_views;
-        for (auto* idx : indices) {
-          dataset_views.push_back(idx->dataset());
-        }
+          std::vector<cuvs::neighbors::cagra::device_padded_index<DataT, IdxT>*> indices;
+          indices.push_back(&halves.index0);
+          indices.push_back(&halves.index1);
 
-        // Exercise the real concatenate_datasets() helper with a filter -- it gathers directly from
-        // index0's/index1's own device dataset storage (not from `database`).
-        auto merged_dataset =
-          cuvs::neighbors::concatenate_datasets<DataT>(handle_, dataset_views, bitset_filter_obj);
-        auto merged_view = std::as_const(*merged_dataset).view();
-        auto merge_idx = cuvs::neighbors::cagra::merge(handle_, index_params, indices, merged_view);
+          std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> dataset_views;
+          for (auto* idx : indices) {
+            dataset_views.push_back(idx->dataset());
+          }
+
+          // Exercise the real concatenate_datasets() helper with a filter -- it gathers directly
+          // from index0's/index1's own device dataset storage (not from `database`).
+          auto merged_dataset =
+            cuvs::neighbors::concatenate_datasets<DataT>(handle_, dataset_views, bitset_filter_obj);
+          auto merged_view = std::as_const(*merged_dataset).view();
+          auto merge_idx =
+            cuvs::neighbors::cagra::merge(handle_, index_params, indices, merged_view);
+          return cagra_merged_index<DataT, IdxT>{std::move(merged_dataset), std::move(merge_idx)};
+        };
+        auto const& merged = merged_cache().get_or_build(handle_,
+                                                         make_cagra_build_key(ps),
+                                                         dataset_->database.data(),
+                                                         dataset_->database.size(),
+                                                         build_merged,
+                                                         true);
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          search_queries.data(), ps.n_queries, ps.dim);
+          dataset_->search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view = raft::make_device_matrix_view<SearchIdxT, int64_t>(
           indices_dev.data(), ps.n_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
@@ -1622,8 +1810,12 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         search_params.team_size   = ps.team_size;
         search_params.itopk_size  = ps.itopk_size;
 
-        cuvs::neighbors::cagra::search(
-          handle_, search_params, merge_idx, search_queries_view, indices_out_view, dists_out_view);
+        cuvs::neighbors::cagra::search(handle_,
+                                       search_params,
+                                       merged.index,
+                                       search_queries_view,
+                                       indices_out_view,
+                                       dists_out_view);
 
         raft::update_host(distances_Cagra.data(), distances_dev.data(), queries_size, stream_);
         raft::update_host(indices_Cagra.data(), indices_dev.data(), queries_size, stream_);
@@ -1662,37 +1854,44 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
 
   void SetUp() override
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(ps.n_queries * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
-  {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
-  }
+  void TearDown() override { raft::resource::sync_stream(handle_); }
 
  public:
-  static void TearDownTestSuite() { halves_cache().clear(); }
+  static void TearDownTestSuite()
+  {
+    merged_cache().clear();
+    halves_cache().clear();
+    dataset_cache().clear();
+  }
 
  private:
-  using halves_cache_t = test_index_cache<cagra_build_key, DataT, cagra_merge_halves<DataT, IdxT>>;
+  using halves_cache_t  = test_index_cache<cagra_build_key, DataT, cagra_merge_halves<DataT, IdxT>>;
+  using merged_cache_t  = test_index_cache<cagra_build_key, DataT, cagra_merged_index<DataT, IdxT>>;
+  using dataset_cache_t = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
   static auto halves_cache() -> halves_cache_t&
   {
     static halves_cache_t cache;
+    return cache;
+  }
+  static auto merged_cache() -> merged_cache_t&
+  {
+    static merged_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
     return cache;
   }
 
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
 };
 
 template <typename DistanceT, typename DataT, typename IdxT>
@@ -1700,9 +1899,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
  public:
   AnnCagraIndexMergeTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraInputs>::GetParam())
   {
   }
 
@@ -1822,28 +2019,41 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     auto build_halves = [&](DataT const* data) {
       return build_cagra_merge_halves<DataT, IdxT>(handle_, index_params, ps, data);
     };
-    auto& halves = halves_cache().get_or_build(
-      handle_, make_cagra_build_key(ps), database.data(), database.size(), build_halves);
+    auto& halves = halves_cache().get_or_build(handle_,
+                                               make_cagra_build_key(ps),
+                                               dataset_->database.data(),
+                                               dataset_->database.size(),
+                                               build_halves,
+                                               true);
     std::vector<cagra::device_padded_index<DataT, IdxT>*> indices_to_merge{&halves.index0,
                                                                            &halves.index1};
 
     if (ps.merge_strategy == cuvs::neighbors::MergeStrategy::MERGE_STRATEGY_PHYSICAL) {
-      // The merged index holds only a view, so merged_dataset must outlive it.
-      // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
-      // and index1's own device dataset storage, in indices_to_merge order.
-      std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
-      for (auto* idx : indices_to_merge) {
-        ds_views.push_back(idx->dataset());
-      }
-      auto merged_dataset = cuvs::neighbors::concatenate_datasets<DataT>(handle_, ds_views);
-      auto merged_view    = std::as_const(*merged_dataset).view();
-      auto merged_idx =
-        ps.physical_merge_params.has_value()
-          ? cagra::merge(
-              handle_, index_params, indices_to_merge, merged_view, *ps.physical_merge_params)
-          : cagra::merge(handle_, index_params, indices_to_merge, merged_view);
-      auto search = [&](auto queries, auto neighbors, auto distances) {
-        cagra::search(handle_, search_params, merged_idx, queries, neighbors, distances);
+      auto build_merged = [&](DataT const*) {
+        // The merged index holds only a view, so merged_dataset must outlive it.
+        // Exercise the real concatenate_datasets() helper -- it gathers directly from index0's
+        // and index1's own device dataset storage, in indices_to_merge order.
+        std::vector<cuvs::neighbors::device_padded_dataset_view<DataT, int64_t>> ds_views;
+        for (auto* idx : indices_to_merge) {
+          ds_views.push_back(idx->dataset());
+        }
+        auto merged_dataset = cuvs::neighbors::concatenate_datasets<DataT>(handle_, ds_views);
+        auto merged_view    = std::as_const(*merged_dataset).view();
+        auto merged_idx =
+          ps.physical_merge_params.has_value()
+            ? cagra::merge(
+                handle_, index_params, indices_to_merge, merged_view, *ps.physical_merge_params)
+            : cagra::merge(handle_, index_params, indices_to_merge, merged_view);
+        return cagra_merged_index<DataT, IdxT>{std::move(merged_dataset), std::move(merged_idx)};
+      };
+      auto const& merged = merged_cache().get_or_build(handle_,
+                                                       make_cagra_physical_merge_key(ps),
+                                                       dataset_->database.data(),
+                                                       dataset_->database.size(),
+                                                       build_merged,
+                                                       true);
+      auto search        = [&](auto queries, auto neighbors, auto distances) {
+        cagra::search(handle_, search_params, merged.index, queries, neighbors, distances);
       };
       searchAndCheck<SearchIdxT>(search);
       (searchAndCheck<MoreSearchIdxT>(search), ...);
@@ -1868,28 +2078,20 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
   {
     size_t queries_size = ps.n_queries * ps.k;
     std::vector<SearchIdxT> indices_Cagra(queries_size);
-    std::vector<SearchIdxT> indices_naive(queries_size);
+    std::vector<SearchIdxT> indices_naive;
     std::vector<DistanceT> distances_Cagra(queries_size);
-    std::vector<DistanceT> distances_naive(queries_size);
+    std::vector<DistanceT> distances_naive;
 
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<SearchIdxT> indices_naive_dev(queries_size, stream_);
-
-      cuvs::neighbors::naive_knn<DistanceT, DataT, SearchIdxT>(handle_,
-                                                               distances_naive_dev.data(),
-                                                               indices_naive_dev.data(),
-                                                               search_queries.data(),
-                                                               database.data(),
-                                                               ps.n_queries,
-                                                               ps.n_rows,
-                                                               ps.dim,
-                                                               ps.k,
-                                                               ps.metric);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
+                                                     dataset_->database.data(),
+                                                     dataset_->search_queries.data(),
+                                                     ps.n_rows,
+                                                     ps.dim,
+                                                     ps.n_queries,
+                                                     ps.k,
+                                                     ps.metric,
+                                                     indices_naive,
+                                                     distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1897,7 +2099,7 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
       {
         auto search_queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
-          search_queries.data(), ps.n_queries, ps.dim);
+          dataset_->search_queries.data(), ps.n_queries, ps.dim);
         auto indices_out_view = raft::make_device_matrix_view<SearchIdxT, int64_t>(
           indices_dev.data(), ps.n_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<DistanceT, int64_t>(
@@ -1923,8 +2125,8 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
                                   0.006,
                                   min_recall));
       EXPECT_TRUE(eval_distances(handle_,
-                                 database.data(),
-                                 search_queries.data(),
+                                 dataset_->database.data(),
+                                 dataset_->search_queries.data(),
                                  indices_dev.data(),
                                  distances_dev.data(),
                                  ps.n_rows,
@@ -1938,37 +2140,45 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
 
   void SetUp() override
   {
-    database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(ps.n_queries * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
-  {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
-  }
+  void TearDown() override { raft::resource::sync_stream(handle_); }
 
  public:
-  static void TearDownTestSuite() { halves_cache().clear(); }
+  static void TearDownTestSuite()
+  {
+    merged_cache().clear();
+    halves_cache().clear();
+    dataset_cache().clear();
+  }
 
  private:
   using halves_cache_t = test_index_cache<cagra_build_key, DataT, cagra_merge_halves<DataT, IdxT>>;
+  using merged_cache_t =
+    test_index_cache<cagra_physical_merge_key, DataT, cagra_merged_index<DataT, IdxT>>;
+  using dataset_cache_t = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
   static auto halves_cache() -> halves_cache_t&
   {
     static halves_cache_t cache;
+    return cache;
+  }
+  static auto merged_cache() -> merged_cache_t&
+  {
+    static merged_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
     return cache;
   }
 
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
 };
 
 inline std::vector<AnnCagraInputs> generate_inputs()
@@ -2573,9 +2783,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
  public:
   AnnCagraMultiPartitionTest()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<AnnCagraMpInputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<AnnCagraMpInputs>::GetParam())
   {
   }
 
@@ -2613,7 +2821,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
     auto const key =
       partition_key{ps.n_rows, ps.dim, ps.num_partitions, ps.split, ps.metric, ps.build_algo};
     auto const& parts = partition_cache().get_or_build(
-      handle_, key, database.data(), database.size(), build_partitions);
+      handle_, key, dataset_->database.data(), dataset_->database.size(), build_partitions, true);
     for (auto const& part : parts.indices) {
       out.push_back(&part);
     }
@@ -2691,7 +2899,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
 
     auto search_params = makeSearchParams();
     auto queries_view  = raft::make_device_matrix_view<const DataT, int64_t>(
-      search_queries.data(), ps.n_queries, ps.dim);
+      dataset_->search_queries.data(), ps.n_queries, ps.dim);
     auto part_ids_view = raft::make_device_matrix_view<uint32_t, int64_t>(
       partition_ids_dev.data(), ps.n_queries, ps.k);
     auto neighbors_view =
@@ -2719,25 +2927,18 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
     }
 
     // Brute-force ground truth over the full (concatenated) database.
-    std::vector<IdxT> indices_naive(out_size);
-    std::vector<DistanceT> distances_naive(out_size);
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(out_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(out_size, stream_);
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indices_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), out_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), out_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    std::vector<IdxT> indices_naive;
+    std::vector<DistanceT> distances_naive;
+    dataset_cache().get_or_compute_naive<IdxT>(handle_,
+                                               dataset_->database.data(),
+                                               dataset_->search_queries.data(),
+                                               ps.n_rows,
+                                               ps.dim,
+                                               ps.n_queries,
+                                               ps.k,
+                                               ps.metric,
+                                               indices_naive,
+                                               distances_naive);
 
     EXPECT_TRUE(eval_neighbours(indices_naive,
                                 indices_mp,
@@ -2775,6 +2976,8 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
     part_bitsets.reserve(ps.num_partitions);
     std::vector<cuvs::core::bitset_view<uint32_t, int64_t>> partition_bitsets;
     partition_bitsets.reserve(ps.num_partitions);
+    std::vector<std::vector<int64_t>> removed_locals;
+    removed_locals.reserve(ps.num_partitions);
     for (int p = 0; p < ps.num_partitions; p++) {
       std::vector<int64_t> removed_local;
       for (int64_t g = offsets[p]; g < offsets[p] + sizes[p] && g < filter_offset; g++) {
@@ -2785,11 +2988,11 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
         partition_bitsets.emplace_back(static_cast<uint32_t*>(nullptr), static_cast<int64_t>(0));
         continue;
       }
-      auto removed_p = raft::make_device_vector<int64_t, int64_t>(
-        handle_, static_cast<int64_t>(removed_local.size()));
-      raft::update_device(
-        removed_p.data_handle(), removed_local.data(), removed_local.size(), stream_);
-      raft::resource::sync_stream(handle_);
+      removed_locals.push_back(std::move(removed_local));
+      auto const& local = removed_locals.back();
+      auto removed_p =
+        raft::make_device_vector<int64_t, int64_t>(handle_, static_cast<int64_t>(local.size()));
+      raft::update_device(removed_p.data_handle(), local.data(), local.size(), stream_);
       part_bitsets.emplace_back(handle_, removed_p.view(), sizes[p]);
       partition_bitsets.push_back(part_bitsets.back().view());
     }
@@ -2801,7 +3004,7 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
 
     auto search_params = makeSearchParams();
     auto queries_view  = raft::make_device_matrix_view<const DataT, int64_t>(
-      search_queries.data(), ps.n_queries, ps.dim);
+      dataset_->search_queries.data(), ps.n_queries, ps.dim);
     auto part_ids_view = raft::make_device_matrix_view<uint32_t, int64_t>(
       partition_ids_dev.data(), ps.n_queries, ps.k);
     auto neighbors_view =
@@ -2838,30 +3041,20 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
 
     // Ground truth: brute force over the surviving rows [filter_offset, n_rows), then shift the
     // naive indices back into the global space.
-    std::vector<IdxT> indices_naive(out_size);
-    std::vector<DistanceT> distances_naive(out_size);
-    {
-      rmm::device_uvector<DistanceT> distances_naive_dev(out_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(out_size, stream_);
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indices_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database.data() + filter_offset * ps.dim,
-                                                         ps.n_queries,
-                                                         ps.n_rows - filter_offset,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
-      raft::linalg::addScalar(indices_naive_dev.data(),
-                              indices_naive_dev.data(),
-                              static_cast<IdxT>(filter_offset),
-                              out_size,
-                              stream_.get());
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), out_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), out_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    std::vector<IdxT> indices_naive;
+    std::vector<DistanceT> distances_naive;
+    dataset_cache().get_or_compute_naive<IdxT>(handle_,
+                                               dataset_->database.data(),
+                                               dataset_->search_queries.data(),
+                                               ps.n_rows,
+                                               ps.dim,
+                                               ps.n_queries,
+                                               ps.k,
+                                               ps.metric,
+                                               indices_naive,
+                                               distances_naive,
+                                               filter_offset,
+                                               true);
 
     EXPECT_TRUE(eval_neighbours(indices_naive,
                                 indices_mp,
@@ -2880,23 +3073,18 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
         !std::is_same_v<DataT, uint8_t>) {
       GTEST_SKIP();
     }
-    database.resize(static_cast<size_t>(ps.n_rows) * ps.dim, stream_);
-    search_queries.resize(static_cast<size_t>(ps.n_queries) * ps.dim, stream_);
-    raft::random::RngState r(1234ULL);
-    InitDataset(handle_, database.data(), ps.n_rows, ps.dim, ps.metric, r);
-    InitDataset(handle_, search_queries.data(), ps.n_queries, ps.dim, ps.metric, r);
-    raft::resource::sync_stream(handle_);
+    if (!is_rounding_error_free_supported<DataT>(ps.dim)) { GTEST_SKIP(); }
+    dataset_ = &dataset_cache().get_or_init_dataset(ps.n_rows, ps.dim, ps.n_queries, ps.metric);
   }
 
-  void TearDown() override
-  {
-    raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
-  }
+  void TearDown() override { raft::resource::sync_stream(handle_); }
 
  public:
-  static void TearDownTestSuite() { partition_cache().clear(); }
+  static void TearDownTestSuite()
+  {
+    partition_cache().clear();
+    dataset_cache().clear();
+  }
 
  private:
   /** The indices of one partition set and the padded storage they view. */
@@ -2912,17 +3100,22 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
                                        cuvs::distance::DistanceType,  // metric
                                        graph_build_algo>;             // build_algo
   using partition_cache_t = test_index_cache<partition_key, DataT, cached_partitions>;
+  using dataset_cache_t   = test_dataset_and_naive_cache<DistanceT, DataT, IdxT>;
   static auto partition_cache() -> partition_cache_t&
   {
     static partition_cache_t cache;
+    return cache;
+  }
+  static auto dataset_cache() -> dataset_cache_t&
+  {
+    static dataset_cache_t cache;
     return cache;
   }
 
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnCagraMpInputs ps;
-  rmm::device_uvector<DataT> database;
-  rmm::device_uvector<DataT> search_queries;
+  typename dataset_cache_t::dataset_entry const* dataset_{nullptr};
 };
 
 inline std::vector<AnnCagraMpInputs> generate_mp_inputs()
