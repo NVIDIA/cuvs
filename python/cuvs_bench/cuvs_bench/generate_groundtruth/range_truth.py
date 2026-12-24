@@ -7,14 +7,14 @@
 Exact range-search ground truth for cuvs-bench.
 
 The ground truth of a radius holds, for every query, every dataset row whose
-distance is within the radius widened by the tie tolerance (see
-:mod:`cuvs_bench._range_format`). It is computed by a blockwise scan of the
+distance is within the radius widened by the larger of the tie tolerance and
+the optional widening ``eta`` (see :mod:`cuvs_bench._range_format`). It is computed by a blockwise scan of the
 whole dataset with float32 matrix products. A candidate is kept if its
 float32 distance can be within the loosest bound of its query, given a
 bound on the float32 rounding error, and every candidate whose float32
 distance lies within that error of one of the decision bounds (each radius,
-and the radius widened and tightened by the tie tolerance) is re-scored in
-float64. The in-range decisions and the tie-tolerant classes are therefore
+and the radius widened and tightened by the tie tolerance and by ``eta``) is
+re-scored in float64. The in-range decisions and the tie-tolerant classes are therefore
 exact for the float32 radii.
 
 Radii can be given explicitly, derived from the k-th nearest neighbor of the
@@ -293,6 +293,7 @@ def generate_range_groundtruth(
     radii_from_k: Optional[Dict[str, int]] = None,
     per_query_k: Optional[Dict[str, int]] = None,
     tie_tolerance: float = 1e-4,
+    eta: float = 0.0,
     tune_fraction: float = 0.5,
     split_seed: int = 5757,
     chunk_rows: int = 1 << 20,
@@ -322,6 +323,13 @@ def generate_range_groundtruth(
         neighbor, as a float32 that keeps the k-th neighbor in range.
     tie_tolerance : float
         The stored pairs extend this far past the radius.
+    eta : float
+        Widening for eta-tolerant metrics, in the metric's distance units
+        (the units of the radius): the stored pairs extend
+        ``max(tie_tolerance, eta)`` past the radius, so that
+        :func:`cuvs_bench._range_format.range_metrics` with
+        ``tie_tolerance=eta`` is exact. 0 (the default) stores the same pairs
+        and files as without it.
     tune_fraction : float
         Share of the queries used for tuning (0 disables the split).
     split_seed : int
@@ -356,6 +364,10 @@ def generate_range_groundtruth(
     queries = np.ascontiguousarray(np.asarray(queries, dtype=np.float32))
     nq = queries.shape[0]
     tol = float(tie_tolerance)
+    eta = float(eta)
+    if not (np.isfinite(eta) and eta >= 0):
+        raise ValueError(f"eta must be finite and >= 0, not {eta}")
+    widen = max(tol, eta)
     split = tune_fraction > 0
     if split:
         test, tune = split_queries(nq, tune_fraction, split_seed)
@@ -377,6 +389,8 @@ def generate_range_groundtruth(
         "method": "blockwise float32 scan; pairs near a decision bound "
         "re-scored in float64",
     }
+    if eta > 0:
+        meta["eta"] = eta
     fixed = {k: float(np.float32(v)) for k, v in (radii or {}).items()}
     per_query: Dict[str, np.ndarray] = {}
     for name, k in (radii_from_k or {}).items():
@@ -423,6 +437,8 @@ def generate_range_groundtruth(
     for r in named.values():
         r64 = r.astype(np.float64)
         cols += [r64 - tol, r64, r64 + tol]
+        if eta > 0:
+            cols += [r64 - eta, r64 + eta]
     if row_range is not None:
         meta["row_range"] = [start, end]
     offsets, ids, dist = range_scan(
@@ -438,7 +454,7 @@ def generate_range_groundtruth(
     q_of = np.repeat(np.arange(nq), np.diff(offsets))
 
     for name, r in named.items():
-        keep = _within(dist, r[q_of], larger_is_better, tol)
+        keep = _within(dist, r[q_of], larger_is_better, widen)
         cs = np.zeros(keep.size + 1, np.int64)
         np.cumsum(keep, out=cs[1:])
         g = RangeGroundTruth(
@@ -497,7 +513,7 @@ def merge_range_groundtruth(shards, output: str, log=print) -> dict:
     The answer of a range query is the union of its answers on the row
     ranges, so every query's pairs are concatenated in row order (the rows
     stay sorted by id). The shards must cover the rows once and agree on
-    the queries, metric, radii, tie tolerance and split.
+    the queries, metric, radii, tie tolerance, eta and split.
 
     Parameters
     ----------
@@ -523,7 +539,9 @@ def merge_range_groundtruth(shards, output: str, log=print) -> dict:
     for m, d in metas:
         if "row_range" not in m:
             raise ValueError(f"{d} is not a row-range shard")
-        if any(m[k] != first[k] for k in keys):
+        if any(m[k] != first[k] for k in keys) or m.get(
+            "eta", 0.0
+        ) != first.get("eta", 0.0):
             raise ValueError(f"{d} does not match {metas[0][1]}")
         if {n: r.get("radius") for n, r in m["radii"].items()} != {
             n: r.get("radius") for n, r in first["radii"].items()
@@ -545,6 +563,8 @@ def merge_range_groundtruth(shards, output: str, log=print) -> dict:
     else:
         test = tune = np.arange(nq)
     meta = {k: first[k] for k in keys}
+    if first.get("eta", 0.0) > 0:
+        meta["eta"] = first["eta"]
     meta.update(
         radii={},
         method=first["method"] + "; merged from row ranges",

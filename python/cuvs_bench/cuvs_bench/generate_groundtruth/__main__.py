@@ -378,6 +378,14 @@ def main():
         "the ground truth stores pairs this far past the radius.",
     )
     rng.add_argument(
+        "--range-eta",
+        type=float,
+        default=0.0,
+        help="Also store the pairs within this distance past the radius "
+        "(the ground truth extends max(tie tolerance, eta)), for "
+        "eta-tolerant metrics; the distance units of the radius. 0: off.",
+    )
+    rng.add_argument(
         "--range-tune-fraction",
         type=float,
         default=0.5,
@@ -514,6 +522,7 @@ def main():
             radii_from_k=named(args.range_radii_from_k, int),
             per_query_k=named(args.range_per_query_k, int),
             tie_tolerance=args.range_tie_tolerance,
+            eta=args.range_eta,
             tune_fraction=args.range_tune_fraction,
             split_seed=args.range_split_seed,
             row_range=(

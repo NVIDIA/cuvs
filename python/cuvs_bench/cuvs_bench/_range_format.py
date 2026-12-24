@@ -29,7 +29,8 @@ size equation balances.
 returns it: the inner product for ``inner_product`` (larger is better) and
 the squared distance for ``euclidean`` (smaller is better). The ground truth
 of a radius holds every pair whose distance is within the radius widened by
-the dataset's tie tolerance, so that tie-tolerant metrics are exact. A
+the dataset's tie tolerance, or by its ``eta`` when that is larger, so that
+tie-tolerant and eta-tolerant metrics are exact. A
 per-query radius set is stored next to it as a ``[n_queries, 1]`` float32
 ``.fbin``.
 
