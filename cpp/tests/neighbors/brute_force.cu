@@ -14,13 +14,17 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/transpose.cuh>
 #include <raft/matrix/init.cuh>
+#include <raft/util/cuda_utils.cuh>
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 namespace cuvs::neighbors::brute_force {
@@ -356,6 +360,76 @@ std::ostream& operator<<(std::ostream& os, const RandomKNNInputs& input)
             << " row_major:" << input.row_major << " host_dataset:" << input.host_dataset;
 }
 
+template <typename T, typename DistT>
+__device__ inline DistT bf_to_dist(T v)
+{
+  if constexpr (std::is_same_v<T, half>) {
+    return static_cast<DistT>(__half2float(v));
+  } else {
+    return static_cast<DistT>(v);
+  }
+}
+
+template <typename T, typename DistT>
+RAFT_KERNEL bf_row_sq_norm_kernel(
+  DistT* norms, const T* data, int64_t n_rows, int64_t dim, bool is_row_major)
+{
+  const int64_t row =
+    static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+  if (row >= n_rows) { return; }
+  DistT acc = DistT{0};
+  for (int64_t l = 0; l < dim; ++l) {
+    const int64_t idx = is_row_major ? row * dim + l : l * n_rows + row;
+    const DistT v     = bf_to_dist<T, DistT>(data[idx]);
+    acc += v * v;
+  }
+  norms[row] = acc;
+}
+
+template <typename T, typename DistT>
+RAFT_KERNEL bf_ref_expanded_distance_kernel(DistT* out,
+                                            const T* A,
+                                            const T* B,
+                                            const DistT* norms_A,
+                                            const DistT* norms_B,
+                                            int64_t total_queries,
+                                            int64_t query_offset,
+                                            int64_t batch_size,
+                                            int64_t n_db,
+                                            int64_t dim,
+                                            bool is_row_major_A,
+                                            bool is_row_major_B,
+                                            cuvs::distance::DistanceType metric)
+{
+  const int64_t midx =
+    static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+  if (midx >= batch_size) { return; }
+  const int64_t global_q = query_offset + midx;
+  const DistT norm_A     = norms_A[global_q];
+  const int64_t stride_y = static_cast<int64_t>(blockDim.y) * static_cast<int64_t>(gridDim.y);
+  for (int64_t nidx =
+         static_cast<int64_t>(blockIdx.y) * static_cast<int64_t>(blockDim.y) + threadIdx.y;
+       nidx < n_db;
+       nidx += stride_y) {
+    DistT dot = DistT{0};
+    for (int64_t l = 0; l < dim; ++l) {
+      const int64_t a_idx = is_row_major_A ? global_q * dim + l : l * total_queries + global_q;
+      const int64_t b_idx = is_row_major_B ? nidx * dim + l : l * n_db + nidx;
+      dot += bf_to_dist<T, DistT>(A[a_idx]) * bf_to_dist<T, DistT>(B[b_idx]);
+    }
+    const DistT norm_B = norms_B[nidx];
+    DistT val          = dot;
+    if (metric == cuvs::distance::DistanceType::L2Expanded) {
+      val = DistT(-2.0) * dot + norm_A + norm_B;
+    } else if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      val = raft::sqrt(DistT(-2.0) * dot + norm_A + norm_B);
+    } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+      val = DistT(1.0) - dot / raft::sqrt(norm_A * norm_B);
+    }
+    out[midx * n_db + nidx] = val;
+  }
+}
+
 template <typename T, typename DistT = T>
 class RandomBruteForceKNNTest : public ::testing::TestWithParam<RandomKNNInputs> {
  public:
@@ -388,118 +462,77 @@ class RandomBruteForceKNNTest : public ::testing::TestWithParam<RandomKNNInputs>
   }
 
  protected:
-  // Computes the expanded L2 / cosine distances between the queries A and the database B on the
-  // host, writing a row-major [num_queries, num_db_vecs] matrix to d_vals.
-  void cpu_distance(const T* d_A,
-                    const T* d_B,
-                    DistT* d_vals,
-                    bool is_row_major_A,
-                    bool is_row_major_B,
-                    cudaStream_t stream)
-  {
-    int64_t const n_queries = params_.num_queries;
-    int64_t const n_db      = params_.num_db_vecs;
-    int64_t const dim       = params_.dim;
-
-    std::vector<T> h_A(n_queries * dim);
-    std::vector<T> h_B(n_db * dim);
-    cudaMemcpyAsync(h_A.data(), d_A, h_A.size() * sizeof(T), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(h_B.data(), d_B, h_B.size() * sizeof(T), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-
-    auto to_dist = [](T v) -> DistT {
-      if constexpr (sizeof(T) == 2) {
-        return __half2float(v);
-      } else {
-        return v;
-      }
-    };
-
-    // Convert the inputs once, storing A as [n_queries, dim] and B as [dim, n_db]. The inner loop
-    // below then runs over contiguous database vectors and vectorizes, while each dot product and
-    // norm is still accumulated over the dimensions in order.
-    std::vector<DistT> A(n_queries * dim);
-    std::vector<DistT> B(dim * n_db);
-    for (int64_t i = 0; i < n_queries; ++i) {
-      for (int64_t l = 0; l < dim; ++l) {
-        A[i * dim + l] = to_dist(h_A[is_row_major_A ? i * dim + l : l * n_queries + i]);
-      }
-    }
-    for (int64_t j = 0; j < n_db; ++j) {
-      for (int64_t l = 0; l < dim; ++l) {
-        B[l * n_db + j] = to_dist(h_B[is_row_major_B ? j * dim + l : l * n_db + j]);
-      }
-    }
-
-    std::vector<DistT> norms_A(n_queries, DistT{0});
-    std::vector<DistT> norms_B(n_db, DistT{0});
-    for (int64_t i = 0; i < n_queries; ++i) {
-      for (int64_t l = 0; l < dim; ++l) {
-        norms_A[i] += A[i * dim + l] * A[i * dim + l];
-      }
-    }
-    for (int64_t l = 0; l < dim; ++l) {
-      for (int64_t j = 0; j < n_db; ++j) {
-        norms_B[j] += B[l * n_db + j] * B[l * n_db + j];
-      }
-    }
-
-    std::vector<DistT> h_vals(n_queries * n_db);
-    // Process the database in blocks so that the block of B being reused by every query stays
-    // in cache.
-    constexpr int64_t kBlock = 512;
-    for (int64_t j0 = 0; j0 < n_db; j0 += kBlock) {
-      int64_t const nj = std::min(kBlock, n_db - j0);
-      for (int64_t i = 0; i < n_queries; ++i) {
-        DistT* __restrict__ out = h_vals.data() + i * n_db + j0;
-        std::fill(out, out + nj, DistT{0});
-        for (int64_t l = 0; l < dim; ++l) {
-          DistT const a                 = A[i * dim + l];
-          DistT const* __restrict__ b_l = B.data() + l * n_db + j0;
-          for (int64_t jj = 0; jj < nj; ++jj) {
-            out[jj] += a * b_l[jj];
-          }
-        }
-        for (int64_t jj = 0; jj < nj; ++jj) {
-          DistT const norm_A = norms_A[i];
-          DistT const norm_B = norms_B[j0 + jj];
-          if (params_.metric == cuvs::distance::DistanceType::L2Expanded) {
-            out[jj] = DistT(-2.0) * out[jj] + norm_A + norm_B;
-          } else if (params_.metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-            out[jj] = std::sqrt(DistT(-2.0) * out[jj] + norm_A + norm_B);
-          } else if (params_.metric == cuvs::distance::DistanceType::CosineExpanded) {
-            out[jj] = DistT(1.0) - out[jj] / std::sqrt(norm_A * norm_B);
-          }
-        }
-      }
-    }
-    cudaMemcpyAsync(
-      d_vals, h_vals.data(), h_vals.size() * sizeof(DistT), cudaMemcpyHostToDevice, stream);
-    cudaStreamSynchronize(stream);
-  }
-
   void testBruteForce()
   {
     DistT metric_arg = 3.0;
 
-    // calculate the naive knn, by calculating the full pairwise distances and doing a k-select
-    rmm::device_uvector<DistT> temp_distances(num_db_vecs * num_queries, stream_);
-    rmm::device_uvector<char> workspace(0, stream_);
-
-    auto temp_dist = temp_distances.data();
-    rmm::device_uvector<DistT> temp_row_major_dist(num_db_vecs * num_queries, stream_);
-
-    // For the complex post processes in these algorithms, we use CPU logic to make the baseline.
+    // For expanded metrics, compute an independent reference distance matrix in bounded query
+    // batches on GPU and run select_k per batch so peak memory stays bounded even for large inputs.
     if (metric == cuvs::distance::DistanceType::L2Expanded ||
         metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
         metric == cuvs::distance::DistanceType::CosineExpanded) {
-      cpu_distance(search_queries.data(),
-                   database.data(),
-                   temp_distances.data(),
-                   params_.row_major,
-                   params_.row_major,
-                   stream_);
+      rmm::device_uvector<DistT> norms_A(num_queries, stream_);
+      rmm::device_uvector<DistT> norms_B(num_db_vecs, stream_);
+      constexpr int kNormThreads = 256;
+      bf_row_sq_norm_kernel<T, DistT>
+        <<<raft::ceildiv(num_queries, kNormThreads), kNormThreads, 0, stream_>>>(
+          norms_A.data(), search_queries.data(), num_queries, dim, params_.row_major);
+      bf_row_sq_norm_kernel<T, DistT>
+        <<<raft::ceildiv(num_db_vecs, kNormThreads), kNormThreads, 0, stream_>>>(
+          norms_B.data(), database.data(), num_db_vecs, dim, params_.row_major);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+      constexpr size_t kMaxBatchElements = size_t{1} << 26;  // 256 MiB for float
+      const size_t max_batch_size =
+        std::min<size_t>(num_queries, raft::ceildiv<size_t>(kMaxBatchElements, num_db_vecs));
+      rmm::device_uvector<DistT> temp_distances(max_batch_size * static_cast<size_t>(num_db_vecs),
+                                                stream_);
+
+      const dim3 block_dim(16, 32, 1);
+      const auto grid_y = static_cast<unsigned int>(
+        std::min<size_t>(raft::ceildiv<size_t>(num_db_vecs, block_dim.y), 32768));
+
+      for (size_t offset = 0; offset < static_cast<size_t>(num_queries); offset += max_batch_size) {
+        const size_t batch_size =
+          std::min<size_t>(max_batch_size, static_cast<size_t>(num_queries) - offset);
+        const dim3 grid_dim(
+          static_cast<unsigned int>(raft::ceildiv<size_t>(batch_size, block_dim.x)), grid_y, 1);
+        bf_ref_expanded_distance_kernel<T, DistT>
+          <<<grid_dim, block_dim, 0, stream_>>>(temp_distances.data(),
+                                                search_queries.data(),
+                                                database.data(),
+                                                norms_A.data(),
+                                                norms_B.data(),
+                                                num_queries,
+                                                static_cast<int64_t>(offset),
+                                                static_cast<int64_t>(batch_size),
+                                                num_db_vecs,
+                                                dim,
+                                                params_.row_major,
+                                                params_.row_major,
+                                                metric);
+        RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+        cuvs::selection::select_k(
+          handle_,
+          raft::make_device_matrix_view<const DistT, int64_t>(
+            temp_distances.data(), static_cast<int64_t>(batch_size), num_db_vecs),
+          std::nullopt,
+          raft::make_device_matrix_view(ref_distances_.data() + offset * static_cast<size_t>(k_),
+                                        static_cast<int64_t>(batch_size),
+                                        k_),
+          raft::make_device_matrix_view(ref_indices_.data() + offset * static_cast<size_t>(k_),
+                                        static_cast<int64_t>(batch_size),
+                                        k_),
+          cuvs::distance::is_min_close(metric),
+          true);
+      }
     } else {
+      rmm::device_uvector<DistT> temp_distances(
+        static_cast<size_t>(num_db_vecs) * static_cast<size_t>(num_queries), stream_);
+      rmm::device_uvector<DistT> temp_row_major_dist(0, stream_);
+      auto temp_dist = temp_distances.data();
+
       if (params_.row_major) {
         distance::pairwise_distance(handle_,
                                     raft::make_device_matrix_view<const T, int64_t>(
@@ -526,20 +559,22 @@ class RandomBruteForceKNNTest : public ::testing::TestWithParam<RandomKNNInputs>
         // the pairwise_distance call assumes that the inputs and outputs are all either row-major
         // or col-major - meaning we have to transpose the output back for col-major queries
         // for comparison
+        temp_row_major_dist.resize(
+          static_cast<size_t>(num_db_vecs) * static_cast<size_t>(num_queries), stream_);
         raft::linalg::transpose(
           handle_, temp_dist, temp_row_major_dist.data(), num_queries, num_db_vecs, stream_);
         temp_dist = temp_row_major_dist.data();
       }
-    }
 
-    cuvs::selection::select_k(
-      handle_,
-      raft::make_device_matrix_view<const DistT, int64_t>(temp_dist, num_queries, num_db_vecs),
-      std::nullopt,
-      raft::make_device_matrix_view(ref_distances_.data(), params_.num_queries, params_.k),
-      raft::make_device_matrix_view(ref_indices_.data(), params_.num_queries, params_.k),
-      cuvs::distance::is_min_close(metric),
-      true);
+      cuvs::selection::select_k(
+        handle_,
+        raft::make_device_matrix_view<const DistT, int64_t>(temp_dist, num_queries, num_db_vecs),
+        std::nullopt,
+        raft::make_device_matrix_view(ref_distances_.data(), params_.num_queries, params_.k),
+        raft::make_device_matrix_view(ref_indices_.data(), params_.num_queries, params_.k),
+        cuvs::distance::is_min_close(metric),
+        true);
+    }
 
     auto indices = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
       cuvs_indices_.data(), params_.num_queries, params_.k);
