@@ -58,6 +58,20 @@ namespace cuvs::neighbors::cagra::detail::graph {
 
 // unnamed namespace to avoid multiple definition error
 namespace {
+inline int omp_threads_for_rows(uint64_t n_rows)
+{
+#if defined(_OPENMP)
+  const int max_t = std::max(1, omp_get_max_threads());
+#else
+  const int max_t = 1;
+#endif
+  if (n_rows < 1024) { return 1; }
+  if (n_rows < 2048) { return std::min(4, max_t); }
+  if (n_rows < 8192) { return std::min(8, max_t); }
+  if (n_rows < 16384) { return std::min(16, max_t); }
+  return max_t;
+}
+
 inline double cur_time(void)
 {
   struct timeval tv;
@@ -733,11 +747,12 @@ void log_incoming_edges_histogram(
 
   auto in_edge_count     = raft::make_host_vector<uint32_t, int64_t>(graph_size);
   auto in_edge_count_ptr = in_edge_count.data_handle();
-#pragma omp parallel for
+  const int nt           = omp_threads_for_rows(graph_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (uint64_t i = 0; i < graph_size; i++) {
     in_edge_count_ptr[i] = 0;
   }
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (uint64_t i = 0; i < graph_size; i++) {
     for (uint64_t k = 0; k < output_graph_degree; k++) {
       const uint64_t j = output_graph_ptr[k + (output_graph_degree * i)];
@@ -751,7 +766,7 @@ void log_incoming_edges_histogram(
   for (uint64_t k = 0; k < output_graph_degree; k++) {
     hist_ptr[k] = 0;
   }
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (uint64_t i = 0; i < graph_size; i++) {
     uint32_t count = in_edge_count_ptr[i];
     if (count >= output_graph_degree) continue;
@@ -797,7 +812,8 @@ void check_duplicates_and_out_of_range(
 
   uint64_t num_dup = 0;
   uint64_t num_oor = 0;
-#pragma omp parallel for reduction(+ : num_dup) reduction(+ : num_oor)
+  const int nt     = omp_threads_for_rows(graph_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : num_dup) reduction(+ : num_oor)
   for (uint64_t i = 0; i < graph_size; i++) {
     auto my_out_graph = output_graph_ptr + (output_graph_degree * i);
     for (uint32_t j = 0; j < output_graph_degree; j++) {
@@ -1125,8 +1141,9 @@ void make_reverse_graph_gpu(
       // Fallback: stage one column at a time, as in the original host path.
       auto d_dest_nodes = raft::make_device_vector<IdxT, int64_t>(res, graph_size);
       auto dest_nodes   = raft::make_host_vector<IdxT, int64_t>(res, graph_size);
+      const int nt      = omp_threads_for_rows(graph_size);
       for (uint64_t k = 0; k < output_graph_degree; k++) {
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
         for (uint64_t i = 0; i < graph_size; i++) {
           dest_nodes(i) = output_graph(i, k);
         }
@@ -1187,21 +1204,27 @@ void sort_knn_graph(
   RAFT_LOG_DEBUG("# Sorting kNN Graph on GPUs ");
 
   auto d_dataset = raft::make_device_mdarray<DataT>(
-    res, large_tmp_mr, raft::make_extents<int64_t>(dataset_size, dataset_dim));
-  raft::copy(res, d_dataset.view(), dataset);
+    res,
+    large_tmp_mr,
+    raft::make_extents<int64_t>(
+      d_accessor::is_device_accessible ? int64_t{0} : int64_t(dataset_size), int64_t(dataset_dim)));
+  const DataT* d_dataset_ptr = dataset_ptr;
+  if constexpr (!d_accessor::is_device_accessible) {
+    raft::copy(res, d_dataset.view(), dataset);
+    d_dataset_ptr = d_dataset.data_handle();
+  }
 
   raft::copy(res, d_input_graph.view(), knn_graph);
 
   RAFT_LOG_DEBUG(".");
   launch_sort_knn_graph(res,
                         metric,
-                        d_dataset.data_handle(),
+                        d_dataset_ptr,
                         static_cast<uint32_t>(dataset_size),
                         static_cast<uint32_t>(dataset_dim),
                         static_cast<uint32_t>(dataset_dim),
                         d_input_graph.data_handle(),
                         static_cast<uint32_t>(input_graph_degree));
-  raft::resource::sync_stream(res);
   RAFT_LOG_DEBUG(".");
   raft::copy(res, knn_graph, raft::make_const_mdspan(d_input_graph.view()));
   RAFT_LOG_DEBUG("\n");
@@ -1225,7 +1248,9 @@ void mst_opt_update_graph(IdxT* mst_graph_ptr,
                           int& num_alternate,
                           int& num_failure)
 {
-#pragma omp parallel for reduction(+ : num_direct, num_alternate, num_failure)
+  const int nt = omp_threads_for_rows(graph_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt) \
+  reduction(+ : num_direct, num_alternate, num_failure)
   for (uint64_t ii = 0; ii < graph_size; ii++) {
     uint64_t i = ii;
     if (k % 2 == 0) { i = graph_size - (ii + 1); }
@@ -1359,7 +1384,8 @@ void mst_optimization(
   auto candidate_edges_ptr    = candidate_edges.data_handle();
 
   // Initialize arrays
-#pragma omp parallel for
+  const int nt = omp_threads_for_rows(graph_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (uint64_t i = 0; i < graph_size; i++) {
     for (uint64_t k = 0; k < mst_graph_degree; k++) {
       // mst_graph_ptr[(mst_graph_degree * i) + k] = graph_size;
@@ -1436,13 +1462,13 @@ void mst_optimization(
       raft::copy(res, label.view(), raft::make_const_mdspan(d_label.view()));
       raft::resource::sync_stream(res);
       uint32_t main_cluster_label = graph_size;
-#pragma omp parallel for reduction(min : main_cluster_label)
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(min : main_cluster_label)
       for (uint64_t i = 0; i < graph_size; i++) {
         if ((cluster_size_ptr[i] == cluster_size_max) && (main_cluster_label > i)) {
           main_cluster_label = i;
         }
       }
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
       for (uint64_t i = 0; i < graph_size; i++) {
         candidate_edges_ptr[i] = graph_size;
         if (label_ptr[i] == main_cluster_label) continue;
@@ -1456,7 +1482,7 @@ void mst_optimization(
     } else {
       // Copy rank-k edges from the input knn graph to 'candidate_edges'
       if constexpr (AccessorKnnGraph::is_host_accessible) {
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
         for (uint64_t i = 0; i < graph_size; i++) {
           candidate_edges_ptr[i] = input_graph(i, k);
         }
@@ -1548,7 +1574,7 @@ void mst_optimization(
         raft::resource::sync_stream(res);
         flag_update = stats_ptr[0];
       } else {
-#pragma omp parallel for reduction(+ : flag_update)
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : flag_update)
         for (uint64_t i = 0; i < graph_size; i++) {
           for (uint64_t ki = 0; ki < mst_graph_degree; ki++) {
             uint64_t j = mst_graph_ptr[(mst_graph_degree * i) + ki];
@@ -1582,7 +1608,7 @@ void mst_optimization(
       raft::resource::sync_stream(res);
       num_clusters = stats_ptr[0];
     } else {
-#pragma omp parallel for reduction(+ : num_clusters)
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : num_clusters)
       for (uint64_t i = 0; i < graph_size; i++) {
         uint64_t ri = get_root_label(i, label_ptr);
         if (ri == i) {
@@ -1634,28 +1660,30 @@ void mst_optimization(
       total_outgoing_edges = stats_ptr[2];
       total_incoming_edges = stats_ptr[3];
     } else {
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
       for (uint64_t i = 0; i < graph_size; i++) {
         if (incoming_num_edges_ptr[i] > incoming_max_edges_ptr[i]) {
           incoming_num_edges_ptr[i] = incoming_max_edges_ptr[i];
         }
       }
 
-#pragma omp parallel for reduction(max : cluster_size_max) reduction(min : cluster_size_min)
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(max : cluster_size_max) \
+  reduction(min : cluster_size_min)
       for (uint64_t i = 0; i < graph_size; i++) {
         if (cluster_size_ptr[i] == 0) continue;
         cluster_size_min = min(cluster_size_min, cluster_size_ptr[i]);
         cluster_size_max = max(cluster_size_max, cluster_size_ptr[i]);
       }
 
-#pragma omp parallel for reduction(+ : total_outgoing_edges, total_incoming_edges)
+#pragma omp parallel for if (nt > 1) num_threads(nt) \
+  reduction(+ : total_outgoing_edges, total_incoming_edges)
       for (uint64_t i = 0; i < graph_size; i++) {
         total_outgoing_edges += outgoing_num_edges_ptr[i];
         total_incoming_edges += incoming_num_edges_ptr[i];
       }
 
       bool check_num_mst_edges = true;
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
       for (uint64_t i = 0; i < graph_size; i++) {
         if (outgoing_num_edges_ptr[i] < outgoing_max_edges_ptr[i]) continue;
         if (outgoing_num_edges_ptr[i] + incoming_num_edges_ptr[i] == mst_graph_degree) continue;
@@ -1694,7 +1722,7 @@ void mst_optimization(
     raft::copy(res, mst_graph.view(), raft::make_const_mdspan(d_mst_graph.view()));
     raft::resource::sync_stream(res);
   }
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (uint64_t i = 0; i < graph_size; i++) {
     uint64_t k = 0;
     for (uint64_t kj = 0; kj < mst_graph_degree; kj++) {
@@ -1817,7 +1845,6 @@ void prune_graph_gpu(
       "# Pruning kNN Graph on GPUs (%.1lf %%)\r",
       (double)std::min<IdxT>((i_batch + 1) * batch_size, graph_size) / graph_size * 100);
   }
-  raft::resource::sync_stream(res);
   RAFT_LOG_DEBUG("\n");
 
   uint32_t invalid_neighbor_list = 0;
@@ -1872,9 +1899,10 @@ void optimize(
   // temporary memory for small arrays, e.g. everything <= O(batchsize * graph_degree)
   auto default_ws_mr = raft::resource::get_workspace_resource_ref(res);
 
-  // create a stream pool if not already present
-  if (!res.has_resource_factory(raft::resource::resource_type::CUDA_STREAM_POOL) ||
-      raft::resource::get_stream_pool_size(res) < 1) {
+  // Create a private stream pool only when multi-batch prefetching will actually execute.
+  if (static_cast<uint64_t>(new_graph.extent(0)) > helpers::kOptimizeBatchSize &&
+      (!res.has_resource_factory(raft::resource::resource_type::CUDA_STREAM_POOL) ||
+       raft::resource::get_stream_pool_size(res) < 1)) {
     raft::resource::set_cuda_stream_pool(res, std::make_shared<rmm::cuda_stream_pool>(1));
   }
 
@@ -1954,15 +1982,17 @@ void optimize(
   auto d_rev_graph_count = raft::make_device_mdarray<uint32_t>(
     res, default_ws_mr, raft::make_extents<int64_t>(graph_size));
 
-  const double time_make_start = cur_time();
+  const bool log_debug = raft::default_logger().should_log(rapids_logger::level_enum::debug);
+  const double time_make_start = log_debug ? cur_time() : 0.0;
 
   make_reverse_graph_gpu<IdxT>(res, new_graph, d_rev_graph.view(), d_rev_graph_count.view());
 
-  raft::resource::sync_stream(res);
-
-  const double time_make_end = cur_time();
-  RAFT_LOG_DEBUG("\n# Making reverse graph time: %.1lf ms",
-                 (time_make_end - time_make_start) * 1000.0);
+  if (log_debug) {
+    raft::resource::sync_stream(res);
+    const double time_make_end = cur_time();
+    RAFT_LOG_DEBUG("\n# Making reverse graph time: %.1lf ms",
+                   (time_make_end - time_make_start) * 1000.0);
+  }
 
   // Union-find forest of the merged graph for the connectivity check (random access / atomics)
   auto d_uf_parent =
@@ -1994,9 +2024,8 @@ void optimize(
   }
 
   // d_rev_graph_count is no longer needed after the merge and serves as scratch here.
+  // log_connected_components synchronizes the stream before returning.
   log_connected_components<IdxT>(res, d_uf_parent.view(), d_rev_graph_count.view());
-
-  raft::resource::sync_stream(res);
 
   // Debug: compute and log average graph degree if relevant
   if (raft::default_logger().should_log(rapids_logger::level_enum::debug) &&
