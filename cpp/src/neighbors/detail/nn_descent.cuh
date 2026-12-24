@@ -1947,6 +1947,23 @@ int insert_to_ordered_list(InternalID_t<Index_t>* list,
   return idx_insert;
 };
 
+inline int omp_threads_for_rows(size_t nrow)
+{
+  const int max_threads = std::max(1, cuvs::core::omp::get_max_threads());
+  if (nrow < 1024 || max_threads <= 1) { return 1; }
+  // Bucket to coarse powers of 2 (~256-512 rows/thread) so libgomp reuses its cached worker team
+  // across similar-sized calls while avoiding 36+ thread barrier thrashing on small graphs.
+  int target = 4;
+  if (nrow >= 16384) {
+    target = max_threads;
+  } else if (nrow >= 8192) {
+    target = 16;
+  } else if (nrow >= 2048) {
+    target = 8;
+  }
+  return std::min(max_threads, target);
+}
+
 // Copies `h_graph` (stride `in_degree`) into `out` (stride `out_degree`), dropping self-edges and
 // repeated ids, then pads each short list with distinct random ids.
 //
@@ -1966,7 +1983,8 @@ void shrink_graph_removing_duplicates(Index_t* out,
   // immediately after that row is done, so beyond the one-time zero-initialization when each
   // thread starts, no reset across the full array is ever needed.
   const size_t num_dedup_words = (nrow + 63) / 64;
-#pragma omp parallel
+  const int nt                 = omp_threads_for_rows(nrow);
+#pragma omp parallel if (nt > 1) num_threads(nt)
   {
     std::vector<uint64_t> seen_bits(num_dedup_words, 0);
 
@@ -2055,12 +2073,14 @@ GnndGraph<Index_t>::GnndGraph(raft::resources const& res,
 template <typename Index_t>
 void GnndGraph<Index_t>::sample_graph_new(InternalID_t<Index_t>* new_neighbors, const size_t width)
 {
-  std::fill_n(h_graph_new.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-#pragma omp parallel for
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_new_ptr      = h_graph_new.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < nrow; i++) {
-    auto list_new                       = h_graph_new.data_handle() + i * num_samples;
-    h_list_sizes_new.data_handle()[i].x = 0;
-    h_list_sizes_new.data_handle()[i].y = 0;
+    auto* list_new = graph_new_ptr + i * num_samples;
+    int count_new  = 0;
 
     for (size_t j = 0; j < width; j++) {
       auto new_neighb_id = new_neighbors[i * width + j].id();
@@ -2068,9 +2088,14 @@ void GnndGraph<Index_t>::sample_graph_new(InternalID_t<Index_t>* new_neighbors, 
       if (bloom_filter.check(i, new_neighb_id)) { continue; }
       bloom_filter.add(i, new_neighb_id);
       new_neighbors[i * width + j].mark_old();
-      list_new[h_list_sizes_new.data_handle()[i].x++] = new_neighb_id;
-      if (h_list_sizes_new.data_handle()[i].x == num_samples) break;
+      list_new[count_new++] = new_neighb_id;
+      if (count_new == num_samples) break;
     }
+    for (int k = count_new; k < num_samples; k++) {
+      list_new[k] = max_idx;
+    }
+    list_sizes_new_ptr[i].x = count_new;
+    list_sizes_new_ptr[i].y = 0;
   }
 }
 
@@ -2083,17 +2108,25 @@ void GnndGraph<Index_t>::init_random_graph()
 {
   const auto extended_nrows =
     raft::round_up_safe(static_cast<uint32_t>(nrow), static_cast<uint32_t>(num_segments));
+  std::vector<uint64_t> actual_seg_sizes(num_segments);
+  std::vector<uint64_t> strides(num_segments);
   for (uint32_t seg_id = 0; seg_id < static_cast<uint32_t>(num_segments); seg_id++) {
-    const auto actual_segment_size =
+    actual_seg_sizes[seg_id] =
       std::min(static_cast<uint64_t>(segment_size), node_degree - seg_id * segment_size);
-
     uint64_t stride = nrow / segment_size;
-    while (std::gcd(extended_nrows, stride) != 1 || std::gcd(actual_segment_size, stride) != 1) {
+    while (std::gcd(extended_nrows, stride) != 1 ||
+           std::gcd(actual_seg_sizes[seg_id], stride) != 1) {
       stride++;
     }
+    strides[seg_id] = stride;
+  }
 
-#pragma omp parallel for
-    for (uint64_t i = 0; i < nrow; i++) {
+  const int nt = omp_threads_for_rows(nrow);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
+  for (uint64_t i = 0; i < nrow; i++) {
+    for (uint32_t seg_id = 0; seg_id < static_cast<uint32_t>(num_segments); seg_id++) {
+      const auto actual_segment_size = actual_seg_sizes[seg_id];
+      const auto stride              = strides[seg_id];
       // Generate a starting index. The node ((i + 1) % nrow) will be included in the neighbor list
       // of node i. This rule guarantees the connectivity of the graph.
       uint64_t id;
@@ -2123,45 +2156,49 @@ void GnndGraph<Index_t>::init_random_graph()
 template <typename Index_t>
 void GnndGraph<Index_t>::sample_graph(bool sample_new)
 {
-  std::fill_n(h_graph_old.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-  if (sample_new) {
-    std::fill_n(h_graph_new.data_handle(), nrow * num_samples, std::numeric_limits<Index_t>::max());
-  }
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_old_ptr      = h_graph_old.data_handle();
+  auto* graph_new_ptr      = h_graph_new.data_handle();
+  auto* list_sizes_old_ptr = h_list_sizes_old.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
 
-#pragma omp parallel for
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < nrow; i++) {
-    h_list_sizes_old.data_handle()[i].x = 0;
-    h_list_sizes_old.data_handle()[i].y = 0;
-    h_list_sizes_new.data_handle()[i].x = 0;
-    h_list_sizes_new.data_handle()[i].y = 0;
+    int count_old = 0;
+    int count_new = 0;
 
-    auto list     = h_graph + i * node_degree;
-    auto list_old = h_graph_old.data_handle() + i * num_samples;
-    auto list_new = h_graph_new.data_handle() + i * num_samples;
+    auto* list     = h_graph + i * node_degree;
+    auto* list_old = graph_old_ptr + i * num_samples;
+    auto* list_new = graph_new_ptr + i * num_samples;
     for (int j = 0; j < segment_size; j++) {
       for (int k = 0; k < num_segments; k++) {
         auto neighbor = list[k * segment_size + j];
         if ((size_t)neighbor.id() >= nrow) continue;
         if (!neighbor.is_new()) {
-          if (h_list_sizes_old.data_handle()[i].x < num_samples) {
-            list_old[h_list_sizes_old.data_handle()[i].x++] = neighbor.id();
-          }
+          if (count_old < num_samples) { list_old[count_old++] = neighbor.id(); }
         } else if (sample_new) {
-          if (h_list_sizes_new.data_handle()[i].x < num_samples) {
+          if (count_new < num_samples) {
             list[k * segment_size + j].mark_old();
-            list_new[h_list_sizes_new.data_handle()[i].x++] = neighbor.id();
+            list_new[count_new++] = neighbor.id();
           }
         }
-        if (h_list_sizes_old.data_handle()[i].x == num_samples &&
-            h_list_sizes_new.data_handle()[i].x == num_samples) {
-          break;
-        }
+        if (count_old == num_samples && (!sample_new || count_new == num_samples)) { break; }
       }
-      if (h_list_sizes_old.data_handle()[i].x == num_samples &&
-          h_list_sizes_new.data_handle()[i].x == num_samples) {
-        break;
+      if (count_old == num_samples && (!sample_new || count_new == num_samples)) { break; }
+    }
+    for (int k = count_old; k < num_samples; k++) {
+      list_old[k] = max_idx;
+    }
+    list_sizes_old_ptr[i].x = count_old;
+    list_sizes_old_ptr[i].y = 0;
+    if (sample_new) {
+      for (int k = count_new; k < num_samples; k++) {
+        list_new[k] = max_idx;
       }
     }
+    list_sizes_new_ptr[i].x = count_new;
+    list_sizes_new_ptr[i].y = 0;
   }
 }
 
@@ -2172,7 +2209,8 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
                                       size_t& update_counter)
 {
   size_t n_updates = 0;
-#pragma omp parallel for reduction(+ : n_updates)
+  const int nt     = omp_threads_for_rows(nrow);
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : n_updates)
   for (size_t i = 0; i < nrow; i++) {
     for (size_t j = 0; j < width; j++) {
       auto new_neighb_id = new_neighbors[i * width + j];
@@ -2191,19 +2229,76 @@ void GnndGraph<Index_t>::update_graph(const InternalID_t<Index_t>* new_neighbors
 }
 
 template <typename Index_t>
+void GnndGraph<Index_t>::update_and_sample_old(const InternalID_t<Index_t>* new_neighbors,
+                                               const DistData_t* new_dists,
+                                               const size_t width,
+                                               size_t& update_counter)
+{
+  size_t n_updates         = 0;
+  const int nt             = omp_threads_for_rows(nrow);
+  const auto max_idx       = std::numeric_limits<Index_t>::max();
+  auto* graph_old_ptr      = h_graph_old.data_handle();
+  auto* list_sizes_old_ptr = h_list_sizes_old.data_handle();
+  auto* list_sizes_new_ptr = h_list_sizes_new.data_handle();
+#pragma omp parallel for if (nt > 1) num_threads(nt) reduction(+ : n_updates)
+  for (size_t i = 0; i < nrow; i++) {
+    auto* row_graph = h_graph + i * node_degree;
+    auto* row_dists = h_dists.data_handle() + i * node_degree;
+    for (size_t j = 0; j < width; j++) {
+      auto new_neighb_id = new_neighbors[i * width + j];
+      auto new_dist      = new_dists[i * width + j];
+      if (new_dist == std::numeric_limits<DistData_t>::max()) break;
+      if ((size_t)new_neighb_id.id() == i) continue;
+      int seg_idx    = new_neighb_id.id() % num_segments;
+      auto list      = row_graph + seg_idx * segment_size;
+      auto dist_list = row_dists + seg_idx * segment_size;
+      int insert_pos =
+        insert_to_ordered_list(list, dist_list, segment_size, new_neighb_id, new_dist);
+      if (insert_pos != segment_size) { n_updates++; }
+    }
+
+    int count_old  = 0;
+    auto* list_old = graph_old_ptr + i * num_samples;
+    for (int j = 0; j < segment_size; j++) {
+      for (int k = 0; k < num_segments; k++) {
+        auto neighbor = row_graph[k * segment_size + j];
+        if ((size_t)neighbor.id() >= nrow) continue;
+        if (!neighbor.is_new()) {
+          list_old[count_old++] = neighbor.id();
+          if (count_old == num_samples) { break; }
+        }
+      }
+      if (count_old == num_samples) { break; }
+    }
+    for (int k = count_old; k < num_samples; k++) {
+      list_old[k] = max_idx;
+    }
+    list_sizes_old_ptr[i].x = count_old;
+    list_sizes_old_ptr[i].y = 0;
+    list_sizes_new_ptr[i].x = 0;
+    list_sizes_new_ptr[i].y = 0;
+  }
+  update_counter = n_updates;
+}
+
+template <typename Index_t>
 void GnndGraph<Index_t>::sort_lists()
 {
-#pragma omp parallel for
-  for (size_t i = 0; i < nrow; i++) {
-    std::vector<std::pair<DistData_t, Index_t>> new_list;
-    for (size_t j = 0; j < node_degree; j++) {
-      new_list.emplace_back(h_dists.data_handle()[i * node_degree + j],
-                            h_graph[i * node_degree + j].id());
-    }
-    std::sort(new_list.begin(), new_list.end());
-    for (size_t j = 0; j < node_degree; j++) {
-      h_graph[i * node_degree + j].id_with_flag() = new_list[j].second;
-      h_dists.data_handle()[i * node_degree + j]  = new_list[j].first;
+  const int nt = omp_threads_for_rows(nrow);
+#pragma omp parallel if (nt > 1) num_threads(nt)
+  {
+    std::vector<std::pair<DistData_t, Index_t>> new_list(node_degree);
+#pragma omp for
+    for (size_t i = 0; i < nrow; i++) {
+      for (size_t j = 0; j < node_degree; j++) {
+        new_list[j] = {h_dists.data_handle()[i * node_degree + j],
+                       h_graph[i * node_degree + j].id()};
+      }
+      std::sort(new_list.begin(), new_list.end());
+      for (size_t j = 0; j < node_degree; j++) {
+        h_graph[i * node_degree + j].id_with_flag() = new_list[j].second;
+        h_dists.data_handle()[i * node_degree + j]  = new_list[j].first;
+      }
     }
   }
 }
@@ -2211,7 +2306,7 @@ void GnndGraph<Index_t>::sort_lists()
 template <typename Index_t>
 void GnndGraph<Index_t>::clear()
 {
-  bloom_filter.clear();
+  bloom_filter.clear(omp_threads_for_rows(nrow));
 }
 
 template <typename Index_t>
@@ -2610,18 +2705,29 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
   graph_.init_random_graph();
   graph_.sample_graph(true);
 
+  // Tensor operations from `mma.h` require __CUDA_ARCH__ >= 700; check once before the loop.
+  auto kernel       = compute_l2_norms_kernel<input_t>;
+  void* kernel_ptr  = reinterpret_cast<void*>(kernel);
+  auto runtime_arch = raft::util::arch::kernel_virtual_arch(kernel_ptr);
+  auto wmma_range =
+    raft::util::arch::SM_range(raft::util::arch::SM_70(), raft::util::arch::SM_future());
+  if (!wmma_range.contains(runtime_arch)) {
+    THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700");
+  }
+
   bool converged         = false;
   auto update_and_sample = [&](bool update_graph) {
     if (update_graph) {
       update_counter_ = 0;
-      graph_.update_graph(graph_host_buffer_.data_handle(),
-                          dists_host_buffer_.data_handle(),
-                          DEGREE_ON_DEVICE,
-                          update_counter_);
+      graph_.update_and_sample_old(graph_host_buffer_.data_handle(),
+                                   dists_host_buffer_.data_handle(),
+                                   DEGREE_ON_DEVICE,
+                                   update_counter_);
       converged =
         update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
+    } else {
+      graph_.sample_graph(false);
     }
-    graph_.sample_graph(false);
   };
 
   for (size_t it = 0; it < build_config_.max_iterations; it++) {
@@ -2648,21 +2754,7 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
                       d_list_sizes_old_.data_handle(),
                       stream);
 
-    // Tensor operations from `mma.h` are guarded with archicteture
-    // __CUDA_ARCH__ >= 700. Since RAFT supports compilation for ARCH 600,
-    // we need to ensure that `local_join_kernel` (which uses tensor) operations
-    // is not only not compiled, but also a runtime error is presented to the user
-    auto kernel       = compute_l2_norms_kernel<input_t>;
-    void* kernel_ptr  = reinterpret_cast<void*>(kernel);
-    auto runtime_arch = raft::util::arch::kernel_virtual_arch(kernel_ptr);
-    auto wmma_range =
-      raft::util::arch::SM_range(raft::util::arch::SM_70(), raft::util::arch::SM_future());
-
-    if (wmma_range.contains(runtime_arch)) {
-      local_join(stream, dist_epilogue);
-    } else {
-      THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700");
-    }
+    local_join(stream, dist_epilogue);
 
     // Overlaps with the asynchronous device work enqueued above (disjoint buffers)
     // while reusing the calling thread's single OpenMP team.
@@ -2690,8 +2782,9 @@ void GNND<Data_t, Index_t>::build(Data_t* data,
     auto graph_h_dists = raft::make_host_matrix<DistData_t, int64_t, raft::row_major>(
       nrow_, build_config_.output_graph_degree);
 
-// slice on host
-#pragma omp parallel for
+    // slice on host
+    const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < (size_t)nrow_; i++) {
       for (size_t j = 0; j < build_config_.output_graph_degree; j++) {
         graph_h_dists(i, j) = graph_.h_dists(i, j);
@@ -2763,14 +2856,15 @@ void GNND<Data_t, Index_t>::build(
   auto update_and_sample = [&](bool update_graph) {
     if (update_graph) {
       update_counter_ = 0;
-      graph_.update_graph(graph_host_buffer_.data_handle(),
-                          dists_host_buffer_.data_handle(),
-                          DEGREE_ON_DEVICE,
-                          update_counter_);
+      graph_.update_and_sample_old(graph_host_buffer_.data_handle(),
+                                   dists_host_buffer_.data_handle(),
+                                   DEGREE_ON_DEVICE,
+                                   update_counter_);
       converged =
         update_counter_ < build_config_.termination_threshold * nrow_ * build_config_.node_degree;
+    } else {
+      graph_.sample_graph(false);
     }
-    graph_.sample_graph(false);
   };
 
   for (size_t it = 0; it < build_config_.max_iterations; ++it) {
@@ -2817,7 +2911,8 @@ void GNND<Data_t, Index_t>::build(
   if (return_distances) {
     auto graph_h_dists = raft::make_host_matrix<DistData_t, int64_t, raft::row_major>(
       nrow_, build_config_.output_graph_degree);
-#pragma omp parallel for
+    const int nt = omp_threads_for_rows(nrow_);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < nrow_; ++i) {
       for (size_t j = 0; j < build_config_.output_graph_degree; ++j) {
         graph_h_dists(i, j) = graph_.h_dists(i, j);

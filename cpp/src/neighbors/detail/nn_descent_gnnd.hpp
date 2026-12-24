@@ -119,15 +119,19 @@ class BloomFilter {
     return true;
   }
 
-  void clear()
+  void clear(int n_threads = 0)
   {
     if (is_cleared_.load(std::memory_order_relaxed)) return;
     const size_t rows_to_clear = std::max(dirty_nrow_, nrow_);
     const size_t num_words =
       std::min(bitsets_.size(), rows_to_clear * num_words_per_set_ * num_sets_per_list_);
-#pragma omp parallel for
-    for (size_t i = 0; i < num_words; i++) {
-      bitsets_[i] = 0;
+    if (n_threads <= 1) {
+      std::fill_n(bitsets_.data(), num_words, uint64_t{0});
+    } else {
+#pragma omp parallel for num_threads(n_threads)
+      for (size_t i = 0; i < num_words; i++) {
+        bitsets_[i] = 0;
+      }
     }
     dirty_nrow_ = 0;
     is_cleared_.store(true, std::memory_order_relaxed);
@@ -214,6 +218,10 @@ struct CUVS_EXPORT GnndGraph {
                     const DistData_t* new_dists,
                     const size_t width,
                     size_t& update_counter);
+  void update_and_sample_old(const InternalID_t<Index_t>* new_neighbors,
+                             const DistData_t* new_dists,
+                             const size_t width,
+                             size_t& update_counter);
   void sort_lists();
   void clear();
   ~GnndGraph();
