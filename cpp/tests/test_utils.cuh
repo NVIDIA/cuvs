@@ -82,7 +82,8 @@ bool try_find_first_mismatch_approx_gpu(const T* expected,
   }
 
   static_assert(sizeof(unsigned long long) >= sizeof(size_t));
-  rmm::device_scalar<unsigned long long> d_first(static_cast<unsigned long long>(size), stream);
+  const unsigned long long init_first = static_cast<unsigned long long>(size);
+  rmm::device_scalar<unsigned long long> d_first(init_first, stream);
   constexpr unsigned int kThreads = 256;
   const unsigned int blocks =
     static_cast<unsigned int>(std::min<size_t>(raft::ceildiv<size_t>(size, kThreads), 65535));
