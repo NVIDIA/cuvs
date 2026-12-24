@@ -197,3 +197,34 @@ def test_tune_trial_retains_build_and_search_results():
 
     assert [type(result) for result in results] == [BuildResult, SearchResult]
     assert results[1].recall == 1.0
+
+
+def test_plot_algo_groups_match_pairs(tmp_path):
+    search_dir = tmp_path / "result" / "search"
+    search_dir.mkdir(parents=True)
+    header = "algo_name,index_name,recall,throughput,latency\n"
+    for algo, group in [
+        ("algo_a", "test"),
+        ("algo_a", "large"),
+        ("algo_b", "test"),
+        ("algo_b", "large"),
+    ]:
+        (search_dir / f"{algo},{group},k10,bs100,latency.csv").write_text(
+            header + f"{algo}_{group},{algo}.{group},0.9,10.0,0.1\n"
+        )
+
+    results = load_all_results(
+        str(tmp_path),
+        [],
+        [],
+        ["algo_a.test", "algo_b.large"],
+        10,
+        100,
+        "search",
+        "algo",
+        False,
+        "latency",
+        "s",
+    )
+
+    assert sorted(results) == ["algo_a_test", "algo_b_large"]

@@ -658,6 +658,14 @@ class CppGBenchConfigLoader(ConfigLoader):
             A dictionary containing the loaded and filtered algorithm
             configurations.
         """
+        # ``allowed_algo_groups`` is ``(algos, groups)`` as built by
+        # ``zip(*pairs)``; rebuild the requested (algorithm, group) pairs so
+        # each group is added only to the algorithm it was given with.
+        requested_groups = {}
+        if allowed_algo_groups:
+            for algo_name, group in zip(*allowed_algo_groups):
+                requested_groups.setdefault(algo_name, []).append(group)
+
         algos_conf = {}
         for algo_f in algos_conf_fs:
             try:
@@ -667,25 +675,28 @@ class CppGBenchConfigLoader(ConfigLoader):
                     f"Could not load YAML config {algo_f} due to {e}"
                 )
                 continue
+            all_groups = algo.get("groups", {})
+            extra_groups = {
+                group: all_groups[group]
+                for group in requested_groups.get(algo["name"], [])
+                if group in all_groups
+            }
             if allowed_algos and algo["name"] not in allowed_algos:
-                continue
-            groups = algo.get("groups", {})
-            if allowed_groups:
+                # Only the groups explicitly requested via algo_groups.
+                if not extra_groups:
+                    continue
+                groups = {}
+            elif allowed_groups:
                 groups = {
-                    k: v for k, v in groups.items() if k in allowed_groups
+                    k: v for k, v in all_groups.items() if k in allowed_groups
                 }
+            else:
+                groups = dict(all_groups)
+            groups.update(extra_groups)
             algos_conf[algo["name"]] = {
                 "groups": groups,
                 "constraints": algo.get("constraints", {}),
             }
-            if allowed_algo_groups and algo["name"] in allowed_algo_groups[0]:
-                algos_conf[algo["name"]]["groups"].update(
-                    {
-                        group: algo["groups"][group]
-                        for group in allowed_algo_groups[1]
-                        if group in algo["groups"]
-                    }
-                )
         return algos_conf
 
     def validate_algorithm(
