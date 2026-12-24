@@ -845,16 +845,16 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
     std::vector<DistanceT> distances_Cagra(queries_size);
     std::vector<DistanceT> distances_naive;
 
-    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
-                                                     dataset_->database.data(),
-                                                     dataset_->search_queries.data(),
-                                                     ps.n_rows,
-                                                     ps.dim,
-                                                     ps.n_queries,
-                                                     ps.k,
-                                                     ps.metric,
-                                                     indices_naive,
-                                                     distances_naive);
+    dataset_cache().template get_or_compute_naive<SearchIdxT>(handle_,
+                                                              dataset_->database.data(),
+                                                              dataset_->search_queries.data(),
+                                                              ps.n_rows,
+                                                              ps.dim,
+                                                              ps.n_queries,
+                                                              ps.k,
+                                                              ps.metric,
+                                                              indices_naive,
+                                                              distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1009,16 +1009,16 @@ class AnnCagraAddNodesTest : public ::testing::TestWithParam<AnnCagraInputs> {
     std::vector<DistanceT> distances_Cagra(queries_size);
     std::vector<DistanceT> distances_naive;
 
-    dataset_cache().get_or_compute_naive<IdxT>(handle_,
-                                               dataset_->database.data(),
-                                               dataset_->search_queries.data(),
-                                               ps.n_rows,
-                                               ps.dim,
-                                               ps.n_queries,
-                                               ps.k,
-                                               ps.metric,
-                                               indices_naive,
-                                               distances_naive);
+    dataset_cache().template get_or_compute_naive<IdxT>(handle_,
+                                                        dataset_->database.data(),
+                                                        dataset_->search_queries.data(),
+                                                        ps.n_rows,
+                                                        ps.dim,
+                                                        ps.n_queries,
+                                                        ps.k,
+                                                        ps.metric,
+                                                        indices_naive,
+                                                        distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1266,18 +1266,18 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
     std::vector<DistanceT> distances_Cagra(queries_size);
     std::vector<DistanceT> distances_naive;
 
-    dataset_cache().get_or_compute_naive<IdxT>(handle_,
-                                               dataset_->database.data(),
-                                               dataset_->search_queries.data(),
-                                               ps.n_rows,
-                                               ps.dim,
-                                               ps.n_queries,
-                                               ps.k,
-                                               ps.metric,
-                                               indices_naive,
-                                               distances_naive,
-                                               test_cagra_sample_filter::offset,
-                                               true);
+    dataset_cache().template get_or_compute_naive<IdxT>(handle_,
+                                                        dataset_->database.data(),
+                                                        dataset_->search_queries.data(),
+                                                        ps.n_rows,
+                                                        ps.dim,
+                                                        ps.n_queries,
+                                                        ps.k,
+                                                        ps.metric,
+                                                        indices_naive,
+                                                        distances_naive,
+                                                        test_cagra_sample_filter::offset,
+                                                        true);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -1693,18 +1693,18 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
     std::vector<DistanceT> distances_Cagra(queries_size);
     std::vector<DistanceT> distances_naive;
 
-    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
-                                                     dataset_->database.data(),
-                                                     dataset_->search_queries.data(),
-                                                     ps.n_rows,
-                                                     ps.dim,
-                                                     ps.n_queries,
-                                                     ps.k,
-                                                     ps.metric,
-                                                     indices_naive,
-                                                     distances_naive,
-                                                     test_cagra_sample_filter::offset,
-                                                     false);
+    dataset_cache().template get_or_compute_naive<SearchIdxT>(handle_,
+                                                              dataset_->database.data(),
+                                                              dataset_->search_queries.data(),
+                                                              ps.n_rows,
+                                                              ps.dim,
+                                                              ps.n_queries,
+                                                              ps.k,
+                                                              ps.metric,
+                                                              indices_naive,
+                                                              distances_naive,
+                                                              test_cagra_sample_filter::offset,
+                                                              false);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -2082,16 +2082,16 @@ class AnnCagraIndexMergeTest : public ::testing::TestWithParam<AnnCagraInputs> {
     std::vector<DistanceT> distances_Cagra(queries_size);
     std::vector<DistanceT> distances_naive;
 
-    dataset_cache().get_or_compute_naive<SearchIdxT>(handle_,
-                                                     dataset_->database.data(),
-                                                     dataset_->search_queries.data(),
-                                                     ps.n_rows,
-                                                     ps.dim,
-                                                     ps.n_queries,
-                                                     ps.k,
-                                                     ps.metric,
-                                                     indices_naive,
-                                                     distances_naive);
+    dataset_cache().template get_or_compute_naive<SearchIdxT>(handle_,
+                                                              dataset_->database.data(),
+                                                              dataset_->search_queries.data(),
+                                                              ps.n_rows,
+                                                              ps.dim,
+                                                              ps.n_queries,
+                                                              ps.k,
+                                                              ps.metric,
+                                                              indices_naive,
+                                                              distances_naive);
 
     {
       rmm::device_uvector<DistanceT> distances_dev(queries_size, stream_);
@@ -2929,16 +2929,16 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
     // Brute-force ground truth over the full (concatenated) database.
     std::vector<IdxT> indices_naive;
     std::vector<DistanceT> distances_naive;
-    dataset_cache().get_or_compute_naive<IdxT>(handle_,
-                                               dataset_->database.data(),
-                                               dataset_->search_queries.data(),
-                                               ps.n_rows,
-                                               ps.dim,
-                                               ps.n_queries,
-                                               ps.k,
-                                               ps.metric,
-                                               indices_naive,
-                                               distances_naive);
+    dataset_cache().template get_or_compute_naive<IdxT>(handle_,
+                                                        dataset_->database.data(),
+                                                        dataset_->search_queries.data(),
+                                                        ps.n_rows,
+                                                        ps.dim,
+                                                        ps.n_queries,
+                                                        ps.k,
+                                                        ps.metric,
+                                                        indices_naive,
+                                                        distances_naive);
 
     EXPECT_TRUE(eval_neighbours(indices_naive,
                                 indices_mp,
@@ -3043,18 +3043,18 @@ class AnnCagraMultiPartitionTest : public ::testing::TestWithParam<AnnCagraMpInp
     // naive indices back into the global space.
     std::vector<IdxT> indices_naive;
     std::vector<DistanceT> distances_naive;
-    dataset_cache().get_or_compute_naive<IdxT>(handle_,
-                                               dataset_->database.data(),
-                                               dataset_->search_queries.data(),
-                                               ps.n_rows,
-                                               ps.dim,
-                                               ps.n_queries,
-                                               ps.k,
-                                               ps.metric,
-                                               indices_naive,
-                                               distances_naive,
-                                               filter_offset,
-                                               true);
+    dataset_cache().template get_or_compute_naive<IdxT>(handle_,
+                                                        dataset_->database.data(),
+                                                        dataset_->search_queries.data(),
+                                                        ps.n_rows,
+                                                        ps.dim,
+                                                        ps.n_queries,
+                                                        ps.k,
+                                                        ps.metric,
+                                                        indices_naive,
+                                                        distances_naive,
+                                                        filter_offset,
+                                                        true);
 
     EXPECT_TRUE(eval_neighbours(indices_naive,
                                 indices_mp,
