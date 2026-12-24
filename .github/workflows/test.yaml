@@ -91,7 +91,8 @@ jobs:
       cache-read-only: ${{ inputs.branch != 'main' }}
       cache-environment: |
         CUDA_CACHE_PATH=.cache/cuda-jit
-      matrix_type: nightly
+      # Always include pull-request here to warm the JIT cache for PRs
+      matrix_type: nightly,pull-request
   conda-python-tests:
     permissions:
       actions: read
