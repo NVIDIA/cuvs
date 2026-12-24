@@ -7,15 +7,17 @@
 Exact range-search ground truth for cuvs-bench.
 
 The ground truth of a radius holds, for every query, every dataset row whose
-distance is within the radius widened by the larger of the tie tolerance and
-the optional widening ``eta`` (see :mod:`cuvs_bench._range_format`). It is computed by a blockwise scan of the
-whole dataset with float32 matrix products. A candidate is kept if its
-float32 distance can be within the loosest bound of its query, given a
-bound on the float32 rounding error, and every candidate whose float32
-distance lies within that error of one of the decision bounds (each radius,
-and the radius widened and tightened by the tie tolerance and by ``eta``) is
-re-scored in float64. The in-range decisions and the tie-tolerant classes are therefore
-exact for the float32 radii.
+distance is within the radius widened by the largest of the tie tolerance
+and the optional ``eta`` values (see :mod:`cuvs_bench._range_format`). It is
+computed by a blockwise scan of the whole dataset with float32 matrix
+products. A candidate is kept if its float32 distance can be within the
+loosest bound of its query, given a bound on the float32 rounding error, and
+every candidate whose float32 distance lies within that error of one of the
+decision bounds (each radius, and the radius widened and tightened by the
+tie tolerance and by every ``eta``) is re-scored in float64. The in-range
+decisions and the tie-tolerant and eta-tolerant classes are therefore exact
+for the float32 radii, up to the float32 storage of the distances: a pair
+within half a float32 spacing of a bound can be stored on its other side.
 
 Radii can be given explicitly, derived from the k-th nearest neighbor of the
 tuning queries (the median over the tuning queries of the k-th distance,
@@ -26,7 +28,7 @@ rounded to four decimals), or set per query to the k-th neighbor's distance
 import json
 import os
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -265,6 +267,28 @@ def range_scan(
     return offsets, ids, dist
 
 
+def _eta_values(eta) -> Tuple[float, ...]:
+    """The distinct positive values of ``eta``, sorted.
+
+    ``eta`` is a number or a sequence of numbers; each must be finite and
+    not negative. Each value is taken as a float64, so ``np.float32(0.05)``
+    and ``0.05`` are two different values.
+    """
+    values = [eta] if np.ndim(eta) == 0 else list(eta)
+    out = []
+    for v in values:
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"eta must be a number or a sequence of numbers, not {eta!r}"
+            ) from None
+        if not (np.isfinite(v) and v >= 0):
+            raise ValueError(f"eta must be finite and >= 0, not {v}")
+        out.append(v)
+    return tuple(sorted({v for v in out if v > 0}))
+
+
 def _within(d64, radius_f32, larger_is_better, slack):
     r = np.asarray(radius_f32, dtype=np.float32).astype(np.float64)
     return d64 >= r - slack if larger_is_better else d64 <= r + slack
@@ -293,7 +317,7 @@ def generate_range_groundtruth(
     radii_from_k: Optional[Dict[str, int]] = None,
     per_query_k: Optional[Dict[str, int]] = None,
     tie_tolerance: float = 1e-4,
-    eta: float = 0.0,
+    eta: Union[float, Sequence[float]] = 0.0,
     tune_fraction: float = 0.5,
     split_seed: int = 5757,
     chunk_rows: int = 1 << 20,
@@ -323,13 +347,20 @@ def generate_range_groundtruth(
         neighbor, as a float32 that keeps the k-th neighbor in range.
     tie_tolerance : float
         The stored pairs extend this far past the radius.
-    eta : float
-        Widening for eta-tolerant metrics, in the metric's distance units
-        (the units of the radius): the stored pairs extend
-        ``max(tie_tolerance, eta)`` past the radius, so that
+    eta : float or sequence of float
+        Widening for eta-tolerant metrics, one value or several, in the
+        metric's distance units (the units of the radius). The stored pairs
+        extend the largest of the tie tolerance and every eta past the
+        radius, and the radius plus and minus each eta are decision bounds
+        re-scored in float64, so that
         :func:`cuvs_bench._range_format.range_metrics` with
-        ``tie_tolerance=eta`` is exact. 0 (the default) stores the same pairs
-        and files as without it.
+        ``tie_tolerance`` set to any listed eta is exact (up to the float32
+        storage of the distances, see above). One scan serves every listed
+        eta. 0 (the default) stores the same pairs and files as without it.
+        Each value is taken as a float64 (``np.float32(0.05)`` and ``0.05``
+        are two different etas). Only the listed values are re-scored at
+        their bounds; :func:`dataset_yaml_block` declares the widest one,
+        the files' widening.
     tune_fraction : float
         Share of the queries used for tuning (0 disables the split).
     split_seed : int
@@ -360,14 +391,12 @@ def generate_range_groundtruth(
                 "a row range needs fixed radii (radii from k-th neighbors "
                 "need every row)"
             )
+    tol = float(tie_tolerance)
+    etas = _eta_values(eta)
+    widen = max((tol,) + etas)
     os.makedirs(output, exist_ok=True)
     queries = np.ascontiguousarray(np.asarray(queries, dtype=np.float32))
     nq = queries.shape[0]
-    tol = float(tie_tolerance)
-    eta = float(eta)
-    if not (np.isfinite(eta) and eta >= 0):
-        raise ValueError(f"eta must be finite and >= 0, not {eta}")
-    widen = max(tol, eta)
     split = tune_fraction > 0
     if split:
         test, tune = split_queries(nq, tune_fraction, split_seed)
@@ -389,8 +418,8 @@ def generate_range_groundtruth(
         "method": "blockwise float32 scan; pairs near a decision bound "
         "re-scored in float64",
     }
-    if eta > 0:
-        meta["eta"] = eta
+    if etas:
+        meta["eta"] = list(etas)
     fixed = {k: float(np.float32(v)) for k, v in (radii or {}).items()}
     per_query: Dict[str, np.ndarray] = {}
     for name, k in (radii_from_k or {}).items():
@@ -437,8 +466,8 @@ def generate_range_groundtruth(
     for r in named.values():
         r64 = r.astype(np.float64)
         cols += [r64 - tol, r64, r64 + tol]
-        if eta > 0:
-            cols += [r64 - eta, r64 + eta]
+        for e in etas:
+            cols += [r64 - e, r64 + e]
     if row_range is not None:
         meta["row_range"] = [start, end]
     offsets, ids, dist = range_scan(
@@ -539,10 +568,10 @@ def merge_range_groundtruth(shards, output: str, log=print) -> dict:
     for m, d in metas:
         if "row_range" not in m:
             raise ValueError(f"{d} is not a row-range shard")
-        if any(m[k] != first[k] for k in keys) or m.get(
-            "eta", 0.0
-        ) != first.get("eta", 0.0):
+        if any(m[k] != first[k] for k in keys):
             raise ValueError(f"{d} does not match {metas[0][1]}")
+        if m.get("eta", []) != first.get("eta", []):
+            raise ValueError(f"{d} has another eta than {metas[0][1]}")
         if {n: r.get("radius") for n, r in m["radii"].items()} != {
             n: r.get("radius") for n, r in first["radii"].items()
         }:
@@ -563,7 +592,7 @@ def merge_range_groundtruth(shards, output: str, log=print) -> dict:
     else:
         test = tune = np.arange(nq)
     meta = {k: first[k] for k in keys}
-    if first.get("eta", 0.0) > 0:
+    if first.get("eta"):
         meta["eta"] = first["eta"]
     meta.update(
         radii={},
@@ -659,6 +688,12 @@ def dataset_yaml_block(meta: dict, prefix: str) -> str:
         ):
             loosest = name
     lines = ["  range:", f"    tie_tolerance: {meta['tie_tolerance']}"]
+    if meta.get("eta"):
+        # the widest eta: the files' widening (the benchmark scores each
+        # search's own eta, up to it); positional, so that YAML reads a
+        # float (it reads 1e-05 as a string)
+        eta = np.format_float_positional(max(meta["eta"]))
+        lines.append(f"    eta: {eta}")
     if split:
         lines.append(f"    query_file: {prefix}/queries.test.fbin")
         lines.append(f"    tune_query_file: {prefix}/queries.tune.fbin")

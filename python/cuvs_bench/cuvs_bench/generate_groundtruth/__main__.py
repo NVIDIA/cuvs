@@ -379,11 +379,17 @@ def main():
     )
     rng.add_argument(
         "--range-eta",
-        type=float,
-        default=0.0,
-        help="Also store the pairs within this distance past the radius "
-        "(the ground truth extends max(tie tolerance, eta)), for "
-        "eta-tolerant metrics; the distance units of the radius. 0: off.",
+        type=lambda s: [float(v) for v in s.split(",") if v.strip()],
+        default=[],
+        help="One or more widenings for eta-tolerant metrics, e.g. "
+        "'0.001,0.002,0.005,0.01' (distance units of the radius): the "
+        "ground truth stores the pairs out to the largest one past the "
+        "radius, and re-scores the pairs near the radius plus and minus "
+        "each one in float64, in one scan. range_dataset.yaml declares "
+        "the widest one as 'eta', the file's widening. The benchmark "
+        "scores the eta of each search (its 'eta' search parameter) up to "
+        "that widening, and only the listed values are float64-exact at "
+        "their bounds, so search with listed values. Default: none.",
     )
     rng.add_argument(
         "--range-tune-fraction",
