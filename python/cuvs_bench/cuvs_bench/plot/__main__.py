@@ -397,15 +397,15 @@ def load_all_results(
         ]
 
     if len(algo_groups) > 0:
-        split_algo_groups = [
-            algo_group.split(".") for algo_group in algo_groups
-        ]
-        split_algo_groups = list(zip(*split_algo_groups))
+        # Match (algorithm, group) pairs, not each name on its own.
+        requested_pairs = {
+            tuple(algo_group.split(".", 1)) for algo_group in algo_groups
+        }
         final_algo_groups = [
             result_files[i]
             for i in range(len(result_files))
-            if (algo_group_files[0][i] in split_algo_groups[0])
-            and (algo_group_files[1][i] in split_algo_groups[1])
+            if (algo_group_files[0][i], algo_group_files[1][i])
+            in requested_pairs
         ]
         final_results = final_results + final_algo_groups
         final_results = set(final_results)

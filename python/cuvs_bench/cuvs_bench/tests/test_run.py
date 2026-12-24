@@ -102,6 +102,40 @@ def test_load_algorithms_conf():
         assert "algo1" not in result
 
 
+def _cpp_gbench_load_algorithms_conf(*args):
+    from cuvs_bench.orchestrator.config_loaders import CppGBenchConfigLoader
+
+    return CppGBenchConfigLoader().load_algorithms_conf(*args)
+
+
+@pytest.mark.parametrize(
+    "load_conf", [load_algorithms_conf, _cpp_gbench_load_algorithms_conf]
+)
+def test_load_algorithms_conf_algo_groups_pairs(tmp_path, load_conf):
+    # Algorithms that all define "base", "test" and "large".
+    algos_conf_fs = []
+    for name in ("algo_a", "algo_b", "algo_c"):
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(
+            f"name: {name}\n"
+            "groups:\n"
+            "  base: {build: {x: [1]}}\n"
+            "  test: {build: {x: [2]}}\n"
+            "  large: {build: {x: [3]}}\n"
+        )
+        algos_conf_fs.append(str(path))
+
+    # Same shape as the CLI: --algorithms algo_a --groups base
+    # --algo-groups algo_a.test,algo_b.large
+    pairs = [["algo_a", "test"], ["algo_b", "large"]]
+    result = load_conf(algos_conf_fs, ["algo_a"], ["base"], tuple(zip(*pairs)))
+
+    groups = {algo: sorted(conf["groups"]) for algo, conf in result.items()}
+    # algo_a.large and algo_b.test were not requested; algo_b.large was,
+    # even though algo_b is not in --algorithms.
+    assert groups == {"algo_a": ["base", "test"], "algo_b": ["large"]}
+
+
 @patch(
     "cuvs_bench.run.run.find_executable",
     return_value=("executable", "path", "filename"),
