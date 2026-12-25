@@ -104,11 +104,32 @@ class PriorityQueue {
 
   __device__ void reset()
   {
-    *q_size = 0;
+    *q_size        = 0;
+    insert_pointer = KVAL / 2;
     for (int i = 0; i < KVAL; i++) {
       vals[i].dist = raft::upper_bound<accT>();
       vals[i].idx  = raft::upper_bound<IdxT>();
     }
+  }
+
+  __device__ void reset_parallel(int tid, int stride)
+  {
+    if (tid == 0) {
+      *q_size        = 0;
+      insert_pointer = KVAL / 2;
+    }
+    for (int i = tid; i < KVAL; i += stride) {
+      vals[i].dist = raft::upper_bound<accT>();
+      vals[i].idx  = raft::upper_bound<IdxT>();
+    }
+  }
+
+  __device__ void init_ptrs(DistPair<IdxT, accT>* v, int _kval, int* _q_size)
+  {
+    vals           = v;
+    KVAL           = _kval;
+    insert_pointer = _kval / 2;
+    q_size         = _q_size;
   }
 
   __device__ void initialize(DistPair<IdxT, accT>* v, int _kval, int* _q_size)
@@ -191,10 +212,37 @@ class PriorityQueue {
  * Used for other operations like checking for duplicates, etc.
  ****************************************************************************************/
 template <typename SUMTYPE>
-class __align__(16) Node {
+class alignas(sizeof(SUMTYPE) + sizeof(int) <= 8 ? 8 : 16) Node {
  public:
   SUMTYPE distance;
   int nodeid;
+};
+
+// Exact shared-memory bitset duplicate filter for GreedySearch (active when N <= max_n).
+template <typename IdxT>
+struct GreedySeenSet {
+  uint32_t* words;
+  int capacity;  // number of uint32_t bitset words (0 when disabled)
+  bool exact_bitset;
+
+  __device__ __forceinline__ void reset(int tid, int stride)
+  {
+    if (!exact_bitset) { return; }
+    for (int i = tid; i < capacity; i += stride) {
+      words[i] = 0u;
+    }
+  }
+
+  // Returns true if `id` was not previously seen (and marks it seen).
+  // Thread-safe for concurrent callers within a warp or threadblock.
+  __device__ __forceinline__ bool test_and_set(IdxT id)
+  {
+    if (!exact_bitset) { return true; }
+    const uint32_t word_idx = static_cast<uint32_t>(id) >> 5;
+    const uint32_t bit_mask = 1u << (static_cast<uint32_t>(id) & 31u);
+    if ((words[word_idx] & bit_mask) != 0u) { return false; }
+    return (atomicOr(&words[word_idx], bit_mask) & bit_mask) == 0u;
+  }
 };
 
 // Less-than operator between two Nodes.
@@ -291,6 +339,8 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(int num_neighbors,
                                                            PriorityQueue<IdxT, accT>& heap_queue,
                                                            int dim,
                                                            cuvs::distance::DistanceType metric,
+                                                           bool can_prune,
+                                                           accT cutoff,
                                                            int laneId)
 {
   for (int i = 0; i < num_neighbors; i++) {
@@ -305,7 +355,9 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(int num_neighbors,
       static_assert(std::is_same_v<QueryT, DataT>);
       dist_out = dist_warp<QueryT, accT>(query_vec->coords, neighbor_vec, dim, metric, laneId);
     }
-    if (laneId == 0) { heap_queue.insert_back(dist_out, neighbor_array[i]); }
+    if (laneId == 0 && (!can_prune || dist_out < cutoff)) {
+      heap_queue.insert_back(dist_out, neighbor_array[i]);
+    }
   }
 }
 
@@ -321,6 +373,8 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
   PriorityQueue<IdxT, accT>& heap_queue,
   int dim,
   cuvs::distance::DistanceType metric,
+  bool can_prune,
+  accT cutoff,
   int laneId)
 {
   // fp16-query-in-smem never applies to a half dataset (see greedy_search_use_fp16_query_smem),
@@ -330,20 +384,44 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
     Point<float, accT> query_vec;
     query_vec.coords = reinterpret_cast<float*>(s_coords);
     query_vec.Dim    = dim;
-    enqueue_all_neighbors_warp<float, T, accT, IdxT>(
-      num_neighbors, &query_vec, vec_ptr, neighbor_array, heap_queue, dim, metric, laneId);
+    enqueue_all_neighbors_warp<float, T, accT, IdxT>(num_neighbors,
+                                                     &query_vec,
+                                                     vec_ptr,
+                                                     neighbor_array,
+                                                     heap_queue,
+                                                     dim,
+                                                     metric,
+                                                     can_prune,
+                                                     cutoff,
+                                                     laneId);
   } else if (fp16_query_smem) {
     Point<__half, accT> query_vec;
     query_vec.coords = s_coords_half;
     query_vec.Dim    = dim;
-    enqueue_all_neighbors_warp<__half, T, accT, IdxT>(
-      num_neighbors, &query_vec, vec_ptr, neighbor_array, heap_queue, dim, metric, laneId);
+    enqueue_all_neighbors_warp<__half, T, accT, IdxT>(num_neighbors,
+                                                      &query_vec,
+                                                      vec_ptr,
+                                                      neighbor_array,
+                                                      heap_queue,
+                                                      dim,
+                                                      metric,
+                                                      can_prune,
+                                                      cutoff,
+                                                      laneId);
   } else {
     Point<T, accT> query_vec;
     query_vec.coords = reinterpret_cast<T*>(s_coords);
     query_vec.Dim    = dim;
-    enqueue_all_neighbors_warp<T, T, accT, IdxT>(
-      num_neighbors, &query_vec, vec_ptr, neighbor_array, heap_queue, dim, metric, laneId);
+    enqueue_all_neighbors_warp<T, T, accT, IdxT>(num_neighbors,
+                                                 &query_vec,
+                                                 vec_ptr,
+                                                 neighbor_array,
+                                                 heap_queue,
+                                                 dim,
+                                                 metric,
+                                                 can_prune,
+                                                 cutoff,
+                                                 laneId);
   }
 }
 

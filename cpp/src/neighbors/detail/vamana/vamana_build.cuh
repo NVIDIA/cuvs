@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include "../../../sparse/neighbors/cross_component_nn.cuh"
 #include "../../detail/ann_utils.cuh"
 #include "greedy_search.cuh"
 #include "robust_prune.cuh"
@@ -24,14 +23,12 @@
 #include <raft/matrix/copy.cuh>
 #include <raft/matrix/init.cuh>
 
-#include <thrust/device_ptr.h>
-#include <thrust/sequence.h>
-#include <thrust/unique.h>
+#include <cuda/iterator>
+#include <thrust/iterator/transform_iterator.h>
 
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_scan.cuh>
-
-#include <rmm/exec_policy.hpp>
+#include <cub/device/device_select.cuh>
 
 #include <algorithm>
 #include <cstdint>
@@ -216,10 +213,35 @@ void batched_insert_vamana(
   // GreedySearch: per-warp shared memory (4 warps): coords, neighbor_array, candidate_queue
   const int search_coords_size = (dim + align_padding) * greedy_search_query_smem_elem_size<T>(dim);
   const int coords_size        = (dim + align_padding) * static_cast<int>(sizeof(QueryCoordT));
-  const int neighbor_size      = degree * sizeof(IdxT);
-  const int queue_size_bytes   = queue_size * sizeof(DistPair<IdxT, accT>);
-  int search_smem_total_size =
-    static_cast<int>(4 * ((search_coords_size + neighbor_size + queue_size_bytes + 15) & ~15));
+  const int neighbor_size      = (degree * static_cast<int>(sizeof(IdxT)) + 15) & ~15;
+  const int neighbor_dists_size    = (degree * static_cast<int>(sizeof(accT)) + 15) & ~15;
+  const int queue_size_bytes       = queue_size * static_cast<int>(sizeof(DistPair<IdxT, accT>));
+  const int search_smem_total_size = static_cast<int>(
+    4 *
+    ((search_coords_size + degree * static_cast<int>(sizeof(IdxT)) + queue_size_bytes + 15) & ~15));
+
+  // Cooperative 1-query-per-block GreedySearch: size heap >= visited_size so seen-set filtering
+  // never starves visited_size > queue_size searches, while staying within 48 KiB default smem.
+  int eff_queue_size = queue_size;
+  if (eff_queue_size < visited_size) {
+    int p = 1;
+    while (p - 1 < visited_size) {
+      p <<= 1;
+    }
+    eff_queue_size = p - 1;
+  }
+  const int block_seen_bytes =
+    (greedy_block_seen_words(N) * static_cast<int>(sizeof(uint32_t)) + 15) & ~15;
+  auto calc_block_smem = [&](int q_sz) {
+    const int q_bytes = (q_sz * static_cast<int>(sizeof(DistPair<IdxT, accT>)) + 15) & ~15;
+    return search_coords_size + neighbor_size + neighbor_dists_size + q_bytes + block_seen_bytes;
+  };
+  while (eff_queue_size > queue_size && calc_block_smem(eff_queue_size) > kGreedyBlockMaxSmem) {
+    eff_queue_size = (eff_queue_size + 1) / 2 - 1;
+  }
+  const int block_search_smem_size = calc_block_smem(eff_queue_size);
+  const int blockD_greedy_block    = (degree >= 128) ? 256 : 128;
+  const bool warp_search_fits_smem = (search_smem_total_size <= kGreedyBlockMaxSmem);
 
   // Total dynamic shared memory size needed by both RobustPrune calls
   const int cand_coords_smem_size = (dim >= kRobustPruneCandCacheMinDim) ? coords_size : 0;
@@ -233,9 +255,10 @@ void batched_insert_vamana(
   const int blockD_prune = robust_prune_block_dim<T>(dim, degree);
 
   RAFT_LOG_DEBUG(
-    "Dynamic shared memory usage (bytes): GreedySearch: %d, Segment Sort: %d, Robust Prune: %d, "
-    "RobustPrune blockDim: %d",
+    "Dynamic shared memory usage (bytes): GreedySearch(warp/block): %d/%d, Segment Sort: %d, "
+    "Robust Prune: %d, RobustPrune blockDim: %d",
     search_smem_total_size,
+    block_search_smem_size,
     sort_smem_size,
     prune_smem_total_size,
     blockD_prune);
@@ -258,8 +281,6 @@ void batched_insert_vamana(
 
   auto edge_dist_pair = raft::make_device_mdarray<DistPair<IdxT, accT>>(
     res, large_ws, raft::make_extents<int64_t>(max_total_edges));
-  auto edge_dest =
-    raft::make_device_mdarray<IdxT>(res, large_ws, raft::make_extents<int64_t>(max_total_edges));
   auto edge_src =
     raft::make_device_mdarray<IdxT>(res, large_ws, raft::make_extents<int64_t>(max_total_edges));
 
@@ -268,24 +289,15 @@ void batched_insert_vamana(
   auto edge_offsets =
     raft::make_device_mdarray<int>(res, large_ws, raft::make_extents<int64_t>(max_batchsize + 1));
 
-  size_t temp_storage_bytes_dist = 0;
-  size_t temp_storage_bytes_edge = 0;
+  size_t temp_storage_bytes = 0;
   cub::DeviceMergeSort::SortPairs(nullptr,
-                                  temp_storage_bytes_dist,
+                                  temp_storage_bytes,
                                   edge_dist_pair.data_handle(),
                                   edge_src.data_handle(),
                                   max_total_edges,
-                                  CmpDist<IdxT, accT>(),
+                                  CmpDestDist<IdxT, accT>(),
                                   cs);
-  cub::DeviceMergeSort::SortPairs(nullptr,
-                                  temp_storage_bytes_edge,
-                                  edge_dest.data_handle(),
-                                  edge_src.data_handle(),
-                                  max_total_edges,
-                                  CmpEdge<IdxT>(),
-                                  cs);
-  size_t temp_storage_bytes = std::max(temp_storage_bytes_dist, temp_storage_bytes_edge);
-  auto temp_sort_storage    = raft::make_device_mdarray<uint8_t>(
+  auto temp_sort_storage = raft::make_device_mdarray<uint8_t>(
     res, large_ws, raft::make_extents<int64_t>(std::max(temp_storage_bytes, size_t{1})));
 
   size_t scan_temp_bytes = 0;
@@ -300,6 +312,24 @@ void batched_insert_vamana(
 
   auto edge_dest_vec =
     raft::make_device_mdarray<IdxT>(res, large_ws, raft::make_extents<int64_t>(max_total_edges));
+  auto unique_indices =
+    raft::make_device_mdarray<int>(res, large_ws, raft::make_extents<int64_t>(max_total_edges));
+  auto d_num_unique = raft::make_device_mdarray<int>(res, large_ws, raft::make_extents<int64_t>(1));
+
+  auto dest_key_iter =
+    thrust::make_transform_iterator(edge_dist_pair.data_handle(), GetDestIdxOp<IdxT, accT>{});
+  size_t unique_temp_bytes = 0;
+  cub::DeviceSelect::UniqueByKey(nullptr,
+                                 unique_temp_bytes,
+                                 dest_key_iter,
+                                 cuda::counting_iterator<int>(0),
+                                 edge_dest_vec.data_handle(),
+                                 unique_indices.data_handle(),
+                                 d_num_unique.data_handle(),
+                                 max_total_edges,
+                                 cs);
+  auto unique_temp_storage = raft::make_device_mdarray<uint8_t>(
+    res, large_ws, raft::make_extents<int64_t>(std::max(unique_temp_bytes, size_t{1})));
 
   auto reverse_list_ptr = raft::make_device_mdarray<QueryCandidates<IdxT, accT>>(
     res, large_ws, raft::make_extents<int64_t>(max_reverse_batch));
@@ -309,6 +339,10 @@ void batched_insert_vamana(
     res, large_ws, raft::make_extents<int64_t>(max_reverse_batch, visited_size));
   QueryCandidates<IdxT, accT>* reverse_list =
     static_cast<QueryCandidates<IdxT, accT>*>(reverse_list_ptr.data_handle());
+
+  // Initialize reverse_list pointers once; populate_reverse_list_struct overwrites ids/dists.
+  init_query_candidate_list<IdxT, accT><<<256, blockD, 0, stream.get()>>>(
+    reverse_list, rev_ids.data_handle(), rev_dists.data_handle(), max_reverse_batch, visited_size);
 
   // Random medoid has minor impact on recall
   // TODO: use heuristic for better medoid selection, issue:
@@ -338,20 +372,37 @@ void batched_insert_vamana(
     set_query_ids<IdxT, accT><<<num_blocks, blockD, 0, stream.get()>>>(
       query_list_ptr.data_handle(), query_ids.data_handle(), step_size);
 
-    // Call greedy search to get candidates for every vector being inserted. The kernel's
-    // __launch_bounds__ min-blocks-per-SM is resolved at compile time per target architecture
-    // (see greedy_search.cuh) so it doesn't need to be chosen here.
-    GreedySearchKernel<T, accT, IdxT, Accessor>
-      <<<num_blocks_greedy, blockD_greedy, search_smem_total_size, stream.get()>>>(
-        d_graph.view(),
-        dataset,
-        query_list_ptr.data_handle(),
-        step_size,
-        *medoid_id,
-        visited_size,
-        metric,
-        queue_size,
-        topk_pq_mem.data_handle());
+    // Use the 1-query-per-block cooperative kernel whenever an exact SMEM bitset fits
+    // (eliminates duplicate re-expansion and unlocks sized heaps when visited_size > queue_size),
+    // for small batches (better SM occupancy), or if 4-warp shared memory would exceed 48 KiB.
+    // For large-N production batches, keep the lean 4-queries-per-block warp kernel.
+    const bool use_block_greedy =
+      (N <= kGreedyBlockBitsetMaxN) || (step_size <= 256) || !warp_search_fits_smem;
+    if (use_block_greedy) {
+      GreedySearchBlockKernel<T, accT, IdxT, Accessor>
+        <<<num_blocks, blockD_greedy_block, block_search_smem_size, stream.get()>>>(
+          d_graph.view(),
+          dataset,
+          query_list_ptr.data_handle(),
+          step_size,
+          *medoid_id,
+          visited_size,
+          metric,
+          eff_queue_size,
+          topk_pq_mem.data_handle());
+    } else {
+      GreedySearchKernel<T, accT, IdxT, Accessor>
+        <<<num_blocks_greedy, blockD_greedy, search_smem_total_size, stream.get()>>>(
+          d_graph.view(),
+          dataset,
+          query_list_ptr.data_handle(),
+          step_size,
+          *medoid_id,
+          visited_size,
+          metric,
+          queue_size,
+          topk_pq_mem.data_handle());
+    }
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
 #if KERNEL_TIMING
@@ -434,58 +485,46 @@ void batched_insert_vamana(
       query_list, edge_offsets.data_handle(), prefix_count);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-    int total_edges;
+    int total_edges = 0;
     raft::copy(&total_edges, edge_offsets.data_handle() + step_size, 1, stream);
     raft::resource::sync_stream(res);
 
-    // Create reverse edge list
-    create_reverse_edge_list<accT, IdxT>
-      <<<num_blocks, blockD, 0, stream.get()>>>(query_list_ptr.data_handle(),
-                                                step_size,
-                                                degree,
-                                                edge_src.data_handle(),
-                                                edge_dist_pair.data_handle());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    int unique_dests = 0;
+    if (total_edges > 0) {
+      // Create reverse edge list (1 warp per query)
+      create_reverse_edge_list<accT, IdxT>
+        <<<num_blocks, blockD, 0, stream.get()>>>(query_list_ptr.data_handle(),
+                                                  step_size,
+                                                  degree,
+                                                  edge_src.data_handle(),
+                                                  edge_dist_pair.data_handle());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-    {
-      // Sort by dists first so final edge lists are each sorted by dist
+      // Single sort by (dest asc, dist asc) preserves distances and avoids recomputing them.
       cub::DeviceMergeSort::SortPairs(temp_sort_storage.data_handle(),
                                       temp_storage_bytes,
                                       edge_dist_pair.data_handle(),
                                       edge_src.data_handle(),
                                       total_edges,
-                                      CmpDist<IdxT, accT>(),
+                                      CmpDestDist<IdxT, accT>(),
                                       cs);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+      // Find unique destination node start offsets and count in one pass.
+      cub::DeviceSelect::UniqueByKey(unique_temp_storage.data_handle(),
+                                     unique_temp_bytes,
+                                     dest_key_iter,
+                                     cuda::counting_iterator<int>(0),
+                                     edge_dest_vec.data_handle(),
+                                     unique_indices.data_handle(),
+                                     d_num_unique.data_handle(),
+                                     total_edges,
+                                     cs);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+      raft::copy(&unique_dests, d_num_unique.data_handle(), 1, stream);
+      raft::resource::sync_stream(res);
     }
-
-    DistPair<IdxT, accT>* edge_dist_pair_ptr = edge_dist_pair.data_handle();
-    raft::linalg::map_offset(
-      res,
-      raft::make_device_vector_view<IdxT, int64_t>(edge_dest.data_handle(), total_edges),
-      [edge_dist_pair_ptr] __device__(size_t i) { return edge_dist_pair_ptr[i].idx; });
-
-    // Sort to group reverse edges by destination
-    cub::DeviceMergeSort::SortPairs(temp_sort_storage.data_handle(),
-                                    temp_storage_bytes,
-                                    edge_dest.data_handle(),
-                                    edge_src.data_handle(),
-                                    total_edges,
-                                    CmpEdge<IdxT>(),
-                                    cs);
-
-    // Get number of unique node destinations
-    IdxT unique_dests =
-      cuvs::sparse::neighbors::get_n_components(edge_dest.data_handle(), total_edges, stream.get());
-
-    // Find which node IDs have reverse edges and their indices in the reverse edge list
-    raft::copy(edge_dest_vec.data_handle(), edge_dest.data_handle(), total_edges, stream);
-    auto unique_indices = raft::make_device_vector<int>(res, total_edges);
-    raft::linalg::map_offset(res, unique_indices.view(), raft::identity_op{});
-
-    thrust::unique_by_key(rmm::exec_policy_nosync(stream, large_ws),
-                          thrust::device_pointer_cast(edge_dest_vec.data_handle()),
-                          thrust::device_pointer_cast(edge_dest_vec.data_handle() + total_edges),
-                          thrust::device_pointer_cast(unique_indices.data_handle()));
 
 #if KERNEL_TIMING
     RAFT_CUDA_TRY(cudaDeviceSynchronize());
@@ -497,37 +536,22 @@ void batched_insert_vamana(
 
     // Batch execution of reverse edge creation/application
     int reverse_batch = max_reverse_batch;
-    for (int rev_start = 0; rev_start < (int)unique_dests; rev_start += reverse_batch) {
-      if (rev_start + reverse_batch > (int)unique_dests) {
-        reverse_batch = (int)unique_dests - rev_start;
-      }
-
-      init_query_candidate_list<IdxT, accT>
-        <<<256, blockD, 0, stream.get()>>>(reverse_list,
-                                           rev_ids.data_handle(),
-                                           rev_dists.data_handle(),
-                                           (int)reverse_batch,
-                                           visited_size);
+    for (int rev_start = 0; rev_start < unique_dests; rev_start += reverse_batch) {
+      if (rev_start + reverse_batch > unique_dests) { reverse_batch = unique_dests - rev_start; }
 
       // May need more blocks for reverse list
       num_blocks = min(maxBlocks, reverse_batch);
 
-      // Populate reverse list ids and candidate lists from edge_src and edge_dest
+      // Populate reverse list ids, distances, and padding directly from sorted reverse edges
       populate_reverse_list_struct<T, accT, IdxT>
         <<<num_blocks, blockD, 0, stream.get()>>>(reverse_list,
                                                   edge_src.data_handle(),
-                                                  edge_dest.data_handle(),
+                                                  edge_dist_pair.data_handle(),
                                                   unique_indices.data_handle(),
                                                   unique_dests,
                                                   total_edges,
-                                                  dataset.extent(0),
                                                   rev_start,
                                                   reverse_batch);
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-      // Recompute distances (avoided keeping it during sorting)
-      recompute_reverse_dists<T, accT, IdxT>
-        <<<num_blocks, blockD, 0, stream.get()>>>(reverse_list, dataset, reverse_batch, metric);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
 
       // Call 2nd RobustPrune on reverse query_list
