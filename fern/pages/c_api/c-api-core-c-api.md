@@ -488,13 +488,15 @@ cuvsError_t cuvsRMMFree(cuvsResources_t res, void* ptr, size_t bytes);
 <a id="cuvsrmmpoolmemoryresourceenable"></a>
 ### cuvsRMMPoolMemoryResourceEnable
 
-Switches the working memory resource to use the RMM pool memory resource, which will bypass unnecessary synchronizations by allocating a chunk of device memory up front and carving that up for temporary memory allocations within algorithms. Be aware that this function will change the memory resource for the whole process and the new memory resource will be used until explicitly changed.
+Sets the current device's RMM resource to a pool shared by the process. The pool allocates device memory up front and reuses it for temporary allocations within algorithms.
 
 ```c
 cuvsError_t cuvsRMMPoolMemoryResourceEnable(int initial_pool_size_percent,
 int max_pool_size_percent,
 bool managed);
 ```
+
+Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
 
 **Parameters**
 
@@ -511,11 +513,13 @@ bool managed);
 <a id="cuvsrmmasyncmemoryresourceenable"></a>
 ### cuvsRMMAsyncMemoryResourceEnable
 
-Switches the working memory resource to use stream-ordered asynchronous allocation (cudaMallocAsync / cudaFreeAsync). Unlike the pool resource, this resource returns memory to the stream immediately without blocking the CPU, eliminating device-wide synchronization on deallocation. This is especially beneficial when multiple CAGRA searches run concurrently on separate CUDA streams, because the internal workspace allocations no longer serialize kernel launches. Be aware that this function will change the memory resource for the whole process and the new memory resource will be used until explicitly changed.
+Switches the working memory resource to use stream-ordered asynchronous allocation (cudaMallocAsync / cudaFreeAsync). Unlike the pool resource, this resource returns memory to the stream immediately without blocking the CPU, eliminating device-wide synchronization on deallocation. This is especially beneficial when multiple CAGRA searches run concurrently on separate CUDA streams, because the internal workspace allocations no longer serialize kernel launches. The change applies to the current device across the process.
 
 ```c
 cuvsError_t cuvsRMMAsyncMemoryResourceEnable();
 ```
+
+Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
 
 **Returns**
 
@@ -524,11 +528,13 @@ cuvsError_t cuvsRMMAsyncMemoryResourceEnable();
 <a id="cuvsrmmmemoryresourcereset"></a>
 ### cuvsRMMMemoryResourceReset
 
-Resets the memory resource to use the default memory resource (cuda_memory_resource)
+Restores the default RMM resource (`cuda_memory_resource`) for the current device across the process.
 
 ```c
 cuvsError_t cuvsRMMMemoryResourceReset();
 ```
+
+Before resetting, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation on this device with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing `cuvsResources_t` handles for the device. Create new handles after the reset because a handle's workspace may still reference the old resource.
 
 **Returns**
 
