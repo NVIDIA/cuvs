@@ -59,10 +59,10 @@ constexpr int coop_log_threads(int log_len)
   return t;
 }
 
-/// Generic compile-time dispatch: converts a runtime log_N (3..15) into a
+/// Generic compile-time dispatch: converts a runtime log_N (5..15) into a
 /// template parameter by recursive if-constexpr.
 /// Usage: dispatch_log_n(log_N, [&](auto K) { launch<K.value>(...); });
-template <int kCur = 3, int kMax = 15, typename Func>
+template <int kCur = 5, int kMax = 15, typename Func>
 inline void dispatch_log_n(int log_n, Func&& func)
 {
   if (log_n == kCur) {
@@ -139,7 +139,7 @@ __global__ void fht_kac_rotate_warp_kernel(
   const int bit_shift = 4 * (lane & 7);  // this lane's 4 flip bits inside the word
   const int word_off  = lane >> 3;
 
-#pragma unroll
+#pragma unroll 1
   for (int round = 0; round < 4; ++round) {
 // Sign flip (element e uses bit e%32 of word e/32; all four of this
 // lane's bits sit in one word).
@@ -253,14 +253,14 @@ __global__ void fht_kac_rotate_warp_nonpow2_kernel(
   float fac,
   float final_scale)
 {
-  static_assert(kLogT >= 5 && kLogT <= 10, "warp nonpow2 kernel needs T in [32, 1024]");
+  static_assert(kLogT >= 6 && kLogT <= 10, "warp nonpow2 kernel needs T in [64, 1024]");
   constexpr int kE          = kP32;       // registers = P/32
   constexpr int kP          = 32 * kP32;  // padded dim
   constexpr int kT32        = 1 << (kLogT - 5);
   constexpr int kB          = kE - kT32;  // (P - T)/32
   constexpr int kShflLevels = 5;
-  constexpr int kRegLevels  = (kLogT > 5) ? (kLogT - 5) : 0;
-  static_assert(kB >= 0 && kB < kE, "padded dim must be in (T, 2T]");
+  constexpr int kRegLevels  = kLogT - 5;
+  static_assert(kB > 0 && kB < kT32, "padded dim must be in (T, 2T)");
 
   const int lane   = threadIdx.x & 31;
   const int vec_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -274,75 +274,79 @@ __global__ void fht_kac_rotate_warp_nonpow2_kernel(
   for (int j = 0; j < kE; ++j)
     x[j] = vin[lane + 32 * j];
 
+#pragma unroll 1
+  for (int pair = 0; pair < 2; ++pair) {
 #pragma unroll
-  for (int round = 0; round < 4; ++round) {
+    for (int parity = 0; parity < 2; ++parity) {
+      const int round = 2 * pair + parity;
 // Sign flip on all P elements (element l + 32j -> bit l of word j).
 #pragma unroll
-    for (int j = 0; j < kE; ++j) {
-      uint32_t w = __ldg(&flip32[round * kE + j]);
-      x[j]       = flip_sign_bit(x[j], (w >> lane) & 1u);
-    }
+      for (int j = 0; j < kE; ++j) {
+        uint32_t w = __ldg(&flip32[round * kE + j]);
+        x[j]       = flip_sign_bit(x[j], (w >> lane) & 1u);
+      }
 
-    const int base = (round & 1) ? kB : 0;  // constant per unrolled round
+      const int base = parity ? kB : 0;  // constant per unrolled parity
 
 // FHT levels 0-4 on the segment: segment bit lv == lane bit lv.
 #pragma unroll
-    for (int lv = 0; lv < kShflLevels; ++lv) {
-      const int mask  = 1 << lv;
-      const float sgn = (lane & mask) ? -1.f : 1.f;
+      for (int lv = 0; lv < kShflLevels; ++lv) {
+        const int mask  = 1 << lv;
+        const float sgn = (lane & mask) ? -1.f : 1.f;
 #pragma unroll
-      for (int j = 0; j < kT32; ++j) {
-        float o     = __shfl_xor_sync(0xffffffff, x[base + j], mask);
-        x[base + j] = sgn * x[base + j] + o;
+        for (int j = 0; j < kT32; ++j) {
+          float o     = __shfl_xor_sync(0xffffffff, x[base + j], mask);
+          x[base + j] = sgn * x[base + j] + o;
+        }
       }
-    }
 
 // FHT levels 5+ across the segment's register window, in-thread.
 #pragma unroll
-    for (int lv = 0; lv < kRegLevels; ++lv) {
-      const int stride = 1 << lv;
+      for (int lv = 0; lv < kRegLevels; ++lv) {
+        const int stride = 1 << lv;
 #pragma unroll
-      for (int p = 0; p < kT32 / 2; ++p) {
-        const int lo = base + (p / stride) * (2 * stride) + (p % stride);
-        const int hi = lo + stride;
-        float a = x[lo], b = x[hi];
-        x[lo] = a + b;
-        x[hi] = a - b;
+        for (int p = 0; p < kT32 / 2; ++p) {
+          const int lo = base + (p / stride) * (2 * stride) + (p % stride);
+          const int hi = lo + stride;
+          float a = x[lo], b = x[hi];
+          x[lo] = a + b;
+          x[hi] = a - b;
+        }
       }
-    }
 
 // Per-round fac on the FHT segment only (kacs walk mixes scales).
 // __fmul_rn keeps this a standalone multiply (never FMA-contracted).
 #pragma unroll
-    for (int j = 0; j < kT32; ++j)
-      x[base + j] = __fmul_rn(x[base + j], fac);
+      for (int j = 0; j < kT32; ++j)
+        x[base + j] = __fmul_rn(x[base + j], fac);
 
-    // Kac's walk.
-    if constexpr ((kP32 & 1) == 0) {
-      // P/2 = 32*(kP32/2): partner is the same lane, register j + half.
-      constexpr int kHalfR = kP32 / 2;
+      // Kac's walk.
+      if constexpr ((kP32 & 1) == 0) {
+        // P/2 = 32*(kP32/2): partner is the same lane, register j + half.
+        constexpr int kHalfR = kP32 / 2;
 #pragma unroll
-      for (int j = 0; j < kHalfR; ++j) {
-        float a = x[j], b = x[j + kHalfR];
-        x[j]          = a + b;
-        x[j + kHalfR] = a - b;
-      }
-    } else {
-      // P/2 = 32*kHF + 16: partner of element l + 32j is in lane^16.
-      // Register j of lanes < 16 pairs with register m(j) of lanes
-      // >= 16 (a mutual 2-cycle), where lanes-<16 slots j <= kHF and
-      // lanes->=16 slots m < kHF hold the first-half element of their
-      // pair. Exchange pre-values via one shuffle, then combine.
-      constexpr int kHF = (kP32 - 1) / 2;
+        for (int j = 0; j < kHalfR; ++j) {
+          float a = x[j], b = x[j + kHalfR];
+          x[j]          = a + b;
+          x[j + kHalfR] = a - b;
+        }
+      } else {
+        // P/2 = 32*kHF + 16: partner of element l + 32j is in lane^16.
+        // Register j of lanes < 16 pairs with register m(j) of lanes
+        // >= 16 (a mutual 2-cycle), where lanes-<16 slots j <= kHF and
+        // lanes->=16 slots m < kHF hold the first-half element of their
+        // pair. Exchange pre-values via one shuffle, then combine.
+        constexpr int kHF = (kP32 - 1) / 2;
 #pragma unroll
-      for (int j = 0; j < kP32; ++j) {
-        const int m = (j < kHF) ? (j + kHF) : (j == kHF) ? (kP32 - 1) : (j - kHF - 1);
-        float send  = (lane < 16) ? x[j] : x[m];
-        float o     = __shfl_xor_sync(0xffffffff, send, 16);
-        if (lane < 16)
-          x[j] = (j <= kHF) ? (x[j] + o) : (o - x[j]);
-        else
-          x[m] = (m < kHF) ? (x[m] + o) : (o - x[m]);
+        for (int j = 0; j < kP32; ++j) {
+          const int m = (j < kHF) ? (j + kHF) : (j == kHF) ? (kP32 - 1) : (j - kHF - 1);
+          float send  = (lane < 16) ? x[j] : x[m];
+          float o     = __shfl_xor_sync(0xffffffff, send, 16);
+          if (lane < 16)
+            x[j] = (j <= kHF) ? (x[j] + o) : (o - x[j]);
+          else
+            x[m] = (m < kHF) ? (x[m] + o) : (o - x[m]);
+        }
       }
     }
   }
@@ -694,9 +698,9 @@ inline void launch_coop_rotate_nonpow2(const float* input,
 
 inline bool warp_nonpow2_eligible(int log_trunc, int padded_dim)
 {
-  if (log_trunc < 5 || log_trunc > 10) return false;
+  if (log_trunc < 6 || log_trunc > 10) return false;
   const int T = 1 << log_trunc;
-  return padded_dim > T && padded_dim <= 2 * T && padded_dim % 32 == 0 && padded_dim <= 2048;
+  return padded_dim > T && padded_dim < 2 * T && padded_dim % 32 == 0 && padded_dim <= 2048;
 }
 
 // ============================================================================
@@ -735,10 +739,10 @@ inline void dispatch_fused_rotate_nonpow2(const float* input,
 {
   if (N <= 0) return;
   if (warp_nonpow2_eligible(log_trunc, padded_dim) && N >= warp_path_min_n()) {
-    dispatch_log_n<5, 10>(log_trunc, [&](auto KT) {
+    dispatch_log_n<6, 10>(log_trunc, [&](auto KT) {
       constexpr int kLogT   = KT.value;
       constexpr int kMinP32 = (1 << kLogT) / 32 + 1;
-      constexpr int kMaxP32 = (1 << kLogT) / 16;
+      constexpr int kMaxP32 = (1 << kLogT) / 16 - 1;
       dispatch_p32<kMinP32, kMaxP32>(padded_dim / 32, [&](auto KP) {
         const int vecs_per_block = kWarpKernelBlock / 32;
         const int grid           = (N + vecs_per_block - 1) / vecs_per_block;
