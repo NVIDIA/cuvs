@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include <cub/block/block_merge_sort.cuh>
-
 #include "macros.cuh"
 #include "priority_queue.cuh"
 #include "vamana_structs.cuh"
@@ -27,51 +25,7 @@ namespace cuvs::neighbors::vamana::detail {
  * @{
  */
 
-/* Combines edge and candidate lists, removes duplicates, and sorts by distance
- * Uses CUB primitives, so needs to be templated. Called with Macros for supported sizes above */
-template <typename accT, typename IdxT, int CANDS>
-__forceinline__ __device__ void sort_visited(
-  QueryCandidates<IdxT, accT>* query,
-  typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, (CANDS / raft::WarpSize)>::
-    TempStorage* sort_mem)
-{
-  const int ELTS   = CANDS / raft::WarpSize;
-  using BlockSortT = cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, ELTS>;
-  DistPair<IdxT, accT> tmp[ELTS];
-  for (int i = 0; i < ELTS; i++) {
-    tmp[i].idx  = query->ids[ELTS * threadIdx.x + i];
-    tmp[i].dist = query->dists[ELTS * threadIdx.x + i];
-  }
-
-  __syncthreads();
-  BlockSortT(*sort_mem).Sort(tmp, CmpDist<IdxT, accT>());
-  __syncthreads();
-
-  for (int i = 0; i < ELTS; i++) {
-    query->ids[ELTS * threadIdx.x + i]   = tmp[i].idx;
-    query->dists[ELTS * threadIdx.x + i] = tmp[i].dist;
-  }
-  __syncthreads();
-}
-
 namespace {
-
-template <typename T, typename accT, typename IdxT = uint32_t>
-__global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
-{
-  union ShmemLayout {
-    typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, 1>::TempStorage sort_mem;
-  };
-  extern __shared__ __align__(alignof(ShmemLayout)) char smem[];
-
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
-    __syncthreads();
-    SEARCH_SELECT_SORT(topk);
-  }
-}
 
 /********************************************************************************************
   GPU kernel to perform a batched GreedySearch on a graph. Since this is used for
@@ -100,14 +54,10 @@ __global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
 #else
 #define VAMANA_GREEDY_MIN_BLOCKS_PER_SM 12
 #endif
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
+template <typename T, typename accT, typename IdxT = uint32_t>
 __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySearchKernel(
   raft::device_matrix_view<IdxT, int64_t> graph,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
   void* query_list_ptr,
   int num_queries,
   int medoid_id,
