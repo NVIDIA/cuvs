@@ -30,8 +30,6 @@ endfunction()
 function(_cutile_detect)
   set_property(GLOBAL PROPERTY CUVS_CUTILE_ENABLED 0)
 
-  # Use the vendored upstream finder until the minimum CMake version is 4.3, when we can use cmake
-  # -E bin2c for embedding instead. The finder also supports conda's nvcc symlink layout.
   list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../thirdparty/cmake")
   find_package(CUDAToolkit REQUIRED)
   if(CUDAToolkit_VERSION VERSION_LESS 13.0)
@@ -44,11 +42,6 @@ function(_cutile_detect)
   else()
     set(missing_level FATAL_ERROR)
     set(missing_prefix "cuTile is required with CUDA 13.1+ (found ${CUDAToolkit_VERSION})")
-  endif()
-
-  if(NOT TARGET CUDA::bin2c)
-    message(${missing_level} "${missing_prefix}: CUDA::bin2c target not found.")
-    return()
   endif()
 
   cuvs_find_build_python(python)
@@ -71,7 +64,11 @@ function(_cutile_detect)
   message(STATUS "Using cuTile Python: ${python}")
   set_property(GLOBAL PROPERTY CUVS_CUTILE_ENABLED 1)
   set_property(GLOBAL PROPERTY CUVS_CUTILE_PYTHON "${python}")
-  set_property(GLOBAL PROPERTY CUVS_CUTILE_BIN2C "$<TARGET_FILE:CUDA::bin2c>")
+  if(TARGET CUDA::bin2c)
+    set_property(GLOBAL PROPERTY CUVS_CUTILE_BIN2C "$<TARGET_FILE:CUDA::bin2c>")
+  else()
+    set_property(GLOBAL PROPERTY CUVS_CUTILE_BIN2C "")
+  endif()
 endfunction()
 
 # Returns whether cuTile can be built, and the python interpreter and bin2c to build it with, in the
@@ -103,6 +100,20 @@ function(cuvs_cutile_setup enabled_var python_var bin2c_var)
   )
 endfunction()
 
+function(_cutile_ensure_embed_tool)
+  if(NOT TARGET cuvs_cutile_embed)
+    add_executable(
+      cuvs_cutile_embed EXCLUDE_FROM_ALL "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cutile_embed_zstd.cpp"
+    )
+    if(TARGET zstd::libzstd_static)
+      target_link_libraries(cuvs_cutile_embed PRIVATE zstd::libzstd_static)
+    else()
+      target_link_libraries(cuvs_cutile_embed PRIVATE zstd)
+    endif()
+    set_target_properties(cuvs_cutile_embed PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  endif()
+endfunction()
+
 function(_cutile_make_python_args output_var)
   set(_python_args
       --format
@@ -131,13 +142,16 @@ function(_cutile_make_python_args output_var)
   if(DEFINED num_ctas AND NOT "${num_ctas}" STREQUAL "")
     list(APPEND _python_args --num-ctas "${num_ctas}")
   endif()
+  if(CUDA_ENABLE_LINEINFO)
+    list(APPEND _python_args --lineinfo)
+  endif()
   set(${output_var}
       "${_python_args}"
       PARENT_SCOPE
   )
 endfunction()
 
-function(process_cutile_matrix_entry source_list_var)
+function(process_cutile_matrix_entry cubin_list_var defs_var entry_index bundle_id)
   set(options)
   set(one_value KERNEL_DIR KERNEL_BASENAME KERNEL_PYTHON EXPORT_SCRIPT OUTPUT_DIRECTORY
                 FRAGMENT_TAG_FORMAT_CUBIN MATRIX_JSON_ENTRY PYTHON BIN2C
@@ -148,20 +162,14 @@ function(process_cutile_matrix_entry source_list_var)
   populate_matrix_variables("${_CUTILE_MATRIX_JSON_ENTRY}")
 
   if(NOT register STREQUAL "cubin")
-    message(FATAL_ERROR "Unknown cuTile register kind '${register}'")
+    message(FATAL_ERROR "Unknown cuTile register kind ")
   endif()
   string(CONFIGURE "${_CUTILE_FRAGMENT_TAG_FORMAT_CUBIN}" fragment_tag @ONLY)
-  set(bin2c_symbol embedded_cubin)
-  set(fragment_entry_type "cuvs::detail::jit_lto::StaticCubinFragmentEntry<fragment_tag>")
-
-  _cutile_fragment_tag_header_files(fragment_tag_header_files ${_CUTILE_FRAGMENT_TAG_HEADER_FILES})
+  set(fragment_entry_type "cuvs::detail::jit_lto::StaticCubinFragmentEntry<${fragment_tag}>")
 
   string(CONFIGURE "${artifact_basename}" _artifact_basename @ONLY)
   set(_artifact_stem "${_CUTILE_KERNEL_BASENAME}_${_artifact_basename}")
   set(_artifact_file "${_CUTILE_OUTPUT_DIRECTORY}/${_artifact_stem}.${artifact_ext}")
-  set(_embedded_header "${_CUTILE_OUTPUT_DIRECTORY}/${_artifact_stem}_${register}.h")
-  set(_fragment_cpp "${_CUTILE_OUTPUT_DIRECTORY}/${_artifact_stem}_${register}.cpp")
-  set(embedded_header_file "${_artifact_stem}_${register}.h")
 
   _cutile_make_python_args(_python_args)
 
@@ -195,20 +203,45 @@ function(process_cutile_matrix_entry source_list_var)
     )
   endif()
 
-  add_custom_command(
-    OUTPUT "${_embedded_header}"
-    COMMAND "${_CUTILE_BIN2C}" --const --name ${bin2c_symbol} --static "${_artifact_file}" >
-            "${_embedded_header}"
-    DEPENDS "${_artifact_file}"
-    VERBATIM
+  set(_bundle_ns "cuvs::detail::jit_lto::cutile_bundle_${bundle_id}")
+  set(_def_str "")
+  string(APPEND _def_str "template <>\n")
+  string(APPEND _def_str "const uint8_t* const ${fragment_entry_type}::data = ${bundle_id}_data;\n")
+  string(
+    APPEND _def_str "template <>\n"
+    "const size_t ${fragment_entry_type}::length = ${_bundle_ns}::file_ranges[${entry_index}][1];\n"
   )
+  string(
+    APPEND _def_str "template <>\n"
+    "const size_t ${fragment_entry_type}::compressed_length = ${_bundle_ns}::compressed_size;\n"
+  )
+  string(
+    APPEND
+    _def_str
+    "template <>\n"
+    "const size_t ${fragment_entry_type}::bundle_offset = ${_bundle_ns}::file_ranges[${entry_index}][0];\n"
+  )
+  string(
+    APPEND
+    _def_str
+    "template <>\n"
+    "const size_t ${fragment_entry_type}::bundle_uncompressed_size = ${_bundle_ns}::uncompressed_size;\n"
+  )
+  string(APPEND _def_str "template <>\n"
+         "const char* const ${fragment_entry_type}::compression = \"zstd\";\n"
+  )
+  string(APPEND _def_str "template <>\nconst int ${fragment_entry_type}::tile_m = ${tile_m};\n")
+  string(APPEND _def_str "template <>\nconst int ${fragment_entry_type}::tile_n = ${tile_n};\n")
+  string(APPEND _def_str "template <>\nconst int ${fragment_entry_type}::tile_k = ${tile_k};\n\n")
 
-  configure_file(
-    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/register_cutile_fragment.cpp.in" "${_fragment_cpp}" @ONLY
+  list(APPEND ${cubin_list_var} "${_artifact_file}")
+  set(${cubin_list_var}
+      "${${cubin_list_var}}"
+      PARENT_SCOPE
   )
-  list(APPEND ${source_list_var} "${_embedded_header}" "${_fragment_cpp}")
-  set(${source_list_var}
-      "${${source_list_var}}"
+  string(APPEND ${defs_var} "${_def_str}")
+  set(${defs_var}
+      "${${defs_var}}"
       PARENT_SCOPE
   )
 endfunction()
@@ -228,6 +261,8 @@ function(generate_cutile_kernels source_list_var)
     message(FATAL_ERROR "generate_cutile_kernels: KERNEL_PYTHON is required")
   endif()
 
+  _cutile_ensure_embed_tool()
+
   set_property(
     DIRECTORY
     APPEND
@@ -240,6 +275,11 @@ function(generate_cutile_kernels source_list_var)
   string(JSON len LENGTH "${matrix_product}")
   math(EXPR last "${len} - 1")
 
+  set(_bundle_id "cuvs_cutile_${_CUTILE_KERNEL_BASENAME}_bundle")
+  set(_bundle_cubins "")
+  set(_bundle_defs "")
+  set(_entry_idx 0)
+
   # cmake-lint: disable=C0103,E1120
   foreach(i RANGE "${last}")
     string(JSON matrix_json_entry GET "${matrix_product}" "${i}")
@@ -248,7 +288,7 @@ function(generate_cutile_kernels source_list_var)
       continue()
     endif()
     process_cutile_matrix_entry(
-      "${source_list_var}"
+      _bundle_cubins _bundle_defs "${_entry_idx}" "${_bundle_id}"
       KERNEL_DIR "${_CUTILE_KERNEL_DIR}"
       KERNEL_BASENAME "${_CUTILE_KERNEL_BASENAME}"
       KERNEL_PYTHON "${_CUTILE_KERNEL_PYTHON}"
@@ -258,8 +298,33 @@ function(generate_cutile_kernels source_list_var)
       FRAGMENT_TAG_HEADER_FILES ${_CUTILE_FRAGMENT_TAG_HEADER_FILES}
       MATRIX_JSON_ENTRY "${matrix_json_entry}" PYTHON "${_CUTILE_PYTHON}" BIN2C "${_CUTILE_BIN2C}"
     )
+    math(EXPR _entry_idx "${_entry_idx} + 1")
   endforeach()
 
+  set(_bundle_bin "${_CUTILE_OUTPUT_DIRECTORY}/${_bundle_id}.bin")
+  set(_bundle_s "${_CUTILE_OUTPUT_DIRECTORY}/${_bundle_id}.s")
+  set(_bundle_hpp "${_CUTILE_OUTPUT_DIRECTORY}/${_bundle_id}.hpp")
+  set(_bundle_cpp "${_CUTILE_OUTPUT_DIRECTORY}/${_bundle_id}_fragments.cpp")
+
+  add_custom_command(
+    OUTPUT "${_bundle_bin}" "${_bundle_s}" "${_bundle_hpp}"
+    COMMAND $<TARGET_FILE:cuvs_cutile_embed> "${_bundle_id}" "${_CUTILE_OUTPUT_DIRECTORY}"
+            ${_bundle_cubins}
+    DEPENDS cuvs_cutile_embed ${_bundle_cubins}
+    COMMENT "Compressing cuTile ${_CUTILE_KERNEL_BASENAME} cubin bundle with zstd-22"
+    VERBATIM
+  )
+  set_source_files_properties("${_bundle_hpp}" "${_bundle_s}" PROPERTIES GENERATED TRUE)
+  set_source_files_properties("${_bundle_s}" PROPERTIES OBJECT_DEPENDS "${_bundle_bin}")
+
+  set(bundle_header_file "${_bundle_id}.hpp")
+  _cutile_fragment_tag_header_files(fragment_tag_header_files ${_CUTILE_FRAGMENT_TAG_HEADER_FILES})
+  set(bundle_fragment_definitions "${_bundle_defs}")
+  configure_file(
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/register_cutile_fragment.cpp.in" "${_bundle_cpp}" @ONLY
+  )
+
+  list(APPEND ${source_list_var} "${_bundle_hpp}" "${_bundle_s}" "${_bundle_cpp}")
   set(${source_list_var}
       "${${source_list_var}}"
       PARENT_SCOPE

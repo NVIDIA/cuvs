@@ -1170,6 +1170,7 @@ if(NOT BUILD_CPU_ONLY)
   endif()
   cuvs_cutile_setup(CUVS_CUTILE_ENABLED cutile_python cutile_bin2c)
   if(CUVS_CUTILE_ENABLED)
+    enable_language(ASM)
     if(BUILD_TESTS)
       set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
       set(cutile_smoke_generated_dir

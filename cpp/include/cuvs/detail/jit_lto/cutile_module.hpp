@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -19,12 +21,17 @@
 
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <rtcx/algorithm_launcher.hpp>
+#include <rtcx/rtcx.hpp>
 
 namespace cuvs::detail::jit_lto {
 
 struct CutileModuleImage {
   const uint8_t* data;
   size_t size;
+  size_t compressed_size{0};
+  size_t bundle_offset{0};
+  size_t bundle_uncompressed_size{0};
+  const char* compression{"none"};
 };
 
 /** Selects an exact architecture-specific cubin, with SM86 accepted only for SM89. */
@@ -52,7 +59,12 @@ inline std::optional<CutileModuleImage> resolve_cutile_module_image(
 {
   if (const auto* fragment = find_compatible_cubin_fragment(
         capabilities.cc_major, capabilities.cc_minor, cubin_fragments)) {
-    return CutileModuleImage{fragment->get_data(), fragment->get_length()};
+    return CutileModuleImage{fragment->get_data(),
+                             fragment->get_length(),
+                             fragment->get_compressed_length(),
+                             fragment->get_bundle_offset(),
+                             fragment->get_bundle_uncompressed_size(),
+                             fragment->get_compression()};
   }
   return std::nullopt;
 }
@@ -80,9 +92,19 @@ inline bool is_expected_cutile_unavailable(cudaError_t status)
 inline std::shared_ptr<rtcx::algorithm_launcher> try_load_cutile_launcher(
   const CutileModuleImage& image, const std::string& kernel_symbol)
 {
+  std::optional<rtcx::byte_buffer> decompressed_bundle;
+  const void* cubin_data = image.data;
+  if (image.compression != nullptr && std::string_view{image.compression} != "none") {
+    decompressed_bundle =
+      rtcx::decompress_blob(std::span<const uint8_t>{image.data, image.compressed_size},
+                            image.bundle_uncompressed_size,
+                            image.compression);
+    cubin_data = decompressed_bundle->data() + image.bundle_offset;
+  }
+
   cudaLibrary_t library{};
   auto load_status =
-    cudaLibraryLoadData(&library, image.data, nullptr, nullptr, 0, nullptr, nullptr, 0);
+    cudaLibraryLoadData(&library, cubin_data, nullptr, nullptr, 0, nullptr, nullptr, 0);
   if (load_status != cudaSuccess) {
     if (is_expected_cutile_unavailable(load_status)) { return nullptr; }
     RAFT_CUDA_TRY(load_status);

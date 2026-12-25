@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import cuda.tile as ct
 from cuda.tile.compilation import (
@@ -21,6 +24,26 @@ from cuda.tile.compilation import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from smoke_kernel import TILE_SIZE, cutile_smoke_add
+
+
+def _compile_tileir_to_cubin(
+    bytecode_file: Path, output_file: Path, gpu_code: str, *, lineinfo: bool
+) -> None:
+    flags = ["--gpu-name", gpu_code, "-O3"]
+    if lineinfo:
+        flags.append("--lineinfo")
+    tileiras = shutil.which("tileiras")
+    if tileiras is not None:
+        subprocess.run(
+            [tileiras, str(bytecode_file), "-o", str(output_file), *flags],
+            check=True,
+        )
+        return
+    from cuda.tile._compile import _find_compiler_bin
+
+    _find_compiler_bin().run(
+        [str(bytecode_file), "-o", str(output_file)], flags, None
+    )
 
 
 def _array_constraint() -> ArrayConstraint:
@@ -57,18 +80,27 @@ def main() -> int:
     parser.add_argument("--tile-n", type=int, required=True)
     parser.add_argument("--tile-k", type=int, required=True)
     parser.add_argument("--gpu-code", required=True)
+    parser.add_argument("--lineinfo", action="store_true")
     args = parser.parse_args()
 
     if (args.tile_m, args.tile_n, args.tile_k) != (TILE_SIZE, 1, 1):
         raise ValueError("cutile smoke kernel requires a 256x1x1 tile")
 
-    export_kernel(
-        kernel=cutile_smoke_add,
-        signatures=[_signature()],
-        output_file=str(args.output_file),
-        gpu_code=args.gpu_code,
-        output_format=args.format,
-    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bytecode_file = Path(tmpdir) / "kernel.tileir"
+        export_kernel(
+            kernel=cutile_smoke_add,
+            signatures=[_signature()],
+            output_file=str(bytecode_file),
+            gpu_code=args.gpu_code,
+            output_format="tileir_bytecode",
+        )
+        _compile_tileir_to_cubin(
+            bytecode_file,
+            args.output_file,
+            args.gpu_code,
+            lineinfo=args.lineinfo,
+        )
     return 0
 
 

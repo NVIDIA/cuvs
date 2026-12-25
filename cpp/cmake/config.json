@@ -27,7 +27,7 @@
       },
       "process_cutile_matrix_entry": {
         "pargs": {
-          "nargs": 1
+          "nargs": 4
         },
         "kwargs": {
           "KERNEL_DIR": 1,
