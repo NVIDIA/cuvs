@@ -329,20 +329,24 @@ get_dequant_factors(const bbq_encoding_view_t& encoding, int64_t row)
 // centroid_norm_sq/row_norm come directly from quantizer/encoding_view rather
 // than being passed separately, since every caller reads them the same id-indexed way -- row_norm
 // is only read for CosineExpanded (skipped entirely otherwise).
-template <typename DataT, typename Index_t, typename DistEpilogue_t>
-__device__ __forceinline__ float bbq_calculate_metric(uint32_t raw,
-                                                      const bbq_dequant_factors& doc_factors,
-                                                      const bbq_dequant_factors& query_factors,
-                                                      const bbq_encoding_view_t& encoding_document,
-                                                      const bbq_encoding_view_t& encoding_query,
-                                                      const quantizer_view<const DataT>& quantizer,
-                                                      cuvs::distance::DistanceType metric,
-                                                      DistEpilogue_t dist_epilogue,
-                                                      Index_t document_id,
-                                                      Index_t query_id)
+// DataT-independent overload so BBQ distance kernels that never touch centroid data do not
+// materialize duplicate instantiations per input DataT.
+template <typename Index_t, typename DistEpilogue_t>
+__device__ __forceinline__ float bbq_calculate_metric(
+  uint32_t raw,
+  const bbq_dequant_factors& doc_factors,
+  const bbq_dequant_factors& query_factors,
+  const bbq_encoding_view_t& encoding_document,
+  const bbq_encoding_view_t& encoding_query,
+  uint32_t quantizer_dim,
+  raft::device_scalar_view<const float, int64_t> centroid_norm_sq,
+  cuvs::distance::DistanceType metric,
+  DistEpilogue_t dist_epilogue,
+  Index_t document_id,
+  Index_t query_id)
 {
   constexpr bool can_postprocess_dist = std::is_same_v<DistEpilogue_t, raft::identity_op>;
-  const float dim                     = static_cast<float>(quantizer.dim());
+  const float dim                     = static_cast<float>(quantizer_dim);
 
   const float centered = dim * doc_factors.lower * query_factors.lower +
                          query_factors.lower * doc_factors.sum_delta +
@@ -358,14 +362,39 @@ __device__ __forceinline__ float bbq_calculate_metric(uint32_t raw,
       d = sqrtf(d);
     }
   } else if (metric == cuvs::distance::DistanceType::InnerProduct) {
-    d = -(centered + corrections - quantizer.centroid_norm_sq(0));
+    d = -(centered + corrections - centroid_norm_sq(0));
   } else {  // CosineExpanded
     const float norm_product =
       encoding_document.row_norm(document_id) * encoding_query.row_norm(query_id);
-    const float dot = centered + corrections - quantizer.centroid_norm_sq(0);
+    const float dot = centered + corrections - centroid_norm_sq(0);
     d               = norm_product > 0.0f ? 1.0f - dot / sqrtf(norm_product) : 0.0f;
   }
   return dist_epilogue(d, document_id, query_id);
+}
+
+template <typename DataT, typename Index_t, typename DistEpilogue_t>
+__device__ __forceinline__ float bbq_calculate_metric(uint32_t raw,
+                                                      const bbq_dequant_factors& doc_factors,
+                                                      const bbq_dequant_factors& query_factors,
+                                                      const bbq_encoding_view_t& encoding_document,
+                                                      const bbq_encoding_view_t& encoding_query,
+                                                      const quantizer_view<const DataT>& quantizer,
+                                                      cuvs::distance::DistanceType metric,
+                                                      DistEpilogue_t dist_epilogue,
+                                                      Index_t document_id,
+                                                      Index_t query_id)
+{
+  return bbq_calculate_metric(raw,
+                              doc_factors,
+                              query_factors,
+                              encoding_document,
+                              encoding_query,
+                              quantizer.dim(),
+                              quantizer.centroid_norm_sq,
+                              metric,
+                              dist_epilogue,
+                              document_id,
+                              query_id);
 }
 
 #endif  // __CUDACC__

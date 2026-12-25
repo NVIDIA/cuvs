@@ -1519,7 +1519,10 @@ if(NOT BUILD_CPU_ONLY)
     ${cagra_build_inst_files}
     ${cagra_extend_inst_files}
     src/neighbors/cagra_optimize.cu
-    src/neighbors/detail/cagra/graph_shared.cu
+    src/neighbors/detail/cagra/graph_shared_bbq.cu
+    src/neighbors/detail/cagra/graph_shared_optimize.cu
+    src/neighbors/detail/cagra/graph_shared_sort_float.cu
+    src/neighbors/detail/cagra/graph_shared_sort_int.cu
     src/neighbors/detail/cagra/cagra_merge_scaffold_shared.cu
     ${cagra_serialize_inst_files}
     ${cagra_merge_inst_files}
