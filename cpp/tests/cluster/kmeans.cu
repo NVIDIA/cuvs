@@ -116,6 +116,62 @@ TYPED_TEST(KmeansTransformTest, DistancesAndBatching)
 }
 
 template <typename T>
+class KmeansScalableSeedingTest : public ::testing::Test {};
+
+TYPED_TEST_SUITE(KmeansScalableSeedingTest, KmeansTransformTypes);
+
+// k-means|| weights each candidate by the number of samples closest to it, so the single seed must
+// be the dense point: neither one of the outliers nor an average of the candidates.
+TYPED_TEST(KmeansScalableSeedingTest, PicksDenseCandidate)
+{
+  using T                  = TypeParam;
+  constexpr int n_dense    = 10000;
+  constexpr int n_outliers = 4;
+  constexpr int n_samples  = n_dense + n_outliers;
+  constexpr int n_features = 2;
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  // n_dense copies of the origin, then outliers at (100, 100), (200, 100), ...
+  std::vector<T> h_X(n_samples * n_features, T{0});
+  for (int i = 0; i < n_outliers; ++i) {
+    h_X[(n_dense + i) * n_features]     = T(100 * (i + 1));
+    h_X[(n_dense + i) * n_features + 1] = T{100};
+  }
+  auto X        = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
+  auto centroid = raft::make_device_matrix<T, int>(handle, 1, n_features);
+  raft::update_device(X.data_handle(), h_X.data(), h_X.size(), stream);
+
+  for (uint64_t seed : {0, 1, 2}) {
+    SCOPED_TRACE(::testing::Message() << "seed=" << seed);
+    cluster::kmeans::params params;
+    params.n_clusters = 1;
+    params.init       = cluster::kmeans::params::KMeansPlusPlus;
+    // Large enough to sample every outlier as a candidate
+    params.oversampling_factor = 100;
+    // Without Lloyd iterations, fit returns the seeds
+    params.max_iter       = 0;
+    params.rng_state.seed = seed;
+
+    T inertia  = 0;
+    int n_iter = 0;
+    cluster::kmeans::fit(handle,
+                         params,
+                         raft::make_const_mdspan(X.view()),
+                         std::optional<raft::device_vector_view<const T, int>>{std::nullopt},
+                         centroid.view(),
+                         raft::make_host_scalar_view(&inertia),
+                         raft::make_host_scalar_view(&n_iter));
+
+    std::vector<T> h_centroid(n_features);
+    raft::update_host(h_centroid.data(), centroid.data_handle(), n_features, stream);
+    raft::resource::sync_stream(handle);
+    EXPECT_EQ(h_centroid[0], T{0});
+    EXPECT_EQ(h_centroid[1], T{0});
+  }
+}
+
+template <typename T>
 struct KmeansInputs {
   int n_row;
   int n_col;
@@ -595,7 +651,7 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     }
   }
 
-  T fitHostWithInitSize(int64_t init_size_value)
+  T fitWithInitSize(bool data_on_host, int64_t init_size_value, int max_iter = 20)
   {
     int n_features = testparams.n_col;
     int n_clusters = testparams.n_clusters;
@@ -607,7 +663,7 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     p.use_ann_for_assignment = testparams.use_ann;
     p.n_init                 = 3;
     p.init                   = cuvs::cluster::kmeans::params::KMeansPlusPlus;
-    p.max_iter               = 20;
+    p.max_iter               = max_iter;
     p.rng_state.seed         = 1;
     p.oversampling_factor    = 0;
     p.device_buffer_samples  = testparams.device_buffer_samples;
@@ -616,14 +672,27 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     auto d_centroids_buf = raft::make_device_matrix<T, int64_t>(handle, n_clusters, n_features);
     T inertia            = 0;
     int64_t n_iter       = 0;
-    cuvs::cluster::kmeans::fit(
-      handle,
-      p,
-      raft::make_const_mdspan(h_X->view()),
-      std::optional<raft::host_vector_view<const T, int64_t>>{std::nullopt},
-      d_centroids_buf.view(),
-      raft::make_host_scalar_view<T>(&inertia),
-      raft::make_host_scalar_view<int64_t>(&n_iter));
+    if (data_on_host) {
+      cuvs::cluster::kmeans::fit(
+        handle,
+        p,
+        raft::make_const_mdspan(h_X->view()),
+        std::optional<raft::host_vector_view<const T, int64_t>>{std::nullopt},
+        d_centroids_buf.view(),
+        raft::make_host_scalar_view<T>(&inertia),
+        raft::make_host_scalar_view<int64_t>(&n_iter));
+    } else {
+      auto d_X_view = raft::make_device_matrix_view<const T, int64_t>(
+        d_X->data_handle(), testparams.n_row, n_features);
+      cuvs::cluster::kmeans::fit(
+        handle,
+        p,
+        d_X_view,
+        std::optional<raft::device_vector_view<const T, int64_t>>{std::nullopt},
+        d_centroids_buf.view(),
+        raft::make_host_scalar_view<T>(&inertia),
+        raft::make_host_scalar_view<int64_t>(&n_iter));
+    }
     raft::resource::sync_stream(handle, stream);
     return inertia;
   }
@@ -634,16 +703,22 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     int n_clusters        = testparams.n_clusters;
     int default_init_size = std::min(3 * n_clusters, n_samples);
 
-    T inertia_default  = fitHostWithInitSize(0);
-    T inertia_explicit = fitHostWithInitSize(default_init_size);
-    T inertia_full     = fitHostWithInitSize(n_samples);
+    T inertia_default          = fitWithInitSize(true, 0);
+    T inertia_explicit         = fitWithInitSize(true, default_init_size);
+    T inertia_full             = fitWithInitSize(true, n_samples);
+    T inertia_full_host_init   = fitWithInitSize(true, n_samples, 0);
+    T inertia_full_device_init = fitWithInitSize(false, n_samples, 0);
 
     ASSERT_TRUE(std::isfinite(inertia_default));
     ASSERT_TRUE(std::isfinite(inertia_explicit));
     ASSERT_TRUE(std::isfinite(inertia_full));
+    ASSERT_TRUE(std::isfinite(inertia_full_host_init));
+    ASSERT_TRUE(std::isfinite(inertia_full_device_init));
     ASSERT_GT(inertia_default, T(0));
     ASSERT_GT(inertia_explicit, T(0));
     ASSERT_GT(inertia_full, T(0));
+    ASSERT_GT(inertia_full_host_init, T(0));
+    ASSERT_GT(inertia_full_device_init, T(0));
 
     // cuTile's TF32 assignment path can introduce small FP32 convergence variation between
     // otherwise equivalent runs; keep the original tighter tolerance for double precision.
@@ -653,9 +728,14 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     // feeding that value explicitly should reproduce the same inertia.
     ASSERT_NEAR(inertia_default, inertia_explicit, std::abs(inertia_default) * rel);
 
-    // Full-dataset seeding has at least as much information as the subsample
-    // default, so the converged inertia should not be worse.
-    ASSERT_LE(inertia_full, inertia_default * (T(1) + rel));
+    // Lloyd iterations should not increase inertia from the same initialization.
+    // Different init_size values can converge to different local minima.
+    ASSERT_LE(inertia_full, inertia_full_host_init * (T(1) + rel));
+
+    // With the full dataset, host and device initialization use the same rows
+    // in the same order and select the same seeded centers.
+    ASSERT_NEAR(
+      inertia_full_host_init, inertia_full_device_init, std::abs(inertia_full_device_init) * rel);
   }
 
   T fitKMeansPlusPlus(int n_init_value)
