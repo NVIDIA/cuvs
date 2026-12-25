@@ -73,6 +73,9 @@ struct AnnVamanaInputs {
   int itopk_size;
   int search_width;
   double min_recall;
+
+  // multiplies the generated normal data (fp32 and fp16 datasets only)
+  float data_scale = 1.0f;
 };
 
 template <typename DataT, typename IdxT>
@@ -259,17 +262,18 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
     search_queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
     raft::random::RngState r(1234ULL);
+    const float mean   = 0.1f * ps.data_scale;
+    const float stddev = 2.0f * ps.data_scale;
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::normal(
-        handle_, r, search_queries.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
+      raft::random::normal(handle_, r, database.data(), ps.n_rows * ps.dim, mean, stddev);
+      raft::random::normal(handle_, r, search_queries.data(), ps.n_queries * ps.dim, mean, stddev);
     } else if constexpr (std::is_same_v<DataT, half>) {
       // raft::random::normal requires std::is_floating_point (excludes half), so generate
       // the data as fp32 using the same distribution as the float path and cast to fp16.
       rmm::device_uvector<float> database_f32(ps.n_rows * ps.dim, stream_);
       rmm::device_uvector<float> queries_f32(ps.n_queries * ps.dim, stream_);
-      raft::random::normal(handle_, r, database_f32.data(), ps.n_rows * ps.dim, 0.1f, 2.0f);
-      raft::random::normal(handle_, r, queries_f32.data(), ps.n_queries * ps.dim, 0.1f, 2.0f);
+      raft::random::normal(handle_, r, database_f32.data(), ps.n_rows * ps.dim, mean, stddev);
+      raft::random::normal(handle_, r, queries_f32.data(), ps.n_queries * ps.dim, mean, stddev);
       raft::linalg::map(
         handle_,
         raft::make_device_vector_view<half, int64_t>(database.data(), (int64_t)ps.n_rows * ps.dim),
@@ -401,6 +405,29 @@ inline std::vector<AnnVamanaInputs> generate_inputs()
   inputs.insert(inputs.end(), inputs2.begin(), inputs2.end());
 
   return inputs;
+}
+
+// Squared L2 distances between these vectors exceed the fp16 maximum (65504). The dims cover the
+// sequential and both unrolled distance paths.
+inline std::vector<AnnVamanaInputs> generate_large_distance_inputs()
+{
+  return raft::util::itertools::product<AnnVamanaInputs>({1000},
+                                                         {17, 64, 128, 137},
+                                                         {32},  // graph degree
+                                                         {64},  // visited_size
+                                                         {0.06},
+                                                         {cuvs::distance::DistanceType::L2Expanded},
+                                                         {false},
+                                                         {1000000},
+                                                         {1.0},
+                                                         {100},
+                                                         {10},
+                                                         {cagra::search_algo::AUTO},
+                                                         {10},
+                                                         {64},
+                                                         {1},
+                                                         {0.9},
+                                                         {100.0f});
 }
 
 const std::vector<AnnVamanaInputs> inputs = generate_inputs();
