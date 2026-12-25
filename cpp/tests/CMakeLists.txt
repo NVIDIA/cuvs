@@ -85,11 +85,16 @@ function(ConfigureTest)
     )
 
     foreach(CODEBOOK ${CODEBOOKS})
-      file(
-        DOWNLOAD
-        https://data.rapids.ai/cuvs/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
-        ${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
+      set(CODEBOOK_PATH
+          ${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
       )
+      if(NOT EXISTS ${CODEBOOK_PATH})
+        file(
+          DOWNLOAD
+          https://data.rapids.ai/cuvs/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
+          ${CODEBOOK_PATH}
+        )
+      endif()
     endforeach()
 
     target_compile_definitions(${TEST_NAME} PRIVATE TEST_DATA_DIR="${CUVS_BINARY_DIR}/tests/data/")
@@ -174,6 +179,7 @@ if(CUVS_CUTILE_ENABLED)
                               "${CUVS_SOURCE_DIR}/src/detail/jit_lto/TileAlgorithmPlanner.cpp"
   )
   target_include_directories(CUTILE_SMOKE_TEST PRIVATE "${cutile_smoke_generated_dir}")
+  add_dependencies(CUTILE_SMOKE_TEST cutile_smoke_gen)
 endif()
 
 ConfigureTest(

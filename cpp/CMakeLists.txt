@@ -59,6 +59,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_SHARED_LIBS "Build cuvs shared libraries" ON)
 option(BUILD_TESTS "Build cuvs unit-tests" ON)
+option(BUILD_C_TESTS "Build cuvs_c unit-tests" ${BUILD_TESTS})
 option(BUILD_C_LIBRARY "Build cuVS C API library" ON)
 option(BUILD_CUVS_BENCH "Build cuVS ann benchmarks" OFF)
 option(BUILD_CAGRA_HNSWLIB "Build CAGRA+hnswlib interface" ON)
@@ -88,11 +89,13 @@ option(CUVS_RAFT_CLONE_ON_PIN "Explicitly clone RAFT branch when pinned to non-f
 if(BUILD_CPU_ONLY)
   set(BUILD_SHARED_LIBS OFF)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
   set(INSTALL_CPP_HEADERS OFF)
 elseif(NOT BUILD_SHARED_LIBS)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
 endif()
@@ -1167,24 +1170,27 @@ if(NOT BUILD_CPU_ONLY)
   endif()
   cuvs_cutile_setup(CUVS_CUTILE_ENABLED cutile_python cutile_bin2c)
   if(CUVS_CUTILE_ENABLED)
-    set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
-    set(cutile_smoke_generated_dir
-        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
-    )
-    generate_cutile_kernels(
-      cutile_smoke_files
-      KERNEL_DIR "${cutile_smoke_dir}"
-      KERNEL_BASENAME "cutile_smoke"
-      KERNEL_PYTHON "smoke_kernel.py"
-      EXPORT_SCRIPT "export_smoke.py"
-      OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
-      MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
-                                                                      BIN2C "${cutile_bin2c}"
-      FRAGMENT_TAG_FORMAT_CUBIN
-        "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
-      FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
-                                "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
-    )
+    if(BUILD_TESTS)
+      set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
+      set(cutile_smoke_generated_dir
+          "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
+      )
+      generate_cutile_kernels(
+        cutile_smoke_files
+        KERNEL_DIR "${cutile_smoke_dir}"
+        KERNEL_BASENAME "cutile_smoke"
+        KERNEL_PYTHON "smoke_kernel.py"
+        EXPORT_SCRIPT "export_smoke.py"
+        OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
+        MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
+                                                                        BIN2C "${cutile_bin2c}"
+        FRAGMENT_TAG_FORMAT_CUBIN
+          "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
+        FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
+                                  "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
+      )
+      add_custom_target(cutile_smoke_gen DEPENDS ${cutile_smoke_files})
+    endif()
 
     set(fused_1nn_cutile_dir
         "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/fused_distance_nn/cutile"
@@ -1526,7 +1532,6 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/detail/cagra/cagra_helpers.cpp
     src/neighbors/dynamic_batching.cu
     src/neighbors/composite/index.cu
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/cagra.cpp>
     $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
     src/neighbors/ivf_binary_index.cpp
     src/neighbors/ivf_binary/ivf_binary.cu
@@ -1594,19 +1599,23 @@ if(NOT BUILD_CPU_ONLY)
     src/stats/silhouette_score.cu
     src/stats/trustworthiness_score.cu
     ${CUVS_MG_ALGOS}
-    ${jit_lto_files}
   )
 
   if(CUVS_CUTILE_ENABLED)
     target_sources(
-      cuvs_objs
-      PRIVATE ${cutile_fused_1nn_files}
-              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
-              ${cutile_smoke_files}
-              ${cutile_pruned_1nn_files}
-              src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
+      cuvs_objs PRIVATE src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
+                        src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
     )
   endif()
+
+  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
+  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
+  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
+  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
+
+  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
+                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
+  )
 
   set_target_properties(
     cuvs_objs
@@ -1653,12 +1662,55 @@ if(NOT BUILD_CPU_ONLY)
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../c/include>"
     INTERFACE "$<INSTALL_INTERFACE:include>"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-            "${CMAKE_CURRENT_BINARY_DIR}/src"
-            "${cutile_fused_1nn_generated_dir}"
-            "${cutile_smoke_generated_dir}"
-            "${cutile_pruned_1nn_generated_dir}"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+            "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
   )
+
+  # Keep JIT-LTO and cuTile fragment registration in separate OBJECT libraries so their generated
+  # fatbin/cubin headers do not become order-only dependencies blocking AOT compilation in
+  # cuvs_objs.
+  add_library(cuvs_jit_lto_objs OBJECT ${jit_lto_files})
+  set_target_properties(
+    cuvs_jit_lto_objs
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_compile_options(cuvs_jit_lto_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+  target_link_libraries(cuvs_jit_lto_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+  target_include_directories(
+    cuvs_jit_lto_objs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+  )
+
+  set(_cuvs_target_objects $<TARGET_OBJECTS:cuvs_objs> $<TARGET_OBJECTS:cuvs_jit_lto_objs>)
+
+  if(CUVS_CUTILE_ENABLED)
+    add_library(cuvs_cutile_objs OBJECT ${cutile_fused_1nn_files} ${cutile_pruned_1nn_files})
+    set_target_properties(
+      cuvs_cutile_objs
+      PROPERTIES CXX_STANDARD 20
+                 CXX_STANDARD_REQUIRED ON
+                 POSITION_INDEPENDENT_CODE ON
+                 CXX_VISIBILITY_PRESET hidden
+                 VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_compile_options(cuvs_cutile_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+    target_compile_definitions(
+      cuvs_cutile_objs
+      PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUTILE_ENABLED}
+              CUVS_CUTILE_SM103_ENABLED=${CUVS_CUTILE_SM103_ENABLED}
+              CUVS_CUTILE_SM107_ENABLED=${CUVS_CUTILE_SM107_ENABLED}
+    )
+    target_link_libraries(cuvs_cutile_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+    target_include_directories(
+      cuvs_cutile_objs
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+              "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
+    )
+    list(APPEND _cuvs_target_objects $<TARGET_OBJECTS:cuvs_cutile_objs>)
+  endif()
 
   # Endian detection
   include(TestBigEndian)
@@ -1679,17 +1731,8 @@ if(NOT BUILD_CPU_ONLY)
     target_link_libraries(cuvs_objs PUBLIC $<BUILD_LOCAL_INTERFACE:NCCL::NCCL>)
   endif()
 
-  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
-  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
-  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
-  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
-
-  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
-                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
-  )
-
   if(NOT cuvs_compile_mode STREQUAL "static_only")
-    add_library(cuvs SHARED $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs SHARED ${_cuvs_target_objects})
     add_library(cuvs::cuvs ALIAS cuvs)
     set_target_properties(
       cuvs
@@ -1733,7 +1776,7 @@ if(NOT BUILD_CPU_ONLY)
   endif()
 
   if(NOT cuvs_compile_mode STREQUAL "shared_only")
-    add_library(cuvs_static STATIC $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs_static STATIC ${_cuvs_target_objects})
     add_library(cuvs::cuvs_static ALIAS cuvs_static)
 
     set_target_properties(
@@ -1757,9 +1800,6 @@ if(NOT BUILD_CPU_ONLY)
     )
 
     target_include_directories(cuvs_static INTERFACE "$<INSTALL_INTERFACE:include>")
-
-    # ensure CUDA symbols aren't relocated to the middle of the debug build binaries
-    target_link_options(cuvs_static PRIVATE $<HOST_LINK:${CMAKE_CURRENT_BINARY_DIR}/fatbin.ld>)
 
     target_link_libraries(
       cuvs_static

@@ -30,6 +30,7 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(BUILD_SHARED_LIBS "Build cuvs_c shared libraries" ON)
 option(BUILD_TESTS "Build cuvs unit-tests" ON)
+option(BUILD_C_TESTS "Build cuvs_c unit-tests" ${BUILD_TESTS})
 
 option(BUILD_CAGRA_HNSWLIB "Build CAGRA+hnswlib interface" ON)
 option(BUILD_MG_ALGOS "Build with multi-GPU support" ON)
@@ -229,7 +230,12 @@ endif()
 
 # ##################################################################################################
 # * build tests ----------------------------------------------------
-if(BUILD_TESTS)
+if(BUILDING_FROM_CUVS)
+  set(_build_c_tests ${BUILD_C_TESTS})
+else()
+  set(_build_c_tests ${BUILD_TESTS})
+endif()
+if(_build_c_tests)
   include(rapids-cuda)
   rapids_cuda_init_architectures(CUVS_C)
   enable_language(CUDA)

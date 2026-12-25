@@ -439,7 +439,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       ", restore_hash, %lu"
       ", distance, %lu"
       "\n",
-      __FILE__,
+      "search_single_cta_jit.cuh",
       __LINE__,
       query_id,
       threadIdx.x,

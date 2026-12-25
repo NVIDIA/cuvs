@@ -374,7 +374,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       ", pickup_parents, %lu"
       ", distance, %lu"
       "\n",
-      __FILE__,
+      "search_multi_cta_jit.cuh",
       __LINE__,
       query_id,
       threadIdx.x,
