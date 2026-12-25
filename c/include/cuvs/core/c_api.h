@@ -282,6 +282,9 @@ CUVS_EXPORT cuvsError_t cuvsRMMFree(cuvsResources_t res, void* ptr, size_t bytes
  * allocates device memory up front and reuses it for temporary allocations within algorithms.
  *
  * Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device.
+ * During cleanup and the switch, prevent other threads from creating handles, allocating
+ * memory, or submitting work that uses this device's RMM resource.
+ *
  * To switch resources later, wait for work using the old resource to finish. Free each
  * `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the
  * affected streams, and destroy all existing handles for the device. Create new handles after
@@ -306,6 +309,9 @@ CUVS_EXPORT cuvsError_t cuvsRMMPoolMemoryResourceEnable(int initial_pool_size_pe
  * launches. The change applies to the current device across the process.
  *
  * Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device.
+ * During cleanup and the switch, prevent other threads from creating handles, allocating
+ * memory, or submitting work that uses this device's RMM resource.
+ *
  * To switch resources later, wait for work using the old resource to finish. Free each
  * `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the
  * affected streams, and destroy all existing handles for the device. Create new handles after
@@ -318,6 +324,9 @@ CUVS_EXPORT cuvsError_t cuvsRMMAsyncMemoryResourceEnable();
 /**
  * @brief Restores the default RMM resource (`cuda_memory_resource`) for the current device
  * across the process.
+ *
+ * During cleanup and the reset, prevent other threads from creating handles, allocating
+ * memory, or submitting work that uses this device's RMM resource.
  *
  * Before resetting, wait for work using the old resource to finish. Free each `cuvsRMMAlloc`
  * allocation on this device with `cuvsRMMFree` using its original handle, synchronize the

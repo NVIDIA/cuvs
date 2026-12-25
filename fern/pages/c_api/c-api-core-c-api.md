@@ -496,7 +496,9 @@ int max_pool_size_percent,
 bool managed);
 ```
 
-Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
+Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. During cleanup and the switch, prevent other threads from creating handles, allocating memory, or submitting work that uses this device's RMM resource.
+
+To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
 
 **Parameters**
 
@@ -519,7 +521,9 @@ Switches the working memory resource to use stream-ordered asynchronous allocati
 cuvsError_t cuvsRMMAsyncMemoryResourceEnable();
 ```
 
-Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
+Call this before creating `cuvsResources_t` handles or calling `cuvsRMMAlloc` on this device. During cleanup and the switch, prevent other threads from creating handles, allocating memory, or submitting work that uses this device's RMM resource.
+
+To switch resources later, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing handles for the device. Create new handles after the switch because a handle's workspace may still reference the old resource.
 
 **Returns**
 
@@ -533,6 +537,8 @@ Restores the default RMM resource (`cuda_memory_resource`) for the current devic
 ```c
 cuvsError_t cuvsRMMMemoryResourceReset();
 ```
+
+During cleanup and the reset, prevent other threads from creating handles, allocating memory, or submitting work that uses this device's RMM resource.
 
 Before resetting, wait for work using the old resource to finish. Free each `cuvsRMMAlloc` allocation on this device with `cuvsRMMFree` using its original handle, synchronize the affected streams, and destroy all existing `cuvsResources_t` handles for the device. Create new handles after the reset because a handle's workspace may still reference the old resource.
 
