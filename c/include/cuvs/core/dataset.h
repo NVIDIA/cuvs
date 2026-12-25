@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cuvs/core/c_api.h>
+#include <cuvs/core/filter.h>
 
 #include <dlpack/dlpack.h>
 #include <stdbool.h>
@@ -135,6 +136,40 @@ CUVS_EXPORT cuvsError_t cuvsDatasetGetIsOwning(cuvsDataset_t dataset, bool* is_o
 
 /** @brief Get the element dtype of a dataset handle. */
 CUVS_EXPORT cuvsError_t cuvsDatasetGetDtype(cuvsDataset_t dataset, DLDataType* dtype);
+
+/**
+ * @defgroup dataset_c_index_concat Dataset concatenation helpers
+ * @{
+ */
+
+/**
+ * @brief Concatenate every input dataset (in `datasets` order) into a freshly allocated,
+ * CAGRA-padded, owning device dataset, optionally retaining only the rows selected by `filter`.
+ *
+ * This is an optional convenience function for building `cuvsCagraMerge`'s `merged_dataset`
+ * argument. Callers that already have their own concatenated buffer are not required to use it.
+ *
+ * Use `cuvsCagraIndexGetDatasetHandle` to obtain a `cuvsDataset_t` handle from each CAGRA index
+ * before calling this function.
+ *
+ * @param[in] res cuvsResources_t opaque C handle
+ * @param[in] datasets Array of input cuvsDataset_t handles to concatenate, in the order they will
+ *                     be passed to `cuvsCagraMerge`
+ * @param[in] num_datasets Number of input datasets
+ * @param[in] filter Row filter. Pass `{NO_FILTER, 0}` (or a zero-initialized `cuvsFilter`) to
+ *                   concatenate all rows. Pass a `BITSET` filter to retain only the surviving rows.
+ * @param[out] merged_dataset Newly allocated owning dataset handle containing the concatenated
+ *                            (and optionally filtered) rows in `datasets` order. Caller must
+ *                            destroy it with `cuvsDatasetDestroy` when done.
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsConcatenateDatasets(cuvsResources_t res,
+                                                     cuvsDataset_t* datasets,
+                                                     size_t num_datasets,
+                                                     cuvsFilter filter,
+                                                     cuvsDataset_t* merged_dataset);
+
+/** @} */
 
 #ifdef __cplusplus
 }

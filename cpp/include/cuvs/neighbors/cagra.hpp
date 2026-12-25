@@ -9,6 +9,7 @@
 #include <cuvs/core/dataset/bbq.hpp>
 #include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/gpipnn.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
@@ -321,6 +322,7 @@ using graph_build_params_t = std::variant<std::monostate,
                                           graph_build_params::nn_descent_params,
                                           graph_build_params::ace_params,
                                           graph_build_params::iterative_search_params,
+                                          graph_build_params::brute_force_params,
                                           graph_build_params::gpipnn_params>;
 
 /**
@@ -414,7 +416,10 @@ struct index_params : cuvs::neighbors::index_params {
    * params.graph_build_params =
    * cagra::graph_build_params::iterative_search_params();
    *
-   * // 5. Choose GPiPNN, which builds the graph without searching it  [Experimental]
+   * // 5. Choose exact brute-force kNN construction (float and half datasets)
+   * params.graph_build_params = cagra::graph_build_params::brute_force_params{};
+   *
+   * // 6. Choose GPiPNN, which builds the graph without searching it  [Experimental]
    * params.graph_build_params = cagra::graph_build_params::gpipnn_params();
    * @endcode
    *
@@ -3791,106 +3796,106 @@ struct merge_params {
 
 /** @brief Merge multiple physical CAGRA indices into one.
  *
+ * The caller is responsible for concatenating every input index's dataset into a single
+ * `merged_dataset` buffer (see `concatenate_datasets()`). `merge()` only builds/merges the graph
+ * and rebinds the returned index to `merged_dataset` -- it never allocates or copies dataset rows
+ * itself. This mirrors the `extend()` contract.
+ *
+ * The caller is responsible for concatenating every input index's dataset into a single
+ * `merged_dataset` buffer (see `concatenate_datasets()`). `merge()` only builds/merges the graph
+ * and rebinds the returned index to `merged_dataset` -- it never allocates or copies dataset rows
+ * itself. This mirrors the `extend()` contract.
+ *
  * `merge_params` selects the algorithm and defaults to `merge_algo::AUTO`. AUTO runs Fastener only
  * after a non-mutating preflight validates every input and option; otherwise it calls the existing
  * rebuild implementation. REBUILD always preserves every input dataset.
  *
- * Fastener supports unfiltered, uncompressed `float`, `half`, `int8_t`, and `uint8_t`
- * indices using L2Expanded and `uint32_t` graph IDs. Fastener uses `root_fanout` at the first
- * split and `lower_fanout` at every later split. Fanouts from 1 through 32, leader fractions in
- * (0, 1], leader caps through 8192, leaf sizes from 1 through 256, and leaf degrees from 1
- * through 8 are supported. The configured spill width times `leaf_degree` must not exceed 255.
+ * Fastener supports uncompressed `float`, `half`, `int8_t`, and `uint8_t` indices using
+ * L2Expanded and `uint32_t` graph IDs. Fastener uses `root_fanout` at the first split and
+ * `lower_fanout` at every later split. Fanouts from 1 through 32, leader fractions in (0, 1],
+ * leader caps through 8192, leaf sizes from 1 through 256, and leaf degrees from 1 through 8 are
+ * supported. The configured spill width times `leaf_degree` must not exceed 255.
  * `index_params::graph_degree` is the final output degree.
  *
- * Fastener copies the input datasets into `merged_dataset` and never mutates the input indices.
- * The caller owns `merged_dataset` and must keep it alive for the lifetime of the returned index,
- * which holds only a view of it.
+ * `merge()` never mutates the input indices. The caller owns `merged_dataset` and must keep it
+ * alive for the lifetime of the returned index, which holds only a view of it.
  *
  * @note This API only supports physical merge (`merge_strategy = MERGE_STRATEGY_PHYSICAL`).
- * All input indices must use the same dataset layout (device padded or device standard), and must
- * share one row stride.
+ * All input indices must use the same `DatasetViewT` (dense padded or standard device views),
+ * and must share one row stride.
+ *
+ * Usage example:
+ * @code{.cpp}
+ *   using namespace cuvs::neighbors;
+ *   std::vector<cagra::index<float, uint32_t>*> indices{&index0, &index1};
+ *
+ *   auto merged      = concatenate_datasets<float>(res, indices->as_dataset_view_vector());
+ *   auto merged_view = merged->as_dataset_view();
+ *
+ *   auto merged_index = cagra::merge(res, index_params, indices, merged_view);
+ * @endcode
  *
  * @param[in] res RAFT resources used for the merge.
  * @param[in] params Parameters for the returned CAGRA index.
  * @param[in] indices CAGRA indices to merge.
- * @param[in] merged_dataset Caller-owned storage for the consolidated dataset. Must have one row
- * per retained vector after applying `row_filter`, and the same dimension and stride as the input
- * datasets.
- * @param[in] merge_params Parameters for the merge, including the algorithm selection.
- * @param[in] row_filter Optional row filter. Any filter selects rebuild in AUTO and is rejected by
- * explicit FASTENER.
+ * @param[in] merged_dataset Caller-owned storage already containing the concatenated dataset rows
+ * (one row per vector, same dimension and stride as the input datasets).
  * @return The merged physical CAGRA index.
  */
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<float, uint32_t>*>& indices,
            cuvs::neighbors::device_padded_dataset_view<float, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<float, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<float, uint32_t>*>& indices,
            cuvs::neighbors::device_standard_dataset_view<float, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<float, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<half, uint32_t>*>& indices,
            cuvs::neighbors::device_padded_dataset_view<half, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<half, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<half, uint32_t>*>& indices,
            cuvs::neighbors::device_standard_dataset_view<half, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<half, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>*>& indices,
            cuvs::neighbors::device_padded_dataset_view<int8_t, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<int8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>*>& indices,
            cuvs::neighbors::device_standard_dataset_view<int8_t, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<int8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>*>& indices,
            cuvs::neighbors::device_padded_dataset_view<uint8_t, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_padded_index<uint8_t, uint32_t>;
 
 auto merge(raft::resources const& res,
            const cuvs::neighbors::cagra::index_params& params,
            std::vector<cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>*>& indices,
            cuvs::neighbors::device_standard_dataset_view<uint8_t, int64_t> merged_dataset,
-           const cuvs::neighbors::cagra::merge_params& merge_params = {},
-           const cuvs::neighbors::filtering::base_filter& row_filter =
-             cuvs::neighbors::filtering::none_sample_filter{})
+           const cuvs::neighbors::cagra::merge_params& merge_params = {})
   -> cuvs::neighbors::cagra::device_standard_index<uint8_t, uint32_t>;
 
 /**
@@ -4853,6 +4858,88 @@ void distribute(
   const std::string& filename,
   cuvs::neighbors::mg_index<cagra::device_standard_index<uint8_t, uint32_t>, uint8_t, uint32_t>*
     index);
+
+/**
+ * @brief Build an exact kNN graph using brute-force search.
+ * @ingroup cagra_cpp_index_build
+ *
+ * Each row of the output contains the nearest neighbor indices for the corresponding dataset
+ * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
+ * The full dataset is copied to device memory and must fit alongside the search workspace.
+ *
+ * @param[in] res RAFT resources.
+ * @param[in] dataset Row-major host dataset of float values, with shape [n_rows, dim].
+ * @param[out] knn_graph Host output with shape [n_rows, degree], where degree is in [1, n_rows -
+ * 1].
+ * @param[in] build_params Brute-force index and search parameters. Supported metrics are
+ * L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded.
+ */
+void build_knn_graph(raft::resources const& res,
+                     raft::host_matrix_view<const float, int64_t, raft::row_major> dataset,
+                     raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+                     graph_build_params::brute_force_params build_params);
+
+/**
+ * @brief Build an exact kNN graph using brute-force search.
+ * @ingroup cagra_cpp_index_build
+ *
+ * Each row of the output contains the nearest neighbor indices for the corresponding dataset
+ * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
+ * The dataset is processed in chunks, allowing graphs larger than available device memory to be
+ * built.
+ *
+ * @param[in] res RAFT resources.
+ * @param[in] dataset Row-major device dataset of float values, with shape [n_rows, dim].
+ * @param[out] knn_graph Host output with shape [n_rows, degree], where degree is in [1, n_rows -
+ * 1].
+ * @param[in] build_params Brute-force index and search parameters. Supported metrics are
+ * L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded.
+ */
+void build_knn_graph(raft::resources const& res,
+                     raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+                     raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+                     graph_build_params::brute_force_params build_params);
+
+/**
+ * @brief Build an exact kNN graph using brute-force search.
+ * @ingroup cagra_cpp_index_build
+ *
+ * Each row of the output contains the nearest neighbor indices for the corresponding dataset
+ * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
+ * The full dataset is copied to device memory and must fit alongside the search workspace.
+ *
+ * @param[in] res RAFT resources.
+ * @param[in] dataset Row-major host dataset of half values, with shape [n_rows, dim].
+ * @param[out] knn_graph Host output with shape [n_rows, degree], where degree is in [1, n_rows -
+ * 1].
+ * @param[in] build_params Brute-force index and search parameters. Supported metrics are
+ * L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded.
+ */
+void build_knn_graph(raft::resources const& res,
+                     raft::host_matrix_view<const half, int64_t, raft::row_major> dataset,
+                     raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+                     graph_build_params::brute_force_params build_params);
+
+/**
+ * @brief Build an exact kNN graph using brute-force search.
+ * @ingroup cagra_cpp_index_build
+ *
+ * Each row of the output contains the nearest neighbor indices for the corresponding dataset
+ * point, ordered by distance and excluding the point itself. The graph is stored in host memory.
+ * The dataset is processed in chunks, allowing graphs larger than available device memory to be
+ * built.
+ *
+ * @param[in] res RAFT resources.
+ * @param[in] dataset Row-major device dataset of half values, with shape [n_rows, dim].
+ * @param[out] knn_graph Host output with shape [n_rows, degree], where degree is in [1, n_rows -
+ * 1].
+ * @param[in] build_params Brute-force index and search parameters. Supported metrics are
+ * L2Expanded, L2SqrtExpanded, InnerProduct and CosineExpanded.
+ */
+void build_knn_graph(raft::resources const& res,
+                     raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+                     raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+                     graph_build_params::brute_force_params build_params);
 
 /**
  * @brief Build a kNN graph using IVF-PQ.
