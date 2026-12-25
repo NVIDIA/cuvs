@@ -17,10 +17,6 @@
         {
           "data_type": "float",
           "data_abbrev": "f"
-        },
-        {
-          "data_type": "half",
-          "data_abbrev": "h"
         }
       ],
       "_policy": [

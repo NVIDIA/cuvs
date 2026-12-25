@@ -76,12 +76,6 @@
         "file_ext": "cpp"
       },
       {
-        "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
-        "op_abbrev": "l2_expanded",
-        "arch_includes": "#include <distance/detail/pairwise_matrix/dispatch_sm80.cuh>",
-        "file_ext": "cu"
-      },
-      {
         "op_type": "cuvs::distance::detail::ops::l2_unexp_distance_op",
         "op_abbrev": "l2_unexpanded",
         "arch_includes": "",
@@ -104,6 +98,58 @@
         "op_abbrev": "russel_rao",
         "arch_includes": "",
         "file_ext": "cpp"
+      }
+    ],
+    "index_type": "int",
+    "index_abbrev": "i"
+  },
+  {
+    "_data": [
+      {
+        "data_type": "float",
+        "data_abbrev": "f",
+        "acc_type": "float",
+        "acc_abbrev": "f",
+        "out_type": "float",
+        "out_abbrev": "f"
+      },
+      {
+        "data_type": "double",
+        "data_abbrev": "d",
+        "acc_type": "double",
+        "acc_abbrev": "d",
+        "out_type": "double",
+        "out_abbrev": "d"
+      }
+    ],
+    "_op": [
+      {
+        "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
+        "op_abbrev": "l2_expanded",
+        "arch_includes": "",
+        "file_ext": "cpp"
+      }
+    ],
+    "index_type": "int",
+    "index_abbrev": "i"
+  },
+  {
+    "_data": [
+      {
+        "data_type": "half",
+        "data_abbrev": "h",
+        "acc_type": "float",
+        "acc_abbrev": "f",
+        "out_type": "float",
+        "out_abbrev": "f"
+      }
+    ],
+    "_op": [
+      {
+        "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
+        "op_abbrev": "l2_expanded",
+        "arch_includes": "#include <distance/detail/pairwise_matrix/dispatch_sm80.cuh>",
+        "file_ext": "cu"
       }
     ],
     "index_type": "int",

@@ -64,6 +64,65 @@ __global__ void pairwise_matrix_arch_probe_kernel()
 }
 #endif
 
+#ifndef __CUDACC__
+template <typename OpT,
+          typename DataT,
+          typename AccT,
+          typename OutT,
+          typename FinOpT,
+          typename IdxT>
+void pairwise_matrix_dispatch(OpT distance_op,
+                              IdxT m,
+                              IdxT n,
+                              IdxT k,
+                              const DataT* x,
+                              const DataT* y,
+                              const OutT* x_norm,
+                              const OutT* y_norm,
+                              OutT* out,
+                              FinOpT fin_op,
+                              cudaStream_t stream,
+                              bool is_row_major);
+
+extern template void pairwise_matrix_dispatch<ops::l2_exp_distance_op<float, float, int64_t>,
+                                              float,
+                                              float,
+                                              float,
+                                              raft::identity_op,
+                                              int64_t>(
+  ops::l2_exp_distance_op<float, float, int64_t>,
+  int64_t,
+  int64_t,
+  int64_t,
+  const float*,
+  const float*,
+  const float*,
+  const float*,
+  float*,
+  raft::identity_op,
+  cudaStream_t,
+  bool);
+
+extern template void pairwise_matrix_dispatch<ops::l2_exp_distance_op<double, double, int64_t>,
+                                              double,
+                                              double,
+                                              double,
+                                              raft::identity_op,
+                                              int64_t>(
+  ops::l2_exp_distance_op<double, double, int64_t>,
+  int64_t,
+  int64_t,
+  int64_t,
+  const double*,
+  const double*,
+  const double*,
+  const double*,
+  double*,
+  raft::identity_op,
+  cudaStream_t,
+  bool);
+#endif
+
 template <typename OpT,
           typename DataT,
           typename AccT,
@@ -83,48 +142,73 @@ void pairwise_matrix_dispatch(OpT distance_op,
                               cudaStream_t stream,
                               bool is_row_major)
 {
-  RAFT_EXPECTS(m >= 0 && n >= 0 && k >= 0, "Distance dimensions must be non-negative");
-  if (m == 0 || n == 0) { return; }
-
-  // Create kernel parameter struct. Flip x and y if column major.
-  IdxT ldx    = is_row_major ? k : m;
-  IdxT ldy    = is_row_major ? k : n;
-  IdxT ld_out = is_row_major ? n : m;
-
-  pairwise_matrix_params<IdxT, DataT, OutT, FinOpT> params{
-    m, n, k, ldx, ldy, ld_out, x, y, x_norm, y_norm, out, fin_op, is_row_major};
-
-  if (!params.is_row_major) { params.flip_x_and_y(); }
-
-  // Dispatch rule:
-  // - execute CUTLASS-based kernel on SM_80 and above when the op supports it
-  // - execute JIT kernel otherwise
-  constexpr bool cutlass_op_unavailable = !ops::has_cutlass_op<OpT>::value;
-
-  if constexpr (cutlass_op_unavailable) {
-    pairwise_matrix_jit_dispatch(distance_op, params, stream);
+  if constexpr (std::is_same_v<IdxT, int> && std::is_same_v<FinOpT, raft::identity_op> &&
+                std::is_same_v<OpT, ops::l2_exp_distance_op<DataT, AccT, int>> &&
+                (std::is_same_v<DataT, float> || std::is_same_v<DataT, double>)) {
+    pairwise_matrix_dispatch<ops::l2_exp_distance_op<DataT, AccT, int64_t>,
+                             DataT,
+                             AccT,
+                             OutT,
+                             FinOpT,
+                             int64_t>(
+      ops::l2_exp_distance_op<DataT, AccT, int64_t>{distance_op.sqrt},
+      static_cast<int64_t>(m),
+      static_cast<int64_t>(n),
+      static_cast<int64_t>(k),
+      x,
+      y,
+      x_norm,
+      y_norm,
+      out,
+      fin_op,
+      stream,
+      is_row_major);
+    return;
   } else {
+    RAFT_EXPECTS(m >= 0 && n >= 0 && k >= 0, "Distance dimensions must be non-negative");
+    if (m == 0 || n == 0) { return; }
+
+    // Create kernel parameter struct. Flip x and y if column major.
+    IdxT ldx    = is_row_major ? k : m;
+    IdxT ldy    = is_row_major ? k : n;
+    IdxT ld_out = is_row_major ? n : m;
+
+    pairwise_matrix_params<IdxT, DataT, OutT, FinOpT> params{
+      m, n, k, ldx, ldy, ld_out, x, y, x_norm, y_norm, out, fin_op, is_row_major};
+
+    if (!params.is_row_major) { params.flip_x_and_y(); }
+
+    // Dispatch rule:
+    // - execute CUTLASS-based kernel on SM_80 and above when the op supports it
+    // - execute JIT kernel otherwise
+    constexpr bool cutlass_op_unavailable = !ops::has_cutlass_op<OpT>::value;
+
+    if constexpr (cutlass_op_unavailable) {
+      pairwise_matrix_jit_dispatch(distance_op, params, stream);
+    } else {
 #ifdef __CUDACC__
-    namespace arch     = raft::util::arch;
-    auto cutlass_range = arch::SM_range(arch::SM_80(), arch::SM_future());
-    auto kernel        = pairwise_matrix_arch_probe_kernel<OpT, DataT, AccT, OutT, FinOpT, IdxT>;
-    void* kernel_ptr   = reinterpret_cast<void*>(kernel);
-    auto runtime_arch  = arch::kernel_virtual_arch(kernel_ptr);
+      namespace arch     = raft::util::arch;
+      auto cutlass_range = arch::SM_range(arch::SM_80(), arch::SM_future());
+      auto kernel        = pairwise_matrix_arch_probe_kernel<OpT, DataT, AccT, OutT, FinOpT, IdxT>;
+      void* kernel_ptr   = reinterpret_cast<void*>(kernel);
+      auto runtime_arch  = arch::kernel_virtual_arch(kernel_ptr);
 
-    // TODO: CUTLASS does not support odd `k` with half DataT.
-    bool unsupported_half = (sizeof(DataT) == 2) && ((k % 2) != 0);
+      // TODO: CUTLASS does not support odd `k` with half DataT.
+      bool unsupported_half = (sizeof(DataT) == 2) && ((k % 2) != 0);
 
-    if (!unsupported_half && cutlass_range.contains(runtime_arch)) {
-      // If device is SM_80 or later, use CUTLASS-based kernel.
-      pairwise_matrix_sm80_dispatch(distance_op, params, cutlass_range, stream);
-      return;
-    }
+      if (!unsupported_half && cutlass_range.contains(runtime_arch)) {
+        // If device is SM_80 or later, use CUTLASS-based kernel.
+        pairwise_matrix_sm80_dispatch(distance_op, params, cutlass_range, stream);
+        return;
+      }
 
-    pairwise_matrix_jit_dispatch(distance_op, params, stream);
+      pairwise_matrix_jit_dispatch(distance_op, params, stream);
 #else
-    static_assert(cutlass_op_unavailable,
-                  "CUTLASS-backed pairwise_matrix_dispatch instantiations must be compiled as .cu");
+      static_assert(
+        cutlass_op_unavailable,
+        "CUTLASS-backed pairwise_matrix_dispatch instantiations must be compiled as .cu");
 #endif
+    }
   }
 }
 
