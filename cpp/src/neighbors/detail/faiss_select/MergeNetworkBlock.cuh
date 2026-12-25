@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -81,7 +81,7 @@ inline __device__ void blockMergeSmall(K* listK, V* listV)
 
   __syncthreads();
 
-#pragma unroll
+#pragma unroll 1
   for (int stride = L / 2; stride > 0; stride /= 2) {
     int pos = 2 * tid - (tid & (stride - 1));
 
@@ -163,7 +163,7 @@ inline __device__ void blockMergeLarge(K* listK, V* listV)
 
   constexpr int kSecondLoopPerThread = FullMerge ? kLoopPerThread : kLoopPerThread / 2;
 
-#pragma unroll
+#pragma unroll 1
   for (int stride = L / 2; stride > 0; stride /= 2) {
 #pragma unroll
     for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {

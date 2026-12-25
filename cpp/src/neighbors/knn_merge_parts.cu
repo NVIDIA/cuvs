@@ -58,6 +58,16 @@ void knn_merge_parts(raft::resources const& res,
                      raft::device_matrix_view<int32_t, int64_t> outV,
                      raft::device_vector_view<int32_t, int64_t> translations)
 {
-  _knn_merge_parts(res, inK, inV, outK, outV, translations);
+  // Two's-complement 32-bit addition is bit-identical and BlockSelect compares float keys only.
+  _knn_merge_parts<float, uint32_t>(
+    res,
+    inK,
+    raft::make_device_matrix_view<const uint32_t, int64_t>(
+      reinterpret_cast<const uint32_t*>(inV.data_handle()), inV.extent(0), inV.extent(1)),
+    outK,
+    raft::make_device_matrix_view<uint32_t, int64_t>(
+      reinterpret_cast<uint32_t*>(outV.data_handle()), outV.extent(0), outV.extent(1)),
+    raft::make_device_vector_view<uint32_t, int64_t>(
+      reinterpret_cast<uint32_t*>(translations.data_handle()), translations.extent(0)));
 }
 }  // namespace cuvs::neighbors
