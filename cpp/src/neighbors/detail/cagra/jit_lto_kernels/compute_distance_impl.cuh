@@ -77,12 +77,8 @@ _RAFT_DEVICE __noinline__ auto compute_distance_standard_impl(
     args.smem_ws_ptr);
 
   distance =
-    apply_normalization_standard<DescriptorT::kTeamSize,
-                                 DescriptorT::kDatasetBlockDim,
-                                 typename DescriptorT::DATA_T,
-                                 typename DescriptorT::INDEX_T,
-                                 typename DescriptorT::DISTANCE_T,
-                                 typename DescriptorT::QUERY_T>(distance, args, dataset_index);
+    apply_normalization_standard<typename DescriptorT::INDEX_T, typename DescriptorT::DISTANCE_T>(
+      distance, DescriptorT::dataset_norms_ptr(args), dataset_index);
 
   return distance;
 }

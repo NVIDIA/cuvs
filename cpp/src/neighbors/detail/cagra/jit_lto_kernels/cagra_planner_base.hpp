@@ -127,7 +127,7 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
       return;
     }
     add_dist_op_device_function(metric);
-    add_normalization_device_function(metric, team_size, dataset_block_dim);
+    add_normalization_device_function(metric);
     auto add = [&]<uint32_t TeamSz, uint32_t Dim, uint32_t PqBitsV, uint32_t PqLenV>() {
       this->add_static_fragment<fragment_tag_compute_distance<DataTag,
                                                               IndexTag,
@@ -261,31 +261,14 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
     }
   }
 
-  void add_normalization_device_function(cuvs::distance::DistanceType metric,
-                                         uint32_t team_size,
-                                         uint32_t dataset_block_dim)
+  void add_normalization_device_function(cuvs::distance::DistanceType metric)
   {
-    auto go = [&]<typename NormT>() {
-      dispatch_cagra_standard_team_dim(
-        team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
-          this->add_static_fragment<fragment_tag_apply_normalization_standard<DataTag,
-                                                                              IndexTag,
-                                                                              DistanceTag,
-                                                                              QueryTag,
-                                                                              TeamSz,
-                                                                              Dim,
-                                                                              NormT>>();
-        });
-    };
-    // tag_u8 is only used for BitwiseHamming query layout; cosine norm fragments are built for
-    // float query tag. Use if constexpr so we do not instantiate tag_norm_cosine with tag_u8
-    // (a runtime metric check would still pull in those template specializations).
-    if constexpr (std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_u8>) {
-      go.template operator()<tag_norm_noop>();
-    } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-      go.template operator()<tag_norm_cosine>();
+    if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+      this->add_static_fragment<
+        fragment_tag_apply_normalization_standard<IndexTag, DistanceTag, tag_norm_cosine>>();
     } else {
-      go.template operator()<tag_norm_noop>();
+      this->add_static_fragment<
+        fragment_tag_apply_normalization_standard<IndexTag, DistanceTag, tag_norm_noop>>();
     }
   }
 
@@ -300,27 +283,21 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   {
     switch (team_size) {
       case 8:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<8u, 128u>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<8u, 256u>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<8u, 512u>(); return;
-          default: break;
+        if (dataset_block_dim == 128) {
+          std::forward<Lambda>(l).template operator()<8u, 128u>();
+          return;
         }
         break;
       case 16:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<16u, 128u>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<16u, 256u>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<16u, 512u>(); return;
-          default: break;
+        if (dataset_block_dim == 256) {
+          std::forward<Lambda>(l).template operator()<16u, 256u>();
+          return;
         }
         break;
       case 32:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<32u, 128u>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<32u, 256u>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<32u, 512u>(); return;
-          default: break;
+        if (dataset_block_dim == 512) {
+          std::forward<Lambda>(l).template operator()<32u, 512u>();
+          return;
         }
         break;
       default: break;
@@ -368,27 +345,21 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   {
     switch (team_size) {
       case 8:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<8u, 128u, 8u, PqLenV>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<8u, 256u, 8u, PqLenV>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<8u, 512u, 8u, PqLenV>(); return;
-          default: break;
+        if (dataset_block_dim == 128) {
+          std::forward<Lambda>(l).template operator()<8u, 128u, 8u, PqLenV>();
+          return;
         }
         break;
       case 16:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<16u, 128u, 8u, PqLenV>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<16u, 256u, 8u, PqLenV>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<16u, 512u, 8u, PqLenV>(); return;
-          default: break;
+        if (dataset_block_dim == 256) {
+          std::forward<Lambda>(l).template operator()<16u, 256u, 8u, PqLenV>();
+          return;
         }
         break;
       case 32:
-        switch (dataset_block_dim) {
-          case 128: std::forward<Lambda>(l).template operator()<32u, 128u, 8u, PqLenV>(); return;
-          case 256: std::forward<Lambda>(l).template operator()<32u, 256u, 8u, PqLenV>(); return;
-          case 512: std::forward<Lambda>(l).template operator()<32u, 512u, 8u, PqLenV>(); return;
-          default: break;
+        if (dataset_block_dim == 512) {
+          std::forward<Lambda>(l).template operator()<32u, 512u, 8u, PqLenV>();
+          return;
         }
         break;
       default: break;
