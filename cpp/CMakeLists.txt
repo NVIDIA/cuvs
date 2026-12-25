@@ -1596,6 +1596,7 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/quantize/detail/rabitq/pipeline.cu
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
+    src/selection/select_k_int.cpp
     ${select_k_inst_files}
     src/stats/silhouette_score.cu
     src/stats/trustworthiness_score.cu
