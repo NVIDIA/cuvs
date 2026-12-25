@@ -10,7 +10,9 @@
 
 #include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
+
+#include <bit>
 
 #include <type_traits>
 
@@ -61,6 +63,7 @@ struct cagra_q_dataset_descriptor_t : public dataset_descriptor_base_t<DataT, In
   using typename base_type::DISTANCE_T;
   using typename base_type::INDEX_T;
   using typename base_type::LOAD_T;
+  static_assert(std::has_single_bit(TeamSize), "TeamSize must be a power of two");
   constexpr static inline auto kTeamSize        = TeamSize;
   constexpr static inline auto kDatasetBlockDim = DatasetBlockDim;
   constexpr static inline auto kPqBits          = PQ_BITS;
@@ -111,7 +114,7 @@ struct cagra_q_dataset_descriptor_t : public dataset_descriptor_base_t<DataT, In
   using smem_val_config = vpq_smem_value_config<PQ_LEN, SmemDType>;
 
   static constexpr std::uint32_t kSMemCodeBookSizeInBytes =
-    (1 << PQ_BITS) * PQ_LEN * utils::size_of<typename smem_val_config::smem_val_pack_uint_t>() /
+    (1 << PQ_BITS) * PQ_LEN * sizeof(typename smem_val_config::smem_val_pack_uint_t) /
     smem_val_config::num_packed_elements;
 
   _RAFT_HOST_DEVICE cagra_q_dataset_descriptor_t(const std::uint8_t* encoded_dataset_ptr,
@@ -120,7 +123,10 @@ struct cagra_q_dataset_descriptor_t : public dataset_descriptor_base_t<DataT, In
                                                  const CODE_BOOK_T* pq_code_book_ptr,
                                                  IndexT size,
                                                  std::uint32_t dim)
-    : base_type(size, dim, raft::Pow2<TeamSize>::Log2, get_smem_ws_size_in_bytes(dim))
+    : base_type(size,
+                dim,
+                static_cast<uint32_t>(std::countr_zero(TeamSize)),
+                get_smem_ws_size_in_bytes(dim))
   {
     cagra_q_dataset_descriptor_t::encoded_dataset_ptr(args) = encoded_dataset_ptr;
     cagra_q_dataset_descriptor_t::vq_code_book_ptr(args)    = vq_code_book_ptr;
@@ -140,45 +146,12 @@ struct cagra_q_dataset_descriptor_t : public dataset_descriptor_base_t<DataT, In
     */
     return sizeof(cagra_q_dataset_descriptor_t) + kSMemCodeBookSizeInBytes +
            raft::round_up_safe<uint32_t>(dim, DatasetBlockDim) *
-             utils::size_of<typename smem_val_config::smem_val_pack_uint_t>() /
+             sizeof(typename smem_val_config::smem_val_pack_uint_t) /
              smem_val_config::num_packed_elements;
   }
 
  private:
 };
-
-template <cuvs::distance::DistanceType Metric,
-          uint32_t TeamSize,
-          uint32_t DatasetBlockDim,
-          uint32_t PqBits,
-          uint32_t PqLen,
-          typename CodebookT,
-          typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          cuvs::neighbors::cagra::internal_dtype SmemDType>
-RAFT_KERNEL __launch_bounds__(1, 1)
-  vpq_dataset_descriptor_init_kernel(dataset_descriptor_base_t<DataT, IndexT, DistanceT>* out,
-                                     const std::uint8_t* encoded_dataset_ptr,
-                                     uint32_t encoded_dataset_dim,
-                                     const CodebookT* vq_code_book_ptr,
-                                     const CodebookT* pq_code_book_ptr,
-                                     IndexT size,
-                                     uint32_t dim)
-{
-  using desc_type = cagra_q_dataset_descriptor_t<TeamSize,
-                                                 DatasetBlockDim,
-                                                 PqBits,
-                                                 PqLen,
-                                                 CodebookT,
-                                                 DataT,
-                                                 IndexT,
-                                                 DistanceT,
-                                                 half,
-                                                 SmemDType>;
-  new (out) desc_type(
-    encoded_dataset_ptr, encoded_dataset_dim, vq_code_book_ptr, pq_code_book_ptr, size, dim);
-}
 
 template <cuvs::distance::DistanceType Metric,
           uint32_t TeamSize,
@@ -219,28 +192,11 @@ vpq_descriptor_spec<Metric,
                                                  half,
                                                  SmemDType>;
 
+  static_assert(std::is_trivially_copyable_v<desc_type>);
+
   return host_type{
     desc_type{
       encoded_dataset_ptr, encoded_dataset_dim, vq_code_book_ptr, pq_code_book_ptr, size, dim},
-    [=](dataset_descriptor_base_t<DataT, IndexT, DistanceT>* dev_ptr, cuda::stream_ref stream) {
-      vpq_dataset_descriptor_init_kernel<Metric,
-                                         TeamSize,
-                                         DatasetBlockDim,
-                                         PqBits,
-                                         PqLen,
-                                         CodebookT,
-                                         DataT,
-                                         IndexT,
-                                         DistanceT,
-                                         SmemDType><<<1, 1, 0, stream.get()>>>(dev_ptr,
-                                                                               encoded_dataset_ptr,
-                                                                               encoded_dataset_dim,
-                                                                               vq_code_book_ptr,
-                                                                               pq_code_book_ptr,
-                                                                               size,
-                                                                               dim);
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
-    },
     Metric,
     DatasetBlockDim,
     true,        // is_vpq

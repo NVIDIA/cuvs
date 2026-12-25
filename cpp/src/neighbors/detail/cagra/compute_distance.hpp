@@ -4,10 +4,12 @@
  */
 #pragma once
 
+#ifdef __CUDACC__
 #include "../neighbors_device_intrinsics.cuh"
 #include "device_memory_ops.hpp"
 #include "hashmap.hpp"
 #include "utils.hpp"
+#endif
 
 #include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
@@ -15,12 +17,18 @@
 #include <cuvs/neighbors/common.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/operators.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
 
+#ifdef __CUDACC__
 // TODO: This shouldn't be invoking spatial/knn
 #include "../ann_utils.cuh"
 
 #include <raft/util/device_loads_stores.cuh>
 #include <raft/util/vectorized.cuh>
+#else
+#include <cuda_runtime_api.h>
+#include <vector_types.h>
+#endif
 
 #include <atomic>
 #include <functional>
@@ -30,6 +38,12 @@
 #include <variant>
 
 namespace cuvs::neighbors::cagra::detail {
+
+#ifndef __CUDACC__
+namespace device {
+using LOAD_128BIT_T = uint4;
+}  // namespace device
+#endif
 
 /**
  * @brief Dataset and distance description.
@@ -99,6 +113,7 @@ struct alignas(device::LOAD_128BIT_T) dataset_descriptor_base_t {
      * as a member of the descriptor struct. This helper functions saves a few instructions by
      * forcing the compiler to assume it is indeed in the shared memory address space.
      */
+#ifdef __CUDACC__
     RAFT_DEVICE_INLINE_FUNCTION auto load() const -> args_t
     {
       constexpr int kCount = sizeof(*this) / sizeof(LOAD_T);
@@ -112,6 +127,7 @@ struct alignas(device::LOAD_128BIT_T) dataset_descriptor_base_t {
       }
       return r;
     }
+#endif
   };
 
   /** Shared memory usage and team_size packed into a single uint32_t to save on memory requests. */
@@ -152,9 +168,10 @@ struct alignas(device::LOAD_128BIT_T) dataset_descriptor_base_t {
                                                  uint32_t dim,
                                                  uint32_t team_size_bitshift,
                                                  uint32_t smem_ws_size_in_bytes)
-    : size(size),
+    : args{nullptr, nullptr, 0, dim, 0, 0},
+      extra_ptr3(nullptr),
       smem_and_team_size(smem_ws_size_in_bytes, team_size_bitshift),
-      args{nullptr, nullptr, 0, dim, 0, 0}
+      size(size)
   {
   }
 
@@ -167,6 +184,7 @@ struct alignas(device::LOAD_128BIT_T) dataset_descriptor_base_t {
   {
     return smem_and_team_size.team_size_bitshift();
   }
+#ifdef __CUDACC__
   RAFT_DEVICE_INLINE_FUNCTION constexpr auto team_size_bitshift_from_smem() const noexcept
     -> uint32_t
   {
@@ -174,6 +192,7 @@ struct alignas(device::LOAD_128BIT_T) dataset_descriptor_base_t {
     raft::lds(sts, reinterpret_cast<const uint32_t*>(&smem_and_team_size));
     return reinterpret_cast<smem_and_team_size_t&>(sts).team_size_bitshift();
   }
+#endif
 
   /** How many threads are involved in computing a single distance. */
   RAFT_INLINE_FUNCTION constexpr auto team_size() const noexcept -> uint32_t
@@ -213,15 +232,15 @@ struct dataset_descriptor_host {
 
   struct state {
     using ready_t = std::tuple<dev_descriptor_t*, cuda::stream_ref>;
-    using init_f  = std::tuple<std::function<void(dev_descriptor_t*, cuda::stream_ref)>, size_t>;
 
     std::mutex mutex;
     std::atomic<bool> ready;  // Not sure if std::holds_alternative is thread-safe
-    std::variant<ready_t, init_f> value;
+    dev_descriptor_t host_desc;
+    std::variant<std::monostate, ready_t> value;
     cudaEvent_t ready_event;
 
-    template <typename InitF>
-    state(InitF init, size_t size) : ready{false}, value{std::make_tuple(init, size)}
+    explicit state(const dev_descriptor_t& dd_host)
+      : ready{false}, host_desc{dd_host}, value{std::monostate{}}
     {
       RAFT_CUDA_TRY(cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming));
     }
@@ -238,11 +257,13 @@ struct dataset_descriptor_host {
     void eval(cuda::stream_ref stream)
     {
       std::lock_guard<std::mutex> lock(mutex);
-      if (std::holds_alternative<init_f>(value)) {
-        auto& [fun, size]     = std::get<init_f>(value);
+      if (!std::holds_alternative<ready_t>(value)) {
         dev_descriptor_t* ptr = nullptr;
-        RAFT_CUDA_TRY(cudaMallocAsync(&ptr, size, stream.get()));
-        fun(ptr, stream);
+        RAFT_CUDA_TRY(cudaMallocAsync(&ptr, sizeof(dev_descriptor_t), stream.get()));
+        // host_desc is owned by this state object in pageable host memory, so cudaMemcpyAsync
+        // finishes reading it before returning and no extra stream sync is required.
+        RAFT_CUDA_TRY(cudaMemcpyAsync(
+          ptr, &host_desc, sizeof(dev_descriptor_t), cudaMemcpyHostToDevice, stream.get()));
         RAFT_CUDA_TRY(cudaEventRecord(ready_event, stream.get()));
         value = std::make_tuple(ptr, stream);
         ready.store(true, std::memory_order_release);
@@ -254,7 +275,7 @@ struct dataset_descriptor_host {
       if (!ready.load(std::memory_order_acquire)) { eval(stream); }
       // value is immutable at this point.
       auto* ptr = std::get<0>(std::get<ready_t>(value));
-      // Always order `stream` after the initialization kernel. Comparing the stream handles is not
+      // Always order `stream` after the initialization copy. Comparing the stream handles is not
       // enough: the per-thread default stream (`cudaStreamPerThread`, which is also raft's default
       // stream) has the same handle in every host thread but refers to a different stream in each.
       // When several threads share a raft::resources (and thus this cached descriptor), skipping
@@ -264,9 +285,8 @@ struct dataset_descriptor_host {
     }
   };
 
-  template <typename DescriptorImpl, typename InitF>
+  template <typename DescriptorImpl>
   dataset_descriptor_host(const DescriptorImpl& dd_host,
-                          InitF init,
                           cuvs::distance::DistanceType metric_val,
                           uint32_t dataset_block_dim_val,
                           bool is_vpq_val      = false,
@@ -274,7 +294,7 @@ struct dataset_descriptor_host {
                           uint32_t pq_len_val  = 0,
                           cuvs::neighbors::cagra::internal_dtype smem_dtype_val =
                             cuvs::neighbors::cagra::internal_dtype::F16)
-    : value_{std::make_shared<state>(init, sizeof(DescriptorImpl))},
+    : value_{std::make_shared<state>(static_cast<const dev_descriptor_t&>(dd_host))},
       smem_ws_size_in_bytes{dd_host.smem_ws_size_in_bytes()},
       team_size{dd_host.team_size()},
       metric{metric_val},
@@ -284,6 +304,10 @@ struct dataset_descriptor_host {
       pq_len{pq_len_val},
       smem_dtype{smem_dtype_val}
   {
+    static_assert(std::is_trivially_copyable_v<dev_descriptor_t>);
+    static_assert(std::is_trivially_copyable_v<DescriptorImpl>);
+    static_assert(sizeof(DescriptorImpl) == sizeof(dev_descriptor_t));
+    static_assert(alignof(DescriptorImpl) == alignof(dev_descriptor_t));
   }
 
   dataset_descriptor_host() = default;
