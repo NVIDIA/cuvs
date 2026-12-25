@@ -181,7 +181,7 @@ __global__ void e_step_log_prob_large_d_thread64_kernel(const T* __restrict__ X,
       __syncthreads();
 
       if (row < n) {
-#pragma unroll
+#pragma unroll 1
         for (int feat = 0; feat < TILE_D; ++feat) {
           if (feat >= feats_in_tile) break;
           T diff = X[(size_t)row * d + dd_base + feat] - sh_mean[feat];
