@@ -7,6 +7,7 @@
 
 // Device-only helpers - split out to avoid pulling host launcher code into JIT translation units
 #include "search_single_cta_device_helpers.cuh"
+#include "search_single_cta_post_filter.cuh"
 
 // neighbors_device_intrinsics / memory_ops come via search_single_cta_device_helpers.cuh
 #include "../hashmap.hpp"
@@ -322,76 +323,23 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     iter++;
   }
 
-  // Post process for filtering - use extern sample_filter function
-  constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
-  const IndexT invalid_index        = utils::get_max_value<IndexT>();
-
-  for (unsigned i = threadIdx.x; i < internal_topk + search_width * graph_degree; i += blockDim.x) {
-    const auto node_id = result_indices_buffer[i] & ~index_msb_1_mask;
-    if (node_id != (invalid_index & ~index_msb_1_mask) &&
-        !sample_filter<SourceIndexT>(query_id + query_id_offset,
-                                     to_source_index(node_id),
-                                     filter_payload.sample_filter_data())) {
-      result_distances_buffer[i] = utils::get_max_value<DistanceT>();
-      result_indices_buffer[i]   = invalid_index;
-    }
-  }
-
-  __syncthreads();
-  // Move invalid index items to the end of the buffer without sorting the entire buffer
-  using scan_op_t    = cub::WarpScan<unsigned>;
-  auto& temp_storage = *reinterpret_cast<typename scan_op_t::TempStorage*>(smem_work_ptr);
-
-  constexpr std::uint32_t warp_size = 32;
-  if (threadIdx.x < warp_size) {
-    std::uint32_t num_found_valid = 0;
-    for (std::uint32_t buffer_offset = 0; buffer_offset < internal_topk;
-         buffer_offset += warp_size) {
-      const auto src_position = buffer_offset + threadIdx.x;
-      const std::uint32_t is_valid_index =
-        (result_indices_buffer[src_position] & (~index_msb_1_mask)) == invalid_index ? 0 : 1;
-      std::uint32_t new_position;
-      scan_op_t(temp_storage).InclusiveSum(is_valid_index, new_position);
-      if (is_valid_index) {
-        const auto dst_position               = num_found_valid + (new_position - 1);
-        result_indices_buffer[dst_position]   = result_indices_buffer[src_position];
-        result_distances_buffer[dst_position] = result_distances_buffer[src_position];
-      }
-
-      num_found_valid += new_position;
-      for (std::uint32_t offset = (warp_size >> 1); offset > 0; offset >>= 1) {
-        const auto v = raft::shfl_xor(num_found_valid, offset);
-        if ((threadIdx.x & offset) == 0) { num_found_valid = v; }
-      }
-
-      if (num_found_valid >= top_k) { break; }
-    }
-
-    if (num_found_valid < top_k) {
-      for (std::uint32_t i = num_found_valid + threadIdx.x; i < internal_topk; i += warp_size) {
-        result_indices_buffer[i]   = invalid_index;
-        result_distances_buffer[i] = utils::get_max_value<DistanceT>();
-      }
-    }
-  }
-
-  // If the sufficient number of valid indexes are not in the internal topk, pick up from the
-  // candidate list.
-  if (top_k > internal_topk || result_indices_buffer[top_k - 1] == invalid_index) {
-    __syncthreads();
-    topk_by_bitonic_sort_and_merge<BITONIC_SORT_AND_MERGE_MULTI_WARPS>(
-      result_distances_buffer,
-      result_indices_buffer,
-      max_itopk,
-      internal_topk,
-      result_distances_buffer + internal_topk,
-      result_indices_buffer + internal_topk,
-      max_candidates,
-      search_width * graph_degree,
-      topk_ws,
-      (iter == 0));
-  }
-  __syncthreads();
+  post_filter<TOPK_BY_BITONIC_SORT, BITONIC_SORT_AND_MERGE_MULTI_WARPS>(
+    result_indices_buffer,
+    result_distances_buffer,
+    top_k,
+    internal_topk,
+    max_itopk,
+    search_width * graph_degree,
+    max_candidates,
+    result_buffer_size,
+    local_visited_hashmap_ptr,
+    hash_bitlen,
+    topk_ws,
+    smem_work_ptr,
+    [&](IndexT node_id) {
+      return sample_filter<SourceIndexT>(
+        query_id + query_id_offset, to_source_index(node_id), filter_payload.sample_filter_data());
+    });
 
   // NB: The indices pointer is tagged with its element size.
   const uint32_t index_element_tag = result_indices_ptr & 0x3;
@@ -400,16 +348,16 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     index_element_tag == 3
       ? [](uintptr_t ptr,
            uint32_t i,
-           SourceIndexT x) { reinterpret_cast<uint64_t*>(ptr)[i] = static_cast<uint64_t>(x); }
+           uint64_t x) { reinterpret_cast<uint64_t*>(ptr)[i] = static_cast<uint64_t>(x); }
     : index_element_tag == 2
       ? [](uintptr_t ptr,
            uint32_t i,
-           SourceIndexT x) { reinterpret_cast<uint32_t*>(ptr)[i] = static_cast<uint32_t>(x); }
+           uint64_t x) { reinterpret_cast<uint32_t*>(ptr)[i] = static_cast<uint32_t>(x); }
     : index_element_tag == 1
       ? [](uintptr_t ptr,
            uint32_t i,
-           SourceIndexT x) { reinterpret_cast<uint16_t*>(ptr)[i] = static_cast<uint16_t>(x); }
-      : [](uintptr_t ptr, uint32_t i, SourceIndexT x) {
+           uint64_t x) { reinterpret_cast<uint16_t*>(ptr)[i] = static_cast<uint16_t>(x); }
+      : [](uintptr_t ptr, uint32_t i, uint64_t x) {
           reinterpret_cast<uint8_t*>(ptr)[i] = static_cast<uint8_t>(x);
         };
   for (std::uint32_t i = threadIdx.x; i < top_k; i += blockDim.x) {
@@ -418,10 +366,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     if constexpr (TOPK_BY_BITONIC_SORT) { ii = device::swizzling(i); }
     if (result_distances_ptr != nullptr) { result_distances_ptr[j] = result_distances_buffer[ii]; }
 
-    auto internal_index =
-      result_indices_buffer[ii] & ~index_msb_1_mask;  // clear most significant bit
-    auto source_index = to_source_index(internal_index);
-    write_indices(result_indices_ptr, j, source_index);
+    write_indices(result_indices_ptr, j, output_id(result_indices_buffer[ii], source_indices_ptr));
   }
   if (threadIdx.x == 0 && num_executed_iterations != nullptr) {
     num_executed_iterations[query_id] = iter + 1;
