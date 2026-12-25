@@ -164,6 +164,8 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
     }
     /* Sort */
     bitonic::warp_sort<float, IdxT, N>(key, val);
+    // Finish linear loads before overwriting other lanes' slots in swizzled order.
+    __syncwarp();
     /* Reg -> Temp_itopk */
     for (unsigned i = 0; i < N; i++) {
       unsigned j = (N * lane_id) + i;
@@ -172,6 +174,8 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
         candidate_indices[device::swizzling(j)]   = val[i];
       }
     }
+    // The following merge reads candidates written by other lanes.
+    __syncwarp();
   } else {
     assert(blockDim.x >= 64);
     // Use two warps (64 threads)
