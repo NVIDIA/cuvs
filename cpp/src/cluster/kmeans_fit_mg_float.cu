@@ -57,4 +57,13 @@ void fit(raft::resources const& handle,
     handle, params, X_parts, sample_weight_parts, centroids, inertia, n_iter);
 }
 
+template void mg::detail::batched_fit_omp<float, int64_t>(
+  const raft::resources& clique,
+  const cuvs::cluster::kmeans::params& params,
+  raft::host_matrix_view<const float, int64_t> X,
+  std::optional<raft::host_vector_view<const float, int64_t>> sample_weight,
+  raft::device_matrix_view<float, int64_t> centroids,
+  raft::host_scalar_view<float> inertia,
+  raft::host_scalar_view<int64_t> n_iter);
+
 }  // namespace cuvs::cluster::kmeans
