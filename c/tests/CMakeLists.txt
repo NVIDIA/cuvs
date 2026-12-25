@@ -47,6 +47,7 @@ function(ConfigureTest)
     PRIVATE cuvs::c_api
             GTest::gtest
             GTest::gtest_main
+            ${CMAKE_DL_LIBS}
             $<IF:$<BOOL:${CUVSC_STATIC_CUVS_LIBRARY}>,$<COMPILE_ONLY:cuvs::cuvs_static>,cuvs::cuvs>
             $<TARGET_NAME_IF_EXISTS:conda_env>
   )
@@ -76,6 +77,7 @@ endfunction()
 
 ConfigureTest(NAME INTEROP_TEST PATH core/interop.cu)
 ConfigureTest(NAME DATASET_C_TEST PATH core/dataset_c.cpp)
+target_link_libraries(DATASET_C_TEST PRIVATE CUDA::cudart_static)
 ConfigureTest(
   NAME DISTANCE_C_TEST PATH distance/run_pairwise_distance_c.c distance/pairwise_distance_c.cu
 )
