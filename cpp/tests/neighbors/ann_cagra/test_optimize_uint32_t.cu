@@ -16,6 +16,8 @@
 #include <raft/core/resources.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <new>
 
 // This test targets public API exposure and basic invariants only (shapes, in-range indices).
@@ -173,10 +175,10 @@ TEST(CagraReverseGraph, HostFallbackMatchesDevice)
       auto mr = upstream;
       mr.deallocate(stream, ptr, bytes, alignment);
     }};
-  raft::resource::set_large_workspace_resource(res, raft::mr::device_resource{limited});
+  raft::resource::set_large_workspace_resource(res, cuda::mr::any_device_resource{limited});
   // The workspace allowance exceeds the allocator's per-allocation limit.
   raft::resource::set_workspace_resource(
-    res, raft::mr::device_resource{limited}, column_bytes * degree);
+    res, cuda::mr::any_device_resource{limited}, column_bytes * degree);
   EXPECT_NO_THROW(check_host());
   EXPECT_EQ(rejected_allocations, 1);
 }
