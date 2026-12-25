@@ -75,14 +75,14 @@ function(ConfigureTest)
 endfunction()
 
 ConfigureTest(NAME INTEROP_TEST PATH core/interop.cu)
-ConfigureTest(NAME DATASET_C_TEST PATH core/dataset_c.cu)
+ConfigureTest(NAME DATASET_C_TEST PATH core/dataset_c.cpp)
 ConfigureTest(
   NAME DISTANCE_C_TEST PATH distance/run_pairwise_distance_c.c distance/pairwise_distance_c.cu
 )
 ConfigureTest(NAME KMEANS_C_TEST PATH cluster/kmeans_c.cu)
 ConfigureTest(NAME SELECT_K_C_TEST PATH selection/select_k_c.cu)
 if(BUILD_MG_ALGOS)
-  ConfigureTest(NAME KMEANS_MG_C_TEST PATH cluster/kmeans_mg_c.cu)
+  ConfigureTest(NAME KMEANS_MG_C_TEST PATH cluster/kmeans_mg_c.cpp)
 endif()
 ConfigureTest(NAME BRUTEFORCE_C_TEST PATH neighbors/run_brute_force_c.c neighbors/brute_force_c.cu)
 ConfigureTest(NAME IVF_FLAT_C_TEST PATH neighbors/run_ivf_flat_c.c neighbors/ann_ivf_flat_c.cu)

@@ -117,7 +117,7 @@ endfunction()
 ConfigureTest(
   NAME NEIGHBORS_TEST
   PATH neighbors/brute_force.cu
-       neighbors/brute_force_update.cu
+       neighbors/brute_force_update.cpp
        neighbors/sparse_stream.cu
        neighbors/brute_force_prefiltered.cu
        neighbors/sparse_brute_force.cu
@@ -155,7 +155,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME CUTILE_SMOKE_TEST
-  PATH detail/jit_lto/cutile_smoke.cu
+  PATH detail/jit_lto/cutile_smoke.cpp
   GPUS 1
   PERCENT 100
 )
@@ -215,7 +215,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_TEST
-  PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cu neighbors/ann_ivf_rabitq/test_exact_match.cu
+  PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cu neighbors/ann_ivf_rabitq/test_exact_match.cpp
   GPUS 1
   PERCENT 100
 )
@@ -442,7 +442,7 @@ endif()
 if(BUILD_MG_ALGOS)
   ConfigureTest(
     NAME NEIGHBORS_MG_TEST
-    PATH neighbors/mg/test_float.cu neighbors/mg/test_cagra_padded_host.cu
+    PATH neighbors/mg/test_float.cu neighbors/mg/test_cagra_padded_host.cpp
     GPUS 1
     PERCENT 100
     ADDITIONAL_DEP NCCL::NCCL RUN_SERIAL
@@ -500,7 +500,7 @@ ConfigureTest(
        distance/gram.cu
        distance/kde.cu
        distance/masked_nn.cu
-       distance/rowwise_distance.cu
+       distance/rowwise_distance.cpp
        distance/sparse_distance.cu
        sparse/gram.cu
        sparse/neighbors/cross_component_nn.cu
