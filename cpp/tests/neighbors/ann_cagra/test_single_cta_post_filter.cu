@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_single_cta_post_filter.cuh"
 #include <cstdint>
 #include <gtest/gtest.h>
-#include <neighbors/detail/cagra/jit_lto_kernels/search_single_cta_post_filter.cuh>
 
 namespace cuvs::neighbors::cagra::detail::single_cta_search {
 namespace {
@@ -100,25 +100,7 @@ TEST(CagraPostFilter, CompactWithoutFallback) { check<true>(150, 31); }
 TEST(CagraPostFilter, RadixFallback) { check<false>(320); }
 TEST(CagraPostFilter, AllRejected) { check<true>(150, k, true); }
 
-__global__ void map_output(uint64_t* output)
-{
-  uint32_t map[] = {42, 97};
-  output[0]      = output_id(empty, map);
-  output[1]      = output_id(0x80000001u, map);
-  output[2]      = output_id(empty, static_cast<const uint32_t*>(nullptr));
-}
-
-TEST(CagraPostFilter, MissingMappedResults)
-{
-  uint64_t* out{};
-  RAFT_CUDA_TRY(cudaMallocManaged(&out, 3 * sizeof(uint64_t)));
-  map_output<<<1, 1>>>(out);
-  RAFT_CUDA_TRY(cudaDeviceSynchronize());
-  EXPECT_EQ(out[0], ~uint64_t{0});
-  EXPECT_EQ(out[1], 97);
-  EXPECT_EQ(out[2], 0x7fffffffu);
-  RAFT_CUDA_TRY(cudaFree(out));
-}
+TEST(CagraPostFilter, RadixAllRejected) { check<false>(320, k, true); }
 
 }  // namespace
 }  // namespace cuvs::neighbors::cagra::detail::single_cta_search

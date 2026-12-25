@@ -12,17 +12,6 @@
 
 namespace cuvs::neighbors::cagra::detail::single_cta_search {
 
-// Preserve the resident graph's historical masked sentinel. Never look up a
-// missing result in the source map, even when the output is wider than the IDs.
-template <typename IndexT, typename SourceIndexT>
-RAFT_DEVICE_INLINE_FUNCTION uint64_t output_id(IndexT id, const SourceIndexT* source_indices)
-{
-  constexpr auto mask = utils::gen_index_msb_1_mask<IndexT>::value;
-  if (source_indices == nullptr) { return id & ~mask; }
-  if (id == utils::get_max_value<IndexT>()) { return ~uint64_t{0}; }
-  return source_indices[id & ~mask];
-}
-
 // The prefix is sorted (swizzled for bitonic selection). The candidate tail may
 // still contain IDs retained in the prefix. All threads in the CTA participate.
 template <bool TOPK_BY_BITONIC_SORT,

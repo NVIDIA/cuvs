@@ -341,6 +341,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
         query_id + query_id_offset, to_source_index(node_id), filter_payload.sample_filter_data());
     });
 
+  constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
   // NB: The indices pointer is tagged with its element size.
   const uint32_t index_element_tag = result_indices_ptr & 0x3;
   result_indices_ptr ^= index_element_tag;
@@ -348,16 +349,16 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     index_element_tag == 3
       ? [](uintptr_t ptr,
            uint32_t i,
-           uint64_t x) { reinterpret_cast<uint64_t*>(ptr)[i] = static_cast<uint64_t>(x); }
+           SourceIndexT x) { reinterpret_cast<uint64_t*>(ptr)[i] = static_cast<uint64_t>(x); }
     : index_element_tag == 2
       ? [](uintptr_t ptr,
            uint32_t i,
-           uint64_t x) { reinterpret_cast<uint32_t*>(ptr)[i] = static_cast<uint32_t>(x); }
+           SourceIndexT x) { reinterpret_cast<uint32_t*>(ptr)[i] = static_cast<uint32_t>(x); }
     : index_element_tag == 1
       ? [](uintptr_t ptr,
            uint32_t i,
-           uint64_t x) { reinterpret_cast<uint16_t*>(ptr)[i] = static_cast<uint16_t>(x); }
-      : [](uintptr_t ptr, uint32_t i, uint64_t x) {
+           SourceIndexT x) { reinterpret_cast<uint16_t*>(ptr)[i] = static_cast<uint16_t>(x); }
+      : [](uintptr_t ptr, uint32_t i, SourceIndexT x) {
           reinterpret_cast<uint8_t*>(ptr)[i] = static_cast<uint8_t>(x);
         };
   for (std::uint32_t i = threadIdx.x; i < top_k; i += blockDim.x) {
@@ -366,7 +367,20 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     if constexpr (TOPK_BY_BITONIC_SORT) { ii = device::swizzling(i); }
     if (result_distances_ptr != nullptr) { result_distances_ptr[j] = result_distances_buffer[ii]; }
 
-    write_indices(result_indices_ptr, j, output_id(result_indices_buffer[ii], source_indices_ptr));
+    // Never look up a missing ID in the source map. A 32-bit SourceIndexT
+    // cannot represent the all-ones sentinel of a 64-bit output.
+    if (source_indices_ptr != nullptr && result_indices_buffer[ii] == ~IndexT{0}) {
+      if (index_element_tag == 3) {
+        reinterpret_cast<uint64_t*>(result_indices_ptr)[j] = ~uint64_t{0};
+      } else {
+        write_indices(result_indices_ptr, j, ~SourceIndexT{0});
+      }
+      continue;
+    }
+    auto internal_index =
+      result_indices_buffer[ii] & ~index_msb_1_mask;  // clear most significant bit
+    auto source_index = to_source_index(internal_index);
+    write_indices(result_indices_ptr, j, source_index);
   }
   if (threadIdx.x == 0 && num_executed_iterations != nullptr) {
     num_executed_iterations[query_id] = iter + 1;
