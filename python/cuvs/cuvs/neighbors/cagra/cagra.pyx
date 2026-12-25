@@ -230,6 +230,8 @@ cdef class IndexParams:
         Parameters for ACE algorithm. If provided, it will be used for
         building the graph with ACE partitioning.
     refinement_rate: float, default = 1.0
+    guarantee_connectivity: bool, default = False
+        Whether to use MST optimization to guarantee graph connectivity.
     graph_storage : {"device", "tiered"}, default "device"
         Experimental "tiered" storage places packed local edges on the GPU and
         the remaining edges on the host. Requires a library built with FlowANN.
@@ -258,6 +260,7 @@ cdef class IndexParams:
                  ivf_pq_search_params: ivf_pq.SearchParams = None,
                  ace_params: AceParams = None,
                  refinement_rate: float = 1.0,
+                 guarantee_connectivity: bool = False,
                  graph_storage="device",
                  tiered=None):
         # Declare cdef variables at the top of the function
@@ -310,6 +313,7 @@ cdef class IndexParams:
             raise ValueError(f"Unknown build_algo '{build_algo}'")
 
         self.params.nn_descent_niter = nn_descent_niter
+        self.params.guarantee_connectivity = guarantee_connectivity
 
         # Handle graph build params based on build algorithm
         if build_algo == "ace":
@@ -387,6 +391,10 @@ cdef class IndexParams:
         return self.params.nn_descent_niter
 
     @property
+    def guarantee_connectivity(self):
+        return self.params.guarantee_connectivity
+
+    @property
     def refinement_rate(self):
         # refinement_rate only applies to IVF-PQ builds
         if self.params.build_algo == cuvsCagraGraphBuildAlgo.IVF_PQ:
@@ -453,7 +461,7 @@ cdef class Index:
         output = DeviceTensorView()
         cdef cydlpack.DLManagedTensor * tensor = \
             <cydlpack.DLManagedTensor*><size_t>output.get_handle()
-        check_cuvs(cuvsCagraIndexGetDataset(self.index, tensor))
+        check_cuvs(cuvsCagraIndexGetDatasetAsDLTensor(self.index, tensor))
 
         # since we're referencing memory internal to this cagra index in the
         # output view, keep the cagra index alive as long as the output view
