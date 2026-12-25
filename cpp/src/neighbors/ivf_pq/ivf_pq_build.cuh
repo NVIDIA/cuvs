@@ -140,6 +140,54 @@ void select_residuals(raft::resources const& handle,
  *
  * For cosine metric, normalizes the data after type conversion before computing residuals.
  */
+void finalize_flat_residuals(
+  raft::resources const& handle,
+  float* residuals,
+  float* tmp,
+  size_t n_rows,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> rotation_matrix,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> centers,
+  std::variant<uint32_t, const uint32_t*> labels,
+  cuvs::distance::DistanceType metric);
+
+auto sample_train_indices(raft::resources const& res,
+                          raft::random::RngState random_state,
+                          int64_t n_rows_input,
+                          int64_t n_samples) -> raft::device_vector<int64_t, int64_t>;
+
+template <typename T>
+void sample_dataset_rows(raft::resources const& res,
+                         raft::random::RngState random_state,
+                         const T* input,
+                         int64_t ld,
+                         int64_t n_rows_input,
+                         raft::device_matrix_view<T, int64_t> output)
+{
+  int64_t n_dim      = output.extent(1);
+  int64_t n_samples  = output.extent(0);
+  auto train_indices = sample_train_indices(res, random_state, n_rows_input, n_samples);
+
+  cudaPointerAttributes attr;
+  RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, input));
+  if (attr.hostPointer != nullptr) {
+    T* ptr = reinterpret_cast<T*>(attr.hostPointer);
+    auto dataset =
+      raft::make_host_strided_matrix_view<const T, int64_t>(ptr, n_rows_input, n_dim, ld);
+    raft::matrix::detail::gather(
+      res, dataset, raft::make_const_mdspan(train_indices.view()), output);
+  } else if (attr.devicePointer != nullptr) {
+    T* ptr = reinterpret_cast<T*>(attr.devicePointer);
+    auto dataset =
+      raft::make_device_strided_matrix_view<const T, int64_t>(ptr, n_rows_input, n_dim, ld);
+    raft::matrix::gather(res, dataset, raft::make_const_mdspan(train_indices.view()), output);
+  } else {
+    auto dataset =
+      raft::make_host_strided_matrix_view<const T, int64_t>(input, n_rows_input, n_dim, ld);
+    raft::matrix::detail::gather(
+      res, dataset, raft::make_const_mdspan(train_indices.view()), output);
+  }
+}
+
 template <typename T, typename IdxT>
 void flat_compute_residuals(
   raft::resources const& handle,
@@ -153,10 +201,9 @@ void flat_compute_residuals(
   cuda::mr::device_resource_ref device_memory,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded)
 {
-  auto stream  = raft::resource::get_cuda_stream(handle);
-  auto dim     = rotation_matrix.extent(1);
-  auto rot_dim = rotation_matrix.extent(0);
-  rmm::device_uvector<float> tmp(n_rows * dim, stream, device_memory);
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto dim    = rotation_matrix.extent(1);
+  rmm::device_uvector<float> tmp(size_t(n_rows) * size_t(dim), stream, device_memory);
   auto tmp_view = raft::make_device_vector_view<float, size_t>(tmp.data(), tmp.size());
 
   if (metric == cuvs::distance::DistanceType::CosineExpanded) {
@@ -165,9 +212,6 @@ void flat_compute_residuals(
       tmp_view,
       raft::cast_op<float>{},
       raft::make_const_mdspan(raft::make_device_vector_view<const T, IdxT>(dataset, n_rows * dim)));
-    auto tmp_matrix_view = raft::make_device_matrix_view<float, size_t>(tmp.data(), n_rows, dim);
-    raft::linalg::row_normalize<raft::linalg::L2Norm>(
-      handle, raft::make_const_mdspan(tmp_matrix_view), tmp_matrix_view);
   } else {
     raft::linalg::map_offset(
       handle,
@@ -176,36 +220,8 @@ void flat_compute_residuals(
       raft::make_const_mdspan(raft::make_device_vector_view<const T, IdxT>(dataset, n_rows * dim)));
   }
 
-  raft::linalg::map_offset(
-    handle,
-    tmp_view,
-    [centers, labels, dim] __device__(size_t i, float val) {
-      auto row_ix = i / dim;
-      auto el_ix  = i % dim;
-      auto label  = std::holds_alternative<uint32_t>(labels)
-                      ? std::get<uint32_t>(labels)
-                      : std::get<const uint32_t*>(labels)[row_ix];
-      return val - centers(label, el_ix);
-    },
-    raft::make_const_mdspan(tmp_view));
-
-  float alpha = 1.0f;
-  float beta  = 0.0f;
-  raft::linalg::gemm(handle,
-                     true,
-                     false,
-                     rot_dim,
-                     n_rows,
-                     dim,
-                     &alpha,
-                     rotation_matrix.data_handle(),
-                     dim,
-                     tmp.data(),
-                     dim,
-                     &beta,
-                     residuals,
-                     rot_dim,
-                     stream.get());
+  finalize_flat_residuals(
+    handle, residuals, tmp.data(), size_t(n_rows), rotation_matrix, centers, labels, metric);
 }
 
 /**
@@ -253,29 +269,12 @@ auto calculate_offsets_and_indices(IdxT n_rows,
   return max_cluster_size;
 }
 
-inline void pad_centers_with_norms(raft::resources const& res,
-                                   const float* centers,
-                                   uint32_t n_lists,
-                                   uint32_t dim,
-                                   uint32_t dim_ext,
-                                   float* padded_centers)
-{
-  auto stream = raft::resource::get_cuda_stream(res);
-
-  // Make sure to have trailing zeroes between dim and dim_ext;
-  // We rely on this to enable padded tensor gemm kernels during coarse search.
-  cuvs::spatial::knn::detail::utils::memzero(padded_centers, n_lists * dim_ext, stream);
-  // combine cluster_centers and their norms
-  raft::copy_matrix(padded_centers, dim_ext, centers, dim, dim, n_lists, stream);
-
-  rmm::device_uvector<float> center_norms(n_lists, stream);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(centers, n_lists, dim),
-    raft::make_device_vector_view<float, uint32_t>(center_norms.data(), n_lists));
-  raft::copy_matrix(
-    padded_centers + dim, dim_ext, center_norms.data(), size_t(1), size_t(1), n_lists, stream);
-}
+void pad_centers_with_norms(raft::resources const& res,
+                            const float* centers,
+                            uint32_t n_lists,
+                            uint32_t dim,
+                            uint32_t dim_ext,
+                            float* padded_centers);
 
 template <typename IdxT>
 void set_centers(raft::resources const& handle,
@@ -424,13 +423,13 @@ void train_per_cluster(raft::resources const& handle,
   rmm::device_uvector<IdxT> indices_buf(n_rows, stream, device_memory);
   rmm::device_uvector<IdxT> offsets_buf(impl->n_lists() + 1, stream, device_memory);
 
-  raft::stats::histogram<uint32_t, size_t>(raft::stats::HistTypeAuto,
-                                           reinterpret_cast<int32_t*>(cluster_sizes.data()),
-                                           impl->n_lists(),
-                                           labels,
-                                           n_rows,
-                                           1,
-                                           stream.get());
+  raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+                                         reinterpret_cast<int32_t*>(cluster_sizes.data()),
+                                         IdxT(impl->n_lists()),
+                                         labels,
+                                         IdxT(n_rows),
+                                         1,
+                                         stream.get());
 
   auto cluster_offsets      = offsets_buf.data();
   auto indices              = indices_buf.data();
@@ -984,6 +983,82 @@ auto clone(const raft::resources& res, const index<IdxT>& source) -> index<IdxT>
   return target;
 }
 
+extern template auto clone<int64_t>(const raft::resources& res, const index<int64_t>& source)
+  -> index<int64_t>;
+
+template <typename IdxT>
+void resize_lists_for_extend(raft::resources const& handle,
+                             index<IdxT>* index,
+                             const uint32_t* new_data_labels,
+                             IdxT n_rows,
+                             cuda::mr::device_resource_ref device_memory)
+{
+  auto stream           = raft::resource::get_cuda_stream(handle);
+  const auto n_clusters = index->n_lists();
+  auto list_sizes       = index->list_sizes().data_handle();
+  // store the current cluster sizes, because we'll need them later
+  rmm::device_uvector<uint32_t> orig_list_sizes(n_clusters, stream, device_memory);
+  raft::copy(handle,
+             raft::make_device_vector_view(orig_list_sizes.data(), n_clusters),
+             raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters));
+
+  // Get the combined cluster sizes
+  raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+                                         reinterpret_cast<int32_t*>(list_sizes),
+                                         IdxT(n_clusters),
+                                         new_data_labels,
+                                         n_rows,
+                                         1,
+                                         stream.get());
+  raft::linalg::add(
+    handle,
+    raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters),
+    raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters),
+    raft::make_device_vector_view<uint32_t>(list_sizes, n_clusters));
+
+  // Allocate the lists to fit the new data
+  {
+    std::vector<uint32_t> new_cluster_sizes(n_clusters);
+    std::vector<uint32_t> old_cluster_sizes(n_clusters);
+    raft::copy(handle,
+               raft::make_host_vector_view(new_cluster_sizes.data(), n_clusters),
+               raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters));
+    raft::copy(handle,
+               raft::make_host_vector_view(old_cluster_sizes.data(), n_clusters),
+               raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters));
+    raft::resource::sync_stream(handle);
+    if (index->codes_layout() == list_layout::FLAT) {
+      auto spec = list_spec_flat<uint32_t, IdxT>{
+        index->pq_bits(), index->pq_dim(), index->conservative_memory_allocation()};
+      for (uint32_t label = 0; label < n_clusters; label++) {
+        cuvs::neighbors::ivf_pq::helpers::resize_list(
+          handle, index->lists()[label], spec, new_cluster_sizes[label], old_cluster_sizes[label]);
+      }
+    } else {
+      auto spec = list_spec_interleaved<uint32_t, IdxT>{
+        index->pq_bits(), index->pq_dim(), index->conservative_memory_allocation()};
+      for (uint32_t label = 0; label < n_clusters; label++) {
+        cuvs::neighbors::ivf_pq::helpers::resize_list(
+          handle, index->lists()[label], spec, new_cluster_sizes[label], old_cluster_sizes[label]);
+      }
+    }
+  }
+
+  // Update the pointers and the sizes
+  ivf::detail::recompute_internal_state(handle, *index);
+
+  // Recover old cluster sizes: they are used as counters in the fill-codes kernel
+  raft::copy(handle,
+             raft::make_device_vector_view(list_sizes, n_clusters),
+             raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters));
+}
+
+extern template void resize_lists_for_extend<int64_t>(raft::resources const& handle,
+                                                      index<int64_t>* index,
+                                                      const uint32_t* new_data_labels,
+                                                      int64_t n_rows,
+                                                      cuda::mr::device_resource_ref device_memory);
+
 /**
  * Extend the index in-place.
  * See cuvs::spatial::knn::ivf_pq::extend docs.
@@ -1141,62 +1216,7 @@ void extend(raft::resources const& handle,
     }
   }
 
-  auto list_sizes = index->list_sizes().data_handle();
-  // store the current cluster sizes, because we'll need them later
-  rmm::device_uvector<uint32_t> orig_list_sizes(n_clusters, stream, device_memory);
-  raft::copy(handle,
-             raft::make_device_vector_view(orig_list_sizes.data(), n_clusters),
-             raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters));
-
-  // Get the combined cluster sizes
-  raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
-                                         reinterpret_cast<int32_t*>(list_sizes),
-                                         IdxT(n_clusters),
-                                         new_data_labels.data(),
-                                         n_rows,
-                                         1,
-                                         stream.get());
-  raft::linalg::add(
-    handle,
-    raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters),
-    raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters),
-    raft::make_device_vector_view<uint32_t>(list_sizes, n_clusters));
-
-  // Allocate the lists to fit the new data
-  {
-    std::vector<uint32_t> new_cluster_sizes(n_clusters);
-    std::vector<uint32_t> old_cluster_sizes(n_clusters);
-    raft::copy(handle,
-               raft::make_host_vector_view(new_cluster_sizes.data(), n_clusters),
-               raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters));
-    raft::copy(handle,
-               raft::make_host_vector_view(old_cluster_sizes.data(), n_clusters),
-               raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters));
-    raft::resource::sync_stream(handle);
-    if (index->codes_layout() == list_layout::FLAT) {
-      auto spec = list_spec_flat<uint32_t, IdxT>{
-        index->pq_bits(), index->pq_dim(), index->conservative_memory_allocation()};
-      for (uint32_t label = 0; label < n_clusters; label++) {
-        cuvs::neighbors::ivf_pq::helpers::resize_list(
-          handle, index->lists()[label], spec, new_cluster_sizes[label], old_cluster_sizes[label]);
-      }
-    } else {
-      auto spec = list_spec_interleaved<uint32_t, IdxT>{
-        index->pq_bits(), index->pq_dim(), index->conservative_memory_allocation()};
-      for (uint32_t label = 0; label < n_clusters; label++) {
-        cuvs::neighbors::ivf_pq::helpers::resize_list(
-          handle, index->lists()[label], spec, new_cluster_sizes[label], old_cluster_sizes[label]);
-      }
-    }
-  }
-
-  // Update the pointers and the sizes
-  ivf::detail::recompute_internal_state(handle, *index);
-
-  // Recover old cluster sizes: they are used as counters in the fill-codes kernel
-  raft::copy(handle,
-             raft::make_device_vector_view(list_sizes, n_clusters),
-             raft::make_device_vector_view<const uint32_t>(orig_list_sizes.data(), n_clusters));
+  resize_lists_for_extend<IdxT>(handle, index, new_data_labels.data(), n_rows, device_memory);
 
   // By this point, the index state is updated and valid except it doesn't contain the new data
   // Fill the extended index with the new data (possibly, in batches)
@@ -1237,6 +1257,85 @@ auto extend(raft::resources const& handle,
   detail::extend(handle, &ext_index, new_vectors, new_indices, n_rows);
   return ext_index;
 }
+
+template <typename IdxT>
+void train_index_from_float_trainset(raft::resources const& handle,
+                                     const index_params& params,
+                                     owning_impl<IdxT>* impl,
+                                     raft::device_matrix_view<float, int64_t> trainset,
+                                     cuda::mr::device_resource_ref device_memory,
+                                     cuda::mr::device_resource_ref big_memory_resource)
+{
+  auto stream         = raft::resource::get_cuda_stream(handle);
+  size_t n_rows_train = trainset.extent(0);
+
+  // NB: here cluster_centers is used as if it is [n_clusters, data_dim] not [n_clusters,
+  // dim_ext]!
+  rmm::device_uvector<float> cluster_centers_buf(
+    impl->n_lists() * impl->dim(), stream, device_memory);
+  auto cluster_centers = cluster_centers_buf.data();
+
+  // Train balanced hierarchical kmeans clustering
+  auto trainset_const_view = raft::make_const_mdspan(trainset);
+  auto centers_view        = raft::make_device_matrix_view<float, internal_extents_t>(
+    cluster_centers, impl->n_lists(), impl->dim());
+  cuvs::cluster::kmeans::balanced_params kmeans_params;
+  kmeans_params.n_iters = params.kmeans_n_iters;
+  kmeans_params.metric  = coarse_clustering_metric(impl->metric());
+  // Use the default SizeSorted donor selection to prioritize balanced coarse partitions.
+  if (impl->metric() == distance::DistanceType::CosineExpanded) {
+    raft::linalg::row_normalize<raft::linalg::L2Norm>(handle, trainset_const_view, trainset);
+  }
+  cuvs::cluster::kmeans::fit(handle, kmeans_params, trainset_const_view, centers_view);
+
+  // Trainset labels are needed for training PQ codebooks
+  rmm::device_uvector<uint32_t> labels(n_rows_train, stream, big_memory_resource);
+  auto centers_const_view = raft::make_device_matrix_view<const float, internal_extents_t>(
+    cluster_centers, impl->n_lists(), impl->dim());
+  if (impl->metric() == distance::DistanceType::CosineExpanded) {
+    raft::linalg::row_normalize<raft::linalg::L2Norm>(handle, centers_const_view, centers_view);
+  }
+  auto labels_view =
+    raft::make_device_vector_view<uint32_t, internal_extents_t>(labels.data(), n_rows_train);
+  cuvs::cluster::kmeans::predict(
+    handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
+
+  // Make rotation matrix
+  helpers::make_rotation_matrix(handle, impl->rotation_matrix(), params.force_random_rotation);
+
+  set_centers(handle, impl, cluster_centers);
+
+  // Train PQ codebooks
+  switch (impl->codebook_kind()) {
+    case codebook_gen::PER_SUBSPACE:
+      train_per_subset(handle,
+                       impl,
+                       n_rows_train,
+                       trainset.data_handle(),
+                       labels.data(),
+                       params.kmeans_n_iters,
+                       params.max_train_points_per_pq_code);
+      break;
+    case codebook_gen::PER_CLUSTER:
+      train_per_cluster(handle,
+                        impl,
+                        n_rows_train,
+                        trainset.data_handle(),
+                        labels.data(),
+                        params.kmeans_n_iters,
+                        params.max_train_points_per_pq_code);
+      break;
+    default: RAFT_FAIL("Unreachable code");
+  }
+}
+
+extern template void train_index_from_float_trainset<int64_t>(
+  raft::resources const& handle,
+  const index_params& params,
+  owning_impl<int64_t>* impl,
+  raft::device_matrix_view<float, int64_t> trainset,
+  cuda::mr::device_resource_ref device_memory,
+  cuda::mr::device_resource_ref big_memory_resource);
 
 template <typename T, typename IdxT, typename accessor>
 auto build(raft::resources const& handle,
@@ -1308,7 +1407,8 @@ auto build(raft::resources const& handle,
     }
     // TODO: a proper sampling
     if constexpr (std::is_same_v<T, float>) {
-      raft::matrix::sample_rows<T, int64_t>(handle, random_state, dataset, trainset.view());
+      sample_dataset_rows<T>(
+        handle, random_state, dataset.data_handle(), dataset.stride(0), n_rows, trainset.view());
     } else {
       raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
         "   ivf_pq::build(%zu, %zu)/sample rows with tmp trainset (%zu rows).",
@@ -1320,7 +1420,12 @@ auto build(raft::resources const& handle,
       auto trainset_tmp = raft::make_device_mdarray<T>(
         handle, big_memory_resource, raft::make_extents<int64_t>(n_rows_train, dim));
 
-      raft::matrix::sample_rows<T, int64_t>(handle, random_state, dataset, trainset_tmp.view());
+      sample_dataset_rows<T>(handle,
+                             random_state,
+                             dataset.data_handle(),
+                             dataset.stride(0),
+                             n_rows,
+                             trainset_tmp.view());
 
       raft::linalg::map(handle,
                         raft::make_device_vector_view<float, int64_t>(trainset.data_handle(),
@@ -1330,65 +1435,8 @@ auto build(raft::resources const& handle,
                           trainset_tmp.data_handle(), (int64_t)trainset.size())));
     }
 
-    // NB: here cluster_centers is used as if it is [n_clusters, data_dim] not [n_clusters,
-    // dim_ext]!
-    rmm::device_uvector<float> cluster_centers_buf(
-      impl->n_lists() * impl->dim(), stream, device_memory);
-    auto cluster_centers = cluster_centers_buf.data();
-
-    // Train balanced hierarchical kmeans clustering
-    auto trainset_const_view = raft::make_const_mdspan(trainset.view());
-    auto centers_view        = raft::make_device_matrix_view<float, internal_extents_t>(
-      cluster_centers, impl->n_lists(), impl->dim());
-    cuvs::cluster::kmeans::balanced_params kmeans_params;
-    kmeans_params.n_iters = params.kmeans_n_iters;
-    kmeans_params.metric  = coarse_clustering_metric(impl->metric());
-    // Use the default SizeSorted donor selection to prioritize balanced coarse partitions.
-    if (impl->metric() == distance::DistanceType::CosineExpanded) {
-      raft::linalg::row_normalize<raft::linalg::L2Norm>(
-        handle, trainset_const_view, trainset.view());
-    }
-    cuvs::cluster::kmeans::fit(handle, kmeans_params, trainset_const_view, centers_view);
-
-    // Trainset labels are needed for training PQ codebooks
-    rmm::device_uvector<uint32_t> labels(n_rows_train, stream, big_memory_resource);
-    auto centers_const_view = raft::make_device_matrix_view<const float, internal_extents_t>(
-      cluster_centers, impl->n_lists(), impl->dim());
-    if (impl->metric() == distance::DistanceType::CosineExpanded) {
-      raft::linalg::row_normalize<raft::linalg::L2Norm>(handle, centers_const_view, centers_view);
-    }
-    auto labels_view =
-      raft::make_device_vector_view<uint32_t, internal_extents_t>(labels.data(), n_rows_train);
-    cuvs::cluster::kmeans::predict(
-      handle, kmeans_params, trainset_const_view, centers_const_view, labels_view);
-
-    // Make rotation matrix
-    helpers::make_rotation_matrix(handle, impl->rotation_matrix(), params.force_random_rotation);
-
-    set_centers(handle, impl.get(), cluster_centers);
-
-    // Train PQ codebooks
-    switch (impl->codebook_kind()) {
-      case codebook_gen::PER_SUBSPACE:
-        train_per_subset(handle,
-                         impl.get(),
-                         n_rows_train,
-                         trainset.data_handle(),
-                         labels.data(),
-                         params.kmeans_n_iters,
-                         params.max_train_points_per_pq_code);
-        break;
-      case codebook_gen::PER_CLUSTER:
-        train_per_cluster(handle,
-                          impl.get(),
-                          n_rows_train,
-                          trainset.data_handle(),
-                          labels.data(),
-                          params.kmeans_n_iters,
-                          params.max_train_points_per_pq_code);
-        break;
-      default: RAFT_FAIL("Unreachable code");
-    }
+    train_index_from_float_trainset<IdxT>(
+      handle, params, impl.get(), trainset.view(), device_memory, big_memory_resource);
   }
   index<IdxT> idx(std::move(impl));
 

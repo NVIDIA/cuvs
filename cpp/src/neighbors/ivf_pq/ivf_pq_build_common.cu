@@ -13,6 +13,113 @@
 #include <raft/util/cudart_utils.hpp>
 
 namespace cuvs::neighbors::ivf_pq {
+namespace detail {
+
+void finalize_flat_residuals(
+  raft::resources const& handle,
+  float* residuals,
+  float* tmp,
+  size_t n_rows,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> rotation_matrix,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> centers,
+  std::variant<uint32_t, const uint32_t*> labels,
+  cuvs::distance::DistanceType metric)
+{
+  auto stream   = raft::resource::get_cuda_stream(handle);
+  auto dim      = rotation_matrix.extent(1);
+  auto rot_dim  = rotation_matrix.extent(0);
+  auto tmp_view = raft::make_device_vector_view<float, size_t>(tmp, n_rows * size_t(dim));
+
+  if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+    auto tmp_matrix_view = raft::make_device_matrix_view<float, size_t>(tmp, n_rows, dim);
+    raft::linalg::row_normalize<raft::linalg::L2Norm>(
+      handle, raft::make_const_mdspan(tmp_matrix_view), tmp_matrix_view);
+  }
+
+  raft::linalg::map_offset(
+    handle,
+    tmp_view,
+    [centers, labels, dim] __device__(size_t i, float val) {
+      auto row_ix = i / dim;
+      auto el_ix  = i % dim;
+      auto label  = std::holds_alternative<uint32_t>(labels)
+                      ? std::get<uint32_t>(labels)
+                      : std::get<const uint32_t*>(labels)[row_ix];
+      return val - centers(label, el_ix);
+    },
+    raft::make_const_mdspan(tmp_view));
+
+  float alpha = 1.0f;
+  float beta  = 0.0f;
+  raft::linalg::gemm(handle,
+                     true,
+                     false,
+                     rot_dim,
+                     n_rows,
+                     dim,
+                     &alpha,
+                     rotation_matrix.data_handle(),
+                     dim,
+                     tmp,
+                     dim,
+                     &beta,
+                     residuals,
+                     rot_dim,
+                     stream.get());
+}
+
+void pad_centers_with_norms(raft::resources const& res,
+                            const float* centers,
+                            uint32_t n_lists,
+                            uint32_t dim,
+                            uint32_t dim_ext,
+                            float* padded_centers)
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+
+  // Make sure to have trailing zeroes between dim and dim_ext;
+  // We rely on this to enable padded tensor gemm kernels during coarse search.
+  cuvs::spatial::knn::detail::utils::memzero(padded_centers, n_lists * dim_ext, stream);
+  // combine cluster_centers and their norms
+  raft::copy_matrix(padded_centers, dim_ext, centers, dim, dim, n_lists, stream);
+
+  rmm::device_uvector<float> center_norms(n_lists, stream);
+  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+    res,
+    raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(centers, n_lists, dim),
+    raft::make_device_vector_view<float, uint32_t>(center_norms.data(), n_lists));
+  raft::copy_matrix(
+    padded_centers + dim, dim_ext, center_norms.data(), size_t(1), size_t(1), n_lists, stream);
+}
+
+auto sample_train_indices(raft::resources const& res,
+                          raft::random::RngState random_state,
+                          int64_t n_rows_input,
+                          int64_t n_samples) -> raft::device_vector<int64_t, int64_t>
+{
+  return raft::random::excess_subsample<int64_t, int64_t>(
+    res, random_state, n_rows_input, n_samples);
+}
+
+template auto clone<int64_t>(const raft::resources& res, const index<int64_t>& source)
+  -> index<int64_t>;
+
+template void resize_lists_for_extend<int64_t>(raft::resources const& handle,
+                                               index<int64_t>* index,
+                                               const uint32_t* new_data_labels,
+                                               int64_t n_rows,
+                                               cuda::mr::device_resource_ref device_memory);
+
+template void train_index_from_float_trainset<int64_t>(
+  raft::resources const& handle,
+  const index_params& params,
+  owning_impl<int64_t>* impl,
+  raft::device_matrix_view<float, int64_t> trainset,
+  cuda::mr::device_resource_ref device_memory,
+  cuda::mr::device_resource_ref big_memory_resource);
+
+}  // namespace detail
+
 namespace helpers {
 
 namespace codepacker {
