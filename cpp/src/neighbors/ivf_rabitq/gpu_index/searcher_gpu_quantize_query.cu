@@ -454,18 +454,16 @@ void SearcherGPU::SearchClusterQueryPairsQuantizeQuery(
   auto d_topk_pids  = raft::make_device_matrix<uint32_t, int64_t>(handle_, num_queries, n_cols);
 
   // initialize distances
-  thrust::fill(thrust::cuda::par.on(stream_.get()),
+  thrust::fill(thrust::cuda::par_nosync.on(stream_.get()),
                d_topk_dists.data_handle(),
                d_topk_dists.data_handle() + d_topk_dists.size(),
                std::numeric_limits<float>::infinity());
 
-  thrust::fill(thrust::cuda::par.on(stream_.get()),
-               d_query_write_counters.data_handle(),
-               d_query_write_counters.data_handle() + num_queries,
-               0);
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    d_query_write_counters.data_handle(), 0, num_queries * sizeof(int), stream_.get()));
 
   if (use_block_sort) {
-    thrust::fill(thrust::cuda::par.on(stream_.get()),
+    thrust::fill(thrust::cuda::par_nosync.on(stream_.get()),
                  d_topk_threshold_batch.data_handle(),
                  d_topk_threshold_batch.data_handle() + num_queries,
                  std::numeric_limits<float>::infinity());
