@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -28,10 +28,9 @@ inline std::vector<float> parse_pq_pivots_file(const std::string& path,
   RAFT_EXPECTS(pivots_if, "Cannot open file %s", path.c_str());
 
   // check file size meets minimum for offset data
-  pivots_if.ignore(std::numeric_limits<std::streamsize>::max());
-  uint32_t length = pivots_if.gcount();
+  pivots_if.seekg(0, std::ios_base::end);
+  uint32_t length = static_cast<uint32_t>(pivots_if.tellg());
   RAFT_EXPECTS(length >= 40, "pq_pivots file does not contain expected metadata.");
-  pivots_if.clear();  // Since ignore will have set eof.
   pivots_if.seekg(0, std::ios_base::beg);
 
   // check metadata
@@ -71,12 +70,9 @@ inline std::vector<float> parse_pq_pivots_file(const std::string& path,
                "Invalid metadata in pq_pivots file.");
 
   // parse pq_encoding_table
-  std::vector<float> pq_encoding_table(vector_dim * pq_codebook_size);
-  for (int i = 0; i < vector_dim * pq_codebook_size; i++) {
-    pivots_if.read((char*)&pq_encoding_table[i],
-                   4);  // Reconstruct type of the overall quantizer is int8 but because it's OPQ,
-                        // need to read it as float
-  }
+  std::vector<float> pq_encoding_table(static_cast<size_t>(vector_dim) * pq_codebook_size);
+  pivots_if.read(reinterpret_cast<char*>(pq_encoding_table.data()),
+                 static_cast<std::streamsize>(pq_encoding_table.size() * sizeof(float)));
 
   return pq_encoding_table;
 }
@@ -88,10 +84,9 @@ inline std::vector<float> parse_rotation_matrix_file(const std::string& path, co
   if (!mat_if) { RAFT_FAIL("Cannot open file %s", path.c_str()); }
 
   // check file size meets minimum for metadata
-  mat_if.ignore(std::numeric_limits<std::streamsize>::max());
-  uint32_t length = mat_if.gcount();
+  mat_if.seekg(0, std::ios_base::end);
+  uint32_t length = static_cast<uint32_t>(mat_if.tellg());
   if (length < 8) { RAFT_FAIL("Rotation matrix file does not contain expected metadata."); }
-  mat_if.clear();  // Since ignore will have set eof.
   mat_if.seekg(0, std::ios_base::beg);
 
   // check metadata
@@ -115,12 +110,9 @@ inline std::vector<float> parse_rotation_matrix_file(const std::string& path, co
                (long)length);
 
   // read rotation matrix
-  std::vector<float> mat(nr * nc);
-  for (int iRow = 0; iRow < nr; iRow++) {
-    for (int iCol = 0; iCol < nc; iCol++) {
-      mat_if.read((char*)&mat[iRow * vector_dim + iCol], 4);
-    }
-  }
+  std::vector<float> mat(static_cast<size_t>(nr) * nc);
+  mat_if.read(reinterpret_cast<char*>(mat.data()),
+              static_cast<std::streamsize>(mat.size() * sizeof(float)));
   return mat;
 }
 
