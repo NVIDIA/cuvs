@@ -1503,7 +1503,8 @@ if(NOT BUILD_CPU_ONLY)
     ${pairwise_matrix_dispatch_inst_files}
     src/distance/distance.cu
     src/distance/top_1_nn.cu
-    src/distance/kde.cu
+    src/distance/kde_double.cu
+    src/distance/kde_float.cu
     src/distance/pairwise_distance.cu
     src/distance/rowwise_distance.cu
     src/distance/sparse_distance.cu
