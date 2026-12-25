@@ -26,7 +26,11 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace cuvs {
@@ -367,6 +371,34 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   //                            CompareApprox<T>(params.tol)));
   //  }
 
+ public:
+  static void TearDownTestSuite() { blob_cache().clear(); }
+
+ protected:
+  struct CachedBlobs {
+    raft::resources res;
+    kmeans_blob_inputs<T> inputs;
+    CachedBlobs(raft::resources&& r, kmeans_blob_inputs<T>&& in)
+      : res(std::move(r)), inputs(std::move(in))
+    {
+    }
+  };
+
+  using BlobKey = std::tuple<int, int, int>;
+
+  static const kmeans_blob_inputs<T>& getOrMakeBlobs(int n_samples, int n_features, int n_clusters)
+  {
+    const BlobKey key{n_samples, n_features, n_clusters};
+    auto it = blob_cache().find(key);
+    if (it != blob_cache().end()) { return it->second->inputs; }
+    raft::resources cache_res;
+    auto bi = make_kmeans_blob_inputs<T>(
+      cache_res, n_samples, n_features, n_clusters, /* with_host_mirror */ false);
+    raft::resource::sync_stream(cache_res);
+    auto entry = std::make_unique<CachedBlobs>(std::move(cache_res), std::move(bi));
+    return blob_cache().emplace(key, std::move(entry)).first->second->inputs;
+  }
+
   void basicTest()
   {
     testparams = ::testing::TestWithParam<KmeansInputs<T>>::GetParam();
@@ -380,9 +412,8 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
     params.rng_state.seed         = 1;
     params.oversampling_factor    = 0;
 
-    auto stream = raft::resource::get_cuda_stream(handle);
-    auto bi     = make_kmeans_blob_inputs<T>(
-      handle, n_samples, n_features, params.n_clusters, /* with_host_mirror */ false);
+    auto stream    = raft::resource::get_cuda_stream(handle);
+    auto const& bi = getOrMakeBlobs(n_samples, n_features, params.n_clusters);
 
     d_labels.resize(n_samples, stream);
     d_labels_ref.resize(n_samples, stream);
@@ -448,6 +479,11 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
   rmm::device_uvector<T> d_sample_weight;
   double score;
   cuvs::cluster::kmeans::params params;
+  static std::map<BlobKey, std::unique_ptr<CachedBlobs>>& blob_cache()
+  {
+    static std::map<BlobKey, std::unique_ptr<CachedBlobs>> cache;
+    return cache;
+  }
 };
 
 const std::vector<KmeansInputs<float>> inputsf2 = {{1000, 32, 5, 0.0001f, true},

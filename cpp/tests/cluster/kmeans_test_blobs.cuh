@@ -11,6 +11,7 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/matrix/init.cuh>
 #include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
 
@@ -170,6 +171,10 @@ void fill_kmeans_test_weights(raft::resources const& handle,
                               raft::device_vector_view<T, IdxT> w,
                               kmeans_weight_mode mode)
 {
+  if (mode == kmeans_weight_mode::uniform) {
+    raft::matrix::fill(handle, w, T(1));
+    return;
+  }
   auto stream = raft::resource::get_cuda_stream(handle);
   std::vector<T> tmp(static_cast<std::size_t>(w.extent(0)));
   for (std::size_t i = 0; i < tmp.size(); ++i)
