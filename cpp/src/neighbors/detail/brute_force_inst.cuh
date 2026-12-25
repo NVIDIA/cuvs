@@ -5,7 +5,9 @@
 
 #include <cuvs/core/cuda_fp16.hpp>
 
-#include "./detail/knn_brute_force.cuh"
+#pragma once
+
+#include "./knn_brute_force.cuh"
 
 #include <cuvs/neighbors/brute_force.hpp>
 
@@ -256,14 +258,6 @@ void index<T, DistT>::update_dataset(
     detail::search<T, int64_t, DistT, raft::col_major>(                                         \
       res, idx, queries, neighbors, distances, sample_filter);                                  \
   }
-
-CUVS_INST_BFKNN(float, float);
-CUVS_INST_BFKNN(half, float);
-
-template class cuvs::neighbors::brute_force::index<float, float>;
-template class cuvs::neighbors::brute_force::index<half, float>;
-
-#undef CUVS_INST_BFKNN
 
 }  // namespace brute_force
 }  // namespace neighbors

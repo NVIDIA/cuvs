@@ -1513,8 +1513,12 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
-    src/neighbors/brute_force.cu
+    src/neighbors/brute_force_float.cu
+    src/neighbors/brute_force_fused_l2_float.cu
+    src/neighbors/brute_force_fused_l2_half.cu
+    src/neighbors/brute_force_half.cu
     src/neighbors/brute_force_serialize.cu
+    src/neighbors/brute_force_sparse_select_k.cu
     src/neighbors/cagra.cpp
     ${cagra_build_inst_files}
     ${cagra_extend_inst_files}

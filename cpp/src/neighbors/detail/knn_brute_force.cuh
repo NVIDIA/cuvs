@@ -11,8 +11,9 @@
 #include <cuvs/selection/select_k.hpp>
 
 #include "../../distance/detail/distance_ops/l2_exp.cuh"
+#include "./brute_force_fused_l2.cuh"
+#include "./brute_force_sparse_select_k.cuh"
 #include "./faiss_distance_utils.h"
-#include "./fused_l2_knn.cuh"
 #include "./haversine_distance.cuh"
 #include "./knn_utils.cuh"
 
@@ -34,7 +35,6 @@
 #include <raft/sparse/convert/coo.cuh>
 #include <raft/sparse/convert/csr.cuh>
 #include <raft/sparse/linalg/masked_matmul.cuh>
-#include <raft/sparse/matrix/select_k.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/popc.cuh>
@@ -551,20 +551,25 @@ void brute_force_knn_impl(
          (!std::is_same_v<value_t, half> &&
           (metric == cuvs::distance::DistanceType::L2Expanded ||
            metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
-      fusedL2Knn(D,
-                 out_i_ptr,
-                 out_d_ptr,
-                 input[i],
-                 search_items,
-                 sizes[i],
-                 n,
-                 k,
-                 rowMajorIndex,
-                 rowMajorQuery,
-                 stream.get(),
-                 metric,
-                 input_norms ? (*input_norms)[i] : nullptr,
-                 search_norms);
+      if constexpr ((std::is_same_v<value_t, float> || std::is_same_v<value_t, half>) &&
+                    std::is_same_v<IdxType, int64_t> && std::is_same_v<DistType, float>) {
+        launch_fused_l2_knn(D,
+                            out_i_ptr,
+                            out_d_ptr,
+                            input[i],
+                            search_items,
+                            sizes[i],
+                            n,
+                            k,
+                            rowMajorIndex,
+                            rowMajorQuery,
+                            stream.get(),
+                            metric,
+                            input_norms ? (*input_norms)[i] : nullptr,
+                            search_norms);
+      } else {
+        RAFT_FAIL("fusedL2Knn is only instantiated for float/half with int64_t indices");
+      }
 
       // Perform necessary post-processing
       if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
@@ -863,40 +868,40 @@ void brute_force_search_filtered(
 
   auto stream = raft::resource::get_cuda_stream(res);
 
-  std::optional<std::variant<const cuvs::core::bitmap_view<BitsT, IdxT>,
-                             const cuvs::core::bitset_view<BitsT, IdxT>>>
-    filter_view;
+  using filter_variant_t = std::variant<const cuvs::core::bitmap_view<BitsT, IdxT>,
+                                        const cuvs::core::bitset_view<BitsT, IdxT>>;
 
   IdxT nnz_h = 0;
   // A bitset passes the same rows for every query, so it has a row count; a bitmap passes a
   // different set per query and has none.
   std::optional<IdxT> n_pass;
 
-  const BitsT* filter_data = nullptr;
-
-  if (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap) {
-    auto actual_filter =
-      dynamic_cast<const cuvs::neighbors::filtering::bitmap_filter<BitsT, int64_t>*>(filter);
-    filter_view.emplace(actual_filter->view());
-    nnz_h = actual_filter->view().count(res);
-  } else if (filter_type == cuvs::neighbors::filtering::FilterType::Bitset) {
-    auto actual_filter =
-      dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<BitsT, int64_t>*>(filter);
-    filter_view.emplace(actual_filter->view());
-    n_pass = actual_filter->view().count(res);
-    nnz_h  = n_queries * (*n_pass);
-  } else {
+  const filter_variant_t filter_view = [&]() -> filter_variant_t {
+    if (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap) {
+      auto actual_filter =
+        dynamic_cast<const cuvs::neighbors::filtering::bitmap_filter<BitsT, int64_t>*>(filter);
+      nnz_h = actual_filter->view().count(res);
+      return actual_filter->view();
+    }
+    if (filter_type == cuvs::neighbors::filtering::FilterType::Bitset) {
+      auto actual_filter =
+        dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<BitsT, int64_t>*>(filter);
+      n_pass = actual_filter->view().count(res);
+      nnz_h  = n_queries * (*n_pass);
+      return actual_filter->view();
+    }
     RAFT_FAIL("Unsupported sample filter type");
-  }
+  }();
 
-  std::visit([&](const auto& actual_view) { filter_data = actual_view.data(); }, *filter_view);
+  const BitsT* filter_data = nullptr;
+  std::visit([&](const auto& actual_view) { filter_data = actual_view.data(); }, filter_view);
 
   const double selectivity =
     static_cast<double>(nnz_h) / (static_cast<double>(n_queries) * static_cast<double>(n_dataset));
   const auto path = select_filtered_search_path(n_dataset, dim, selectivity, k, n_pass);
 
   if (path == filtered_search_path::gather) {
-    auto bitset_view = std::get<const cuvs::core::bitset_view<BitsT, IdxT>>(*filter_view);
+    auto bitset_view = std::get<const cuvs::core::bitset_view<BitsT, IdxT>>(filter_view);
     brute_force_search_gathered<T, IdxT, BitsT, DistanceT>(
       res, idx, queries, bitset_view, *n_pass, neighbors, distances, query_norms);
   } else if (path == filtered_search_path::dense) {
@@ -944,7 +949,7 @@ void brute_force_search_filtered(
       [&](const auto& actual_view) {
         raft::sparse::linalg::masked_matmul(res, queries, dataset_view, actual_view, csr_view);
       },
-      *filter_view);
+      filter_view);
 
     // post process
     std::optional<raft::device_vector<DistanceT, IdxT>> query_norms_;
@@ -991,10 +996,12 @@ void brute_force_search_filtered(
     // select k
     auto const_csr_view = raft::make_device_csr_matrix_view<const DistanceT, IdxT, IdxT, IdxT>(
       csr.get_elements().data(), compressed_csr_view);
-    std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
     bool select_min = cuvs::distance::is_min_close(metric);
-    raft::sparse::matrix::select_k(
-      res, const_csr_view, no_opt, distances, neighbors, select_min, true);
+    if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IdxT, int64_t>) {
+      brute_force_sparse_select_k(res, const_csr_view, distances, neighbors, select_min, true);
+    } else {
+      RAFT_FAIL("brute_force_sparse_select_k is only instantiated for float distances and int64_t");
+    }
   }
 
   return;
