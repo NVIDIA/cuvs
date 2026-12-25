@@ -5,7 +5,7 @@
 
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/cagra.hpp>
-#include <neighbors/cagra.cuh>
+#include <neighbors/detail/cagra/cagra_search.cuh>
 
 namespace {
 
