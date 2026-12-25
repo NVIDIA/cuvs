@@ -281,6 +281,20 @@ struct LookupColorOp {
  * @param[in] col_batch_size column batch size for sorting and 'unsorting'
  * @param[in] reduction_op reduction operation for computing nearest neighbors
  */
+template <typename value_idx>
+RAFT_KERNEL build_component_mask_kernel(bool* __restrict__ adj,
+                                        const value_idx* __restrict__ colors,
+                                        raft::util::FastIntDiv<value_idx> n_components,
+                                        size_t batch_offset,
+                                        size_t total)
+{
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) { return; }
+  const value_idx row = static_cast<value_idx>(idx) / n_components;
+  const value_idx col = static_cast<value_idx>(idx) % n_components;
+  adj[idx]            = colors[batch_offset + row] != col;
+}
+
 template <typename value_idx, typename value_t, typename red_op>
 void perform_1nn(raft::resources const& handle,
                  raft::KeyValuePair<value_idx, value_t>* kvp,
@@ -353,18 +367,18 @@ void perform_1nn(raft::resources const& handle,
     auto x_norm_batch_view = raft::make_device_vector_view<const value_t, value_idx>(
       x_norm.data_handle() + batch_offset, rows_per_batch);
 
-    auto mask_op = [colors,
-                    n_components = raft::util::FastIntDiv(n_components),
-                    batch_offset] __device__(value_idx idx) {
-      value_idx row = idx / n_components;
-      value_idx col = idx % n_components;
-      return colors[batch_offset + row] != col;
-    };
-
-    auto adj_vector_view = raft::make_device_vector_view<bool, value_idx>(
-      adj.data_handle(), rows_per_batch * n_components);
-
-    raft::linalg::map_offset(handle, adj_vector_view, mask_op);
+    const size_t mask_total = rows_per_batch * static_cast<size_t>(n_components);
+    if (mask_total > 0) {
+      constexpr int block_size = 256;
+      build_component_mask_kernel<value_idx>
+        <<<raft::ceildiv<size_t>(mask_total, block_size), block_size, 0, stream.get()>>>(
+          adj.data_handle(),
+          colors,
+          raft::util::FastIntDiv(n_components),
+          batch_offset,
+          mask_total);
+      RAFT_CUDA_TRY(cudaGetLastError());
+    }
 
     auto adj_view = raft::make_device_matrix_view<const bool, value_idx>(
       adj.data_handle(), rows_per_batch, n_components);

@@ -985,60 +985,107 @@ void top_1_nn(raft::resources const& handle,
       return;
     }
   }
-  switch (plan.backend) {
-    case detail::Top1nnBackend::Auto:
-      RAFT_FAIL("top_1_nn plan did not resolve its automatic backend policy");
-    case detail::Top1nnBackend::Cutile:
+  constexpr bool is_scalar_output =
+    std::is_same_v<output_type, typename detail::Top1nnOutputTypes<DataT, IdxT>::scalar>;
+  if constexpr (is_scalar_output && std::is_same_v<IdxT, int>) {
+    // Scalar outputs store no indices; forward to int64_t to reuse its compiled kernels.
+    detail::Top1nnPlan<int64_t> plan64{};
+    plan64.available           = plan.available;
+    plan64.requested_backend   = plan.requested_backend;
+    plan64.backend             = plan.backend;
+    plan64.output_layout       = plan.output_layout;
+    plan64.norm_policy         = plan.norm_policy;
+    plan64.norm_alignment      = plan.norm_alignment;
+    plan64.output_bytes        = plan.output_bytes;
+    plan64.output_alignment    = plan.output_alignment;
+    plan64.distance_offset     = plan.distance_offset;
+    plan64.workspace_bytes     = plan.workspace_bytes;
+    plan64.workspace_alignment = plan.workspace_alignment;
+    plan64.store_indices       = plan.store_indices;
+    plan64.refine              = plan.refine;
+    plan64.tf32_assignment     = plan.tf32_assignment;
+    plan64.x                   = plan.x;
+    plan64.y                   = plan.y;
+    plan64.m                   = static_cast<int64_t>(plan.m);
+    plan64.n                   = static_cast<int64_t>(plan.n);
+    plan64.k                   = static_cast<int64_t>(plan.k);
+    plan64.metric              = plan.metric;
+    plan64.tuning              = plan.tuning;
+    top_1_nn<DataT, int64_t, output_type, NormT>(handle,
+                                                 output,
+                                                 x,
+                                                 y,
+                                                 xn,
+                                                 yn,
+                                                 static_cast<int64_t>(m),
+                                                 static_cast<int64_t>(n),
+                                                 static_cast<int64_t>(k),
+                                                 tuning,
+                                                 workspace,
+                                                 workspace_bytes,
+                                                 sqrt,
+                                                 init_out_buffer,
+                                                 is_row_major,
+                                                 metric,
+                                                 metric_arg,
+                                                 plan64);
+    return;
+  } else {
+    switch (plan.backend) {
+      case detail::Top1nnBackend::Auto:
+        RAFT_FAIL("top_1_nn plan did not resolve its automatic backend policy");
+      case detail::Top1nnBackend::Cutile:
 #if CUVS_CUTILE_ENABLED
-      detail::top_1_nn_cutile(
-        handle, output, x, y, xn, yn, m, n, k, workspace, sqrt, init_out_buffer, metric);
+        detail::top_1_nn_cutile(
+          handle, output, x, y, xn, yn, m, n, k, workspace, sqrt, init_out_buffer, metric);
 #else
-      RAFT_FAIL("Requested cuTile fused 1-NN backend was not built");
+        RAFT_FAIL("Requested cuTile fused 1-NN backend was not built");
 #endif
-      return;
-    case detail::Top1nnBackend::Cutlass:
-      detail::top_1_nn_legacy_fused(handle,
-                                    output,
-                                    x,
-                                    y,
-                                    xn,
-                                    yn,
-                                    m,
-                                    n,
-                                    k,
-                                    workspace,
-                                    sqrt,
-                                    init_out_buffer,
-                                    is_row_major,
-                                    metric,
-                                    metric_arg);
-      return;
-    case detail::Top1nnBackend::Cagra:
-      detail::top_1_nn_cagra<DataT, IdxT>(
-        handle, output, x, m, workspace, sqrt, *plan.tuning.cagra.index);
-      return;
-    case detail::Top1nnBackend::Unfused:
-      detail::top_1_nn_unfused(handle,
-                               output,
-                               x,
-                               y,
-                               xn,
-                               yn,
-                               m,
-                               n,
-                               k,
-                               tuning,
-                               workspace,
-                               workspace_bytes,
-                               sqrt,
-                               init_out_buffer,
-                               is_row_major,
-                               metric,
-                               metric_arg,
-                               !plan.tf32_assignment);
-      return;
+        return;
+      case detail::Top1nnBackend::Cutlass:
+        detail::top_1_nn_legacy_fused(handle,
+                                      output,
+                                      x,
+                                      y,
+                                      xn,
+                                      yn,
+                                      m,
+                                      n,
+                                      k,
+                                      workspace,
+                                      sqrt,
+                                      init_out_buffer,
+                                      is_row_major,
+                                      metric,
+                                      metric_arg);
+        return;
+      case detail::Top1nnBackend::Cagra:
+        detail::top_1_nn_cagra<DataT, IdxT>(
+          handle, output, x, m, workspace, sqrt, *plan.tuning.cagra.index);
+        return;
+      case detail::Top1nnBackend::Unfused:
+        detail::top_1_nn_unfused(handle,
+                                 output,
+                                 x,
+                                 y,
+                                 xn,
+                                 yn,
+                                 m,
+                                 n,
+                                 k,
+                                 tuning,
+                                 workspace,
+                                 workspace_bytes,
+                                 sqrt,
+                                 init_out_buffer,
+                                 is_row_major,
+                                 metric,
+                                 metric_arg,
+                                 !plan.tf32_assignment);
+        return;
+    }
+    RAFT_FAIL("Unknown top_1_nn backend");
   }
-  RAFT_FAIL("Unknown top_1_nn backend");
 }
 
 /** @} */

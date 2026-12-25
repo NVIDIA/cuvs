@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -52,26 +52,11 @@ void fusedCosineNN(OutT* min,
   typedef raft::KeyValuePair<IdxT, DataT> KVPair;
 
   namespace arch = raft::util::arch;
-  using AccT     = DataT;
-  ops::cosine_distance_op<DataT, AccT, IdxT> distance_op{};
 
-  raft::identity_op fin_op{};
-
-  auto kernel = fusedDistanceNNkernel<DataT,
-                                      OutT,
-                                      IdxT,
-                                      P,
-                                      ReduceOpT,
-                                      KVPReduceOpT,
-                                      decltype(distance_op),
-                                      decltype(fin_op)>;
-
-  // Get pointer to fp32 SIMT kernel to determine the runtime architecture of the
-  // current system. Other methods to determine the architecture (that do not
-  // require a pointer) can be error prone. See:
-  // https://github.com/NVIDIA/cub/issues/545
-  void* kernel_ptr   = reinterpret_cast<void*>(kernel);
-  auto runtime_arch  = arch::kernel_virtual_arch(kernel_ptr);
+  // Probe a lightweight kernel to determine the best compiled virtual architecture
+  // for the current device (see https://github.com/NVIDIA/cub/issues/545).
+  void* probe_ptr    = reinterpret_cast<void*>(fused_distance_nn_arch_probe_kernel<>);
+  auto runtime_arch  = arch::kernel_virtual_arch(probe_ptr);
   auto cutlass_range = arch::SM_range(arch::SM_80(), arch::SM_future());
 
   if (cutlass_range.contains(runtime_arch)) {
@@ -110,13 +95,28 @@ void fusedCosineNN(OutT* min,
                                          pairRedOp,
                                          stream);
   } else {
+#if !defined(CUVS_DISABLE_PRE_AMPERE_FUSED_NN)
     // If device less than SM_80, use fp32 SIMT kernel.
+    using AccT = DataT;
+    ops::cosine_distance_op<DataT, AccT, IdxT> distance_op{};
+    raft::identity_op fin_op{};
+    auto kernel                = fusedDistanceNNkernel<DataT,
+                                                       OutT,
+                                                       IdxT,
+                                                       P,
+                                                       ReduceOpT,
+                                                       KVPReduceOpT,
+                                                       decltype(distance_op),
+                                                       decltype(fin_op)>;
     constexpr size_t shmemSize = P::SmemSize + ((P::Mblk + P::Nblk) * sizeof(DataT));
     dim3 grid                  = launchConfigGenerator<P>(m, n, shmemSize, kernel);
 
     kernel<<<grid, blk, shmemSize, stream>>>(
       min, x, y, xn, yn, m, n, k, maxVal, workspace, redOp, pairRedOp, distance_op, fin_op);
     RAFT_CUDA_TRY(cudaGetLastError());
+#else
+    RAFT_FAIL("Pre-Ampere fusedDistanceNN SIMT kernel is disabled in SM80+ builds");
+#endif
   }
 }
 

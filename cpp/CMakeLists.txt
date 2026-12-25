@@ -1481,6 +1481,7 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/kmeans_transform_double.cu
     src/cluster/kmeans_transform_float.cu
     src/cluster/single_linkage_float.cu
+    src/cluster/single_linkage_float_i64.cu
     src/cluster/spectral.cu
     src/core/bitset.cu
     src/core/bloom_filter.cu
@@ -1495,7 +1496,9 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/detail/kernels/kernel_matrices.cu
     ${pairwise_matrix_dispatch_inst_files}
     src/distance/distance.cu
-    src/distance/top_1_nn.cu
+    src/distance/top_1_nn_double.cu
+    src/distance/top_1_nn_float.cu
+    src/distance/top_1_nn_half.cu
     src/distance/kde_double.cu
     src/distance/kde_float.cu
     src/distance/pairwise_distance.cu
