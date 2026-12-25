@@ -14,13 +14,11 @@
 //
 
 #include "../../../../neighbors/detail/smem_utils.cuh"
-#include "reductions.cuh"
 #include "rescale_search.cuh"
 #include "tight_start_constants.cuh"
 
 #include <cub/device/device_reduce.cuh>
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
 
 #include <cstdint>
 #include <raft/core/error.hpp>
@@ -28,6 +26,7 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/random/rng_device.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/reduction.cuh>
 
@@ -201,7 +200,6 @@ __device__ float compute_best_rescale_parallel(float* s_xp_norm,
 // Fully-fused kernel: generate a random Gaussian row, normalize, search for
 // the optimal rescale factor. One block = one sample row.
 // ---------------------------------------------------------------------------
-template <int BlockSize>
 __global__ void rabitq_rescale_sample_kernel(float* __restrict__ output_factors,
                                              int rows,
                                              int cols,
@@ -220,24 +218,39 @@ __global__ void rabitq_rescale_sample_kernel(float* __restrict__ output_factors,
   float* row_data    = shared_mem;
   float* reuse_space = &row_data[cols];
 
-  curandState rng_state;
-  curand_init(seed, row_id * block_size + tid, 0, &rng_state);
-
-  for (int i = tid; i < cols; i += block_size) {
-    row_data[i] = curand_normal(&rng_state);
-  }
-  __syncthreads();
+  raft::random::PhiloxGenerator rng(
+    seed, static_cast<uint64_t>(row_id) * static_cast<uint64_t>(block_size) + tid, 0);
 
   float local_sum = 0.0f;
-  for (int i = tid; i < cols; i += block_size) {
-    float val = row_data[i];
-    local_sum += val * val;
+  for (int i = tid; i < cols; i += 2 * block_size) {
+    float z0 = 0.0f;
+    do {
+      rng.next(z0);
+    } while (z0 == 0.0f);
+    float z1 = 0.0f;
+    rng.next(z1);
+    raft::random::box_muller_transform<float>(z0, z1, 1.0f, 0.0f);
+    row_data[i] = z0;
+    local_sum += z0 * z0;
+    if (i + block_size < cols) {
+      row_data[i + block_size] = z1;
+      local_sum += z1 * z1;
+    }
   }
 
-  float norm_squared = blockred::blockReduceSum<BlockSize>(local_sum);
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int n_warps = block_size >> 5;
+  float warp_sum    = raft::warpReduce(local_sum);
+  if (lane_id == 0) { reuse_space[warp_id] = warp_sum; }
+  __syncthreads();
 
   __shared__ float inv_norm;
-  if (tid == 0) inv_norm = rsqrtf(norm_squared);
+  if (warp_id == 0) {
+    float val = (lane_id < n_warps) ? reuse_space[lane_id] : 0.0f;
+    val       = raft::warpReduce(val);
+    if (lane_id == 0) { inv_norm = rsqrtf(val); }
+  }
   __syncthreads();
 
   for (int i = tid; i < cols; i += block_size) {
@@ -251,12 +264,10 @@ __global__ void rabitq_rescale_sample_kernel(float* __restrict__ output_factors,
   if (tid == 0) output_factors[row_id] = rescale_factor;
 }
 
-// Keys the shared-memory state per block size: each instantiation is its own kernel.
-template <int BlockSize>
 struct rescale_smem_key {};
 
-template <int BlockSize>
 static void launch_rescale_sample_kernel(cudaStream_t stream,
+                                         int block_size,
                                          size_t shared_mem_size,
                                          float* d_factors,
                                          int rows,
@@ -266,13 +277,13 @@ static void launch_rescale_sample_kernel(cudaStream_t stream,
                                          int coarse_samples,
                                          int fine_samples)
 {
-  auto kernel = &rabitq_rescale_sample_kernel<BlockSize>;
+  auto kernel = &rabitq_rescale_sample_kernel;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<rescale_smem_key<BlockSize>>(
+  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<rescale_smem_key>(
     static_cast<std::uint32_t>(shared_mem_size),
     [&]() {
-      kernel<<<rows, BlockSize, shared_mem_size, stream>>>(
+      kernel<<<rows, block_size, shared_mem_size, stream>>>(
         d_factors, rows, dim, ex_bits, seed, coarse_samples, fine_samples);
     },
     cuda_kernel);
@@ -310,19 +321,16 @@ float get_const_scaling_factor(raft::resources const& res,
     shared_mem_size = (dim + 3 * block_size) * sizeof(float);
   }
 
-  // cub::BlockReduce needs the block size at compile time.
-  const auto launch = block_size == 128   ? &launch_rescale_sample_kernel<128>
-                      : block_size == 256 ? &launch_rescale_sample_kernel<256>
-                                          : &launch_rescale_sample_kernel<512>;
-  launch(stream.get(),
-         shared_mem_size,
-         d_factors.data(),
-         kConstNum,
-         static_cast<int>(dim),
-         static_cast<int>(ex_bits),
-         seed,
-         coarse_samples,
-         fine_samples);
+  launch_rescale_sample_kernel(stream.get(),
+                               block_size,
+                               shared_mem_size,
+                               d_factors.data(),
+                               kConstNum,
+                               static_cast<int>(dim),
+                               static_cast<int>(ex_bits),
+                               seed,
+                               coarse_samples,
+                               fine_samples);
 
   size_t temp_storage_bytes = 0;
   RAFT_CUDA_TRY(cub::DeviceReduce::Sum(

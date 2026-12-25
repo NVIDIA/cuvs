@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -77,7 +77,6 @@ template <typename strategy_t,
           typename indptr_it,
           typename value_idx,
           typename value_t,
-          bool rev,
           int tpb,
           typename product_f,
           typename accum_f,
@@ -98,6 +97,7 @@ RAFT_KERNEL balanced_coo_generalized_spmv_kernel(strategy_t strategy,
                                                  int n_blocks_per_row,
                                                  int chunk_size,
                                                  value_idx b_ncols,
+                                                 bool rev,
                                                  product_f product_func,
                                                  accum_f accum_func,
                                                  write_f write_func)

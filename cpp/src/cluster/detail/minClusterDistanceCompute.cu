@@ -45,12 +45,12 @@ void* reserve_aligned_workspace(rmm::device_uvector<char>& workspace,
  * `LanesPerRow` lanes reduce one row, so short rows do not leave most of a warp idle, and each
  * lane group handles kRows rows at a time to keep more loads in flight.
  */
-template <typename IndexT, int LanesPerRow, bool Fp32>
+template <int LanesPerRow, bool Fp32>
 __global__ void fp32_tf32_norms_kernel(const float* input,
                                        float* fp32_norms,
                                        float* tf32_norms,
-                                       IndexT rows,
-                                       IndexT cols,
+                                       std::int64_t rows,
+                                       std::int64_t cols,
                                        bool take_sqrt)
 {
   constexpr int kRows           = 2;
@@ -79,7 +79,7 @@ __global__ void fp32_tf32_norms_kernel(const float* input,
         tf32_sum[r] += value * value;
       };
       const float* row_ptr = input + row * static_cast<std::int64_t>(cols);
-      for (IndexT col = sub; col < cols; col += LanesPerRow) {
+      for (std::int64_t col = sub; col < cols; col += LanesPerRow) {
         add(row_ptr[col]);
       }
     }
@@ -99,13 +99,13 @@ __global__ void fp32_tf32_norms_kernel(const float* input,
 }
 
 /** Launches fp32_tf32_norms_kernel; `fp32_norms` is written only when `Fp32`. */
-template <bool Fp32, typename IndexT>
+template <bool Fp32>
 void launch_row_norms(raft::resources const& handle,
                       const float* x,
                       float* fp32_norms,
                       float* tf32_norms,
-                      IndexT rows,
-                      IndexT cols,
+                      std::int64_t rows,
+                      std::int64_t cols,
                       bool take_sqrt)
 {
   // About 8 elements of a row per lane: the largest power-of-two lane group up to a warp.
@@ -122,7 +122,7 @@ void launch_row_norms(raft::resources const& handle,
     raft::launch_kernel(handle,
                         blocks,
                         threads_per_block,
-                        fp32_tf32_norms_kernel<IndexT, kLanes, Fp32>,
+                        fp32_tf32_norms_kernel<kLanes, Fp32>,
                         x,
                         fp32_norms,
                         tf32_norms,
@@ -140,12 +140,11 @@ void launch_row_norms(raft::resources const& handle,
   }
 }
 
-template <typename IndexT>
 void compute_tf32_norms(raft::resources const& handle,
                         const float* matrix,
                         float* norms,
-                        IndexT rows,
-                        IndexT cols,
+                        std::int64_t rows,
+                        std::int64_t cols,
                         bool take_sqrt)
 {
   launch_row_norms<false>(handle, matrix, nullptr, norms, rows, cols, take_sqrt);
@@ -519,14 +518,16 @@ void minClusterDistanceCompute(
     }
     if (y_norm == nullptr) {
       L2NormBuf_OR_DistBuf.resize(n_clusters, stream);
+      auto centroids_rows = raft::make_device_matrix_view<const DataT, int64_t>(
+        centroids_const.data_handle(), centroids_const.extent(0), centroids_const.extent(1));
       auto centroids_norm =
-        raft::make_device_vector_view<DataT, IndexT>(L2NormBuf_OR_DistBuf.data(), n_clusters);
+        raft::make_device_vector_view<DataT, int64_t>(L2NormBuf_OR_DistBuf.data(), n_clusters);
       if (take_sqrt) {
         raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_const, centroids_norm, raft::sqrt_op{});
+          handle, centroids_rows, centroids_norm, raft::sqrt_op{});
       } else {
         raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_const, centroids_norm);
+          handle, centroids_rows, centroids_norm);
       }
       y_norm = L2NormBuf_OR_DistBuf.data();
     }
@@ -589,8 +590,8 @@ void minClusterDistanceCompute(
         handle, datasetView, centroidsView, pairwiseDistanceView, metric);
       raft::linalg::coalescedReduction(minDistanceView.data_handle(),
                                        pairwiseDistanceView.data_handle(),
-                                       pairwiseDistanceView.extent(1),
-                                       pairwiseDistanceView.extent(0),
+                                       static_cast<int64_t>(pairwiseDistanceView.extent(1)),
+                                       static_cast<int64_t>(pairwiseDistanceView.extent(0)),
                                        std::numeric_limits<DataT>::max(),
                                        stream.get(),
                                        true,

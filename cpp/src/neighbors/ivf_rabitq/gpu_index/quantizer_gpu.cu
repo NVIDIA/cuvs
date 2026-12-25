@@ -11,8 +11,6 @@
 #include "../utils/reductions.cuh"
 #include "quantizer_gpu.cuh"
 
-#include <curand_kernel.h>
-
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
@@ -23,6 +21,7 @@
 #include <raft/linalg/norm_types.hpp>
 #include <raft/linalg/normalize.cuh>
 #include <raft/random/rng.cuh>
+#include <raft/random/rng_device.cuh>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_reduce.cuh>
@@ -1319,15 +1318,25 @@ __global__ void fully_fused_kernel(float* __restrict__ output_factors,
   float* row_data = shared_mem;
 
   // Initialize RNG state per thread
-  curandState rng_state;
-  curand_init(seed, row_id * block_size + tid, 0, &rng_state);
+  raft::random::PhiloxGenerator rng(
+    seed, static_cast<uint64_t>(row_id) * static_cast<uint64_t>(block_size) + tid, 0);
 
   // Generate random Gaussian values and calculate L2 norm
   float local_sum = 0.0f;
-  for (int i = tid; i < cols; i += block_size) {
-    float val   = curand_normal(&rng_state);
-    row_data[i] = val;
-    local_sum += val * val;
+  for (int i = tid; i < cols; i += 2 * block_size) {
+    float z0 = 0.0f;
+    do {
+      rng.next(z0);
+    } while (z0 == 0.0f);
+    float z1 = 0.0f;
+    rng.next(z1);
+    raft::random::box_muller_transform<float>(z0, z1, 1.0f, 0.0f);
+    row_data[i] = z0;
+    local_sum += z0 * z0;
+    if (i + block_size < cols) {
+      row_data[i + block_size] = z1;
+      local_sum += z1 * z1;
+    }
   }
 
   float norm_squared = NormReduce(norm_temp).Sum(local_sum);
