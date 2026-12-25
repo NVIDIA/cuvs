@@ -251,6 +251,7 @@ ConfigureTest(
        neighbors/ann_cagra/bug_issue_93_reproducer.cu
        neighbors/ann_cagra/bug_issue_2523_hashmap_bitlen.cu
        neighbors/ann_cagra/bug_nan_queries_multi_kernel.cu
+       neighbors/ann_cagra/test_single_cta_post_filter.cu
   GPUS 1
   PERCENT 100
 )
