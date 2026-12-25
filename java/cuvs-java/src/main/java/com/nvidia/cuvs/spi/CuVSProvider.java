@@ -171,6 +171,56 @@ public interface CuVSProvider {
       throws UnsupportedOperationException;
 
   /**
+   * Merges multiple CAGRA indexes into a single index, using a caller-owned pre-concatenated
+   * padded dataset.
+   *
+   * <p>See {@link CagraIndex#merge(CagraIndex[], CagraIndex.PaddedDataset)} for the full contract;
+   * this SPI method takes the raw native handle address so implementations don't need to depend
+   * on the concrete dataset wrapper type.
+   *
+   * @param indexes Array of CAGRA indexes to merge
+   * @param mergedDatasetHandleAddress native handle address of the caller-owned padded dataset
+   *                                   (or padded dataset view) holding the concatenation of every
+   *                                   input index's rows, in {@code indexes} order
+   * @param mergeParams Parameters to control the merge operation, or null to use defaults
+   * @return A new merged CAGRA index
+   * @throws Throwable if an error occurs during the merge operation
+   */
+  CagraIndex mergeCagraIndexes(
+      CagraIndex[] indexes, long mergedDatasetHandleAddress, CagraIndexParams mergeParams)
+      throws Throwable;
+
+  /**
+   * Concatenates every input index's dataset (unfiltered, in {@code indexes} order) into a newly
+   * allocated, owning padded dataset.
+   *
+   * <p>See {@link CagraIndex#concatenateDatasets(CagraIndex[])} for the full contract.
+   *
+   * @param indexes Array of CAGRA indexes to concatenate
+   * @return A newly allocated owning padded dataset, as described in {@link
+   *         CagraIndex#concatenateDatasets(CagraIndex[])}
+   * @throws Throwable if an error occurs
+   */
+  CagraIndex.PaddedDataset concatenateCagraDatasets(CagraIndex[] indexes) throws Throwable;
+
+  /**
+   * Concatenates every input index's dataset (in {@code indexes} order), retaining only the rows
+   * selected by {@code filter}, into a newly allocated, owning padded dataset.
+   *
+   * <p>See {@link CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)} for the full
+   * contract.
+   *
+   * @param indexes Array of CAGRA indexes to concatenate
+   * @param filter Bitset selecting which rows (over the concatenation of every index's rows, in
+   *               {@code indexes} order) survive into the output; a set bit keeps the row
+   * @return A newly allocated owning padded dataset, as described in {@link
+   *         CagraIndex#concatenateAndFilterDatasets(CagraIndex[], BitSet)}
+   * @throws Throwable if an error occurs
+   */
+  CagraIndex.PaddedDataset concatenateAndFilterCagraDatasets(CagraIndex[] indexes, BitSet filter)
+      throws Throwable;
+
+  /**
    * Reports whether the rows of {@code dataset} already sit at the row stride CAGRA requires, which
    * is the row length in bytes rounded up to a 16 byte boundary.
    *
@@ -188,20 +238,6 @@ public interface CuVSProvider {
     throw new UnsupportedOperationException(
         "Padded layout detection is not supported by " + getClass().getName());
   }
-
-  /**
-   * Merges multiple CAGRA indexes into a single index, keeping only the rows selected by
-   * {@code rowFilter}. See {@link CagraIndex#merge(CagraIndex[], CagraIndexParams, BitSet)} for the
-   * meaning of the filter.
-   *
-   * @param indexes Array of CAGRA indexes to merge
-   * @param mergeParams Parameters to control the merge operation, or null to use defaults
-   * @param rowFilter The rows to keep, or null to keep all of them
-   * @return A new merged CAGRA index
-   * @throws Throwable if an error occurs during the merge operation
-   */
-  CagraIndex mergeCagraIndexes(CagraIndex[] indexes, CagraIndexParams mergeParams, BitSet rowFilter)
-      throws Throwable;
 
   /**
    * Creates a device-backed multi-partition filter handle from the pre-packed combined bitset.

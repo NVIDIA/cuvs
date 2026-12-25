@@ -1391,9 +1391,16 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
-    pub fn cuvsCagraIndexGetDataset(
+    pub fn cuvsCagraIndexGetDatasetAsDLTensor(
         index: cuvsCagraIndex_t,
         dataset: *mut DLManagedTensor,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsCagraIndexGetDatasetHandle(
+        index: cuvsCagraIndex_t,
+        dataset: *mut cuvsDataset_t,
     ) -> cuvsError_t;
 }
 unsafe extern "C" {
@@ -1514,7 +1521,6 @@ unsafe extern "C" {
         params: cuvsCagraIndexParams_t,
         indices: *mut cuvsCagraIndex_t,
         num_indices: usize,
-        filter: cuvsFilter,
         merged_dataset: cuvsDataset_t,
         output_index: cuvsCagraIndex_t,
     ) -> cuvsError_t;

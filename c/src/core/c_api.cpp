@@ -25,8 +25,8 @@
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include "../core/exceptions.hpp"
@@ -46,7 +46,7 @@ namespace {
 
 struct pool_installation {
   bool active{true};
-  std::optional<raft::mr::device_resource> previous_resource;
+  std::optional<cuda::mr::any_device_resource> previous_resource;
 };
 
 using pool_installation_list = std::list<pool_installation>;

@@ -8,519 +8,11 @@
 
 #pragma once
 
-#include "graph_state.cuh"
+#include "tiered_graph.cuh"
 
-#include <neighbors/detail/cagra/jit_lto_kernels/kernel_def.hpp>
-#include <neighbors/detail/cagra/jit_lto_kernels/search_single_cta_jit.cuh>
-
-#include <raft/core/detail/macros.hpp>
-#include <raft/core/operators.hpp>
-#include <raft/util/integer_utils.hpp>
-
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
+#include <neighbors/detail/cagra/jit_lto_kernels/search_single_cta_post_filter.cuh>
 
 namespace cuvs::neighbors::cagra::experimental::flowann::detail {
-
-RAFT_DEVICE_INLINE_FUNCTION auto load_packed_neighbor(const std::uint8_t* inner_graph,
-                                                      std::uint64_t bit_position,
-                                                      std::uint32_t neighbor,
-                                                      std::uint32_t n_bits) -> std::uint32_t
-{
-  bit_position += static_cast<std::uint64_t>(neighbor) * n_bits;
-  auto const byte_position = bit_position / 8;
-  auto const bit_offset    = static_cast<std::uint32_t>(bit_position % 8);
-  auto const byte_count    = (bit_offset + n_bits + 7) / 8;
-
-  // The legacy 24-bit layout is byte aligned. Issue the three independent byte
-  // reads without a runtime loop; never read beyond the encoded neighbor.
-  if (n_bits == 24 && bit_offset == 0) {
-    return static_cast<std::uint32_t>(inner_graph[byte_position]) |
-           (static_cast<std::uint32_t>(inner_graph[byte_position + 1]) << 8) |
-           (static_cast<std::uint32_t>(inner_graph[byte_position + 2]) << 16);
-  }
-
-  std::uint64_t packed = 0;
-  for (std::uint32_t i = 0; i < byte_count; ++i) {
-    packed |= static_cast<std::uint64_t>(inner_graph[byte_position + i]) << (8 * i);
-  }
-  auto const mask = n_bits == 32 ? std::uint64_t{0xffffffffu} : ((std::uint64_t{1} << n_bits) - 1);
-  return static_cast<std::uint32_t>((packed >> bit_offset) & mask);
-}
-
-template <typename DataT, typename IndexT, typename DistanceT>
-struct tiered_graph_provider {
-  const std::uint8_t* inner_graph;
-  std::uint32_t inner_row_length;
-  std::uint32_t node_per_cacheline;
-  std::uint32_t n_bits;
-  const std::uint32_t* subgraph_offsets;
-  const std::uint32_t* subgraph_ids;
-  const IndexT* seeds;
-  const std::uint32_t* seed_cross_graph;
-  const IndexT* seed_lookup_keys;
-  const std::uint32_t* seed_lookup_values;
-  std::uint32_t seed_lookup_capacity;
-  std::uint32_t num_seeds;
-  queue_view queue;
-  std::uint32_t graph_degree;
-  std::uint32_t cross_graph_degree;
-  IndexT graph_size;
-  float sync_window_scale;
-  std::uint32_t sync_drop_threshold;
-  graph_state<IndexT>* state;
-
-  RAFT_DEVICE_INLINE_FUNCTION void initialize() const
-  {
-    if (threadIdx.x == 0) {
-      state->pending.initialize();
-      state->previous_parent_position = 0;
-      state->iteration                = 0;
-      state->use_seed_cache           = false;
-    }
-  }
-
-  [[nodiscard]] RAFT_DEVICE_INLINE_FUNCTION auto candidate_capacity(
-    std::uint32_t search_width) const -> std::uint32_t
-  {
-    return (search_width + additional_buffer_width) * graph_degree;
-  }
-
-  [[nodiscard]] RAFT_DEVICE_INLINE_FUNCTION auto result_buffer_size(
-    std::uint32_t base_size, std::uint32_t requested_seeds) const -> std::uint32_t
-  {
-    return seeds == nullptr ? base_size : std::max(base_size, requested_seeds);
-  }
-
-  [[nodiscard]] RAFT_DEVICE_INLINE_FUNCTION auto seed_pointer(const IndexT* seeds,
-                                                              std::uint32_t,
-                                                              std::uint32_t) const -> const IndexT*
-  {
-    return seeds;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto seed_block_id(std::uint32_t cta_id,
-                                                 std::uint32_t num_cta_per_query,
-                                                 std::uint32_t row) const -> std::uint32_t
-  {
-    return seeds != nullptr && num_seeds > 0 ? 0 : cta_id + num_cta_per_query * row;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto seed_num_blocks(std::uint32_t num_cta_per_query,
-                                                   std::uint32_t num_queries,
-                                                   std::uint32_t num_partitions) const
-    -> std::uint32_t
-  {
-    return seeds != nullptr && num_seeds > 0 ? 1 : num_cta_per_query * num_queries * num_partitions;
-  }
-
-  [[nodiscard]] RAFT_DEVICE_INLINE_FUNCTION auto seed_position(IndexT key) const -> std::uint32_t
-  {
-    if (seed_lookup_keys == nullptr || seed_lookup_values == nullptr || seed_lookup_capacity == 0) {
-      return num_seeds;
-    }
-
-    std::uint64_t hash = static_cast<std::uint64_t>(key);
-    hash ^= hash >> 16;
-    hash *= 0x85ebca77u;
-    hash ^= hash >> 13;
-    hash *= 0xc2b2ae3du;
-    hash ^= hash >> 16;
-    auto slot = static_cast<std::uint32_t>(hash % seed_lookup_capacity);
-
-    constexpr auto empty_key = ~IndexT{0};
-    for (std::uint32_t probe = 0; probe < seed_lookup_capacity; ++probe) {
-      auto const stored = seed_lookup_keys[slot];
-      if (stored == empty_key) { return num_seeds; }
-      if (stored == key) { return seed_lookup_values[slot]; }
-      slot = (slot + 1) % seed_lookup_capacity;
-    }
-    return num_seeds;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto initial_candidate_count(std::uint32_t candidate_count,
-                                                           std::uint32_t requested_seeds,
-                                                           std::uint32_t block_id,
-                                                           std::uint32_t num_blocks) const
-    -> std::uint32_t
-  {
-    if (seeds == nullptr || requested_seeds == 0) { return candidate_count; }
-    if (block_id >= requested_seeds) { return 0; }
-    auto const seeds_for_block = (requested_seeds - block_id + num_blocks - 1) / num_blocks;
-    // The result buffer includes space for the explicit seeds. The graph degree only limits
-    // random initialization; applying it here silently discards later medoids.
-    return seeds_for_block;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto initial_distillation_count(std::uint32_t count,
-                                                              std::uint32_t requested_seeds) const
-    -> std::uint32_t
-  {
-    return seeds != nullptr && requested_seeds > 0 ? 1u : count;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto expand(
-    IndexT* result_indices,
-    DistanceT* result_distances,
-    const cuvs::neighbors::cagra::detail::dataset_descriptor_base_t<DataT, IndexT, DistanceT>*
-      dataset_desc,
-    IndexT* visited_hashmap,
-    std::uint32_t visited_hash_bitlen,
-    const IndexT* parent_indices,
-    const IndexT* internal_topk,
-    std::uint32_t search_width,
-    IndexT* traversed_hashmap           = nullptr,
-    std::uint32_t traversed_hash_bitlen = 0,
-    int* result_position                = nullptr,
-    int max_result_position             = 0) const -> std::uint32_t
-  {
-    using cuvs::neighbors::cagra::detail::device::team_sum;
-    using cuvs::neighbors::cagra::detail::utils::gen_index_msb_1_mask;
-    constexpr IndexT invalid_index = ~static_cast<IndexT>(0);
-    constexpr IndexT index_msb     = gen_index_msb_1_mask<IndexT>::value;
-
-    auto store_child = [&](IndexT child, std::uint32_t i) {
-      if (child != invalid_index && cuvs::neighbors::cagra::detail::hashmap::insert(
-                                      visited_hashmap, visited_hash_bitlen, child) == 0) {
-        child = invalid_index;
-      } else if (child != invalid_index && traversed_hashmap != nullptr &&
-                 cuvs::neighbors::cagra::detail::hashmap::search<IndexT, 1>(
-                   traversed_hashmap, traversed_hash_bitlen, child)) {
-        child = invalid_index;
-      }
-      if (result_position == nullptr) {
-        result_indices[i] = child;
-      } else if (child != invalid_index) {
-        auto const position      = atomicSub(result_position, 1) - 1;
-        result_indices[position] = child;
-      }
-    };
-
-    // A one-parent compacted expansion fits in one warp. Decode and deduplicate
-    // its inner neighbors while warp 0 publishes requests. Compaction writes
-    // only the candidate tail, beyond the retained parent pool.
-    bool const overlap_inner =
-      result_position != nullptr && search_width == 1 && graph_degree <= 32;
-
-    // Read packed-row metadata independently while warp 0 publishes cross-graph requests.
-    // These lanes derive parents directly; they do not depend on warp 0's shared writes.
-    if (threadIdx.x >= 32 && threadIdx.x - 32 < search_width) {
-      auto const p        = threadIdx.x - 32;
-      auto const position = parent_indices[p];
-      auto const valid =
-        position != invalid_index && inner_graph != nullptr && inner_row_length != 0;
-      std::uint32_t count = 0;
-      std::uint64_t bits  = 0;
-      std::uint32_t base  = 0;
-      if (valid) {
-        auto const parent = static_cast<IndexT>(internal_topk[position] & ~index_msb);
-        auto const row    = static_cast<std::uint64_t>(parent) / node_per_cacheline;
-        auto const col    = static_cast<std::uint32_t>(parent % node_per_cacheline);
-        auto const start  = row * inner_row_length;
-        count             = inner_graph[start + col];
-        bits              = (start + node_per_cacheline) * 8;
-        for (std::uint32_t j = 0; j < col; ++j) {
-          bits += static_cast<std::uint64_t>(inner_graph[start + j]) * n_bits;
-        }
-        if (count > 0) { base = subgraph_offsets[subgraph_ids[parent]]; }
-      }
-      state->parent_inner_counts[p]     = count;
-      state->parent_bit_offsets[p]      = bits;
-      state->parent_subgraph_offsets[p] = base;
-    }
-
-    if (overlap_inner && threadIdx.x >= 32 && threadIdx.x < 64) {
-      __syncwarp();
-      auto const lane = threadIdx.x - 32;
-      if (lane < state->parent_inner_counts[0]) {
-        auto const local =
-          load_packed_neighbor(inner_graph, state->parent_bit_offsets[0], lane, n_bits);
-        auto const decoded = static_cast<std::uint64_t>(state->parent_subgraph_offsets[0]) + local;
-        if (decoded < graph_size) { store_child(static_cast<IndexT>(decoded), lane); }
-      }
-    }
-
-    if (threadIdx.x == 0) {
-      auto const current_parent_position =
-        parent_indices[0] == invalid_index ? 0u : static_cast<std::uint32_t>(parent_indices[0]);
-      auto const sharp_drop =
-        state->previous_parent_position > current_parent_position &&
-        state->previous_parent_position - current_parent_position >= sync_drop_threshold;
-      auto const window_value =
-        sharp_drop
-          ? 0u
-          : std::max(search_width,
-                     static_cast<std::uint32_t>(sync_window_scale * current_parent_position));
-      auto const sync_window = static_cast<std::uint16_t>(std::min(window_value, 0xffffu));
-
-      for (std::uint32_t i = 0; i < search_width; ++i) {
-        auto const parent_position = parent_indices[i];
-        auto const valid           = parent_position != invalid_index;
-        auto const parent =
-          valid ? static_cast<IndexT>(internal_topk[parent_position] & ~index_msb) : IndexT{};
-        state->parent_ids[i]   = parent;
-        state->parent_valid[i] = valid;
-      }
-
-      state->use_seed_cache = state->iteration == 0 && seeds != nullptr &&
-                              seed_cross_graph != nullptr && seed_lookup_keys != nullptr &&
-                              seed_lookup_values != nullptr && seed_lookup_capacity > 0 &&
-                              num_seeds > 0;
-      if (state->use_seed_cache) {
-        for (std::uint32_t i = 0; i < search_width; ++i) {
-          if (!state->parent_valid[i]) { continue; }
-          auto const seed_position        = this->seed_position(state->parent_ids[i]);
-          state->parent_seed_positions[i] = seed_position;
-          if (seed_position == num_seeds) {
-            state->use_seed_cache = false;
-            break;
-          }
-        }
-      }
-
-      if (!state->use_seed_cache) {
-        submit_parent_requests(queue,
-                               state,
-                               parent_indices,
-                               internal_topk,
-                               search_width,
-                               sync_window,
-                               traversed_hashmap,
-                               traversed_hash_bitlen);
-      }
-    }
-    // The one-parent path can consume ready rows while warp 1 prepares inner
-    // neighbors. Warp 0 reads the raw inner count independently below; the
-    // following join still protects all candidate writes and row descriptors.
-    if (!overlap_inner) { __syncthreads(); }
-
-    auto decode_inner = [&](std::uint32_t i) {
-      IndexT child               = invalid_index;
-      auto local                 = i;
-      std::uint32_t parent_index = 0;
-      for (; parent_index < search_width; ++parent_index) {
-        auto const count = state->parent_inner_counts[parent_index];
-        if (local < count) { break; }
-        local -= count;
-      }
-      if (parent_index < search_width && state->parent_valid[parent_index]) {
-        auto const local_neighbor =
-          load_packed_neighbor(inner_graph, state->parent_bit_offsets[parent_index], local, n_bits);
-        auto const decoded =
-          static_cast<std::uint64_t>(state->parent_subgraph_offsets[parent_index]) + local_neighbor;
-        if (decoded < graph_size) { child = static_cast<IndexT>(decoded); }
-      }
-      return child;
-    };
-
-    // The caller has acquired this row's ready sequence. A partial row remains
-    // pending until the rest of its neighbors fit in a later expansion.
-    auto consume_cross_row = [&](std::uint32_t& remaining) {
-      auto const& entry                     = state->pending.front();
-      auto const* row                       = result_row(queue, entry.reservation);
-      auto edge_count                       = std::min(row[0], cross_graph_degree);
-      auto const consumed                   = state->pending.consumed;
-      edge_count                            = edge_count > consumed ? edge_count - consumed : 0;
-      auto const take                       = std::min(edge_count, remaining);
-      auto const ready                      = state->ready_cross_count;
-      state->ready_cross_data[ready]        = row + 1 + consumed;
-      state->ready_cross_edge_counts[ready] = take;
-      ++state->ready_cross_count;
-      remaining -= take;
-
-      if (take < edge_count) {
-        state->pending.consumed += take;
-        return false;
-      }
-      state->pending.consumed          = 0;
-      state->ready_reservations[ready] = entry.reservation;
-      state->pending.pop();
-      return true;
-    };
-
-    if (threadIdx.x == 0) {
-      std::uint32_t inner_count = 0;
-      if (overlap_inner) {
-        if (state->parent_valid[0] && inner_graph != nullptr && inner_row_length != 0) {
-          auto const parent = state->parent_ids[0];
-          auto const row    = static_cast<std::uint64_t>(parent) / node_per_cacheline;
-          auto const col    = static_cast<std::uint32_t>(parent % node_per_cacheline);
-          inner_count       = inner_graph[row * inner_row_length + col];
-        }
-      } else {
-        for (std::uint32_t i = 0; i < search_width; ++i) {
-          inner_count += state->parent_inner_counts[i];
-        }
-      }
-      state->total_inner_children = inner_count;
-
-      auto remaining           = candidate_capacity(search_width) - inner_count;
-      state->ready_cross_count = 0;
-
-      if (state->use_seed_cache) {
-        auto const row_length = cross_graph_degree + 1;
-        for (std::uint32_t i = 0;
-             i < search_width && state->ready_cross_count < max_search_width && remaining > 0;
-             ++i) {
-          if (!state->parent_valid[i]) { continue; }
-          auto const* row = seed_cross_graph +
-                            static_cast<std::size_t>(state->parent_seed_positions[i]) * row_length;
-          auto const take = std::min(std::min(row[0], cross_graph_degree), remaining);
-          if (take == 0) { continue; }
-          auto const ready                      = state->ready_cross_count;
-          state->ready_cross_data[ready]        = row + 1;
-          state->ready_cross_edge_counts[ready] = take;
-          ++state->ready_cross_count;
-          remaining -= take;
-        }
-      } else {
-        auto available = state->pending.available();
-        auto deferred  = state->pending.size();
-        while (!state->pending.empty() && state->ready_cross_count < max_search_width &&
-               remaining > 0) {
-          auto& entry    = state->pending.front();
-          auto need_wait = available < search_width || deferred > entry.sync_window;
-          if (need_wait) {
-            while (!result_ready(queue, entry.reservation)) {}
-            ++available;
-            --deferred;
-          } else {
-            if (!result_ready(queue, entry.reservation)) { break; }
-          }
-
-          if (!consume_cross_row(remaining)) { break; }
-        }
-      }
-      state->total_children = candidate_capacity(search_width) - remaining;
-      state->previous_parent_position =
-        parent_indices[0] == invalid_index ? 0u : static_cast<std::uint32_t>(parent_indices[0]);
-    } else if (!overlap_inner && threadIdx.x >= 32) {
-      std::uint32_t inner_count = 0;
-      for (std::uint32_t p = 0; p < search_width; ++p) {
-        inner_count += state->parent_inner_counts[p];
-      }
-      for (std::uint32_t i = threadIdx.x - 32; i < inner_count; i += blockDim.x - 32) {
-        store_child(decode_inner(i), i);
-      }
-    }
-    __syncthreads();
-
-    // In the compacted multi-CTA path, include rows that became ready during
-    // inner-neighbor work. This pass never waits or expands the candidate budget.
-    // The single-CTA path retains its single readiness pass.
-    if (result_position != nullptr) {
-      if (threadIdx.x == 0 && !state->use_seed_cache) {
-        auto remaining = candidate_capacity(search_width) - state->total_children;
-        while (!state->pending.empty() && state->ready_cross_count < max_search_width &&
-               remaining > 0) {
-          if (!result_ready(queue, state->pending.front().reservation)) { break; }
-          if (!consume_cross_row(remaining)) { break; }
-        }
-        state->total_children = candidate_capacity(search_width) - remaining;
-      }
-      __syncthreads();
-    }
-
-    for (std::uint32_t i = threadIdx.x + state->total_inner_children; i < state->total_children;
-         i += blockDim.x) {
-      IndexT child = invalid_index;
-      auto local   = i - state->total_inner_children;
-      for (std::uint32_t ready = 0; ready < state->ready_cross_count; ++ready) {
-        auto const count = state->ready_cross_edge_counts[ready];
-        if (local < count) {
-          auto const decoded = state->ready_cross_data[ready][local];
-          if (decoded < graph_size) { child = static_cast<IndexT>(decoded); }
-          break;
-        }
-        local -= count;
-      }
-      store_child(child, i);
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-      if (!state->use_seed_cache) {
-        auto release_count = state->ready_cross_count;
-        if (state->pending.consumed != 0 && release_count > 0) { --release_count; }
-        for (std::uint32_t i = 0; i < release_count; ++i) {
-          release_deferred(queue, state->ready_reservations[i]);
-        }
-      }
-      ++state->iteration;
-    }
-    // PQ uses only the copied child IDs. The caller joins the CTA after expansion,
-    // before any thread can reuse iteration state or consume another queue row.
-
-    auto const team_size_bits = dataset_desc->team_size_bitshift_from_smem();
-    auto const offset =
-      result_position == nullptr ? 0u : static_cast<std::uint32_t>(result_position[0]);
-    auto const max_i = raft::round_up_safe(
-      state->total_children, cuvs::neighbors::cagra::detail::device::warp_size >> team_size_bits);
-    auto const args      = dataset_desc->args.load();
-    auto const lead_lane = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
-    for (std::uint32_t i = threadIdx.x >> team_size_bits; i < max_i;
-         i += blockDim.x >> team_size_bits) {
-      auto const position = i + offset;
-      auto const in_range =
-        i < state->total_children && (result_position == nullptr || position < max_result_position);
-      auto const child_id = in_range ? result_indices[position] : invalid_index;
-      auto const valid    = child_id != invalid_index;
-      auto const distance =
-        cuvs::neighbors::cagra::detail::compute_distance<DataT, IndexT, DistanceT>(
-          args, child_id, valid, team_size_bits);
-      __syncwarp();
-      if (in_range && lead_lane) {
-        result_distances[position] = valid ? distance : raft::upper_bound<DistanceT>();
-      }
-    }
-    return state->total_children;
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION auto expand(
-    IndexT* result_indices,
-    DistanceT* result_distances,
-    const cuvs::neighbors::cagra::detail::dataset_descriptor_base_t<DataT, IndexT, DistanceT>*
-      dataset_desc,
-    IndexT* visited_hashmap,
-    std::uint32_t visited_hash_bitlen,
-    IndexT* traversed_hashmap,
-    std::uint32_t traversed_hash_bitlen,
-    const IndexT* parent_indices,
-    const IndexT* internal_topk,
-    int* result_position,
-    int max_result_position) const -> std::uint32_t
-  {
-    return expand(result_indices,
-                  result_distances,
-                  dataset_desc,
-                  visited_hashmap,
-                  visited_hash_bitlen,
-                  parent_indices,
-                  internal_topk,
-                  1,
-                  traversed_hashmap,
-                  traversed_hash_bitlen,
-                  result_position,
-                  max_result_position);
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION void finalize() const
-  {
-    if (threadIdx.x == 0) {
-      while (!state->pending.empty()) {
-        auto const reservation = state->pending.front().reservation;
-        while (!result_ready(queue, reservation)) {}
-        release_deferred(queue, reservation);
-        state->pending.pop();
-      }
-      state->pending.consumed = 0;
-    }
-    __syncthreads();
-    if (threadIdx.x < 32) { reclaim_released_warp(queue); }
-    __syncthreads();
-  }
-};
 
 template <bool TopkByBitonicSort,
           bool BitonicSortAndMergeMultiWarps,
@@ -575,60 +67,305 @@ __device__ void search_kernel_jit(
   __shared__ graph_state<IndexT> state;
   auto const query_id = blockIdx.y;
   auto const queue_id = query_id % num_queues;
-  tiered_graph_provider<DataT, IndexT, DistanceT> provider{inner_graph,
-                                                           inner_row_length,
-                                                           node_per_cacheline,
-                                                           n_bits,
-                                                           subgraph_offsets,
-                                                           subgraph_ids,
-                                                           seeds,
-                                                           seed_cross_graph,
-                                                           seed_lookup_keys,
-                                                           seed_lookup_values,
-                                                           seed_lookup_capacity,
-                                                           num_seeds,
-                                                           queues[queue_id],
-                                                           graph_degree,
-                                                           cross_graph_degree,
-                                                           graph_size,
-                                                           sync_window_scale,
-                                                           sync_drop_threshold,
-                                                           &state};
-  cuvs::neighbors::cagra::detail::single_cta_search::search_core<TopkByBitonicSort,
-                                                                 BitonicSortAndMergeMultiWarps,
-                                                                 DataT,
-                                                                 IndexT,
-                                                                 DistanceT,
-                                                                 SourceIndexT>(
-    result_indices_ptr,
-    result_distances_ptr,
-    top_k,
-    queries_ptr,
-    provider,
-    graph_degree,
-    source_indices,
-    num_distillation,
+  tiered_graph<DataT, IndexT, DistanceT> graph{inner_graph,
+                                               inner_row_length,
+                                               node_per_cacheline,
+                                               n_bits,
+                                               subgraph_offsets,
+                                               subgraph_ids,
+                                               seeds,
+                                               seed_cross_graph,
+                                               seed_lookup_keys,
+                                               seed_lookup_values,
+                                               seed_lookup_capacity,
+                                               num_seeds,
+                                               queues[queue_id],
+                                               graph_degree,
+                                               cross_graph_degree,
+                                               graph_size,
+                                               sync_window_scale,
+                                               sync_drop_threshold,
+                                               &state};
+
+  namespace cagra_detail = cuvs::neighbors::cagra::detail;
+  namespace hashmap      = cagra_detail::hashmap;
+  namespace utils        = cagra_detail::utils;
+  using cagra_detail::setup_workspace;
+  using cagra_detail::device::compute_distance_to_random_nodes_jit;
+  using cuvs::neighbors::detail::sample_filter;
+  namespace device = cagra_detail::device;
+  using cagra_detail::single_cta_search::hashmap_restore;
+  using cagra_detail::single_cta_search::move_invalid_to_end_of_list;
+  using cagra_detail::single_cta_search::pickup_next_parents;
+  using cagra_detail::single_cta_search::post_filter;
+  using cagra_detail::single_cta_search::topk_by_bitonic_sort_and_merge;
+  using cagra_detail::single_cta_search::topk_by_radix_sort;
+
+  auto to_source_index = [source_indices](IndexT id) {
+    return source_indices ? source_indices[id] : static_cast<SourceIndexT>(id);
+  };
+
+  extern __shared__ uint8_t smem[];
+
+  // Explicit entry points are shared by all queries and never mixed with random nodes.
+  bool const fixed_seeds           = seeds != nullptr && num_seeds != 0;
+  auto const capacity              = internal_topk + graph.candidate_capacity(search_width);
+  auto const result_buffer_size    = fixed_seeds ? std::max(capacity, num_seeds) : capacity;
+  const auto result_buffer_size_32 = raft::round_up_safe<uint32_t>(result_buffer_size, 32);
+  const auto small_hash_size       = hashmap::get_size(small_hash_bitlen);
+
+  uint32_t smem_ws_size_in_bytes = dataset_desc->smem_ws_size_in_bytes();
+
+  auto smem_desc = setup_workspace<DataT, IndexT, DistanceT>(
+    dataset_desc,
+    smem,
+    query_stride == 0 ? queries_ptr
+                      : queries_ptr + static_cast<std::size_t>(query_id) * query_stride,
+    query_stride == 0 ? query_id : 0);
+
+  auto* __restrict__ result_indices_buffer =
+    reinterpret_cast<IndexT*>(smem + smem_ws_size_in_bytes);
+  auto* __restrict__ result_distances_buffer =
+    reinterpret_cast<DistanceT*>(result_indices_buffer + result_buffer_size_32);
+  auto* __restrict__ visited_hash_buffer =
+    reinterpret_cast<IndexT*>(result_distances_buffer + result_buffer_size_32);
+  auto* __restrict__ parent_list_buffer =
+    reinterpret_cast<IndexT*>(visited_hash_buffer + small_hash_size);
+  auto* __restrict__ topk_ws = reinterpret_cast<std::uint32_t*>(parent_list_buffer + search_width);
+  auto* terminate_flag       = reinterpret_cast<std::uint32_t*>(topk_ws + 3);
+  auto* __restrict__ smem_work_ptr = reinterpret_cast<std::uint32_t*>(terminate_flag + 1);
+
+  // A flag for filtering.
+  auto filter_flag = terminate_flag;
+
+  if (threadIdx.x == 0) {
+    terminate_flag[0] = 0;
+    topk_ws[0]        = ~0u;
+  }
+
+  // Init hashmap
+  IndexT* local_visited_hashmap_ptr;
+  if (small_hash_bitlen) {
+    local_visited_hashmap_ptr = visited_hash_buffer;
+  } else {
+    local_visited_hashmap_ptr = visited_hashmap + (hashmap::get_size(hash_bitlen) * blockIdx.y);
+  }
+  hashmap::init(local_visited_hashmap_ptr, hash_bitlen, 0);
+  graph.initialize();
+  __syncthreads();
+
+  auto const initial_candidate_count = fixed_seeds ? num_seeds : result_buffer_size;
+  compute_distance_to_random_nodes_jit<IndexT, DistanceT, DataT>(
+    result_indices_buffer,
+    result_distances_buffer,
+    smem_desc,
+    initial_candidate_count,
+    fixed_seeds ? 1u : num_distillation,
     rand_xor_mask,
     seeds,
     num_seeds,
-    visited_hashmap,
-    max_candidates,
-    max_itopk,
-    internal_topk,
-    search_width,
-    min_iterations,
-    max_iterations,
-    num_executed_iterations,
+    local_visited_hashmap_ptr,
     hash_bitlen,
-    small_hash_bitlen,
-    small_hash_reset_interval,
-    query_id,
-    query_id_offset,
-    dataset_desc,
-    filter_payload,
-    graph_size,
-    query_stride,
-    true);
+    (IndexT*)nullptr,
+    0,
+    0,
+    1,
+    graph_size);
+  // Bitonic sorting may store the last candidate in warp-rounded padding.
+  // Initialize the complete allocation, including slots outside the logical count.
+  for (std::uint32_t i = initial_candidate_count + threadIdx.x; i < result_buffer_size_32;
+       i += blockDim.x) {
+    result_indices_buffer[i]   = raft::upper_bound<IndexT>();
+    result_distances_buffer[i] = raft::upper_bound<DistanceT>();
+  }
+  __syncthreads();
+
+  std::uint32_t iter                             = 0;
+  std::uint32_t computed_children_this_iteration = result_buffer_size - internal_topk;
+  while (1) {
+    // sort
+    if constexpr (TopkByBitonicSort) {
+      assert(blockDim.x >= 64);
+      // Let idle warps clear the small table while the sorting warps work.
+      if ((iter + 1) % small_hash_reset_interval == 0) {
+        auto const reserved = BitonicSortAndMergeMultiWarps || max_candidates > 128 ? 64u : 32u;
+        hashmap::init(
+          local_visited_hashmap_ptr, hash_bitlen, blockDim.x > reserved ? reserved : 0u);
+      }
+
+      // For JIT version, we always check filter_flag at runtime since sample_filter is extern
+      if (*filter_flag != 0) {
+        // Move the filtered out index to the end of the itopk list
+        for (unsigned i = 0; i < search_width; i++) {
+          move_invalid_to_end_of_list(
+            result_indices_buffer, result_distances_buffer, internal_topk);
+        }
+        if (threadIdx.x == 0) { *terminate_flag = 0; }
+      }
+      topk_by_bitonic_sort_and_merge<BitonicSortAndMergeMultiWarps>(
+        result_distances_buffer,
+        result_indices_buffer,
+        max_itopk,
+        internal_topk,
+        result_distances_buffer + internal_topk,
+        result_indices_buffer + internal_topk,
+        max_candidates,
+        computed_children_this_iteration,
+        topk_ws,
+        (iter == 0));
+      __syncthreads();
+
+    } else {
+      // topk with radix block sort
+      topk_by_radix_sort<IndexT>{}(max_itopk,
+                                   internal_topk,
+                                   result_buffer_size,
+                                   reinterpret_cast<std::uint32_t*>(result_distances_buffer),
+                                   result_indices_buffer,
+                                   reinterpret_cast<std::uint32_t*>(result_distances_buffer),
+                                   result_indices_buffer,
+                                   nullptr,
+                                   topk_ws,
+                                   true,
+                                   smem_work_ptr);
+
+      // reset small-hash table
+      if ((iter + 1) % small_hash_reset_interval == 0) {
+        hashmap::init(local_visited_hashmap_ptr, hash_bitlen);
+      }
+    }
+    __syncthreads();
+
+    if (iter + 1 == max_iterations) { break; }
+
+    // pick up next parents
+    if (threadIdx.x < 32) {
+      pickup_next_parents<TopkByBitonicSort, IndexT>(
+        terminate_flag, parent_list_buffer, result_indices_buffer, internal_topk, search_width);
+    }
+
+    // restore small-hash table by putting internal-topk indices in it
+    if ((iter + 1) % small_hash_reset_interval == 0) {
+      const unsigned first_tid = ((blockDim.x <= 32) ? 0 : 32);
+
+      hashmap_restore(
+        local_visited_hashmap_ptr, hash_bitlen, result_indices_buffer, internal_topk, first_tid);
+    }
+    __syncthreads();
+
+    if (*terminate_flag && iter >= min_iterations) { break; }
+
+    __syncthreads();
+    // compute the norms between child nodes and query node using JIT version
+
+    computed_children_this_iteration = graph.expand(result_indices_buffer + internal_topk,
+                                                    result_distances_buffer + internal_topk,
+                                                    smem_desc,
+                                                    local_visited_hashmap_ptr,
+                                                    hash_bitlen,
+                                                    parent_list_buffer,
+                                                    result_indices_buffer,
+                                                    search_width);
+    __syncthreads();
+
+    // Tiered expansion may produce fewer children than its capacity. Clear both the
+    // unused tail read by radix selection and the padding used by bitonic sorting.
+    for (std::uint32_t i = internal_topk + computed_children_this_iteration + threadIdx.x;
+         i < result_buffer_size_32;
+         i += blockDim.x) {
+      result_indices_buffer[i]   = raft::upper_bound<IndexT>();
+      result_distances_buffer[i] = raft::upper_bound<DistanceT>();
+    }
+
+    // The filter-flag barrier below also orders these tail writes.
+    // Filtering - use extern sample_filter function
+    if (threadIdx.x == 0) { *filter_flag = 0; }
+    __syncthreads();
+
+    constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
+    const IndexT invalid_index        = utils::get_max_value<IndexT>();
+
+    for (unsigned p = threadIdx.x; p < search_width; p += blockDim.x) {
+      if (parent_list_buffer[p] != invalid_index) {
+        const auto parent_id = result_indices_buffer[parent_list_buffer[p]] & ~index_msb_1_mask;
+        if (!sample_filter<SourceIndexT>(query_id + query_id_offset,
+                                         to_source_index(parent_id),
+                                         filter_payload.sample_filter_data())) {
+          result_distances_buffer[parent_list_buffer[p]] = utils::get_max_value<DistanceT>();
+          result_indices_buffer[parent_list_buffer[p]]   = invalid_index;
+          *filter_flag                                   = 1;
+        }
+      }
+    }
+    __syncthreads();
+
+    iter++;
+  }
+
+  graph.finalize();
+
+  post_filter<TopkByBitonicSort, BitonicSortAndMergeMultiWarps>(
+    result_indices_buffer,
+    result_distances_buffer,
+    top_k,
+    internal_topk,
+    max_itopk,
+    computed_children_this_iteration,
+    max_candidates,
+    result_buffer_size,
+    local_visited_hashmap_ptr,
+    hash_bitlen,
+    topk_ws,
+    smem_work_ptr,
+    [&](IndexT node_id) {
+      return sample_filter<SourceIndexT>(
+        query_id + query_id_offset, to_source_index(node_id), filter_payload.sample_filter_data());
+    });
+
+  constexpr IndexT index_msb_1_mask = utils::gen_index_msb_1_mask<IndexT>::value;
+  // NB: The indices pointer is tagged with its element size.
+  const uint32_t index_element_tag = result_indices_ptr & 0x3;
+  result_indices_ptr ^= index_element_tag;
+  auto write_indices =
+    index_element_tag == 3
+      ? [](uintptr_t ptr,
+           uint32_t i,
+           SourceIndexT x) { reinterpret_cast<uint64_t*>(ptr)[i] = static_cast<uint64_t>(x); }
+    : index_element_tag == 2
+      ? [](uintptr_t ptr,
+           uint32_t i,
+           SourceIndexT x) { reinterpret_cast<uint32_t*>(ptr)[i] = static_cast<uint32_t>(x); }
+    : index_element_tag == 1
+      ? [](uintptr_t ptr,
+           uint32_t i,
+           SourceIndexT x) { reinterpret_cast<uint16_t*>(ptr)[i] = static_cast<uint16_t>(x); }
+      : [](uintptr_t ptr, uint32_t i, SourceIndexT x) {
+          reinterpret_cast<uint8_t*>(ptr)[i] = static_cast<uint8_t>(x);
+        };
+  for (std::uint32_t i = threadIdx.x; i < top_k; i += blockDim.x) {
+    unsigned j  = i + (top_k * query_id);
+    unsigned ii = i;
+    if constexpr (TopkByBitonicSort) { ii = device::swizzling(i); }
+    if (result_distances_ptr != nullptr) { result_distances_ptr[j] = result_distances_buffer[ii]; }
+
+    // FlowANN always writes a full-width sentinel. A 32-bit SourceIndexT
+    // cannot represent the all-ones sentinel of a 64-bit output.
+    if (result_indices_buffer[ii] == ~IndexT{0}) {
+      if (index_element_tag == 3) {
+        reinterpret_cast<uint64_t*>(result_indices_ptr)[j] = ~uint64_t{0};
+      } else {
+        write_indices(result_indices_ptr, j, ~SourceIndexT{0});
+      }
+      continue;
+    }
+    auto internal_index =
+      result_indices_buffer[ii] & ~index_msb_1_mask;  // clear most significant bit
+    auto source_index = to_source_index(internal_index);
+    write_indices(result_indices_ptr, j, source_index);
+  }
+  if (threadIdx.x == 0 && num_executed_iterations != nullptr) {
+    num_executed_iterations[query_id] = iter + 1;
+  }
 }
 
 }  // namespace cuvs::neighbors::cagra::experimental::flowann::detail
