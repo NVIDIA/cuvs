@@ -53,7 +53,6 @@
 namespace cuvs::neighbors::nn_descent::detail {
 
 using cuvs::preprocessing::quantize::bbq::bbq_code_layout;
-using cuvs::preprocessing::quantize::bbq::quantizer_view;
 using cuvs::preprocessing::quantize::bbq::detail::bbq_encoding_view_t;
 
 template <typename Index_t>
@@ -1301,7 +1300,6 @@ __device__ __forceinline__ void stage_neighbor_lists(Index_t* new_neighbors,
 
 template <bbq_code_layout DocumentLayout,
           bbq_code_layout QueryLayout,
-          typename DataT,
           typename Index_t,
           typename ID_t = InternalID_t<Index_t>,
           typename DistEpilogue_t>
@@ -1315,7 +1313,8 @@ RAFT_KERNEL __launch_bounds__(BLOCK_SIZE)
                              const int width,
                              bbq_encoding_view_t dataset_document,
                              bbq_encoding_view_t dataset_query,
-                             quantizer_view<const DataT> quantizer,
+                             uint32_t quantizer_dim,
+                             raft::device_scalar_view<const float, int64_t> centroid_norm_sq,
                              ID_t* graph,
                              DistData_t* dists,
                              int* locks,
@@ -1524,7 +1523,8 @@ RAFT_KERNEL __launch_bounds__(BLOCK_SIZE)
                            my_col_factors,
                            dataset_document,
                            dataset_query,
-                           quantizer,
+                           quantizer_dim,
+                           centroid_norm_sq,
                            metric,
                            dist_epilogue,
                            new_neighbors[row],
@@ -1616,7 +1616,8 @@ RAFT_KERNEL __launch_bounds__(BLOCK_SIZE)
                            my_old_col_factors,
                            dataset_document,
                            dataset_query,
-                           quantizer,
+                           quantizer_dim,
+                           centroid_norm_sq,
                            metric,
                            dist_epilogue,
                            new_neighbors[row],
@@ -1663,7 +1664,6 @@ RAFT_KERNEL __launch_bounds__(BLOCK_SIZE)
 // phase, not accumulated into shared memory every step like the scalar kernel.
 template <bbq_code_layout DocumentLayout,
           bbq_code_layout QueryLayout,
-          typename DataT,
           typename Index_t,
           typename ID_t = InternalID_t<Index_t>,
           typename DistEpilogue_t>
@@ -1686,7 +1686,8 @@ __launch_bounds__(BLOCK_SIZE)
                              const int width,
                              const bbq_encoding_view_t dataset_document,
                              const bbq_encoding_view_t dataset_query,
-                             const quantizer_view<const DataT> quantizer,
+                             uint32_t quantizer_dim,
+                             raft::device_scalar_view<const float, int64_t> centroid_norm_sq,
                              ID_t* graph,
                              DistData_t* dists,
                              int* locks,
@@ -1770,7 +1771,7 @@ __launch_bounds__(BLOCK_SIZE)
     cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_document));
   const int query_row_bytes = static_cast<int>(
     cuvs::preprocessing::quantize::bbq::detail::get_encoded_row_length(dataset_query));
-  const int promoted_row_bytes = static_cast<int>((quantizer.dim() + 1) / 2);
+  const int promoted_row_bytes = static_cast<int>((quantizer_dim + 1) / 2);
   const int n_tiles            = raft::ceildiv(promoted_row_bytes, BBQ_ROW_BYTES);
 
   const int warp_id_y = warp_id / WARPS_PER_DIM;
@@ -1840,7 +1841,8 @@ __launch_bounds__(BLOCK_SIZE)
                                                     my_col_factors,
                                                     dataset_document,
                                                     dataset_query,
-                                                    quantizer,
+                                                    quantizer_dim,
+                                                    centroid_norm_sq,
                                                     metric,
                                                     dist_epilogue,
                                                     doc_id,
@@ -2365,6 +2367,128 @@ void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_
   }
 }
 
+CUVS_EXPORT void check_bbq_wmma_arch();
+
+template <typename Index_t, typename DistEpilogue_t>
+void launch_local_join_bbq(cudaStream_t stream,
+                           size_t nrow,
+                           const Index_t* graph_new,
+                           const Index_t* rev_graph_new,
+                           const int2* sizes_new,
+                           const Index_t* graph_old,
+                           const Index_t* rev_graph_old,
+                           const int2* sizes_old,
+                           bbq_encoding_view_t dataset_document,
+                           bbq_encoding_view_t dataset_query,
+                           bbq_code_layout d_layout,
+                           bbq_code_layout q_layout,
+                           uint32_t quantizer_dim,
+                           raft::device_scalar_view<const float, int64_t> centroid_norm_sq,
+                           InternalID_t<Index_t>* graph,
+                           DistData_t* dists,
+                           int* locks,
+                           cuvs::distance::DistanceType metric,
+                           DistEpilogue_t dist_epilogue)
+{
+  const bool self_join = d_layout == q_layout;
+
+  // One launch site for both kernels: they take identical arguments, and the query's layout picks
+  // the path -- packed_4b is the only layout the int4 tensor-core kernel is dispatched for.
+  auto launch = [&](auto document_layout, auto query_layout) {
+    constexpr auto D       = decltype(document_layout)::value;
+    constexpr auto Q       = decltype(query_layout)::value;
+    auto launch_local_join = [&](auto kernel) {
+      kernel<<<nrow, BLOCK_SIZE, 0, stream>>>(graph_new,
+                                              rev_graph_new,
+                                              sizes_new,
+                                              graph_old,
+                                              rev_graph_old,
+                                              sizes_old,
+                                              NUM_SAMPLES,
+                                              dataset_document,
+                                              dataset_query,
+                                              quantizer_dim,
+                                              centroid_norm_sq,
+                                              graph,
+                                              dists,
+                                              locks,
+                                              metric,
+                                              dist_epilogue);
+    };
+    // Naming a kernel rather than launching it directly leaves the trailing template parameters
+    // nothing to deduce from, so they are spelled out here.
+    using kernel_id_t = InternalID_t<Index_t>;
+    if constexpr (Q == bbq_code_layout::packed_4b) {
+      launch_local_join(local_join_kernel_bbq_wmma<D, Q, Index_t, kernel_id_t, DistEpilogue_t>);
+    } else {
+      launch_local_join(local_join_kernel_bbq_simt<D, Q, Index_t, kernel_id_t, DistEpilogue_t>);
+    }
+  };
+  if (self_join) {
+    switch (d_layout) {
+      case bbq_code_layout::packed_1b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{});
+        break;
+      case bbq_code_layout::transposed_2b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
+        break;
+      case bbq_code_layout::packed_4b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
+        break;
+      case bbq_code_layout::packed_7b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{});
+        break;
+      case bbq_code_layout::packed_8b:
+        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{},
+               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{});
+        break;
+      default: RAFT_FAIL("Unsupported BBQ layout for symmetric local join on this branch.");
+    }
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::packed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_2b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
+  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
+  } else if (d_layout == bbq_code_layout::transposed_2b &&
+             q_layout == bbq_code_layout::transposed_4b) {
+    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
+           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
+  } else {
+    RAFT_FAIL("Unsupported BBQ layout pair for asymmetric local join.");
+  }
+}
+
+#ifndef CUVS_NN_DESCENT_BBQ_INST
+extern template CUVS_EXPORT void launch_local_join_bbq<int, raft::identity_op>(
+  cudaStream_t stream,
+  size_t nrow,
+  const int* graph_new,
+  const int* rev_graph_new,
+  const int2* sizes_new,
+  const int* graph_old,
+  const int* rev_graph_old,
+  const int2* sizes_old,
+  bbq_encoding_view_t dataset_document,
+  bbq_encoding_view_t dataset_query,
+  bbq_code_layout d_layout,
+  bbq_code_layout q_layout,
+  uint32_t quantizer_dim,
+  raft::device_scalar_view<const float, int64_t> centroid_norm_sq,
+  InternalID_t<int>* graph,
+  DistData_t* dists,
+  int* locks,
+  cuvs::distance::DistanceType metric,
+  raft::identity_op dist_epilogue);
+#endif
+
 template <typename Data_t, typename Index_t>
 template <typename DistEpilogue_t>
 void GNND<Data_t, Index_t>::local_join(
@@ -2411,80 +2535,25 @@ void GNND<Data_t, Index_t>::local_join(
                "BBQ local join requires dataset dim to be a multiple of 32, got %lld",
                static_cast<long long>(document.dim()));
 
-  // One launch site for both kernels: they take identical arguments, and the query's layout picks
-  // the path -- packed_4b is the only layout the int4 tensor-core kernel is dispatched for.
-  auto launch = [&](auto document_layout, auto query_layout) {
-    constexpr auto D       = decltype(document_layout)::value;
-    constexpr auto Q       = decltype(query_layout)::value;
-    auto launch_local_join = [&](auto kernel) {
-      kernel<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
-                                               h_rev_graph_new_.data_handle(),
-                                               d_list_sizes_new_.data_handle(),
-                                               h_graph_old_.data_handle(),
-                                               h_rev_graph_old_.data_handle(),
-                                               d_list_sizes_old_.data_handle(),
-                                               NUM_SAMPLES,
-                                               document.data_view(),
-                                               query.data_view(),
-                                               quantizer,
-                                               graph_buffer_.data_handle(),
-                                               dists_buffer_.data_handle(),
-                                               d_locks_.data_handle(),
-                                               build_config_.metric,
-                                               dist_epilogue);
-    };
-    // Naming a kernel rather than launching it directly leaves the trailing template parameters
-    // nothing to deduce from, so they are spelled out here.
-    using kernel_data_t = std::remove_const_t<Data_t>;
-    using kernel_id_t   = InternalID_t<Index_t>;
-    if constexpr (Q == bbq_code_layout::packed_4b) {
-      launch_local_join(
-        local_join_kernel_bbq_wmma<D, Q, kernel_data_t, Index_t, kernel_id_t, DistEpilogue_t>);
-    } else {
-      launch_local_join(
-        local_join_kernel_bbq_simt<D, Q, kernel_data_t, Index_t, kernel_id_t, DistEpilogue_t>);
-    }
-  };
-  if (self_join) {
-    switch (d_layout) {
-      case bbq_code_layout::packed_1b:
-        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
-               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{});
-        break;
-      case bbq_code_layout::transposed_2b:
-        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
-               std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
-        break;
-      case bbq_code_layout::packed_4b:
-        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{},
-               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
-        break;
-      case bbq_code_layout::packed_7b:
-        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{},
-               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_7b>{});
-        break;
-      case bbq_code_layout::packed_8b:
-        launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{},
-               std::integral_constant<bbq_code_layout, bbq_code_layout::packed_8b>{});
-        break;
-      default: RAFT_FAIL("Unsupported BBQ layout for symmetric local join on this branch.");
-    }
-  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::packed_4b) {
-    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
-           std::integral_constant<bbq_code_layout, bbq_code_layout::packed_4b>{});
-  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_2b) {
-    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
-           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{});
-  } else if (d_layout == bbq_code_layout::packed_1b && q_layout == bbq_code_layout::transposed_4b) {
-    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::packed_1b>{},
-           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
-  } else if (d_layout == bbq_code_layout::transposed_2b &&
-             q_layout == bbq_code_layout::transposed_4b) {
-    launch(std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_2b>{},
-           std::integral_constant<bbq_code_layout, bbq_code_layout::transposed_4b>{});
-  } else {
-    RAFT_FAIL("Unsupported BBQ layout pair for asymmetric local join.");
-  }
+  launch_local_join_bbq<Index_t, DistEpilogue_t>(stream,
+                                                 nrow_,
+                                                 graph_.h_graph_new.data_handle(),
+                                                 h_rev_graph_new_.data_handle(),
+                                                 d_list_sizes_new_.data_handle(),
+                                                 h_graph_old_.data_handle(),
+                                                 h_rev_graph_old_.data_handle(),
+                                                 d_list_sizes_old_.data_handle(),
+                                                 document.data_view(),
+                                                 query.data_view(),
+                                                 d_layout,
+                                                 q_layout,
+                                                 quantizer.dim(),
+                                                 quantizer.centroid_norm_sq,
+                                                 graph_buffer_.data_handle(),
+                                                 dists_buffer_.data_handle(),
+                                                 d_locks_.data_handle(),
+                                                 build_config_.metric,
+                                                 dist_epilogue);
 }
 
 template <typename Data_t, typename Index_t>
@@ -2865,6 +2934,26 @@ void GNND<Data_t, Index_t>::build(
   }
 }
 
+#ifndef CUVS_NN_DESCENT_GNND_INST
+extern template class CUVS_EXPORT GNND<const float, int>;
+extern template void GNND<const float, int>::build<raft::identity_op>(
+  const float* data,
+  const int nrow,
+  int* output_graph,
+  bool return_distances,
+  float* output_distances,
+  raft::identity_op dist_epilogue);
+extern template void GNND<const float, int>::build<raft::identity_op>(
+  cuvs::neighbors::device_bbq_dataset_view<float, int64_t> document,
+  std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>> query,
+  int* output_graph,
+  bool return_distances,
+  float* output_distances,
+  raft::identity_op dist_epilogue);
+extern template void GNND<const float, int>::local_join<raft::identity_op>(
+  cudaStream_t stream, raft::identity_op dist_epilogue);
+#endif
+
 /**
  * Builds the graph of the rows of @p document from the distances between their @p document codes
  * and their @p query codes; a symmetric build passes no @p query.
@@ -2897,20 +2986,7 @@ void build_bbq(raft::resources const& res,
   // packed_4b is the only layout dispatched to local_join_kernel_bbq_wmma, and the int4 MMA that
   // kernel is built around only exists from sm_75 on.
   if (document_layout == bbq_code_layout::packed_4b || query_layout == bbq_code_layout::packed_4b) {
-    auto kernel       = local_join_kernel_bbq_wmma<bbq_code_layout::packed_4b,
-                                                   bbq_code_layout::packed_4b,
-                                                   DataT,
-                                                   int,
-                                                   InternalID_t<int>,
-                                                   raft::identity_op>;
-    auto runtime_arch = raft::util::arch::kernel_virtual_arch(reinterpret_cast<void*>(kernel));
-    RAFT_EXPECTS(
-      raft::util::arch::SM_range(raft::util::arch::SM_75(), raft::util::arch::SM_future())
-        .contains(runtime_arch),
-      "The BBQ packed_4b layout requires int4 tensor cores (compute capability 7.5 or newer), but "
-      "the local join kernel resolves to %d.%d here. Use transposed_4b for 4-bit codes instead.",
-      runtime_arch.value() / 100,
-      (runtime_arch.value() / 10) % 10);
+    check_bbq_wmma_arch();
   }
 
   size_t extended_graph_degree;

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define CUVS_NN_DESCENT_GNND_INST
+
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <neighbors/detail/nn_descent_gnnd.hpp>
 #include <neighbors/detail/reachability.cuh>

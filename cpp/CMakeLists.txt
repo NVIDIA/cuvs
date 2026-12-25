@@ -1572,6 +1572,7 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/knn_merge_parts.cu
     src/neighbors/nn_descent.cu
     ${nn_descent_inst_files}
+    src/neighbors/nn_descent_bbq.cu
     src/neighbors/nn_descent_gnnd_inst.cu
     src/neighbors/nn_descent_index.cpp
     ${refine_device_inst_files}
