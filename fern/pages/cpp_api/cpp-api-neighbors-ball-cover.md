@@ -36,7 +36,7 @@ struct index : cuvs::neighbors::index {
 | `n` | `int64_t` |  |
 | `n_landmarks` | `int64_t` |  |
 | `X` | `raft::device_matrix_view<const float, idx_t, raft::row_major>` |  |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 
 ## Random Ball Cover algorithm
 

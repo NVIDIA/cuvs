@@ -117,7 +117,7 @@ uint32_t dim);
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `n_lists` |  | `uint32_t` |  |
 | `adaptive_centers` |  | `bool` |  |
 | `conservative_memory_allocation` |  | `bool` |  |
@@ -151,7 +151,7 @@ cuvs::distance::DistanceType metric() const noexcept;
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-ivf-flat-index-adaptive-centers"></a>
 ### neighbors::ivf_flat::index::adaptive_centers

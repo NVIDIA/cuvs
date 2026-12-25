@@ -62,7 +62,7 @@ Constructs a brute force index from a dataset. This lets us precompute norms for
 | `res` |  | `raft::resources const&` |  |
 | `dataset_view` |  | `raft::host_matrix_view<const T, int64_t, raft::row_major>` |  |
 | `norms` |  | `std::optional<raft::device_vector<DistT, int64_t>>&&` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -88,7 +88,7 @@ DistT metric_arg = 0.0);
 | `res` |  | `raft::resources const&` |  |
 | `dataset` |  | `raft::device_matrix<T, int64_t, raft::row_major>&&` |  |
 | `norms` |  | `std::optional<raft::device_vector<DistT, int64_t>>&&` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -116,7 +116,7 @@ Constructs a brute force index from a dataset. This lets us precompute norms for
 | `res` |  | `raft::resources const&` |  |
 | `dataset_view` |  | `raft::device_matrix_view<const T, int64_t, raft::row_major>` |  |
 | `norms` |  | `std::optional<raft::device_vector<DistT, int64_t>>&&` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -144,7 +144,7 @@ This class stores a non-owning reference to the dataset and norms. Having precom
 | `res` |  | `raft::resources const&` |  |
 | `dataset_view` |  | `raft::device_matrix_view<const T, int64_t, raft::row_major>` |  |
 | `norms_view` |  | `std::optional<raft::device_vector_view<const DistT, int64_t>>` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -172,7 +172,7 @@ Constructs a brute force index from a dataset. This lets us precompute norms for
 | `res` |  | `raft::resources const&` |  |
 | `dataset_view` |  | `raft::device_matrix_view<const T, int64_t, raft::col_major>` |  |
 | `norms` |  | `std::optional<raft::device_vector<DistT, int64_t>>&&` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -200,7 +200,7 @@ This class stores a non-owning reference to the dataset and norms, with the data
 | `res` |  | `raft::resources const&` |  |
 | `dataset_view` |  | `raft::device_matrix_view<const T, int64_t, raft::col_major>` |  |
 | `norms_view` |  | `std::optional<raft::device_vector_view<const DistT, int64_t>>` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `DistT` | Default: `0.0`. |
 
 **Returns**
@@ -271,7 +271,7 @@ cuvs::distance::DistanceType metric() const noexcept;
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-brute-force-index-metric-arg"></a>
 ### neighbors::brute_force::index::metric_arg
@@ -532,7 +532,7 @@ T metric_arg);
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `dataset` |  | `raft::device_csr_matrix_view<const T, IdxT, IdxT, IdxT>` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) |  |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) |  |
 | `metric_arg` |  | `T` |  |
 
 **Returns**
@@ -550,7 +550,7 @@ cuvs::distance::DistanceType metric() const noexcept;
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-brute-force-sparse-index-metric-arg"></a>
 ### neighbors::brute_force::sparse_index::metric_arg

@@ -71,7 +71,7 @@ cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded);
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `graph_degree` |  | `size_t` | output graph degree<br />Default: `64`. |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
 
 **Returns**
 
@@ -114,7 +114,7 @@ This constructor creates an nn-descent index which is a knn-graph in host memory
 | `n_rows` |  | `int64_t` | number of rows in knn-graph |
 | `n_cols` |  | `int64_t` | number of cols in knn-graph |
 | `return_distances` |  | `bool` | whether to return distances<br />Default: `false`. |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
 
 **Returns**
 
@@ -141,7 +141,7 @@ This constructor creates an nn-descent index using a user allocated host memory 
 | `res` |  | `raft::resources const&` | raft::resources is an object managing resources |
 | `graph_view` |  | `raft::host_matrix_view<IdxT, int64_t, raft::row_major>` | raft::host_matrix_view&lt;IdxT, int64_t, raft::row_major&gt; for storing knn-graph |
 | `distances_view` |  | `std::optional<raft::device_matrix_view<float, int64_t, row_major>>` | optional raft::device_matrix_view&lt;float, int64_t, row_major&gt; for storing distances<br />Default: `std::nullopt`. |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use<br />Default: `cuvs::distance::DistanceType::L2Expanded`. |
 
 **Returns**
 
@@ -158,7 +158,7 @@ Distance metric used for clustering.
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-nn-descent-index-size"></a>
 ### neighbors::nn_descent::index::size

@@ -96,7 +96,7 @@ struct quantizer_view {
 | --- | --- | --- |
 | `centroid` | `raft::device_vector_view<T, int64_t>` | Centroid shared by every row; rows are encoded relative to it. |
 | `layout` | [`bbq_code_layout`](/api-reference/cpp-api-preprocessing-quantize-bbq#preprocessing-quantize-bbq-bbq-code-layout) | Code layout of the encoded rows. |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric the per-row additional corrections are computed for. |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Metric the per-row additional corrections are computed for. |
 
 <a id="preprocessing-quantize-bbq-quantizer-view-quantizer-view-u"></a>
 ### preprocessing::quantize::bbq::quantizer_view::quantizer_view&lt;U&gt;
@@ -141,7 +141,7 @@ struct quantizer {
 | `centroid` | `raft::device_vector<T, int64_t>` | Centroid shared by every row; rows are encoded relative to it. |
 | `centroid_norm_sq` | `raft::device_scalar<float, int64_t>` | Squared L2 norm of the centroid, \|\|c\|\|^2. |
 | `layout` | [`bbq_code_layout`](/api-reference/cpp-api-preprocessing-quantize-bbq#preprocessing-quantize-bbq-bbq-code-layout) | Code layout of the encoded rows. |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric the per-row additional corrections are computed for. |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Metric the per-row additional corrections are computed for. |
 
 <a id="preprocessing-quantize-bbq-params"></a>
 ### preprocessing::quantize::bbq::params
@@ -160,7 +160,7 @@ struct params {
 | Name | Type | Description |
 | --- | --- | --- |
 | `layout` | [`bbq_code_layout`](/api-reference/cpp-api-preprocessing-quantize-bbq#preprocessing-quantize-bbq-bbq-code-layout) | The code layout of the encoded rows. |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Used for selecting the per-row additional correction: \|\|x - c\|\|^2 for L2, x.c otherwise. |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Used for selecting the per-row additional correction: \|\|x - c\|\|^2 for L2, x.c otherwise. |
 | `lambda` | `float` | Relative interval weight of the quantization error against the norm-preserving term of the loss. |
 | `iters` | `int` | Coordinate descent iterations per row. |
 

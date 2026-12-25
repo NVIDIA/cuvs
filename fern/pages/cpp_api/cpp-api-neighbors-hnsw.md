@@ -136,7 +136,7 @@ HnswOutputFormat output_format = HnswOutputFormat::HNSWLIB);
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `dim` | in | `int` | dimensions of the training dataset |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
 | `hierarchy` | in | [`HnswHierarchy`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-hnswhierarchy) | hierarchy used for upper HNSW layers<br />Default: `HnswHierarchy::NONE`. |
 | `output_format` | in | [`HnswOutputFormat`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-hnswoutputformat) | output artifact format<br />Default: `HnswOutputFormat::HNSWLIB`. |
 
@@ -912,7 +912,7 @@ Usage example:
 | `params` | in | [`const index_params&`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index-params) | hnsw index parameters |
 | `filename` | in | `const std::string&` | path to the HNSWLIB artifact |
 | `dim` | in | `int` | dimensions of the training dataset |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
 | `index` | out | [`index<float>**`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index) | hnsw index |
 
 **Returns**
@@ -942,7 +942,7 @@ Usage example:
 | `params` | in | [`const index_params&`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index-params) | hnsw index parameters |
 | `filename` | in | `const std::string&` | path to the HNSWLIB artifact |
 | `dim` | in | `int` | dimensions of the training dataset |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
 | `index` | out | [`index<half>**`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index) | hnsw index |
 
 **Returns**
@@ -972,7 +972,7 @@ Usage example:
 | `params` | in | [`const index_params&`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index-params) | hnsw index parameters |
 | `filename` | in | `const std::string&` | path to the HNSWLIB artifact |
 | `dim` | in | `int` | dimensions of the training dataset |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
 | `index` | out | [`index<uint8_t>**`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index) | hnsw index |
 
 **Returns**
@@ -1002,7 +1002,7 @@ Usage example:
 | `params` | in | [`const index_params&`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index-params) | hnsw index parameters |
 | `filename` | in | `const std::string&` | path to the HNSWLIB artifact |
 | `dim` | in | `int` | dimensions of the training dataset |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to search. Supported metrics ("L2Expanded", "InnerProduct") |
 | `index` | out | [`index<int8_t>**`](/api-reference/cpp-api-neighbors-hnsw#neighbors-hnsw-index) | hnsw index |
 
 **Returns**
