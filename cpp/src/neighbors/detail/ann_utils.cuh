@@ -15,7 +15,9 @@
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
+#ifdef __CUDACC__
 #include <raft/util/cuda_utils.cuh>
+#endif
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -159,6 +161,7 @@ struct config<int8_t> {
   static constexpr double kDivisor = 128.0;
 };
 
+#ifdef __CUDACC__
 /**
  * @brief Converting values between the types taking into account scaling factors
  * for the integral types.
@@ -1271,5 +1274,7 @@ auto make_batch_load_iterator(raft::resources const& res,
                                            initialize,
                                            host_writeback);
 }
+
+#endif  // __CUDACC__
 
 }  // namespace cuvs::spatial::knn::detail::utils

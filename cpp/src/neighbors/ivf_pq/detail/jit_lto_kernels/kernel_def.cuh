@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,9 @@
 #include <cstdint>
 
 #include <cuvs/neighbors/ivf_pq.hpp>
+#ifdef __CUDACC__
 #include <neighbors/sample_filter.cuh>
+#endif
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

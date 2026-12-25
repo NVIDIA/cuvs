@@ -5,7 +5,9 @@
 
 #pragma once
 
+#ifdef __CUDACC__
 #include "../../sample_filter.cuh"
+#endif
 #include "sample_filter_utils.cuh"
 #include "search_multi_cta_kernel.cuh"
 #include "search_multi_cta_kernel_launcher_jit.cuh"

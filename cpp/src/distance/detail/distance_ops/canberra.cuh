@@ -1,12 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/core/operators.hpp>            // raft::abs
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include <raft/core/operators.hpp>  // raft::abs
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 #include <cuda_fp16.h>
 
@@ -39,6 +44,7 @@ struct canberra_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     if constexpr ((std::is_same_v<AccT, float> && std::is_same_v<DataT, half>)) {
@@ -67,6 +73,7 @@ struct canberra_distance_op {
   {
     return;
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

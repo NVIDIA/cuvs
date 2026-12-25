@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
-#include <raft/core/operators.hpp>            // raft::sqrt
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include <cstddef>
+#include <raft/core/operators.hpp>  // raft::sqrt
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -37,6 +42,7 @@ struct hellinger_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     // This is sqrt(x) * sqrt(y).
@@ -62,6 +68,7 @@ struct hellinger_distance_op {
       }
     }
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

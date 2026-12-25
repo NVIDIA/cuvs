@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#ifdef __CUDACC__
 // Device-only includes - no host-side headers
 #include "../../neighbors_device_intrinsics.cuh"
 #include "../bitonic.hpp"
@@ -12,8 +13,10 @@
 #include "../hashmap.hpp"
 #include "../utils.hpp"
 
-#include <raft/core/detail/macros.hpp>
 #include <raft/util/warp_primitives.cuh>
+#endif
+
+#include <raft/core/detail/macros.hpp>
 
 #include <raft/util/integer_utils.hpp>
 
@@ -93,6 +96,7 @@ struct alignas(kCacheLineBytes) job_desc_t {
   cuda::atomic<bool, cuda::thread_scope_system> completion_flag;
 };
 
+#ifdef __CUDACC__
 // Pick up next parent nodes from the internal topk list
 template <bool TOPK_BY_BITONIC_SORT, class INDEX_T>
 RAFT_DEVICE_INLINE_FUNCTION void pickup_next_parents(std::uint32_t* const terminate_flag,
@@ -676,5 +680,7 @@ RAFT_DEVICE_INLINE_FUNCTION void hashmap_restore(INDEX_T* const hashmap_ptr,
     hashmap::insert(hashmap_ptr, hashmap_bitlen, key);
   }
 }
+
+#endif  // __CUDACC__
 
 }  // namespace cuvs::neighbors::cagra::detail::single_cta_search

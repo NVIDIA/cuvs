@@ -1,12 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuvs/detail/jit_lto/ivf_pq/compute_similarity_fragments.hpp>
+#include <cuvs/neighbors/common.hpp>
 #include <neighbors/ivf_pq/ivf_pq_compute_similarity_impl.cuh>
 #include <neighbors/ivf_pq/ivf_pq_fp_8bit.cuh>
-#include <neighbors/sample_filter.cuh>
 
 namespace {
 

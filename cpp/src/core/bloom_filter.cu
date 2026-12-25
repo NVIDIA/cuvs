@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../neighbors/detail/cagra/cagra_filter_payload.hpp"
 #include "../neighbors/detail/sample_filter_data.cuh"
 #include <cuvs/core/bloom_filter.hpp>
 
@@ -224,6 +225,17 @@ bloom_filter_data_t<std::uint32_t> bloom_filter_factory::make(
   cuvs::core::bloom_filter const& filter)
 {
   return bloom_filter_data_t<std::uint32_t>{get_bloom_filter_impl(filter).filter.ref()};
+}
+
+void* bloom_filter_factory::get_cagra_device_payload(cuvs::core::bloom_filter const& filter,
+                                                     cudaStream_t stream)
+{
+  return cuvs::neighbors::cagra::detail::get_cagra_device_payload(make(filter), stream);
+}
+
+std::uint64_t bloom_filter_factory::get_cagra_payload_hash(cuvs::core::bloom_filter const& filter)
+{
+  return cuvs::neighbors::cagra::detail::cagra_payload_hash(make(filter));
 }
 
 }  // namespace cuvs::neighbors::detail

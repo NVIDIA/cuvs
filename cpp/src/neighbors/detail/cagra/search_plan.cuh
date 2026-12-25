@@ -21,7 +21,10 @@
 #include <cuvs/distance/distance.hpp>
 
 #include <cuvs/neighbors/cagra.hpp>
+#include <raft/util/integer_utils.hpp>
+#ifdef __CUDACC__
 #include <raft/util/pow2_utils.cuh>
+#endif
 
 #include <optional>
 #include <tuple>
@@ -217,17 +220,20 @@ struct search_plan_impl : public search_plan_impl_base {
     uint32_t _max_iterations = max_iterations;
     if (max_iterations == 0) {
       if (algo == search_algo::MULTI_CTA) {
-        constexpr size_t mc_itopk_size  = 32;
-        const size_t minimum_depth      = 16;
-        const auto effective_itopk_size = raft::ceildiv(itopk_size, mc_itopk_size) * mc_itopk_size;
+        constexpr size_t mc_itopk_size = 32;
+        const size_t minimum_depth     = 16;
+        const auto effective_itopk_size =
+          raft::div_rounding_up_safe(itopk_size, mc_itopk_size) * mc_itopk_size;
         // In multi-CTA algo, search_width and itopk are both knobs on num_ctas
-        const auto num_ctas = max(search_width, raft::ceildiv(effective_itopk_size, mc_itopk_size));
+        const auto num_ctas =
+          std::max(search_width, raft::div_rounding_up_safe(effective_itopk_size, mc_itopk_size));
 
         // Shrink max_iterations when num_ctas is large. In multi-CTA algo, larger num_ctas implies
         // both more width and depth
-        _max_iterations = minimum_depth + raft::ceildiv(mc_itopk_size - minimum_depth, num_ctas);
+        _max_iterations =
+          minimum_depth + raft::div_rounding_up_safe(mc_itopk_size - minimum_depth, num_ctas);
         // Compensate for the difficult case of large topk
-        _max_iterations += raft::ceildiv(static_cast<size_t>(topk), mc_itopk_size);
+        _max_iterations += raft::div_rounding_up_safe(static_cast<size_t>(topk), mc_itopk_size);
       } else {
         _max_iterations = itopk_size / search_width;
       }
@@ -266,7 +272,7 @@ struct search_plan_impl : public search_plan_impl_base {
     if (algo == search_algo::MULTI_CTA) {
       const uint32_t mc_itopk_size = 32;
       const uint32_t mc_num_cta_per_query =
-        max(search_width, raft::ceildiv(itopk_size, (size_t)mc_itopk_size));
+        std::max(search_width, raft::div_rounding_up_safe(itopk_size, (size_t)mc_itopk_size));
       RAFT_LOG_DEBUG("# mc_itopk_size: %u", mc_itopk_size);
       RAFT_LOG_DEBUG("# mc_num_cta_per_query: %u", mc_num_cta_per_query);
       //

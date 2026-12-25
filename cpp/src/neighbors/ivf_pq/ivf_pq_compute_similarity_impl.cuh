@@ -5,21 +5,30 @@
 
 #pragma once
 
+#ifdef __CUDACC__
 #include "../ivf_common.cuh"     // dummy_block_sort_t
 #include "../sample_filter.cuh"  // none_sample_filter
 #include "detail/jit_lto_kernels/block_sort.cuh"
+#endif
 #include "detail/jit_lto_kernels/compute_similarity_planner.hpp"
 #include "detail/jit_lto_kernels/kernel_def.cuh"
 #include "ivf_pq_compute_similarity.hpp"  // cuvs::neighbors::ivf_pq::detail::selected
 #include "ivf_pq_fp_8bit.cuh"
 #include <cuvs/distance/distance.hpp>  // cuvs::distance::DistanceType
 #include <cuvs/neighbors/common.hpp>
-#include <cuvs/neighbors/ivf_pq.hpp>               // codebook_gen
-#include <raft/matrix/detail/select_warpsort.cuh>  // matrix::detail::select::warpsort::warp_sort_distributed
+#include <cuvs/neighbors/ivf_pq.hpp>         // codebook_gen
 #include <raft/util/cuda_rt_essentials.hpp>  // RAFT_CUDA_TRY
-#include <raft/util/device_atomics.cuh>      // raft::atomicMin
-#include <raft/util/pow2_utils.cuh>          // raft::Pow2
-#include <raft/util/vectorized.cuh>          // raft::TxN_t
+#include <raft/util/integer_utils.hpp>       // raft::round_up_safe, raft::div_rounding_up_safe
+#ifdef __CUDACC__
+#include <raft/matrix/detail/select_warpsort.cuh>  // matrix::detail::select::warpsort::warp_sort_distributed
+#include <raft/util/device_atomics.cuh>            // raft::atomicMin
+#include <raft/util/pow2_utils.cuh>                // raft::Pow2
+#include <raft/util/vectorized.cuh>                // raft::TxN_t
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 #include <cuda/stream>  // cuda::stream_ref
 
@@ -67,10 +76,9 @@ constexpr inline auto estimate_carveout(double shmem_fraction,
                                         size_t shmem_per_block,
                                         const cudaDeviceProp& dev_props) -> int
 {
-  using shmem_unit = raft::Pow2<128>;
-  size_t m         = shmem_unit::roundUp(shmem_per_block);
-  size_t r         = dev_props.reservedSharedMemPerBlock;
-  size_t s         = dev_props.sharedMemPerMultiprocessor;
+  size_t m = raft::round_up_safe<size_t>(shmem_per_block, 128);
+  size_t r = dev_props.reservedSharedMemPerBlock;
+  size_t s = dev_props.sharedMemPerMultiprocessor;
   return (size_t(100 * s * m * shmem_fraction) - (m - 1) * r) / (s * (m + r));
 }
 
@@ -243,8 +251,6 @@ auto get_compute_similarity_launcher(uint32_t pq_bits, uint32_t k_max)
 
 /** Estimate the occupancy for the given kernel on the given device. */
 struct occupancy_t {
-  using shmem_unit = raft::Pow2<128>;
-
   int blocks_per_sm = 0;
   double occupancy  = 0.0;
   double shmem_use  = 1.0;
@@ -258,7 +264,7 @@ struct occupancy_t {
     RAFT_CUDA_TRY(
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, n_threads, smem));
     occupancy = double(blocks_per_sm * n_threads) / double(dev_props.maxThreadsPerMultiProcessor);
-    shmem_use = double(shmem_unit::roundUp(smem) * blocks_per_sm) /
+    shmem_use = double(raft::round_up_safe<size_t>(smem, 128) * blocks_per_sm) /
                 double(dev_props.sharedMemPerMultiprocessor);
   }
 };
@@ -354,18 +360,19 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
 
   // Shared memory used by the fused top-k during cluster scanning;
   // may overlap with the precomputed distance array
+  constexpr uint32_t kWarpSize = 32u;
+
   struct ltk_add_mem_t {
-    size_t (*mem_required)(uint32_t);
+    bool active;
 
     ltk_add_mem_t(bool manage_local_topk, uint32_t topk)
-      : mem_required(pq_block_sort<kMaxCapacity, OutT, uint32_t>::get_mem_required(
-          manage_local_topk ? topk : 0))
+      : active(manage_local_topk && topk > 0 && topk <= kMaxCapacity)
     {
     }
 
     [[nodiscard]] auto operator()(uint32_t n_threads) const -> size_t
     {
-      return mem_required(n_threads);
+      return active ? (sizeof(OutT) + sizeof(uint32_t)) * n_threads : 0;
     }
   } ltk_add_mem{manage_local_topk, topk};
 
@@ -378,7 +385,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
     ltk_reduce_mem_t(bool manage_local_topk, uint32_t topk)
       : manage_local_topk(manage_local_topk), topk(topk)
     {
-      subwarp_size = raft::WarpSize;
+      subwarp_size = kWarpSize;
       while (topk * 2 <= subwarp_size) {
         subwarp_size /= 2;
       }
@@ -386,10 +393,10 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
 
     [[nodiscard]] auto operator()(uint32_t n_threads) const -> size_t
     {
-      return manage_local_topk ? raft::matrix::detail::select::warpsort::
-                                   template calc_smem_size_for_block_wide<OutT, uint32_t>(
-                                     n_threads / subwarp_size, topk)
-                               : 0;
+      if (!manage_local_topk) { return 0; }
+      const size_t half_warps = raft::div_rounding_up_safe<size_t>(n_threads / subwarp_size, 2);
+      return raft::round_up_safe<size_t>(half_warps * sizeof(OutT) * topk, 256) +
+             half_warps * sizeof(uint32_t) * topk;
     }
   } ltk_reduce_mem{manage_local_topk, topk};
 
@@ -412,7 +419,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
   //   1. It's a power-of-two for efficient L1 caching of pq_centers values
   //      (multiples of `1 << pq_bits`).
   //   2. It should be large enough to fully utilize an SM.
-  uint32_t n_threads_min = raft::WarpSize;
+  uint32_t n_threads_min = kWarpSize;
   while (dev_props.maxBlocksPerMultiProcessor * int(n_threads_min) <
          dev_props.maxThreadsPerMultiProcessor) {
     n_threads_min *= 2;
@@ -434,7 +441,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
 
   // Granularity of changing the number of threads when computing the maximum block size.
   // It's good to have it multiple of the PQ book width.
-  uint32_t n_threads_gty = raft::round_up_safe<uint32_t>(1u << pq_bits, raft::WarpSize);
+  uint32_t n_threads_gty = raft::round_up_safe<uint32_t>(1u << pq_bits, kWarpSize);
 
   /*
    Shared memory / L1 cache balance is the main limiter of this kernel.
@@ -469,7 +476,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
   occupancy_t selected_perf{};
   selected<OutT, LutT> selected_config;
   for (auto [launcher, smem_size_f, lut_is_in_shmem] : candidates) {
-    if (smem_size_f(raft::WarpSize) > dev_props.sharedMemPerBlockOptin) {
+    if (smem_size_f(kWarpSize) > dev_props.sharedMemPerBlockOptin) {
       // Even a single block cannot fit into an SM due to shmem requirements. Skip the candidate.
       continue;
     }
@@ -482,7 +489,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
     // launch configuration, we will tighten the carveout once more, based on the final memory
     // usage and occupancy.
     const int max_carveout =
-      estimate_carveout(preferred_shmem_carveout, smem_size_f(raft::WarpSize), dev_props);
+      estimate_carveout(preferred_shmem_carveout, smem_size_f(kWarpSize), dev_props);
     RAFT_CUDA_TRY(
       cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, max_carveout));
 
@@ -526,7 +533,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
           if (lut_is_in_shmem && locality_hint >= tmp.blocks_per_sm) {
             // Normally, the smaller the block the better for L1 cache hit rate.
             // Hence, the occupancy should be "just good enough"
-            select_it = tmp.occupancy >= min(kTargetOccupancy, cur.occupancy);
+            select_it = tmp.occupancy >= std::min(kTargetOccupancy, cur.occupancy);
           } else if (lut_is_in_shmem) {
             // If we don't have enough repeating probes (locality_hint < tmp.blocks_per_sm),
             // the locality is not going to improve with increasing the number of blocks per SM.
@@ -542,7 +549,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
             // If we don't use shared memory for the lookup table, increasing the number of blocks
             // is very taxing on the global memory usage.
             // In this case, the occupancy must increase a lot to make it worth the cost.
-            select_it = tmp.occupancy >= min(1.0, cur.occupancy / kTargetOccupancy);
+            select_it = tmp.occupancy >= std::min(1.0, cur.occupancy / kTargetOccupancy);
           }
           if (select_it) {
             n_threads = n_threads_tmp;

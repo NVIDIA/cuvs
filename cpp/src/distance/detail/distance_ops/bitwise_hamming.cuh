@@ -4,6 +4,7 @@
  */
 
 #pragma once
+#include <cstddef>
 
 #include <raft/core/error.hpp>
 
@@ -47,6 +48,7 @@ struct bitwise_hamming_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   __device__ __forceinline__ void core(AccT& acc, DataT& x, DataT& y) const
   {
     static_assert(std::is_same_v<DataT, uint8_t>, "BitwiseHamming only supports uint8_t");
@@ -65,6 +67,7 @@ struct bitwise_hamming_distance_op {
                                          IdxT gridStrideY) const
   {
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

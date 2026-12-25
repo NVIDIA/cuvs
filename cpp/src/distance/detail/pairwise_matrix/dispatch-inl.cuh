@@ -21,7 +21,9 @@
 
 #include "../distance_ops/cutlass.cuh"                                 // ops::has_cutlass_op
 #include "../pairwise_matrix/jit_lto_kernels/pairwise_matrix_jit.cuh"  // pairwise_matrix_jit_dispatch
-#include <raft/util/arch.cuh>                                          // raft::util::arch::SM_*
+#ifdef __CUDACC__
+#include <raft/util/arch.cuh>  // raft::util::arch::SM_*
+#endif
 
 // NOTE: to minimize compile times, we do not include dispatch_sm80.cuh.
 // Including dispatch_sm80.cuh can slow down compile times (due to CUTLASS).
@@ -47,6 +49,7 @@ void pairwise_matrix_sm80_dispatch(OpT,
                                    SM_compat_t,
                                    cudaStream_t);
 
+#ifdef __CUDACC__
 // This kernel is never launched. It only gives arch::kernel_virtual_arch a static kernel pointer
 // from this TU/fatbin, without forcing JIT compilation just to decide whether the CUTLASS path is
 // usable.
@@ -59,6 +62,7 @@ template <typename OpT,
 __global__ void pairwise_matrix_arch_probe_kernel()
 {
 }
+#endif
 
 template <typename OpT,
           typename DataT,
@@ -95,13 +99,13 @@ void pairwise_matrix_dispatch(OpT distance_op,
   // Dispatch rule:
   // - execute CUTLASS-based kernel on SM_80 and above when the op supports it
   // - execute JIT kernel otherwise
-  namespace arch = raft::util::arch;
-
   constexpr bool cutlass_op_unavailable = !ops::has_cutlass_op<OpT>::value;
 
   if constexpr (cutlass_op_unavailable) {
     pairwise_matrix_jit_dispatch(distance_op, params, stream);
   } else {
+#ifdef __CUDACC__
+    namespace arch     = raft::util::arch;
     auto cutlass_range = arch::SM_range(arch::SM_80(), arch::SM_future());
     auto kernel        = pairwise_matrix_arch_probe_kernel<OpT, DataT, AccT, OutT, FinOpT, IdxT>;
     void* kernel_ptr   = reinterpret_cast<void*>(kernel);
@@ -117,6 +121,10 @@ void pairwise_matrix_dispatch(OpT distance_op,
     }
 
     pairwise_matrix_jit_dispatch(distance_op, params, stream);
+#else
+    static_assert(cutlass_op_unavailable,
+                  "CUTLASS-backed pairwise_matrix_dispatch instantiations must be compiled as .cu");
+#endif
   }
 }
 

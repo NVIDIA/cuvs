@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
-#include <raft/core/operators.hpp>            // raft::log
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include <cstddef>
+#include <raft/core/operators.hpp>  // raft::log
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -44,6 +49,7 @@ struct kl_divergence_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     // TODO: make sure that these branches get hoisted out of main loop.. Could
@@ -86,5 +92,6 @@ struct kl_divergence_op {
       }
     }
   }
+#endif
 };
 }  // namespace cuvs::distance::detail::ops

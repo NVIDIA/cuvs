@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,8 +14,8 @@
  *
  */
 
-#include <raft/core/math.hpp>                 // raft::exp
-#include <raft/util/cuda_dev_essentials.cuh>  // HD
+#include <raft/core/detail/macros.hpp>  // _RAFT_HOST_DEVICE, RAFT_INLINE_FUNCTION
+#include <raft/core/math.hpp>           // raft::exp
 
 namespace cuvs::distance::kernels {
 
@@ -28,10 +28,10 @@ template <typename OutT>
 struct rbf_fin_op {
   OutT gain;
 
-  explicit HD rbf_fin_op(OutT gain_) noexcept : gain(gain_) {}
+  explicit _RAFT_HOST_DEVICE rbf_fin_op(OutT gain_) noexcept : gain(gain_) {}
 
   template <typename... Args>
-  HDI OutT operator()(OutT d_val, Args... unused_args)
+  RAFT_INLINE_FUNCTION OutT operator()(OutT d_val, Args... unused_args)
   {
     return raft::exp(-gain * d_val);
   }

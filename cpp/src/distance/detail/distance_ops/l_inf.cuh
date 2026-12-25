@@ -1,12 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/core/operators.hpp>            // raft::abs, raft::max
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include <raft/core/operators.hpp>  // raft::abs, raft::max
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -37,6 +42,7 @@ struct l_inf_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     const auto diff = raft::abs(x - y);
@@ -52,6 +58,7 @@ struct l_inf_distance_op {
   {
     return;
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

@@ -4,9 +4,14 @@
  */
 
 #pragma once
+#include <cstddef>
 
 #include <raft/core/math.hpp>
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 #include <cuda_fp16.h>
 
@@ -15,6 +20,7 @@ namespace cuvs::distance::detail::ops {
 // Epilogue operator for CUTLASS based kernel
 template <typename DataT, typename AccT>
 struct l2_exp_cutlass_op {
+#ifdef __CUDACC__
   bool sqrt;
 
   __device__ l2_exp_cutlass_op() noexcept : sqrt(false) {}
@@ -36,6 +42,7 @@ struct l2_exp_cutlass_op {
       return aData;
     }
   }
+#endif
 };
 
 /**
@@ -70,6 +77,7 @@ struct l2_exp_distance_op {
     return Policy::SmemSize + ((Policy::Mblk + Policy::Nblk) * sizeof(AccT));
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     if constexpr ((std::is_same_v<AccT, float> && std::is_same_v<DataT, half>)) {
@@ -108,6 +116,7 @@ struct l2_exp_distance_op {
     }
   }
 
+#endif
   constexpr l2_exp_cutlass_op<DataT, AccT> get_cutlass_op() const
   {
     return l2_exp_cutlass_op<DataT, AccT>(sqrt);

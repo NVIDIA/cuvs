@@ -7,14 +7,18 @@
 
 #include <cuvs/neighbors/ivf_pq.hpp>
 
+#include <raft/core/detail/macros.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/nvtx.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#ifdef __CUDACC__
+#include <raft/util/cuda_utils.cuh>
 #include <raft/util/vectorized.cuh>
+#endif
+#include <cmath>
 
 #include <rmm/mr/per_device_resource.hpp>
 
@@ -36,21 +40,21 @@ struct fp_8bit {
  public:
   uint8_t bitstring;
 
-  HDI explicit fp_8bit(uint8_t bs) : bitstring(bs) {}
-  HDI explicit fp_8bit(float fp) : fp_8bit(float2fp_8bit(fp).bitstring) {}
-  HDI auto operator=(float fp) -> fp_8bit<ExpBits, Signed>&
+  RAFT_INLINE_FUNCTION explicit fp_8bit(uint8_t bs) : bitstring(bs) {}
+  RAFT_INLINE_FUNCTION explicit fp_8bit(float fp) : fp_8bit(float2fp_8bit(fp).bitstring) {}
+  RAFT_INLINE_FUNCTION auto operator=(float fp) -> fp_8bit<ExpBits, Signed>&
   {
     bitstring = float2fp_8bit(fp).bitstring;
     return *this;
   }
-  HDI explicit operator float() const { return fp_8bit2float(*this); }
-  HDI explicit operator half() const { return fp_8bit2half(*this); }
+  RAFT_INLINE_FUNCTION explicit operator float() const { return fp_8bit2float(*this); }
+  RAFT_INLINE_FUNCTION explicit operator half() const { return fp_8bit2half(*this); }
 
  private:
   static constexpr float kMin = 1.0f / float(1u << ExpMask);
   static constexpr float kMax = float(1u << (ExpMask + 1)) * (2.0f - 1.0f / float(1u << ValBits));
 
-  static HDI auto float2fp_8bit(float v) -> fp_8bit<ExpBits, Signed>
+  static RAFT_INLINE_FUNCTION auto float2fp_8bit(float v) -> fp_8bit<ExpBits, Signed>
   {
     if constexpr (Signed) {
       auto u = fp_8bit<ExpBits, false>(std::abs(v)).bitstring;
@@ -67,7 +71,7 @@ struct fp_8bit {
     }
   }
 
-  static HDI auto fp_8bit2float(const fp_8bit<ExpBits, Signed>& v) -> float
+  static RAFT_INLINE_FUNCTION auto fp_8bit2float(const fp_8bit<ExpBits, Signed>& v) -> float
   {
     uint32_t u = v.bitstring;
     if constexpr (Signed) {
@@ -82,7 +86,7 @@ struct fp_8bit {
     return r;
   }
 
-  static HDI auto fp_8bit2half(const fp_8bit<ExpBits, Signed>& v) -> half
+  static RAFT_INLINE_FUNCTION auto fp_8bit2half(const fp_8bit<ExpBits, Signed>& v) -> half
   {
     uint16_t u = v.bitstring;
     if constexpr (Signed) {
