@@ -207,44 +207,34 @@ __device__ SUMTYPE l2_ILP4(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* dst_ve
   return partial_sum[0];
 }
 
-/* ILP helpers: accumulate (s-t)^2 into acc; operands must already be loaded */
-__device__ __forceinline__ void l2_half_fma_sq(__half& acc, __half s, __half t)
+/* ILP helpers: accumulate (s-t)^2 into acc; operands must already be loaded.
+ * The sum is kept in SUMTYPE, since squared distances can exceed the fp16 maximum (65504). */
+template <typename SUMTYPE>
+__device__ __forceinline__ void l2_half_fma_sq(SUMTYPE& acc, __half s, __half t)
 {
-  __half d = __hsub(s, t);
-  acc      = __hfma(d, d, acc);
+  float d = __half2float(s) - __half2float(t);
+  acc     = fmaf(d, d, acc);
 }
 
-__device__ __forceinline__ __half l2_half_shfl_down(__half val, int offset)
-{
-  unsigned int v = static_cast<unsigned int>(__half_as_ushort(val));
-  v              = __shfl_down_sync(FULL_BITMASK, v, offset);
-  return __ushort_as_half(static_cast<unsigned short>(v & 0xFFFFu));
-}
-
-__device__ __forceinline__ __half l2_half_warp_reduce_to_half(__half lane_sum)
+template <typename SUMTYPE>
+__device__ __forceinline__ SUMTYPE l2_half_warp_reduce(SUMTYPE lane_sum)
 {
   for (int offset = 16; offset > 0; offset /= 2) {
-    lane_sum = __hadd(lane_sum, l2_half_shfl_down(lane_sum, offset));
+    lane_sum += __shfl_down_sync(FULL_BITMASK, lane_sum, offset);
   }
   return lane_sum;
 }
 
 template <typename SUMTYPE>
-__device__ __forceinline__ SUMTYPE l2_half_warp_reduce(__half lane_sum)
-{
-  return static_cast<SUMTYPE>(__half2float(l2_half_warp_reduce_to_half(lane_sum)));
-}
-
-template <typename SUMTYPE>
 __device__ SUMTYPE l2_SEQ_half(Point<__half, SUMTYPE>* src_vec, Point<__half, SUMTYPE>* dst_vec)
 {
-  __half lane_sum = __float2half(0.0f);
+  SUMTYPE lane_sum = 0;
 
   for (int i = threadIdx.x; i < src_vec->Dim; i += blockDim.x) {
     l2_half_fma_sq(lane_sum, src_vec[0].coords[i], dst_vec[0].coords[i]);
   }
 
-  return l2_half_warp_reduce<SUMTYPE>(lane_sum);
+  return l2_half_warp_reduce(lane_sum);
 }
 
 /*
@@ -255,8 +245,8 @@ __device__ SUMTYPE l2_SEQ_half(Point<__half, SUMTYPE>* src_vec, Point<__half, SU
 template <typename SUMTYPE>
 __device__ SUMTYPE l2_ILP2_half(Point<__half, SUMTYPE>* src_vec, Point<__half, SUMTYPE>* dst_vec)
 {
-  __half temp_dst[2]    = {__float2half(0.0f), __float2half(0.0f)};
-  __half partial_sum[2] = {__float2half(0.0f), __float2half(0.0f)};
+  __half temp_dst[2]     = {__float2half(0.0f), __float2half(0.0f)};
+  SUMTYPE partial_sum[2] = {0, 0};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 2 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
     if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
@@ -265,9 +255,9 @@ __device__ SUMTYPE l2_ILP2_half(Point<__half, SUMTYPE>* src_vec, Point<__half, S
     if (i + raft::WarpSize < src_vec->Dim)
       l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
   }
-  partial_sum[0] = __hadd(partial_sum[0], partial_sum[1]);
+  partial_sum[0] += partial_sum[1];
 
-  return l2_half_warp_reduce<SUMTYPE>(partial_sum[0]);
+  return l2_half_warp_reduce(partial_sum[0]);
 }
 
 template <typename SUMTYPE>
@@ -275,8 +265,7 @@ __device__ SUMTYPE l2_ILP4_half(Point<__half, SUMTYPE>* src_vec, Point<__half, S
 {
   __half temp_dst[4] = {
     __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
-  __half partial_sum[4] = {
-    __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
+  SUMTYPE partial_sum[4] = {0, 0, 0, 0};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 4 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
     if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
@@ -293,10 +282,9 @@ __device__ SUMTYPE l2_ILP4_half(Point<__half, SUMTYPE>* src_vec, Point<__half, S
     if (i + 3 * raft::WarpSize < src_vec->Dim)
       l2_half_fma_sq(partial_sum[3], src_vec[0].coords[i + 3 * raft::WarpSize], temp_dst[3]);
   }
-  partial_sum[0] =
-    __hadd(partial_sum[0], __hadd(partial_sum[1], __hadd(partial_sum[2], partial_sum[3])));
+  partial_sum[0] += partial_sum[1] + partial_sum[2] + partial_sum[3];
 
-  return l2_half_warp_reduce<SUMTYPE>(partial_sum[0]);
+  return l2_half_warp_reduce(partial_sum[0]);
 }
 
 /* Selects ILP optimization level based on dimension */
@@ -430,11 +418,11 @@ __device__ SUMTYPE l2_SEQ_half_warp(Point<__half, SUMTYPE>* src_vec,
                                     Point<__half, SUMTYPE>* dst_vec,
                                     int lane)
 {
-  __half lane_sum = __float2half(0.0f);
+  SUMTYPE lane_sum = 0;
   for (int i = lane; i < src_vec->Dim; i += raft::WarpSize) {
     l2_half_fma_sq(lane_sum, src_vec[0].coords[i], dst_vec[0].coords[i]);
   }
-  return l2_half_warp_reduce<SUMTYPE>(lane_sum);
+  return l2_half_warp_reduce(lane_sum);
 }
 
 template <typename SUMTYPE>
@@ -442,8 +430,8 @@ __device__ SUMTYPE l2_ILP2_half_warp(Point<__half, SUMTYPE>* src_vec,
                                      Point<__half, SUMTYPE>* dst_vec,
                                      int lane)
 {
-  __half temp_dst[2]    = {__float2half(0.0f), __float2half(0.0f)};
-  __half partial_sum[2] = {__float2half(0.0f), __float2half(0.0f)};
+  __half temp_dst[2]     = {__float2half(0.0f), __float2half(0.0f)};
+  SUMTYPE partial_sum[2] = {0, 0};
   for (int i = lane; i < src_vec->Dim; i += 2 * raft::WarpSize) {
     temp_dst[0] = dst_vec->coords[i];
     if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
@@ -452,8 +440,8 @@ __device__ SUMTYPE l2_ILP2_half_warp(Point<__half, SUMTYPE>* src_vec,
     if (i + raft::WarpSize < src_vec->Dim)
       l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
   }
-  partial_sum[0] = __hadd(partial_sum[0], partial_sum[1]);
-  return l2_half_warp_reduce<SUMTYPE>(partial_sum[0]);
+  partial_sum[0] += partial_sum[1];
+  return l2_half_warp_reduce(partial_sum[0]);
 }
 
 template <typename SUMTYPE>
@@ -463,8 +451,7 @@ __device__ SUMTYPE l2_ILP4_half_warp(Point<__half, SUMTYPE>* src_vec,
 {
   __half temp_dst[4] = {
     __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
-  __half partial_sum[4] = {
-    __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
+  SUMTYPE partial_sum[4] = {0, 0, 0, 0};
   for (int i = lane; i < src_vec->Dim; i += 4 * raft::WarpSize) {
     temp_dst[0] = dst_vec->coords[i];
     if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
@@ -481,9 +468,8 @@ __device__ SUMTYPE l2_ILP4_half_warp(Point<__half, SUMTYPE>* src_vec,
     if (i + 3 * raft::WarpSize < src_vec->Dim)
       l2_half_fma_sq(partial_sum[3], src_vec[0].coords[i + 3 * raft::WarpSize], temp_dst[3]);
   }
-  partial_sum[0] =
-    __hadd(partial_sum[0], __hadd(partial_sum[1], __hadd(partial_sum[2], partial_sum[3])));
-  return l2_half_warp_reduce<SUMTYPE>(partial_sum[0]);
+  partial_sum[0] += partial_sum[1] + partial_sum[2] + partial_sum[3];
+  return l2_half_warp_reduce(partial_sum[0]);
 }
 
 template <typename T, typename SUMTYPE>
