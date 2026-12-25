@@ -99,16 +99,21 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
 
   temp_storage_bytes = 0;
 
-  cub::DeviceReduce::Max(
-    nullptr, temp_storage_bytes, cluster_sizes.data_handle(), d_max_cluster_size.data(), num_items);
+  RAFT_CUDA_TRY(cub::DeviceReduce::Max(nullptr,
+                                       temp_storage_bytes,
+                                       cluster_sizes.data_handle(),
+                                       d_max_cluster_size.data(),
+                                       num_items,
+                                       stream));
 
-  rmm::device_uvector<int64_t> temp_storage_max(temp_storage_bytes, stream, device_memory);
+  rmm::device_uvector<char> temp_storage_max(temp_storage_bytes, stream, device_memory);
 
-  cub::DeviceReduce::Max(temp_storage_max.data(),
-                         temp_storage_bytes,
-                         cluster_sizes.data_handle(),
-                         d_max_cluster_size.data(),
-                         num_items);
+  RAFT_CUDA_TRY(cub::DeviceReduce::Max(temp_storage_max.data(),
+                                       temp_storage_bytes,
+                                       cluster_sizes.data_handle(),
+                                       d_max_cluster_size.data(),
+                                       num_items,
+                                       stream));
 
   max_cluster_size = d_max_cluster_size.value(stream);
 
@@ -116,19 +121,21 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
   // Done in place
   temp_storage_bytes = 0;
 
-  cub::DeviceScan::ExclusiveSum(nullptr,
-                                temp_storage_bytes,
-                                cluster_sizes.data_handle(),
-                                cluster_sizes.data_handle(),
-                                num_items);
+  RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(nullptr,
+                                              temp_storage_bytes,
+                                              cluster_sizes.data_handle(),
+                                              cluster_sizes.data_handle(),
+                                              num_items,
+                                              stream));
 
   rmm::device_uvector<char> temp_storage_sum(temp_storage_bytes, stream, device_memory);
 
-  cub::DeviceScan::ExclusiveSum(temp_storage_sum.data(),
-                                temp_storage_bytes,
-                                cluster_sizes.data_handle(),
-                                cluster_sizes.data_handle(),
-                                num_items);
+  RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(temp_storage_sum.data(),
+                                              temp_storage_bytes,
+                                              cluster_sizes.data_handle(),
+                                              cluster_sizes.data_handle(),
+                                              num_items,
+                                              stream));
 }
 
 // Sum elements of device vector into device scalar
@@ -215,6 +222,15 @@ void compute_avq_centroid(raft::resources const& dev_resources,
                           raft::device_scalar_view<T> rescale_denom,
                           float eta)
 {
+  if (x.extent(0) == 0) {
+    cudaStream_t stream = raft::resource::get_cuda_stream(dev_resources).get();
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(avq_centroid.data_handle(), 0, avq_centroid.size() * sizeof(T), stream));
+    RAFT_CUDA_TRY(cudaMemsetAsync(rescale_num.data_handle(), 0, sizeof(T), stream));
+    RAFT_CUDA_TRY(cudaMemsetAsync(rescale_denom.data_handle(), 0, sizeof(T), stream));
+    return;
+  }
+
   // Compute and scale norms
   auto norms = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
 
@@ -230,83 +246,102 @@ void compute_avq_centroid(raft::resources const& dev_resources,
                              norms_eta_3.view(),
                              raft::make_const_mdspan(eta_3.view()));
 
-  // Compute || x_i || ^ (eta - 1)
-  auto norms_eta_1 = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
-  auto eta_1       = raft::make_host_scalar<float>(eta - 1);
+  if (eta == 1.0f) {
+    // When eta == 1, ||x_i||^(eta - 1) == 1 and the linear system reduces to (n * I) c = sum(x_i),
+    // so c = mean(x_i) without forming or factoring the dim x dim matrix.
+    raft::linalg::reduce<raft::Apply::ALONG_COLUMNS>(
+      dev_resources,
+      raft::make_const_mdspan(x),
+      raft::make_device_vector_view<float, int64_t>(avq_centroid.data_handle(), x.extent(1)),
+      0.0f);
+    auto h_inv_n = raft::make_host_scalar<float>(1.0f / static_cast<float>(x.extent(0)));
+    raft::linalg::multiply_scalar(dev_resources,
+                                  raft::make_const_mdspan(avq_centroid),
+                                  avq_centroid,
+                                  raft::make_const_mdspan(h_inv_n.view()));
+    raft::linalg::binary_mult_skip_zero<raft::Apply::ALONG_COLUMNS>(
+      dev_resources, x, raft::make_const_mdspan(norms_eta_3.view()));
+  } else {
+    // Compute || x_i || ^ (eta - 1)
+    auto norms_eta_1 = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
+    auto eta_1       = raft::make_host_scalar<float>(eta - 1);
 
-  raft::linalg::power_scalar(dev_resources,
-                             raft::make_const_mdspan(norms.view()),
-                             norms_eta_1.view(),
-                             raft::make_const_mdspan(eta_1.view()));
+    raft::linalg::power_scalar(dev_resources,
+                               raft::make_const_mdspan(norms.view()),
+                               norms_eta_1.view(),
+                               raft::make_const_mdspan(eta_1.view()));
 
-  auto sum_norms_eta_1 = raft::make_device_scalar<float>(dev_resources, 0.0);
+    auto sum_norms_eta_1 = raft::make_device_scalar<float>(dev_resources, 0.0);
 
-  sum_reduce_vector(dev_resources, norms_eta_1.view(), sum_norms_eta_1.view());
+    sum_reduce_vector(dev_resources, norms_eta_1.view(), sum_norms_eta_1.view());
 
-  auto x_eta_1 = raft::make_device_matrix<float, int64_t>(dev_resources, x.extent(0), x.extent(1));
+    auto x_eta_1 =
+      raft::make_device_matrix<float, int64_t>(dev_resources, x.extent(0), x.extent(1));
 
-  raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
-    dev_resources,
-    raft::make_const_mdspan(x),
-    raft::make_const_mdspan(norms_eta_1.view()),
-    x_eta_1.view(),
-    raft::mul_op());
+    raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
+      dev_resources,
+      raft::make_const_mdspan(x),
+      raft::make_const_mdspan(norms_eta_1.view()),
+      x_eta_1.view(),
+      raft::mul_op());
 
-  raft::linalg::reduce<raft::Apply::ALONG_COLUMNS>(
-    dev_resources,
-    raft::make_const_mdspan(x_eta_1.view()),
-    raft::make_device_vector_view<float, int64_t>(avq_centroid.data_handle(), x_eta_1.extent(1)),
-    0.0f);
+    raft::linalg::reduce<raft::Apply::ALONG_COLUMNS>(
+      dev_resources,
+      raft::make_const_mdspan(x_eta_1.view()),
+      raft::make_device_vector_view<float, int64_t>(avq_centroid.data_handle(), x_eta_1.extent(1)),
+      0.0f);
 
-  // scale x
-  // skipping zero elements in the vector should be ok, since they are norms
-  // of dataset vectors
-  raft::linalg::binary_mult_skip_zero<raft::Apply::ALONG_COLUMNS>(
-    dev_resources, x, raft::make_const_mdspan(norms_eta_3.view()));
+    // scale x
+    // skipping zero elements in the vector should be ok, since they are norms
+    // of dataset vectors
+    raft::linalg::binary_mult_skip_zero<raft::Apply::ALONG_COLUMNS>(
+      dev_resources, x, raft::make_const_mdspan(norms_eta_3.view()));
 
-  // x^T x
-  auto x_trans = raft::make_device_matrix<float, int64_t>(dev_resources, x.extent(1), x.extent(0));
+    // x^T x
+    auto x_trans =
+      raft::make_device_matrix<float, int64_t>(dev_resources, x.extent(1), x.extent(0));
 
-  raft::linalg::transpose(dev_resources, x, x_trans.view());
+    raft::linalg::transpose(dev_resources, x, x_trans.view());
 
-  // Solving a system of linear equations via QR decomp only supports col_major
-  // for some reason
-  auto x_trans_x = raft::make_device_matrix<float, int64_t, raft::col_major>(
-    dev_resources, x.extent(1), x.extent(1));
+    // Solving a system of linear equations via QR decomp only supports col_major
+    // for some reason
+    auto x_trans_x = raft::make_device_matrix<float, int64_t, raft::col_major>(
+      dev_resources, x.extent(1), x.extent(1));
 
-  raft::matrix::eye(dev_resources, x_trans_x.view());
+    raft::matrix::eye(dev_resources, x_trans_x.view());
 
-  auto eta_m_1       = raft::make_device_scalar<float>(dev_resources, eta - 1);
-  auto cublas_handle = raft::resource::get_cublas_handle(dev_resources);
+    auto eta_m_1       = raft::make_device_scalar<float>(dev_resources, eta - 1);
+    auto cublas_handle = raft::resource::get_cublas_handle(dev_resources);
 
-  raft::linalg::detail::cublas_device_pointer_mode<true> pm(cublas_handle);
+    raft::linalg::detail::cublas_device_pointer_mode<true> pm(cublas_handle);
 
-  RAFT_CUBLAS_TRY(
-    cublasSetStream(cublas_handle, raft::resource::get_cuda_stream(dev_resources).get()));
+    RAFT_CUBLAS_TRY(
+      cublasSetStream(cublas_handle, raft::resource::get_cuda_stream(dev_resources).get()));
 
-  RAFT_CUBLAS_TRY(cublasSgemm(cublas_handle,
-                              cublasOperation_t::CUBLAS_OP_T,
-                              cublasOperation_t::CUBLAS_OP_T,
-                              x.extent(1),
-                              x.extent(1),
-                              x.extent(0),
-                              eta_m_1.data_handle(),
-                              x_trans.view().data_handle(),
-                              x.extent(0),
-                              x.data_handle(),
-                              x.extent(1),
-                              sum_norms_eta_1.data_handle(),
-                              x_trans_x.view().data_handle(),
-                              x.extent(1)));
+    RAFT_CUBLAS_TRY(cublasSgemm(cublas_handle,
+                                cublasOperation_t::CUBLAS_OP_T,
+                                cublasOperation_t::CUBLAS_OP_T,
+                                x.extent(1),
+                                x.extent(1),
+                                x.extent(0),
+                                eta_m_1.data_handle(),
+                                x_trans.view().data_handle(),
+                                x.extent(0),
+                                x.data_handle(),
+                                x.extent(1),
+                                sum_norms_eta_1.data_handle(),
+                                x_trans_x.view().data_handle(),
+                                x.extent(1)));
 
-  cholesky_solver(dev_resources, x_trans_x.view(), avq_centroid, avq_centroid);
+    cholesky_solver(dev_resources, x_trans_x.view(), avq_centroid, avq_centroid);
 
-  auto h_eta = raft::make_host_scalar<float>(eta);
+    auto h_eta = raft::make_host_scalar<float>(eta);
 
-  raft::linalg::multiply_scalar(dev_resources,
-                                raft::make_const_mdspan(avq_centroid),
-                                avq_centroid,
-                                raft::make_const_mdspan(h_eta.view()));
+    raft::linalg::multiply_scalar(dev_resources,
+                                  raft::make_const_mdspan(avq_centroid),
+                                  avq_centroid,
+                                  raft::make_const_mdspan(h_eta.view()));
+  }
 
   auto dots = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(1));
 
@@ -384,13 +419,17 @@ template <typename T, typename LabelT>
 class cluster_loader {
  private:
   raft::pinned_matrix<T, int64_t> cluster_buf_;
-  raft::pinned_vector<LabelT, int64_t> cluster_ids_buf_;
+  raft::host_vector<LabelT, int64_t> h_clusters_;
   raft::device_matrix<T, int64_t> d_cluster_buf_;
   raft::device_matrix<T, int64_t> d_cluster_copy_buf_;
   const T* dataset_ptr_;
   raft::host_vector_view<const LabelT, int64_t> h_cluster_offsets_;
   raft::device_vector_view<const LabelT, int64_t> cluster_ids_;
   cuda::stream_ref stream_;
+  cudaEvent_t copy_done_event_    = nullptr;
+  cudaEvent_t compute_done_event_ = nullptr;
+  bool copy_pending_              = false;
+  bool compute_pending_           = false;
   int64_t dim_;
   int64_t n_rows_;
   bool needs_copy_;
@@ -420,7 +459,7 @@ class cluster_loader {
       n_rows_(n_rows),
       dataset_ptr_(dataset_ptr),
       cluster_buf_(raft::make_pinned_matrix<T, int64_t>(res, h_buf_size, dim)),
-      cluster_ids_buf_(raft::make_pinned_vector<LabelT, int64_t>(res, h_buf_size)),
+      h_clusters_(raft::make_host_vector<LabelT, int64_t>(needs_copy ? n_rows : 0)),
       d_cluster_buf_(raft::make_device_matrix<T, int64_t>(res, max_cluster_size, dim)),
       d_cluster_copy_buf_(raft::make_device_matrix<T, int64_t>(res, max_cluster_size, dim)),
       h_cluster_offsets_(h_cluster_offsets),
@@ -428,9 +467,26 @@ class cluster_loader {
       needs_copy_(needs_copy),
       stream_(stream)
   {
+    if (needs_copy_) {
+      RAFT_CUDA_TRY(cudaEventCreateWithFlags(&copy_done_event_, cudaEventDisableTiming));
+      RAFT_CUDA_TRY(cudaEventCreateWithFlags(&compute_done_event_, cudaEventDisableTiming));
+      raft::copy(res, h_clusters_.view(), cluster_ids_);
+    }
   }
 
  public:
+  cluster_loader(const cluster_loader&)            = delete;
+  cluster_loader& operator=(const cluster_loader&) = delete;
+
+  ~cluster_loader()
+  {
+    if (needs_copy_) {
+      if (copy_pending_) { cudaEventSynchronize(copy_done_event_); }
+      if (copy_done_event_ != nullptr) { cudaEventDestroy(copy_done_event_); }
+      if (compute_done_event_ != nullptr) { cudaEventDestroy(compute_done_event_); }
+    }
+  }
+
   cluster_loader(raft::resources const& res,
                  raft::device_matrix_view<const T, int64_t> dataset_view,
                  raft::host_vector_view<LabelT, int64_t> h_cluster_offsets,
@@ -487,12 +543,27 @@ class cluster_loader {
       // If not, load the cluster
       if (copy_idx_ != cluster_idx) { prefetch_cluster(res, cluster_idx); }
 
+      auto main_stream = raft::resource::get_cuda_stream(res);
+      if (needs_copy_ && copy_pending_ && stream_ != main_stream) {
+        RAFT_CUDA_TRY(cudaStreamWaitEvent(main_stream.get(), copy_done_event_, 0));
+      }
+
       // swap buffers
       std::swap(d_cluster_buf_, d_cluster_copy_buf_);
       std::swap(cur_idx_, copy_idx_);
     }
 
     return raft::make_device_matrix_view<T, int64_t>(d_cluster_buf_.data_handle(), size, dim_);
+  }
+
+  /** @brief Record completion of GPU work reading the active cluster buffer. */
+  void mark_compute_done(raft::resources const& res)
+  {
+    auto main_stream = raft::resource::get_cuda_stream(res);
+    if (needs_copy_ && stream_ != main_stream) {
+      RAFT_CUDA_TRY(cudaEventRecord(compute_done_event_, main_stream.get()));
+      compute_pending_ = true;
+    }
   }
 
   /** @brief Perform gather operation on stream_
@@ -505,41 +576,48 @@ class cluster_loader {
     if (cluster_idx >= h_cluster_offsets_.extent(0)) { return; }
 
     size_t size = cluster_size(cluster_idx);
-
-    auto cluster_ids = raft::make_device_vector_view<const LabelT, int64_t>(
-      cluster_ids_.data_handle() + h_cluster_offsets_(cluster_idx), size);
+    if (size == 0) {
+      copy_idx_ = cluster_idx;
+      return;
+    }
 
     auto cluster_vectors =
       raft::make_device_matrix_view<float, int64_t>(d_cluster_copy_buf_.data_handle(), size, dim_);
 
     if (needs_copy_) {
-      // For prefetching to overlap with other gpu work
-      // we need to schedule copies on the provided copy stream stream_
+      // Wait only for the prior H2D copy from the pinned staging buffer before refilling it.
+      if (copy_pending_) {
+        RAFT_CUDA_TRY(cudaEventSynchronize(copy_done_event_));
+        copy_pending_ = false;
+      }
+
       auto copy_res = raft::resources(res);
       raft::resource::set_cuda_stream(copy_res, stream_);
 
-      // htod
-      auto h_cluster_ids =
-        raft::make_pinned_vector_view<LabelT, int64_t>(cluster_ids_buf_.data_handle(), size);
-
-      raft::copy(copy_res, h_cluster_ids, cluster_ids);
-      raft::resource::sync_stream(res, stream_);
-
       auto pinned_cluster = raft::make_pinned_matrix_view<T, int64_t>(
         cluster_buf_.data_handle(), cluster_vectors.extent(0), cluster_vectors.extent(1));
+      const LabelT* h_cluster_ids = h_clusters_.data_handle() + h_cluster_offsets_(cluster_idx);
 
-      int n_threads = std::min<int>(cuvs::core::omp::get_max_threads(), 32);
-#pragma omp parallel for num_threads(n_threads)
-      for (int i = 0; i < h_cluster_ids.extent(0); i++) {
-        memcpy(pinned_cluster.data_handle() + i * pinned_cluster.extent(1),
-               dataset_ptr_ + h_cluster_ids(i) * dim_,
-               sizeof(T) * dim_);
+      int n_threads = choose_gather_threads(sizeof(T) * size * static_cast<size_t>(dim_));
+#pragma omp parallel for if (n_threads > 1) num_threads(n_threads)
+      for (int64_t i = 0; i < static_cast<int64_t>(size); i++) {
+        std::memcpy(pinned_cluster.data_handle() + i * pinned_cluster.extent(1),
+                    dataset_ptr_ + h_cluster_ids[i] * dim_,
+                    sizeof(T) * dim_);
+      }
+
+      auto main_stream = raft::resource::get_cuda_stream(res);
+      if (compute_pending_ && stream_ != main_stream) {
+        RAFT_CUDA_TRY(cudaStreamWaitEvent(stream_.get(), compute_done_event_, 0));
       }
 
       raft::copy(copy_res, cluster_vectors, raft::make_const_mdspan(pinned_cluster));
-      raft::resource::sync_stream(res, stream_);
+      RAFT_CUDA_TRY(cudaEventRecord(copy_done_event_, stream_.get()));
+      copy_pending_ = true;
     } else {
       // dtod
+      auto cluster_ids = raft::make_device_vector_view<const LabelT, int64_t>(
+        cluster_ids_.data_handle() + h_cluster_offsets_(cluster_idx), size);
       auto dataset_view =
         raft::make_device_matrix_view<const T, int64_t>(dataset_ptr_, n_rows_, dim_);
 
@@ -592,14 +670,16 @@ void apply_avq(raft::resources const& res,
 
   raft::copy(res, h_cluster_offsets.view(), raft::make_const_mdspan(cluster_offsets.view()));
 
-  dim3 block(32, 1, 1);
+  cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+  dim3 block(256, 1, 1);
   dim3 grid((dataset.extent(0) + block.x - 1) / block.x, 1, 1);
 
-  build_clusters<uint32_t, uint32_t><<<grid, block>>>(labels_view.data_handle(),
-                                                      clusters.view().data_handle(),
-                                                      cluster_offsets.view().data_handle(),
-                                                      dataset.extent(0),
-                                                      labels_view.extent(0));
+  build_clusters<uint32_t, uint32_t>
+    <<<grid, block, 0, stream>>>(labels_view.data_handle(),
+                                 clusters.view().data_handle(),
+                                 cluster_offsets.view().data_handle(),
+                                 dataset.extent(0),
+                                 labels_view.extent(0));
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   auto rescale_num   = raft::make_device_vector<float, int64_t>(res, centroids_view.extent(0));
@@ -623,9 +703,7 @@ void apply_avq(raft::resources const& res,
       res, cluster_vectors, avq_centroid, rescale_num_view, rescale_denom_view, eta);
 
     loader.prefetch_cluster(res, i + 1);
-
-    // make sure work is done before swapping buffers in cluster_loader
-    raft::resource::sync_stream(res);
+    loader.mark_compute_done(res);
   }
 
   rescale_avq_centroids(res,
