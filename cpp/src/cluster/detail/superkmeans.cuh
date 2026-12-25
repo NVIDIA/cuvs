@@ -38,6 +38,26 @@
 #include <optional>
 #include <type_traits>
 
+namespace cuvs::cluster::kmeans::detail {
+
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<half,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const half*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+
+}  // namespace cuvs::cluster::kmeans::detail
+
 namespace cuvs::cluster::kmeans::detail::superkmeans {
 
 namespace pruned_nn = cuvs::distance::detail::pruned_nn;
@@ -110,12 +130,7 @@ void predict(const raft::resources& handle,
   cuvs::cluster::kmeans::balanced_params assign_params;
   assign_params.metric = params.metric;
   // Balanced k-means predict already validates the input and output shapes.
-  cuvs::cluster::kmeans_balanced::predict(handle,
-                                          assign_params,
-                                          X,
-                                          centroids,
-                                          labels,
-                                          cuvs::spatial::knn::detail::utils::mapping<float>{});
+  cuvs::cluster::kmeans::predict(handle, assign_params, X, centroids, labels);
 }
 
 /**

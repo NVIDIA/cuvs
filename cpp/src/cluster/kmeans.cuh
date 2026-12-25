@@ -344,38 +344,23 @@ void cluster_cost(
 
   rmm::device_uvector<char> workspace(n_samples * sizeof(IndexT), stream);
 
-  auto x_norms = raft::make_device_vector<DataT>(handle, n_samples);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, x_norms.view());
+  auto x_norms = raft::make_device_vector<DataT, IndexT>(handle, n_samples);
+  cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(handle, X, x_norms.view());
 
-  auto min_cluster_distance = raft::make_device_vector<DataT>(handle, n_samples);
+  auto min_cluster_distance = raft::make_device_vector<DataT, IndexT>(handle, n_samples);
   rmm::device_uvector<DataT> l2_norm_or_distance_buffer(0, stream);
 
-  auto metric = cuvs::distance::DistanceType::L2Expanded;
-
-  cuvs::cluster::kmeans::min_cluster_distance<DataT, IndexT>(
-    handle,
-    X,
-    raft::make_device_matrix_view<DataT, IndexT>(
-      const_cast<DataT*>(centroids.data_handle()), n_clusters, n_features),
-    min_cluster_distance.view(),
-    x_norms.view(),
-    l2_norm_or_distance_buffer,
-    metric,
-    n_samples,
-    n_clusters,
-    workspace,
-    /*accurate_distances=*/true);
-
-  if (sample_weight.has_value()) {
-    raft::linalg::map(handle,
-                      min_cluster_distance.view(),
-                      raft::mul_op{},
-                      raft::make_const_mdspan(min_cluster_distance.view()),
-                      sample_weight.value());
-  }
-
-  cuvs::cluster::kmeans::cluster_cost(
-    handle, min_cluster_distance.view(), workspace, cost, raft::add_op{});
+  cuvs::cluster::kmeans::detail::cluster_cost<DataT, IndexT>(handle,
+                                                             X,
+                                                             centroids,
+                                                             cost,
+                                                             x_norms.view(),
+                                                             min_cluster_distance.view(),
+                                                             l2_norm_or_distance_buffer,
+                                                             workspace,
+                                                             static_cast<int>(n_samples),
+                                                             static_cast<int>(n_clusters),
+                                                             sample_weight);
 }
 
 /**

@@ -65,6 +65,14 @@ template <typename DataT>
 inline constexpr bool kmeans_may_require_tf32_norms_v = false;
 #endif
 
+template <typename DataT, typename IndexT>
+void compute_row_l2_norms(raft::resources const& handle,
+                          raft::device_matrix_view<const DataT, IndexT> X,
+                          raft::device_vector_view<DataT, IndexT> norms)
+{
+  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, norms);
+}
+
 template <typename IndexT>
 void compute_fp32_tf32_norms(raft::resources const& handle,
                              raft::device_matrix_view<const float, IndexT> input,
@@ -844,5 +852,106 @@ void process_batch(
                     1,
                     stream);
 }
+
+#define EXTERN_TEMPLATE_KMEANS_COMMON(DataT, IndexT)                                               \
+  extern template CUVS_EXPORT void compute_row_l2_norms<DataT, IndexT>(                            \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_vector_view<DataT, IndexT>);                                                      \
+  extern template CUVS_EXPORT void                                                                 \
+  weightSum<DataT, IndexT, typename raft::device_vector_view<const DataT, IndexT>::accessor_type>( \
+    raft::resources const&,                                                                        \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    raft::device_scalar_view<DataT>,                                                               \
+    bool);                                                                                         \
+  extern template CUVS_EXPORT void                                                                 \
+  computeClusterCost<DataT*, DataT, raft::identity_op, raft::add_op, IndexT>(                      \
+    raft::resources const&,                                                                        \
+    DataT*,                                                                                        \
+    IndexT,                                                                                        \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_scalar_view<DataT>,                                                               \
+    raft::identity_op,                                                                             \
+    raft::add_op);                                                                                 \
+  extern template CUVS_EXPORT void                                                                 \
+  computeClusterCost<DataT, DataT, raft::identity_op, raft::add_op, IndexT>(                       \
+    raft::resources const&,                                                                        \
+    raft::device_vector_view<DataT, IndexT>,                                                       \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_scalar_view<DataT>,                                                               \
+    raft::identity_op,                                                                             \
+    raft::add_op);                                                                                 \
+  extern template CUVS_EXPORT void weightAndComputeClusterCost<DataT, IndexT>(                     \
+    raft::resources const&,                                                                        \
+    const MinClusterAndDistanceResult<DataT, IndexT>&,                                             \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    cuvs::distance::DistanceType,                                                                  \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_scalar_view<DataT>);                                                              \
+  extern template CUVS_EXPORT void sampleCentroids<DataT, IndexT>(                                 \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_vector_view<DataT, IndexT>,                                                       \
+    raft::device_vector_view<uint8_t, IndexT>,                                                     \
+    SamplingOp<DataT, IndexT>&,                                                                    \
+    rmm::device_uvector<DataT>&,                                                                   \
+    rmm::device_uvector<char>&);                                                                   \
+  extern template CUVS_EXPORT void shuffleAndGather<DataT, IndexT>(                                \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<DataT, IndexT>,                                                       \
+    uint32_t,                                                                                      \
+    uint64_t);                                                                                     \
+  extern template CUVS_EXPORT void countSamplesInCluster<DataT, IndexT>(                           \
+    raft::resources const&,                                                                        \
+    const cuvs::cluster::kmeans::params&,                                                          \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<DataT, IndexT>,                                                       \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_vector_view<DataT, IndexT>);                                                      \
+  extern template CUVS_EXPORT void finalize_centroids<DataT, IndexT>(                              \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<DataT, IndexT>);                                                      \
+  extern template CUVS_EXPORT void compute_centroid_shift<DataT, IndexT>(                          \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_scalar_view<DataT>);                                                              \
+  extern template CUVS_EXPORT void process_batch<DataT, IndexT>(                                   \
+    raft::resources const&,                                                                        \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    raft::device_matrix_view<const DataT, IndexT>,                                                 \
+    cuvs::distance::DistanceType,                                                                  \
+    int,                                                                                           \
+    int,                                                                                           \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_vector_view<const DataT, IndexT>,                                                 \
+    std::optional<raft::device_vector_view<const DataT, IndexT>>,                                  \
+    rmm::device_uvector<DataT>&,                                                                   \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_matrix_view<DataT, IndexT>,                                                       \
+    raft::device_vector_view<DataT, IndexT>,                                                       \
+    raft::device_scalar_view<DataT>,                                                               \
+    rmm::device_uvector<char>&,                                                                    \
+    raft::device_scalar_view<DataT>,                                                               \
+    cuvs::distance::detail::Top1nnBackend,                                                         \
+    const cuvs::distance::detail::top_1_nn_cagra_index*);
+
+#ifndef CUVS_KMEANS_FIT_INST_FLOAT
+EXTERN_TEMPLATE_KMEANS_COMMON(float, int)
+EXTERN_TEMPLATE_KMEANS_COMMON(float, int64_t)
+#endif
+
+#ifndef CUVS_KMEANS_FIT_INST_DOUBLE
+EXTERN_TEMPLATE_KMEANS_COMMON(double, int)
+EXTERN_TEMPLATE_KMEANS_COMMON(double, int64_t)
+#endif
+
+#undef EXTERN_TEMPLATE_KMEANS_COMMON
 
 }  // namespace cuvs::cluster::kmeans::detail

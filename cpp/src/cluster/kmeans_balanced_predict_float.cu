@@ -1,9 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 // clang-format off
+#define CUVS_KMEANS_BALANCED_PREDICT_FLOAT_INST
+
 #include "kmeans_balanced.cuh"
 #include "kmeans_balanced_build_clusters_impl.cuh"
 #include "../neighbors/detail/ann_utils.cuh"
@@ -31,6 +33,24 @@ void predict(const raft::resources& handle,
   cuvs::cluster::kmeans_balanced::predict(
     handle, params, X, centroids, labels, cuvs::spatial::knn::detail::utils::mapping<float>{});
 }
+
+namespace detail {
+
+template CUVS_EXPORT std::enable_if_t<std::is_floating_point_v<float>>
+predict_core<float, int64_t, int>(const raft::resources&,
+                                  const cuvs::cluster::kmeans::balanced_params&,
+                                  const float*,
+                                  int64_t,
+                                  int64_t,
+                                  const float*,
+                                  const float*,
+                                  int64_t,
+                                  int*,
+                                  cuda::mr::device_resource_ref,
+                                  predict_core_workspace<float>&);
+
+}  // namespace detail
+
 }  // namespace cuvs::cluster::kmeans
 
 namespace cuvs::cluster::kmeans_balanced::helpers {

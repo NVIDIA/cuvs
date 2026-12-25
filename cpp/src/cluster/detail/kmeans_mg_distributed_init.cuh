@@ -292,7 +292,7 @@ void initKMeansPlusPlus_distributed(
       X_parts[p].data_handle(), part_rows, n_features);
     auto norm_slice = raft::make_device_vector_view<DataT, IndexT>(
       L2NormX.data_handle() + part_offsets[p], part_rows);
-    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, x_slice, norm_slice);
+    cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(handle, x_slice, norm_slice);
   }
 
   // Step 2: psi <- phi_X(C).

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -20,4 +20,25 @@ void fit(const raft::resources& handle,
   cuvs::cluster::kmeans_balanced::fit(
     handle, params, X, centroids, cuvs::spatial::knn::detail::utils::mapping<float>{}, inertia);
 }
+
+namespace detail {
+
+template CUVS_EXPORT void
+reduce_rows_by_key_mapped<half,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const half*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+
+}  // namespace detail
+
 }  // namespace cuvs::cluster::kmeans

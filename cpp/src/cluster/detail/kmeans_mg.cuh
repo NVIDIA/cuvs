@@ -396,11 +396,11 @@ void mnmg_fit(
         cuvs::cluster::kmeans::detail::compute_fp32_tf32_norms(
           dev_res, batch_view, norm_view, tf32_norm_view);
       } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(
           dev_res, batch_view, norm_view);
       }
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+      cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(
         dev_res, batch_view, norm_view);
     }
   };

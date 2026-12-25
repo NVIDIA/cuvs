@@ -1491,4 +1491,44 @@ void kmeans_transform(raft::resources const& handle,
       handle, datasetView, centroids, pairwiseDistanceView, pams.metric);
   }
 }
+#define EXTERN_TEMPLATE_KMEANS_DETAIL(DataT, IndexT)                          \
+  extern template CUVS_EXPORT void cluster_cost<DataT, IndexT>(               \
+    raft::resources const&,                                                   \
+    raft::device_matrix_view<const DataT, IndexT>,                            \
+    raft::device_matrix_view<const DataT, IndexT>,                            \
+    raft::device_scalar_view<DataT>,                                          \
+    raft::device_vector_view<const DataT, IndexT>,                            \
+    raft::device_vector_view<DataT, IndexT>,                                  \
+    rmm::device_uvector<DataT>&,                                              \
+    rmm::device_uvector<char>&,                                               \
+    int,                                                                      \
+    int,                                                                      \
+    std::optional<raft::device_vector_view<const DataT, IndexT>>,             \
+    std::optional<raft::device_vector_view<const DataT, IndexT>>);            \
+  extern template CUVS_EXPORT void kmeansPlusPlus<DataT, IndexT>(             \
+    raft::resources const&,                                                   \
+    const cuvs::cluster::kmeans::params&,                                     \
+    raft::device_matrix_view<const DataT, IndexT>,                            \
+    raft::device_matrix_view<DataT, IndexT>,                                  \
+    rmm::device_uvector<char>&,                                               \
+    std::optional<raft::device_vector_view<const DataT, IndexT>>);            \
+  extern template CUVS_EXPORT void initScalableKMeansPlusPlus<DataT, IndexT>( \
+    raft::resources const&,                                                   \
+    const cuvs::cluster::kmeans::params&,                                     \
+    raft::device_matrix_view<const DataT, IndexT>,                            \
+    raft::device_matrix_view<DataT, IndexT>,                                  \
+    rmm::device_uvector<char>&);
+
+#ifndef CUVS_KMEANS_FIT_INST_FLOAT
+EXTERN_TEMPLATE_KMEANS_DETAIL(float, int)
+EXTERN_TEMPLATE_KMEANS_DETAIL(float, int64_t)
+#endif
+
+#ifndef CUVS_KMEANS_FIT_INST_DOUBLE
+EXTERN_TEMPLATE_KMEANS_DETAIL(double, int)
+EXTERN_TEMPLATE_KMEANS_DETAIL(double, int64_t)
+#endif
+
+#undef EXTERN_TEMPLATE_KMEANS_DETAIL
+
 }  // namespace cuvs::cluster::kmeans::detail
