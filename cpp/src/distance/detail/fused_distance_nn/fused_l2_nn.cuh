@@ -30,34 +30,21 @@ template <typename DataT,
           typename Policy,
           typename ReduceOpT,
           typename KVPReduceOpT>
-void fusedL2NNImpl(OutT* min,
-                   const DataT* x,
-                   const DataT* y,
-                   const DataT* xn,
-                   const DataT* yn,
-                   IdxT m,
-                   IdxT n,
-                   IdxT k,
-                   int* workspace,
-                   ReduceOpT redOp,
-                   KVPReduceOpT pairRedOp,
-                   bool sqrt,
-                   bool initOutBuffer,
-                   cudaStream_t stream)
+void fusedL2OrCosineNNImpl(OutT* min,
+                           const DataT* x,
+                           const DataT* y,
+                           const DataT* xn,
+                           const DataT* yn,
+                           IdxT m,
+                           IdxT n,
+                           IdxT k,
+                           int* workspace,
+                           ReduceOpT redOp,
+                           KVPReduceOpT pairRedOp,
+                           ops::l2_or_cosine_mode mode,
+                           cudaStream_t stream)
 {
-  // The kernel policy is determined by fusedL2NN.
   typedef Policy P;
-
-  dim3 blk(P::Nthreads);
-  auto nblks            = raft::ceildiv<int>(m, P::Nthreads);
-  constexpr auto maxVal = std::numeric_limits<DataT>::max();
-  typedef raft::KeyValuePair<IdxT, DataT> KVPair;
-
-  if (initOutBuffer) {
-    initKernel<DataT, OutT, IdxT, ReduceOpT>
-      <<<nblks, P::Nthreads, 0, stream>>>(min, m, maxVal, redOp);
-    RAFT_CUDA_TRY(cudaGetLastError());
-  }
 
   namespace arch = raft::util::arch;
 
@@ -69,10 +56,10 @@ void fusedL2NNImpl(OutT* min,
 
   if (cutlass_range.contains(runtime_arch)) {
     // If device is SM_80 or later, use CUTLASS-based kernel.
-    using L2Op                  = cuvs::distance::detail::ops::l2_exp_cutlass_op<DataT, DataT>;
+    using DistOp = cuvs::distance::detail::ops::l2_or_cosine_cutlass_op<DataT, DataT>;
     using kvp_cg_min_reduce_op_ = kvp_cg_min_reduce_op<DataT, IdxT, OutT>;
     kvp_cg_min_reduce_op_ cg_reduce_op;
-    L2Op L2_dist_op(sqrt);
+    DistOp dist_op(mode);
 
     IdxT lda, ldb, ldd;
     lda = k, ldb = k, ldd = n;
@@ -83,7 +70,7 @@ void fusedL2NNImpl(OutT* min,
                            IdxT,
                            P::Veclen,
                            kvp_cg_min_reduce_op_,
-                           L2Op,
+                           DistOp,
                            ReduceOpT,
                            KVPReduceOpT>(x,
                                          y,
@@ -98,15 +85,17 @@ void fusedL2NNImpl(OutT* min,
                                          min,
                                          workspace,
                                          cg_reduce_op,
-                                         L2_dist_op,
+                                         dist_op,
                                          redOp,
                                          pairRedOp,
                                          stream);
   } else {
 #if !defined(CUVS_DISABLE_PRE_AMPERE_FUSED_NN)
     // If device less than SM_80, use fp32 SIMT kernel.
-    using AccT = DataT;
-    ops::l2_exp_distance_op<DataT, AccT, IdxT> distance_op{sqrt};
+    dim3 blk(P::Nthreads);
+    constexpr auto maxVal = std::numeric_limits<DataT>::max();
+    using AccT            = DataT;
+    ops::l2_or_cosine_distance_op<DataT, AccT, IdxT> distance_op{mode};
     raft::identity_op fin_op{};
     auto kernel                = fusedDistanceNNkernel<DataT,
                                                        OutT,
@@ -126,6 +115,53 @@ void fusedL2NNImpl(OutT* min,
     RAFT_FAIL("Pre-Ampere fusedDistanceNN SIMT kernel is disabled in SM80+ builds");
 #endif
   }
+}
+
+template <typename DataT,
+          typename OutT,
+          typename IdxT,
+          typename Policy,
+          typename ReduceOpT,
+          typename KVPReduceOpT>
+void fusedL2NNImpl(OutT* min,
+                   const DataT* x,
+                   const DataT* y,
+                   const DataT* xn,
+                   const DataT* yn,
+                   IdxT m,
+                   IdxT n,
+                   IdxT k,
+                   int* workspace,
+                   ReduceOpT redOp,
+                   KVPReduceOpT pairRedOp,
+                   bool sqrt,
+                   bool initOutBuffer,
+                   cudaStream_t stream)
+{
+  typedef Policy P;
+
+  if (initOutBuffer) {
+    auto nblks            = raft::ceildiv<int>(m, P::Nthreads);
+    constexpr auto maxVal = std::numeric_limits<DataT>::max();
+    initKernel<DataT, OutT, IdxT, ReduceOpT>
+      <<<nblks, P::Nthreads, 0, stream>>>(min, m, maxVal, redOp);
+    RAFT_CUDA_TRY(cudaGetLastError());
+  }
+
+  fusedL2OrCosineNNImpl<DataT, OutT, IdxT, P, ReduceOpT, KVPReduceOpT>(
+    min,
+    x,
+    y,
+    xn,
+    yn,
+    m,
+    n,
+    k,
+    workspace,
+    redOp,
+    pairRedOp,
+    sqrt ? ops::l2_or_cosine_mode::l2_sqrt : ops::l2_or_cosine_mode::l2,
+    stream);
 }
 
 }  // namespace detail
