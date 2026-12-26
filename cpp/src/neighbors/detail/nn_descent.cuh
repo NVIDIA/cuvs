@@ -2298,6 +2298,23 @@ void GNND<Data_t, Index_t>::add_reverse_edges(Index_t* graph_ptr,
              raft::make_device_vector_view(d_rev_graph_ptr, nrow_ * NUM_SAMPLES));
 }
 
+CUVS_EXPORT void launch_local_join_half_identity(cudaStream_t stream,
+                                                 size_t nrow,
+                                                 bool use_simt,
+                                                 const int* graph_new,
+                                                 const int* rev_graph_new,
+                                                 const int2* sizes_new,
+                                                 const int* graph_old,
+                                                 const int* rev_graph_old,
+                                                 const int2* sizes_old,
+                                                 const half* data,
+                                                 size_t ndim,
+                                                 InternalID_t<int>* graph_buffer,
+                                                 DistData_t* dists_buffer,
+                                                 int* locks,
+                                                 DistData_t* l2_norms,
+                                                 cuvs::distance::DistanceType metric);
+
 template <typename Data_t, typename Index_t>
 template <typename DistEpilogue_t>
 void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_epilogue)
@@ -2321,50 +2338,73 @@ void GNND<Data_t, Index_t>::local_join(cudaStream_t stream, DistEpilogue_t dist_
                   build_config_.metric == cuvs::distance::DistanceType::L1;
 
   auto launch_kernel = [&](auto* typed_ptr) {
-    if (use_simt) {
-      local_join_kernel_simt<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
-                                                               h_rev_graph_new_.data_handle(),
-                                                               d_list_sizes_new_.data_handle(),
-                                                               h_graph_old_.data_handle(),
-                                                               h_rev_graph_old_.data_handle(),
-                                                               d_list_sizes_old_.data_handle(),
-                                                               NUM_SAMPLES,
-                                                               typed_ptr,
-                                                               ndim_,
-                                                               graph_buffer_.data_handle(),
-                                                               dists_buffer_.data_handle(),
-                                                               d_locks_.data_handle(),
-                                                               l2_norms_.data_handle(),
-                                                               build_config_.metric,
-                                                               dist_epilogue);
+    using typed_t = std::remove_const_t<std::remove_pointer_t<decltype(typed_ptr)>>;
+    if constexpr (std::is_same_v<typed_t, half> && std::is_same_v<Index_t, int> &&
+                  std::is_same_v<DistEpilogue_t, raft::identity_op>) {
+      launch_local_join_half_identity(stream,
+                                      nrow_,
+                                      use_simt,
+                                      graph_.h_graph_new.data_handle(),
+                                      h_rev_graph_new_.data_handle(),
+                                      d_list_sizes_new_.data_handle(),
+                                      h_graph_old_.data_handle(),
+                                      h_rev_graph_old_.data_handle(),
+                                      d_list_sizes_old_.data_handle(),
+                                      typed_ptr,
+                                      ndim_,
+                                      graph_buffer_.data_handle(),
+                                      dists_buffer_.data_handle(),
+                                      d_locks_.data_handle(),
+                                      l2_norms_.data_handle(),
+                                      build_config_.metric);
     } else {
-      local_join_kernel_wmma<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
-                                                               h_rev_graph_new_.data_handle(),
-                                                               d_list_sizes_new_.data_handle(),
-                                                               h_graph_old_.data_handle(),
-                                                               h_rev_graph_old_.data_handle(),
-                                                               d_list_sizes_old_.data_handle(),
-                                                               NUM_SAMPLES,
-                                                               typed_ptr,
-                                                               ndim_,
-                                                               graph_buffer_.data_handle(),
-                                                               dists_buffer_.data_handle(),
-                                                               d_locks_.data_handle(),
-                                                               l2_norms_.data_handle(),
-                                                               build_config_.metric,
-                                                               dist_epilogue);
+      if (use_simt) {
+        local_join_kernel_simt<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
+                                                                 h_rev_graph_new_.data_handle(),
+                                                                 d_list_sizes_new_.data_handle(),
+                                                                 h_graph_old_.data_handle(),
+                                                                 h_rev_graph_old_.data_handle(),
+                                                                 d_list_sizes_old_.data_handle(),
+                                                                 NUM_SAMPLES,
+                                                                 typed_ptr,
+                                                                 ndim_,
+                                                                 graph_buffer_.data_handle(),
+                                                                 dists_buffer_.data_handle(),
+                                                                 d_locks_.data_handle(),
+                                                                 l2_norms_.data_handle(),
+                                                                 build_config_.metric,
+                                                                 dist_epilogue);
+      } else {
+        local_join_kernel_wmma<<<nrow_, BLOCK_SIZE, 0, stream>>>(graph_.h_graph_new.data_handle(),
+                                                                 h_rev_graph_new_.data_handle(),
+                                                                 d_list_sizes_new_.data_handle(),
+                                                                 h_graph_old_.data_handle(),
+                                                                 h_rev_graph_old_.data_handle(),
+                                                                 d_list_sizes_old_.data_handle(),
+                                                                 NUM_SAMPLES,
+                                                                 typed_ptr,
+                                                                 ndim_,
+                                                                 graph_buffer_.data_handle(),
+                                                                 dists_buffer_.data_handle(),
+                                                                 d_locks_.data_handle(),
+                                                                 l2_norms_.data_handle(),
+                                                                 build_config_.metric,
+                                                                 dist_epilogue);
+      }
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
     }
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
   };
 
-  if (d_data_half_.has_value()) {
-    // Host fp32 input was downcast to a device-side fp16 buffer because distances are computed in
-    // fp16 (dist_comp_dtype == FP16, or AUTO with dim > 16).
-    launch_kernel(static_cast<const half*>(d_data_ptr_));
-  } else {
-    // Data stored as input_t: device data used directly, or host data copied as-is.
-    launch_kernel(static_cast<const input_t*>(d_data_ptr_));
+  if constexpr (std::is_same_v<input_t, float>) {
+    if (d_data_half_.has_value()) {
+      // Host fp32 input was downcast to a device-side fp16 buffer because distances are computed in
+      // fp16 (dist_comp_dtype == FP16, or AUTO with dim > 16).
+      launch_kernel(static_cast<const half*>(d_data_ptr_));
+      return;
+    }
   }
+  // Data stored as input_t: device data used directly, or host data copied as-is.
+  launch_kernel(static_cast<const input_t*>(d_data_ptr_));
 }
 
 CUVS_EXPORT void check_bbq_wmma_arch();
