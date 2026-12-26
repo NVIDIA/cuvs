@@ -257,6 +257,7 @@ CAGRA index construction parameters.
 struct index_params : cuvs::neighbors::index_params {
   size_t intermediate_graph_degree;
   size_t graph_degree;
+  double variable_graph_degree_fraction;
   graph_build_params_t graph_build_params;
   bool guarantee_connectivity;
   bool attach_dataset_on_build;
@@ -271,7 +272,8 @@ struct index_params : cuvs::neighbors::index_params {
 | --- | --- | --- |
 | `intermediate_graph_degree` | `size_t` | Degree of input graph for pruning. |
 | `graph_degree` | `size_t` | Degree of output graph. |
-| `graph_build_params` | [`graph_build_params_t`](/api-reference/cpp-api-neighbors-cagra#graph-build-params-t) | Parameters for graph building.<br /><br />Set ivf_pq_params, nn_descent_params, ace_params, or iterative_search_params to select the graph build algorithm and control their parameters. The default (std::monostate) is to use a heuristic to decide the algorithm and its parameters. |
+| `variable_graph_degree_fraction` | `double` | Fraction of output graph_degree to define the minimum output graph degree, allowing variable-degree neighbor graphs.<br /><br />This fraction is used as the target for low-detour edges during the pruning step. Must be in (0, 1]. The default value of 1.0 disables variable-degree logic (normal CAGRA behavior). Values &lt; 1.0 enable variable-degree graphs: the optimize step finds the minimum detour threshold that covers at least ceil(graph_degree * fraction) edges per node, then lets reverse edges expand the degree further. Unused slots are filled with a sentinel value (`kInvalidNeighbor`).<br /><br />This is intended for the CAGRA-to-HNSW conversion pipeline: the resulting graph, when imported into hnswlib, produces variable-degree neighbor lists similar to natively-built HNSW graphs. Do not use this with CAGRA's native GPU search. |
+| `graph_build_params` | [`graph_build_params_t`](/api-reference/cpp-api-neighbors-cagra#graph-build-params-t) | Parameters for graph building.<br /><br />Set ivf_pq_params, nn_descent_params, ace_params, iterative_search_params or gpipnn_params to select the graph build algorithm and control their parameters. The default (std::monostate) is to use a heuristic to decide the algorithm and its parameters.<br /><br />GPiPNN differs from the others in four ways that affect the parameters around it. It prunes to `graph_degree` itself rather than handing an intermediate graph to `optimize()`, so `intermediate_graph_degree` is unused and `guarantee_connectivity` cannot be honoured; it supports only L2Expanded and CosineExpanded; it takes the dataset exactly as `gpipnn::build_graph` needs it -- device-resident, with contiguous rows and an even number of columns -- and rejects anything else rather than silently copying the dataset into shape on your behalf; and it requires compute capability 8.0 or newer. Asking for it on hardware where it cannot run falls back to NN-descent with a warning rather than failing, since the point of this field is to choose among interchangeable builders. |
 | `guarantee_connectivity` | `bool` | Whether to use MST optimization to guarantee graph connectivity. |
 | `attach_dataset_on_build` | `bool` | Whether to attach the dataset to the index after graph construction, i.e.:<br /><br />- `true` (default) means `build` attaches the input dataset as a **non-owning view** to the index. The caller is responsible for keeping the underlying dataset storage alive for as long as the index is used. A device-backed index is ready to search immediately; a host-backed index retains the dataset for operations such as serialization but is not searchable.<br />- `false` means `build` only builds the graph and the caller is expected to attach a dataset separately via `cuvs::neighbors::cagra::update_dataset` before searching.<br /><br />Unlike the legacy behavior, no copy of the dataset is made: the index always stores a view. Setting `attach_dataset_on_build = false` is useful when the caller needs to apply specific memory placement or transformation (e.g. moving to managed memory) before attaching.<br /><br />Host indexes are not directly searchable. Call the type-changing `update_dataset` with a user-provided device-padded dataset view to obtain a search-ready `device_padded_index`. Disk-based ACE builds manage file-backed dataset state separately and ignore this flag. |
 | `graph_storage` | [`graph_storage_kind`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-graph-storage-kind) | Ordinary device graph by default; tiered storage is experimental and opt-in. |
@@ -1324,7 +1326,7 @@ The returned index refers to `dataset` when `params.attach_dataset_on_build` is 
 | --- | --- | --- | --- |
 | `res` | in | `raft::resources const&` | raft resources |
 | `params` | in | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) | CAGRA index build parameters |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<float, int64_t>` | device BBQ dataset view [n_rows, dim] |
+| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<float, int64_t>` | device BBQ dataset view read on the document side [n_rows, dim] |
 | `dataset_query` | in | `std::optional<cuvs::neighbors::device_bbq_dataset_view<float, int64_t>>` | optional device BBQ dataset view read on the query side [n_rows, dim]<br />Default: `std::nullopt`. |
 
 **Returns**
@@ -1335,7 +1337,7 @@ built `device_bbq_index<float, uint32_t>`
 
 **Additional overload:** `neighbors::cagra::build`
 
-Build from a device BBQ-quantized dataset view of type `half`.
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
@@ -1345,26 +1347,24 @@ std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>> dataset_q
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>;
 ```
 
-Construction uses quantized codes and requires nn-descent. The metric must match the quantizer corrections and be L2Expanded, L2SqrtExpanded, CosineExpanded, or InnerProduct. The returned index has no BBQ search support; use the type-changing `update_dataset` with an uncompressed device-padded dataset before searching the resulting graph.
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` | RAFT resources used for graph construction. |
-| `params` | in | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) | CAGRA index build parameters. |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<half, int64_t>` | Device BBQ dataset view with shape [n_rows, dim]. |
+| `res` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<half, int64_t>` |  |
 | `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<half, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_bbq_index<half, uint32_t>`
 
-Built `device_bbq_index<half, uint32_t>`.
-
 **Additional overload:** `neighbors::cagra::build`
 
-Build from a device BBQ-quantized dataset view of type `int8_t`.
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
@@ -1374,26 +1374,24 @@ std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>> dataset
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<int8_t, uint32_t>;
 ```
 
-Construction uses quantized codes and requires nn-descent. The metric must match the quantizer corrections and be L2Expanded, L2SqrtExpanded, CosineExpanded, or InnerProduct. The returned index has no BBQ search support; use the type-changing `update_dataset` with an uncompressed device-padded dataset before searching the resulting graph.
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` | RAFT resources used for graph construction. |
-| `params` | in | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) | CAGRA index build parameters. |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>` | Device BBQ dataset view with shape [n_rows, dim]. |
+| `res` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>` |  |
 | `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<int8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_bbq_index<int8_t, uint32_t>`
 
-Built `device_bbq_index<int8_t, uint32_t>`.
-
 **Additional overload:** `neighbors::cagra::build`
 
-Build from a device BBQ-quantized dataset view of type `uint8_t`.
+cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt; dataset,
 
 ```cpp
 auto build(raft::resources const& res,
@@ -1403,22 +1401,20 @@ std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>> datase
 std::nullopt) -> cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>;
 ```
 
-Construction uses quantized codes and requires nn-descent. The metric must match the quantizer corrections and be L2Expanded, L2SqrtExpanded, CosineExpanded, or InnerProduct. The returned index has no BBQ search support; use the type-changing `update_dataset` with an uncompressed device-padded dataset before searching the resulting graph.
+std::optional&lt;cuvs::neighbors::device_bbq_dataset_view&lt;float, int64_t&gt;&gt; dataset_query)
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `res` | in | `raft::resources const&` | RAFT resources used for graph construction. |
-| `params` | in | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) | CAGRA index build parameters. |
-| `dataset` | in | `cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>` | Device BBQ dataset view with shape [n_rows, dim]. |
+| `res` |  | `raft::resources const&` |  |
+| `params` |  | [`const cuvs::neighbors::cagra::index_params&`](/api-reference/cpp-api-neighbors-cagra#neighbors-cagra-index-params) |  |
+| `dataset` |  | `cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>` |  |
 | `dataset_query` |  | `std::optional<cuvs::neighbors::device_bbq_dataset_view<uint8_t, int64_t>>` | Default: `std::nullopt`. |
 
 **Returns**
 
 `cuvs::neighbors::cagra::device_bbq_index<uint8_t, uint32_t>`
-
-Built `device_bbq_index<uint8_t, uint32_t>`.
 
 <a id="neighbors-cagra-build-knn-graph"></a>
 ### neighbors::cagra::build_knn_graph
