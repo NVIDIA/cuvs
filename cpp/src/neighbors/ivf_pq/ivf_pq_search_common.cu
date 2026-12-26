@@ -649,22 +649,37 @@ void ivfpq_search_worker(raft::resources const& handle,
   switch (index.metric()) {
     case distance::DistanceType::L2SqrtExpanded:
     case distance::DistanceType::L2Expanded: {
-      // stores basediff (query[i] - center[i])
-      precomp_data_count = index.rot_dim();
-      compute_similarity_select_func =
-        compute_similarity_select<ScoreT, LutT, IvfSampleFilterT, tag_metric_euclidean, false>;
+      if constexpr (std::is_same_v<LutT, fp_8bit<5u, true>>) {
+        RAFT_FAIL("Signed fp_8bit LUT is only used with signed metrics");
+      } else {
+        // stores basediff (query[i] - center[i])
+        precomp_data_count = index.rot_dim();
+        compute_similarity_select_func =
+          compute_similarity_select<ScoreT, LutT, IvfSampleFilterT, tag_metric_euclidean, false>;
+      }
     } break;
     case distance::DistanceType::CosineExpanded: {
-      // stores two components (query[i], query[i] * center[i])
-      precomp_data_count = index.rot_dim() * 2;
-      compute_similarity_select_func =
-        compute_similarity_select<ScoreT, LutT, IvfSampleFilterT, tag_metric_inner_product, true>;
+      if constexpr (std::is_same_v<LutT, fp_8bit<5u, false>>) {
+        RAFT_FAIL("Unsigned fp_8bit LUT is only used with non-negative metrics");
+      } else {
+        // stores two components (query[i], query[i] * center[i])
+        precomp_data_count = index.rot_dim() * 2;
+        compute_similarity_select_func =
+          compute_similarity_select<ScoreT, LutT, IvfSampleFilterT, tag_metric_inner_product, true>;
+      }
     } break;
     case distance::DistanceType::InnerProduct: {
-      // stores two components (query[i], query[i] * center[i])
-      precomp_data_count = index.rot_dim() * 2;
-      compute_similarity_select_func =
-        compute_similarity_select<ScoreT, LutT, IvfSampleFilterT, tag_metric_inner_product, false>;
+      if constexpr (std::is_same_v<LutT, fp_8bit<5u, false>>) {
+        RAFT_FAIL("Unsigned fp_8bit LUT is only used with non-negative metrics");
+      } else {
+        // stores two components (query[i], query[i] * center[i])
+        precomp_data_count             = index.rot_dim() * 2;
+        compute_similarity_select_func = compute_similarity_select<ScoreT,
+                                                                   LutT,
+                                                                   IvfSampleFilterT,
+                                                                   tag_metric_inner_product,
+                                                                   false>;
+      }
     } break;
     default: {
       RAFT_FAIL("Unsupported metric");

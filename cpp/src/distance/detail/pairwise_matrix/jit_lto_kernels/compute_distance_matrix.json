@@ -50,12 +50,6 @@
         "header_file": "distance/detail/distance_ops/l1.cuh"
       },
       {
-        "distance_name": "l2_expanded",
-        "distance_abbrev": "l2_expanded",
-        "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
-        "header_file": "distance/detail/distance_ops/l2_exp.cuh"
-      },
-      {
         "distance_name": "l2_unexpanded",
         "distance_abbrev": "l2_unexpanded",
         "op_type": "cuvs::distance::detail::ops::l2_unexp_distance_op",
@@ -99,6 +93,33 @@
         "out_type": "double",
         "out_abbrev": "d"
       },
+      {
+        "data_type": "half",
+        "data_abbrev": "h",
+        "type_abbrev": "h",
+        "acc_type": "float",
+        "acc_abbrev": "f",
+        "out_type": "float",
+        "out_abbrev": "f"
+      }
+    ],
+    "_index": [
+      {
+        "index_type": "int",
+        "index_abbrev": "i32"
+      }
+    ]
+  },
+  {
+    "_distance": [
+      {
+        "distance_name": "l2_expanded",
+        "distance_abbrev": "l2_expanded",
+        "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
+        "header_file": "distance/detail/distance_ops/l2_exp.cuh"
+      }
+    ],
+    "_data": [
       {
         "data_type": "half",
         "data_abbrev": "h",

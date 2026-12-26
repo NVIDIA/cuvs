@@ -41,6 +41,8 @@ struct CagraSingleCtaSearchPlanner
                                   bool bitonic_sort_and_merge_multi_warps,
                                   bool persistent)
   {
+    RAFT_EXPECTS(topk_by_bitonic_sort || !bitonic_sort_and_merge_multi_warps,
+                 "bitonic_sort_and_merge_multi_warps requires topk_by_bitonic_sort");
     if (persistent) {
       if (topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
         this->template add_static_fragment<fragment_tag_search_single_cta_p<DataTag,
@@ -49,20 +51,13 @@ struct CagraSingleCtaSearchPlanner
                                                                             DistanceTag,
                                                                             true,
                                                                             true>>();
-      } else if (topk_by_bitonic_sort && !bitonic_sort_and_merge_multi_warps) {
+      } else if (topk_by_bitonic_sort) {
         this->template add_static_fragment<fragment_tag_search_single_cta_p<DataTag,
                                                                             SourceIndexTag,
                                                                             IndexTag,
                                                                             DistanceTag,
                                                                             true,
                                                                             false>>();
-      } else if (!topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
-        this->template add_static_fragment<fragment_tag_search_single_cta_p<DataTag,
-                                                                            SourceIndexTag,
-                                                                            IndexTag,
-                                                                            DistanceTag,
-                                                                            false,
-                                                                            true>>();
       } else {
         this->template add_static_fragment<fragment_tag_search_single_cta_p<DataTag,
                                                                             SourceIndexTag,
@@ -79,20 +74,13 @@ struct CagraSingleCtaSearchPlanner
                                                                           DistanceTag,
                                                                           true,
                                                                           true>>();
-      } else if (topk_by_bitonic_sort && !bitonic_sort_and_merge_multi_warps) {
+      } else if (topk_by_bitonic_sort) {
         this->template add_static_fragment<fragment_tag_search_single_cta<DataTag,
                                                                           SourceIndexTag,
                                                                           IndexTag,
                                                                           DistanceTag,
                                                                           true,
                                                                           false>>();
-      } else if (!topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
-        this->template add_static_fragment<fragment_tag_search_single_cta<DataTag,
-                                                                          SourceIndexTag,
-                                                                          IndexTag,
-                                                                          DistanceTag,
-                                                                          false,
-                                                                          true>>();
       } else {
         this->template add_static_fragment<fragment_tag_search_single_cta<DataTag,
                                                                           SourceIndexTag,
@@ -132,6 +120,8 @@ struct CagraSingleCtaMpSearchPlanner
   void add_search_kernel_fragment(bool topk_by_bitonic_sort,
                                   bool bitonic_sort_and_merge_multi_warps)
   {
+    RAFT_EXPECTS(topk_by_bitonic_sort || !bitonic_sort_and_merge_multi_warps,
+                 "bitonic_sort_and_merge_multi_warps requires topk_by_bitonic_sort");
     if (topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
       this->template add_static_fragment<fragment_tag_search_single_cta_mp<DataTag,
                                                                            SourceIndexTag,
@@ -139,20 +129,13 @@ struct CagraSingleCtaMpSearchPlanner
                                                                            DistanceTag,
                                                                            true,
                                                                            true>>();
-    } else if (topk_by_bitonic_sort && !bitonic_sort_and_merge_multi_warps) {
+    } else if (topk_by_bitonic_sort) {
       this->template add_static_fragment<fragment_tag_search_single_cta_mp<DataTag,
                                                                            SourceIndexTag,
                                                                            IndexTag,
                                                                            DistanceTag,
                                                                            true,
                                                                            false>>();
-    } else if (!topk_by_bitonic_sort && bitonic_sort_and_merge_multi_warps) {
-      this->template add_static_fragment<fragment_tag_search_single_cta_mp<DataTag,
-                                                                           SourceIndexTag,
-                                                                           IndexTag,
-                                                                           DistanceTag,
-                                                                           false,
-                                                                           true>>();
     } else {
       this->template add_static_fragment<fragment_tag_search_single_cta_mp<DataTag,
                                                                            SourceIndexTag,

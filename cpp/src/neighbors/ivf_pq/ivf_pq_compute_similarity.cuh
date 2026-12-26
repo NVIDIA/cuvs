@@ -98,44 +98,7 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
       uint32_t n_probes,                                                       \
       uint32_t topk) -> cuvs::neighbors::ivf_pq::detail::selected<OutT, LutT>;
 
-#define instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(OutT, LutT)             \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    cuvs::neighbors::filtering::none_sample_filter,                                         \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_euclidean,                                  \
-    false);                                                                                 \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                     \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_euclidean,                                  \
-    false);                                                                                 \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    cuvs::neighbors::filtering::none_sample_filter,                                         \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                              \
-    false);                                                                                 \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                     \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                              \
-    false);                                                                                 \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    cuvs::neighbors::filtering::none_sample_filter,                                         \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                              \
-    true);                                                                                  \
-  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                       \
-    ARGS(OutT),                                                                             \
-    ARGS(LutT),                                                                             \
-    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                     \
-    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                              \
-    true);                                                                                  \
-                                                                                            \
+#define instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(OutT, LutT)         \
   extern template void cuvs::neighbors::ivf_pq::detail::compute_similarity_run<OutT, LutT>( \
     cuvs::neighbors::ivf_pq::detail::selected<OutT, LutT> s,                                \
     cuda::stream_ref stream,                                                                \
@@ -163,19 +126,75 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
     OutT* _out_scores,                                                                      \
     uint32_t* _out_indices);
 
-instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(
+#define instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_euclidean(OutT, LutT) \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                     \
+    ARGS(OutT),                                                                           \
+    ARGS(LutT),                                                                           \
+    cuvs::neighbors::filtering::none_sample_filter,                                       \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_euclidean,                                \
+    false);                                                                               \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                     \
+    ARGS(OutT),                                                                           \
+    ARGS(LutT),                                                                           \
+    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                   \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_euclidean,                                \
+    false);
+
+#define instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_inner_product(OutT, LutT) \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                         \
+    ARGS(OutT),                                                                               \
+    ARGS(LutT),                                                                               \
+    cuvs::neighbors::filtering::none_sample_filter,                                           \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                                \
+    false);                                                                                   \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                         \
+    ARGS(OutT),                                                                               \
+    ARGS(LutT),                                                                               \
+    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                       \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                                \
+    false);                                                                                   \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                         \
+    ARGS(OutT),                                                                               \
+    ARGS(LutT),                                                                               \
+    cuvs::neighbors::filtering::none_sample_filter,                                           \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                                \
+    true);                                                                                    \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select(                         \
+    ARGS(OutT),                                                                               \
+    ARGS(LutT),                                                                               \
+    ARGS(cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>),                       \
+    cuvs::neighbors::ivf_pq::detail::tag_metric_inner_product,                                \
+    true);
+
+#define instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(OutT, LutT)           \
+  instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_euclidean(OutT, LutT)       \
+    instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_inner_product(OutT, LutT) \
+      instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(OutT, LutT)
+
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_euclidean(
   half, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, false>));
-instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(
+  half, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, false>));
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_inner_product(
+  half, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, true>));
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(
   half, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, true>));
 instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(half, half);
 instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(float, half);
 instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(float, float);
-instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_euclidean(
   float, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, false>));
-instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity(
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(
+  float, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, false>));
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_inner_product(
+  float, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, true>));
+instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run(
   float, ARGS(cuvs::neighbors::ivf_pq::detail::fp_8bit<5u, true>));
 
 #undef ARGS
 
 #undef instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_select
+#undef instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_run
+#undef instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_euclidean
+#undef instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity_inner_product
 #undef instantiate_cuvs_neighbors_ivf_pq_detail_compute_similarity
