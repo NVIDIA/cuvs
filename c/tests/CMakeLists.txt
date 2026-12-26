@@ -48,6 +48,7 @@ function(ConfigureTest)
             GTest::gtest
             GTest::gtest_main
             ${CMAKE_DL_LIBS}
+            CUDA::cudart_static
             $<IF:$<BOOL:${CUVSC_STATIC_CUVS_LIBRARY}>,$<COMPILE_ONLY:cuvs::cuvs_static>,cuvs::cuvs>
             $<TARGET_NAME_IF_EXISTS:conda_env>
   )
@@ -75,14 +76,13 @@ function(ConfigureTest)
   )
 endfunction()
 
-ConfigureTest(NAME INTEROP_TEST PATH core/interop.cu)
+ConfigureTest(NAME INTEROP_TEST PATH core/interop.cpp)
 ConfigureTest(NAME DATASET_C_TEST PATH core/dataset_c.cpp)
-target_link_libraries(DATASET_C_TEST PRIVATE CUDA::cudart_static)
 ConfigureTest(
   NAME DISTANCE_C_TEST PATH distance/run_pairwise_distance_c.c distance/pairwise_distance_c.cu
 )
-ConfigureTest(NAME KMEANS_C_TEST PATH cluster/kmeans_c.cu)
-ConfigureTest(NAME SELECT_K_C_TEST PATH selection/select_k_c.cu)
+ConfigureTest(NAME KMEANS_C_TEST PATH cluster/kmeans_c.cpp)
+ConfigureTest(NAME SELECT_K_C_TEST PATH selection/select_k_c.cpp)
 if(BUILD_MG_ALGOS)
   ConfigureTest(NAME KMEANS_MG_C_TEST PATH cluster/kmeans_mg_c.cpp)
 endif()
@@ -100,7 +100,7 @@ ConfigureTest(NAME PCA_C_TEST PATH preprocessing/pca_c.cu)
 ConfigureTest(NAME RABITQ_C_TEST PATH preprocessing/rabitq_c.cu)
 
 if(BUILD_CAGRA_HNSWLIB)
-  ConfigureTest(NAME HNSW_C_TEST PATH neighbors/ann_hnsw_c.cu)
+  ConfigureTest(NAME HNSW_C_TEST PATH neighbors/ann_hnsw_c.cpp)
   target_link_libraries(HNSW_C_TEST PRIVATE hnswlib::hnswlib)
   target_compile_definitions(HNSW_C_TEST PUBLIC CUVS_BUILD_CAGRA_HNSWLIB)
 endif()
@@ -113,9 +113,6 @@ ConfigureTest(NAME cuvs_c_test PATH core/c_api.c)
 ConfigureTest(NAME cuvs_c_resource_pool_test PATH core/resource_pool.cpp)
 ConfigureTest(NAME cuvs_c_resource_stream_pool_test PATH core/resource_stream_pool.cpp)
 ConfigureTest(NAME cuvs_c_host_alloc_test PATH core/host_alloc.cpp)
-target_link_libraries(cuvs_c_test PRIVATE CUDA::cudart_static)
-target_link_libraries(cuvs_c_resource_pool_test PRIVATE CUDA::cudart_static)
-target_link_libraries(cuvs_c_resource_stream_pool_test PRIVATE CUDA::cudart_static)
 ConfigureTest(NAME cuvs_c_neighbors_test PATH neighbors/c_api.c)
 
 # ##################################################################################################

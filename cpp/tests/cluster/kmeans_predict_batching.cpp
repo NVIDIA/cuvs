@@ -5,9 +5,6 @@
 
 #include <cuvs/cluster/kmeans.hpp>
 
-#include "../../src/cluster/detail/kmeans_common.cuh"
-
-#include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/memory_stats_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>

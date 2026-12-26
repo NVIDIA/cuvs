@@ -7,7 +7,7 @@
 
 #include "test_utils.h"
 
-#include <cuda/iterator>
+#include <cuda_fp16.h>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
@@ -15,11 +15,14 @@
 #include <raft/core/memory_stats_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+#ifdef __CUDACC__
+#include <cuda/iterator>
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
-#include <raft/util/cudart_utils.hpp>
 #include <rmm/exec_policy.hpp>
 #include <thrust/for_each.h>
+#endif
 
 #include <fstream>
 #include <sstream>
@@ -250,6 +253,7 @@ testing::AssertionResult diagonalMatch(
   return testing::AssertionSuccess();
 }
 
+#ifdef __CUDACC__
 template <typename T, typename IdxT>
 typename std::enable_if_t<std::is_floating_point_v<T>> gen_uniform(const raft::resources& handle,
                                                                    T* out,
@@ -296,6 +300,7 @@ void gen_uniform(const raft::resources& handle,
                      out[idx].value = d_values[idx];
                    });
 }
+#endif
 
 /** @} */
 

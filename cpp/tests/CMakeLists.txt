@@ -53,6 +53,7 @@ function(ConfigureTest)
             GTest::gtest
             cuvs_test_main
             Threads::Threads
+            ${CMAKE_DL_LIBS}
             ${CUVS_CTK_MATH_DEPENDENCIES}
             $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
             $<TARGET_NAME_IF_EXISTS:conda_env>
@@ -125,7 +126,7 @@ ConfigureTest(
        neighbors/brute_force_update.cpp
        neighbors/sparse_stream.cu
        neighbors/brute_force_prefiltered.cu
-       neighbors/sparse_brute_force.cu
+       neighbors/sparse_brute_force.cpp
        neighbors/refine.cu
        neighbors/distance_nn.cu
        neighbors/knn_merge_parts.cu
@@ -149,7 +150,7 @@ ConfigureTest(
        cluster/kmeans_superkmeans.cu
        cluster/kmeans_find_k.cu
        cluster/gmm.cu
-       cluster/kmeans_predict_batching.cu
+       cluster/kmeans_predict_batching.cpp
        cluster/kmeans_batch_loader.cu
        cluster/linkage.cu
        cluster/connect_knn.cu
@@ -268,7 +269,7 @@ ConfigureTest(
   PERCENT 100
 )
 
-ConfigureTest(NAME NEIGHBORS_ANN_CAGRA_JACCARD_TEST PATH neighbors/ann_cagra/test_jaccard.cu)
+ConfigureTest(NAME NEIGHBORS_ANN_CAGRA_JACCARD_TEST PATH neighbors/ann_cagra/test_jaccard.cpp)
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_FILTER_UDF_TEST
@@ -504,10 +505,10 @@ ConfigureTest(
        distance/dist_lp_unexp.cu
        distance/dist_russell_rao.cu
        distance/gram.cu
-       distance/kde.cu
+       distance/kde.cpp
        distance/masked_nn.cu
        distance/rowwise_distance.cpp
-       distance/sparse_distance.cu
+       distance/sparse_distance.cpp
        sparse/gram.cu
        sparse/neighbors/cross_component_nn.cu
   GPUS 1
@@ -529,7 +530,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME STATS_TEST
-  PATH stats/trustworthiness.cu stats/silhouette_score.cu
+  PATH stats/trustworthiness.cpp stats/silhouette_score.cpp
   GPUS 1
   PERCENT 100
 )

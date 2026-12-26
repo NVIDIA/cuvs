@@ -137,7 +137,7 @@ class silhouetteScoreTest : public ::testing::TestWithParam<silhouetteScoreParam
           avgInterCD /= binCountArray[curClLabel];
         else
           avgInterCD = ULLONG_MAX;
-        minAvgInterCD = min(minAvgInterCD, avgInterCD);
+        minAvgInterCD = std::min(minAvgInterCD, avgInterCD);
       }
 
       b[i] = minAvgInterCD;
@@ -152,7 +152,7 @@ class silhouetteScoreTest : public ::testing::TestWithParam<silhouetteScoreParam
       else if (a[i] == 0 && b[i] == 0)
         truthSampleSilScore[i] = 0;
       else
-        truthSampleSilScore[i] = (b[i] - a[i]) / max(a[i], b[i]);
+        truthSampleSilScore[i] = (b[i] - a[i]) / std::max(a[i], b[i]);
       truthSilhouetteScore += truthSampleSilScore[i];
     }
 
