@@ -422,6 +422,30 @@ void reduce_rows_by_key_mapped(const raft::resources& handle,
                                    reset_counters);
 }
 
+template <typename MathT, typename IdxT, typename LabelT>
+void reduce_rows_by_key_packed_binary(const raft::resources& handle,
+                                      const uint8_t* dataset,
+                                      const LabelT* labels,
+                                      MathT* centers,
+                                      IdxT n_rows,
+                                      IdxT centers_dim,
+                                      IdxT n_clusters,
+                                      bool reset_counters)
+{
+  auto stream               = raft::resource::get_cuda_stream(handle);
+  auto decoded_dataset_iter = make_bitwise_expanded_iterator<MathT, IdxT>(dataset);
+  raft::linalg::reduce_rows_by_key(decoded_dataset_iter,
+                                   centers_dim,
+                                   labels,
+                                   nullptr,
+                                   n_rows,
+                                   centers_dim,
+                                   n_clusters,
+                                   centers,
+                                   stream.get(),
+                                   reset_counters);
+}
+
 template <typename MathT, typename IdxT, typename CounterT>
 void scale_centers_by_sizes(const raft::resources& handle,
                             MathT* centers,
@@ -499,8 +523,6 @@ void calc_centers_and_sizes(const raft::resources& handle,
                             MappingOpT mapping_op,
                             cuda::mr::device_resource_ref mr)
 {
-  auto stream = raft::resource::get_cuda_stream(handle);
-
   // For packed binary, dim is packed dimension, centers are in expanded dimension (dim * 8)
   IdxT centers_dim = detail::centers_dim<T>(dim, is_packed_binary);
 
@@ -512,17 +534,8 @@ void calc_centers_and_sizes(const raft::resources& handle,
   // Handle packed binary data with on-the-fly bit expansion
   if (is_packed_binary) {
     if constexpr (std::is_same_v<T, uint8_t>) {
-      auto decoded_dataset_iter = make_bitwise_expanded_iterator<MathT, IdxT>(dataset);
-      raft::linalg::reduce_rows_by_key(decoded_dataset_iter,
-                                       centers_dim,
-                                       labels,
-                                       nullptr,
-                                       n_rows,
-                                       centers_dim,
-                                       n_clusters,
-                                       centers,
-                                       stream.get(),
-                                       reset_counters);
+      reduce_rows_by_key_packed_binary<MathT, IdxT, LabelT>(
+        handle, dataset, labels, centers, n_rows, centers_dim, n_clusters, reset_counters);
     } else {
       RAFT_FAIL("Packed binary mode is only supported for uint8_t data type");
     }
@@ -1944,6 +1957,62 @@ extern template CUVS_EXPORT bool predict_core_half<int64_t, uint32_t>(
   uint32_t*,
   float*,
   predict_core_half_workspace&);
+#endif
+
+#ifndef CUVS_KMEANS_BALANCED_FIT_HALF_INST
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<half,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const half*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+#endif
+
+#ifndef CUVS_KMEANS_BALANCED_FIT_INT8_INST
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<int8_t,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const int8_t*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+#endif
+
+#ifndef CUVS_KMEANS_BALANCED_FIT_UINT8_INST
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<uint8_t,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const uint8_t*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+extern template CUVS_EXPORT void reduce_rows_by_key_packed_binary<float, int64_t, uint32_t>(
+  const raft::resources&, const uint8_t*, const uint32_t*, float*, int64_t, int64_t, int64_t, bool);
 #endif
 
 }  // namespace  cuvs::cluster::kmeans::detail

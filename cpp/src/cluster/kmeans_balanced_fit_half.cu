@@ -4,6 +4,8 @@
  */
 
 // clang-format off
+#define CUVS_KMEANS_BALANCED_FIT_HALF_INST
+
 #include "kmeans_balanced.cuh"
 #include "../neighbors/detail/ann_utils.cuh"
 #include <raft/core/resources.hpp>
