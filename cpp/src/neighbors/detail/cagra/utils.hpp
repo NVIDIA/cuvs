@@ -16,7 +16,6 @@
 #include <raft/core/resource/device_id.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 #include <rmm/cuda_stream_pool.hpp>
@@ -196,7 +195,8 @@ void copy_with_padding(
     raft::copy(res, dst.view(), src);
   } else {
     // copy with padding
-    raft::matrix::fill(res, dst.view(), T(0));
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      dst.data_handle(), 0, dst.size() * sizeof(T), raft::resource::get_cuda_stream(res).get()));
     raft::copy_matrix(dst.data_handle(),
                       dst.extent(1),
                       src.data_handle(),
