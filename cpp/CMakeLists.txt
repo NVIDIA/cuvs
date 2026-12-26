@@ -1618,7 +1618,9 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/quantize/detail/rabitq/rescale_search.cu
     src/preprocessing/quantize/detail/rabitq/quantize.cu
     src/preprocessing/quantize/detail/rabitq/pipeline.cu
-    src/preprocessing/spectral/spectral_embedding.cu
+    src/preprocessing/spectral/spectral_embedding_double.cu
+    src/preprocessing/spectral/spectral_embedding_float.cu
+    src/preprocessing/spectral/spectral_embedding_laplacian.cu
     src/preprocessing/pca/pca.cu
     src/selection/select_k_int.cpp
     ${select_k_inst_files}
