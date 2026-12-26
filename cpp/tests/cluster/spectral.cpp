@@ -3,16 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "cluster_test_utils.hpp"
+#include "kmeans_test_blobs.cuh"
+
 #include <cuvs/cluster/spectral.hpp>
 #include <cuvs/preprocessing/spectral_embedding.hpp>
 #include <raft/core/device_coo_matrix.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/random/make_blobs.cuh>
-#include <raft/stats/adjusted_rand_index.cuh>
-#include <raft/util/cuda_utils.cuh>
+#include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -62,20 +62,14 @@ class SpectralClusteringTest : public ::testing::TestWithParam<SpectralClusterin
     auto labels = raft::make_device_vector<int, int>(handle, n_samples);
     auto stream = raft::resource::get_cuda_stream(handle);
 
-    raft::random::make_blobs<float, int>(X.data_handle(),
-                                         labels.data_handle(),
-                                         n_samples,
-                                         n_features,
-                                         params.n_clusters,
-                                         stream.get(),
-                                         true,
-                                         nullptr,
-                                         nullptr,
-                                         testparams.cluster_std,
-                                         false,
-                                         -10.0f,
-                                         10.0f,
-                                         testparams.seed);
+    make_cluster_blobs<float>(handle,
+                              X.data_handle(),
+                              labels.data_handle(),
+                              n_samples,
+                              n_features,
+                              params.n_clusters,
+                              testparams.cluster_std,
+                              testparams.seed);
 
     d_labels.resize(n_samples, stream);
     d_labels_ref.resize(n_samples, stream);
@@ -107,15 +101,18 @@ class SpectralClusteringTest : public ::testing::TestWithParam<SpectralClusterin
                  nnz,
                  stream);
 
-      auto float_elements_view = raft::make_device_vector_view<const float, int>(
-        connectivity_graph_float.view().get_elements().data(), nnz);
-      auto double_elements_view = raft::make_device_vector_view<double, int>(
-        connectivity_graph_double.view().get_elements().data(), nnz);
-
-      raft::linalg::unary_op(
-        handle, float_elements_view, double_elements_view, [] __device__(float x) {
-          return static_cast<double>(x);
-        });
+      std::vector<float> h_float_elements(static_cast<std::size_t>(nnz));
+      raft::update_host(h_float_elements.data(),
+                        connectivity_graph_float.view().get_elements().data(),
+                        static_cast<std::size_t>(nnz),
+                        stream);
+      raft::resource::sync_stream(handle, stream);
+      std::vector<double> h_double_elements(h_float_elements.begin(), h_float_elements.end());
+      raft::update_device(connectivity_graph_double.view().get_elements().data(),
+                          h_double_elements.data(),
+                          static_cast<std::size_t>(nnz),
+                          stream);
+      raft::resource::sync_stream(handle, stream);
 
       cluster::spectral::fit_predict(
         handle,
@@ -132,7 +129,7 @@ class SpectralClusteringTest : public ::testing::TestWithParam<SpectralClusterin
 
     raft::resource::sync_stream(handle, stream);
 
-    score = raft::stats::adjusted_rand_index(
+    score = cuvs::cluster_test::adjusted_rand_index(
       d_labels_ref.data(), d_labels.data(), n_samples, stream.get());
 
     if (score < 0.8) {

@@ -5,6 +5,7 @@
 
 #include "../../src/cluster/detail/kmeans_batch_loader.cuh"
 #include "../test_utils.cuh"
+#include "cluster_test_utils.hpp"
 #include "kmeans_test_blobs.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
@@ -14,8 +15,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/stats/adjusted_rand_index.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -417,10 +416,10 @@ class KmeansTest : public ::testing::TestWithParam<KmeansInputs<T>> {
 
     raft::resource::sync_stream(handle, stream);
 
-    score = raft::stats::adjusted_rand_index(d_labels_ref.data(),
-                                             d_labels.data(),
-                                             n_samples,
-                                             raft::resource::get_cuda_stream(handle).get());
+    score = cuvs::cluster_test::adjusted_rand_index(d_labels_ref.data(),
+                                                    d_labels.data(),
+                                                    n_samples,
+                                                    raft::resource::get_cuda_stream(handle).get());
 
     if (score < 1.0) {
       std::stringstream ss;
@@ -550,9 +549,12 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
     d_centroids_ref.emplace(
       raft::make_device_matrix<T, int>(handle, params.n_clusters, n_features));
 
-    raft::random::RngState rng(params.rng_state.seed);
-    raft::random::uniform(
-      handle, rng, d_centroids->data_handle(), params.n_clusters * n_features, T(-1), T(1));
+    fill_cluster_uniform<T>(handle,
+                            d_centroids->data_handle(),
+                            static_cast<std::size_t>(params.n_clusters) * n_features,
+                            T(-1),
+                            T(1),
+                            params.rng_state.seed);
     raft::copy(d_centroids_ref->data_handle(),
                d_centroids->data_handle(),
                params.n_clusters * n_features,
@@ -628,10 +630,10 @@ class KmeansFitBatchedTest : public ::testing::TestWithParam<KmeansBatchedInputs
 
     raft::resource::sync_stream(handle, stream);
 
-    score = raft::stats::adjusted_rand_index(d_labels_ref->data_handle(),
-                                             d_labels->data_handle(),
-                                             n_samples,
-                                             raft::resource::get_cuda_stream(handle).get());
+    score = cuvs::cluster_test::adjusted_rand_index(d_labels_ref->data_handle(),
+                                                    d_labels->data_handle(),
+                                                    n_samples,
+                                                    raft::resource::get_cuda_stream(handle).get());
 
     if (score < 0.99) {
       std::stringstream ss;

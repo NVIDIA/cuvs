@@ -4,6 +4,8 @@
  */
 
 #include "../test_utils.cuh"
+#include "cluster_test_utils.hpp"
+#include "kmeans_test_blobs.cuh"
 
 #include <cuvs/cluster/gmm.hpp>
 
@@ -12,8 +14,6 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
-#include <raft/stats/adjusted_rand_index.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -62,20 +62,8 @@ class GMMTest : public ::testing::TestWithParam<GMMInputs<T>> {
     // Well-separated blobs: hard labels should recover the generating clusters.
     auto d_X    = raft::make_device_matrix<T, int64_t>(handle, n, d);
     auto d_yref = raft::make_device_vector<int, int>(handle, n);
-    raft::random::make_blobs<T, int>(d_X.data_handle(),
-                                     d_yref.data_handle(),
-                                     n,
-                                     d,
-                                     K,
-                                     stream,
-                                     /* row_major          */ true,
-                                     /* centers            */ nullptr,
-                                     /* cluster_std        */ nullptr,
-                                     /* cluster_std_scalar */ T(1.0),
-                                     /* shuffle            */ false,
-                                     /* center_box_min     */ static_cast<T>(-10.0f),
-                                     /* center_box_max     */ static_cast<T>(10.0f),
-                                     /* seed               */ 1234ULL);
+    cuvs::make_cluster_blobs<T>(
+      handle, d_X.data_handle(), d_yref.data_handle(), n, d, K, T(1.0), 1234ULL);
 
     auto weights = raft::make_device_vector<T, int64_t>(handle, K);
     auto means   = raft::make_device_matrix<T, int64_t>(handle, K, d);
@@ -116,8 +104,8 @@ class GMMTest : public ::testing::TestWithParam<GMMInputs<T>> {
     ASSERT_LT(n_iter, prm.max_iter) << "converged flag set but EM ran to max_iter";
 
     // Hard labels recover the ground-truth clusters on well-separated blobs.
-    double ari_fit =
-      raft::stats::adjusted_rand_index(d_yref.data_handle(), labels.data_handle(), n, stream);
+    double ari_fit = cuvs::cluster_test::adjusted_rand_index(
+      d_yref.data_handle(), labels.data_handle(), n, stream);
     raft::resource::sync_stream(handle, stream);
     ASSERT_GT(ari_fit, 0.95) << "fit labels disagree with ground truth";
 
@@ -130,8 +118,8 @@ class GMMTest : public ::testing::TestWithParam<GMMInputs<T>> {
             raft::make_const_mdspan(means.view()),
             raft::make_const_mdspan(pchol.view()),
             labels2.view());
-    double ari_pred =
-      raft::stats::adjusted_rand_index(labels.data_handle(), labels2.data_handle(), n, stream);
+    double ari_pred = cuvs::cluster_test::adjusted_rand_index(
+      labels.data_handle(), labels2.data_handle(), n, stream);
     raft::resource::sync_stream(handle, stream);
     ASSERT_NEAR(ari_pred, 1.0, 1e-6) << "predict disagrees with fit labels";
 
@@ -234,20 +222,7 @@ std::pair<raft::device_matrix<T, int64_t>, raft::device_vector<int, int>> make_g
 {
   auto X    = raft::make_device_matrix<T, int64_t>(handle, n, d);
   auto yref = raft::make_device_vector<int, int>(handle, n);
-  raft::random::make_blobs<T, int>(X.data_handle(),
-                                   yref.data_handle(),
-                                   n,
-                                   d,
-                                   K,
-                                   raft::resource::get_cuda_stream(handle).get(),
-                                   true,
-                                   nullptr,
-                                   nullptr,
-                                   T(1.0),
-                                   false,
-                                   static_cast<T>(-10.0f),
-                                   static_cast<T>(10.0f),
-                                   seed);
+  cuvs::make_cluster_blobs<T>(handle, X.data_handle(), yref.data_handle(), n, d, K, T(1.0), seed);
   return {std::move(X), std::move(yref)};
 }
 
@@ -304,8 +279,8 @@ TEST(GMMExtra, InitMethods)
 
     ASSERT_TRUE(std::isfinite(lb)) << "init " << (int)im;
     if (im == init_method::KMeans || im == init_method::KMeansPlusPlus) {
-      double ari =
-        raft::stats::adjusted_rand_index(yref.data_handle(), labels.data_handle(), n, stream.get());
+      double ari = cuvs::cluster_test::adjusted_rand_index(
+        yref.data_handle(), labels.data_handle(), n, stream.get());
       raft::resource::sync_stream(handle, stream);
       ASSERT_GT(ari, 0.95) << "init " << (int)im;
     }

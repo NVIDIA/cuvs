@@ -142,19 +142,41 @@ ConfigureTest(
   PERCENT 100
 )
 
+add_library(cuvs_cluster_test_blobs OBJECT cluster/kmeans_test_blobs.cu)
+target_link_libraries(
+  cuvs_cluster_test_blobs
+  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  cuvs_cluster_test_blobs
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  cuvs_cluster_test_blobs
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(cuvs_cluster_test_blobs PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
 ConfigureTest(
   NAME CLUSTER_TEST
-  PATH cluster/kmeans.cu
+  PATH cluster/kmeans.cpp
        cluster/cluster_cost.cu
        cluster/kmeans_balanced.cu
        cluster/kmeans_superkmeans.cu
        cluster/kmeans_find_k.cu
-       cluster/gmm.cu
+       cluster/gmm.cpp
        cluster/kmeans_predict_batching.cpp
        cluster/kmeans_batch_loader.cu
        cluster/linkage.cu
        cluster/connect_knn.cu
-       cluster/spectral.cu
+       cluster/spectral.cpp
+  ADDITIONAL_DEP cuvs_cluster_test_blobs
   GPUS 1
   PERCENT 100
 )
@@ -332,23 +354,52 @@ ConfigureTest(
   PERCENT 100
 )
 
+add_library(ann_gpipnn_test_helpers OBJECT neighbors/ann_gpipnn/ann_gpipnn_helpers.cu)
+target_link_libraries(
+  ann_gpipnn_test_helpers
+  PRIVATE cuvs::cuvs
+          raft::raft
+          Threads::Threads
+          ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
+          $<TARGET_NAME_IF_EXISTS:conda_env>
+          $<TARGET_NAME_IF_EXISTS:nvidia::cutlass::cutlass>
+)
+set_target_properties(
+  ann_gpipnn_test_helpers
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  ann_gpipnn_test_helpers
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(ann_gpipnn_test_helpers PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_FLOAT_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_float_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_float_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 100
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_HALF_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_half_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_half_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 100
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_INT8_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_int8_t_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_int8_t_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 100
 )
@@ -457,10 +508,13 @@ if(BUILD_MG_ALGOS)
 
   ConfigureTest(
     NAME CLUSTER_KMEANS_MG_TEST
-    PATH cluster/kmeans_mg.cu
+    PATH cluster/kmeans_mg.cpp
     GPUS 1
     PERCENT 100
-    ADDITIONAL_DEP NCCL::NCCL RUN_SERIAL
+    ADDITIONAL_DEP
+      cuvs_cluster_test_blobs
+      NCCL::NCCL
+      RUN_SERIAL
   )
 
   # The MNMG (multi-node multi-GPU) kmeans test depends on the distributed (UCXX) dependencies.
@@ -475,10 +529,11 @@ if(BUILD_MG_ALGOS)
 
     ConfigureTest(
       NAME CLUSTER_KMEANS_MNMG_TEST
-      PATH cluster/kmeans_mnmg.cu
+      PATH cluster/kmeans_mnmg.cpp
       GPUS 1
       PERCENT 100
       ADDITIONAL_DEP
+        cuvs_cluster_test_blobs
         NCCL::NCCL
         ucx::ucp
         ucx::ucs
@@ -518,7 +573,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME PREPROCESSING_TEST
-  PATH preprocessing/scalar_quantization.cu
+  PATH preprocessing/scalar_quantization.cpp
        preprocessing/binary_quantization.cu
        preprocessing/spectral_embedding.cu
        preprocessing/product_quantization.cu
