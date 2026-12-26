@@ -34,7 +34,8 @@ on the CPU. See the [experiment setup](https://developer.nvidia.com/blog/enhanci
 ## CAGRA scaling study
 
 The [original CAGRA study](https://arxiv.org/abs/2308.15136) reports graph construction
-times for three subsets of DEEP. These historical results describe the research
+times for three subsets of DEEP. Figures 15 and 16 compare CAGRA on an NVIDIA A100
+with HNSW on an AMD EPYC 7742 CPU. These historical results describe the research
 implementation. Use them to explore scaling within that experiment.
 
 | Dataset | CAGRA graph construction | Search throughput at recall@10 and recall@100 |
