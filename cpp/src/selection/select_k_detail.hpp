@@ -7,6 +7,7 @@
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/matrix/select_k_types.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -22,5 +23,18 @@ void segmented_sort_by_key(raft::resources const& handle,
                            raft::device_vector_view<T, IdxT> keys,
                            raft::device_vector_view<IdxT, IdxT> values,
                            bool asc);
+
+template <typename T, typename IdxT>
+void select_k_warpsort_csr(raft::resources const& handle,
+                           const T* in_val,
+                           const IdxT* in_idx,
+                           const IdxT* in_indptr,
+                           size_t batch_size,
+                           size_t len,
+                           int k,
+                           T* out_val,
+                           IdxT* out_idx,
+                           bool select_min,
+                           raft::matrix::SelectAlgo algo);
 
 }  // namespace cuvs::selection::detail
