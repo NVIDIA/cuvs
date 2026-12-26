@@ -206,6 +206,8 @@ navigation:
         contents:
           - page: "Methodologies"
             path: "./pages/comparing_indexes.md"
+          - page: "Benchmark Results"
+            path: "./pages/benchmark_results.md"
           - section: "cuVS Bench Tool"
             path: "./pages/cuvs_bench/index.md"
             contents:
