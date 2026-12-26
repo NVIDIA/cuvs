@@ -116,10 +116,101 @@ struct cuvsAceParams {
 | `max_host_memory_gb` | `double` | Maximum host memory to use for ACE build in GiB.<br /><br />When set to 0 (default), uses available host memory. When set to a positive value, limits host memory usage to the specified amount. Useful for testing or when running alongside other memory-intensive processes. |
 | `max_gpu_memory_gb` | `double` | Maximum GPU memory to use for ACE build in GiB.<br /><br />When set to 0 (default), uses available GPU memory. When set to a positive value, limits GPU memory usage to the specified amount. Useful for testing or when running alongside other memory-intensive processes. |
 
+<a id="cuvscagragraphstorage"></a>
+### cuvsCagraGraphStorage
+
+Experimental CAGRA graph storage mode.
+
+```c
+enum cuvsCagraGraphStorage {
+  CUVS_CAGRA_GRAPH_DEVICE = 0,
+  CUVS_CAGRA_GRAPH_TIERED = 1
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `CUVS_CAGRA_GRAPH_DEVICE` | `0` |
+| `CUVS_CAGRA_GRAPH_TIERED` | `1` |
+
+<a id="cuvscagratieredgraphparams"></a>
+### cuvsCagraTieredGraphParams
+
+Tiered graph settings. The GPU budget covers packed edges only.
+
+```c
+struct cuvsCagraTieredGraphParams {
+  size_t device_graph_budget_bytes;
+  uint16_t node_per_cacheline;
+  bool grouping_enabled;
+  uint32_t n_groups;
+  uint16_t n_bits;
+  double balance_tolerance;
+  size_t training_rows;
+  size_t assignment_batch_rows;
+  uint32_t kmeans_n_iters;
+  bool validate;
+  uint32_t num_seeds;
+  size_t seed_training_rows;
+  uint64_t seed;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `device_graph_budget_bytes` | `size_t` | Maximum packed resident graph bytes, excluding datasets and queues. Zero stores all edges on host. |
+| `node_per_cacheline` | `uint16_t` | Consecutive nodes per packed row: [1, 64] with grouping, [1, 32] without grouping. |
+| `grouping_enabled` | `bool` | Group and reorder nodes for locality; false retains the rank-only layout. |
+| `n_groups` | `uint32_t` | Final group count, at most 65,536. Zero uses one group if IDs fit; otherwise ceil(N * (1 + balance_tolerance) / 2^b). Each k-means node has at most 16 children. |
+| `n_bits` | `uint16_t` | Local-ID width. Zero selects min(24, max(4, align_up_4(ceil(log2(N))))). Explicit widths must be in [1, 32]. |
+| `balance_tolerance` | `double` | Allowed relative deviation from average group size, in the open interval (0, 1). Hard ID capacity still applies. |
+| `training_rows` | `size_t` | Maximum sample rows per k-means node. Zero shares a 160,000-row budget by subtree leaf count, bounded by 256 to 10,000 rows per child and actual node size. |
+| `assignment_batch_rows` | `size_t` | Rows assigned per GPU batch. Zero targets a 256 MiB vector buffer; distance/label buffers and host capacity-repair storage are additional. |
+| `kmeans_n_iters` | `uint32_t` | Positive number of balanced k-means training iterations. |
+| `validate` | `bool` | Verify encoded edges after rearrangement; intended for tests and small builds. |
+| `num_seeds` | `uint32_t` | Number of medoid seeds generated at build time; zero disables seed generation. |
+| `seed_training_rows` | `size_t` | Rows sampled to train seed centroids. Zero selects an automatic limit. |
+| `seed` | `uint64_t` | Deterministic seed for rotating the uniform k-means training sample. |
+
+<a id="cuvscagratieredsearchparams"></a>
+### cuvsCagraTieredSearchParams
+
+Tiered search settings; queue state is retained by the index.
+
+```c
+struct cuvsCagraTieredSearchParams {
+  uint32_t num_seeds;
+  float sync_window_scale;
+  uint32_t sync_drop_threshold;
+  uint32_t num_queues;
+  uint32_t empty_pause;
+  bool collect_statistics;
+  bool keep_pollers_running;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `num_seeds` | `uint32_t` | Maximum number of stored medoid seeds used per query; zero uses random initialization. |
+| `sync_window_scale` | `float` | Scale for the adaptive deferred-cross-edge synchronization window. |
+| `sync_drop_threshold` | `uint32_t` | Parent-position drop that forces synchronization of a submitted cross-edge request. |
+| `num_queues` | `uint32_t` | Positive number of independent GPU-to-CPU command queues. |
+| `empty_pause` | `uint32_t` | Number of CPU pause instructions after an empty poll; zero disables this pause. |
+| `collect_statistics` | `bool` | Collect aggregate queue and polling counters. |
+| `keep_pollers_running` | `bool` | Keep pollers active between calls for low latency. Consumes host CPU while idle. |
+
 <a id="cuvscagraindexparams"></a>
 ### cuvsCagraIndexParams
 
-Supplemental parameters to build CAGRA Index
+Supplemental parameters to build a CAGRA index.
+
+Allocate with cuvsCagraIndexParamsCreate(); stack allocation and by-value copies are not covered by the C ABI stability guarantee.
 
 ```c
 struct cuvsCagraIndexParams {
@@ -131,6 +222,8 @@ struct cuvsCagraIndexParams {
   void* graph_build_params;
   double variable_graph_degree_fraction;
   bool guarantee_connectivity;
+  enum cuvsCagraGraphStorage graph_storage;
+  struct cuvsCagraTieredGraphParams tiered;
 };
 ```
 
@@ -146,6 +239,8 @@ struct cuvsCagraIndexParams {
 | `graph_build_params` | `void*` | Optional: specify graph build params based on build_algo<br />- IVF_PQ: cuvsIvfPqParams_t<br />- ACE: cuvsAceParams_t<br />- Others: nullptr |
 | `variable_graph_degree_fraction` | `double` | Fraction of `graph_degree` to define the minimum output graph degree, allowing variable-degree neighbor graphs.<br /><br />Must be in [0, 1]. The default value of 1.0 disables the variable-degree logic (normal CAGRA behavior). Values &lt; 1.0 enable variable-degree graphs: the optimize step finds the minimum detour threshold that covers at least ceil(graph_degree * fraction) edges per node, then lets reverse edges expand the degree further. Unused slots are filled with an invalid-neighbor sentinel (all bits set, i.e. `UINT32_MAX` for the 32-bit graph indices).<br /><br />This is intended for the CAGRA-to-HNSW conversion pipeline (see `cuvsCagraIndexParamsFromHnswParams`). Do not use this with CAGRA's native GPU search. |
 | `guarantee_connectivity` | `bool` | Whether to use MST optimization to guarantee graph connectivity.<br /><br />When true, the optimize step keeps the edges of an approximate, degree-constrained minimum spanning tree of the kNN graph in the output graph. If the kNN graph itself is disconnected, for example for well separated clusters, nodes outside its largest component are also linked to that component. Default: false. |
+| `graph_storage` | [`enum cuvsCagraGraphStorage`](/api-reference/c-api-neighbors-cagra#cuvscagragraphstorage) | Graph representation selected for construction. The default is CUVS_CAGRA_GRAPH_DEVICE. |
+| `tiered` | [`struct cuvsCagraTieredGraphParams`](/api-reference/c-api-neighbors-cagra#cuvscagratieredgraphparams) | Tiered layout settings used when graph_storage is CUVS_CAGRA_GRAPH_TIERED. |
 
 <a id="cuvscagramergealgo"></a>
 ### cuvsCagraMergeAlgo
@@ -572,6 +667,8 @@ struct cuvsCagraSearchParams {
   bool persistent;
   float persistent_lifetime;
   float persistent_device_usage;
+  bool use_tiered_params;
+  struct cuvsCagraTieredSearchParams tiered;
 };
 ```
 
@@ -595,6 +692,8 @@ struct cuvsCagraSearchParams {
 | `persistent` | `bool` | Whether to use the persistent version of the kernel (only SINGLE_CTA is supported a.t.m.) |
 | `persistent_lifetime` | `float` | Persistent kernel: time in seconds before the kernel stops if no requests received. |
 | `persistent_device_usage` | `float` | Set the fraction of maximum grid size used by persistent kernel. Value 1.0 means the kernel grid size is maximum possible for the selected device. The value must be greater than 0.0 and not greater than 1.0.<br /><br />One may need to run other kernels alongside this persistent kernel. This parameter can be used to reduce the grid size of the persistent kernel to leave a few SMs idle.<br />Note: running any other work on GPU alongside with the persistent kernel makes the setup fragile.<br />- Running another kernel in another thread usually works, but no progress guaranteed<br />- Any CUDA allocations block the context (this issue may be obscured by using pools)<br />- Memory copies to not-pinned host memory may block the context<br /><br />Even when we know there are no other kernels working at the same time, setting kDeviceUsage to 1.0 surprisingly sometimes hurts performance. Proceed with care. If you suspect this is an issue, you can reduce this number to ~0.9 without a significant impact on the throughput. |
+| `use_tiered_params` | `bool` | Enable the tiered settings below. Allocate this struct with cuvsCagraSearchParamsCreate(). |
+| `tiered` | [`struct cuvsCagraTieredSearchParams`](/api-reference/c-api-neighbors-cagra#cuvscagratieredsearchparams) | Tiered queue and search settings used only when use_tiered_params is true. |
 
 <a id="cuvscagrasearchparamscreate"></a>
 ### cuvsCagraSearchParamsCreate
@@ -735,21 +834,46 @@ cuvsError_t cuvsCagraIndexGetSize(cuvsCagraIndex_t index, int64_t* size);
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
-<a id="cuvscagraindexgetgraphdegree"></a>
-### cuvsCagraIndexGetGraphDegree
+<a id="cuvscagraindexgetgraphstorage"></a>
+### cuvsCagraIndexGetGraphStorage
 
-Get graph degree of the CAGRA index
+Get the graph representation of a CAGRA index.
 
 ```c
-cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int64_t* graph_degree);
+cuvsError_t cuvsCagraIndexGetGraphStorage(
+cuvsCagraIndex_t index, enum cuvsCagraGraphStorage *storage);
 ```
+
+Returns the selected storage kind without exposing the device and host edge buffers.
 
 **Parameters**
 
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
-| `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | CAGRA index |
-| `graph_degree` | out | `int64_t*` | return graph degree |
+| `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Initialized CAGRA index handle. |
+| `storage` | out | [`enum cuvsCagraGraphStorage*`](/api-reference/c-api-neighbors-cagra#cuvscagragraphstorage) | Receives CUVS_CAGRA_GRAPH_DEVICE or CUVS_CAGRA_GRAPH_TIERED. |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvscagraindexgetgraphdegree"></a>
+### cuvsCagraIndexGetGraphDegree
+
+Get the complete graph degree of a CAGRA index.
+
+```c
+cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int64_t* graph_degree);
+```
+
+For a tiered index this includes both resident and host edges.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `index` | in | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Initialized CAGRA index handle. |
+| `graph_degree` | out | `int64_t*` | Receives the complete graph degree. |
 
 **Returns**
 
@@ -887,6 +1011,35 @@ A `CUVS_DATASET_LAYOUT_PQ` dataset created by `cuvsDatasetMakePQ` builds an iter
 | `params` | in | [`cuvsCagraIndexParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindexparams) | cuvsCagraIndexParams_t used to build CAGRA index |
 | `dataset` | in | `cuvsDataset_t` | cuvsDataset_t training dataset or dataset view |
 | `index` | inout | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | cuvsCagraIndex_t Newly built CAGRA index. This index needs to be already created with cuvsCagraIndexCreate. |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvscagrabuildcompressed"></a>
+### cuvsCagraBuildCompressed
+
+Build an owning tiered graph and VPQ-F16 dataset from host standard vectors.
+
+```c
+cuvsError_t cuvsCagraBuildCompressed(cuvsResources_t res,
+cuvsCagraIndexParams_t params,
+cuvsPqParams_t compression,
+cuvsDataset_t dataset,
+cuvsCagraIndex_t index);
+```
+
+Requires graph_storage=CUVS_CAGRA_GRAPH_TIERED and enabled FlowANN building. The caller retains the input vectors and may release them after this call. The resulting index owns its reordered compressed dataset.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | Resources used for construction, compression, and device transfers. |
+| `params` | in | [`cuvsCagraIndexParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindexparams) | CAGRA graph construction parameters selecting tiered storage. |
+| `compression` | in | `cuvsPqParams_t` | VPQ compression parameters using 8-bit PQ codes and FP16 codebooks. |
+| `dataset` | in | `cuvsDataset_t` | Host standard dataset with float32, float16, int8, or uint8 values. |
+| `index` | out | [`cuvsCagraIndex_t`](/api-reference/c-api-neighbors-cagra#cuvscagraindex) | Output handle initialized with cuvsCagraIndexCreate. |
 
 **Returns**
 
@@ -1091,6 +1244,8 @@ cuvsDataset_t* out_dataset);
 ```
 
 The returned owning dataset preserves the serialized host/device memory type and standard/padded layout. The index stores a non-owning view into it, so the caller must keep the dataset alive while the index uses it and destroy it separately with cuvsDatasetDestroy. Only a device-padded result is immediately searchable through the C API; attach a caller-owned device-padded view with cuvsCagraUpdateDataset for any other kind. The output pointer must point to a null handle on entry; deserialization acts as a factory and transfers ownership of the allocated dataset handle on success. Returns CUVS_ERROR when the file has no dataset; the index and output handle are unchanged on failure.
+
+For a tiered file the index owns the reordered dataset internally, and out_dataset remains null. The loaded index is immediately searchable and has no separately owned dataset handle.
 
 Experimental, both the API and the serialization format are subject to change.
 
