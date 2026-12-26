@@ -36,7 +36,7 @@
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <cub/device/device_histogram.cuh>
+#include "../../core/detail/histogram_helpers.hpp"
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_select.cuh>
 #include <cub/iterator/arg_index_input_iterator.cuh>
@@ -156,36 +156,14 @@ void countLabels(raft::resources const& handle,
                  rmm::device_uvector<char>& workspace)
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-
-  // CUB::DeviceHistogram requires a signed index type
-  typedef typename std::make_signed_t<IndexT> CubIndexT;
-
-  CubIndexT num_levels  = n_clusters + 1;
-  CubIndexT lower_level = 0;
-  CubIndexT upper_level = n_clusters;
-
-  size_t temp_storage_bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(nullptr,
-                                                    temp_storage_bytes,
-                                                    labels,
-                                                    count,
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    static_cast<CubIndexT>(n_samples),
-                                                    stream));
-
-  workspace.resize(temp_storage_bytes, stream);
-
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(workspace.data(),
-                                                    temp_storage_bytes,
-                                                    labels,
-                                                    count,
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    static_cast<CubIndexT>(n_samples),
-                                                    stream));
+  auto mr             = raft::resource::get_workspace_resource_ref(handle);
+  cuvs::core::detail::histogram_even(stream,
+                                     mr,
+                                     labels,
+                                     count,
+                                     static_cast<int>(n_clusters),
+                                     static_cast<int64_t>(n_samples),
+                                     &workspace);
 }
 
 /**
@@ -607,10 +585,29 @@ void countSamplesInCluster(raft::resources const& handle,
     params.batch_centroids,
     workspace);
 
-  result.visit_indices([&](auto labels) {
-    countLabels(
-      handle, labels, sampleCountInCluster.data_handle(), n_samples, n_clusters, workspace);
-  });
+  auto mr = raft::resource::get_workspace_resource_ref(handle);
+  result.visit_native(
+    [&](const IndexT* labels, const auto*) {
+      cuvs::core::detail::histogram_even(stream,
+                                         mr,
+                                         labels,
+                                         sampleCountInCluster.data_handle(),
+                                         static_cast<int>(n_clusters),
+                                         static_cast<int64_t>(n_samples),
+                                         &workspace);
+    },
+    [&](const raft::KeyValuePair<IndexT, DataT>* kvp) {
+      using KvpT = raft::KeyValuePair<IndexT, DataT>;
+      static_assert(offsetof(KvpT, key) == 0);
+      cuvs::core::detail::histogram_even_strided<IndexT>(stream,
+                                                         mr,
+                                                         kvp,
+                                                         sizeof(raft::KeyValuePair<IndexT, DataT>),
+                                                         sampleCountInCluster.data_handle(),
+                                                         static_cast<int>(n_clusters),
+                                                         static_cast<int64_t>(n_samples),
+                                                         &workspace);
+    });
 }
 
 /**

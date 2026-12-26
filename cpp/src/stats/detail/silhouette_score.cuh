@@ -21,7 +21,8 @@
 
 #include <rmm/device_scalar.hpp>
 
-#include <cub/device/device_histogram.cuh>
+#include "../../core/detail/histogram_helpers.hpp"
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <math.h>
 
@@ -106,34 +107,13 @@ void countLabels(const LabelT* labels,
                  rmm::device_uvector<char>& workspace,
                  cudaStream_t stream)
 {
-  int num_levels            = nUniqueLabels + 1;
-  LabelT lower_level        = 0;
-  LabelT upper_level        = nUniqueLabels;
-  size_t temp_storage_bytes = 0;
-
-  rmm::device_uvector<int> countArray(nUniqueLabels, stream);
-
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(nullptr,
-                                                    temp_storage_bytes,
-                                                    labels,
-                                                    binCountArray,
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    nRows,
-                                                    stream));
-
-  workspace.resize(temp_storage_bytes, stream);
-
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(workspace.data(),
-                                                    temp_storage_bytes,
-                                                    labels,
-                                                    binCountArray,
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    nRows,
-                                                    stream));
+  cuvs::core::detail::histogram_even(stream,
+                                     rmm::mr::get_current_device_resource_ref(),
+                                     labels,
+                                     binCountArray,
+                                     nUniqueLabels,
+                                     static_cast<int64_t>(nRows),
+                                     &workspace);
 }
 
 /**

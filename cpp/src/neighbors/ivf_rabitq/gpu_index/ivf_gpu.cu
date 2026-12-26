@@ -29,7 +29,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <cub/device/device_histogram.cuh>
+#include "../../../core/detail/histogram_helpers.hpp"
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <thrust/sort.h>
@@ -425,39 +425,16 @@ void IVFGPU::construct_on_gpu(const float* device_data,
   // 3. Compute histogram (cluster sizes) on GPU using CUB
   // -------------------------
 
-  // Use CUB's DeviceHistogram
   using CounterT = unsigned long long;
 
-  int num_levels  = num_centroids + 1;
-  int lower_level = 0;
-  int upper_level = num_centroids;
-
   rmm::device_uvector<CounterT> d_histogram(num_centroids, stream_);
-
-  // Determine temporary device storage requirements
+  cuvs::core::detail::histogram_even(stream_.get(),
+                                     raft::resource::get_workspace_resource_ref(handle_),
+                                     device_cluster_ids,
+                                     d_histogram.data(),
+                                     static_cast<int>(num_centroids),
+                                     static_cast<int64_t>(num_vectors));
   size_t temp_storage_bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(nullptr,
-                                                    temp_storage_bytes,
-                                                    device_cluster_ids,
-                                                    d_histogram.data(),
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    num_vectors,
-                                                    stream_.get()));
-
-  {
-    rmm::device_buffer d_temp_storage(temp_storage_bytes, stream_);
-    RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(d_temp_storage.data(),
-                                                      temp_storage_bytes,
-                                                      device_cluster_ids,
-                                                      d_histogram.data(),
-                                                      num_levels,
-                                                      lower_level,
-                                                      upper_level,
-                                                      num_vectors,
-                                                      stream_.get()));
-  }
 
   // -------------------------
   // 4. Compute prefix sum (offsets) on GPU using CUB
@@ -585,36 +562,16 @@ void IVFGPU::construct_on_gpu_streaming(const float* host_data,
 
   using CounterT = unsigned long long;
 
-  int num_levels  = num_centroids + 1;
-  int lower_level = 0;
-  int upper_level = num_centroids;
-
   auto d_histogram = raft::make_device_vector<CounterT, int64_t>(handle_, num_centroids);
+  cuvs::core::detail::histogram_even(stream_.get(),
+                                     raft::resource::get_workspace_resource_ref(handle_),
+                                     device_cluster_ids,
+                                     d_histogram.data_handle(),
+                                     static_cast<int>(num_centroids),
+                                     static_cast<int64_t>(num_vectors));
 
   void* d_temp_storage      = nullptr;
   size_t temp_storage_bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(d_temp_storage,
-                                                    temp_storage_bytes,
-                                                    device_cluster_ids,
-                                                    d_histogram.data_handle(),
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    num_vectors,
-                                                    stream_.get()));
-
-  auto d_temp_storage_vec = raft::make_device_vector<uint8_t, int64_t>(handle_, temp_storage_bytes);
-  d_temp_storage          = d_temp_storage_vec.data_handle();
-
-  RAFT_CUDA_TRY(cub::DeviceHistogram::HistogramEven(d_temp_storage,
-                                                    temp_storage_bytes,
-                                                    device_cluster_ids,
-                                                    d_histogram.data_handle(),
-                                                    num_levels,
-                                                    lower_level,
-                                                    upper_level,
-                                                    num_vectors,
-                                                    stream_.get()));
 
   // -------------------------
   // 4. Compute prefix sum (offsets) on GPU using CUB
@@ -630,8 +587,8 @@ void IVFGPU::construct_on_gpu_streaming(const float* host_data,
                                               num_centroids,
                                               stream_.get()));
 
-  d_temp_storage_vec = raft::make_device_vector<uint8_t, int64_t>(handle_, temp_storage_bytes);
-  d_temp_storage     = d_temp_storage_vec.data_handle();
+  auto d_temp_storage_vec = raft::make_device_vector<uint8_t, int64_t>(handle_, temp_storage_bytes);
+  d_temp_storage          = d_temp_storage_vec.data_handle();
 
   RAFT_CUDA_TRY(cub::DeviceScan::ExclusiveSum(d_temp_storage,
                                               temp_storage_bytes,

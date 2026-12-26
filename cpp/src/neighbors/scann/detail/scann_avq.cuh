@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../core/detail/histogram_helpers.hpp"
 #include "../../../core/detail/shared_primitives.hpp"
-#include <cub/device/device_histogram.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cuda/memory_resource>
@@ -62,34 +62,14 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
   cuda::mr::device_resource_ref device_memory =
     raft::resource::get_workspace_resource_ref(dev_resources);
 
-  // Histrogram to compute cluster sizes
-  int num_levels  = cluster_sizes.extent(0) + 1;
-  int lower_level = 0;
-  int upper_level = cluster_sizes.extent(0);
+  cuvs::core::detail::histogram_even(stream,
+                                     device_memory,
+                                     clusters.data_handle(),
+                                     cluster_sizes.data_handle(),
+                                     static_cast<int>(cluster_sizes.extent(0)),
+                                     static_cast<int64_t>(clusters.extent(0)));
 
   size_t temp_storage_bytes = 0;
-
-  cub::DeviceHistogram::HistogramEven(nullptr,
-                                      temp_storage_bytes,
-                                      clusters.data_handle(),
-                                      cluster_sizes.data_handle(),
-                                      num_levels,
-                                      lower_level,
-                                      upper_level,
-                                      clusters.extent(0),
-                                      stream);
-
-  rmm::device_uvector<char> temp_storage_hist(temp_storage_bytes, stream, device_memory);
-
-  cub::DeviceHistogram::HistogramEven(temp_storage_hist.data(),
-                                      temp_storage_bytes,
-                                      clusters.data_handle(),
-                                      cluster_sizes.data_handle(),
-                                      num_levels,
-                                      lower_level,
-                                      upper_level,
-                                      clusters.extent(0),
-                                      stream);
 
   int num_items = cluster_sizes.extent(0);
 
