@@ -9,27 +9,23 @@
 #include "ip_distance.cuh"
 #include <cuvs/distance/distance.hpp>
 
-#include <raft/core/operators.hpp>  // raft::sqrt
+#include <raft/core/math.hpp>
+#include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/sparse/csr.hpp>
-#include <raft/sparse/detail/cusparse_wrappers.h>
-#include <raft/sparse/detail/utils.h>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
-#include <cuda/iterator>
-#include <thrust/for_each.h>
-
 #include <algorithm>
-#include <nvfunctional>
+#include <cstdint>
 
 namespace cuvs {
 namespace distance {
 namespace detail {
 namespace sparse {
+
+enum class euclidean_expansion_kind : uint8_t { l2, cosine };
 
 // @TODO: Move this into sparse prims (coo_norm)
 template <typename value_idx, typename value_t>
@@ -52,13 +48,13 @@ RAFT_KERNEL compute_row_sum_kernel(value_t* out,
   if (i < nnz) { atomicAdd(&out[coo_rows[i]], data[i]); }
 }
 
-template <typename value_idx, typename value_t, typename expansion_f>
+template <typename value_idx, typename value_t>
 RAFT_KERNEL compute_euclidean_warp_kernel(value_t* __restrict__ C,
                                           const value_t* __restrict__ Q_sq_norms,
                                           const value_t* __restrict__ R_sq_norms,
                                           value_idx n_rows,
                                           value_idx n_cols,
-                                          expansion_f expansion_func)
+                                          euclidean_expansion_kind kind)
 {
   std::size_t tid = blockDim.x * blockIdx.x + threadIdx.x;
   value_idx i     = tid / n_cols;
@@ -66,10 +62,21 @@ RAFT_KERNEL compute_euclidean_warp_kernel(value_t* __restrict__ C,
 
   if (i >= n_rows || j >= n_cols) return;
 
-  value_t dot = C[(size_t)i * n_cols + j];
+  value_t dot    = C[(size_t)i * n_cols + j];
+  value_t q_norm = Q_sq_norms[i];
+  value_t r_norm = R_sq_norms[j];
 
-  // e.g. Euclidean expansion func = -2.0 * dot + q_norm + r_norm
-  value_t val = expansion_func(dot, Q_sq_norms[i], R_sq_norms[j]);
+  value_t val;
+  if (kind == euclidean_expansion_kind::l2) {
+    val = -2 * dot + q_norm + r_norm;
+  } else {
+    value_t norms = raft::sqrt(q_norm) * raft::sqrt(r_norm);
+    // deal with potential for 0 in denominator by forcing 0/1 instead
+    value_t cos = ((norms != 0) * dot) / ((norms == 0) + norms);
+    // flip the similarity when both rows are 0
+    bool both_empty = (q_norm == 0) && (r_norm == 0);
+    val             = 1 - ((!both_empty * cos) + both_empty);
+  }
 
   // correct for small instabilities
   C[(size_t)i * n_cols + j] = val * (fabs(val) >= 0.0001);
@@ -108,21 +115,7 @@ RAFT_KERNEL compute_correlation_warp_kernel(value_t* __restrict__ C,
   C[(size_t)i * n_cols + j] = val * (fabs(val) >= 0.0001);
 }
 
-template <typename value_idx, typename value_t, int tpb = 256, typename expansion_f>
-void compute_euclidean(value_t* C,
-                       const value_t* Q_sq_norms,
-                       const value_t* R_sq_norms,
-                       value_idx n_rows,
-                       value_idx n_cols,
-                       cudaStream_t stream,
-                       expansion_f expansion_func)
-{
-  int blocks = raft::ceildiv<size_t>((size_t)n_rows * n_cols, tpb);
-  compute_euclidean_warp_kernel<<<blocks, tpb, 0, stream>>>(
-    C, Q_sq_norms, R_sq_norms, n_rows, n_cols, expansion_func);
-}
-
-template <typename value_idx, typename value_t, int tpb = 256, typename expansion_f>
+template <typename value_idx, typename value_t, int tpb = 256>
 void compute_l2(value_t* out,
                 const value_idx* Q_coo_rows,
                 const value_t* Q_data,
@@ -133,7 +126,7 @@ void compute_l2(value_t* out,
                 value_idx m,
                 value_idx n,
                 cudaStream_t stream,
-                expansion_f expansion_func)
+                euclidean_expansion_kind kind)
 {
   rmm::device_uvector<value_t> Q_sq_norms(m, stream);
   rmm::device_uvector<value_t> R_sq_norms(n, stream);
@@ -145,23 +138,9 @@ void compute_l2(value_t* out,
   compute_row_norm_kernel<<<raft::ceildiv(R_nnz, tpb), tpb, 0, stream>>>(
     R_sq_norms.data(), R_coo_rows, R_data, R_nnz);
 
-  compute_euclidean(out, Q_sq_norms.data(), R_sq_norms.data(), m, n, stream, expansion_func);
-}
-
-template <typename value_idx, typename value_t, int tpb = 256>
-void compute_correlation(value_t* C,
-                         const value_t* Q_sq_norms,
-                         const value_t* R_sq_norms,
-                         const value_t* Q_norms,
-                         const value_t* R_norms,
-                         value_idx n_rows,
-                         value_idx n_cols,
-                         value_idx n,
-                         cudaStream_t stream)
-{
-  int blocks = raft::ceildiv<size_t>((size_t)n_rows * n_cols, tpb);
-  compute_correlation_warp_kernel<<<blocks, tpb, 0, stream>>>(
-    C, Q_sq_norms, R_sq_norms, Q_norms, R_norms, n_rows, n_cols, n);
+  int blocks = raft::ceildiv<size_t>((size_t)m * n, tpb);
+  compute_euclidean_warp_kernel<<<blocks, tpb, 0, stream>>>(
+    out, Q_sq_norms.data(), R_sq_norms.data(), m, n, kind);
 }
 
 template <typename value_idx, typename value_t, int tpb = 256>
@@ -201,15 +180,9 @@ void compute_corr(value_t* out,
   compute_row_sum_kernel<<<raft::ceildiv(R_nnz, tpb), tpb, 0, stream>>>(
     R_norms.data(), R_coo_rows, R_data, R_nnz);
 
-  compute_correlation(out,
-                      Q_sq_norms.data(),
-                      R_sq_norms.data(),
-                      Q_norms.data(),
-                      R_norms.data(),
-                      m,
-                      n,
-                      n_cols,
-                      stream);
+  int blocks = raft::ceildiv<size_t>((size_t)m * n, tpb);
+  compute_correlation_warp_kernel<<<blocks, tpb, 0, stream>>>(
+    out, Q_sq_norms.data(), R_sq_norms.data(), Q_norms.data(), R_norms.data(), m, n, n_cols);
 }
 
 /**
@@ -249,9 +222,7 @@ class l2_expanded_distances_t : public distances_t<value_t> {
                config_->a_nrows,
                config_->b_nrows,
                raft::resource::get_cuda_stream(config_->handle).get(),
-               [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
-                 return -2 * dot + q_norm + r_norm;
-               });
+               euclidean_expansion_kind::l2);
   }
 
   ~l2_expanded_distances_t() = default;
@@ -276,17 +247,11 @@ class l2_sqrt_expanded_distances_t : public l2_expanded_distances_t<value_idx, v
   void compute(value_t* out_dists) override
   {
     l2_expanded_distances_t<value_idx, value_t>::compute(out_dists);
-    // Sqrt Post-processing
     uint64_t n = (uint64_t)this->config_->a_nrows * this->config_->b_nrows;
-    raft::linalg::map(
-      this->config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [] __device__(value_t input) {
-        // The expanded form can give a slightly negative value for a point
-        // and itself. sqrt of that would be NaN.
-        return input < value_t{0} ? value_t{0} : raft::sqrt(input);
-      },
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists,
+                              n,
+                              sparse_postprocess_kind::l2_sqrt_expanded,
+                              raft::resource::get_cuda_stream(this->config_->handle).get());
   }
 
   ~l2_sqrt_expanded_distances_t() = default;
@@ -374,15 +339,7 @@ class cosine_expanded_distances_t : public distances_t<value_t> {
                config_->a_nrows,
                config_->b_nrows,
                raft::resource::get_cuda_stream(config_->handle).get(),
-               [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
-                 value_t norms = raft::sqrt(q_norm) * raft::sqrt(r_norm);
-                 // deal with potential for 0 in denominator by forcing 0/1 instead
-                 value_t cos = ((norms != 0) * dot) / ((norms == 0) + norms);
-
-                 // flip the similarity when both rows are 0
-                 bool both_empty = (q_norm == 0) && (r_norm == 0);
-                 return 1 - ((!both_empty * cos) + both_empty);
-               });
+               euclidean_expansion_kind::cosine);
   }
 
   ~cosine_expanded_distances_t() = default;
@@ -396,11 +353,6 @@ class cosine_expanded_distances_t : public distances_t<value_t> {
 /**
  * Hellinger distance using the expanded form: sqrt(1 - sum(sqrt(x_k) * sqrt(y_k)))
  * The expanded form is more efficient for sparse data.
- *
- * This distance computation modifies A and B by computing a sqrt
- * and then performing a `pow(x, 2)` to convert it back. Because of this,
- * it is possible that the values in A and B might differ slightly
- * after this is invoked.
  */
 template <typename value_idx = int, typename value_t = float>
 class hellinger_expanded_distances_t : public distances_t<value_t> {
@@ -412,33 +364,23 @@ class hellinger_expanded_distances_t : public distances_t<value_t> {
 
   void compute(value_t* out_dists)
   {
+    auto stream = raft::resource::get_cuda_stream(config_->handle).get();
     rmm::device_uvector<value_idx> coo_rows(std::max(config_->b_nnz, config_->a_nnz),
                                             raft::resource::get_cuda_stream(config_->handle));
 
-    raft::sparse::convert::csr_to_coo(config_->b_indptr,
-                                      config_->b_nrows,
-                                      coo_rows.data(),
-                                      config_->b_nnz,
-                                      raft::resource::get_cuda_stream(config_->handle).get());
+    raft::sparse::convert::csr_to_coo(
+      config_->b_indptr, config_->b_nrows, coo_rows.data(), config_->b_nnz, stream);
 
     balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(
       out_dists,
       *config_,
       coo_rows.data(),
-      [] __device__(value_t a, value_t b) { return raft::sqrt(a) * raft::sqrt(b); },
+      sparse_transcendental_product_op<value_t>{sparse_transcendental_op_kind::hellinger},
       raft::add_op(),
       raft::atomic_add_op());
 
     uint64_t n = (uint64_t)config_->a_nrows * config_->b_nrows;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [=] __device__(value_t input) {
-        // Adjust to replace NaN in sqrt with 0 if input to sqrt is negative
-        bool rectifier = (1 - input) > 0;
-        return raft::sqrt(rectifier * (1 - input));
-      },
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists, n, sparse_postprocess_kind::hellinger, stream);
   }
 
   ~hellinger_expanded_distances_t() = default;
@@ -462,21 +404,20 @@ class russelrao_expanded_distances_t : public distances_t<value_t> {
   {
     ip_dists.compute(out_dists);
 
+    auto stream        = raft::resource::get_cuda_stream(config_->handle).get();
     value_t n_cols     = config_->a_ncols;
-    value_t n_cols_inv = 1.0 / n_cols;
+    value_t n_cols_inv = value_t{1} / n_cols;
     uint64_t n         = (uint64_t)config_->a_nrows * config_->b_nrows;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [=] __device__(value_t input) { return (n_cols - input) * n_cols_inv; },
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(
+      out_dists, n, sparse_postprocess_kind::russelrao, stream, n_cols, n_cols_inv);
 
-    auto exec_policy  = rmm::exec_policy(raft::resource::get_cuda_stream(config_->handle));
-    auto diags        = cuda::make_counting_iterator<value_idx>(0);
-    value_idx b_nrows = config_->b_nrows;
-    thrust::for_each(exec_policy, diags, diags + config_->a_nrows, [=] __device__(value_idx input) {
-      out_dists[input * b_nrows + input] = 0.0;
-    });
+    if (config_->a_nrows > 0) {
+      constexpr int tpb = 256;
+      int blocks        = raft::ceildiv(config_->a_nrows, static_cast<value_idx>(tpb));
+      zero_diagonal_kernel<value_idx, value_t>
+        <<<blocks, tpb, 0, stream>>>(out_dists, config_->a_nrows, config_->b_nrows);
+      RAFT_CUDA_TRY(cudaGetLastError());
+    }
   }
 
   ~russelrao_expanded_distances_t() = default;

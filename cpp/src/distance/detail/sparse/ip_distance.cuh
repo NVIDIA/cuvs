@@ -12,17 +12,10 @@
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/sparse/convert/coo.cuh>
-#include <raft/sparse/detail/cusparse_wrappers.h>
-#include <raft/sparse/detail/utils.h>
-#include <raft/sparse/linalg/transpose.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
-
-#include <limits.h>
-
-#include <nvfunctional>
 
 namespace cuvs {
 namespace distance {
@@ -52,15 +45,13 @@ class ip_distances_t : public distances_t<value_t> {
    */
   void compute(value_t* out_distances)
   {
-    /**
-     * Compute pairwise distances and return dense matrix in row-major format
-     */
-    balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(out_distances,
-                                                               *config_,
-                                                               coo_rows_b.data(),
-                                                               raft::mul_op(),
-                                                               raft::add_op(),
-                                                               raft::atomic_add_op());
+    balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(
+      out_distances,
+      *config_,
+      coo_rows_b.data(),
+      sparse_algebraic_product_op<value_t>{sparse_algebraic_op_kind::mul},
+      raft::add_op(),
+      raft::atomic_add_op());
   }
 
   value_idx* b_rows_coo() { return coo_rows_b.data(); }

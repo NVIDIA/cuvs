@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,8 +14,6 @@
 #include <cuvs/distance/distance.hpp>
 
 #include <raft/core/device_csr_matrix.hpp>
-
-#include <unordered_set>
 
 namespace cuvs {
 namespace distance {

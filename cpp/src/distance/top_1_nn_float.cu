@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define CUVS_FUSED_DISTANCE_NN_USE_EXTERN_CUTLASS
 #include "fused_distance_nn.cuh"
 
 namespace cuvs::distance {

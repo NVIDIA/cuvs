@@ -6,23 +6,18 @@
 #pragma once
 
 #include "common.hpp"
+#include "coo_spmv.cuh"
 
 #include <raft/core/operators.cuh>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/map.cuh>
 #include <raft/sparse/convert/coo.cuh>
-#include <raft/sparse/csr.hpp>
-#include <raft/sparse/detail/utils.h>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
-#include <limits.h>
-
 #include <algorithm>
-#include <nvfunctional>
 
 namespace cuvs {
 namespace distance {
@@ -62,13 +57,6 @@ void unexpanded_lp_distances(value_t* out_dists,
     out_dists, *config_, coo_rows.data(), product_func, accum_func, write_func);
 }
 
-/**
- * Computes L1 distances for sparse input. This does not have
- * an equivalent expanded form, so it is only executed in
- * an unexpanded form.
- * @tparam value_idx
- * @tparam value_t
- */
 template <typename value_idx = int, typename value_t = float>
 class l1_unexpanded_distances_t : public distances_t<value_t> {
  public:
@@ -79,7 +67,11 @@ class l1_unexpanded_distances_t : public distances_t<value_t> {
   void compute(value_t* out_dists)
   {
     unexpanded_lp_distances<value_idx, value_t>(
-      out_dists, config_, raft::absdiff_op(), raft::add_op(), raft::atomic_add_op());
+      out_dists,
+      config_,
+      sparse_algebraic_product_op<value_t>{sparse_algebraic_op_kind::absdiff},
+      raft::add_op(),
+      raft::atomic_add_op());
   }
 
  private:
@@ -96,7 +88,11 @@ class l2_unexpanded_distances_t : public distances_t<value_t> {
   void compute(value_t* out_dists)
   {
     unexpanded_lp_distances<value_idx, value_t>(
-      out_dists, config_, raft::sqdiff_op(), raft::add_op(), raft::atomic_add_op());
+      out_dists,
+      config_,
+      sparse_algebraic_product_op<value_t>{sparse_algebraic_op_kind::sqdiff},
+      raft::add_op(),
+      raft::atomic_add_op());
   }
 
  protected:
@@ -116,15 +112,10 @@ class l2_sqrt_unexpanded_distances_t : public l2_unexpanded_distances_t<value_id
     l2_unexpanded_distances_t<value_idx, value_t>::compute(out_dists);
 
     uint64_t n = (uint64_t)this->config_->a_nrows * (uint64_t)this->config_->b_nrows;
-    // Sqrt Post-processing
-    raft::linalg::map(
-      this->config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [] __device__(value_t input) {
-        int neg = input < 0 ? -1 : 1;
-        return raft::sqrt(abs(input) * neg);
-      },
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists,
+                              n,
+                              sparse_postprocess_kind::l2_sqrt_unexpanded,
+                              raft::resource::get_cuda_stream(this->config_->handle).get());
   }
 };
 
@@ -159,13 +150,7 @@ class canberra_unexpanded_distances_t : public distances_t<value_t> {
     unexpanded_lp_distances<value_idx, value_t>(
       out_dists,
       config_,
-      [] __device__(value_t a, value_t b) {
-        value_t d = fabs(a) + fabs(b);
-
-        // deal with potential for 0 in denominator by
-        // forcing 1/0 instead
-        return ((d != 0) * fabs(a - b)) / (d + (d == 0));
-      },
+      sparse_algebraic_product_op<value_t>{sparse_algebraic_op_kind::canberra},
       raft::add_op(),
       raft::atomic_add_op());
   }
@@ -188,17 +173,17 @@ class lp_unexpanded_distances_t : public distances_t<value_t> {
     unexpanded_lp_distances<value_idx, value_t>(
       out_dists,
       config_,
-      raft::compose_op(raft::pow_const_op<value_t>(p), raft::sub_op()),
+      sparse_transcendental_product_op<value_t>{sparse_transcendental_op_kind::lp, p},
       raft::add_op(),
       raft::atomic_add_op());
 
     uint64_t n         = (uint64_t)this->config_->a_nrows * (uint64_t)this->config_->b_nrows;
     value_t one_over_p = value_t{1} / p;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      raft::pow_const_op<value_t>(one_over_p),
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists,
+                              n,
+                              sparse_postprocess_kind::pow,
+                              raft::resource::get_cuda_stream(config_->handle).get(),
+                              one_over_p);
   }
 
  private:
@@ -217,15 +202,19 @@ class hamming_unexpanded_distances_t : public distances_t<value_t> {
   void compute(value_t* out_dists)
   {
     unexpanded_lp_distances<value_idx, value_t>(
-      out_dists, config_, raft::notequal_op(), raft::add_op(), raft::atomic_add_op());
+      out_dists,
+      config_,
+      sparse_algebraic_product_op<value_t>{sparse_algebraic_op_kind::notequal},
+      raft::add_op(),
+      raft::atomic_add_op());
 
     uint64_t n     = (uint64_t)config_->a_nrows * (uint64_t)config_->b_nrows;
-    value_t n_cols = 1.0 / config_->a_ncols;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      raft::mul_const_op<value_t>(n_cols),
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    value_t n_cols = value_t{1} / static_cast<value_t>(config_->a_ncols);
+    launch_sparse_postprocess(out_dists,
+                              n,
+                              sparse_postprocess_kind::scale,
+                              raft::resource::get_cuda_stream(config_->handle).get(),
+                              n_cols);
   }
 
  private:
@@ -246,28 +235,15 @@ class jensen_shannon_unexpanded_distances_t : public distances_t<value_t> {
     unexpanded_lp_distances<value_idx, value_t>(
       out_dists,
       config_,
-      [] __device__(value_t a, value_t b) {
-        value_t m   = 0.5f * (a + b);
-        bool a_zero = a == 0;
-        bool b_zero = b == 0;
-
-        value_t x = (!a_zero * m) / (a_zero + a);
-        value_t y = (!b_zero * m) / (b_zero + b);
-
-        bool x_zero = x == 0;
-        bool y_zero = y == 0;
-
-        return (-a * (!x_zero * log(x + x_zero))) + (-b * (!y_zero * log(y + y_zero)));
-      },
+      sparse_transcendental_product_op<value_t>{sparse_transcendental_op_kind::jensen_shannon},
       raft::add_op(),
       raft::atomic_add_op());
 
     uint64_t n = (uint64_t)this->config_->a_nrows * (uint64_t)this->config_->b_nrows;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      [=] __device__(value_t input) { return raft::sqrt(value_t(0.5) * input); },
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists,
+                              n,
+                              sparse_postprocess_kind::jensen_shannon,
+                              raft::resource::get_cuda_stream(config_->handle).get());
   }
 
  private:
@@ -285,29 +261,23 @@ class kl_divergence_unexpanded_distances_t : public distances_t<value_t> {
 
   void compute(value_t* out_dists)
   {
+    auto stream = raft::resource::get_cuda_stream(config_->handle).get();
     rmm::device_uvector<value_idx> coo_rows(std::max(config_->b_nnz, config_->a_nnz),
                                             raft::resource::get_cuda_stream(config_->handle));
 
-    raft::sparse::convert::csr_to_coo(config_->b_indptr,
-                                      config_->b_nrows,
-                                      coo_rows.data(),
-                                      config_->b_nnz,
-                                      raft::resource::get_cuda_stream(config_->handle).get());
+    raft::sparse::convert::csr_to_coo(
+      config_->b_indptr, config_->b_nrows, coo_rows.data(), config_->b_nnz, stream);
 
     balanced_coo_pairwise_generalized_spmv<value_idx, value_t>(
       out_dists,
       *config_,
       coo_rows.data(),
-      [] __device__(value_t a, value_t b) { return a * log(a / b); },
+      sparse_transcendental_product_op<value_t>{sparse_transcendental_op_kind::kl_divergence},
       raft::add_op(),
       raft::atomic_add_op());
 
     uint64_t n = (uint64_t)this->config_->a_nrows * (uint64_t)this->config_->b_nrows;
-    raft::linalg::map(
-      config_->handle,
-      raft::make_device_vector_view<value_t, int64_t>(out_dists, n),
-      raft::mul_const_op<value_t>(0.5),
-      raft::make_const_mdspan(raft::make_device_vector_view<const value_t, int64_t>(out_dists, n)));
+    launch_sparse_postprocess(out_dists, n, sparse_postprocess_kind::scale, stream, value_t(0.5));
   }
 
  private:

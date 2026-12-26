@@ -1,9 +1,99 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+
+#include <cuda_runtime_api.h>
+
+#ifdef CUVS_FUSED_DISTANCE_NN_USE_EXTERN_CUTLASS
+
+#include "../distance_ops/l2_exp.cuh"
+#include "helper_structs.cuh"
+#include <raft/core/kvp.hpp>
+
+#include <cstdint>
+
+namespace cuvs {
+namespace distance {
+namespace detail {
+
+template <typename DataT,
+          typename AccT,
+          typename OutT,
+          typename IdxT,
+          int VecLen,
+          typename CGReduceOpT,
+          typename DistanceFn,
+          typename ReduceOpT,
+          typename KVPReduceOpT>
+void cutlassFusedDistanceNN(const DataT* x,
+                            const DataT* y,
+                            const DataT* xn,
+                            const DataT* yn,
+                            IdxT m,
+                            IdxT n,
+                            IdxT k,
+                            IdxT lda,
+                            IdxT ldb,
+                            IdxT ldd,
+                            OutT* dOutput,
+                            int* mutexes,
+                            CGReduceOpT cg_reduce_op,
+                            DistanceFn dist_op,
+                            ReduceOpT redOp,
+                            KVPReduceOpT pairRedOp,
+                            cudaStream_t stream);
+
+#define CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(DataT, OutT, IdxT, VecLen)                  \
+  extern template void cutlassFusedDistanceNN<DataT,                                      \
+                                              DataT,                                      \
+                                              OutT,                                       \
+                                              IdxT,                                       \
+                                              VecLen,                                     \
+                                              kvp_cg_min_reduce_op<DataT, IdxT, OutT>,    \
+                                              ops::l2_or_cosine_cutlass_op<DataT, DataT>, \
+                                              MinAndDistanceReduceOpImpl<IdxT, DataT>,    \
+                                              KVPMinReduceImpl<IdxT, DataT>>(             \
+    const DataT*,                                                                         \
+    const DataT*,                                                                         \
+    const DataT*,                                                                         \
+    const DataT*,                                                                         \
+    IdxT,                                                                                 \
+    IdxT,                                                                                 \
+    IdxT,                                                                                 \
+    IdxT,                                                                                 \
+    IdxT,                                                                                 \
+    IdxT,                                                                                 \
+    OutT*,                                                                                \
+    int*,                                                                                 \
+    kvp_cg_min_reduce_op<DataT, IdxT, OutT>,                                              \
+    ops::l2_or_cosine_cutlass_op<DataT, DataT>,                                           \
+    MinAndDistanceReduceOpImpl<IdxT, DataT>,                                              \
+    KVPMinReduceImpl<IdxT, DataT>,                                                        \
+    cudaStream_t)
+
+using cutlass_kvp_i32_f32_t = raft::KeyValuePair<int, float>;
+using cutlass_kvp_i64_f32_t = raft::KeyValuePair<int64_t, float>;
+
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i32_f32_t, int, 1);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i32_f32_t, int, 2);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i32_f32_t, int, 4);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i64_f32_t, int64_t, 1);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i64_f32_t, int64_t, 2);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, cutlass_kvp_i64_f32_t, int64_t, 4);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, float, int64_t, 1);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, float, int64_t, 2);
+CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN(float, float, int64_t, 4);
+
+#undef CUVS_EXTERN_CUTLASS_FUSED_DISTANCE_NN
+
+};  // namespace detail
+};  // namespace distance
+};  // namespace cuvs
+
+#else  // !CUVS_FUSED_DISTANCE_NN_USE_EXTERN_CUTLASS
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
@@ -25,9 +115,7 @@
 #include <cuda/semaphore>
 
 #include <cutlass/cutlass.h>
-#include <cutlass/gemm/device/gemm.h>
 #include <cutlass/gemm/device/gemm_grouped.h>
-#include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/layout/matrix.h>
 #include <cutlass/layout/tensor.h>
 #include <cutlass/matrix_coord.h>
@@ -164,3 +252,5 @@ void cutlassFusedDistanceNN(const DataT* x,
 };  // namespace cuvs
 
 #pragma GCC diagnostic pop
+
+#endif  // CUVS_FUSED_DISTANCE_NN_USE_EXTERN_CUTLASS

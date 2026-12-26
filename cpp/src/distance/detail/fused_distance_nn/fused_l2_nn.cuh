@@ -64,11 +64,13 @@ void fusedL2OrCosineNNImpl(OutT* min,
     IdxT lda, ldb, ldd;
     lda = k, ldb = k, ldd = n;
 
+    // FusedDistanceNNGemm<double> fixes operand alignment to 1 element.
+    constexpr int cutlass_veclen = std::is_same_v<DataT, double> ? 1 : P::Veclen;
     cutlassFusedDistanceNN<DataT,
                            DataT,
                            OutT,
                            IdxT,
-                           P::Veclen,
+                           cutlass_veclen,
                            kvp_cg_min_reduce_op_,
                            DistOp,
                            ReduceOpT,

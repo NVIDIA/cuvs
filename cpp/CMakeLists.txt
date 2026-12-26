@@ -1515,7 +1515,8 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/distance.cu
     src/distance/top_1_nn_double.cu
     src/distance/top_1_nn_float.cu
-    src/distance/top_1_nn_half.cu
+    src/distance/top_1_nn_half.cpp
+    src/distance/detail/fused_distance_nn/cutlass_fused_distance_nn_float.cu
     src/distance/kde_double.cu
     src/distance/kde_float.cu
     src/distance/pairwise_distance.cu
