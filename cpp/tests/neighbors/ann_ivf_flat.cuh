@@ -18,6 +18,7 @@
 
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/linalg/add.cuh>
+#include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/util/fast_int_div.cuh>
 #include <rmm/cuda_stream_pool.hpp>
