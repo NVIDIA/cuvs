@@ -16,19 +16,23 @@
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/detail/gather.cuh>
 #include <raft/matrix/diagonal.cuh>
-#include <raft/sparse/op/sort.cuh>
+#include <raft/sparse/convert/csr.cuh>
 #include <raft/sparse/solver/mst.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
+#include <cub/device/device_merge_sort.cuh>
 #include <cuda/std/tuple>
-#include <thrust/device_ptr.h>
-#include <thrust/sort.h>
+#include <thrust/iterator/zip_iterator.h>
 
+#include <algorithm>
 #include <random>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 
 namespace cuvs::cluster::agglomerative::detail {
 
@@ -72,8 +76,19 @@ template <typename value_idx, typename value_t>
 void sort_mst_edges(
   raft::resources const& handle, value_idx* src, value_idx* dst, value_t* weights, size_t n_edges)
 {
-  auto first = thrust::make_zip_iterator(cuda::std::make_tuple(src, dst, weights));
-  thrust::sort(raft::resource::get_thrust_policy(handle), first, first + n_edges, mst_edge_less{});
+  if (n_edges <= 1) { return; }
+  auto stream = raft::resource::get_cuda_stream(handle);
+  auto first  = thrust::make_zip_iterator(cuda::std::make_tuple(src, dst, weights));
+
+  // Invoke cub::DeviceMergeSort directly with value_idx offset instead of thrust::sort, which
+  // instantiates both uint32_t and uint64_t offset kernels.
+  auto const n_items        = static_cast<value_idx>(n_edges);
+  size_t temp_storage_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
+    nullptr, temp_storage_bytes, first, n_items, mst_edge_less{}, stream.get()));
+  rmm::device_buffer temp_storage(temp_storage_bytes, stream);
+  RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
+    temp_storage.data(), temp_storage_bytes, first, n_items, mst_edge_less{}, stream.get()));
 }
 
 template <typename value_idx, typename value_t>
@@ -212,8 +227,6 @@ void connect_knn_graph(
     component_map[h_color[i]].push_back(i);
   }
 
-  std::vector<std::tuple<value_idx, value_idx, value_t>> selected_edges;
-
   std::random_device rd;
   std::mt19937 gen(rd());
   std::uniform_int_distribution<> dis;
@@ -292,22 +305,41 @@ void connect_knn_graph(
   // Store each connecting edge in both directions: raft::sparse::solver::mst
   // requires a symmetric input CSR (the device-data variant of
   // connect_knn_graph satisfies this via raft::sparse::linalg::symmetrize).
+  // Sort the small (2 * (n_components - 1)) edge list on the host instead of instantiating a
+  // tuple-valued GPU radix sort.
+  std::vector<value_t> host_dists(new_nnz);
+  raft::copy(handle,
+             raft::make_host_vector_view(host_dists.data(), static_cast<value_idx>(new_nnz)),
+             raft::make_const_mdspan(pairwise_dist_vec.view()));
+  raft::resource::sync_stream(handle, stream);
+
   const size_t sym_nnz = 2 * new_nnz;
+  std::vector<std::tuple<value_idx, value_idx, value_t>> sym_edges;
+  sym_edges.reserve(sym_nnz);
+  for (size_t i = 0; i < new_nnz; ++i) {
+    sym_edges.emplace_back(host_u_indices[i], host_v_indices[i], host_dists[i]);
+    sym_edges.emplace_back(host_v_indices[i], host_u_indices[i], host_dists[i]);
+  }
+  std::sort(sym_edges.begin(), sym_edges.end(), [](auto const& a, auto const& b) {
+    return std::get<0>(a) < std::get<0>(b);
+  });
+
+  std::vector<value_idx> h_sym_rows(sym_nnz);
+  std::vector<value_idx> h_sym_cols(sym_nnz);
+  std::vector<value_t> h_sym_vals(sym_nnz);
+  for (size_t i = 0; i < sym_nnz; ++i) {
+    h_sym_rows[i] = std::get<0>(sym_edges[i]);
+    h_sym_cols[i] = std::get<1>(sym_edges[i]);
+    h_sym_vals[i] = std::get<2>(sym_edges[i]);
+  }
+
   rmm::device_uvector<value_idx> sym_rows(sym_nnz, stream);
   rmm::device_uvector<value_idx> sym_cols(sym_nnz, stream);
   rmm::device_uvector<value_t> sym_vals(sym_nnz, stream);
-  raft::copy_async(sym_rows.data(), device_u_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_rows.data() + new_nnz, device_v_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_cols.data(), device_v_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_cols.data() + new_nnz, device_u_indices.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_vals.data(), pairwise_dist_vec.data_handle(), new_nnz, stream);
-  raft::copy_async(sym_vals.data() + new_nnz, pairwise_dist_vec.data_handle(), new_nnz, stream);
-
-  // sort in order of rows to run sorted_coo_to_csr
-  auto zipped_begin =
-    thrust::make_zip_iterator(cuda::std::make_tuple(sym_cols.data(), sym_vals.data()));
-  thrust::sort_by_key(
-    rmm::exec_policy_nosync(stream), sym_rows.data(), sym_rows.data() + sym_nnz, zipped_begin);
+  raft::copy_async(sym_rows.data(), h_sym_rows.data(), sym_nnz, stream);
+  raft::copy_async(sym_cols.data(), h_sym_cols.data(), sym_nnz, stream);
+  raft::copy_async(sym_vals.data(), h_sym_vals.data(), sym_nnz, stream);
+  raft::resource::sync_stream(handle, stream);
 
   rmm::device_uvector<value_idx> indptr2(m + 1, stream);
   raft::sparse::convert::sorted_coo_to_csr(
@@ -354,7 +386,11 @@ void connect_knn_graph(
  * @param[in] max_iter maximum iterations to run knn graph connection. This
  *  argument is really just a safeguard against the potential for infinite loops.
  */
-template <typename value_idx, typename value_t, typename red_op>
+template <typename value_idx,
+          typename value_t,
+          typename red_op,
+          bool EnableDevice = true,
+          bool EnableHost   = true>
 void build_sorted_mst(
   raft::resources const& handle,
   const value_t* X,
@@ -381,12 +417,36 @@ void build_sorted_mst(
   int iters        = 1;
   int n_components = cuvs::sparse::neighbors::get_n_components(color, m, stream.get());
 
-  // Pinned memory is reachable by the GPU, but keeps taking the host path.
-  auto const x_type   = raft::get_pointer_memory_info(X).type;
-  bool data_on_device = x_type == raft::memory_type::device || x_type == raft::memory_type::managed;
+  bool data_on_device = EnableDevice;
+  if constexpr (EnableDevice && EnableHost) {
+    // Pinned memory is reachable by the GPU, but keeps taking the host path.
+    auto const x_type = raft::get_pointer_memory_info(X).type;
+    data_on_device    = x_type == raft::memory_type::device || x_type == raft::memory_type::managed;
+  }
 
   while (n_components > 1 && iters < max_iter) {
-    if (data_on_device) {
+    if constexpr (EnableDevice && EnableHost) {
+      if (data_on_device) {
+        connect_knn_graph<value_idx, value_t>(
+          handle,
+          raft::make_device_matrix_view<const value_t, value_idx>(X, m, n),
+          mst_coo,
+          m,
+          n,
+          color,
+          reduction_op);
+      } else {
+        connect_knn_graph<value_idx, value_t>(
+          handle,
+          raft::make_host_matrix_view<const value_t, value_idx>(X, m, n),
+          mst_coo,
+          m,
+          n,
+          color,
+          reduction_op,
+          metric);
+      }
+    } else if constexpr (EnableDevice) {
       connect_knn_graph<value_idx, value_t>(
         handle,
         raft::make_device_matrix_view<const value_t, value_idx>(X, m, n),

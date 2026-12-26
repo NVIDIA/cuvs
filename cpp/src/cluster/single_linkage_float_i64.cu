@@ -4,12 +4,42 @@
  */
 
 #include "detail/single_linkage.cuh"
+#include "detail/single_linkage_i64_helpers.hpp"
 #include <cuvs/cluster/agglomerative.hpp>
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
 
 namespace cuvs::cluster::agglomerative {
+
+namespace detail {
+
+int get_n_components_i64(int64_t* colors, size_t n_rows, cudaStream_t stream)
+{
+  return static_cast<int>(cuvs::sparse::neighbors::get_n_components(colors, n_rows, stream));
+}
+
+void cross_component_nn_device_i64(raft::resources const& handle,
+                                   raft::sparse::COO<float, int64_t>& out,
+                                   const float* X,
+                                   const int64_t* orig_colors,
+                                   int64_t n_rows,
+                                   int64_t n_cols,
+                                   int64_t row_batch_size,
+                                   int64_t col_batch_size)
+{
+  cuvs::sparse::neighbors::FixConnectivitiesRedOp<int64_t, float> op(n_rows);
+  cuvs::sparse::neighbors::cross_component_nn<int64_t, float>(
+    handle, out, X, orig_colors, n_rows, n_cols, op, row_batch_size, col_batch_size);
+}
+
+void sort_mst_edges_i64(
+  raft::resources const& handle, int64_t* src, int64_t* dst, float* weights, size_t n_edges)
+{
+  sort_mst_edges<int64_t, float>(handle, src, dst, weights, n_edges);
+}
+
+}  // namespace detail
 
 namespace helpers {
 void build_linkage(
@@ -55,16 +85,25 @@ void build_linkage(
       std::get<cuvs::cluster::agglomerative::helpers::linkage_graph_params::distance_params>(
         linkage_graph_params);
     if (dist_params.dist_type == cuvs::cluster::agglomerative::Linkage::KNN_GRAPH) {
-      detail::build_dist_linkage<float,
-                                 int64_t,
-                                 size_t,
-                                 cuvs::cluster::agglomerative::Linkage::KNN_GRAPH>(
-        handle, X, dist_params.c, metric, out_mst, out_dendrogram, out_distances, out_sizes);
+      detail::
+        build_dist_mst<float, int64_t, size_t, cuvs::cluster::agglomerative::Linkage::KNN_GRAPH>(
+          handle, X, dist_params.c, metric, out_mst);
     } else {
       detail::
-        build_dist_linkage<float, int64_t, size_t, cuvs::cluster::agglomerative::Linkage::PAIRWISE>(
-          handle, X, dist_params.c, metric, out_mst, out_dendrogram, out_distances, out_sizes);
+        build_dist_mst<float, int64_t, size_t, cuvs::cluster::agglomerative::Linkage::PAIRWISE>(
+          handle, X, dist_params.c, metric, out_mst);
     }
+
+    int64_t n_edges = X.extent(0) - 1;
+    auto mst_sv     = out_mst.structure_view();
+    build_dendrogram(
+      handle,
+      raft::make_device_vector_view<const int64_t, int64_t>(mst_sv.get_rows().data(), n_edges),
+      raft::make_device_vector_view<const int64_t, int64_t>(mst_sv.get_cols().data(), n_edges),
+      raft::make_device_vector_view<const float, int64_t>(out_mst.get_elements().data(), n_edges),
+      out_dendrogram,
+      out_distances,
+      out_sizes);
   }
 }
 

@@ -5,41 +5,169 @@
 
 #pragma once
 
-#include "../../neighbors/detail/reachability.cuh"
-#include "agglomerative.cuh"
-#include "connectivities.cuh"
+#include "../../neighbors/detail/knn_graph.cuh"
 #include "mst.cuh"
-#include "raft/core/device_mdspan.hpp"
+
 #include <cuvs/cluster/agglomerative.hpp>
+#include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/all_neighbors.hpp>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/error.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/mdspan_types.hpp>
+#include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/linalg/map.cuh>
+#include <raft/sparse/convert/csr.cuh>
 #include <raft/sparse/coo.hpp>
+#include <raft/sparse/linalg/symmetrize.cuh>
+#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
+#include <cstddef>
+#include <limits>
+#include <optional>
+#include <type_traits>
+
 namespace cuvs::cluster::agglomerative::detail {
 
-/**
- * Constructs a linkage by computing the minimum spanning tree and dendrogram in the Mutual
- * Reachability space. Returns mst edges sorted by weight and the dendrogram.
- * @tparam value_t
- * @tparam value_idx
- * @tparam nnz_t
- * @param[in] handle raft handle for resource reuse
- * @param[in] X data points (size m * n)
- * @param[in] metric distance metric to use
- * @param[in] min_samples this neighborhood will be selected for core distances
- * @param[in] alpha weight applied when internal distance is chosen for mutual reachability (value
- * of 1.0 disables the weighting)
- * @param[out] core_dists core distances (size m)
- * @param[out] out_mst output MST sorted by edge weights (size m - 1)
- * @param[out] out_dendrogram output dendrogram
- * @param[out] out_distances distances of output
- * @param[out] out_sizes cluster sizes of output
- */
+template <typename value_idx>
+RAFT_KERNEL fill_pairwise_indices_kernel(value_idx* indices, size_t m, size_t nnz)
+{
+  value_idx tid = (blockIdx.x * blockDim.x) + threadIdx.x;
+  if (tid >= static_cast<value_idx>(nnz)) return;
+  indices[tid] = tid % static_cast<value_idx>(m);
+}
+
+template <typename value_idx, typename value_t>
+RAFT_KERNEL set_pairwise_indptr_and_diag_kernel(value_idx* indptr, value_t* data, value_idx m)
+{
+  value_idx i = (blockIdx.x * blockDim.x) + threadIdx.x;
+  if (i <= m) { indptr[i] = i * m; }
+  if (i < m) { data[static_cast<size_t>(i) * m + i] = std::numeric_limits<value_t>::max(); }
+}
+
+template <typename value_idx, typename value_t>
+struct self_loop_max_op {
+  __device__ value_t operator()(const value_idx row, const value_idx col, const value_t val) const
+  {
+    return row == col ? std::numeric_limits<value_t>::max() : val;
+  }
+};
+
+template <typename value_t, typename value_idx, typename nnz_t>
+void build_mr_linkage_from_knn(
+  raft::resources const& handle,
+  const value_t* X_ptr,
+  size_t m,
+  size_t n,
+  bool data_on_device,
+  value_idx min_samples,
+  cuvs::distance::DistanceType metric,
+  raft::device_matrix<value_idx, value_idx> inds,
+  raft::device_matrix<value_t, value_idx> dists,
+  raft::device_vector_view<value_t, value_idx> core_dists,
+  raft::device_coo_matrix_view<value_t, value_idx, value_idx, nnz_t> out_mst,
+  raft::device_matrix_view<value_idx, value_idx> out_dendrogram,
+  raft::device_vector_view<value_t, value_idx> out_distances,
+  raft::device_vector_view<value_idx, value_idx> out_sizes)
+{
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  {  // scope to drop mr_coo and mr_indptr early
+    raft::sparse::COO<value_t, value_idx, nnz_t> mr_coo(stream.get(), min_samples * m * 2);
+
+    {  // scope to drop inds, dists, coo_rows early
+      auto inds_local  = std::move(inds);
+      auto dists_local = std::move(dists);
+      auto coo_rows    = raft::make_device_vector<value_idx, value_idx>(handle, min_samples * m);
+      raft::linalg::map_offset(handle, coo_rows.view(), raft::div_const_op<value_idx>(min_samples));
+
+      raft::sparse::linalg::symmetrize(handle,
+                                       coo_rows.data_handle(),
+                                       inds_local.data_handle(),
+                                       dists_local.data_handle(),
+                                       static_cast<value_idx>(m),
+                                       static_cast<value_idx>(m),
+                                       static_cast<nnz_t>(min_samples * m),
+                                       mr_coo);
+    }
+
+    auto mr_indptr = raft::make_device_vector<value_idx, value_idx>(handle, m + 1);
+    raft::sparse::convert::sorted_coo_to_csr(
+      mr_coo.rows(), mr_coo.nnz, mr_indptr.data_handle(), m + 1, stream.get());
+
+    auto rows_view =
+      raft::make_device_vector_view<const value_idx, nnz_t>(mr_coo.rows(), mr_coo.nnz);
+    auto cols_view =
+      raft::make_device_vector_view<const value_idx, nnz_t>(mr_coo.cols(), mr_coo.nnz);
+    auto vals_in_view =
+      raft::make_device_vector_view<const value_t, nnz_t>(mr_coo.vals(), mr_coo.nnz);
+    auto vals_out_view = raft::make_device_vector_view<value_t, nnz_t>(mr_coo.vals(), mr_coo.nnz);
+
+    raft::linalg::map(handle,
+                      vals_out_view,
+                      self_loop_max_op<value_idx, value_t>{},
+                      rows_view,
+                      cols_view,
+                      vals_in_view);
+
+    rmm::device_uvector<value_idx> color(m, stream);
+    using MrRedOp =
+      cuvs::sparse::neighbors::MutualReachabilityFixConnectivitiesRedOp<value_idx, value_t>;
+    MrRedOp reduction_op(core_dists.data_handle(), m);
+
+    if (data_on_device) {
+      detail::build_sorted_mst<value_idx, value_t, MrRedOp, true, false>(
+        handle,
+        X_ptr,
+        mr_indptr.data_handle(),
+        mr_coo.cols(),
+        mr_coo.vals(),
+        m,
+        n,
+        out_mst.structure_view().get_rows().data(),
+        out_mst.structure_view().get_cols().data(),
+        out_mst.get_elements().data(),
+        color.data(),
+        mr_coo.nnz,
+        reduction_op,
+        metric,
+        10);
+    } else {
+      detail::build_sorted_mst<value_idx, value_t, MrRedOp, false, true>(
+        handle,
+        X_ptr,
+        mr_indptr.data_handle(),
+        mr_coo.cols(),
+        mr_coo.vals(),
+        m,
+        n,
+        out_mst.structure_view().get_rows().data(),
+        out_mst.structure_view().get_cols().data(),
+        out_mst.get_elements().data(),
+        color.data(),
+        mr_coo.nnz,
+        reduction_op,
+        metric,
+        10);
+    }
+  }  // scope to drop mr_coo and mr_indptr early
+
+  size_t n_edges = m - 1;
+  auto mst_sv    = out_mst.structure_view();
+  cuvs::cluster::agglomerative::helpers::build_dendrogram(
+    handle,
+    raft::make_device_vector_view<const value_idx, value_idx>(mst_sv.get_rows().data(), n_edges),
+    raft::make_device_vector_view<const value_idx, value_idx>(mst_sv.get_cols().data(), n_edges),
+    raft::make_device_vector_view<const value_t, value_idx>(out_mst.get_elements().data(), n_edges),
+    out_dendrogram,
+    out_distances,
+    out_sizes);
+}
+
 template <typename value_t   = float,
           typename value_idx = int,
           typename nnz_t     = size_t,
@@ -57,252 +185,130 @@ void build_mr_linkage(
   raft::device_vector_view<value_idx, value_idx> out_sizes,
   cuvs::neighbors::all_neighbors::all_neighbors_params all_neighbors_p)
 {
-  size_t m    = X.extent(0);
-  size_t n    = X.extent(1);
-  auto stream = raft::resource::get_cuda_stream(handle);
-
-  {  // scope to drop mr_coo and mr_indptr early
-    std::optional<raft::sparse::COO<value_t, value_idx, nnz_t>> mr_coo;
-
-    {  // scope to drop inds and dists matrices early
-      auto inds  = raft::make_device_matrix<value_idx, value_idx>(handle, m, min_samples);
-      auto dists = raft::make_device_matrix<value_t, value_idx>(handle, m, min_samples);
-
-      if (all_neighbors_p.metric != metric) {
-        RAFT_LOG_WARN("Setting all neighbors metric to given metric for build_mr_linkage");
-        all_neighbors_p.metric = metric;
-      }
-      cuvs::neighbors::all_neighbors::build(
-        handle, all_neighbors_p, X, inds.view(), dists.view(), core_dists, alpha);
-
-      // allocate memory after all neighbors build
-      mr_coo.emplace(stream.get(), min_samples * m * 2);
-      // self-loops get max distance
-      auto coo_rows = raft::make_device_vector<value_idx, value_idx>(handle, min_samples * m);
-      raft::linalg::map_offset(handle, coo_rows.view(), raft::div_const_op<value_idx>(min_samples));
-
-      raft::sparse::linalg::symmetrize(handle,
-                                       coo_rows.data_handle(),
-                                       inds.data_handle(),
-                                       dists.data_handle(),
-                                       static_cast<value_idx>(m),
-                                       static_cast<value_idx>(m),
-                                       static_cast<nnz_t>(min_samples * m),
-                                       mr_coo.value());
-    }  // scope to drop inds and dists matrices early
-    auto mr_indptr = raft::make_device_vector<value_idx, value_idx>(handle, m + 1);
-    raft::sparse::convert::sorted_coo_to_csr(
-      mr_coo.value().rows(), mr_coo.value().nnz, mr_indptr.data_handle(), m + 1, stream.get());
-
-    auto rows_view    = raft::make_device_vector_view<const value_idx, nnz_t>(mr_coo.value().rows(),
-                                                                           mr_coo.value().nnz);
-    auto cols_view    = raft::make_device_vector_view<const value_idx, nnz_t>(mr_coo.value().cols(),
-                                                                           mr_coo.value().nnz);
-    auto vals_in_view = raft::make_device_vector_view<const value_t, nnz_t>(mr_coo.value().vals(),
-                                                                            mr_coo.value().nnz);
-    auto vals_out_view =
-      raft::make_device_vector_view<value_t, nnz_t>(mr_coo.value().vals(), mr_coo.value().nnz);
-
-    raft::linalg::map(
-      handle,
-      vals_out_view,
-      [=] __device__(const value_idx row, const value_idx col, const value_t val) {
-        return row == col ? std::numeric_limits<value_t>::max() : val;
-      },
-      rows_view,
-      cols_view,
-      vals_in_view);
-
-    rmm::device_uvector<value_idx> color(m, raft::resource::get_cuda_stream(handle));
-    cuvs::sparse::neighbors::MutualReachabilityFixConnectivitiesRedOp<value_idx, value_t>
-      reduction_op(core_dists.data_handle(), m);
-
-    size_t nnz = m * min_samples;
-
-    detail::build_sorted_mst<value_idx, value_t>(handle,
-                                                 X.data_handle(),
-                                                 mr_indptr.data_handle(),
-                                                 mr_coo.value().cols(),
-                                                 mr_coo.value().vals(),
-                                                 m,
-                                                 n,
-                                                 out_mst.structure_view().get_rows().data(),
-                                                 out_mst.structure_view().get_cols().data(),
-                                                 out_mst.get_elements().data(),
-                                                 color.data(),
-                                                 mr_coo.value().nnz,
-                                                 reduction_op,
-                                                 metric,
-                                                 10);
-  }  // scope to drop mr_coo and mr_indptr early
-  /**
-   * Perform hierarchical labeling
-   */
-  size_t n_edges = m - 1;
-
-  detail::build_dendrogram_host<value_idx, value_t>(handle,
-                                                    out_mst.structure_view().get_rows().data(),
-                                                    out_mst.structure_view().get_cols().data(),
-                                                    out_mst.get_elements().data(),
-                                                    n_edges,
-                                                    out_dendrogram.data_handle(),
-                                                    out_distances.data_handle(),
-                                                    out_sizes.data_handle());
-}
-
-static const size_t EMPTY = 0;
-
-/**
- * Constructs a linkage by computing the minimum spanning tree and dendrogram in the Mutual
- * Reachability space. Returns mst edges sorted by weight and the dendrogram.
- * @tparam value_t
- * @tparam value_idx
- * @tparam nnz_t
- * @tparam dist_type method to use for constructing connectivities graph
- * @param[in] handle raft handle for resource reuse
- * @param[in] X data points (size m * n)
- * @param[in] c a constant used when constructing linkage from knn graph. Allows the indirect
- * control of k. The algorithm will set `k = log(n) + c`
- * @param[in] metric distance metric to use
- * @param[out] out_mst output MST sorted by edge weights (size m - 1)
- * @param[out] out_dendrogram output dendrogram
- * @param[out] out_distances distances of output
- * @param[out] out_sizes cluster sizes of output
- */
-template <typename value_t, typename value_idx, typename nnz_t, Linkage dist_type>
-void build_dist_linkage(raft::resources const& handle,
-                        raft::device_matrix_view<const value_t, value_idx, raft::row_major> X,
-                        int c,
-                        cuvs::distance::DistanceType metric,
-                        raft::device_coo_matrix_view<value_t, value_idx, value_idx, nnz_t> out_mst,
-                        raft::device_matrix_view<value_idx, value_idx> out_dendrogram,
-                        raft::device_vector_view<value_t, value_idx> out_distances,
-                        raft::device_vector_view<value_idx, value_idx> out_sizes)
-{
-  size_t m    = X.extent(0);
-  size_t n    = X.extent(1);
-  auto stream = raft::resource::get_cuda_stream(handle);
-
-  rmm::device_uvector<value_idx> indptr(EMPTY, stream);
-  rmm::device_uvector<value_idx> indices(EMPTY, stream);
-  rmm::device_uvector<value_t> pw_dists(EMPTY, stream);
-
-  /**
-   * 1. Construct distance graph
-   */
-  detail::get_distance_graph<value_idx, value_t, dist_type>(handle,
-                                                            X.data_handle(),
-                                                            static_cast<value_idx>(m),
-                                                            static_cast<value_idx>(n),
-                                                            metric,
-                                                            indptr,
-                                                            indices,
-                                                            pw_dists,
-                                                            c);
-
-  /**
-   * 2. Construct MST, sorted by weights
-   */
-  rmm::device_uvector<value_idx> color(m, stream);
-  cuvs::sparse::neighbors::FixConnectivitiesRedOp<value_idx, value_t> op(m);
-
-  size_t n_edges = m - 1;
-
-  detail::build_sorted_mst<value_idx, value_t>(handle,
-                                               X.data_handle(),
-                                               indptr.data(),
-                                               indices.data(),
-                                               pw_dists.data(),
-                                               m,
-                                               n,
-                                               out_mst.structure_view().get_rows().data(),
-                                               out_mst.structure_view().get_cols().data(),
-                                               out_mst.get_elements().data(),
-                                               color.data(),
-                                               indices.size(),
-                                               op,
-                                               metric);
-  pw_dists.release();
-
-  /**
-   * Perform hierarchical labeling
-   */
-  detail::build_dendrogram_host<value_idx, value_t>(handle,
-                                                    out_mst.structure_view().get_rows().data(),
-                                                    out_mst.structure_view().get_cols().data(),
-                                                    out_mst.get_elements().data(),
-                                                    n_edges,
-                                                    out_dendrogram.data_handle(),
-                                                    out_distances.data_handle(),
-                                                    out_sizes.data_handle());
-}
-
-/**
- * Single-linkage clustering, capable of constructing a KNN graph to
- * scale the algorithm beyond the n^2 memory consumption of implementations
- * that use the fully-connected graph of pairwise distances by connecting
- * a knn graph when k is not large enough to connect it.
-
- * @tparam value_t
- * @tparam value_idx
- * @tparam dist_type method to use for constructing connectivities graph
- * @param[in] handle raft handle
- * @param[in] X dense input matrix in row-major layout
- * @param[out] dendrogram output dendrogram in row-major layout (size [n_rows - 1] * 2)
- * @param[out] labels output labels vector (size n_rows)
- * @param[in] metric distance metric to use when constructing connectivities graph
- * @param[in] n_clusters number of clusters to assign data samples
- * @param[in] c a constant used when constructing connectivities from knn graph. Allows the indirect
- control of k. The algorithm will set `k = log(n) + c`
- */
-template <typename value_t, typename value_idx, Linkage dist_type>
-void single_linkage(
-  raft::resources const& handle,
-  raft::device_matrix_view<const value_t, value_idx, raft::row_major> X,
-  raft::device_matrix_view<value_idx, value_idx, raft::row_major> dendrogram,
-  raft::device_vector_view<value_idx, value_idx> labels,
-  cuvs::distance::DistanceType metric,
-  size_t n_clusters,
-  std::optional<int> c,
-  std::optional<raft::device_vector_view<value_t, value_idx>> distances = std::nullopt)
-{
   size_t m = X.extent(0);
   size_t n = X.extent(1);
-  ASSERT(n_clusters <= m, "n_clusters must be less than or equal to the number of data points");
 
-  value_idx n_edges = m - 1;
-  auto mst_rows     = raft::make_device_vector<value_idx, value_idx>(handle, n_edges);
-  auto mst_cols     = raft::make_device_vector<value_idx, value_idx>(handle, n_edges);
-  auto mst_weights  = raft::make_device_vector<value_t, value_idx>(handle, n_edges);
-  auto structure_view =
-    raft::make_device_coordinate_structure_view<value_idx, value_idx, value_idx>(
-      mst_rows.data_handle(), mst_cols.data_handle(), m, m, n_edges);
-  auto mst_view = raft::make_device_coo_matrix_view<value_t, value_idx, value_idx, value_idx>(
-    mst_weights.data_handle(), structure_view);
+  auto inds  = raft::make_device_matrix<value_idx, value_idx>(handle, m, min_samples);
+  auto dists = raft::make_device_matrix<value_t, value_idx>(handle, m, min_samples);
 
-  auto sizes = raft::make_device_vector<value_idx, value_idx>(handle, n_edges);
-
-  /* Allocate distances if it wasn't passed in */
-  raft::device_vector_view<value_t, value_idx> distances_view;
-  auto distances_temp =
-    raft::make_device_vector<value_t, value_idx>(handle, distances.has_value() ? 0 : n_edges);
-  if (distances.has_value()) {
-    distances_view = distances.value();
-  } else {
-    distances_view = distances_temp.view();
+  if (all_neighbors_p.metric != metric) {
+    RAFT_LOG_WARN("Setting all neighbors metric to given metric for build_mr_linkage");
+    all_neighbors_p.metric = metric;
   }
+  cuvs::neighbors::all_neighbors::build(
+    handle, all_neighbors_p, X, inds.view(), dists.view(), core_dists, alpha);
 
-  build_dist_linkage<value_t, value_idx, value_idx, dist_type>(
-    handle,
-    X,
-    c.has_value() ? c.value() : DEFAULT_CONST_C,
-    metric,
-    mst_view,
-    dendrogram,
-    distances_view,
-    sizes.view());
+  constexpr bool data_on_device = std::is_same_v<
+    Accessor,
+    typename raft::device_matrix_view<const value_t, value_idx, raft::row_major>::accessor_type>;
 
-  detail::extract_flattened_clusters(
-    handle, labels.data_handle(), dendrogram.data_handle(), n_clusters, m);
+  build_mr_linkage_from_knn<value_t, value_idx, nnz_t>(handle,
+                                                       X.data_handle(),
+                                                       m,
+                                                       n,
+                                                       data_on_device,
+                                                       min_samples,
+                                                       metric,
+                                                       std::move(inds),
+                                                       std::move(dists),
+                                                       core_dists,
+                                                       out_mst,
+                                                       out_dendrogram,
+                                                       out_distances,
+                                                       out_sizes);
 }
-};  // namespace  cuvs::cluster::agglomerative::detail
+
+template <typename value_t, typename value_idx, typename nnz_t, Linkage dist_type>
+void build_dist_mst(raft::resources const& handle,
+                    raft::device_matrix_view<const value_t, value_idx, raft::row_major> X,
+                    int c,
+                    cuvs::distance::DistanceType metric,
+                    raft::device_coo_matrix_view<value_t, value_idx, value_idx, nnz_t> out_mst)
+{
+  size_t m    = X.extent(0);
+  size_t n    = X.extent(1);
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  rmm::device_uvector<value_idx> color(m, stream);
+  using DistRedOp = cuvs::sparse::neighbors::FixConnectivitiesRedOp<value_idx, value_t>;
+  DistRedOp op(static_cast<value_idx>(m));
+
+  if constexpr (dist_type == Linkage::KNN_GRAPH) {
+    raft::sparse::COO<value_t, value_idx> knn_graph_coo(stream.get());
+    cuvs::neighbors::detail::knn_graph<value_idx, value_t, size_t>(
+      handle, X, metric, knn_graph_coo, c);
+
+    auto rows_view = raft::make_device_vector_view<const value_idx, value_idx>(knn_graph_coo.rows(),
+                                                                               knn_graph_coo.nnz);
+    auto cols_view = raft::make_device_vector_view<const value_idx, value_idx>(knn_graph_coo.cols(),
+                                                                               knn_graph_coo.nnz);
+    auto vals_in_view = raft::make_device_vector_view<const value_t, value_idx>(
+      knn_graph_coo.vals(), knn_graph_coo.nnz);
+    auto vals_out_view =
+      raft::make_device_vector_view<value_t, value_idx>(knn_graph_coo.vals(), knn_graph_coo.nnz);
+
+    raft::linalg::map(handle,
+                      vals_out_view,
+                      self_loop_max_op<value_idx, value_t>{},
+                      rows_view,
+                      cols_view,
+                      vals_in_view);
+
+    rmm::device_uvector<value_idx> indptr(m + 1, stream);
+    raft::sparse::convert::sorted_coo_to_csr(
+      knn_graph_coo.rows(), knn_graph_coo.nnz, indptr.data(), m + 1, stream.get());
+
+    detail::build_sorted_mst<value_idx, value_t, DistRedOp, true, false>(
+      handle,
+      X.data_handle(),
+      indptr.data(),
+      knn_graph_coo.cols(),
+      knn_graph_coo.vals(),
+      m,
+      n,
+      out_mst.structure_view().get_rows().data(),
+      out_mst.structure_view().get_cols().data(),
+      out_mst.get_elements().data(),
+      color.data(),
+      knn_graph_coo.nnz,
+      op,
+      metric);
+  } else {
+    size_t nnz = m * m;
+    rmm::device_uvector<value_idx> indptr(m + 1, stream);
+    rmm::device_uvector<value_idx> indices(nnz, stream);
+    rmm::device_uvector<value_t> pw_dists(nnz, stream);
+
+    value_idx blocks = raft::ceildiv(static_cast<value_idx>(nnz), static_cast<value_idx>(256));
+    fill_pairwise_indices_kernel<value_idx>
+      <<<blocks, 256, 0, stream.get()>>>(indices.data(), m, nnz);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+    auto pw_view = raft::make_device_matrix_view<value_t, value_idx>(pw_dists.data(), m, m);
+    cuvs::distance::pairwise_distance(handle, X, X, pw_view, metric);
+
+    value_idx diag_blocks =
+      raft::ceildiv(static_cast<value_idx>(m + 1), static_cast<value_idx>(256));
+    set_pairwise_indptr_and_diag_kernel<value_idx, value_t><<<diag_blocks, 256, 0, stream.get()>>>(
+      indptr.data(), pw_dists.data(), static_cast<value_idx>(m));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+    detail::build_sorted_mst<value_idx, value_t, DistRedOp, true, false>(
+      handle,
+      X.data_handle(),
+      indptr.data(),
+      indices.data(),
+      pw_dists.data(),
+      m,
+      n,
+      out_mst.structure_view().get_rows().data(),
+      out_mst.structure_view().get_cols().data(),
+      out_mst.get_elements().data(),
+      color.data(),
+      nnz,
+      op,
+      metric);
+  }
+}
+
+};  // namespace cuvs::cluster::agglomerative::detail
