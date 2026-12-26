@@ -148,8 +148,8 @@
       {
         "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
         "op_abbrev": "l2_expanded",
-        "arch_includes": "#include <distance/detail/pairwise_matrix/dispatch_sm80.cuh>",
-        "file_ext": "cu"
+        "arch_includes": "",
+        "file_ext": "cpp"
       }
     ],
     "index_type": "int",
@@ -178,8 +178,8 @@
       {
         "op_type": "cuvs::distance::detail::ops::l2_exp_distance_op",
         "op_abbrev": "l2_expanded",
-        "arch_includes": "#include <distance/detail/pairwise_matrix/dispatch_sm80.cuh>",
-        "file_ext": "cu"
+        "arch_includes": "",
+        "file_ext": "cpp"
       }
     ],
     "index_type": "int64_t",

@@ -1508,6 +1508,10 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/detail/kernels/kernel_factory.cu
     src/distance/detail/kernels/kernel_matrices.cu
     ${pairwise_matrix_dispatch_inst_files}
+    src/distance/detail/pairwise_matrix/dispatch_sm80_double.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_half.cu
     src/distance/distance.cu
     src/distance/top_1_nn_double.cu
     src/distance/top_1_nn_float.cu
