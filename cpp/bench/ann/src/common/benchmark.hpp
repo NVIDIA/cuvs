@@ -9,6 +9,7 @@
 #include "dataset.hpp"
 #include "nvtx_stats.hpp"
 #include "range_groundtruth.hpp"
+#include "range_topk.hpp"
 #include "util.hpp"
 
 #include <benchmark/benchmark.h>
@@ -774,34 +775,6 @@ inline auto percentile(std::vector<double> v, double p) -> double
   return v[rank - 1];
 }
 
-/**
- * Turns the factor of an algorithm's distances into scores: +1 if its top-k distances are ordered
- * best first in the direction of the metric, -1 if they are negated (e.g. a negated inner product).
- */
-inline auto detect_distance_sign(const std::vector<int64_t>& ids,
-                                 const std::vector<float>& distances,
-                                 int64_t n_queries,
-                                 int64_t k,
-                                 int64_t n_rows,
-                                 bool larger_is_better) -> float
-{
-  for (int64_t q = 0; q < n_queries; q++) {
-    int64_t first = -1, last = -1;
-    for (int64_t j = 0; j < k; j++) {
-      auto id = ids[q * k + j];
-      if (id < 0 || id >= n_rows) { continue; }
-      if (first < 0) { first = j; }
-      last = j;
-    }
-    if (first < 0 || last == first) { continue; }
-    auto d0 = distances[q * k + first];
-    auto d1 = distances[q * k + last];
-    if (d0 == d1) { continue; }
-    return (larger_is_better ? d0 > d1 : d0 < d1) ? 1.0f : -1.0f;
-  }
-  return 1.0f;
-}
-
 namespace detail {
 /** The read calls and storage bytes of this process so far (Linux `/proc/self/io`; 0 elsewhere). */
 struct io_counts {
@@ -1085,6 +1058,12 @@ void bench_range_search(::benchmark::State& state,
       state.SkipWithError("refine_rows must be auto, device or host");
       return;
     }
+    try {
+      (void)configured_distance_sign(sp_json, index.algo, larger_is_better);
+    } catch (const std::exception& e) {
+      state.SkipWithError(e.what());
+      return;
+    }
     if (refine && sp_json.value("refine_ratio", 1.0) > 1.0) {
       // The refine moves the dataset's rows, so the base set the algorithm was given for its own
       // refine would be gone.
@@ -1227,7 +1206,9 @@ void bench_range_search(::benchmark::State& state,
   auto align              = [](size_t x) { return ((x + kAlign - 1) / kAlign) * kAlign; };
   const T* queries_base   = nullptr;
   const T* dataset_rows   = nullptr;
-  float distance_sign     = 1.0f;
+  // The factor of the cut's scores without refine: from the metric and the search parameters
+  // (configured_distance_sign), never from the candidates.
+  float distance_sign = 1.0f;
   if (topk_path) {
     queries_base = inputs->template base_type_queries<T>();
     if (refine) {
@@ -1382,21 +1363,36 @@ void bench_range_search(::benchmark::State& state,
       return;
     }
     if (topk_path && !refine) {
-      // The direction of the algorithm's distances, from one untimed search of the first batch.
+      // The sign of the scores, checked against the slot order of one untimed search of the first
+      // batch into reset candidates: a disagreement is logged, never applied.
       try {
-        const size_t nk = n_queries * static_cast<size_t>(topk);
+        const size_t nk   = n_queries * static_cast<size_t>(topk);
+        const auto stream = dynamic_cast<const algo_gpu&>(*a).get_sync_stream();
+        detail::invalidate_candidates(ctx.cand_ids, ctx.cand_dists, nk, stream);
         a->search(queries_base, n_queries, topk, ctx.cand_ids, ctx.cand_dists);
-        detail::sync_stream(dynamic_cast<const algo_gpu&>(*a).get_sync_stream());
+        detail::sync_stream(stream);
         std::vector<int64_t> h_ids(nk);
         std::vector<float> h_dists(nk);
         detail::copy_to_host(h_ids.data(), ctx.cand_ids, nk * sizeof(int64_t));
         detail::copy_to_host(h_dists.data(), ctx.cand_dists, nk * sizeof(float));
-        distance_sign = detect_distance_sign(h_ids,
-                                             h_dists,
-                                             n_queries,
-                                             topk,
-                                             static_cast<int64_t>(dataset->base_set_size()),
-                                             larger_is_better);
+        const auto sign = choose_distance_sign(sp_json,
+                                               index.algo,
+                                               larger_is_better,
+                                               h_ids,
+                                               h_dists,
+                                               static_cast<int64_t>(n_queries),
+                                               topk,
+                                               static_cast<int64_t>(dataset->base_set_size()));
+        distance_sign   = sign.applied;
+        if (state.thread_index() == 0) {
+          state.counters.insert({{"distance_sign_detected", static_cast<double>(sign.detected)}});
+        }
+        if (sign.detected != sign.applied) {
+          log_warn("%s: the first batch's slot order suggests distance_sign %+.0f, kept %+.0f",
+                   state.name().c_str(),
+                   static_cast<double>(sign.detected),
+                   static_cast<double>(sign.applied));
+        }
       } catch (const std::exception& e) {
         state.SkipWithError("Top-k search: " + std::string(e.what()));
         return;
@@ -1849,6 +1845,12 @@ void bench_range_search(::benchmark::State& state,
     range_search_output out;
     try {
       if (cache.cold() && (b == 0 || !files_direct)) { (void)cache.drop(); }
+      if (topk_path) {  // outside the batch's timing
+        detail::invalidate_candidates(ctx.cand_ids,
+                                      ctx.cand_dists,
+                                      n_queries * static_cast<size_t>(topk),
+                                      dynamic_cast<const algo_gpu&>(*a).get_sync_stream());
+      }
       auto t0 = std::chrono::high_resolution_clock::now();
       all_events.start();
       out = run_batch(*a, ctx, b, n_queries, false);

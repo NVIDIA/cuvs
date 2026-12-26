@@ -569,6 +569,42 @@ ConfigureTest(
 )
 
 # ##################################################################################################
+# cuvs-bench helpers ###############################################################################
+# ##################################################################################################
+# The host helpers of the benchmarks' range-mode top-k path (bench/ann/src/common/range_topk.hpp)
+# with the cut they feed (bench/ann/src/cuvs/cuvs_range_topk.cuh). Header-only; the test has its own
+# main, which exits with 0 when every check passes. The headers include nlohmann/json, as the
+# benchmarks do.
+include(${CUVS_SOURCE_DIR}/cmake/thirdparty/get_nlohmann_json.cmake)
+add_executable(BENCH_RANGE_TOPK_TEST ${CUVS_SOURCE_DIR}/bench/ann/tests/range_topk_test.cu)
+target_link_libraries(
+  BENCH_RANGE_TOPK_TEST PRIVATE raft::raft nlohmann_json::nlohmann_json
+                                $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  BENCH_RANGE_TOPK_TEST
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUVS_BINARY_DIR}/gtests>"
+             INSTALL_RPATH "\$ORIGIN/../../../lib"
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  BENCH_RANGE_TOPK_TEST
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+rapids_test_add(
+  NAME BENCH_RANGE_TOPK_TEST
+  COMMAND BENCH_RANGE_TOPK_TEST
+  GPUS 1
+  PERCENT 30
+  INSTALL_COMPONENT_SET testing
+)
+
+# ##################################################################################################
 # Install tests ####################################################################################
 # ##################################################################################################
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/gtests/libcuvs)
