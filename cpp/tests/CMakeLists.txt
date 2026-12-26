@@ -490,20 +490,21 @@ endif()
 
 ConfigureTest(
   NAME DISTANCE_TEST
-  PATH distance/dist_canberra.cu
-       distance/dist_correlation.cu
-       distance/dist_cos.cu
-       distance/dist_hamming.cu
-       distance/dist_hellinger.cu
-       distance/dist_inner_product.cu
-       distance/dist_jensen_shannon.cu
-       distance/dist_kl_divergence.cu
-       distance/dist_l1.cu
-       distance/dist_l2_exp.cu
-       distance/dist_l2_sqrt_exp.cu
-       distance/dist_l_inf.cu
-       distance/dist_lp_unexp.cu
-       distance/dist_russell_rao.cu
+  PATH distance/distance_base.cu
+       distance/dist_canberra.cpp
+       distance/dist_correlation.cpp
+       distance/dist_cos.cpp
+       distance/dist_hamming.cpp
+       distance/dist_hellinger.cpp
+       distance/dist_inner_product.cpp
+       distance/dist_jensen_shannon.cpp
+       distance/dist_kl_divergence.cpp
+       distance/dist_l1.cpp
+       distance/dist_l2_exp.cpp
+       distance/dist_l2_sqrt_exp.cpp
+       distance/dist_l_inf.cpp
+       distance/dist_lp_unexp.cpp
+       distance/dist_russell_rao.cpp
        distance/gram.cu
        distance/kde.cpp
        distance/masked_nn.cu
