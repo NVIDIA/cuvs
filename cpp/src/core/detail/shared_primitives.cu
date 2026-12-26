@@ -36,6 +36,29 @@ void row_l2_norm_impl(cudaStream_t stream,
   }
 }
 
+struct optional_sqrt_op {
+  bool take_sqrt;
+  template <typename Type, typename... UnusedArgs>
+  RAFT_INLINE_FUNCTION auto operator()(const Type& in, UnusedArgs...) const
+  {
+    return take_sqrt ? raft::sqrt(in) : in;
+  }
+};
+
+template <typename InT, typename OutT>
+void row_l2_norm_single_op_impl(cudaStream_t stream,
+                                const InT* input,
+                                OutT* out,
+                                int64_t n_rows,
+                                int64_t n_cols,
+                                bool take_sqrt,
+                                bool dry_run)
+{
+  if (dry_run) { return; }
+  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+    out, input, n_cols, n_rows, stream, optional_sqrt_op{take_sqrt});
+}
+
 template <typename T>
 void row_sum_impl(
   cudaStream_t stream, const T* input, T* out, int64_t n_rows, int64_t n_cols, bool dry_run)
@@ -112,6 +135,28 @@ void row_l2_norm(cudaStream_t stream,
                  bool dry_run)
 {
   row_l2_norm_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
+}
+
+void row_l2_norm(cudaStream_t stream,
+                 const int8_t* input,
+                 float* out,
+                 int64_t n_rows,
+                 int64_t n_cols,
+                 bool take_sqrt,
+                 bool dry_run)
+{
+  row_l2_norm_single_op_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
+}
+
+void row_l2_norm(cudaStream_t stream,
+                 const uint8_t* input,
+                 float* out,
+                 int64_t n_rows,
+                 int64_t n_cols,
+                 bool take_sqrt,
+                 bool dry_run)
+{
+  row_l2_norm_single_op_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
 }
 
 void row_sum(

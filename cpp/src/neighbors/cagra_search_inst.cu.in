@@ -58,6 +58,35 @@ index<data_t, uint32_t, inst_bbq_view_t>::compute_dataset_norms_(raft::resources
 template CUVS_EXPORT __attribute__((externally_visible)) void
 index<data_t, uint32_t, inst_empty_view_t>::compute_dataset_norms_(raft::resources const& res);
 
+namespace detail {
+template CUVS_EXPORT __attribute__((externally_visible)) void search_main<
+  data_t,
+  uint32_t,
+  cuvs::neighbors::filtering::none_sample_filter,
+  uint32_t,
+  float,
+  inst_device_padded_view_t>(raft::resources const&,
+                             search_params,
+                             const index<data_t, uint32_t, inst_device_padded_view_t>&,
+                             raft::device_matrix_view<const data_t, int64_t, raft::row_major>,
+                             raft::device_matrix_view<uint32_t, int64_t, raft::row_major>,
+                             raft::device_matrix_view<float, int64_t, raft::row_major>,
+                             cuvs::neighbors::filtering::none_sample_filter);
+template CUVS_EXPORT __attribute__((externally_visible)) void
+search_main<data_t,
+            uint32_t,
+            cuvs::neighbors::filtering::none_sample_filter,
+            uint32_t,
+            float,
+            inst_vpq_f16_view_t>(raft::resources const&,
+                                 search_params,
+                                 const index<data_t, uint32_t, inst_vpq_f16_view_t>&,
+                                 raft::device_matrix_view<const data_t, int64_t, raft::row_major>,
+                                 raft::device_matrix_view<uint32_t, int64_t, raft::row_major>,
+                                 raft::device_matrix_view<float, int64_t, raft::row_major>,
+                                 cuvs::neighbors::filtering::none_sample_filter);
+}  // namespace detail
+
 #define CUVS_INST_CAGRA_SEARCH_MULTI_PARTITION(T, IdxT, OutputIdxT)                              \
   void search(                                                                                   \
     raft::resources const& handle,                                                               \

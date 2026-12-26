@@ -36,6 +36,35 @@ extern template void index<data_t, uint32_t, inst_host_standard_view_t>::compute
   raft::resources const&);
 extern template void index<data_t, uint32_t, inst_bbq_view_t>::compute_dataset_norms_(
   raft::resources const&);
+
+namespace detail {
+extern template void search_main<data_t,
+                                 index_t,
+                                 cuvs::neighbors::filtering::none_sample_filter,
+                                 index_t,
+                                 float,
+                                 inst_device_padded_view_t>(
+  raft::resources const&,
+  search_params,
+  const index<data_t, index_t, inst_device_padded_view_t>&,
+  raft::device_matrix_view<const data_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<index_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<float, int64_t, raft::row_major>,
+  cuvs::neighbors::filtering::none_sample_filter);
+extern template void search_main<data_t,
+                                 index_t,
+                                 cuvs::neighbors::filtering::none_sample_filter,
+                                 index_t,
+                                 float,
+                                 inst_vpq_view_t>(
+  raft::resources const&,
+  search_params,
+  const index<data_t, index_t, inst_vpq_view_t>&,
+  raft::device_matrix_view<const data_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<index_t, int64_t, raft::row_major>,
+  raft::device_matrix_view<float, int64_t, raft::row_major>,
+  cuvs::neighbors::filtering::none_sample_filter);
+}  // namespace detail
 void build_knn_graph(raft::resources const& handle,
                      raft::host_matrix_view<const data_t, int64_t, raft::row_major> dataset,
                      raft::host_matrix_view<index_t, int64_t, raft::row_major> knn_graph,

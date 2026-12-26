@@ -33,7 +33,9 @@ template <typename InT, typename OutT>
 inline constexpr bool is_precompiled_row_l2_norm_v =
   (std::is_same_v<InT, float> && std::is_same_v<OutT, float>) ||
   (std::is_same_v<InT, double> && std::is_same_v<OutT, double>) ||
-  (std::is_same_v<InT, half> && std::is_same_v<OutT, float>);
+  (std::is_same_v<InT, half> && std::is_same_v<OutT, float>) ||
+  (std::is_same_v<InT, int8_t> && std::is_same_v<OutT, float>) ||
+  (std::is_same_v<InT, uint8_t> && std::is_same_v<OutT, float>);
 
 template <typename InT, typename OutT>
 inline constexpr bool is_precompiled_row_sum_v =
@@ -58,6 +60,22 @@ CUVS_EXPORT void row_l2_norm(cudaStream_t stream,
 
 CUVS_EXPORT void row_l2_norm(cudaStream_t stream,
                              const half* input,
+                             float* out,
+                             int64_t n_rows,
+                             int64_t n_cols,
+                             bool take_sqrt = false,
+                             bool dry_run   = false);
+
+CUVS_EXPORT void row_l2_norm(cudaStream_t stream,
+                             const int8_t* input,
+                             float* out,
+                             int64_t n_rows,
+                             int64_t n_cols,
+                             bool take_sqrt = false,
+                             bool dry_run   = false);
+
+CUVS_EXPORT void row_l2_norm(cudaStream_t stream,
+                             const uint8_t* input,
                              float* out,
                              int64_t n_rows,
                              int64_t n_cols,
