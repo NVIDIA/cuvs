@@ -375,27 +375,27 @@ endif()
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_FLAT AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
     NAME FAISS_GPU_IVF_FLAT PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
-    raft::raft
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_PQ AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
     NAME FAISS_GPU_IVF_PQ PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
-    raft::raft
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_SQ AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
     NAME FAISS_GPU_IVF_SQ PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
-    raft::raft
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_FLAT AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_FLAT PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
+    NAME FAISS_GPU_FLAT PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS} cuvs
     raft::raft
   )
 endif()
@@ -403,14 +403,14 @@ endif()
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_CAGRA AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
     NAME FAISS_GPU_CAGRA PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
-    raft::raft
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_CAGRA_HNSW AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
     NAME FAISS_GPU_CAGRA_HNSW PATH src/faiss/faiss_gpu_benchmark.cpp LINKS
-    ${CUVS_FAISS_GPU_TARGETS} raft::raft
+    ${CUVS_FAISS_GPU_TARGETS} cuvs raft::raft
   )
 endif()
 
