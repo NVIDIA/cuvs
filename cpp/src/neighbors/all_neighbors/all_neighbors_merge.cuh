@@ -24,7 +24,17 @@
 namespace cuvs::neighbors::all_neighbors::detail {
 using namespace cuvs::neighbors;
 
-template <typename IdxT, int BLOCK_SIZE, int ITEMS_PER_THREAD, bool SweepAll = false>
+struct SelectMinComp {
+  bool select_min;
+
+  template <typename T>
+  __device__ __forceinline__ bool operator()(const T& a, const T& b) const
+  {
+    return select_min ? (a < b) : (a > b);
+  }
+};
+
+template <typename IdxT, int BLOCK_SIZE, int ITEMS_PER_THREAD>
 RAFT_KERNEL merge_subgraphs_kernel(IdxT* cluster_data_indices,
                                    size_t graph_degree,
                                    size_t num_cluster_in_batch,
@@ -32,7 +42,8 @@ RAFT_KERNEL merge_subgraphs_kernel(IdxT* cluster_data_indices,
                                    float* batch_distances,
                                    IdxT* global_indices,
                                    IdxT* batch_indices,
-                                   bool select_min)
+                                   bool select_min,
+                                   bool sweep_all)
 {
   size_t batch_row = blockIdx.x;
   typedef cub::BlockMergeSort<raft::KeyValuePair<float, IdxT>, BLOCK_SIZE, ITEMS_PER_THREAD>
@@ -88,11 +99,7 @@ RAFT_KERNEL merge_subgraphs_kernel(IdxT* cluster_data_indices,
 
     __syncthreads();
 
-    if (select_min) {
-      BlockMergeSortType(tmpSmem).Sort(threadKeyValuePair, raft::less_op{});
-    } else {
-      BlockMergeSortType(tmpSmem).Sort(threadKeyValuePair, raft::greater_op{});
-    }
+    BlockMergeSortType(tmpSmem).Sort(threadKeyValuePair, SelectMinComp{select_min});
 
     __syncthreads();
 
@@ -125,7 +132,7 @@ RAFT_KERNEL merge_subgraphs_kernel(IdxT* cluster_data_indices,
 
         int is_unique = 1;
 
-        if constexpr (SweepAll) {  // sweep whole row for better deduplication
+        if (sweep_all) {  // sweep whole row for better deduplication
           for (int j = 0; j < limit; ++j) {
             if (j < colId && blockValues[j] == blockValues[colId]) {
               is_unique = 0;
@@ -196,7 +203,7 @@ void merge_subgraphs(raft::resources const& res,
 #pragma omp critical  // for omp-using multi-gpu purposes
   {
     if (num_elems <= 128) {
-      merge_subgraphs_kernel<IdxT, 32, 4, SweepAll>
+      merge_subgraphs_kernel<IdxT, 32, 4>
         <<<num_data_in_cluster, 32, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
           inverted_indices_d,
           k,
@@ -205,9 +212,10 @@ void merge_subgraphs(raft::resources const& res,
           batch_distances_d,
           global_neighbors,
           batch_neighbors_d,
-          select_min);
+          select_min,
+          SweepAll);
     } else if (num_elems <= 512) {
-      merge_subgraphs_kernel<IdxT, 128, 4, SweepAll>
+      merge_subgraphs_kernel<IdxT, 128, 4>
         <<<num_data_in_cluster, 128, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
           inverted_indices_d,
           k,
@@ -216,9 +224,10 @@ void merge_subgraphs(raft::resources const& res,
           batch_distances_d,
           global_neighbors,
           batch_neighbors_d,
-          select_min);
+          select_min,
+          SweepAll);
     } else if (num_elems <= 1024) {
-      merge_subgraphs_kernel<IdxT, 128, 8, SweepAll>
+      merge_subgraphs_kernel<IdxT, 128, 8>
         <<<num_data_in_cluster, 128, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
           inverted_indices_d,
           k,
@@ -227,9 +236,10 @@ void merge_subgraphs(raft::resources const& res,
           batch_distances_d,
           global_neighbors,
           batch_neighbors_d,
-          select_min);
+          select_min,
+          SweepAll);
     } else if (num_elems <= 2048) {
-      merge_subgraphs_kernel<IdxT, 256, 8, SweepAll>
+      merge_subgraphs_kernel<IdxT, 256, 8>
         <<<num_data_in_cluster, 256, sharedMemSize, raft::resource::get_cuda_stream(res).get()>>>(
           inverted_indices_d,
           k,
@@ -238,7 +248,8 @@ void merge_subgraphs(raft::resources const& res,
           batch_distances_d,
           global_neighbors,
           batch_neighbors_d,
-          select_min);
+          select_min,
+          SweepAll);
     } else {
       // this is as far as we can get due to the shared mem usage of cub::BlockMergeSort
       RAFT_FAIL("The degree of knn is too large (%lu). It must be smaller than 1024", k);

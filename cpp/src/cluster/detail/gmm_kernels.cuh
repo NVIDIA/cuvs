@@ -789,6 +789,30 @@ __global__ void fused_lse_finalize_kernel(const T* __restrict__ rmax,
 // N×K. WRITE_FULL=true: also write the full per-component log_prob[n,k] (for the
 // materialized fit / predict_proba path, replacing the slow per-mode kernels);
 // log_prob_norm/labels are then left to the normalize kernel.
+template <typename T>
+struct estep_lse_state {
+  T rmax;
+  T rsum;
+  T best_lp;
+  int best;
+};
+
+template <typename T>
+__device__ __noinline__ estep_lse_state<T> fold_estep_lse(estep_lse_state<T> st,
+                                                          T lp,
+                                                          int k,
+                                                          bool track_label)
+{
+  if (track_label && lp > st.best_lp) {
+    st.best_lp = lp;
+    st.best    = k;
+  }
+  T nm    = fmax(st.rmax, lp);
+  st.rsum = st.rsum * exp(st.rmax - nm) + exp(lp - nm);
+  st.rmax = nm;
+  return st;
+}
+
 template <typename T, int CELL, int FEAT, bool DIAG, bool WRITE_FULL>
 __global__ void estep_tiled_kernel(const T* __restrict__ X,
                                    const T* __restrict__ means,
@@ -856,13 +880,12 @@ __global__ void estep_tiled_kernel(const T* __restrict__ X,
         if constexpr (WRITE_FULL) {
           log_prob[(size_t)i * K + k] = lp;
         } else {
-          if (labels && lp > best_lp) {
-            best_lp = lp;
-            best    = k;
-          }
-          T nm = fmax(rmax, lp);
-          rsum = rsum * exp(rmax - nm) + exp(lp - nm);
-          rmax = nm;
+          auto st =
+            fold_estep_lse(estep_lse_state<T>{rmax, rsum, best_lp, best}, lp, k, labels != nullptr);
+          rmax    = st.rmax;
+          rsum    = st.rsum;
+          best_lp = st.best_lp;
+          best    = st.best;
         }
       }
     }

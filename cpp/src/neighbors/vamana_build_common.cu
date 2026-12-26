@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace cuvs::neighbors::vamana::detail {
@@ -59,20 +60,20 @@ __forceinline__ __device__ void sort_visited(
   __syncthreads();
 }
 
-template <typename accT, typename IdxT = uint32_t>
-__global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
+template <typename accT, typename IdxT, int CANDS>
+__global__ void SortPairsKernel(void* query_list_ptr, int num_queries)
 {
-  union ShmemLayout {
-    typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, 1>::TempStorage sort_mem;
-  };
-  extern __shared__ __align__(alignof(ShmemLayout)) char smem[];
+  using BlockSortT =
+    cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, CANDS / raft::WarpSize>;
+  extern __shared__ __align__(alignof(typename BlockSortT::TempStorage)) char smem[];
+  auto& sort_mem = reinterpret_cast<typename BlockSortT::TempStorage&>(smem);
 
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
 
   for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
     __syncthreads();
-    SEARCH_SELECT_SORT(topk);
+    sort_visited<accT, IdxT, CANDS>(&query_list[i], &sort_mem);
   }
 }
 
@@ -247,8 +248,22 @@ CUVS_EXPORT void launch_sort_pairs(void* query_list_ptr,
                                    int topk,
                                    cudaStream_t stream)
 {
-  SortPairsKernel<accT, IdxT>
-    <<<num_blocks, blockD, sort_smem_size, stream>>>(query_list_ptr, num_queries, topk);
+  auto launch = [&](auto cands_tag) {
+    constexpr int kCands = decltype(cands_tag)::value;
+    SortPairsKernel<accT, IdxT, kCands>
+      <<<num_blocks, blockD, sort_smem_size, stream>>>(query_list_ptr, num_queries);
+  };
+  if (topk <= 64 && topk > 32) {
+    launch(std::integral_constant<int, 64>{});
+  } else if (topk <= 128 && topk > 64) {
+    launch(std::integral_constant<int, 128>{});
+  } else if (topk <= 256 && topk > 128) {
+    launch(std::integral_constant<int, 256>{});
+  } else if (topk <= 512 && topk > 256) {
+    launch(std::integral_constant<int, 512>{});
+  } else if (topk <= 1024 && topk > 512) {
+    launch(std::integral_constant<int, 1024>{});
+  }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 

@@ -23,7 +23,8 @@ struct EpsUnexpL2SqNeighborhood : public BaseClass {
 
   bool* adj;
   DataT eps;
-  IdxT* vd;
+  void* vd;
+  bool vd_is_64bit;
 
   char* smem;  // for final reductions
 
@@ -35,7 +36,8 @@ struct EpsUnexpL2SqNeighborhood : public BaseClass {
 
  public:
   DI EpsUnexpL2SqNeighborhood(bool* _adj,
-                              IdxT* _vd,
+                              void* _vd,
+                              bool _vd_is_64bit,
                               const DataT* _x,
                               const DataT* _y,
                               IdxT _m,
@@ -48,6 +50,7 @@ struct EpsUnexpL2SqNeighborhood : public BaseClass {
       adj(_adj),
       eps(_eps),
       vd(_vd),
+      vd_is_64bit(_vd_is_64bit),
       smem(_smem),
       n_blocks_y(_n_blocks_y)
   {
@@ -162,17 +165,20 @@ struct EpsUnexpL2SqNeighborhood : public BaseClass {
 
   DI void atomicUpdate(IdxT addrId, IdxT val)
   {
-    if (sizeof(IdxT) == 4) {
-      raft::myAtomicAdd<unsigned>((unsigned*)(vd + addrId), val);
-    } else if (sizeof(IdxT) == 8) {
-      raft::myAtomicAdd<unsigned long long>((unsigned long long*)(vd + addrId), val);
+    if (vd_is_64bit) {
+      raft::myAtomicAdd<unsigned long long>(reinterpret_cast<unsigned long long*>(vd) + addrId,
+                                            static_cast<unsigned long long>(val));
+    } else {
+      raft::myAtomicAdd<unsigned>(reinterpret_cast<unsigned*>(vd) + addrId,
+                                  static_cast<unsigned>(val));
     }
   }
 };  // struct EpsUnexpL2SqNeighborhood
 
 template <typename DataT, typename IdxT, typename Policy>
 __launch_bounds__(Policy::Nthreads, 2) RAFT_KERNEL epsUnexpL2SqNeighKernel(bool* adj,
-                                                                           IdxT* vd,
+                                                                           void* vd,
+                                                                           bool vd_is_64bit,
                                                                            const DataT* x,
                                                                            const DataT* y,
                                                                            IdxT m,
@@ -182,13 +188,15 @@ __launch_bounds__(Policy::Nthreads, 2) RAFT_KERNEL epsUnexpL2SqNeighKernel(bool*
                                                                            size_t n_blocks_y)
 {
   extern __shared__ char smem[];
-  EpsUnexpL2SqNeighborhood<DataT, IdxT, Policy> obj(adj, vd, x, y, m, n, k, eps, smem, n_blocks_y);
+  EpsUnexpL2SqNeighborhood<DataT, IdxT, Policy> obj(
+    adj, vd, vd_is_64bit, x, y, m, n, k, eps, smem, n_blocks_y);
   obj.run();
 }
 
 template <typename DataT, typename IdxT, int VecLen>
 void epsUnexpL2SqNeighImpl(bool* adj,
-                           IdxT* vd,
+                           void* vd,
+                           bool vd_is_64bit,
                            const DataT* x,
                            const DataT* y,
                            IdxT m,
@@ -203,7 +211,7 @@ void epsUnexpL2SqNeighImpl(bool* adj,
   dim3 grid(n_blocks_x * n_blocks_y);
   dim3 blk(Policy::Nthreads);
   epsUnexpL2SqNeighKernel<DataT, IdxT, Policy>
-    <<<grid, blk, Policy::SmemSize, stream>>>(adj, vd, x, y, m, n, k, eps, n_blocks_y);
+    <<<grid, blk, Policy::SmemSize, stream>>>(adj, vd, vd_is_64bit, x, y, m, n, k, eps, n_blocks_y);
   RAFT_CUDA_TRY(cudaGetLastError());
 }
 
@@ -237,13 +245,16 @@ void epsUnexpL2SqNeighborhood(bool* adj,
 {
   if (vd != nullptr) { RAFT_CUDA_TRY(cudaMemsetAsync(vd, 0, (m + 1) * sizeof(IdxT), stream)); }
 
-  size_t bytes = sizeof(DataT) * k;
+  constexpr bool kVdIs64Bit = sizeof(IdxT) == 8;
+  size_t bytes              = sizeof(DataT) * k;
   if (16 % sizeof(DataT) == 0 && bytes % 16 == 0) {
-    epsUnexpL2SqNeighImpl<DataT, IdxT, 16 / sizeof(DataT)>(adj, vd, x, y, m, n, k, eps, stream);
+    epsUnexpL2SqNeighImpl<DataT, int64_t, 16 / sizeof(DataT)>(
+      adj, vd, kVdIs64Bit, x, y, m, n, k, eps, stream);
   } else if (8 % sizeof(DataT) == 0 && bytes % 8 == 0) {
-    epsUnexpL2SqNeighImpl<DataT, IdxT, 8 / sizeof(DataT)>(adj, vd, x, y, m, n, k, eps, stream);
+    epsUnexpL2SqNeighImpl<DataT, int64_t, 8 / sizeof(DataT)>(
+      adj, vd, kVdIs64Bit, x, y, m, n, k, eps, stream);
   } else {
-    epsUnexpL2SqNeighImpl<DataT, IdxT, 1>(adj, vd, x, y, m, n, k, eps, stream);
+    epsUnexpL2SqNeighImpl<DataT, int64_t, 1>(adj, vd, kVdIs64Bit, x, y, m, n, k, eps, stream);
   }
 }
 

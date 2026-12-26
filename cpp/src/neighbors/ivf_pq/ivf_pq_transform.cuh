@@ -12,6 +12,7 @@
 #include "ivf_pq_process_and_fill_codes.cuh"
 
 #include <cuda/memory_resource>
+#include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <raft/core/device_mdarray.hpp>
@@ -42,6 +43,51 @@ __launch_bounds__(BlockSize) static __global__ void transform_codes_kernel(
   write_vector_flat<PqBits, kSubWarpSize, IdxT>(
     output_dataset.data_handle(), row_ix, row_ix, pq_dim, output_dataset.extent(1), encoder);
 }
+
+template <typename IdxT>
+void launch_transform_codes_kernel(
+  raft::resources const& res,
+  uint32_t pq_bits,
+  uint32_t pq_book_size,
+  raft::device_matrix_view<float, IdxT> dataset_residual,
+  raft::device_vector_view<uint32_t, IdxT> output_labels,
+  raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset,
+  raft::device_mdspan<const float, raft::extent_3d<uint32_t>, raft::row_major> pq_centers,
+  codebook_gen codebook_kind)
+{
+  constexpr uint32_t kBlockSize  = 256;
+  const uint32_t threads_per_vec = std::min<uint32_t>(raft::WarpSize, pq_book_size);
+  dim3 blocks(
+    raft::div_rounding_up_safe<IdxT>(dataset_residual.extent(0), kBlockSize / threads_per_vec),
+    1,
+    1);
+  dim3 threads(kBlockSize, 1, 1);
+  auto kernel = [](uint32_t bits) {
+    switch (bits) {
+      case 4: return transform_codes_kernel<kBlockSize, 4, IdxT>;
+      case 5: return transform_codes_kernel<kBlockSize, 5, IdxT>;
+      case 6: return transform_codes_kernel<kBlockSize, 6, IdxT>;
+      case 7: return transform_codes_kernel<kBlockSize, 7, IdxT>;
+      case 8: return transform_codes_kernel<kBlockSize, 8, IdxT>;
+      default: RAFT_FAIL("Invalid pq_bits (%u), the value must be within [4, 8]", bits);
+    }
+  }(pq_bits);
+
+  kernel<<<blocks, threads, 0, raft::resource::get_cuda_stream(res).get()>>>(
+    dataset_residual, output_labels, output_dataset, pq_centers, codebook_kind);
+}
+
+#ifndef CUVS_IVF_PQ_TRANSFORM_CODES_INST
+extern template CUVS_EXPORT void launch_transform_codes_kernel<int64_t>(
+  raft::resources const&,
+  uint32_t,
+  uint32_t,
+  raft::device_matrix_view<float, int64_t>,
+  raft::device_vector_view<uint32_t, int64_t>,
+  raft::device_matrix_view<uint8_t, int64_t, raft::row_major>,
+  raft::device_mdspan<const float, raft::extent_3d<uint32_t>, raft::row_major>,
+  codebook_gen);
+#endif
 
 template <typename T, typename IdxT>
 void transform_batch(raft::resources const& res,
@@ -76,27 +122,14 @@ void transform_batch(raft::resources const& res,
                                   index.metric());
 
   // Launch kernel to transform the code output
-  constexpr uint32_t kBlockSize  = 256;
-  const uint32_t threads_per_vec = std::min<uint32_t>(raft::WarpSize, index.pq_book_size());
-  dim3 blocks(raft::div_rounding_up_safe<IdxT>(n_rows, kBlockSize / threads_per_vec), 1, 1);
-  dim3 threads(kBlockSize, 1, 1);
-  auto kernel = [](uint32_t pq_bits) {
-    switch (pq_bits) {
-      case 4: return transform_codes_kernel<kBlockSize, 4, IdxT>;
-      case 5: return transform_codes_kernel<kBlockSize, 5, IdxT>;
-      case 6: return transform_codes_kernel<kBlockSize, 6, IdxT>;
-      case 7: return transform_codes_kernel<kBlockSize, 7, IdxT>;
-      case 8: return transform_codes_kernel<kBlockSize, 8, IdxT>;
-      default: RAFT_FAIL("Invalid pq_bits (%u), the value must be within [4, 8]", pq_bits);
-    }
-  }(index.pq_bits());
-
-  kernel<<<blocks, threads, 0, raft::resource::get_cuda_stream(res).get()>>>(
-    dataset_residuals.view(),
-    output_labels,
-    output_dataset,
-    index.pq_centers(),
-    index.codebook_kind());
+  launch_transform_codes_kernel<IdxT>(res,
+                                      index.pq_bits(),
+                                      index.pq_book_size(),
+                                      dataset_residuals.view(),
+                                      output_labels,
+                                      output_dataset,
+                                      index.pq_centers(),
+                                      index.codebook_kind());
 }
 
 template <typename T, typename IdxT>

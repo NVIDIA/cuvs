@@ -88,12 +88,21 @@ struct DistOp<T, cuvs::distance::DistanceType::Linf> {
   inline __device__ static T finalize(T* acc, int, T) { return acc[0]; }
 };
 
+template <typename T>
+__device__ __noinline__ T kde_lp_term(T a, T b, T p)
+{
+  return pow(abs(a - b), p);
+}
+
 // minkowski: (sum(|a-b|^p))^(1/p)
 template <typename T>
 struct DistOp<T, cuvs::distance::DistanceType::LpUnexpanded> {
   static constexpr int N_ACC = 1;
   inline __device__ static void init(T* acc) { acc[0] = T(0); }
-  inline __device__ static void accumulate(T* acc, T a, T b, T p) { acc[0] += pow(abs(a - b), p); }
+  inline __device__ static void accumulate(T* acc, T a, T b, T p)
+  {
+    acc[0] += kde_lp_term(a, b, p);
+  }
   inline __device__ static T finalize(T* acc, int, T p) { return pow(acc[0], T(1) / p); }
 };
 
@@ -169,20 +178,23 @@ struct DistOp<T, cuvs::distance::DistanceType::HellingerExpanded> {
   }
 };
 
+template <typename T>
+__device__ __noinline__ T kde_js_term(T a, T b)
+{
+  const T m     = T(0.5) * (a + b);
+  const bool mz = (m == T(0));
+  const T logM  = (!mz) * log(m + mz);
+  const bool xz = (a == T(0));
+  const bool yz = (b == T(0));
+  return (-a * (logM - log(a + xz))) + (-b * (logM - log(b + yz)));
+}
+
 // jensen-shannon
 template <typename T>
 struct DistOp<T, cuvs::distance::DistanceType::JensenShannon> {
   static constexpr int N_ACC = 1;
   inline __device__ static void init(T* acc) { acc[0] = T(0); }
-  inline __device__ static void accumulate(T* acc, T a, T b, T)
-  {
-    const T m     = T(0.5) * (a + b);
-    const bool mz = (m == T(0));
-    const T logM  = (!mz) * log(m + mz);
-    const bool xz = (a == T(0));
-    const bool yz = (b == T(0));
-    acc[0] += (-a * (logM - log(a + xz))) + (-b * (logM - log(b + yz)));
-  }
+  inline __device__ static void accumulate(T* acc, T a, T b, T) { acc[0] += kde_js_term(a, b); }
   inline __device__ static T finalize(T* acc, int, T) { return sqrt(T(0.5) * acc[0]); }
 };
 

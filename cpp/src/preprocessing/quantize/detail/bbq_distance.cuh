@@ -331,6 +331,43 @@ get_dequant_factors(const bbq_encoding_view_t& encoding, int64_t row)
 // is only read for CosineExpanded (skipped entirely otherwise).
 // DataT-independent overload so BBQ distance kernels that never touch centroid data do not
 // materialize duplicate instantiations per input DataT.
+template <typename Index_t, bool CanPostprocessDist>
+__device__ __noinline__ float bbq_calculate_metric_core(uint32_t raw,
+                                                        bbq_dequant_factors doc_factors,
+                                                        bbq_dequant_factors query_factors,
+                                                        const float* doc_row_norms,
+                                                        const float* query_row_norms,
+                                                        uint32_t quantizer_dim,
+                                                        const float* centroid_norm_sq,
+                                                        cuvs::distance::DistanceType metric,
+                                                        Index_t document_id,
+                                                        Index_t query_id)
+{
+  const float dim = static_cast<float>(quantizer_dim);
+
+  const float centered = dim * doc_factors.lower * query_factors.lower +
+                         query_factors.lower * doc_factors.sum_delta +
+                         doc_factors.lower * query_factors.sum_delta +
+                         doc_factors.delta * query_factors.delta * static_cast<float>(raw);
+  const float corrections = doc_factors.corrections + query_factors.corrections;
+  float d;
+  if (metric == cuvs::distance::DistanceType::L2Expanded ||
+      metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+    const float raw_distance = corrections - 2.0f * centered;
+    d                        = raw_distance < 0.0f ? 0.0f : raw_distance;
+    if (!CanPostprocessDist && metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      d = sqrtf(d);
+    }
+  } else if (metric == cuvs::distance::DistanceType::InnerProduct) {
+    d = -(centered + corrections - centroid_norm_sq[0]);
+  } else {  // CosineExpanded
+    const float norm_product = doc_row_norms[document_id] * query_row_norms[query_id];
+    const float dot          = centered + corrections - centroid_norm_sq[0];
+    d                        = norm_product > 0.0f ? 1.0f - dot / sqrtf(norm_product) : 0.0f;
+  }
+  return d;
+}
+
 template <typename Index_t, typename DistEpilogue_t>
 __device__ __forceinline__ float bbq_calculate_metric(
   uint32_t raw,
@@ -346,29 +383,17 @@ __device__ __forceinline__ float bbq_calculate_metric(
   Index_t query_id)
 {
   constexpr bool can_postprocess_dist = std::is_same_v<DistEpilogue_t, raft::identity_op>;
-  const float dim                     = static_cast<float>(quantizer_dim);
-
-  const float centered = dim * doc_factors.lower * query_factors.lower +
-                         query_factors.lower * doc_factors.sum_delta +
-                         doc_factors.lower * query_factors.sum_delta +
-                         doc_factors.delta * query_factors.delta * static_cast<float>(raw);
-  const float corrections = doc_factors.corrections + query_factors.corrections;
-  float d;
-  if (metric == cuvs::distance::DistanceType::L2Expanded ||
-      metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-    const float raw_distance = corrections - 2.0f * centered;
-    d                        = raw_distance < 0.0f ? 0.0f : raw_distance;
-    if (!can_postprocess_dist && metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-      d = sqrtf(d);
-    }
-  } else if (metric == cuvs::distance::DistanceType::InnerProduct) {
-    d = -(centered + corrections - centroid_norm_sq(0));
-  } else {  // CosineExpanded
-    const float norm_product =
-      encoding_document.row_norm(document_id) * encoding_query.row_norm(query_id);
-    const float dot = centered + corrections - centroid_norm_sq(0);
-    d               = norm_product > 0.0f ? 1.0f - dot / sqrtf(norm_product) : 0.0f;
-  }
+  float d                             = bbq_calculate_metric_core<Index_t, can_postprocess_dist>(
+    raw,
+    doc_factors,
+    query_factors,
+    encoding_document.row_norm.data_handle(),
+    encoding_query.row_norm.data_handle(),
+    quantizer_dim,
+    centroid_norm_sq.data_handle(),
+    metric,
+    document_id,
+    query_id);
   return dist_epilogue(d, document_id, query_id);
 }
 

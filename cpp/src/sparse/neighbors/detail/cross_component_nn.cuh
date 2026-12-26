@@ -54,15 +54,35 @@ namespace cuvs::sparse::neighbors::detail {
 template <typename value_idx, typename value_t>
 struct FixConnectivitiesRedOp {
   value_idx m;
+  value_t* core_dists;
 
   // default constructor for cutlass
-  DI FixConnectivitiesRedOp() : m(0) {}
+  DI FixConnectivitiesRedOp() : m(0), core_dists(nullptr) {}
 
-  FixConnectivitiesRedOp(value_idx m_) : m(m_) {};
+  FixConnectivitiesRedOp(value_idx m_, value_t* core_dists_ = nullptr)
+    : m(m_), core_dists(core_dists_) {};
 
   typedef typename raft::KeyValuePair<value_idx, value_t> KVP;
   DI void operator()(value_idx rit, KVP* out, const KVP& other) const
   {
+    if (core_dists != nullptr) {
+      if (rit < m && other.value < std::numeric_limits<value_t>::max()) {
+        value_t core_dist_rit   = core_dists[rit];
+        value_t core_dist_other = max(core_dist_rit, max(core_dists[other.key], other.value));
+
+        value_t core_dist_out;
+        if (out->key > -1) {
+          core_dist_out = max(core_dist_rit, max(core_dists[out->key], out->value));
+        } else {
+          core_dist_out = out->value;
+        }
+
+        bool smaller = core_dist_other < core_dist_out;
+        out->key     = smaller ? other.key : out->key;
+        out->value   = smaller ? core_dist_other : core_dist_out;
+      }
+      return;
+    }
     if (rit < m && other.value < out->value) {
       out->key   = other.key;
       out->value = other.value;
@@ -71,6 +91,22 @@ struct FixConnectivitiesRedOp {
 
   DI KVP operator()(value_idx rit, const KVP& a, const KVP& b) const
   {
+    if (core_dists != nullptr) {
+      if (rit < m && a.key > -1) {
+        value_t core_dist_rit = core_dists[rit];
+        value_t core_dist_a   = max(core_dist_rit, max(core_dists[a.key], a.value));
+
+        value_t core_dist_b;
+        if (b.key > -1) {
+          core_dist_b = max(core_dist_rit, max(core_dists[b.key], b.value));
+        } else {
+          core_dist_b = b.value;
+        }
+
+        return core_dist_a < core_dist_b ? KVP(a.key, core_dist_a) : KVP(b.key, core_dist_b);
+      }
+      return b;
+    }
     if (rit < m && a.value < b.value) {
       return a;
     } else
@@ -355,13 +391,26 @@ void perform_1nn(raft::resources const& handle,
       x_norm.view());
   }
 
-  auto adj     = raft::make_device_matrix<bool, value_idx>(handle, row_batch_size, n_components);
-  using OutT   = raft::KeyValuePair<value_idx, value_t>;
-  using ParamT = cuvs::distance::masked_l2_nn_params<red_op, red_op>;
+  auto adj   = raft::make_device_matrix<bool, value_idx>(handle, row_batch_size, n_components);
+  using OutT = raft::KeyValuePair<value_idx, value_t>;
+  using MaskedRedOp = std::conditional_t<
+    std::is_same_v<red_op, MutualReachabilityFixConnectivitiesRedOp<value_idx, value_t>>,
+    FixConnectivitiesRedOp<value_idx, value_t>,
+    red_op>;
+  using ParamT = cuvs::distance::masked_l2_nn_params<MaskedRedOp, MaskedRedOp>;
+
+  MaskedRedOp masked_op = [&]() {
+    if constexpr (std::is_same_v<red_op,
+                                 MutualReachabilityFixConnectivitiesRedOp<value_idx, value_t>>) {
+      return FixConnectivitiesRedOp<value_idx, value_t>(reduction_op.m, reduction_op.core_dists);
+    } else {
+      return reduction_op;
+    }
+  }();
 
   bool apply_sqrt      = true;
   bool init_out_buffer = true;
-  ParamT params{reduction_op, reduction_op, apply_sqrt, init_out_buffer};
+  ParamT params{masked_op, masked_op, apply_sqrt, init_out_buffer};
 
   auto X_full_view = raft::make_device_matrix_view<const value_t, value_idx>(X, n_rows, n_cols);
 
@@ -397,15 +446,16 @@ void perform_1nn(raft::resources const& handle,
       raft::make_device_vector_view<raft::KeyValuePair<value_idx, value_t>, value_idx>(
         kvp + batch_offset, rows_per_batch);
 
-    cuvs::distance::masked_l2_nn<value_t, OutT, value_idx, red_op, red_op>(handle,
-                                                                           params,
-                                                                           X_batch_view,
-                                                                           X_full_view,
-                                                                           x_norm_batch_view,
-                                                                           x_norm.view(),
-                                                                           adj_view,
-                                                                           group_idxs_view,
-                                                                           kvp_view);
+    cuvs::distance::masked_l2_nn<value_t, OutT, value_idx, MaskedRedOp, MaskedRedOp>(
+      handle,
+      params,
+      X_batch_view,
+      X_full_view,
+      x_norm_batch_view,
+      x_norm.view(),
+      adj_view,
+      group_idxs_view,
+      kvp_view);
   }
 
   // Transform the keys so that they correctly point to the unpermuted indices.

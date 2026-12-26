@@ -439,8 +439,7 @@ inline void assign_then_sort_round(
                         vals.data());
   }
 
-  const int64_t n_invalid = thrust::count(
-    raft::resource::get_thrust_policy(res), keys.data(), keys.data() + n_total, kInvalidId);
+  const int64_t n_invalid = count_equal(res, keys.data(), n_total, kInvalidId);
   group_pairs_into_runs(res, keys, vals, n_total, n_total - n_invalid, slot_bucket, out);
 }
 

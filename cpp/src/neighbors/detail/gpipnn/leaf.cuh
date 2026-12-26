@@ -165,10 +165,7 @@ inline auto leaf_pick_range(raft::resources const& res,
                       out.keys.data(),
                       out.targets.data());
 
-  const int64_t n_invalid = thrust::count(raft::resource::get_thrust_policy(res),
-                                          out.keys.data(),
-                                          out.keys.data() + n_slots,
-                                          kInvalidKey);
+  const int64_t n_invalid = count_equal(res, out.keys.data(), n_slots, kInvalidKey);
   out.n_valid             = n_slots - n_invalid;
   return out;
 }

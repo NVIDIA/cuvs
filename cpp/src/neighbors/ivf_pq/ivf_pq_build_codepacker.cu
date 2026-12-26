@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define CUVS_IVF_PQ_TRANSFORM_CODES_INST
 #include "ivf_pq_build.cuh"
+#include "ivf_pq_transform.cuh"
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <raft/core/mdspan_types.hpp>
 
@@ -209,3 +211,17 @@ void extend_list(raft::resources const& res,
 };  // namespace codepacker
 
 }  // namespace cuvs::neighbors::ivf_pq::helpers
+
+namespace cuvs::neighbors::ivf_pq::detail {
+
+template CUVS_EXPORT void launch_transform_codes_kernel<int64_t>(
+  raft::resources const&,
+  uint32_t,
+  uint32_t,
+  raft::device_matrix_view<float, int64_t>,
+  raft::device_vector_view<uint32_t, int64_t>,
+  raft::device_matrix_view<uint8_t, int64_t, raft::row_major>,
+  raft::device_mdspan<const float, raft::extent_3d<uint32_t>, raft::row_major>,
+  codebook_gen);
+
+}  // namespace cuvs::neighbors::ivf_pq::detail

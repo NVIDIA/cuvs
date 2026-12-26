@@ -22,6 +22,7 @@
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/exec_policy.hpp>
 
 #include <cuda/std/tuple>
 #include <thrust/device_ptr.h>
@@ -303,12 +304,10 @@ void connect_knn_graph(
   raft::copy_async(sym_vals.data() + new_nnz, pairwise_dist_vec.data_handle(), new_nnz, stream);
 
   // sort in order of rows to run sorted_coo_to_csr
-  auto rows_begin = thrust::device_pointer_cast(sym_rows.data());
-  auto cols_begin = thrust::device_pointer_cast(sym_cols.data());
-  auto dist_begin = thrust::device_pointer_cast(sym_vals.data());
-
-  auto zipped_begin = thrust::make_zip_iterator(cuda::std::make_tuple(cols_begin, dist_begin));
-  thrust::sort_by_key(rows_begin, rows_begin + sym_nnz, zipped_begin);
+  auto zipped_begin =
+    thrust::make_zip_iterator(cuda::std::make_tuple(sym_cols.data(), sym_vals.data()));
+  thrust::sort_by_key(
+    rmm::exec_policy_nosync(stream), sym_rows.data(), sym_rows.data() + sym_nnz, zipped_begin);
 
   rmm::device_uvector<value_idx> indptr2(m + 1, stream);
   raft::sparse::convert::sorted_coo_to_csr(
