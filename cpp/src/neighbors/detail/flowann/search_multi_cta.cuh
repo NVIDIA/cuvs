@@ -384,7 +384,7 @@ void search_dispatch(raft::resources const& res,
   RAFT_EXPECTS(current_device == search_context_access::device_id(context),
                "FlowANN search context must be used on the CUDA device where it was created");
   RAFT_EXPECTS(!params.persistent,
-               "FlowANN persistent search is not available for the host-serviced graph provider");
+               "FlowANN persistent search is not available for host-serviced graphs");
   auto algo = params.algo;
   if (algo == cuvs::neighbors::cagra::search_algo::AUTO) {
     auto const properties = raft::resource::get_device_properties(res);
