@@ -335,7 +335,7 @@ TEST(FlowannSearch, RejectsContextFromDifferentCudaDevice)
   }
 }
 
-TEST_P(FlowannSearchModesTest, UniversalProviderPreservesSharedQueueBatchesAndWidths)
+TEST_P(FlowannSearchModesTest, PreservesSharedQueueBatchesAndWidths)
 {
   std::vector<float> const all_queries = {0.1f, 12.2f, 1.1f, 11.2f, 2.1f, 10.2f, 3.1f, 13.2f};
   std::vector<std::uint32_t> const expected_sources = {7, 1, 6, 2, 5, 3, 4, 0};
@@ -814,7 +814,7 @@ TEST(FlowannSearch, FilteredFallbackDeduplicatesAlignedCandidateTail)
 
 TEST(FlowannSearch, FilteredFallbackDeduplicatesPartialCandidateTails)
 {
-  // The provider reserves (search_width + 2) * cross_degree candidates. These
+  // Tiered expansion reserves (search_width + 2) * graph_degree candidates. These
   // cases exercise tails of 33, 51 and 90 without rounding their logical count.
   for (std::uint32_t degree : {11u, 17u, 30u}) {
     check_filtered_search(64 + 3 * degree, 64, 64, 1, degree, true);
