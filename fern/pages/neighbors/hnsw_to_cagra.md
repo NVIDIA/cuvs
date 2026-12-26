@@ -220,8 +220,10 @@ python -m cuvs_bench.get_dataset --dataset sift-128-euclidean --dataset-path "$D
 python -m cuvs_bench.run --dataset sift-128-euclidean --dataset-path "$DATASET_PATH" \
   --configuration migration --groups migration \
   --algorithms faiss_gpu_cagra,faiss_gpu_cagra_hnsw \
-  --build --search --search-mode throughput -k 10 --batch-size 100
+  --build --search --search-mode throughput --search-threads 1 -k 10 --batch-size 100
 ```
+
+Use one search thread for the combined run. The Faiss GPU wrapper rejects multiple benchmark threads because they would share the same GPU resources. To sweep thread counts for the converted CPU index, run `faiss_gpu_cagra_hnsw` separately.
 
 To search the converted indexes on another host, follow the [CPU-only search workflow](/user-guide/benchmarking-guide/cu-vs-bench-tool/usage#building-on-a-gpu-host-and-searching-on-a-cpu-only-host). Keep the build parameters and group name unchanged so Bench can find the saved indexes.
 
