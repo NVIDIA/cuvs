@@ -11,7 +11,11 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <curand_philox4x32_x.h>
+
 #include <math_constants.h>
+
+#include <cstdint>
 
 namespace cuvs::cluster::gmm::detail {
 
@@ -893,6 +897,39 @@ __global__ void estep_tiled_kernel(const T* __restrict__ X,
   if (valid && !WRITE_FULL) {
     log_prob_norm[i] = rmax + log(rsum);
     if (labels) labels[i] = best;
+  }
+}
+
+template <typename T>
+__global__ void fill_scalar_kernel(T* __restrict__ out, size_t n, T val)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) out[idx] = val;
+}
+
+template <typename T>
+__global__ void check_positive_kernel(const T* __restrict__ var,
+                                      size_t total,
+                                      int* __restrict__ has_nonpos)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < total && var[idx] <= T(0)) *has_nonpos = 1;
+}
+
+template <typename T>
+__global__ void fill_uniform_philox_kernel(T* __restrict__ out, size_t n, uint64_t seed)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  uint4 ctr =
+    make_uint4(0u, 0u, static_cast<unsigned int>(idx), static_cast<unsigned int>(idx >> 32));
+  uint2 key = make_uint2(static_cast<unsigned int>(seed), static_cast<unsigned int>(seed >> 32));
+  uint4 r   = curand_Philox4x32_10(ctr, key);
+  if constexpr (sizeof(T) == 4) {
+    out[idx] = static_cast<T>(r.x >> 8) * (T(1) / T(1u << 24));
+  } else {
+    uint64_t u = (static_cast<uint64_t>(r.x) | (static_cast<uint64_t>(r.y) << 32)) >> 11;
+    out[idx]   = static_cast<T>(u) * (T(1) / T(uint64_t(1) << 53));
   }
 }
 

@@ -21,15 +21,11 @@
 #include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/map_then_reduce.cuh>
-#include <raft/linalg/matrix_vector_op.cuh>
 #include <raft/linalg/reduce_cols_by_key.cuh>
 #include <raft/linalg/reduce_rows_by_key.cuh>
-#include <raft/matrix/gather.cuh>
-#include <raft/random/permute.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
@@ -42,15 +38,15 @@
 #include <cub/iterator/arg_index_input_iterator.cuh>
 #include <cuda.h>
 #include <cuda/iterator>
-#include <thrust/for_each.h>
-#include <thrust/iterator/transform_iterator.h>
 
 #include <raft/linalg/add.cuh>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <type_traits>
@@ -192,8 +188,8 @@ void weightSum(
     DataT wt_sum_h = DataT{0};
 
     if constexpr (raft::is_device_mdspan_v<decltype(weight)>) {
-      raft::linalg::mapThenSumReduce(
-        d_wt_sum.data_handle(), n_samples, raft::identity_op{}, stream.get(), weight.data_handle());
+      cuvs::core::detail::row_sum(
+        handle, weight.data_handle(), d_wt_sum.data_handle(), 1, static_cast<int64_t>(n_samples));
       if (check_positive) {
         raft::copy(&wt_sum_h, d_wt_sum.data_handle(), 1, stream);
         raft::resource::sync_stream(handle);
@@ -257,6 +253,72 @@ cuvs::distance::detail::Top1nnPlan<IndexT> probe_kmeans_top_1_nn(
                                         store_indices);
 }
 
+template <typename DataT>
+__device__ const DataT kUnitWeight = DataT{1};
+
+template <typename DataT>
+struct StridedWeightedDistanceOp {
+  const char* dist_base;
+  std::ptrdiff_t dist_stride_bytes;
+  const char* weight_base;
+  std::ptrdiff_t weight_stride_bytes;
+  bool square_distance;
+
+  __device__ __forceinline__ DataT operator()(int64_t offset) const
+  {
+    DataT d = *reinterpret_cast<const DataT*>(dist_base + offset * dist_stride_bytes);
+    d       = square_distance ? (d * d) : d;
+    DataT w = *reinterpret_cast<const DataT*>(weight_base + offset * weight_stride_bytes);
+    return d * w;
+  }
+};
+
+template <typename DataT>
+void reduce_strided_weighted_distances(raft::resources const& handle,
+                                       const char* dist_base,
+                                       std::ptrdiff_t dist_stride_bytes,
+                                       const DataT* weights,
+                                       bool square_distance,
+                                       int64_t size,
+                                       rmm::device_uvector<char>& workspace,
+                                       raft::device_scalar_view<DataT> cluster_cost)
+{
+  cudaStream_t stream     = raft::resource::get_cuda_stream(handle).get();
+  const char* w_base      = reinterpret_cast<const char*>(weights);
+  std::ptrdiff_t w_stride = static_cast<std::ptrdiff_t>(sizeof(DataT));
+  if (weights == nullptr) {
+    void* unit_ptr = nullptr;
+    RAFT_CUDA_TRY(cudaGetSymbolAddress(&unit_ptr, kUnitWeight<DataT>));
+    w_base   = static_cast<const char*>(unit_ptr);
+    w_stride = 0;
+  }
+  auto itr =
+    cuda::transform_iterator(cuda::counting_iterator<int64_t>(0),
+                             StridedWeightedDistanceOp<DataT>{
+                               dist_base, dist_stride_bytes, w_base, w_stride, square_distance});
+
+  size_t temp_storage_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(nullptr,
+                                          temp_storage_bytes,
+                                          itr,
+                                          cluster_cost.data_handle(),
+                                          size,
+                                          raft::add_op{},
+                                          DataT{},
+                                          stream));
+
+  workspace.resize(temp_storage_bytes, stream);
+
+  RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(workspace.data(),
+                                          temp_storage_bytes,
+                                          itr,
+                                          cluster_cost.data_handle(),
+                                          size,
+                                          raft::add_op{},
+                                          DataT{},
+                                          stream));
+}
+
 template <typename InputIterator,
           typename OutputT,
           typename MainOpT,
@@ -273,6 +335,18 @@ void computeClusterCost(raft::resources const& handle,
   if constexpr (std::is_same_v<IndexT, int>) {
     computeClusterCost<InputIterator, OutputT, MainOpT, ReductionOpT, int64_t>(
       handle, input, static_cast<int64_t>(size), workspace, clusterCost, main_op, reduction_op);
+  } else if constexpr ((std::is_same_v<InputIterator, OutputT*> ||
+                        std::is_same_v<InputIterator, const OutputT*>) &&
+                       std::is_same_v<MainOpT, raft::identity_op> &&
+                       std::is_same_v<ReductionOpT, raft::add_op>) {
+    reduce_strided_weighted_distances<OutputT>(handle,
+                                               reinterpret_cast<const char*>(input),
+                                               static_cast<std::ptrdiff_t>(sizeof(OutputT)),
+                                               nullptr,
+                                               false,
+                                               static_cast<int64_t>(size),
+                                               workspace,
+                                               clusterCost);
   } else {
     cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
     cuda::transform_iterator itr(input, main_op);
@@ -329,30 +403,90 @@ void weightAndComputeClusterCost(raft::resources const& handle,
                                  rmm::device_uvector<char>& workspace,
                                  raft::device_scalar_view<DataT> cluster_cost)
 {
-  result.visit_distances([&](auto distances) {
-    auto compute_weighted_cost = [&](auto square_distance) {
-      constexpr bool kSquareDistance = decltype(square_distance)::value;
-      using DistanceIterator         = decltype(distances);
-      auto weighted_distances        = cuda::transform_iterator(
-        cuda::counting_iterator<int64_t>(0),
-        WeightedDistanceOp<kSquareDistance, DataT, int64_t, DistanceIterator>{
-          distances, weights.data_handle()});
-      computeClusterCost(handle,
-                         weighted_distances,
-                         static_cast<int64_t>(result.size()),
-                         workspace,
-                         cluster_cost,
-                         raft::identity_op{},
-                         raft::add_op{});
-    };
-
-    if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-      compute_weighted_cost(std::true_type{});
-    } else {
-      compute_weighted_cost(std::false_type{});
-    }
-  });
+  const bool square_distance = (metric == cuvs::distance::DistanceType::L2SqrtExpanded);
+  result.visit_native(
+    [&](const IndexT*, const auto* distances) {
+      using DistT = std::remove_cv_t<std::remove_pointer_t<decltype(distances)>>;
+      static_assert(std::is_same_v<DistT, DataT>,
+                    "kmeans weightAndComputeClusterCost expects native DataT distances");
+      reduce_strided_weighted_distances<DataT>(handle,
+                                               reinterpret_cast<const char*>(distances),
+                                               static_cast<std::ptrdiff_t>(sizeof(DataT)),
+                                               weights.data_handle(),
+                                               square_distance,
+                                               static_cast<int64_t>(result.size()),
+                                               workspace,
+                                               cluster_cost);
+    },
+    [&](const raft::KeyValuePair<IndexT, DataT>* kvp) {
+      using KvpT = raft::KeyValuePair<IndexT, DataT>;
+      reduce_strided_weighted_distances<DataT>(
+        handle,
+        reinterpret_cast<const char*>(kvp) + offsetof(KvpT, value),
+        static_cast<std::ptrdiff_t>(sizeof(KvpT)),
+        weights.data_handle(),
+        square_distance,
+        static_cast<int64_t>(result.size()),
+        workspace,
+        cluster_cost);
+    });
 }
+
+template <typename DataT>
+__global__ void extract_sampled_keys_and_flag_kernel(
+  const raft::KeyValuePair<ptrdiff_t, DataT>* __restrict__ sampled,
+  uint8_t* __restrict__ is_sample_centroid,
+  int64_t* __restrict__ keys_out,
+  int64_t n)
+{
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    int64_t key             = static_cast<int64_t>(sampled[idx].key);
+    is_sample_centroid[key] = 1;
+    keys_out[idx]           = key;
+  }
+}
+
+template <typename DataT>
+__global__ void finalize_centroids_kernel(const DataT* __restrict__ centroid_sums,
+                                          const DataT* __restrict__ weight_per_cluster,
+                                          const DataT* __restrict__ old_centroids,
+                                          DataT* __restrict__ new_centroids,
+                                          int64_t n_clusters,
+                                          int64_t n_features)
+{
+  int64_t total = n_clusters * n_features;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    int64_t k          = idx / n_features;
+    DataT w            = weight_per_cluster[k];
+    new_centroids[idx] = (w == DataT{0}) ? old_centroids[idx] : (centroid_sums[idx] / w);
+  }
+}
+
+struct StridedKeyIterator {
+  using iterator_category = std::random_access_iterator_tag;
+  using value_type        = int64_t;
+  using difference_type   = std::ptrdiff_t;
+  using pointer           = void;
+  using reference         = int64_t;
+
+  const char* base;
+  std::ptrdiff_t stride_bytes;
+  bool is_64bit;
+
+  __host__ __device__ __forceinline__ int64_t operator[](int64_t idx) const
+  {
+    const char* p = base + idx * stride_bytes;
+    return is_64bit ? *reinterpret_cast<const int64_t*>(p)
+                    : static_cast<int64_t>(*reinterpret_cast<const int*>(p));
+  }
+
+  __host__ __device__ __forceinline__ StridedKeyIterator operator+(std::ptrdiff_t n) const
+  {
+    return StridedKeyIterator{base + n * stride_bytes, stride_bytes, is_64bit};
+  }
+};
 
 template <typename DataT, typename IndexT>
 void sampleCentroids(raft::resources const& handle,
@@ -417,24 +551,27 @@ void sampleCentroids(raft::resources const& handle,
                raft::make_device_scalar_view(nSelected.data_handle()));
     raft::resource::sync_stream(handle);
 
-    uint8_t* rawPtr_isSampleCentroid = isSampleCentroid.data_handle();
-    thrust::for_each_n(raft::resource::get_thrust_policy(handle),
-                       sampledMinClusterDistance.data_handle(),
-                       nPtsSampledInRank,
-                       [=] __device__(raft::KeyValuePair<ptrdiff_t, DataT> val) {
-                         rawPtr_isSampleCentroid[val.key] = 1;
-                       });
-
     inRankCp.resize(nPtsSampledInRank * n_features, stream);
+    if (nPtsSampledInRank > 0) {
+      rmm::device_uvector<int64_t> sampled_keys(nPtsSampledInRank, stream);
+      constexpr int tpb = 256;
+      auto blocks       = static_cast<unsigned int>((nPtsSampledInRank + tpb - 1) / tpb);
+      extract_sampled_keys_and_flag_kernel<DataT>
+        <<<blocks, tpb, 0, stream>>>(sampledMinClusterDistance.data_handle(),
+                                     isSampleCentroid.data_handle(),
+                                     sampled_keys.data(),
+                                     static_cast<int64_t>(nPtsSampledInRank));
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-    raft::matrix::gather((DataT*)X.data_handle(),
-                         X.extent(1),
-                         X.extent(0),
-                         sampledMinClusterDistance.data_handle(),
-                         nPtsSampledInRank,
-                         inRankCp.data(),
-                         raft::key_op{},
-                         stream);
+      cuvs::core::detail::gather_rows_device(
+        handle,
+        X,
+        raft::make_device_vector_view<const int64_t, int64_t>(
+          sampled_keys.data(), static_cast<int64_t>(nPtsSampledInRank)),
+        raft::make_device_matrix_view<DataT, int64_t>(inRankCp.data(),
+                                                      static_cast<int64_t>(nPtsSampledInRank),
+                                                      static_cast<int64_t>(n_features)));
+    }
   }
 }
 
@@ -494,28 +631,13 @@ void shuffleAndGather(raft::resources const& handle,
       n_samples_to_gather,
       seed);
   } else {
-    cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-    auto n_samples      = in.extent(0);
-    auto n_features     = in.extent(1);
-
-    auto indices = raft::make_device_vector<IndexT, IndexT>(handle, n_samples);
-
-    // shuffle indices on device
-    raft::random::permute<DataT, IndexT, IndexT>(indices.data_handle(),
-                                                 nullptr,
-                                                 nullptr,
-                                                 (IndexT)in.extent(1),
-                                                 (IndexT)in.extent(0),
-                                                 true,
-                                                 stream);
-
-    raft::matrix::gather((DataT*)in.data_handle(),
-                         in.extent(1),
-                         in.extent(0),
-                         indices.data_handle(),
-                         static_cast<IndexT>(n_samples_to_gather),
-                         out.data_handle(),
-                         stream);
+    if (n_samples_to_gather == 0) { return; }
+    raft::random::RngState rng_state(seed);
+    auto out_slice =
+      raft::make_device_matrix_view<DataT, int64_t>(out.data_handle(),
+                                                    static_cast<int64_t>(n_samples_to_gather),
+                                                    static_cast<int64_t>(out.extent(1)));
+    cuvs::core::detail::sample_rows(handle, rng_state, in, out_slice);
   }
 }
 
@@ -776,27 +898,21 @@ void finalize_centroids(raft::resources const& handle,
                                                     static_cast<int64_t>(new_centroids.extent(1))));
   } else {
     cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-
-    raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
-      handle,
-      raft::make_const_mdspan(centroid_sums),
-      weight_per_cluster,
-      new_centroids,
-      raft::div_checkzero_op{});
-
-    // For empty clusters (count == 0), copy old centroid back
-    cub::ArgIndexInputIterator<const DataT*> itr_wt(weight_per_cluster.data_handle());
-    raft::matrix::gather_if(
-      old_centroids.data_handle(),
-      static_cast<int>(old_centroids.extent(1)),
-      static_cast<int>(old_centroids.extent(0)),
-      itr_wt,
-      itr_wt,
-      static_cast<int>(weight_per_cluster.size()),
-      new_centroids.data_handle(),
-      [=] __device__(raft::KeyValuePair<ptrdiff_t, DataT> map) { return map.value == DataT{0}; },
-      raft::key_op{},
-      stream);
+    int64_t n_clusters  = static_cast<int64_t>(centroid_sums.extent(0));
+    int64_t n_features  = static_cast<int64_t>(centroid_sums.extent(1));
+    int64_t total       = n_clusters * n_features;
+    if (total > 0) {
+      constexpr int tpb = 256;
+      unsigned int blocks =
+        static_cast<unsigned int>(std::min<int64_t>((total + tpb - 1) / tpb, 65535));
+      finalize_centroids_kernel<DataT><<<blocks, tpb, 0, stream>>>(centroid_sums.data_handle(),
+                                                                   weight_per_cluster.data_handle(),
+                                                                   old_centroids.data_handle(),
+                                                                   new_centroids.data_handle(),
+                                                                   n_clusters,
+                                                                   n_features);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
   }
 }
 
@@ -931,18 +1047,38 @@ void process_batch(
                                                                   backend,
                                                                   ann_index);
 
-  auto update_centroids = [&](auto labels) {
-    compute_centroid_adjustments(handle,
-                                 batch_data,
-                                 batch_weights,
-                                 labels,
-                                 static_cast<IndexT>(centroid_sums.extent(0)),
-                                 centroid_sums,
-                                 weight_per_cluster,
-                                 batch_workspace,
-                                 /*reset_sums=*/false);
+  auto run_adjustments = [&](StridedKeyIterator labels) {
+    compute_centroid_adjustments<DataT, int64_t, StridedKeyIterator>(
+      handle,
+      raft::make_device_matrix_view<const DataT, int64_t>(
+        batch_data.data_handle(),
+        static_cast<int64_t>(batch_data.extent(0)),
+        static_cast<int64_t>(batch_data.extent(1))),
+      raft::make_device_vector_view<const DataT, int64_t>(
+        batch_weights.data_handle(), static_cast<int64_t>(batch_weights.extent(0))),
+      labels,
+      static_cast<int64_t>(centroid_sums.extent(0)),
+      raft::make_device_matrix_view<DataT, int64_t>(centroid_sums.data_handle(),
+                                                    static_cast<int64_t>(centroid_sums.extent(0)),
+                                                    static_cast<int64_t>(centroid_sums.extent(1))),
+      raft::make_device_vector_view<DataT, int64_t>(
+        weight_per_cluster.data_handle(), static_cast<int64_t>(weight_per_cluster.extent(0))),
+      batch_workspace,
+      /*reset_sums=*/false);
   };
-  result.visit_indices(update_centroids);
+  result.visit_native(
+    [&](const IndexT* labels, const auto*) {
+      run_adjustments(StridedKeyIterator{reinterpret_cast<const char*>(labels),
+                                         static_cast<std::ptrdiff_t>(sizeof(IndexT)),
+                                         sizeof(IndexT) == 8});
+    },
+    [&](const raft::KeyValuePair<IndexT, DataT>* kvp) {
+      using KvpT = raft::KeyValuePair<IndexT, DataT>;
+      static_assert(offsetof(KvpT, key) == 0);
+      run_adjustments(StridedKeyIterator{reinterpret_cast<const char*>(kvp),
+                                         static_cast<std::ptrdiff_t>(sizeof(KvpT)),
+                                         sizeof(IndexT) == 8});
+    });
   weightAndComputeClusterCost(handle, result, batch_weights, metric, workspace, batch_cost);
   raft::linalg::add(clustering_cost.data_handle(),
                     clustering_cost.data_handle(),

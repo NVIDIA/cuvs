@@ -5,36 +5,32 @@
 
 #include "shared_primitives.hpp"
 
+#ifndef __CUDA_ARCH__
+#include <raft/core/copy.cuh>
+#include <raft/core/host_mdarray.hpp>
+#include <raft/core/pinned_mdarray.hpp>
+#endif
 #include <raft/core/error.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/linalg/norm.cuh>
 #include <raft/linalg/reduce.cuh>
-#include <raft/matrix/detail/sample_rows.cuh>
 #include <raft/matrix/gather.cuh>
-#include <raft/random/sample_without_replacement.cuh>
+#include <raft/random/rng.cuh>
 #include <raft/stats/histogram.cuh>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
+
+#include <omp.h>
+#include <raft/util/integer_utils.hpp>
+
+#include <omp.h>
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
 
 namespace cuvs::core::detail {
 namespace {
-
-template <typename InT, typename OutT>
-void row_l2_norm_impl(cudaStream_t stream,
-                      const InT* input,
-                      OutT* out,
-                      int64_t n_rows,
-                      int64_t n_cols,
-                      bool take_sqrt,
-                      bool dry_run)
-{
-  if (dry_run) { return; }
-  if (take_sqrt) {
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-      out, input, n_cols, n_rows, stream, raft::sqrt_op{});
-  } else {
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-      out, input, n_cols, n_rows, stream, raft::identity_op{});
-  }
-}
 
 struct optional_sqrt_op {
   bool take_sqrt;
@@ -68,6 +64,14 @@ void row_sum_impl(
     out, input, n_cols, n_rows, T{0}, stream, false, raft::identity_op{}, raft::add_op{});
 }
 
+__global__ void cast_i64_to_i32_kernel(const int64_t* __restrict__ in,
+                                       int* __restrict__ out,
+                                       int64_t n)
+{
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) { out[idx] = static_cast<int>(in[idx]); }
+}
+
 template <typename ElemT>
 void gather_rows_device_typed(raft::resources const& handle,
                               const void* input,
@@ -86,20 +90,87 @@ void gather_rows_device_typed(raft::resources const& handle,
   raft::matrix::gather(handle, dataset, idx_view, out_view);
 }
 
-template <typename ElemT, typename IdxT>
-void sample_rows_typed(raft::resources const& handle,
-                       raft::random::RngState random_state,
-                       const void* input,
-                       IdxT ld,
-                       IdxT n_rows_input,
-                       IdxT n_cols,
-                       IdxT n_samples,
-                       void* output)
+void gather_rows_host_bytes(raft::resources const& handle,
+                            const void* input,
+                            int64_t ld,
+                            int64_t n_cols,
+                            int elem_bytes,
+                            const int64_t* indices,
+                            int64_t n_samples,
+                            void* output)
 {
-  auto out_view =
-    raft::make_device_matrix_view<ElemT, IdxT>(static_cast<ElemT*>(output), n_samples, n_cols);
-  raft::matrix::detail::sample_rows<ElemT, IdxT>(
-    handle, random_state, static_cast<const ElemT*>(input), ld, n_rows_input, out_view);
+  if (n_samples == 0 || n_cols == 0) { return; }
+
+  const bool dry_run        = raft::resource::get_dry_run_flag(handle);
+  const size_t row_bytes    = static_cast<size_t>(n_cols) * static_cast<size_t>(elem_bytes);
+  const size_t stride_bytes = static_cast<size_t>(ld) * static_cast<size_t>(elem_bytes);
+  auto stream               = raft::resource::get_cuda_stream(handle);
+
+  auto indices_host = raft::make_host_vector<int64_t, int64_t>(n_samples);
+  if (!dry_run) { raft::copy(indices_host.data_handle(), indices, n_samples, stream); }
+
+  constexpr size_t kBufferBytes = 32768 * 1024;
+  const size_t max_batch_rows =
+    std::min<size_t>(raft::round_up_safe<size_t>(std::max<size_t>(1, kBufferBytes / row_bytes), 32),
+                     static_cast<size_t>(n_samples));
+  const bool need_double_buf = max_batch_rows < static_cast<size_t>(n_samples);
+
+  auto out_tmp1 = raft::make_pinned_vector<std::byte, int64_t>(handle, max_batch_rows * row_bytes);
+  auto out_tmp2 = raft::make_pinned_vector<std::byte, int64_t>(
+    handle, need_double_buf ? max_batch_rows * row_bytes : size_t{0});
+
+  if (dry_run) { return; }
+
+  raft::resource::sync_stream(handle);
+
+  const auto* src_bytes = static_cast<const std::byte*>(input);
+  auto* dst_bytes       = static_cast<std::byte*>(output);
+  const int64_t* h_idx  = indices_host.data_handle();
+
+  auto gather_chunk = [&](int64_t offset, int64_t batch_rows, std::byte* dst_buf) {
+#pragma omp for
+    for (int64_t i = 0; i < batch_rows; ++i) {
+      std::memcpy(dst_buf + static_cast<size_t>(i) * row_bytes,
+                  src_bytes + static_cast<size_t>(h_idx[offset + i]) * stride_bytes,
+                  row_bytes);
+    }
+  };
+
+#if defined(_OPENMP)
+  int n_threads = std::min(omp_get_max_threads(), 32);
+#else
+  int n_threads = 1;
+#endif
+
+#pragma omp parallel if (n_threads > 1) num_threads(n_threads)
+  {
+    std::byte* cur_buf  = out_tmp1.data_handle();
+    std::byte* next_buf = need_double_buf ? out_tmp2.data_handle() : out_tmp1.data_handle();
+    int64_t first_rows  = std::min<int64_t>(static_cast<int64_t>(max_batch_rows), n_samples);
+    gather_chunk(0, first_rows, cur_buf);
+
+    for (int64_t device_offset = 0; device_offset < n_samples;
+         device_offset += static_cast<int64_t>(max_batch_rows)) {
+      int64_t batch_rows =
+        std::min<int64_t>(static_cast<int64_t>(max_batch_rows), n_samples - device_offset);
+
+#pragma omp master
+      raft::copy(dst_bytes + static_cast<size_t>(device_offset) * row_bytes,
+                 cur_buf,
+                 static_cast<size_t>(batch_rows) * row_bytes,
+                 stream);
+
+      int64_t host_offset = device_offset + batch_rows;
+      int64_t next_rows =
+        std::min<int64_t>(static_cast<int64_t>(max_batch_rows), n_samples - host_offset);
+      if (next_rows > 0) { gather_chunk(host_offset, next_rows, next_buf); }
+
+#pragma omp master
+      raft::resource::sync_stream(handle);
+#pragma omp barrier
+      std::swap(cur_buf, next_buf);
+    }
+  }
 }
 
 }  // namespace
@@ -112,7 +183,7 @@ void row_l2_norm(cudaStream_t stream,
                  bool take_sqrt,
                  bool dry_run)
 {
-  row_l2_norm_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
+  row_l2_norm_single_op_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
 }
 
 void row_l2_norm(cudaStream_t stream,
@@ -123,7 +194,7 @@ void row_l2_norm(cudaStream_t stream,
                  bool take_sqrt,
                  bool dry_run)
 {
-  row_l2_norm_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
+  row_l2_norm_single_op_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
 }
 
 void row_l2_norm(cudaStream_t stream,
@@ -134,7 +205,7 @@ void row_l2_norm(cudaStream_t stream,
                  bool take_sqrt,
                  bool dry_run)
 {
-  row_l2_norm_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
+  row_l2_norm_single_op_impl(stream, input, out, n_rows, n_cols, take_sqrt, dry_run);
 }
 
 void row_l2_norm(cudaStream_t stream,
@@ -200,7 +271,17 @@ raft::device_vector<int, int> excess_subsample_i32(raft::resources const& handle
                                                    int n_rows_input,
                                                    int n_samples)
 {
-  return raft::random::excess_subsample<int, int>(handle, random_state, n_rows_input, n_samples);
+  auto idx_i64 = excess_subsample_i64(
+    handle, random_state, static_cast<int64_t>(n_rows_input), static_cast<int64_t>(n_samples));
+  auto out = raft::make_device_vector<int, int>(handle, n_samples);
+  if (!raft::resource::get_dry_run_flag(handle) && n_samples > 0) {
+    constexpr int tpb = 256;
+    int blocks        = (n_samples + tpb - 1) / tpb;
+    cast_i64_to_i32_kernel<<<blocks, tpb, 0, raft::resource::get_cuda_stream(handle).get()>>>(
+      idx_i64.data_handle(), out.data_handle(), static_cast<int64_t>(n_samples));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  }
+  return out;
 }
 
 void gather_rows_device_bytes(raft::resources const& handle,
@@ -244,24 +325,35 @@ void sample_rows_bytes_i64(raft::resources const& handle,
                            int64_t n_samples,
                            void* output)
 {
-  switch (elem_bytes) {
-    case 1:
-      sample_rows_typed<uint8_t, int64_t>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    case 2:
-      sample_rows_typed<uint16_t, int64_t>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    case 4:
-      sample_rows_typed<uint32_t, int64_t>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    case 8:
-      sample_rows_typed<uint64_t, int64_t>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    default: RAFT_FAIL("sample_rows_bytes_i64: unsupported elem_bytes=%d", elem_bytes);
+  RAFT_EXPECTS(elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 || elem_bytes == 8,
+               "sample_rows_bytes_i64: unsupported elem_bytes=%d",
+               elem_bytes);
+  auto train_indices = excess_subsample_i64(handle, random_state, n_rows_input, n_samples);
+
+  cudaPointerAttributes attr;
+  RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, input));
+  if (attr.hostPointer != nullptr) {
+    gather_rows_host_bytes(handle,
+                           attr.hostPointer,
+                           ld,
+                           n_cols,
+                           elem_bytes,
+                           train_indices.data_handle(),
+                           n_samples,
+                           output);
+  } else if (attr.devicePointer != nullptr) {
+    gather_rows_device_bytes(handle,
+                             attr.devicePointer,
+                             ld,
+                             n_rows_input,
+                             n_cols,
+                             elem_bytes,
+                             train_indices.data_handle(),
+                             n_samples,
+                             output);
+  } else {
+    gather_rows_host_bytes(
+      handle, input, ld, n_cols, elem_bytes, train_indices.data_handle(), n_samples, output);
   }
 }
 
@@ -275,17 +367,15 @@ void sample_rows_bytes_i32(raft::resources const& handle,
                            int n_samples,
                            void* output)
 {
-  switch (elem_bytes) {
-    case 4:
-      sample_rows_typed<uint32_t, int>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    case 8:
-      sample_rows_typed<uint64_t, int>(
-        handle, random_state, input, ld, n_rows_input, n_cols, n_samples, output);
-      break;
-    default: RAFT_FAIL("sample_rows_bytes_i32: unsupported elem_bytes=%d", elem_bytes);
-  }
+  sample_rows_bytes_i64(handle,
+                        random_state,
+                        input,
+                        static_cast<int64_t>(ld),
+                        static_cast<int64_t>(n_rows_input),
+                        static_cast<int64_t>(n_cols),
+                        elem_bytes,
+                        static_cast<int64_t>(n_samples),
+                        output);
 }
 
 }  // namespace cuvs::core::detail

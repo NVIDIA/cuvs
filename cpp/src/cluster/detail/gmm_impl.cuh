@@ -21,16 +21,11 @@
 #include <raft/linalg/detail/cusolver_wrappers.hpp>
 #include <raft/linalg/gemm.cuh>
 #include <raft/linalg/gemv.cuh>
-#include <raft/linalg/reduce.cuh>
-#include <raft/random/rng.cuh>
 #include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
-
-#include <thrust/execution_policy.h>
-#include <thrust/fill.h>
 
 #include <cublas_v2.h>
 #include <cusolverDn.h>
@@ -327,7 +322,9 @@ void e_step(raft::resources const& handle,
     rmm::device_uvector<T> mut((size_t)K * d, stream);
     rmm::device_uvector<T> ones_pc(K, stream);
     rmm::device_uvector<T> const_k(K, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones_pc.data(), ones_pc.data() + K, T(1));
+    detail::fill_scalar_kernel<T>
+      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(ones_pc.data(), (size_t)K, T(1));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     T one = T(1), zero = T(0);
     raft::linalg::gemm(
       handle, false, false, d, n, d, &one, prec_chol, d, X, d, &zero, xt.data(), d, stream);
@@ -395,7 +392,9 @@ struct MStepWorkspace {
     cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
     covariance_type ct  = params.cov_type;
     ones.resize(n, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones.data(), ones.data() + n, T(1));
+    detail::fill_scalar_kernel<T>
+      <<<dim3((n + 255) / 256), dim3(256), 0, stream>>>(ones.data(), (size_t)n, T(1));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     if (ct == covariance_type::FULL) {
       centered.resize((size_t)n * d, stream);
       // batched precision-Cholesky scratch
@@ -727,17 +726,12 @@ void update_precisions(raft::resources const& handle,
       <<<dim3(1), dim3(REDUCE_BLOCK), 0, stream>>>(prec_chol, d, K, log_det);
   } else {
     size_t total = cov_elems(ct, d, K);
-    rmm::device_scalar<T> d_min_var(stream);
-    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const T, int64_t>(covariances, 1, (int64_t)total),
-      raft::make_device_vector_view<T, int64_t>(d_min_var.data(), 1),
-      std::numeric_limits<T>::max(),
-      false,
-      raft::identity_op(),
-      raft::min_op());
-    T min_var = d_min_var.value(stream);
-    if (min_var <= T(0)) {
+    rmm::device_scalar<int> d_nonpos(stream);
+    RAFT_CUDA_TRY(cudaMemsetAsync(d_nonpos.data(), 0, sizeof(int), stream));
+    detail::check_positive_kernel<T>
+      <<<dim3((total + 255) / 256), dim3(256), 0, stream>>>(covariances, total, d_nonpos.data());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    if (d_nonpos.value(stream) != 0) {
       // a non-positive variance means the covariance is ill-defined
       throw std::runtime_error(precision_error_message());
     }
@@ -974,10 +968,12 @@ void fit_impl(raft::resources const& handle,
           // Deterministic per-(init, tile): FULL fills the responsibilities twice
           // (means pass, then centered-covariance pass) and both must match. A
           // shared rng would advance between them and desync cov from the means.
-          raft::random::RngState tile_rng(
-            init_seed ^ (static_cast<uint64_t>(t0) * 0x9E3779B97F4A7C15ULL),
-            raft::random::GeneratorType::GenPhilox);
-          raft::random::uniform(handle, tile_rng, resp.data(), (size_t)nt * K, T(0), T(1));
+          const uint64_t tile_seed =
+            init_seed ^ (static_cast<uint64_t>(t0) * 0x9E3779B97F4A7C15ULL);
+          const size_t total_resp = static_cast<size_t>(nt) * K;
+          detail::fill_uniform_philox_kernel<T>
+            <<<dim3(static_cast<unsigned int>((total_resp + 255) / 256)), dim3(256), 0, stream>>>(
+              resp.data(), total_resp, tile_seed);
           detail::normalize_rows_kernel<T>
             <<<dim3((nt + 255) / 256), dim3(256), 0, stream>>>(resp.data(), nt, K);
         } else if (im == init_method::RandomFromData) {
@@ -1238,7 +1234,9 @@ void fused_score(raft::resources const& handle,
     rmm::device_uvector<T> xt((size_t)n * d, stream);
     rmm::device_uvector<T> mut((size_t)K * d, stream);
     rmm::device_uvector<T> ones_pc(K, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones_pc.data(), ones_pc.data() + K, T(1));
+    detail::fill_scalar_kernel<T>
+      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(ones_pc.data(), (size_t)K, T(1));
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     T one = T(1), zero = T(0);
     // X̃ = X @ U  and  μ̃ = means @ U  (same GEMM convention as the E-step).
     raft::linalg::gemm(

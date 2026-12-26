@@ -5,9 +5,11 @@
 #pragma once
 
 #include "../../core/nvtx.hpp"
+#if !defined(CUVS_KMEANS_COMMON_INST_FLOAT) && !defined(CUVS_KMEANS_COMMON_INST_DOUBLE)
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "kmeans_ann_assignment_core.cuh"
 #include "kmeans_batch_loader.cuh"
+#endif
 #include "kmeans_common.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
@@ -16,27 +18,26 @@
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
+#if !defined(CUVS_KMEANS_COMMON_INST_FLOAT) && !defined(CUVS_KMEANS_COMMON_INST_DOUBLE)
 #include <raft/core/host_mdarray.hpp>
+#endif
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/kvp.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/mdarray.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/operators.hpp>
+#if !defined(CUVS_KMEANS_COMMON_INST_FLOAT) && !defined(CUVS_KMEANS_COMMON_INST_DOUBLE)
 #include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/pinned_mdspan.hpp>
+#endif
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
-#include <raft/linalg/map_then_reduce.cuh>
-#include <raft/linalg/matrix_vector_op.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/linalg/reduce.cuh>
-#include <raft/linalg/reduce_cols_by_key.cuh>
-#include <raft/matrix/gather.cuh>
+#if !defined(CUVS_KMEANS_COMMON_INST_FLOAT) && !defined(CUVS_KMEANS_COMMON_INST_DOUBLE)
 #include <raft/matrix/init.cuh>
+#endif
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -54,6 +55,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <vector>
 
 namespace cuvs::cluster::kmeans::detail {
 
@@ -170,6 +172,22 @@ void initRandom(raft::resources const& handle,
  * When sample_weight is given, every x counts w_x times: step 1 samples x with probability
  * w_x / sum(w), step 3 with probability w_x d^2(x, C) / sum_y w_y d^2(y, C).
  */
+template <typename DataT>
+__global__ void rowwise_min_kernel(DataT* __restrict__ mat,
+                                   const DataT* __restrict__ vec,
+                                   int64_t n_rows,
+                                   int64_t n_cols)
+{
+  int64_t total = n_rows * n_cols;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    int64_t col = idx % n_cols;
+    DataT a     = mat[idx];
+    DataT b     = vec[col];
+    mat[idx]    = (a < b) ? a : b;
+  }
+}
+
 template <typename DataT, typename IndexT>
 void kmeansPlusPlus(
   raft::resources const& handle,
@@ -232,7 +250,6 @@ void kmeansPlusPlus(
 
     rmm::device_uvector<DataT> L2NormBuf_OR_DistBuf(0, stream);
     rmm::device_scalar<DataT> clusterCost(stream);
-    rmm::device_scalar<cub::KeyValuePair<int, DataT>> minClusterIndexAndDistance(stream);
 
     // Device and matrix views
     raft::device_vector_view<IndexT, IndexT> indices_view(indices.data_handle(), n_trials);
@@ -367,7 +384,8 @@ void kmeansPlusPlus(
                           const_normalized_weight_view);
       }
       raft::random::discrete(handle, rng, indices_view, sampling_weights_view);
-      raft::matrix::gather(handle, const_X_view, const_indices_view, candidates_view);
+      cuvs::core::detail::gather_rows_device(
+        handle, const_X_view, const_indices_view, candidates_view);
 
       // Calculate pairwise distance between X and the centroid candidates
       // Output - pwd [n_trials x n_samples]
@@ -380,55 +398,56 @@ void kmeansPlusPlus(
       // values. Outputs minDistanceBuf[n_trials x n_samples] where minDistance[i, :] contains
       // updated minClusterDistance that includes candidate-i
       auto minDistBuf = distBuffer.view();
-      raft::linalg::matrix_vector_op<raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_const_mdspan(pwd),
-        raft::make_const_mdspan(minClusterDistance.view()),
-        minDistBuf,
-        raft::min_op{});
+      {
+        int64_t total =
+          static_cast<int64_t>(minDistBuf.extent(0)) * static_cast<int64_t>(minDistBuf.extent(1));
+        if (total > 0) {
+          constexpr int tpb = 256;
+          unsigned int blocks =
+            static_cast<unsigned int>(std::min<int64_t>((total + tpb - 1) / tpb, 65535));
+          rowwise_min_kernel<DataT>
+            <<<blocks, tpb, 0, stream>>>(minDistBuf.data_handle(),
+                                         minClusterDistance.data_handle(),
+                                         static_cast<int64_t>(minDistBuf.extent(0)),
+                                         static_cast<int64_t>(minDistBuf.extent(1)));
+          RAFT_CUDA_TRY(cudaPeekAtLastError());
+        }
+      }
 
       // Calculate costPerCandidate[n_trials] where costPerCandidate[i] is the cluster cost when
       // using centroid candidate-i
-      raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IndexT, raft::row_major>(
-          minDistBuf.data_handle(), minDistBuf.extent(0), minDistBuf.extent(1)),
-        raft::make_device_vector_view<DataT, IndexT>(costPerCandidate.data_handle(),
-                                                     minDistBuf.extent(0)),
-        static_cast<DataT>(0),
-        false,
-        [weight_ptr] __device__(DataT d, IndexT j) {
-          return weight_ptr == nullptr ? d : d * weight_ptr[j];
-        });
+      if (weight_ptr == nullptr) {
+        cuvs::core::detail::row_sum(handle,
+                                    minDistBuf.data_handle(),
+                                    costPerCandidate.data_handle(),
+                                    static_cast<int64_t>(minDistBuf.extent(0)),
+                                    static_cast<int64_t>(minDistBuf.extent(1)));
+      } else {
+        for (int t = 0; t < n_trials; ++t) {
+          reduce_strided_weighted_distances<DataT>(
+            handle,
+            reinterpret_cast<const char*>(minDistBuf.data_handle() +
+                                          static_cast<int64_t>(t) * n_samples),
+            static_cast<std::ptrdiff_t>(sizeof(DataT)),
+            weight_ptr,
+            false,
+            static_cast<int64_t>(n_samples),
+            workspace,
+            raft::make_device_scalar_view(costPerCandidate.data_handle() + t));
+        }
+      }
 
-      // Greedy Choice - Choose the candidate that has minimum cluster cost
-      // ArgMin operation below identifies the index of minimum cost in costPerCandidate
+      // Greedy Choice - Choose the candidate that has minimum cluster cost.
+      // n_trials is 2 + ceil(log(n_clusters)) (typically < 25), so host argmin avoids
+      // instantiating CUB DeviceReduce::ArgMin kernels and a separate GPU launch.
       {
-        // Determine temporary device storage requirements
-        size_t temp_storage_bytes = 0;
-        cub::DeviceReduce::ArgMin(nullptr,
-                                  temp_storage_bytes,
-                                  costPerCandidate.data_handle(),
-                                  minClusterIndexAndDistance.data(),
-                                  costPerCandidate.extent(0),
-                                  stream);
-
-        // Allocate temporary storage
-        workspace.resize(temp_storage_bytes, stream);
-
-        // Run argmin-reduction
-        cub::DeviceReduce::ArgMin(workspace.data(),
-                                  temp_storage_bytes,
-                                  costPerCandidate.data_handle(),
-                                  minClusterIndexAndDistance.data(),
-                                  costPerCandidate.extent(0),
-                                  stream);
-
-        int bestCandidateIdx = -1;
-        raft::copy(handle,
-                   raft::make_host_scalar_view(&bestCandidateIdx),
-                   raft::make_device_scalar_view(&minClusterIndexAndDistance.data()->key));
+        std::vector<DataT> h_costs(n_trials);
+        raft::copy(h_costs.data(), costPerCandidate.data_handle(), n_trials, stream);
         raft::resource::sync_stream(handle);
+        int bestCandidateIdx = 0;
+        for (int t = 1; t < n_trials; ++t) {
+          if (h_costs[t] < h_costs[bestCandidateIdx]) { bestCandidateIdx = t; }
+        }
         /// <<< End of Step-3 >>>
 
         /// <<< Step-4 >>>: C = C U {x}
@@ -766,6 +785,8 @@ void initScalableKMeansPlusPlus(raft::resources const& handle,
     }
   }
 }
+
+#if !defined(CUVS_KMEANS_COMMON_INST_FLOAT) && !defined(CUVS_KMEANS_COMMON_INST_DOUBLE)
 
 /**
  * @brief Unified k-means fit (works with host or device data).
@@ -1569,6 +1590,8 @@ void kmeans_transform(raft::resources const& handle,
       handle, datasetView, centroids, pairwiseDistanceView, pams.metric);
   }
 }
+#endif
+
 #define EXTERN_TEMPLATE_KMEANS_DETAIL(DataT, IndexT)                          \
   extern template CUVS_EXPORT void cluster_cost<DataT, IndexT>(               \
     raft::resources const&,                                                   \
