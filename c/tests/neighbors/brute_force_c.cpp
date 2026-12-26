@@ -6,7 +6,8 @@
 #include <cuda.h>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
-#include <raft/random/rng.cuh>
+#include <raft/util/integer_utils.hpp>
+#include "../c_test_helpers.hpp"
 #include <rmm/device_uvector.hpp>
 
 #include "neighbors/ann_utils.cuh"
@@ -39,7 +40,7 @@ void generate_random_data(T* devPtr, size_t size)
 {
   raft::handle_t handle;
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
+  cuvs::c_test_helpers::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
 };
 
 template <typename index_t, typename bitmap_t = uint32_t>
@@ -241,7 +242,7 @@ void cpu_brute_force_with_filter(value_t* query_data,
                                  cuvsDistanceType metric)
 {
   size_t actual_nnz = nnz;
-  size_t element    = raft::ceildiv(n_queries * n_dataset, size_t(sizeof(bits_t) * 8));
+  size_t element    = raft::div_rounding_up_safe(n_queries * n_dataset, size_t(sizeof(bits_t) * 8));
 
   std::vector<bits_t> filter_repeat_h(element);
   if (filter_type == BITSET) {
@@ -297,7 +298,7 @@ void recall_eval(T* query_data,
   raft::handle_t handle;
   auto distances_ref = raft::make_device_matrix<T, IdxT>(handle, n_queries, n_neighbors);
   auto neighbors_ref = raft::make_device_matrix<IdxT, IdxT>(handle, n_queries, n_neighbors);
-  cuvs::neighbors::naive_knn<T, T, IdxT>(
+  cuvs::c_test_helpers::naive_knn<T, T, IdxT>(
     handle,
     distances_ref.data_handle(),
     neighbors_ref.data_handle(),

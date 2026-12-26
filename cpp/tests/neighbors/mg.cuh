@@ -4,9 +4,9 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
 
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
@@ -60,16 +60,16 @@ class AnnMGTest : public ::testing::TestWithParam<AnnMGInputs> {
       rmm::device_uvector<T> distances_ref_dev(queries_size, resource::get_cuda_stream(clique_));
       rmm::device_uvector<int64_t> neighbors_ref_dev(queries_size,
                                                      resource::get_cuda_stream(clique_));
-      cuvs::neighbors::naive_knn<T, DataT, int64_t>(clique_,
-                                                    distances_ref_dev.data(),
-                                                    neighbors_ref_dev.data(),
-                                                    d_queries.data(),
-                                                    d_index_dataset.data(),
-                                                    ps.num_queries,
-                                                    ps.num_db_vecs,
-                                                    ps.dim,
-                                                    ps.k,
-                                                    ps.metric);
+      cuvs::test_helpers::naive_knn<T, DataT, int64_t>(clique_,
+                                                       distances_ref_dev.data(),
+                                                       neighbors_ref_dev.data(),
+                                                       d_queries.data(),
+                                                       d_index_dataset.data(),
+                                                       ps.num_queries,
+                                                       ps.num_db_vecs,
+                                                       ps.dim,
+                                                       ps.k,
+                                                       ps.metric);
       update_host(distances_ref.data(),
                   distances_ref_dev.data(),
                   queries_size,
@@ -650,13 +650,15 @@ class AnnMGTest : public ::testing::TestWithParam<AnnMGInputs> {
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         clique_, r, d_index_dataset.data(), d_index_dataset.size(), DataT(0.1), DataT(2.0));
-      raft::random::uniform(clique_, r, d_queries.data(), d_queries.size(), DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::uniform(
+        clique_, r, d_queries.data(), d_queries.size(), DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         clique_, r, d_index_dataset.data(), d_index_dataset.size(), DataT(1), DataT(20));
-      raft::random::uniformInt(clique_, r, d_queries.data(), d_queries.size(), DataT(1), DataT(20));
+      cuvs::test_helpers::uniform_int(
+        clique_, r, d_queries.data(), d_queries.size(), DataT(1), DataT(20));
     }
 
     raft::copy(h_index_dataset.data(),

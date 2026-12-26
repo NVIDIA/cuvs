@@ -9,7 +9,7 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 #include <raft/util/cudart_utils.hpp>
 #include <rmm/device_uvector.hpp>
 
@@ -79,7 +79,7 @@ void check_restore(raft::device_resources const& handle,
   rmm::device_uvector<float> ref(n_rows * padded_dim, stream);
   rmm::device_uvector<float> got(n_rows * padded_dim, stream);
   raft::random::RngState rng(77ULL);
-  raft::random::uniform(handle, rng, in.data(), in.size(), -1.0f, 1.0f);
+  cuvs::c_test_helpers::uniform(handle, rng, in.data(), in.size(), -1.0f, 1.0f);
   handle.sync_stream();
   auto in_t  = make_row_major_tensor(in.data(), n_rows, padded_dim);
   auto ref_t = make_row_major_tensor(ref.data(), n_rows, padded_dim);
@@ -259,8 +259,8 @@ void run_rabitq_c_smoke(enum cuvsRabitqRotatorKind kind)
   rmm::device_uvector<float> dataset(n_rows * dim, stream);
   rmm::device_uvector<float> centroid(dim, stream);
   raft::random::RngState rng(1234ULL);
-  raft::random::uniform(handle, rng, dataset.data(), n_rows * dim, -1.0f, 1.0f);
-  raft::random::uniform(handle, rng, centroid.data(), dim, -0.5f, 0.5f);
+  cuvs::c_test_helpers::uniform(handle, rng, dataset.data(), n_rows * dim, -1.0f, 1.0f);
+  cuvs::c_test_helpers::uniform(handle, rng, centroid.data(), dim, -0.5f, 0.5f);
   handle.sync_stream();
 
   cuvsResources_t res;

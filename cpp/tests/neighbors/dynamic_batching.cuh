@@ -10,9 +10,9 @@
 
 #include <cuvs/neighbors/dynamic_batching.hpp>
 
+#include "../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/rng.cuh>
 
 #include <rmm/mr/pool_memory_resource.hpp>
 
@@ -205,7 +205,7 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
     auto ground_truth_dev = raft::make_device_matrix<index_type, int64_t>(res, ps.n_queries, ps.k);
     auto ground_truth_dist =
       raft::make_device_matrix<distance_type, int64_t>(res, ps.n_queries, ps.k);
-    cuvs::neighbors::naive_knn<distance_type, data_type, index_type>(
+    cuvs::test_helpers::naive_knn<distance_type, data_type, index_type>(
       res,
       ground_truth_dist.data_handle(),
       ground_truth_dev.data_handle(),
@@ -257,14 +257,14 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
 
     raft::random::RngState rng(666ULL);
     if constexpr (std::is_same_v<data_type, float> || std::is_same_v<data_type, half>) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         res, rng, dataset->data_handle(), dataset->size(), data_type(0.1), data_type(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         res, rng, queries->data_handle(), queries->size(), data_type(0.1), data_type(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         res, rng, dataset->data_handle(), dataset->size(), data_type(1), data_type(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         res, rng, queries->data_handle(), queries->size(), data_type(1), data_type(20));
     }
     raft::resource::sync_stream(res);

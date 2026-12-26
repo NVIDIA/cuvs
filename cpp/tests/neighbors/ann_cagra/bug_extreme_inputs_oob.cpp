@@ -8,9 +8,9 @@
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/rng.cuh>
 
 #include <cstdint>
 
@@ -46,7 +46,7 @@ class cagra_extreme_inputs_oob_test : public ::testing::Test {
   {
     dataset.emplace(raft::make_device_matrix<data_type, int64_t>(res, n_samples, n_dim));
     raft::random::RngState r(1234ULL);
-    raft::random::normal(
+    cuvs::test_helpers::normal(
       res, r, dataset->data_handle(), n_samples * n_dim, data_type(0), data_type(1e20));
     raft::resource::sync_stream(res);
   }

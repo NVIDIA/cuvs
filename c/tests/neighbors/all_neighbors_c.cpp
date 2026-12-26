@@ -1,16 +1,15 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuda.h>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 #include <rmm/device_uvector.hpp>
 
 #include "neighbors/ann_utils.cuh"
-#include "neighbors/naive_knn.cuh"
 #include <cuvs/neighbors/all_neighbors.h>
 
 #include <algorithm>
@@ -37,7 +36,7 @@ void generate_random_data(T* devPtr, size_t size)
   raft::handle_t handle;
   raft::random::RngState r(1234ULL);
   // Generate more diverse data with larger range to ensure different neighbors
-  raft::random::uniform(handle, r, devPtr, size, T(-10.0), T(10.0));
+  cuvs::c_test_helpers::uniform(handle, r, devPtr, size, T(-10.0), T(10.0));
 }
 
 struct AllNeighborsCInputs {
@@ -121,7 +120,7 @@ class AllNeighborsCTest : public ::testing::TestWithParam<AllNeighborsCInputs> {
     raft::handle_t handle;
     auto distances_ref = raft::make_device_matrix<T, IdxT>(handle, n_queries, n_neighbors);
     auto neighbors_ref = raft::make_device_matrix<IdxT, IdxT>(handle, n_queries, n_neighbors);
-    cuvs::neighbors::naive_knn<T, T, IdxT>(
+    cuvs::c_test_helpers::naive_knn<T, T, IdxT>(
       handle,
       distances_ref.data_handle(),
       neighbors_ref.data_handle(),

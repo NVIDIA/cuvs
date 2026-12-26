@@ -15,7 +15,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/util/itertools.hpp>
 
-#include "naive_knn.cuh"
+#include "../cuvs_test_helpers.hpp"
 
 #include <gtest/gtest.h>
 
@@ -72,16 +72,16 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
     {
       rmm::device_uvector<DistanceT> distances_naive_dev(ps.n_queries * ps.k, stream_);
       rmm::device_uvector<IdxT> indices_naive_dev(ps.n_queries * ps.k, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        queries.data(),
-                                        database.data(),
-                                        ps.n_queries,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.k,
-                                        ps.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indices_naive_dev.data(),
+                                                            queries.data(),
+                                                            database.data(),
+                                                            ps.n_queries,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.k,
+                                                            ps.metric);
       raft::update_host(
         indices_naive.data(), indices_naive_dev.data(), ps.n_queries * ps.k, stream_);
       raft::update_host(
@@ -138,14 +138,14 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
     queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, queries.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, database.data(), ps.n_rows * ps.dim, DataT(1), DataT(100));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, queries.data(), ps.n_queries * ps.dim, DataT(1), DataT(100));
     }
     raft::resource::sync_stream(handle_);

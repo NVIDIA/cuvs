@@ -13,7 +13,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/util/itertools.hpp>
 
-#include "naive_knn.cuh"
+#include "../cuvs_test_helpers.hpp"
 
 #include <gtest/gtest.h>
 
@@ -76,16 +76,16 @@ class ANNTieredIndexTest : public ::testing::TestWithParam<AnnTieredIndexInputs>
     {
       rmm::device_uvector<value_type> distances_naive_dev(ps.n_queries * ps.k, stream_);
       rmm::device_uvector<int64_t> indices_naive_dev(ps.n_queries * ps.k, stream_);
-      naive_knn<value_type, value_type, int64_t>(handle_,
-                                                 distances_naive_dev.data(),
-                                                 indices_naive_dev.data(),
-                                                 queries.data(),
-                                                 database.data(),
-                                                 ps.n_queries,
-                                                 ps.n_rows,
-                                                 ps.dim,
-                                                 ps.k,
-                                                 ps.metric);
+      cuvs::test_helpers::naive_knn<value_type, value_type, int64_t>(handle_,
+                                                                     distances_naive_dev.data(),
+                                                                     indices_naive_dev.data(),
+                                                                     queries.data(),
+                                                                     database.data(),
+                                                                     ps.n_queries,
+                                                                     ps.n_rows,
+                                                                     ps.dim,
+                                                                     ps.k,
+                                                                     ps.metric);
       raft::update_host(
         indices_naive.data(), indices_naive_dev.data(), ps.n_queries * ps.k, stream_);
       raft::update_host(
@@ -205,9 +205,9 @@ class ANNTieredIndexTest : public ::testing::TestWithParam<AnnTieredIndexInputs>
     database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
     queries.resize(((size_t)ps.n_queries) * ps.dim, stream_);
     raft::random::RngState r(42ULL);
-    raft::random::normal(
+    cuvs::test_helpers::normal(
       handle_, r, database.data(), ps.n_rows * ps.dim, value_type(0.1), value_type(2.0));
-    raft::random::normal(
+    cuvs::test_helpers::normal(
       handle_, r, queries.data(), ps.n_queries * ps.dim, value_type(0.1), value_type(2.0));
     raft::resource::sync_stream(handle_);
   }

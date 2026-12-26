@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../../cuvs_test_helpers.hpp"
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
@@ -35,7 +36,6 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
 
 #include <cstdint>
 #include <mutex>
@@ -63,7 +63,7 @@ TEST(Issue93Reproducer, ConcurrentSearchDifferentGraphDegrees)
   std::vector<cagra::device_padded_index<float, uint32_t>> indices;
   for (int n_rows : dataset_sizes) {
     auto database = raft::make_device_matrix<float, int64_t>(handle, n_rows, dim);
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       handle, rng, database.data_handle(), n_rows * dim, -1.0F, 1.0F);  // NOLINT
 
     cagra::index_params ip;
@@ -95,7 +95,8 @@ TEST(Issue93Reproducer, ConcurrentSearchDifferentGraphDegrees)
                                           static_cast<uint64_t>(iter) * 1000ULL);
         try {
           auto query = raft::make_device_matrix<float, int64_t>(thread_handle, 1, dim);
-          raft::random::uniform(thread_handle, thread_rng, query.data_handle(), dim, -1.0F, 1.0F);
+          cuvs::test_helpers::uniform(
+            thread_handle, thread_rng, query.data_handle(), dim, -1.0F, 1.0F);
 
           // Match cuvs-lucene params: Java's Panama zero-initializes the struct,
           // and SINGLE_CTA = 0 in the enum, so algo is SINGLE_CTA.

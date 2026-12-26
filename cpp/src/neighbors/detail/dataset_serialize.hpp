@@ -11,7 +11,6 @@
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/matrix/copy.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <raft/core/logger.hpp>

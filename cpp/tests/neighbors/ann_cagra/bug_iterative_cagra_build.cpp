@@ -9,9 +9,9 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/rng.cuh>
 
 #include <cstdint>
 #include <type_traits>
@@ -86,13 +86,13 @@ class CagraIterativeBuildBugTest : public ::testing::Test {
 
     // Generate random data based on type
     if constexpr (std::is_same_v<data_type, float>) {
-      raft::random::normal(
+      cuvs::test_helpers::normal(
         res, r, dataset->data_handle(), n_samples * n_dim, data_type(0), data_type(1));
     } else if constexpr (std::is_same_v<data_type, int8_t>) {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         res, r, dataset->data_handle(), n_samples * n_dim, int8_t(-128), int8_t(127));
     } else if constexpr (std::is_same_v<data_type, uint8_t>) {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         res, r, dataset->data_handle(), n_samples * n_dim, uint8_t(0), uint8_t(255));
     }
     raft::resource::sync_stream(res);

@@ -111,8 +111,8 @@ TEST(dynamic_batching_upstream_error, every_request_throws)
   auto queries =
     raft::make_device_matrix<float, int64_t>(res, n_threads * n_queries_per_request, dim);
   raft::random::RngState rng(1234ULL);
-  raft::random::uniform(res, rng, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-  raft::random::uniform(res, rng, queries.data_handle(), queries.size(), -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(res, rng, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(res, rng, queries.data_handle(), queries.size(), -1.0f, 1.0f);
 
   cagra::index_params ip;
   ip.graph_degree              = 32;

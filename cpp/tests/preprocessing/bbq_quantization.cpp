@@ -4,10 +4,10 @@
  */
 
 #include "../../src/preprocessing/quantize/detail/bbq_cpu_quantize.hpp"
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include <cuvs/core/dataset/bbq.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <algorithm>
@@ -386,7 +386,7 @@ TEST(BbqQuantization, ReconstructsRowsWithinErrorBudget)
   raft::resources res;
   auto dataset = raft::make_device_matrix<float, int64_t>(res, kRows, kDim);
   raft::random::RngState rng{137ULL};
-  raft::random::normal(res, rng, dataset.data_handle(), dataset.size(), 0.5f, 2.0f);
+  cuvs::test_helpers::normal(res, rng, dataset.data_handle(), dataset.size(), 0.5f, 2.0f);
   const auto host_dataset = to_host(res, dataset.data_handle(), static_cast<size_t>(kRows * kDim));
 
   const auto view = raft::make_const_mdspan(dataset.view());

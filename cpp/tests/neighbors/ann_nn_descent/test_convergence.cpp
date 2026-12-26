@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../../../src/neighbors/nn_descent.cuh"
+#include "../../../src/neighbors/detail/nn_descent_gnnd.hpp"
+#include "../../cuvs_test_helpers.hpp"
 
+#include <cuvs/neighbors/nn_descent.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/rng.cuh>
 
 #include <gtest/gtest.h>
 
@@ -24,7 +25,7 @@ TEST(NNDescentConvergenceTest, ZeroTerminationThresholdRunsMaxIterations)
   raft::resources res;
   auto dataset = raft::make_device_matrix<float, int64_t>(res, n_rows, dim);
   raft::random::RngState rng(1234ULL);
-  raft::random::normal(res, rng, dataset.data_handle(), dataset.size(), 0.1f, 2.0f);
+  cuvs::test_helpers::normal(res, rng, dataset.data_handle(), dataset.size(), 0.1f, 2.0f);
 
   auto graph = raft::make_host_matrix<int, int64_t, raft::row_major>(n_rows, graph_degree);
   BuildConfig config{.max_dataset_size      = n_rows,
@@ -49,7 +50,7 @@ TEST(NNDescentConvergenceTest, OversizedDegreeUsesEffectiveOutputShape)
   raft::resources res;
   auto dataset = raft::make_device_matrix<float, int64_t>(res, n_rows, dim);
   raft::random::RngState rng(1234ULL);
-  raft::random::normal(res, rng, dataset.data_handle(), dataset.size(), 0.1f, 2.0f);
+  cuvs::test_helpers::normal(res, rng, dataset.data_handle(), dataset.size(), 0.1f, 2.0f);
 
   index_params params;
   params.graph_degree              = 64;

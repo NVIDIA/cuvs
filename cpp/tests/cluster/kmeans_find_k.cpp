@@ -5,14 +5,13 @@
 
 #include "../test_utils.h"
 
+#include "../cuvs_test_helpers.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_span.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <gtest/gtest.h>
@@ -50,20 +49,17 @@ class KmeansFindKTest : public ::testing::TestWithParam<KmeansFindKInputs<T>> {
     auto X      = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
     auto labels = raft::make_device_vector<int, int>(handle, n_samples);
 
-    raft::random::make_blobs<T, int>(X.data_handle(),
-                                     labels.data_handle(),
-                                     n_samples,
-                                     n_features,
-                                     n_clusters,
-                                     stream,
-                                     true,
-                                     nullptr,
-                                     nullptr,
-                                     T(.001),
-                                     false,
-                                     (T)-10.0f,
-                                     (T)10.0f,
-                                     (uint64_t)1234);
+    cuvs::test_helpers::make_blobs<T, int>(handle,
+                                           X.data_handle(),
+                                           labels.data_handle(),
+                                           n_samples,
+                                           n_features,
+                                           n_clusters,
+                                           T(.001),
+                                           false,
+                                           (T)-10.0f,
+                                           (T)10.0f,
+                                           (uint64_t)1234);
 
     auto inertia = raft::make_host_scalar<T>(0);
     auto n_iter  = raft::make_host_scalar<int>(0);

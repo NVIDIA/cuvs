@@ -9,10 +9,9 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 
 #include "neighbors/ann_utils.cuh"
-#include "neighbors/naive_knn.cuh"
 #include <cuvs/neighbors/brute_force.h>
 #include <cuvs/neighbors/mg_cagra.h>
 #include <cuvs/neighbors/mg_ivf_flat.h>
@@ -73,9 +72,9 @@ void generate_random_data(T* devPtr, size_t size)
   raft::handle_t handle;
   raft::random::RngState r(1234ULL);
   if constexpr (std::is_same_v<T, float>) {
-    raft::random::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
+    cuvs::c_test_helpers::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
   } else {
-    raft::random::uniformInt(handle, r, devPtr, size, T(1), T(20));
+    cuvs::c_test_helpers::uniform_int(handle, r, devPtr, size, T(1), T(20));
   }
 }
 

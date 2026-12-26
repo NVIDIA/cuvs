@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 #include <raft/util/cudart_utils.hpp>
 #include <rmm/device_uvector.hpp>
 
@@ -63,7 +63,7 @@ TEST(PcaC, FitTransformInverseTransform)
   rmm::device_uvector<float> output(n_rows * n_cols, stream);
 
   raft::random::RngState rng(1234ULL);
-  raft::random::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
+  cuvs::c_test_helpers::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
 
   raft::copy(input_copy.data(), input.data(), n_rows * n_cols, stream);
   handle.sync_stream();
@@ -138,7 +138,7 @@ TEST(PcaC, FitThenTransform)
   rmm::device_uvector<float> output(n_rows * n_cols, stream);
 
   raft::random::RngState rng(1234ULL);
-  raft::random::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
+  cuvs::c_test_helpers::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
 
   raft::copy(input_copy.data(), input.data(), n_rows * n_cols, stream);
   handle.sync_stream();
@@ -213,7 +213,7 @@ TEST(PcaC, DimReduction)
   rmm::device_uvector<float> output(n_rows * n_cols, stream);
 
   raft::random::RngState rng(5678ULL);
-  raft::random::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
+  cuvs::c_test_helpers::uniform(handle, rng, input.data(), n_rows * n_cols, -1.0f, 1.0f);
 
   raft::copy(input_copy.data(), input.data(), n_rows * n_cols, stream);
   handle.sync_stream();

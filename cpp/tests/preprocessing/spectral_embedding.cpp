@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include <cuvs/preprocessing/spectral_embedding.hpp>
 #include <cuvs/stats/trustworthiness_score.hpp>  // Add trustworthiness header
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 namespace cuvs::preprocessing::spectral_embedding {
@@ -59,18 +60,17 @@ class SpectralEmbeddingTest : public ::testing::TestWithParam<SpectralEmbeddingI
     n_components_ = params_.n_components;
 
     // Generate clusters using make_blobs
-    raft::random::make_blobs<T, int, raft::row_major>(
-      handle,
-      input_.view(),
-      labels_.view(),
-      n_clusters_,                          // Number of clusters
-      std::nullopt,                         // Generate random centers
-      std::nullopt,                         // Use scalar std
-      static_cast<T>(params_.cluster_std),  // Cluster std
-      true,                                 // Shuffle
-      static_cast<T>(-10.0),                // Center box min
-      static_cast<T>(10.0),                 // Center box max
-      params_.seed);                        // Random seed
+    cuvs::test_helpers::make_blobs<T, int>(handle,
+                                           input_.data_handle(),
+                                           labels_.data_handle(),
+                                           n_samples_,
+                                           n_features_,
+                                           n_clusters_,
+                                           static_cast<T>(params_.cluster_std),
+                                           true,
+                                           static_cast<T>(-10.0),
+                                           static_cast<T>(10.0),
+                                           params_.seed);
 
     // Output embedding matrix
     embedding_ =

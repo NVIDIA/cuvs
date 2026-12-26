@@ -1,34 +1,34 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuda.h>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 
 #include "neighbors/ann_utils.cuh"
-#include <cuvs/neighbors/ivf_pq.h>
+#include <cuvs/neighbors/ivf_flat.h>
 
-extern "C" void run_ivf_pq(int64_t n_rows,
-                           int64_t n_queries,
-                           int64_t n_dim,
-                           uint32_t n_neighbors,
-                           float* index_data,
-                           float* query_data,
-                           float* distances_data,
-                           int64_t* neighbors_data,
-                           cuvsDistanceType metric,
-                           size_t n_probes,
-                           size_t n_lists);
+extern "C" void run_ivf_flat(int64_t n_rows,
+                             int64_t n_queries,
+                             int64_t n_dim,
+                             uint32_t n_neighbors,
+                             float* index_data,
+                             float* query_data,
+                             float* distances_data,
+                             int64_t* neighbors_data,
+                             cuvsDistanceType metric,
+                             size_t n_probes,
+                             size_t n_lists);
 
 template <typename T>
 void generate_random_data(T* devPtr, size_t size)
 {
   raft::handle_t handle;
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
+  cuvs::c_test_helpers::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
 };
 
 template <typename T, typename IdxT>
@@ -47,7 +47,7 @@ void recall_eval(T* query_data,
   raft::handle_t handle;
   auto distances_ref = raft::make_device_matrix<T, IdxT>(handle, n_queries, n_neighbors);
   auto neighbors_ref = raft::make_device_matrix<IdxT, IdxT>(handle, n_queries, n_neighbors);
-  cuvs::neighbors::naive_knn<T, T, IdxT>(
+  cuvs::c_test_helpers::naive_knn<T, T, IdxT>(
     handle,
     distances_ref.data_handle(),
     neighbors_ref.data_handle(),
@@ -83,7 +83,7 @@ void recall_eval(T* query_data,
                                                min_recall));
 };
 
-TEST(IvfPqC, BuildSearch)
+TEST(IvfFlatC, BuildSearch)
 {
   int64_t n_rows       = 8096;
   int64_t n_queries    = 128;
@@ -105,17 +105,17 @@ TEST(IvfPqC, BuildSearch)
   generate_random_data(index_data.data(), n_rows * n_dim);
   generate_random_data(query_data.data(), n_queries * n_dim);
 
-  run_ivf_pq(n_rows,
-             n_queries,
-             n_dim,
-             n_neighbors,
-             index_data.data(),
-             query_data.data(),
-             distances_data.data(),
-             neighbors_data.data(),
-             metric,
-             n_probes,
-             n_lists);
+  run_ivf_flat(n_rows,
+               n_queries,
+               n_dim,
+               n_neighbors,
+               index_data.data(),
+               query_data.data(),
+               distances_data.data(),
+               neighbors_data.data(),
+               metric,
+               n_probes,
+               n_lists);
 
   recall_eval(query_data.data(),
               index_data.data(),
