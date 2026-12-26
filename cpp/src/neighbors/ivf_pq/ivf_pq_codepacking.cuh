@@ -87,7 +87,60 @@ struct bitfield_view_t {
  * @param action a callable action to be invoked on each PQ code (component of the encoding)
  *    type: void (uint8_t code, uint32_t out_ix, uint32_t j), where j = [0..pq_dim).
  */
-template <uint32_t PqBits, typename Action>
+template <uint32_t PqBits>
+__device__ __forceinline__ uint8_t extract_code_from_chunk(const uint4& chunk, uint32_t k)
+{
+  static_assert(PqBits > 0 && PqBits <= 8, "Bit code must fit one byte");
+  static_assert(sizeof(pq_vec_t) == sizeof(uint4), "Expected 16-byte pq_vec_t");
+  constexpr uint32_t kMask = (1u << PqBits) - 1u;
+  const uint32_t bit_off   = k * PqBits;
+  const uint32_t word_ix   = bit_off >> 5;
+  const uint32_t bit_ix    = bit_off & 31u;
+  const uint32_t lo =
+    (word_ix == 0) ? chunk.x : ((word_ix == 1) ? chunk.y : ((word_ix == 2) ? chunk.z : chunk.w));
+  if constexpr (32u % PqBits == 0) {
+    return static_cast<uint8_t>((lo >> bit_ix) & kMask);
+  } else {
+    const uint32_t hi = (word_ix == 0) ? chunk.y : ((word_ix == 1) ? chunk.z : chunk.w);
+    return static_cast<uint8_t>(__funnelshift_r(lo, hi, bit_ix) & kMask);
+  }
+}
+
+template <uint32_t PqBits>
+__device__ __forceinline__ void insert_code_into_chunk(uint4& chunk, uint32_t k, uint8_t code)
+{
+  static_assert(PqBits > 0 && PqBits <= 8, "Bit code must fit one byte");
+  static_assert(sizeof(pq_vec_t) == sizeof(uint4), "Expected 16-byte pq_vec_t");
+  constexpr uint32_t kMask = (1u << PqBits) - 1u;
+  const uint32_t bit_off   = k * PqBits;
+  const uint32_t word_ix   = bit_off >> 5;
+  const uint32_t bit_ix    = bit_off & 31u;
+  const uint32_t c         = static_cast<uint32_t>(code) & kMask;
+  const uint32_t lo_val    = c << bit_ix;
+  if (word_ix == 0) {
+    chunk.x |= lo_val;
+  } else if (word_ix == 1) {
+    chunk.y |= lo_val;
+  } else if (word_ix == 2) {
+    chunk.z |= lo_val;
+  } else {
+    chunk.w |= lo_val;
+  }
+  if constexpr (32u % PqBits != 0) {
+    if (bit_ix > (32u - PqBits)) {
+      const uint32_t hi_val = c >> (32u - bit_ix);
+      if (word_ix == 0) {
+        chunk.y |= hi_val;
+      } else if (word_ix == 1) {
+        chunk.z |= hi_val;
+      } else if (word_ix == 2) {
+        chunk.w |= hi_val;
+      }
+    }
+  }
+}
+
+template <uint32_t PqBits, bool UnrollChunk = true, typename Action>
 __device__ void run_on_vector(
   raft::device_mdspan<const uint8_t,
                       list_spec_interleaved<uint32_t, uint32_t>::list_extents,
@@ -101,17 +154,28 @@ __device__ void run_on_vector(
   const uint32_t group_ix   = group_align::div(in_ix);
   const uint32_t ingroup_ix = group_align::mod(in_ix);
 
-  pq_vec_t code_chunk;
-  bitfield_view_t<PqBits> code_view{reinterpret_cast<uint8_t*>(&code_chunk)};
   constexpr uint32_t kChunkSize = (sizeof(pq_vec_t) * 8u) / PqBits;
-  for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
-    // read the chunk
-    code_chunk = *reinterpret_cast<const pq_vec_t*>(&in_list_data(group_ix, i, ingroup_ix, 0));
-    // read the codes, one/pq_dim at a time
+  if constexpr (UnrollChunk) {
+    pq_vec_t code_chunk;
+    bitfield_view_t<PqBits> code_view{reinterpret_cast<uint8_t*>(&code_chunk)};
+    for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
+      // read the chunk
+      code_chunk = *reinterpret_cast<const pq_vec_t*>(&in_list_data(group_ix, i, ingroup_ix, 0));
+      // read the codes, one/pq_dim at a time
 #pragma unroll
-    for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
-      // read a piece of the reconstructed vector
-      action(code_view[k], out_ix, j);
+      for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
+        // read a piece of the reconstructed vector
+        action(code_view[k], out_ix, j);
+      }
+    }
+  } else {
+    for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
+      uint4 code_chunk = *reinterpret_cast<const uint4*>(&in_list_data(group_ix, i, ingroup_ix, 0));
+      // Keep the heavy action body unrolled once while extracting codes purely in registers.
+#pragma unroll 1
+      for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
+        action(extract_code_from_chunk<PqBits>(code_chunk, k), out_ix, j);
+      }
     }
   }
 }
@@ -131,7 +195,11 @@ __device__ void run_on_vector(
  * @param action a callable action to be invoked on each PQ code (component of the encoding)
  *    type: (uint32_t in_ix, uint32_t j) -> uint8_t, where j = [0..pq_dim).
  */
-template <uint32_t PqBits, uint32_t SubWarpSize, typename IdxT, typename Action>
+template <uint32_t PqBits,
+          uint32_t SubWarpSize,
+          bool UnrollChunk = true,
+          typename IdxT,
+          typename Action>
 __device__ void write_vector_interleaved(
   raft::device_mdspan<uint8_t,
                       list_spec_interleaved<uint32_t, uint32_t>::list_extents,
@@ -147,22 +215,37 @@ __device__ void write_vector_interleaved(
   const uint32_t group_ix   = group_align::div(out_ix);
   const uint32_t ingroup_ix = group_align::mod(out_ix);
 
-  pq_vec_t code_chunk;
-  bitfield_view_t<PqBits> code_view{reinterpret_cast<uint8_t*>(&code_chunk)};
   constexpr uint32_t kChunkSize = (sizeof(pq_vec_t) * 8u) / PqBits;
-  for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
-    // clear the chunk
-    if (lane_id == 0) { code_chunk = pq_vec_t{}; }
-    // write the codes, one/pq_dim at a time
+  if constexpr (UnrollChunk) {
+    pq_vec_t code_chunk;
+    bitfield_view_t<PqBits> code_view{reinterpret_cast<uint8_t*>(&code_chunk)};
+    for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
+      // clear the chunk
+      if (lane_id == 0) { code_chunk = pq_vec_t{}; }
+      // write the codes, one/pq_dim at a time
 #pragma unroll
-    for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
-      // write a single code
-      uint8_t code = action(in_ix, j);
-      if (lane_id == 0) { code_view[k] = code; }
+      for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
+        // write a single code
+        uint8_t code = action(in_ix, j);
+        if (lane_id == 0) { code_view[k] = code; }
+      }
+      // write the chunk to the list
+      if (lane_id == 0) {
+        *reinterpret_cast<pq_vec_t*>(&out_list_data(group_ix, i, ingroup_ix, 0)) = code_chunk;
+      }
     }
-    // write the chunk to the list
-    if (lane_id == 0) {
-      *reinterpret_cast<pq_vec_t*>(&out_list_data(group_ix, i, ingroup_ix, 0)) = code_chunk;
+  } else {
+    for (uint32_t j = 0, i = 0; j < pq_dim; i++) {
+      uint4 code_chunk = make_uint4(0u, 0u, 0u, 0u);
+      // Keep the heavy action body unrolled once while packing codes purely in registers.
+#pragma unroll 1
+      for (uint32_t k = 0; k < kChunkSize && j < pq_dim; k++, j++) {
+        uint8_t code = action(in_ix, j);
+        if (lane_id == 0) { insert_code_into_chunk<PqBits>(code_chunk, k, code); }
+      }
+      if (lane_id == 0) {
+        *reinterpret_cast<uint4*>(&out_list_data(group_ix, i, ingroup_ix, 0)) = code_chunk;
+      }
     }
   }
 }
@@ -218,7 +301,7 @@ __device__ void write_vector_flat(uint8_t* out_flat_codes,
 }
 
 /** Process the given indices or a block of a single list (cluster). */
-template <uint32_t PqBits, typename Action>
+template <uint32_t PqBits, bool UnrollChunk = true, typename Action>
 __device__ void run_on_list(
   raft::device_mdspan<const uint8_t,
                       list_spec_interleaved<uint32_t, uint32_t>::list_extents,
@@ -234,12 +317,12 @@ __device__ void run_on_list(
     const uint32_t src_ix = std::holds_alternative<uint32_t>(offset_or_indices)
                               ? std::get<uint32_t>(offset_or_indices) + ix
                               : std::get<const uint32_t*>(offset_or_indices)[ix];
-    run_on_vector<PqBits>(in_list_data, src_ix, ix, pq_dim, action);
+    run_on_vector<PqBits, UnrollChunk>(in_list_data, src_ix, ix, pq_dim, action);
   }
 }
 
 /** Process the given indices or a block of a single list (cluster) - interleaved layout. */
-template <uint32_t PqBits, uint32_t SubWarpSize, typename Action>
+template <uint32_t PqBits, uint32_t SubWarpSize, bool UnrollChunk = true, typename Action>
 __device__ void write_list(
   raft::device_mdspan<uint8_t,
                       list_spec_interleaved<uint32_t, uint32_t>::list_extents,
@@ -257,7 +340,8 @@ __device__ void write_list(
     const uint32_t dst_ix = std::holds_alternative<uint32_t>(offset_or_indices)
                               ? std::get<uint32_t>(offset_or_indices) + ix
                               : std::get<const uint32_t*>(offset_or_indices)[ix];
-    write_vector_interleaved<PqBits, SubWarpSize>(out_list_data, dst_ix, ix, pq_dim, action);
+    write_vector_interleaved<PqBits, SubWarpSize, UnrollChunk>(
+      out_list_data, dst_ix, ix, pq_dim, action);
   }
 }
 

@@ -1459,6 +1459,8 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/agglomerative.cu
     ${gmm_inst_files}
     src/cluster/kmeans_cluster_cost.cu
+    src/cluster/kmeans_common_double.cu
+    src/cluster/kmeans_common_float.cu
     src/cluster/kmeans_fit_double.cu
     src/cluster/kmeans_fit_float.cu
     $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_float.cu>
@@ -1549,6 +1551,7 @@ if(NOT BUILD_CPU_ONLY)
     ${ivf_flat_interleaved_scan_inst_files}
     ${ivf_flat_serialize_inst_files}
     src/neighbors/ivf_pq_index.cu
+    src/neighbors/ivf_pq/ivf_pq_build_codepacker.cu
     src/neighbors/ivf_pq/ivf_pq_build_common.cu
     src/neighbors/ivf_pq/ivf_pq_serialize.cu
     src/neighbors/ivf_pq/ivf_pq_deserialize.cu

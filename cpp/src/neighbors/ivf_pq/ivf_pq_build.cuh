@@ -577,7 +577,7 @@ __launch_bounds__(BlockSize) static __global__ void reconstruct_list_data_kernel
   const uint32_t pq_dim = out_vectors.extent(1) / pq_centers.extent(1);
   auto reconstruct_action =
     reconstruct_vectors{out_vectors, pq_centers, centers_rot, codebook_kind, cluster_ix};
-  run_on_list<PqBits>(
+  run_on_list<PqBits, false>(
     in_list_data, offset_or_indices, out_vectors.extent(0), pq_dim, reconstruct_action);
 }
 
@@ -685,7 +685,7 @@ __launch_bounds__(BlockSize) static __global__ void encode_list_data_interleaved
   const uint32_t pq_dim           = new_vectors.extent(1) / pq_centers.extent(1);
   auto encode_action =
     encode_vectors<kSubWarpSize, uint32_t>{pq_centers, new_vectors, codebook_kind, cluster_ix};
-  write_list<PqBits, kSubWarpSize>(
+  write_list<PqBits, kSubWarpSize, false>(
     list_data, offset_or_indices, new_vectors.extent(0), pq_dim, encode_action);
 }
 
@@ -894,7 +894,7 @@ void extend_list_with_codes(
   // Pack the data
   pack_list_data(res, index, new_codes, label, offset);
   // Update the pointers and the sizes
-  ivf::detail::recompute_internal_state(res, *index);
+  cuvs::neighbors::ivf_pq::helpers::recompute_internal_state(res, index);
 }
 
 /**
@@ -913,7 +913,7 @@ void extend_list_with_contiguous_codes(
   uint32_t n_rows = new_indices.extent(0);
   auto offset     = extend_list_prepare(res, index, new_indices, label);
   pack_contiguous_list_data(res, index, new_codes.data_handle(), n_rows, label, offset);
-  ivf::detail::recompute_internal_state(res, *index);
+  cuvs::neighbors::ivf_pq::helpers::recompute_internal_state(res, index);
 }
 
 /**
@@ -932,7 +932,7 @@ void extend_list(raft::resources const& res,
   // Encode the data
   encode_list_data<T, IdxT>(res, index, new_vectors, label, offset);
   // Update the pointers and the sizes
-  ivf::detail::recompute_internal_state(res, *index);
+  cuvs::neighbors::ivf_pq::helpers::recompute_internal_state(res, index);
 }
 
 /**
