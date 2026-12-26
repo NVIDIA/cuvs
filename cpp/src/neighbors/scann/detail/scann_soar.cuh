@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
@@ -92,13 +93,12 @@ void compute_soar_labels(raft::resources const& dev_resources,
   auto centers_transpose =
     raft::make_device_matrix<T, int64_t>(dev_resources, centers.extent(1), centers.extent(0));
 
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(dev_resources,
-                                                raft::make_const_mdspan(centers),
-                                                centers_norm.view(),
-                                                0.0f,
-                                                false,
-                                                raft::sq_op(),
-                                                raft::add_op());
+  cuvs::core::detail::row_l2_norm(dev_resources,
+                                  centers.data_handle(),
+                                  centers_norm.data_handle(),
+                                  centers.extent(0),
+                                  centers.extent(1),
+                                  false);
 
   raft::linalg::transpose(dev_resources, centers, centers_transpose.view());
 
@@ -112,12 +112,9 @@ void compute_soar_labels(raft::resources const& dev_resources,
     soar_scores.view(),
     raft::sub_op());
 
-  raft::linalg::map(
-    dev_resources, soar_scores.view(), raft::sq_op{}, raft::make_const_mdspan(soar_scores.view()));
-
   raft::linalg::map(dev_resources,
                     soar_scores.view(),
-                    raft::mul_const_op<float>(lambda),
+                    raft::compose_op(raft::mul_const_op<float>(lambda), raft::sq_op{}),
                     raft::make_const_mdspan(soar_scores.view()));
 
   auto nc_dataset = raft::make_device_matrix_view<float, int64_t>(

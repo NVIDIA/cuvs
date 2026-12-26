@@ -34,31 +34,27 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/add.cuh>
-#include <raft/linalg/detail/qr.cuh>
 #include <raft/linalg/gemm.cuh>
 #include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/linalg/norm_types.hpp>
 #include <raft/linalg/normalize.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/matrix/linewise_op.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
-#include <raft/util/device_atomics.cuh>
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/pow2_utils.cuh>
-#include <raft/util/vectorized.cuh>
 
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
+#include <cub/device/device_scan.cuh>
 #include <cuda/stream>
+#include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cuda_fp16.h>
-#include <thrust/extrema.h>
 #include <thrust/iterator/transform_iterator.h>
-#include <thrust/scan.h>
-#include <thrust/sequence.h>
-#include <thrust/sort.h>
 
 #include <memory>
 #include <variant>
@@ -237,6 +233,15 @@ void flat_compute_residuals(
  * @return size of the largest cluster
  */
 template <typename IdxT>
+__global__ void fill_sequence_kernel(IdxT* out, IdxT n)
+{
+  for (IdxT i = static_cast<IdxT>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<IdxT>(gridDim.x) * blockDim.x) {
+    out[i] = i;
+  }
+}
+
+template <typename IdxT>
 auto calculate_offsets_and_indices(IdxT n_rows,
                                    uint32_t n_lists,
                                    const uint32_t* labels,
@@ -245,27 +250,63 @@ auto calculate_offsets_and_indices(IdxT n_rows,
                                    IdxT* data_indices,
                                    cuda::stream_ref stream) -> uint32_t
 {
-  auto exec_policy = rmm::exec_policy(stream);
+  cudaStream_t cs = stream.get();
   // Calculate the offsets
   IdxT cumsum = 0;
   raft::update_device(cluster_offsets, &cumsum, 1, stream);
-  thrust::inclusive_scan(
-    exec_policy, cluster_sizes, cluster_sizes + n_lists, cluster_offsets + 1, thrust::plus<>{});
+
+  size_t scan_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+    nullptr, scan_bytes, cluster_sizes, cluster_offsets + 1, n_lists, cs));
+  rmm::device_scalar<uint32_t> d_max_cluster_size(stream);
+  size_t max_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceReduce::Max(
+    nullptr, max_bytes, cluster_sizes, d_max_cluster_size.data(), n_lists, cs));
+  rmm::device_uvector<uint8_t> temp_buf(std::max(scan_bytes, max_bytes), stream);
+
+  RAFT_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+    temp_buf.data(), scan_bytes, cluster_sizes, cluster_offsets + 1, n_lists, cs));
   raft::update_host(&cumsum, cluster_offsets + n_lists, 1, stream);
-  uint32_t max_cluster_size = 0;
-  raft::update_host(&max_cluster_size,
-                    thrust::max_element(exec_policy, cluster_sizes, cluster_sizes + n_lists),
-                    1,
-                    stream);
-  stream.sync();
+  RAFT_CUDA_TRY(cub::DeviceReduce::Max(
+    temp_buf.data(), max_bytes, cluster_sizes, d_max_cluster_size.data(), n_lists, cs));
+  uint32_t max_cluster_size = d_max_cluster_size.value(stream);
   RAFT_EXPECTS(cumsum == n_rows, "cluster sizes do not add up.");
   RAFT_LOG_DEBUG("Max cluster size %d", max_cluster_size);
+
   // Group the row indices by cluster with a stable sort, so that the order of the rows within a
   // cluster (which decides the per-cluster training subsets) is the same in every build.
-  rmm::device_uvector<uint32_t> sorted_labels(n_rows, stream);
-  raft::copy(sorted_labels.data(), labels, n_rows, stream);
-  thrust::sequence(exec_policy, data_indices, data_indices + n_rows);
-  thrust::stable_sort_by_key(exec_policy, sorted_labels.begin(), sorted_labels.end(), data_indices);
+  if (n_rows > 0) {
+    rmm::device_uvector<IdxT> in_indices(n_rows, stream);
+    constexpr uint32_t kBlock = 256;
+    const uint32_t grid =
+      static_cast<uint32_t>(std::min<IdxT>(raft::ceildiv<IdxT>(n_rows, kBlock), 65535));
+    fill_sequence_kernel<IdxT><<<grid, kBlock, 0, cs>>>(in_indices.data(), n_rows);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+    rmm::device_uvector<uint32_t> sorted_labels(n_rows, stream);
+    size_t sort_bytes = 0;
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                  sort_bytes,
+                                                  labels,
+                                                  sorted_labels.data(),
+                                                  in_indices.data(),
+                                                  data_indices,
+                                                  n_rows,
+                                                  0,
+                                                  sizeof(uint32_t) * 8,
+                                                  cs));
+    if (sort_bytes > temp_buf.size()) { temp_buf.resize(sort_bytes, stream); }
+    RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp_buf.data(),
+                                                  sort_bytes,
+                                                  labels,
+                                                  sorted_labels.data(),
+                                                  in_indices.data(),
+                                                  data_indices,
+                                                  n_rows,
+                                                  0,
+                                                  sizeof(uint32_t) * 8,
+                                                  cs));
+  }
   return max_cluster_size;
 }
 

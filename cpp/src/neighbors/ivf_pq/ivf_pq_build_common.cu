@@ -15,6 +15,12 @@
 namespace cuvs::neighbors::ivf_pq {
 namespace detail {
 
+void row_normalize_l2(raft::resources const& handle, float* data, int64_t n_rows, int64_t n_cols)
+{
+  auto view = raft::make_device_matrix_view<float, int64_t>(data, n_rows, n_cols);
+  raft::linalg::row_normalize<raft::linalg::L2Norm>(handle, raft::make_const_mdspan(view), view);
+}
+
 void finalize_flat_residuals(
   raft::resources const& handle,
   float* residuals,

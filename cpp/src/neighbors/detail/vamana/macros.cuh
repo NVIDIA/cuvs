@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cuda_fp16.h>
 #include <type_traits>
 
@@ -31,11 +32,18 @@ __host__ __device__ inline int robust_prune_block_dim(int dim, int degree)
   return 256;
 }
 
+constexpr int sort_pairs_block_dim(int cands)
+{
+  return cands <= 128 ? 32 : (cands <= 256 ? 64 : (cands <= 512 ? 128 : 256));
+}
+
 /* Macros to compute the shared memory requirements for CUB primitives used by search and prune */
-#define COMPUTE_SMEM_SIZE(degree, visited_size, DEG, CANDS)                                     \
-  if (degree == DEG && visited_size <= CANDS && visited_size > CANDS / 2) {                     \
-    sort_smem_size = static_cast<int>(                                                          \
-      sizeof(typename cub::BlockMergeSort<DistPair<IdxT, accT>, 32, CANDS / 32>::TempStorage)); \
+#define COMPUTE_SMEM_SIZE(degree, visited_size, DEG, CANDS)                                                   \
+  if (degree == DEG && visited_size <= CANDS && visited_size > CANDS / 2) {                                   \
+    constexpr int kSortBlockDim = sort_pairs_block_dim(CANDS);                                                \
+    sort_smem_size              = static_cast<int>(sizeof(                                                    \
+      typename cub::BlockMergeSort<DistPair<IdxT, accT>, kSortBlockDim, CANDS / kSortBlockDim>:: \
+        TempStorage));                                                                           \
   }
 
 // Current supported sizes for degree and visited_size. Note that visited_size must be > degree

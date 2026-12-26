@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../sparse/neighbors/cross_component_nn.cuh"
 #include "detail/vamana/macros.cuh"
 #include "detail/vamana/vamana_build.cuh"
 #include "detail/vamana/vamana_structs.cuh"
@@ -11,9 +10,9 @@
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cub/device/device_select.cuh>
 
-#include <thrust/device_ptr.h>
-#include <thrust/unique.h>
+#include <cuda/iterator>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -22,10 +21,12 @@
 #include <raft/linalg/map.cuh>
 #include <raft/util/cudart_utils.hpp>
 
-#include <rmm/exec_policy.hpp>
+#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -35,14 +36,14 @@ namespace {
 
 /* Combines edge and candidate lists, removes duplicates, and sorts by distance
  * Uses CUB primitives, so needs to be templated. Called with Macros for supported sizes above */
-template <typename accT, typename IdxT, int CANDS>
+template <typename accT, typename IdxT, int CANDS, int BLOCK_DIM>
 __forceinline__ __device__ void sort_visited(
   QueryCandidates<IdxT, accT>* query,
-  typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, (CANDS / raft::WarpSize)>::
-    TempStorage* sort_mem)
+  typename cub::BlockMergeSort<DistPair<IdxT, accT>, BLOCK_DIM, (CANDS / BLOCK_DIM)>::TempStorage*
+    sort_mem)
 {
-  const int ELTS   = CANDS / raft::WarpSize;
-  using BlockSortT = cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, ELTS>;
+  constexpr int ELTS = CANDS / BLOCK_DIM;
+  using BlockSortT   = cub::BlockMergeSort<DistPair<IdxT, accT>, BLOCK_DIM, ELTS>;
   DistPair<IdxT, accT> tmp[ELTS];
   for (int i = 0; i < ELTS; i++) {
     tmp[i].idx  = query->ids[ELTS * threadIdx.x + i];
@@ -60,11 +61,10 @@ __forceinline__ __device__ void sort_visited(
   __syncthreads();
 }
 
-template <typename accT, typename IdxT, int CANDS>
+template <typename accT, typename IdxT, int CANDS, int BLOCK_DIM>
 __global__ void SortPairsKernel(void* query_list_ptr, int num_queries)
 {
-  using BlockSortT =
-    cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, CANDS / raft::WarpSize>;
+  using BlockSortT = cub::BlockMergeSort<DistPair<IdxT, accT>, BLOCK_DIM, CANDS / BLOCK_DIM>;
   extern __shared__ __align__(alignof(typename BlockSortT::TempStorage)) char smem[];
   auto& sort_mem = reinterpret_cast<typename BlockSortT::TempStorage&>(smem);
 
@@ -73,7 +73,7 @@ __global__ void SortPairsKernel(void* query_list_ptr, int num_queries)
 
   for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
     __syncthreads();
-    sort_visited<accT, IdxT, CANDS>(&query_list[i], &sort_mem);
+    sort_visited<accT, IdxT, CANDS, BLOCK_DIM>(&query_list[i], &sort_mem);
   }
 }
 
@@ -249,9 +249,10 @@ CUVS_EXPORT void launch_sort_pairs(void* query_list_ptr,
                                    cudaStream_t stream)
 {
   auto launch = [&](auto cands_tag) {
-    constexpr int kCands = decltype(cands_tag)::value;
-    SortPairsKernel<accT, IdxT, kCands>
-      <<<num_blocks, blockD, sort_smem_size, stream>>>(query_list_ptr, num_queries);
+    constexpr int kCands    = decltype(cands_tag)::value;
+    constexpr int kBlockDim = sort_pairs_block_dim(kCands);
+    SortPairsKernel<accT, IdxT, kCands, kBlockDim>
+      <<<num_blocks, kBlockDim, sort_smem_size, stream>>>(query_list_ptr, num_queries);
   };
   if (topk <= 64 && topk > 32) {
     launch(std::integral_constant<int, 64>{});
@@ -291,22 +292,21 @@ CUVS_EXPORT std::pair<size_t, size_t> get_reverse_edge_temp_storage_bytes(
   int max_batchsize,
   cudaStream_t stream)
 {
+  RAFT_EXPECTS(max_total_edges <= std::numeric_limits<int>::max(),
+               "max_total_edges (%ld) exceeds INT_MAX",
+               static_cast<long>(max_total_edges));
+  const int max_edges_i32        = static_cast<int>(max_total_edges);
   size_t temp_storage_bytes_dist = 0;
   size_t temp_storage_bytes_edge = 0;
   cub::DeviceMergeSort::SortPairs(nullptr,
                                   temp_storage_bytes_dist,
                                   edge_dist_pair,
                                   edge_src,
-                                  max_total_edges,
+                                  max_edges_i32,
                                   CmpDist<IdxT, accT>(),
                                   stream);
-  cub::DeviceMergeSort::SortPairs(nullptr,
-                                  temp_storage_bytes_edge,
-                                  edge_dest,
-                                  edge_src,
-                                  max_total_edges,
-                                  CmpEdge<IdxT>(),
-                                  stream);
+  cub::DeviceMergeSort::SortPairs(
+    nullptr, temp_storage_bytes_edge, edge_dest, edge_src, max_edges_i32, CmpEdge<IdxT>(), stream);
   size_t temp_storage_bytes = std::max(temp_storage_bytes_dist, temp_storage_bytes_edge);
 
   size_t scan_temp_bytes = 0;
@@ -380,18 +380,31 @@ CUVS_EXPORT ReverseEdgesResult<IdxT> prepare_reverse_edges(raft::resources const
   cub::DeviceMergeSort::SortPairs(
     temp_sort_storage, temp_storage_bytes, edge_dest, edge_src, total_edges, CmpEdge<IdxT>(), cs);
 
-  // Get number of unique node destinations
-  IdxT unique_dests = cuvs::sparse::neighbors::get_n_components(edge_dest, total_edges, cs);
-
-  // Find which node IDs have reverse edges and their indices in the reverse edge list
-  raft::copy(edge_dest_vec, edge_dest, total_edges, stream);
+  // Find unique sorted destinations and the starting index of each run in one pass
   auto unique_indices = raft::make_device_vector<int>(res, total_edges);
-  raft::linalg::map_offset(res, unique_indices.view(), raft::identity_op{});
-
-  thrust::unique_by_key(rmm::exec_policy_nosync(stream, large_ws),
-                        thrust::device_pointer_cast(edge_dest_vec),
-                        thrust::device_pointer_cast(edge_dest_vec + total_edges),
-                        thrust::device_pointer_cast(unique_indices.data_handle()));
+  rmm::device_scalar<int> d_num_unique(stream, large_ws);
+  auto idx_iter            = cuda::counting_iterator<int>{0};
+  size_t unique_temp_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceSelect::UniqueByKey(nullptr,
+                                               unique_temp_bytes,
+                                               edge_dest,
+                                               idx_iter,
+                                               edge_dest_vec,
+                                               unique_indices.data_handle(),
+                                               d_num_unique.data(),
+                                               total_edges,
+                                               cs));
+  rmm::device_uvector<uint8_t> unique_temp(unique_temp_bytes, stream, large_ws);
+  RAFT_CUDA_TRY(cub::DeviceSelect::UniqueByKey(unique_temp.data(),
+                                               unique_temp_bytes,
+                                               edge_dest,
+                                               idx_iter,
+                                               edge_dest_vec,
+                                               unique_indices.data_handle(),
+                                               d_num_unique.data(),
+                                               total_edges,
+                                               cs));
+  IdxT unique_dests = static_cast<IdxT>(d_num_unique.value(stream));
 
   return ReverseEdgesResult<IdxT>{total_edges, unique_dests, std::move(unique_indices)};
 }
