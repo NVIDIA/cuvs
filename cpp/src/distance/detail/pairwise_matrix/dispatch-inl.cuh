@@ -33,11 +33,12 @@
 
 namespace cuvs::distance::detail {
 
-// This forward-declaration ensures that we do not need to include
-// dispatch_sm80.cuh if we are not calling it in practice. This makes compiling
-// all the non-CUTLASS based distance instantiations faster. For CUTLASS-based
-// distances, dispatch_sm80.cuh has to be included by the file including this
-// file.
+// Forward-declared so non-CUTLASS and forwarding .cpp TUs do not include dispatch_sm80.cuh.
+template <typename DataT, typename AccT, typename OutT, typename FinOpT>
+bool try_pairwise_matrix_sm80_dispatch(pairwise_cutlass_mode mode,
+                                       pairwise_matrix_params<int64_t, DataT, OutT, FinOpT> params,
+                                       cudaStream_t stream);
+
 template <typename OpT,
           typename IdxT,
           typename DataT,
@@ -65,6 +66,21 @@ __global__ void pairwise_matrix_arch_probe_kernel()
 #endif
 
 #ifndef __CUDACC__
+extern template bool try_pairwise_matrix_sm80_dispatch<float, float, float, raft::identity_op>(
+  pairwise_cutlass_mode,
+  pairwise_matrix_params<int64_t, float, float, raft::identity_op>,
+  cudaStream_t);
+
+extern template bool try_pairwise_matrix_sm80_dispatch<double, double, double, raft::identity_op>(
+  pairwise_cutlass_mode,
+  pairwise_matrix_params<int64_t, double, double, raft::identity_op>,
+  cudaStream_t);
+
+extern template bool try_pairwise_matrix_sm80_dispatch<half, float, float, raft::identity_op>(
+  pairwise_cutlass_mode,
+  pairwise_matrix_params<int64_t, half, float, raft::identity_op>,
+  cudaStream_t);
+
 template <typename OpT,
           typename DataT,
           typename AccT,
@@ -184,6 +200,33 @@ void pairwise_matrix_dispatch(OpT distance_op,
     constexpr bool cutlass_op_unavailable = !ops::has_cutlass_op<OpT>::value;
 
     if constexpr (cutlass_op_unavailable) {
+      pairwise_matrix_jit_dispatch(distance_op, params, stream);
+    } else if constexpr (std::is_same_v<FinOpT, raft::identity_op> &&
+                         (std::is_same_v<OpT, ops::l2_exp_distance_op<DataT, AccT, IdxT>> ||
+                          std::is_same_v<OpT, ops::cosine_distance_op<DataT, AccT, IdxT>>) &&
+                         (std::is_same_v<DataT, float> || std::is_same_v<DataT, double> ||
+                          std::is_same_v<DataT, half>)) {
+      pairwise_cutlass_mode mode = pairwise_cutlass_mode::cosine;
+      if constexpr (std::is_same_v<OpT, ops::l2_exp_distance_op<DataT, AccT, IdxT>>) {
+        mode = distance_op.sqrt ? pairwise_cutlass_mode::l2_sqrt : pairwise_cutlass_mode::l2;
+      }
+      pairwise_matrix_params<int64_t, DataT, OutT, FinOpT> params64{
+        static_cast<int64_t>(params.m),
+        static_cast<int64_t>(params.n),
+        static_cast<int64_t>(params.k),
+        static_cast<int64_t>(params.ldx),
+        static_cast<int64_t>(params.ldy),
+        static_cast<int64_t>(params.ld_out),
+        params.x,
+        params.y,
+        params.x_norm,
+        params.y_norm,
+        params.out,
+        params.fin_op,
+        params.is_row_major};
+      if (try_pairwise_matrix_sm80_dispatch<DataT, AccT, OutT, FinOpT>(mode, params64, stream)) {
+        return;
+      }
       pairwise_matrix_jit_dispatch(distance_op, params, stream);
     } else {
 #ifdef __CUDACC__

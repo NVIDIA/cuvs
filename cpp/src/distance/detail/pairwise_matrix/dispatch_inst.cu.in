@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -32,3 +32,11 @@ cuvs::distance::detail::pairwise_matrix_dispatch<op_t, data_t, acc_t, out_t, fin
   fin_op_t fin_op,
   cudaStream_t stream,
   bool is_row_major);
+
+#ifdef CUVS_PAIRWISE_MATRIX_HAS_SM80_DISPATCH
+template bool
+cuvs::distance::detail::try_pairwise_matrix_sm80_dispatch<data_t, acc_t, out_t, fin_op_t>(
+  cuvs::distance::detail::pairwise_cutlass_mode mode,
+  cuvs::distance::detail::pairwise_matrix_params<int64_t, data_t, out_t, fin_op_t> params,
+  cudaStream_t stream);
+#endif

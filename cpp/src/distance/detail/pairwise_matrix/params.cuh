@@ -4,9 +4,12 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <utility>
 
 namespace cuvs::distance::detail {
+
+enum class pairwise_cutlass_mode : uint8_t { l2, l2_sqrt, cosine };
 
 template <typename IdxT, typename DataT, typename OutT, typename FinOpT>
 struct pairwise_matrix_params {

@@ -42,8 +42,8 @@
       {
         "op_type": "cuvs::distance::detail::ops::cosine_distance_op",
         "op_abbrev": "cosine",
-        "arch_includes": "#include <distance/detail/pairwise_matrix/dispatch_sm80.cuh>",
-        "file_ext": "cu"
+        "arch_includes": "",
+        "file_ext": "cpp"
       },
       {
         "op_type": "cuvs::distance::detail::ops::hamming_distance_op",
