@@ -167,6 +167,8 @@ navigation:
                 path: "./pages/neighbors/bruteforce.md"
               - page: "CAGRA"
                 path: "./pages/neighbors/cagra.md"
+              - page: "HNSW to CAGRA with Faiss"
+                path: "./pages/neighbors/hnsw_to_cagra.md"
               - page: "IVF-Flat"
                 path: "./pages/neighbors/ivfflat.md"
               - page: "IVF-PQ"
