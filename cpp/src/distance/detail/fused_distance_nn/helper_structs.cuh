@@ -7,7 +7,6 @@
 
 #include "../distance_ops/l2_exp.cuh"     // ops::l2_exp_distance_op
 #include "../pairwise_distance_base.cuh"  // PairwiseDistances
-#include "cutlass_base.cuh"
 #include "simt_kernel.cuh"
 #include <raft/core/kvp.hpp>             // raft::KeyValuePair
 #include <raft/core/operators.hpp>       // raft::identity_op

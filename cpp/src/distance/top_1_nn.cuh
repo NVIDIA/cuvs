@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "detail/fused_distance_nn.cuh"
+#include "detail/top_1_nn_types.hpp"
 
 #include <cuvs/core/export.hpp>
 

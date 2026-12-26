@@ -6,6 +6,7 @@
 #include "../test_utils.cuh"
 #include "distance_nn_helper.cuh"
 
+#include "../../src/distance/detail/fused_distance_nn.cuh"
 #include "../../src/distance/top_1_nn.cuh"
 #include "../../src/distance/unfused_distance_nn.cuh"
 

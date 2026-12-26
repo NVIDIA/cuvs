@@ -9,8 +9,8 @@
 #include <cuvs/cluster/kmeans.hpp>
 
 #include "../../core/nvtx.hpp"
+#include "../../distance/detail/fused_distance_nn/fused_bitwise_hamming_nn.cuh"
 #include "../../distance/distance.cuh"
-#include "../../distance/fused_distance_nn.cuh"
 
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/logger.hpp>
@@ -240,22 +240,18 @@ inline void predict_bitwise_hamming(const raft::resources& handle,
   raft::KeyValuePair<IdxT, uint32_t> initial_value(0, std::numeric_limits<uint32_t>::max());
   raft::matrix::fill(handle, minClusterAndDistance.view(), initial_value);
 
-  cuvs::distance::fusedDistanceNNMinReduce<uint8_t, raft::KeyValuePair<IdxT, uint32_t>, IdxT>(
+  cuvs::distance::detail::fusedBitwiseHammingNNMinReduce<raft::KeyValuePair<IdxT, uint32_t>, IdxT>(
     handle,
     minClusterAndDistance.data_handle(),
     dataset,
     centers,
-    nullptr,
-    nullptr,
     n_rows,
     n_clusters,
     dim,
     (void*)workspace.data_handle(),
     false,
-    false,
     true,
-    params.metric,
-    0.0f);
+    params.metric);
 
   raft::linalg::map(handle,
                     raft::make_const_mdspan(minClusterAndDistance.view()),
