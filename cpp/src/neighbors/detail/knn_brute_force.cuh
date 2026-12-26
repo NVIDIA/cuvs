@@ -17,6 +17,7 @@
 #include "./haversine_distance.cuh"
 #include "./knn_utils.cuh"
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/bitmap.cuh>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_csr_matrix.hpp>
@@ -37,7 +38,6 @@
 #include <raft/sparse/linalg/masked_matmul.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
-#include <raft/util/popc.cuh>
 
 #include <cuda/iterator>
 #include <cuda_fp16.h>
@@ -145,37 +145,28 @@ void tiled_brute_force_knn(const raft::resources& handle,
     if (!precomputed_search_norms) { search_norms.resize(m, stream); }
     if (!precomputed_index_norms) { index_norms.resize(n, stream); }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
-    if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-      if (!precomputed_search_norms) {
+    const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+    auto compute_norms   = [&](const ElementType* ptr, DistanceT* out, IndexType rows) {
+      if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<ElementType, DistanceT>) {
+        cuvs::core::detail::row_l2_norm(
+          handle, ptr, out, static_cast<int64_t>(rows), static_cast<int64_t>(d), take_sqrt);
+      } else if (take_sqrt) {
         raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
           handle,
           raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
-            search, m, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(search_norms.data(), m),
+            ptr, rows, d),
+          raft::make_device_vector_view<DistanceT, IndexType>(out, rows),
           raft::sqrt_op{});
-      }
-      if (!precomputed_index_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(index, n, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(index_norms.data(), n),
-          raft::sqrt_op{});
-      }
-    } else {
-      if (!precomputed_search_norms) {
+      } else {
         raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
           handle,
           raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
-            search, m, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(search_norms.data(), m));
+            ptr, rows, d),
+          raft::make_device_vector_view<DistanceT, IndexType>(out, rows));
       }
-      if (!precomputed_index_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(index, n, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(index_norms.data(), n));
-      }
-    }
+    };
+    if (!precomputed_search_norms) { compute_norms(search, search_norms.data(), m); }
+    if (!precomputed_index_norms) { compute_norms(index, index_norms.data(), n); }
     pairwise_metric = cuvs::distance::DistanceType::InnerProduct;
   }
   // Precomputed norms that aren't 16-byte aligned, such as a slice of a larger vector, would make
@@ -784,12 +775,22 @@ void brute_force_search_gathered(
 
   // 2. compact those rows, and their norms, into a dense dataset
   auto gathered = raft::make_device_matrix<T, IdxT, raft::row_major>(res, n_pass, dim);
-  raft::matrix::gather(
-    res,
-    raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
-      idx.dataset().data_handle(), n_dataset, dim),
-    raft::make_device_vector_view<const IdxT, IdxT>(passing.data_handle(), n_pass),
-    gathered.view());
+  if constexpr (std::is_same_v<IdxT, int64_t> &&
+                cuvs::core::detail::is_precompiled_row_copy_type_v<T>) {
+    cuvs::core::detail::gather_rows_device(
+      res,
+      raft::make_device_matrix_view<const T, int64_t, raft::row_major>(
+        idx.dataset().data_handle(), n_dataset, dim),
+      raft::make_device_vector_view<const int64_t, int64_t>(passing.data_handle(), n_pass),
+      gathered.view());
+  } else {
+    raft::matrix::gather(
+      res,
+      raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
+        idx.dataset().data_handle(), n_dataset, dim),
+      raft::make_device_vector_view<const IdxT, IdxT>(passing.data_handle(), n_pass),
+      gathered.view());
+  }
 
   auto gathered_norms =
     raft::make_device_vector<DistanceT, IdxT>(res, idx.has_norms() ? n_pass : 0);
@@ -880,14 +881,22 @@ void brute_force_search_filtered(
     if (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap) {
       auto actual_filter =
         dynamic_cast<const cuvs::neighbors::filtering::bitmap_filter<BitsT, int64_t>*>(filter);
-      nnz_h = actual_filter->view().count(res);
+      if constexpr (std::is_same_v<BitsT, uint32_t>) {
+        nnz_h = static_cast<IdxT>(cuvs::core::detail::bitset_count(res, actual_filter->view()));
+      } else {
+        nnz_h = actual_filter->view().count(res);
+      }
       return actual_filter->view();
     }
     if (filter_type == cuvs::neighbors::filtering::FilterType::Bitset) {
       auto actual_filter =
         dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<BitsT, int64_t>*>(filter);
-      n_pass = actual_filter->view().count(res);
-      nnz_h  = n_queries * (*n_pass);
+      if constexpr (std::is_same_v<BitsT, uint32_t>) {
+        n_pass = static_cast<IdxT>(cuvs::core::detail::bitset_count(res, actual_filter->view()));
+      } else {
+        n_pass = actual_filter->view().count(res);
+      }
+      nnz_h = n_queries * (*n_pass);
       return actual_filter->view();
     }
     RAFT_FAIL("Unsupported sample filter type");
@@ -956,19 +965,24 @@ void brute_force_search_filtered(
     if (metric == cuvs::distance::DistanceType::L2Expanded ||
         metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
         metric == cuvs::distance::DistanceType::CosineExpanded) {
-      if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-        if (!query_norms) {
-          query_norms_ = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
+      if (!query_norms) {
+        query_norms_         = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
+        const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+        if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, DistanceT>) {
+          cuvs::core::detail::row_l2_norm(res,
+                                          queries.data_handle(),
+                                          query_norms_->data_handle(),
+                                          static_cast<int64_t>(n_queries),
+                                          static_cast<int64_t>(dim),
+                                          take_sqrt);
+        } else if (take_sqrt) {
           raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
             res,
             raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
               queries.data_handle(), n_queries, dim),
             query_norms_->view(),
             raft::sqrt_op{});
-        }
-      } else {
-        if (!query_norms) {
-          query_norms_ = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
+        } else {
           raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
             res,
             raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
@@ -1075,7 +1089,15 @@ std::optional<raft::device_vector<DistT, int64_t>> compute_dataset_norms(
     // Updating to an empty dataset must also discard the old norms without launching a reduction.
     if (dataset.extent(0) == 0) { return norms; }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
-    if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+    const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+    if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, DistT>) {
+      cuvs::core::detail::row_l2_norm(res,
+                                      dataset_view.data_handle(),
+                                      norms->data_handle(),
+                                      dataset_view.extent(0),
+                                      dataset_view.extent(1),
+                                      take_sqrt);
+    } else if (take_sqrt) {
       raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
         res, dataset_view, norms->view(), raft::sqrt_op{});
     } else {

@@ -17,13 +17,13 @@
 #include <cuvs/util/file_io.hpp>
 #include <raft/util/integer_utils.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cuvs/selection/select_k.hpp>
 #include <raft/core/cublas_macros.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/detail/cublaslt_wrappers.hpp>
-#include <raft/linalg/norm.cuh>
 #include <raft/linalg/unary_op.cuh>
 
 #include <rmm/device_buffer.hpp>
@@ -216,8 +216,12 @@ void IVFGPU::compute_centroid_norms()
   centroid_norms_     = raft::make_device_vector<float, int64_t>(handle_, num_centroids);
   auto centroids_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
     initializer->GetCentroid(0), num_centroids, num_padded_dim);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    handle_, centroids_view, centroid_norms_.view());
+  cuvs::core::detail::row_l2_norm(handle_,
+                                  centroids_view.data_handle(),
+                                  centroid_norms_.data_handle(),
+                                  centroids_view.extent(0),
+                                  centroids_view.extent(1),
+                                  false);
 }
 
 void IVFGPU::init_clusters(const std::vector<size_t>& cluster_sizes)
@@ -1001,10 +1005,12 @@ void IVFGPU::PrepareClusterSearchInputs(
   //  (2) outer_add writes (q_norm + c_norm) into centroid_distances, overwriting the prior
   //      uninitialized contents of the freshly-allocated SearcherGPU scratch buffer
   //  (3) matmul with beta=1 accumulates -2 * Q * C^T on top
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    searcher_handle,
-    queries,
-    raft::make_device_vector_view<float, int64_t>(searcher.get_q_norms(), batch_size));
+  cuvs::core::detail::row_l2_norm(searcher_handle,
+                                  queries.data_handle(),
+                                  searcher.get_q_norms(),
+                                  queries.extent(0),
+                                  queries.extent(1),
+                                  false);
   cuvs::spatial::knn::detail::utils::outer_add(searcher.get_q_norms(),
                                                batch_size,
                                                centroid_norms_.data_handle(),

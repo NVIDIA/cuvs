@@ -16,13 +16,13 @@
 #include <cuvs/neighbors/ivf_binary.hpp>
 #include <cuvs/preprocessing/quantize/binary.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/copy.cuh>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/linalg/add.cuh>
 #include <raft/linalg/map.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -107,13 +107,12 @@ inline void extend(raft::resources const& handle,
              old_list_sizes_dev.view(),
              raft::make_device_vector_view<const uint32_t, int64_t>(list_sizes_ptr, n_lists));
 
-  raft::stats::histogram<uint32_t, int64_t>(raft::stats::HistTypeAuto,
-                                            reinterpret_cast<int32_t*>(list_sizes_ptr),
-                                            int64_t(n_lists),
-                                            labels.data_handle(),
-                                            n_rows,
-                                            1,
-                                            stream.get());
+  cuvs::core::detail::histogram_auto_u32(stream.get(),
+                                         reinterpret_cast<int32_t*>(list_sizes_ptr),
+                                         static_cast<int64_t>(n_lists),
+                                         labels.data_handle(),
+                                         n_rows,
+                                         1);
   raft::linalg::add(handle,
                     raft::make_device_vector_view<const uint32_t, int64_t>(list_sizes_ptr, n_lists),
                     raft::make_device_vector_view<const uint32_t, int64_t>(

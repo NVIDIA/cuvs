@@ -10,6 +10,7 @@
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -25,7 +26,6 @@
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/map_then_reduce.cuh>
 #include <raft/linalg/matrix_vector_op.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/linalg/reduce_cols_by_key.cuh>
 #include <raft/linalg/reduce_rows_by_key.cuh>
 #include <raft/matrix/gather.cuh>
@@ -70,7 +70,12 @@ void compute_row_l2_norms(raft::resources const& handle,
                           raft::device_matrix_view<const DataT, IndexT> X,
                           raft::device_vector_view<DataT, IndexT> norms)
 {
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, norms);
+  cuvs::core::detail::row_l2_norm(handle,
+                                  X.data_handle(),
+                                  norms.data_handle(),
+                                  static_cast<int64_t>(X.extent(0)),
+                                  static_cast<int64_t>(X.extent(1)),
+                                  false);
 }
 
 template <typename IndexT>

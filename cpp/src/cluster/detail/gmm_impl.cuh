@@ -10,6 +10,7 @@
 #include <cuvs/cluster/gmm.hpp>
 #include <cuvs/cluster/kmeans.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -23,7 +24,6 @@
 #include <raft/linalg/reduce.cuh>
 #include <raft/random/rng.cuh>
 #include <raft/random/rng_state.hpp>
-#include <raft/random/sample_without_replacement.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
@@ -836,14 +836,7 @@ T mean_device(raft::resources const& handle, const T* v, int n)
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   rmm::device_scalar<T> d_sum(stream);
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-    handle,
-    raft::make_device_matrix_view<const T, int64_t>(v, 1, (int64_t)n),
-    raft::make_device_vector_view<T, int64_t>(d_sum.data(), 1),
-    T(0),
-    false,
-    raft::identity_op(),
-    raft::add_op());
+  cuvs::core::detail::row_sum(handle, v, d_sum.data(), 1, static_cast<int64_t>(n));
   return d_sum.value(stream) / T(n);
 }
 
@@ -973,7 +966,7 @@ void fit_impl(raft::resources const& handle,
         kmeans_assign<T>(handle, params, X, n, d, K, init_seed, km_labels.data());
       } else if (im == init_method::RandomFromData) {
         rfd_idx.resize(K, stream);
-        auto idx = raft::random::excess_subsample<int, int>(handle, rng, n, K);
+        auto idx = cuvs::core::detail::excess_subsample_i32(handle, rng, n, K);
         raft::copy(rfd_idx.data(), idx.data_handle(), K, stream);
       }
       auto fill_init_resp = [&](int t0, int nt) {

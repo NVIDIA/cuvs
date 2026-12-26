@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cub/device/device_histogram.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
@@ -23,7 +24,6 @@
 #include <raft/linalg/matrix_vector.cuh>
 #include <raft/linalg/matrix_vector_op.cuh>
 #include <raft/linalg/multiply.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/linalg/power.cuh>
 #include <raft/linalg/reduce.cuh>
 #include <raft/linalg/transpose.cuh>
@@ -218,8 +218,8 @@ void compute_avq_centroid(raft::resources const& dev_resources,
   // Compute and scale norms
   auto norms = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
 
-  raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
-    dev_resources, raft::make_const_mdspan(x), norms.view());
+  cuvs::core::detail::row_l2_norm(
+    dev_resources, x.data_handle(), norms.data_handle(), x.extent(0), x.extent(1), false);
 
   // Compute || x_i || ^ 0.5 * (eta -3)
   auto norms_eta_3 = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));

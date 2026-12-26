@@ -552,11 +552,22 @@ void compute_row_l2_norm(const raft::resources& handle,
                          IdxT dim,
                          FinOpT norm_fin_op)
 {
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    handle,
-    raft::make_device_matrix_view<const MathT, IdxT, raft::row_major>(dataset_ptr, n_rows, dim),
-    raft::make_device_vector_view<MathT, IdxT>(dataset_norm, n_rows),
-    norm_fin_op);
+  if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<MathT, MathT> &&
+                (std::is_same_v<FinOpT, raft::identity_op> ||
+                 std::is_same_v<FinOpT, raft::sqrt_op>)) {
+    cuvs::core::detail::row_l2_norm(handle,
+                                    dataset_ptr,
+                                    dataset_norm,
+                                    static_cast<int64_t>(n_rows),
+                                    static_cast<int64_t>(dim),
+                                    std::is_same_v<FinOpT, raft::sqrt_op>);
+  } else {
+    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+      handle,
+      raft::make_device_matrix_view<const MathT, IdxT, raft::row_major>(dataset_ptr, n_rows, dim),
+      raft::make_device_vector_view<MathT, IdxT>(dataset_norm, n_rows),
+      norm_fin_op);
+  }
 }
 
 template <typename IdxT, typename FinOpT>
@@ -567,14 +578,27 @@ void compute_row_l2_norm_half(const raft::resources& handle,
                               IdxT dim,
                               FinOpT norm_fin_op)
 {
-  auto stream = raft::resource::get_cuda_stream(handle);
-  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-    dataset_norm, dataset, dim, n_rows, stream.get());
-  auto norms = raft::make_device_vector_view<float, IdxT>(dataset_norm, n_rows);
-  raft::linalg::map(handle,
-                    norms,
-                    norm_fin_op,
-                    raft::make_device_vector_view<const float, IdxT>(dataset_norm, n_rows));
+  if constexpr (std::is_same_v<FinOpT, raft::identity_op> ||
+                std::is_same_v<FinOpT, raft::sqrt_op>) {
+    cuvs::core::detail::row_l2_norm(handle,
+                                    dataset,
+                                    dataset_norm,
+                                    static_cast<int64_t>(n_rows),
+                                    static_cast<int64_t>(dim),
+                                    std::is_same_v<FinOpT, raft::sqrt_op>);
+  } else {
+    cuvs::core::detail::row_l2_norm(handle,
+                                    dataset,
+                                    dataset_norm,
+                                    static_cast<int64_t>(n_rows),
+                                    static_cast<int64_t>(dim),
+                                    false);
+    auto norms = raft::make_device_vector_view<float, IdxT>(dataset_norm, n_rows);
+    raft::linalg::map(handle,
+                      norms,
+                      norm_fin_op,
+                      raft::make_device_vector_view<const float, IdxT>(dataset_norm, n_rows));
+  }
 }
 
 /** Computes the L2 norm of the dataset, converting to MathT if necessary */
@@ -683,19 +707,12 @@ bool predict_core_half(const raft::resources& handle,
                       raft::make_device_vector_view<half, IdxT>(
                         scratch.centers.data(), static_cast<IdxT>(scratch.centers.size())),
                       raft::cast_op<half>{});
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(scratch.centers_norm.data(),
-                                                      scratch.centers.data(),
-                                                      native_dim,
-                                                      native_clusters,
-                                                      stream.get());
-    if (params.metric == cuvs::distance::DistanceType::CosineExpanded) {
-      raft::linalg::map(handle,
-                        raft::make_device_vector_view<float, NativeIdxT>(
-                          scratch.centers_norm.data(), native_clusters),
-                        raft::sqrt_op{},
-                        raft::make_device_vector_view<const float, NativeIdxT>(
-                          scratch.centers_norm.data(), native_clusters));
-    }
+    cuvs::core::detail::row_l2_norm(handle,
+                                    scratch.centers.data(),
+                                    scratch.centers_norm.data(),
+                                    static_cast<int64_t>(native_clusters),
+                                    static_cast<int64_t>(native_dim),
+                                    params.metric == cuvs::distance::DistanceType::CosineExpanded);
     scratch.centers_ready = true;
   }
 

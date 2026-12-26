@@ -7,6 +7,7 @@
 #include "../../../distance/masked_nn.cuh"
 #include <cuvs/distance/distance.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -340,10 +341,19 @@ void perform_1nn(raft::resources const& handle,
     colors_group_idxs.data_handle() + 1, n_components);
 
   auto x_norm = raft::make_device_vector<value_t, value_idx>(handle, (value_idx)n_rows);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    handle,
-    raft::make_device_matrix_view<const value_t, value_idx, raft::row_major>(X, n_rows, n_cols),
-    x_norm.view());
+  if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<value_t, value_t>) {
+    cuvs::core::detail::row_l2_norm(handle,
+                                    X,
+                                    x_norm.data_handle(),
+                                    static_cast<int64_t>(n_rows),
+                                    static_cast<int64_t>(n_cols),
+                                    false);
+  } else {
+    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+      handle,
+      raft::make_device_matrix_view<const value_t, value_idx, raft::row_major>(X, n_rows, n_cols),
+      x_norm.view());
+  }
 
   auto adj     = raft::make_device_matrix<bool, value_idx>(handle, row_batch_size, n_components);
   using OutT   = raft::KeyValuePair<value_idx, value_t>;

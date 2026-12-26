@@ -14,6 +14,7 @@
 #include <cuvs/neighbors/ivf_flat.hpp>
 
 #include "../../cluster/kmeans_balanced.cuh"
+#include "../../core/detail/shared_primitives.hpp"
 #include "../detail/ann_utils.cuh"
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -31,7 +32,6 @@
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/norm.cuh>
 #include <raft/matrix/init.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/pow2_utils.cuh>
 
@@ -256,13 +256,12 @@ void extend(raft::resources const& handle,
       if (enable_prefetch) { raft::resource::sync_stream(handle); }
     }
   } else {
-    raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+    cuvs::core::detail::histogram_auto_u32(stream.get(),
                                            reinterpret_cast<int32_t*>(list_sizes_ptr),
-                                           IdxT(n_lists),
+                                           static_cast<int64_t>(n_lists),
                                            new_labels.data_handle(),
-                                           n_rows,
-                                           1,
-                                           stream.get());
+                                           static_cast<int64_t>(n_rows),
+                                           1);
     raft::linalg::add(handle,
                       raft::make_device_vector_view<const uint32_t, IdxT>(list_sizes_ptr, n_lists),
                       raft::make_device_vector_view<const uint32_t, IdxT>(
@@ -345,31 +344,23 @@ void extend(raft::resources const& handle,
   if (!index->center_norms().has_value()) {
     index->allocate_center_norms(handle);
     if (index->center_norms().has_value()) {
-      auto centers_view = raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(
-        index->centers().data_handle(), n_lists, dim);
-      auto norms_view = raft::make_device_vector_view<float, uint32_t>(
-        index->center_norms()->data_handle(), n_lists);
-      if (index->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centers_view, norms_view, raft::sqrt_op{});
-      } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centers_view, norms_view);
-      }
+      cuvs::core::detail::row_l2_norm(
+        handle,
+        index->centers().data_handle(),
+        index->center_norms()->data_handle(),
+        static_cast<int64_t>(n_lists),
+        static_cast<int64_t>(dim),
+        index->metric() == cuvs::distance::DistanceType::CosineExpanded);
       RAFT_LOG_TRACE_VEC(index->center_norms()->data_handle(), std::min<uint32_t>(dim, 20));
     }
   } else if (index->center_norms().has_value() && index->adaptive_centers()) {
-    auto centers_view = raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(
-      index->centers().data_handle(), n_lists, dim);
-    auto norms_view =
-      raft::make_device_vector_view<float, uint32_t>(index->center_norms()->data_handle(), n_lists);
-    if (index->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle, centers_view, norms_view, raft::sqrt_op{});
-    } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle, centers_view, norms_view);
-    }
+    cuvs::core::detail::row_l2_norm(
+      handle,
+      index->centers().data_handle(),
+      index->center_norms()->data_handle(),
+      static_cast<int64_t>(n_lists),
+      static_cast<int64_t>(dim),
+      index->metric() == cuvs::distance::DistanceType::CosineExpanded);
     RAFT_LOG_TRACE_VEC(index->center_norms()->data_handle(), std::min<uint32_t>(dim, 20));
   }
 }

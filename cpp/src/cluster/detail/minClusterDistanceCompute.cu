@@ -5,6 +5,7 @@
 
 #include "../../distance/top_1_nn.cuh"
 #include "kmeans_common.cuh"
+#include <raft/linalg/coalesced_reduction.cuh>
 
 #include <raft/matrix/init.cuh>
 #include <raft/util/integer_utils.hpp>
@@ -296,16 +297,12 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
         break;
       case Top1nnNormPolicy::Native: {
         auto native_norms = [&](raft::device_matrix_view<const DataT, IndexT> matrix, DataT* out) {
-          auto rows = raft::make_device_matrix_view<const DataT, int64_t>(
-            matrix.data_handle(), matrix.extent(0), matrix.extent(1));
-          auto out_view = raft::make_device_vector_view<DataT, int64_t>(out, rows.extent(0));
-          if (take_sqrt) {
-            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-              handle, rows, out_view, raft::sqrt_op{});
-          } else {
-            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-              handle, rows, out_view);
-          }
+          cuvs::core::detail::row_l2_norm(handle,
+                                          matrix.data_handle(),
+                                          out,
+                                          static_cast<int64_t>(matrix.extent(0)),
+                                          static_cast<int64_t>(matrix.extent(1)),
+                                          take_sqrt);
         };
         if (need_compute_x_norms) { native_norms(X, computed_x_norm); }
         native_norms(centroids, y_norm);
@@ -518,17 +515,12 @@ void minClusterDistanceCompute(
     }
     if (y_norm == nullptr) {
       L2NormBuf_OR_DistBuf.resize(n_clusters, stream);
-      auto centroids_rows = raft::make_device_matrix_view<const DataT, int64_t>(
-        centroids_const.data_handle(), centroids_const.extent(0), centroids_const.extent(1));
-      auto centroids_norm =
-        raft::make_device_vector_view<DataT, int64_t>(L2NormBuf_OR_DistBuf.data(), n_clusters);
-      if (take_sqrt) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_rows, centroids_norm, raft::sqrt_op{});
-      } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_rows, centroids_norm);
-      }
+      cuvs::core::detail::row_l2_norm(handle,
+                                      centroids_const.data_handle(),
+                                      L2NormBuf_OR_DistBuf.data(),
+                                      static_cast<int64_t>(centroids_const.extent(0)),
+                                      static_cast<int64_t>(centroids_const.extent(1)),
+                                      take_sqrt);
       y_norm = L2NormBuf_OR_DistBuf.data();
     }
 

@@ -37,7 +37,6 @@
 #include <raft/linalg/reduce_cols_by_key.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/matrix/init.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -231,11 +230,20 @@ void kmeansPlusPlus(
                                 metric == cuvs::distance::DistanceType::CosineExpanded);
         tf32_normx_view = raft::make_const_mdspan(Tf32NormX.view());
       } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, X, L2NormX.view());
+        cuvs::core::detail::row_l2_norm(handle,
+                                        X.data_handle(),
+                                        L2NormX.data_handle(),
+                                        static_cast<int64_t>(X.extent(0)),
+                                        static_cast<int64_t>(X.extent(1)),
+                                        false);
       }
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, L2NormX.view());
+      cuvs::core::detail::row_l2_norm(handle,
+                                      X.data_handle(),
+                                      L2NormX.data_handle(),
+                                      static_cast<int64_t>(X.extent(0)),
+                                      static_cast<int64_t>(X.extent(1)),
+                                      false);
     }
   }
 
@@ -520,11 +528,20 @@ void initScalableKMeansPlusPlus(raft::resources const& handle,
                                 metric == cuvs::distance::DistanceType::CosineExpanded);
         tf32_normx_view = raft::make_const_mdspan(Tf32NormX.view());
       } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, X, L2NormX.view());
+        cuvs::core::detail::row_l2_norm(handle,
+                                        X.data_handle(),
+                                        L2NormX.data_handle(),
+                                        static_cast<int64_t>(X.extent(0)),
+                                        static_cast<int64_t>(X.extent(1)),
+                                        false);
       }
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, X, L2NormX.view());
+      cuvs::core::detail::row_l2_norm(handle,
+                                      X.data_handle(),
+                                      L2NormX.data_handle(),
+                                      static_cast<int64_t>(X.extent(0)),
+                                      static_cast<int64_t>(X.extent(1)),
+                                      false);
     }
   }
 
@@ -816,7 +833,7 @@ void kmeans_fit(
     raft::random::RngState random_state(iter_params.rng_state.seed);
 
     if (iter_params.init == cuvs::cluster::kmeans::params::InitMethod::Random) {
-      raft::matrix::sample_rows(handle, random_state, X, centroidsRawData);
+      cuvs::core::detail::sample_rows(handle, random_state, X, centroidsRawData);
     } else if (iter_params.init == cuvs::cluster::kmeans::params::InitMethod::KMeansPlusPlus) {
       auto run_kmeanspp = [&](raft::device_matrix_view<const DataT, IndexT> init_data) {
         if (iter_params.oversampling_factor == 0)
@@ -833,7 +850,7 @@ void kmeans_fit(
         if (init_sample_view.extent(0) == n_samples) {
           raft::copy(handle, init_sample_view, X);
         } else {
-          raft::matrix::sample_rows(handle, random_state, X, init_sample_view);
+          cuvs::core::detail::sample_rows(handle, random_state, X, init_sample_view);
         }
         run_kmeanspp(raft::make_const_mdspan(init_sample_view));
       }
@@ -993,12 +1010,20 @@ void kmeans_fit(
           raft::make_device_vector_view<float, IndexT>(Tf32NormBatch.data_handle(), batch_size);
         compute_fp32_tf32_norms(handle, batch_view, norm_view, tf32_norm_view);
       } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, batch_view, norm_view);
+        cuvs::core::detail::row_l2_norm(handle,
+                                        batch_view.data_handle(),
+                                        norm_view.data_handle(),
+                                        static_cast<int64_t>(batch_view.extent(0)),
+                                        static_cast<int64_t>(batch_view.extent(1)),
+                                        false);
       }
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle, batch_view, norm_view);
+      cuvs::core::detail::row_l2_norm(handle,
+                                      batch_view.data_handle(),
+                                      norm_view.data_handle(),
+                                      static_cast<int64_t>(batch_view.extent(0)),
+                                      static_cast<int64_t>(batch_view.extent(1)),
+                                      false);
     }
   };
 

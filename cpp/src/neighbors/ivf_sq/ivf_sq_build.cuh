@@ -13,6 +13,7 @@
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_sq.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../detail/ann_utils.cuh"
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/logger.hpp>
@@ -26,9 +27,7 @@
 #include <raft/linalg/add.cuh>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/norm.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/pow2_utils.cuh>
 #include <raft/util/vectorized.cuh>
 
@@ -334,13 +333,12 @@ void extend_inplace(raft::resources const& handle,
   auto old_list_sizes_dev = raft::make_device_vector<uint32_t, int64_t>(handle, n_lists);
   raft::copy(old_list_sizes_dev.data_handle(), list_sizes_ptr, n_lists, stream);
 
-  raft::stats::histogram<uint32_t, int64_t>(raft::stats::HistTypeAuto,
-                                            reinterpret_cast<int32_t*>(list_sizes_ptr),
-                                            int64_t(n_lists),
-                                            new_labels.data_handle(),
-                                            n_rows,
-                                            1,
-                                            stream.get());
+  cuvs::core::detail::histogram_auto_u32(stream.get(),
+                                         reinterpret_cast<int32_t*>(list_sizes_ptr),
+                                         static_cast<int64_t>(n_lists),
+                                         new_labels.data_handle(),
+                                         n_rows,
+                                         1);
   raft::linalg::add(
     list_sizes_ptr, list_sizes_ptr, old_list_sizes_dev.data_handle(), n_lists, stream.get());
 
@@ -412,20 +410,13 @@ void extend_inplace(raft::resources const& handle,
   }
 
   auto compute_center_norms = [&]() {
-    if (index->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(index->center_norms()->data_handle(),
-                                                        index->centers().data_handle(),
-                                                        dim,
-                                                        n_lists,
-                                                        stream.get(),
-                                                        raft::sqrt_op{});
-    } else {
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(index->center_norms()->data_handle(),
-                                                        index->centers().data_handle(),
-                                                        dim,
-                                                        n_lists,
-                                                        stream.get());
-    }
+    cuvs::core::detail::row_l2_norm(
+      stream.get(),
+      index->centers().data_handle(),
+      index->center_norms()->data_handle(),
+      static_cast<int64_t>(n_lists),
+      static_cast<int64_t>(dim),
+      index->metric() == cuvs::distance::DistanceType::CosineExpanded);
   };
 
   if (!index->center_norms().has_value()) {
@@ -473,7 +464,7 @@ inline auto build(
       handle,
       raft::resource::get_large_workspace_resource_ref(handle),
       raft::make_extents<int64_t>(static_cast<int64_t>(n_rows_train), idx.dim()));
-    raft::matrix::sample_rows<T, int64_t>(handle, random_state, dataset, trainset.view());
+    cuvs::core::detail::sample_rows(handle, random_state, dataset, trainset.view());
     auto trainset_const_view = raft::make_const_mdspan(trainset.view());
     auto centers_view        = raft::make_device_matrix_view<float, int64_t>(
       idx.centers().data_handle(), idx.n_lists(), idx.dim());

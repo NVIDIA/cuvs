@@ -1485,6 +1485,7 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/single_linkage_float_i64.cu
     src/cluster/spectral.cu
     src/core/bitset.cu
+    src/core/detail/shared_primitives.cu
     src/core/bloom_filter.cu
     src/core/roaring_allowlist.cu
     src/neighbors/roaring_bitmap_filter.cu

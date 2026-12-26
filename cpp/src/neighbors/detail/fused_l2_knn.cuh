@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "../../core/detail/shared_primitives.hpp"
 #include "faiss_select/Select.cuh"
 #include <raft/core/error.hpp>
 #include <raft/core/operators.hpp>
@@ -786,8 +787,13 @@ void fusedL2ExpKnnImpl(const DataT* x,
       AccT* xn_ = (AccT*)workspace;
       workspace = xn_ + m;
       if (isRowMajor) {
-        raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-          xn_, x, k, m, stream, raft::identity_op{});
+        if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, AccT>) {
+          cuvs::core::detail::row_l2_norm(
+            stream, x, xn_, static_cast<int64_t>(m), static_cast<int64_t>(k), false);
+        } else {
+          raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+            xn_, x, k, m, stream, raft::identity_op{});
+        }
       } else {
         raft::linalg::rowNorm<raft::linalg::L2Norm, false>(
           xn_, x, k, m, stream, raft::identity_op{});
@@ -800,8 +806,13 @@ void fusedL2ExpKnnImpl(const DataT* x,
       } else {
         AccT* yn_ = (AccT*)(workspace);
         if (isRowMajor) {
-          raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-            yn_, y, k, n, stream, raft::identity_op{});
+          if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, AccT>) {
+            cuvs::core::detail::row_l2_norm(
+              stream, y, yn_, static_cast<int64_t>(n), static_cast<int64_t>(k), false);
+          } else {
+            raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+              yn_, y, k, n, stream, raft::identity_op{});
+          }
         } else {
           raft::linalg::rowNorm<raft::linalg::L2Norm, false>(
             yn_, y, k, n, stream, raft::identity_op{});

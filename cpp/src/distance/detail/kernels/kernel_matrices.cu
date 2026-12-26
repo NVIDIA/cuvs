@@ -6,6 +6,7 @@
 #include "../../../distance/distance.cuh"
 #include <cuvs/distance/grammian.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include "rbf_fin_op.cuh"
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/gemm.cuh>
@@ -481,11 +482,12 @@ void RBFKernel<math_t>::matrixRowNormL2(raft::resources const& handle,
   auto n_rows = matrix.extent(0);
   auto n_cols = matrix.extent(1);
   if (is_row_major) {
-    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const math_t, int, raft::row_major>(
-        matrix.data_handle(), n_rows, n_cols),
-      raft::make_device_vector_view(target, n_rows));
+    cuvs::core::detail::row_l2_norm(handle,
+                                    matrix.data_handle(),
+                                    target,
+                                    static_cast<int64_t>(n_rows),
+                                    static_cast<int64_t>(n_cols),
+                                    false);
   } else {
     raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
       handle,

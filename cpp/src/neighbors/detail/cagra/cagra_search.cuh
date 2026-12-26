@@ -19,6 +19,7 @@
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/distance/distance.hpp>
 
@@ -932,7 +933,7 @@ inline float bitset_filtering_rate(
     const bool filtered = i < partition_bitsets.size() && partition_bitsets[i].data() != nullptr &&
                           partition_bitsets[i].size() > 0;
     kept_rows +=
-      filtered ? static_cast<int64_t>(partition_bitsets[i].count(res)) : partition_rows[i];
+      filtered ? cuvs::core::detail::bitset_count(res, partition_bitsets[i]) : partition_rows[i];
   }
   const float rate = static_cast<float>(total_rows - kept_rows) / static_cast<float>(total_rows);
   return std::min(std::max(rate, 0.0f), 0.999f);

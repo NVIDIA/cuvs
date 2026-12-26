@@ -8,6 +8,7 @@
 #include <memory>
 #include <type_traits>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -79,7 +80,15 @@ struct brute_force_storage {
     if (include_norms) {
       auto norms_view =
         raft::make_device_vector_view<T>(norms->data() + num_rows_used, new_vectors.extent(0));
-      if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+      const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+      if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, T>) {
+        cuvs::core::detail::row_l2_norm(res,
+                                        new_vectors.data_handle(),
+                                        norms_view.data_handle(),
+                                        new_vectors.extent(0),
+                                        new_vectors.extent(1),
+                                        take_sqrt);
+      } else if (take_sqrt) {
         raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
           res, new_vectors, norms_view, raft::sqrt_op{});
       } else {

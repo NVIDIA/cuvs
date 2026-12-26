@@ -84,10 +84,12 @@ void pad_centers_with_norms(raft::resources const& res,
   raft::copy_matrix(padded_centers, dim_ext, centers, dim, dim, n_lists, stream);
 
   rmm::device_uvector<float> center_norms(n_lists, stream);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(centers, n_lists, dim),
-    raft::make_device_vector_view<float, uint32_t>(center_norms.data(), n_lists));
+  cuvs::core::detail::row_l2_norm(res,
+                                  centers,
+                                  center_norms.data(),
+                                  static_cast<int64_t>(n_lists),
+                                  static_cast<int64_t>(dim),
+                                  false);
   raft::copy_matrix(
     padded_centers + dim, dim_ext, center_norms.data(), size_t(1), size_t(1), n_lists, stream);
 }
@@ -97,8 +99,7 @@ auto sample_train_indices(raft::resources const& res,
                           int64_t n_rows_input,
                           int64_t n_samples) -> raft::device_vector<int64_t, int64_t>
 {
-  return raft::random::excess_subsample<int64_t, int64_t>(
-    res, random_state, n_rows_input, n_samples);
+  return cuvs::core::detail::excess_subsample_i64(res, random_state, n_rows_input, n_samples);
 }
 
 template auto clone<int64_t>(const raft::resources& res, const index<int64_t>& source)

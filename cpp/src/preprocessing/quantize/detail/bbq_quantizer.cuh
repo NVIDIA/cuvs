@@ -8,6 +8,7 @@
 #include <cuvs/core/dataset/bbq.hpp>
 #include <cuvs/distance/distance.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
@@ -16,7 +17,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/norm.cuh>
 #include <raft/stats/mean.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -449,10 +449,8 @@ inline void build(raft::resources const& res,
                quant.dim());
 
   raft::stats::mean(res, dataset, quant.centroid);
-  raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-    res,
-    raft::make_device_matrix_view<const DataT, int64_t>(quant.centroid.data_handle(), 1, dim),
-    raft::make_device_vector_view<float, int64_t>(quant.centroid_norm_sq.data_handle(), 1));
+  cuvs::core::detail::row_l2_norm(
+    res, quant.centroid.data_handle(), quant.centroid_norm_sq.data_handle(), 1, dim, false);
 }
 
 /**

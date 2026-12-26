@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <chrono>
 #include <cmath>
 #include <cuvs/neighbors/common.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/transpose.cuh>
-#include <raft/matrix/gather.cuh>
 #include <raft/matrix/init.cuh>
 
 #include "scann_common.cuh"
@@ -295,8 +295,12 @@ void quantize_bfloat16_noise_shaped(raft::resources const& res,
   auto norms  = raft::make_device_vector<float, IdxT>(res, n_rows);
 
   // populate square norms
-  raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
-    res, dataset, norms.view());
+  cuvs::core::detail::row_l2_norm(res,
+                                  dataset.data_handle(),
+                                  norms.data_handle(),
+                                  static_cast<int64_t>(n_rows),
+                                  static_cast<int64_t>(dataset.extent(1)),
+                                  false);
 
   constexpr int64_t kBlockSize = 256;
 
@@ -366,8 +370,7 @@ auto sample_training_residuals(
   int64_t n_dim = dataset.extent(1);
 
   raft::device_vector<int64_t, int64_t> train_indices =
-    raft::random::excess_subsample<int64_t, int64_t>(
-      res, random_state, dataset.extent(0), n_samples);
+    cuvs::core::detail::excess_subsample_i64(res, random_state, dataset.extent(0), n_samples);
 
   auto trainset = raft::make_device_matrix<T, int64_t>(res, n_samples, n_dim);
 
@@ -382,7 +385,7 @@ auto sample_training_residuals(
     raft::make_device_matrix_view<const LabelT, int64_t>(labels.data_handle(), labels.extent(0), 1);
   auto trainset_labels = raft::make_device_matrix<LabelT, int64_t>(res, n_samples, 1);
 
-  raft::matrix::gather(
+  cuvs::core::detail::gather_rows_device(
     res, labels_view, raft::make_const_mdspan(train_indices.view()), trainset_labels.view());
 
   return compute_residuals<T, LabelT>(

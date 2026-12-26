@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/nvtx.hpp"
 #include "../ivf_common.cuh"
 #include "../ivf_list.cuh"
@@ -41,9 +42,7 @@
 #include <raft/linalg/normalize.cuh>
 #include <raft/matrix/gather.cuh>
 #include <raft/matrix/linewise_op.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/device_atomics.cuh>
@@ -179,7 +178,8 @@ void sample_dataset_rows(raft::resources const& res,
     T* ptr = reinterpret_cast<T*>(attr.devicePointer);
     auto dataset =
       raft::make_device_strided_matrix_view<const T, int64_t>(ptr, n_rows_input, n_dim, ld);
-    raft::matrix::gather(res, dataset, raft::make_const_mdspan(train_indices.view()), output);
+    cuvs::core::detail::gather_rows_device(
+      res, dataset, raft::make_const_mdspan(train_indices.view()), output);
   } else {
     auto dataset =
       raft::make_host_strided_matrix_view<const T, int64_t>(input, n_rows_input, n_dim, ld);
@@ -423,13 +423,12 @@ void train_per_cluster(raft::resources const& handle,
   rmm::device_uvector<IdxT> indices_buf(n_rows, stream, device_memory);
   rmm::device_uvector<IdxT> offsets_buf(impl->n_lists() + 1, stream, device_memory);
 
-  raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+  cuvs::core::detail::histogram_auto_u32(stream.get(),
                                          reinterpret_cast<int32_t*>(cluster_sizes.data()),
-                                         IdxT(impl->n_lists()),
+                                         static_cast<int64_t>(impl->n_lists()),
                                          labels,
-                                         IdxT(n_rows),
-                                         1,
-                                         stream.get());
+                                         static_cast<int64_t>(n_rows),
+                                         1);
 
   auto cluster_offsets      = offsets_buf.data();
   auto indices              = indices_buf.data();
@@ -1003,13 +1002,12 @@ void resize_lists_for_extend(raft::resources const& handle,
              raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters));
 
   // Get the combined cluster sizes
-  raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+  cuvs::core::detail::histogram_auto_u32(stream.get(),
                                          reinterpret_cast<int32_t*>(list_sizes),
-                                         IdxT(n_clusters),
+                                         static_cast<int64_t>(n_clusters),
                                          new_data_labels,
-                                         n_rows,
-                                         1,
-                                         stream.get());
+                                         static_cast<int64_t>(n_rows),
+                                         1);
   raft::linalg::add(
     handle,
     raft::make_device_vector_view<const uint32_t>(list_sizes, n_clusters),
