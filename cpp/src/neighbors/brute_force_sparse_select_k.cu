@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../selection/select_k_detail.hpp"
 #include "./detail/brute_force_sparse_select_k.cuh"
 
 #include <cuvs/selection/select_k.hpp>
@@ -21,7 +22,9 @@
 #include <raft/matrix/select_k_types.hpp>
 #include <raft/util/cache.hpp>
 #include <raft/util/integer_utils.hpp>
+#include <raft/util/kernel_launch.hpp>
 
+#include <cub/util_type.cuh>
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
@@ -35,6 +38,150 @@ using raft::matrix::SelectAlgo;
 namespace select_detail = raft::matrix::detail::select;
 namespace ws            = raft::matrix::detail::select::warpsort;
 
+// Single Ascending=true CSR warpsort kernel for both select_min=true and select_min=false:
+// inverting the order-preserving cub::Traits<float>::TwiddleIn bits (~bits) reverses IEEE-754
+// float ordering exactly while keeping kDummy = 0xFFFFFFFFu strictly worse than all finite/inf
+// keys.
+template <template <int, bool, typename, typename> class WarpSortClass, int Capacity>
+RAFT_KERNEL csr_warpsort_block_kernel(const float* in,
+                                      const int64_t* in_idx,
+                                      const int64_t* in_indptr,
+                                      size_t offset,
+                                      int64_t len,
+                                      int k,
+                                      float* out,
+                                      int64_t* out_idx,
+                                      bool select_min)
+{
+  {
+    const int block_id = blockIdx.x + gridDim.x * blockIdx.y;
+    out += block_id * k;
+    out_idx += block_id * k;
+  }
+  {
+    const size_t batch_id = blockIdx.y;
+    const auto [l_len, l_offset] =
+      select_detail::csr_layout<int64_t>::compute(len, offset, batch_id, in_indptr);
+    in += l_offset;
+    if (in_idx != nullptr) { in_idx += l_offset; }
+    len = l_len;
+  }
+  k = std::min<int>(k, static_cast<int>(len));
+
+  extern __shared__ __align__(256) uint8_t smem_buf_bytes[];
+  using bits_t       = typename cub::Traits<float>::UnsignedBits;
+  using bq_t         = ws::block_sort<WarpSortClass, Capacity, true, bits_t, int64_t>;
+  using warp_sort_t  = WarpSortClass<Capacity, true, bits_t, int64_t>;
+  uint8_t* warp_smem = bq_t::queue_t::mem_required(blockDim.x) > 0 ? smem_buf_bytes : nullptr;
+  bq_t queue(k, warp_smem);
+
+  const int64_t stride         = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t per_thread_lim = len + raft::laneId();
+  for (int64_t i = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x; i < per_thread_lim;
+       i += stride) {
+    bits_t key = warp_sort_t::kDummy;
+    if (i < len) {
+      key = cub::Traits<float>::TwiddleIn(__ldcs(reinterpret_cast<const bits_t*>(in) + i));
+      if (!select_min) { key = ~key; }
+    }
+    queue.add(key, (i < len && in_idx != nullptr) ? __ldcs(in_idx + i) : i);
+  }
+
+  queue.done(smem_buf_bytes);
+  queue.store(reinterpret_cast<bits_t*>(out), out_idx, [select_min] __device__(bits_t key) {
+    return cub::Traits<float>::TwiddleOut(select_min ? key : ~key);
+  });
+}
+
+template <template <int, bool, typename, typename> class WarpSortClass,
+          int MinCapacity,
+          int Capacity = ws::kMaxCapacity>
+struct csr_launch_setup {
+  static auto calc_optimal_params(int k, int block_size_limit) -> ws::launch_params
+  {
+    const int capacity = raft::bound_by_power_of_two(k);
+    if constexpr (Capacity > MinCapacity) {
+      if (capacity < Capacity) {
+        return csr_launch_setup<WarpSortClass, MinCapacity, Capacity / 2>::calc_optimal_params(
+          capacity, block_size_limit);
+      }
+    }
+    ASSERT(capacity <= Capacity, "Requested k is too big (%d)", k);
+    auto calc_smem = [k](int block_size) {
+      int num_of_warp = block_size / std::min<int>(raft::WarpSize, Capacity);
+      return ws::calc_smem_size_for_block_wide<float, int64_t>(num_of_warp, k);
+    };
+    ws::launch_params ps;
+    RAFT_CUDA_TRY(cudaOccupancyMaxPotentialBlockSizeVariableSMem(
+      &ps.min_grid_size,
+      &ps.block_size,
+      csr_warpsort_block_kernel<WarpSortClass, Capacity>,
+      calc_smem,
+      block_size_limit));
+    return ps;
+  }
+
+  static void kernel(int k,
+                     bool select_min,
+                     size_t batch_size,
+                     size_t len,
+                     int num_blocks,
+                     int block_dim,
+                     size_t smem_size,
+                     const float* in_key,
+                     const int64_t* in_idx,
+                     const int64_t* in_indptr,
+                     float* out_key,
+                     int64_t* out_idx,
+                     cuda::stream_ref stream)
+  {
+    const int capacity = raft::bound_by_power_of_two(k);
+    if constexpr (Capacity > MinCapacity) {
+      if (capacity < Capacity) {
+        return csr_launch_setup<WarpSortClass, MinCapacity, Capacity / 2>::kernel(k,
+                                                                                  select_min,
+                                                                                  batch_size,
+                                                                                  len,
+                                                                                  num_blocks,
+                                                                                  block_dim,
+                                                                                  smem_size,
+                                                                                  in_key,
+                                                                                  in_idx,
+                                                                                  in_indptr,
+                                                                                  out_key,
+                                                                                  out_idx,
+                                                                                  stream);
+      }
+    }
+    ASSERT(capacity <= Capacity, "Requested k is too big (%d)", k);
+
+    constexpr size_t kMaxGridDimY = 32768;
+    size_t g_offset               = 0;
+    for (size_t offset = 0; offset < batch_size; offset += kMaxGridDimY) {
+      size_t batch_chunk = std::min<size_t>(kMaxGridDimY, batch_size - offset);
+      dim3 gs(num_blocks, batch_chunk, 1);
+      raft::launch_kernel({stream, smem_size},
+                          gs,
+                          block_dim,
+                          csr_warpsort_block_kernel<WarpSortClass, Capacity>,
+                          in_key,
+                          in_idx,
+                          in_indptr,
+                          g_offset,
+                          int64_t(len),
+                          k,
+                          out_key,
+                          out_idx,
+                          select_min);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      out_key += batch_chunk * num_blocks * k;
+      out_idx += batch_chunk * num_blocks * k;
+      in_indptr += batch_chunk;
+      g_offset += batch_chunk;
+    }
+  }
+};
+
 template <template <int, bool, typename, typename> class WarpSortClass, typename T, typename IdxT>
 struct csr_warpsort_params_cache {
   static constexpr size_t kDefaultSize = 100;
@@ -44,24 +191,24 @@ struct csr_warpsort_params_cache {
 
 // Queries occupancy on csr_layout and delegates multi-block dense merging to precompiled
 // cuvs::selection::select_k instead of re-instantiating dense_layout<int64_t> warpsort kernels.
-template <template <int, bool, typename, typename> class WarpSortClass, typename T, typename IdxT>
+template <template <int, bool, typename, typename> class WarpSortClass, int MinCapacity>
 auto calc_csr_optimal_params(raft::resources const& res, int k, int block_size_limit = 0)
   -> ws::launch_params
 {
   uint64_t key = (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(block_size_limit);
   auto& cache =
-    raft::resource::get_custom_resource<csr_warpsort_params_cache<WarpSortClass, T, IdxT>>(res)
+    raft::resource::get_custom_resource<csr_warpsort_params_cache<WarpSortClass, float, int64_t>>(
+      res)
       ->value;
   ws::launch_params val;
   if (!cache.get(key, &val)) {
-    val = ws::launch_setup<WarpSortClass, T, IdxT, select_detail::csr_layout<IdxT>>::
-      calc_optimal_params(k, block_size_limit);
+    val = csr_launch_setup<WarpSortClass, MinCapacity>::calc_optimal_params(k, block_size_limit);
     cache.set(key, val);
   }
   return val;
 }
 
-template <template <int, bool, typename, typename> class WarpSortClass, typename T, typename IdxT>
+template <template <int, bool, typename, typename> class WarpSortClass, int MinCapacity>
 void calc_csr_launch_parameter(raft::resources const& res,
                                size_t batch_size,
                                size_t len,
@@ -71,7 +218,7 @@ void calc_csr_launch_parameter(raft::resources const& res,
 {
   const int capacity               = raft::bound_by_power_of_two(k);
   const int capacity_per_full_warp = std::max(capacity, raft::WarpSize);
-  auto lps                         = calc_csr_optimal_params<WarpSortClass, T, IdxT>(res, k);
+  auto lps                         = calc_csr_optimal_params<WarpSortClass, MinCapacity>(res, k);
   int block_size                   = lps.block_size;
   int min_grid_size                = lps.min_grid_size;
   block_size                       = raft::Pow2<raft::WarpSize>::roundDown(block_size);
@@ -117,7 +264,7 @@ void calc_csr_launch_parameter(raft::resources const& res,
     block_size = adjust_block_size(block_size);
     do {
       num_of_warp        = block_size / raft::WarpSize;
-      auto another       = calc_csr_optimal_params<WarpSortClass, T, IdxT>(res, k, block_size);
+      auto another       = calc_csr_optimal_params<WarpSortClass, MinCapacity>(res, k, block_size);
       another.block_size = adjust_block_size(another.block_size);
       if (batch_size >= size_t(another.min_grid_size) && another.block_size < block_size &&
           another.min_grid_size * another.block_size > min_grid_size * block_size) {
@@ -134,7 +281,7 @@ void calc_csr_launch_parameter(raft::resources const& res,
   *p_num_of_warp  = num_of_warp * capacity_per_full_warp / capacity;
 }
 
-template <template <int, bool, typename, typename> class WarpSortClass>
+template <template <int, bool, typename, typename> class WarpSortClass, int MinCapacity>
 void select_k_csr_warpsort(raft::resources const& handle,
                            const float* in,
                            const int64_t* in_idx,
@@ -149,7 +296,7 @@ void select_k_csr_warpsort(raft::resources const& handle,
 {
   int num_of_block = 0;
   int num_of_warp  = 0;
-  calc_csr_launch_parameter<WarpSortClass, float, int64_t>(
+  calc_csr_launch_parameter<WarpSortClass, MinCapacity>(
     handle, batch_size, len, k, &num_of_block, &num_of_warp);
 
   auto stream = raft::resource::get_cuda_stream(handle);
@@ -170,20 +317,19 @@ void select_k_csr_warpsort(raft::resources const& handle,
   smem_size =
     std::max<int>(smem_size, WarpSortClass<1, true, float, int64_t>::mem_required(block_dim));
 
-  ws::launch_setup<WarpSortClass, float, int64_t, select_detail::csr_layout<int64_t>>::kernel(
-    k,
-    select_min,
-    batch_size,
-    len,
-    num_of_block,
-    block_dim,
-    smem_size,
-    in,
-    in_idx,
-    in_indptr,
-    result_val,
-    result_idx,
-    stream);
+  csr_launch_setup<WarpSortClass, MinCapacity>::kernel(k,
+                                                       select_min,
+                                                       batch_size,
+                                                       len,
+                                                       num_of_block,
+                                                       block_dim,
+                                                       smem_size,
+                                                       in,
+                                                       in_idx,
+                                                       in_indptr,
+                                                       result_val,
+                                                       result_idx,
+                                                       stream);
 
   if (num_of_block > 1) {
     auto merge_len = static_cast<int64_t>(k) * num_of_block;
@@ -261,36 +407,37 @@ void brute_force_sparse_select_k(
         auto vals =
           raft::make_device_vector_view<int64_t, int64_t>(out_idx.data_handle(), batch_size * k);
 
-        raft::matrix::detail::segmented_sort_by_key<float, int64_t>(
+        cuvs::selection::detail::segmented_sort_by_key<float, int64_t>(
           handle, raft::make_const_mdspan(offsets.view()), keys, vals, select_min);
       }
       return;
     }
     case SelectAlgo::kWarpDistributedShm:
-      select_k_csr_warpsort<ws::warp_sort_distributed_ext>(handle,
-                                                           in_val.get_elements().data(),
-                                                           in_indices,
-                                                           indptr,
-                                                           batch_size,
-                                                           len,
-                                                           int(k),
-                                                           out_val,
-                                                           out_idx,
-                                                           select_min,
-                                                           algo);
+      // choose_select_k_algorithm only selects kWarpDistributedShm for k > 2 (capacity >= 4).
+      select_k_csr_warpsort<ws::warp_sort_distributed_ext, 4>(handle,
+                                                              in_val.get_elements().data(),
+                                                              in_indices,
+                                                              indptr,
+                                                              batch_size,
+                                                              len,
+                                                              int(k),
+                                                              out_val,
+                                                              out_idx,
+                                                              select_min,
+                                                              algo);
       return;
     case SelectAlgo::kWarpImmediate:
-      select_k_csr_warpsort<ws::warp_sort_immediate>(handle,
-                                                     in_val.get_elements().data(),
-                                                     in_indices,
-                                                     indptr,
-                                                     batch_size,
-                                                     len,
-                                                     int(k),
-                                                     out_val,
-                                                     out_idx,
-                                                     select_min,
-                                                     algo);
+      select_k_csr_warpsort<ws::warp_sort_immediate, 1>(handle,
+                                                        in_val.get_elements().data(),
+                                                        in_indices,
+                                                        indptr,
+                                                        batch_size,
+                                                        len,
+                                                        int(k),
+                                                        out_val,
+                                                        out_idx,
+                                                        select_min,
+                                                        algo);
       return;
     default: RAFT_FAIL("K-selection Algorithm not supported.");
   }

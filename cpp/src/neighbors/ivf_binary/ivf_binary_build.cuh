@@ -22,7 +22,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -47,6 +46,24 @@ RAFT_KERNEL accumulate_center_counts(
   for (int bit = 0; bit < 8; ++bit) {
     if ((value >> bit) & 1) { atomicAdd(output + bit, 1u); }
   }
+}
+
+// One thread per packed center byte avoids map_offset's Veclen={1..16} unroll over uint8_t.
+RAFT_KERNEL pack_adaptive_centers(const uint32_t* counts,
+                                  const uint32_t* list_sizes,
+                                  uint8_t* centers,
+                                  uint64_t n_elements,
+                                  uint32_t dim)
+{
+  const uint64_t offset = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (offset >= n_elements) { return; }
+  const auto list_size = list_sizes[offset / dim];
+  if (list_size == 0) { return; }
+  uint8_t packed = 0;
+  for (int bit = 0; bit < 8; ++bit) {
+    if (uint64_t(counts[offset * 8 + bit]) * 2 > list_size) { packed |= uint8_t(1u << bit); }
+  }
+  centers[offset] = packed;
 }
 
 /** The rows of the codes must be as long as the dimension of the quantizer requires. */
@@ -127,22 +144,10 @@ inline void extend(raft::resources const& handle,
     accumulate_center_counts<<<raft::ceildiv(n_elements, uint64_t{256}), 256, 0, stream.get()>>>(
       new_vectors, labels.data_handle(), counts.data_handle(), n_elements, dim);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    const auto* counts_ptr  = counts.data_handle();
-    const auto* centers_ptr = centers.data_handle();
-    raft::linalg::map_offset(
-      handle,
-      centers.view(),
-      [counts_ptr, centers_ptr, list_sizes_ptr, dim] __device__(int64_t offset) {
-        const auto list_size = list_sizes_ptr[offset / dim];
-        if (list_size == 0) { return centers_ptr[offset]; }  // keep the trained center
-        uint8_t packed = 0;
-        for (int bit = 0; bit < 8; ++bit) {
-          if (uint64_t(counts_ptr[offset * 8 + bit]) * 2 > list_size) {
-            packed |= uint8_t(1u << bit);
-          }
-        }
-        return packed;
-      });
+    const auto n_center_bytes = uint64_t(n_lists) * dim;
+    pack_adaptive_centers<<<raft::ceildiv(n_center_bytes, uint64_t{256}), 256, 0, stream.get()>>>(
+      counts.data_handle(), list_sizes_ptr, centers.data_handle(), n_center_bytes, dim);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 
   // Calculate and allocate new list data
@@ -239,12 +244,12 @@ inline auto build(raft::resources const& handle,
       size_t(params.n_lists) * dim * 8, stream, raft::resource::get_workspace_resource_ref(handle));
     auto decoded_centers_view = raft::make_device_matrix_view<float, int64_t>(
       decoded_centers.data(), params.n_lists, int64_t(dim) * 8);
-    cuvs::cluster::kmeans_balanced::fit(
+    // Use the precompiled uint8_t kmeans_balanced::fit (mapping_op is unused for packed binary).
+    cuvs::cluster::kmeans::fit(
       handle,
       kmeans_params,
       raft::make_device_matrix_view<const uint8_t, int64_t>(trainset.data(), n_rows_train, dim),
-      decoded_centers_view,
-      raft::identity_op{});
+      decoded_centers_view);
 
     cuvs::preprocessing::quantize::binary::quantizer<float> zero_threshold(idx.dim());
     cuvs::preprocessing::quantize::binary::transform(handle,

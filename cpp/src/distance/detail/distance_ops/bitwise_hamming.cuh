@@ -40,7 +40,7 @@ struct bitwise_hamming_distance_op {
   }
 
   static constexpr bool use_norms            = false;
-  static constexpr bool expensive_inner_loop = false;
+  static constexpr bool expensive_inner_loop = true;
 
   template <typename Policy>
   static constexpr size_t shared_mem_size()

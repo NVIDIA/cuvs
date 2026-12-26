@@ -56,6 +56,16 @@ void xor_sign_bit_u32(raft::resources const& handle, const uint32_t* in, uint32_
 }
 
 template <typename T, typename IdxT>
+void segmented_sort_by_key(raft::resources const& handle,
+                           raft::device_vector_view<const IdxT, IdxT> offsets,
+                           raft::device_vector_view<T, IdxT> keys,
+                           raft::device_vector_view<IdxT, IdxT> values,
+                           bool asc)
+{
+  raft::matrix::detail::segmented_sort_by_key<T, IdxT>(handle, offsets, keys, values, asc);
+}
+
+template <typename T, typename IdxT>
 void select_k(raft::resources const& handle,
               raft::device_matrix_view<const T, int64_t, raft::row_major> in_val,
               std::optional<raft::device_matrix_view<const IdxT, int64_t, raft::row_major>> in_idx,
@@ -180,6 +190,12 @@ void select_k(raft::resources const& handle,
 #define instantiate_cuvs_selection_select_k(T, IdxT)                                      \
   template void cuvs::selection::detail::xor_sign_bit_u32<T, IdxT>(                       \
     raft::resources const&, const uint32_t*, uint32_t*, size_t);                          \
+  template void cuvs::selection::detail::segmented_sort_by_key<T, IdxT>(                  \
+    raft::resources const&,                                                               \
+    raft::device_vector_view<const IdxT, IdxT>,                                           \
+    raft::device_vector_view<T, IdxT>,                                                    \
+    raft::device_vector_view<IdxT, IdxT>,                                                 \
+    bool);                                                                                \
   void cuvs::selection::select_k(                                                         \
     raft::resources const& handle,                                                        \
     raft::device_matrix_view<const T, int64_t, raft::row_major> in_val,                   \

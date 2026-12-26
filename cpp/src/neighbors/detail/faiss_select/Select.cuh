@@ -368,6 +368,24 @@ struct BlockSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
 // per-warp WarpSelect
 //
 
+template <typename K, typename V, int N>
+struct KVRegArray {
+  K k[N];
+  V v[N];
+};
+
+// Outlined by-value helper keeps warp/thread queues in registers (zero local-memory spill) while
+// preventing 20+ unrolled add()/reduce() sites in fusedL2kNN from duplicating the merge network.
+template <typename K, typename V, bool Dir, typename Comp, int NumWarpQRegs, int NumThreadQ>
+__device__ __noinline__ KVRegArray<K, V, NumWarpQRegs> mergeWarpQRegisters(
+  KVRegArray<K, V, NumWarpQRegs> warp_q, KVRegArray<K, V, NumThreadQ> thread_q)
+{
+  warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(thread_q.k, thread_q.v);
+  warpMergeAnyRegisters<K, V, NumWarpQRegs, NumThreadQ, !Dir, Comp, false>(
+    warp_q.k, warp_q.v, thread_q.k, thread_q.v);
+  return warp_q;
+}
+
 // `Dir` true, produce largest values.
 // `Dir` false, produce smallest values.
 template <typename K,
@@ -453,14 +471,24 @@ struct WarpSelect {
   /// list across both
   __device__ inline void mergeWarpQ()
   {
-    // Sort all of the per-thread queues
-    warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(threadK, threadV);
-
-    // The warp queue is already sorted, and now that we've sorted the
-    // per-thread queue, merge both sorted lists together, producing
-    // one sorted list
-    warpMergeAnyRegisters<K, V, kNumWarpQRegisters, NumThreadQ, !Dir, Comp, false>(
-      warpK, warpV, threadK, threadV);
+    KVRegArray<K, V, kNumWarpQRegisters> warp_q;
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warp_q.k[i] = warpK[i];
+      warp_q.v[i] = warpV[i];
+    }
+    KVRegArray<K, V, NumThreadQ> thread_q;
+#pragma unroll
+    for (int i = 0; i < NumThreadQ; ++i) {
+      thread_q.k[i] = threadK[i];
+      thread_q.v[i] = threadV[i];
+    }
+    warp_q = mergeWarpQRegisters<K, V, Dir, Comp, kNumWarpQRegisters, NumThreadQ>(warp_q, thread_q);
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warpK[i] = warp_q.k[i];
+      warpV[i] = warp_q.v[i];
+    }
   }
 
   /// WARNING: all threads in a warp must participate in this.
