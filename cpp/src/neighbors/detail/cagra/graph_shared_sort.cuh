@@ -5,6 +5,7 @@
 #pragma once
 
 #include "graph_shared.cuh"
+#include "graph_shared_bitonic.cuh"
 #include "utils.hpp"
 
 // TODO: This shouldn't be invoking anything from spatial/knn
@@ -12,7 +13,6 @@
 
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/util/bitonic_sort.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 
 #include <type_traits>
@@ -125,7 +125,7 @@ __global__ void kern_sort(const DATA_T* const dataset,  // [dataset_chunk_size, 
     }
   }
 
-  raft::util::bitonic<numElementsPerThread>(true).sort(my_keys, my_vals);
+  sort_warp_bitonic(my_keys, my_vals);
 
   for (int i = 0; i < numElementsPerThread; i++) {
     const int k = i * raft::WarpSize + lane_id;

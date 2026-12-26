@@ -4,6 +4,7 @@
  */
 
 #include "graph_shared.cuh"
+#include "graph_shared_bitonic.cuh"
 #include "utils.hpp"
 
 #include "../../../preprocessing/quantize/detail/bbq_distance.cuh"
@@ -14,7 +15,6 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/util/bitonic_sort.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 
 #include <sys/time.h>
@@ -36,6 +36,73 @@ constexpr int kMaxSortElementsPerThread = 32;
 using bbq_encoding_view_t = cuvs::preprocessing::quantize::bbq::detail::bbq_encoding_view_t;
 using bbq_code_layout_t   = cuvs::preprocessing::quantize::bbq::bbq_code_layout;
 
+// Runtime-layout inner product for 4-byte-aligned BBQ planes (validated on host before launch).
+// Keeps the runtime plane loops rolled and omits unreachable byte tails, unlike
+// bbq_detail::code_inner_product_planes which unrolls compile-time plane counts for nn_descent.
+__device__ __forceinline__ uint32_t
+bbq_code_inner_product_aligned(const uint8_t* row_document,
+                               const bbq_code_layout_t document_layout,
+                               const uint8_t* row_query,
+                               const bbq_code_layout_t query_layout,
+                               const size_t document_row_bytes)
+{
+  namespace bbq        = cuvs::preprocessing::quantize::bbq;
+  namespace bbq_detail = cuvs::preprocessing::quantize::bbq::detail;
+  switch (query_layout) {
+    case bbq_code_layout_t::packed_4b:
+      if (document_layout == bbq_code_layout_t::packed_1b) {
+        return bbq_detail::code_inner_product_1b_x_packed_4b(
+          row_document, row_query, document_row_bytes);
+      } else {
+        uint32_t total = 0;
+#pragma unroll 4
+        for (size_t i = 0; i < document_row_bytes; i += sizeof(uint32_t)) {
+          total =
+            bbq_detail::dp4a_packed_4b_word(*reinterpret_cast<const uint32_t*>(row_document + i),
+                                            *reinterpret_cast<const uint32_t*>(row_query + i),
+                                            total);
+        }
+        return total;
+      }
+    case bbq_code_layout_t::packed_7b:
+    case bbq_code_layout_t::packed_8b: {
+      const uint8_t code_mask =
+        static_cast<uint8_t>((uint32_t{1} << bbq::get_bit_width(query_layout)) - 1);
+      const uint32_t word_mask = uint32_t{code_mask} * 0x01010101u;
+      uint32_t result          = 0;
+#pragma unroll 4
+      for (size_t i = 0; i < document_row_bytes; i += sizeof(uint32_t)) {
+        const auto a = *reinterpret_cast<const uint32_t*>(row_document + i) & word_mask;
+        const auto b = *reinterpret_cast<const uint32_t*>(row_query + i) & word_mask;
+        result       = __dp4a(a, b, result);
+      }
+      return result;
+    }
+    default: {
+      const int document_planes = bbq_detail::get_code_planes(document_layout);
+      const int query_planes    = bbq_detail::get_code_planes(query_layout);
+      const size_t plane_bytes  = document_row_bytes / document_planes;
+      uint32_t result           = 0;
+#pragma unroll 1
+      for (int i = 0; i < document_planes; ++i) {
+#pragma unroll 1
+        for (int j = 0; j < query_planes; ++j) {
+          const uint8_t* a = row_document + i * plane_bytes;
+          const uint8_t* b = row_query + j * plane_bytes;
+          uint32_t partial = 0;
+#pragma unroll 4
+          for (size_t k = 0; k < plane_bytes; k += sizeof(uint32_t)) {
+            partial += __popc(*reinterpret_cast<const uint32_t*>(a + k) &
+                              *reinterpret_cast<const uint32_t*>(b + k));
+          }
+          result += partial << (i + j);
+        }
+      }
+      return result;
+    }
+  }
+}
+
 /**
  * Distance between two dataset rows in quantized space
  */
@@ -52,7 +119,7 @@ __device__ __forceinline__ float bbq_row_distance(
 {
   namespace bbq_detail = cuvs::preprocessing::quantize::bbq::detail;
   const uint32_t raw =
-    bbq_detail::code_inner_product(&encoding_document.codes(row_document, 0),
+    bbq_code_inner_product_aligned(&encoding_document.codes(row_document, 0),
                                    document_layout,
                                    &encoding_query.codes(row_query, 0),
                                    query_layout,
@@ -95,25 +162,51 @@ __global__ void kern_sort_bbq(const bbq_encoding_view_t encoding_document,
 
   for (int i = 0; i < numElementsPerThread; i++) {
     const uint32_t k = i * raft::WarpSize + lane_id;
-    if (k >= graph_degree) {
-      my_keys[i] = utils::get_max_value<float>();
-      my_vals[i] = utils::get_max_value<uint32_t>();
-      continue;
+    if constexpr (numElementsPerThread == 2) {
+      // Explicit constant indexing prevents nvcc from spilling the 2-element arrays when the loop
+      // stays rolled.
+      float key    = utils::get_max_value<float>();
+      uint32_t val = utils::get_max_value<uint32_t>();
+      if (k < graph_degree) {
+        val = knn_graph[k + static_cast<uint64_t>(graph_degree) * src_node];
+        key = bbq_row_distance(encoding_document,
+                               document_layout,
+                               encoding_query,
+                               query_layout,
+                               dim,
+                               centroid_norm_sq,
+                               metric,
+                               src_node,
+                               val);
+      }
+      if (i == 0) {
+        my_keys[0] = key;
+        my_vals[0] = val;
+      } else {
+        my_keys[1] = key;
+        my_vals[1] = val;
+      }
+    } else {
+      if (k >= graph_degree) {
+        my_keys[i] = utils::get_max_value<float>();
+        my_vals[i] = utils::get_max_value<uint32_t>();
+        continue;
+      }
+      const uint32_t dst_node = knn_graph[k + static_cast<uint64_t>(graph_degree) * src_node];
+      my_keys[i]              = bbq_row_distance(encoding_document,
+                                    document_layout,
+                                    encoding_query,
+                                    query_layout,
+                                    dim,
+                                    centroid_norm_sq,
+                                    metric,
+                                    src_node,
+                                    dst_node);
+      my_vals[i]              = dst_node;
     }
-    const uint32_t dst_node = knn_graph[k + static_cast<uint64_t>(graph_degree) * src_node];
-    my_keys[i]              = bbq_row_distance(encoding_document,
-                                  document_layout,
-                                  encoding_query,
-                                  query_layout,
-                                  dim,
-                                  centroid_norm_sq,
-                                  metric,
-                                  src_node,
-                                  dst_node);
-    my_vals[i]              = dst_node;
   }
 
-  raft::util::bitonic<numElementsPerThread>(true).sort(my_keys, my_vals);
+  sort_warp_bitonic(my_keys, my_vals);
 
   for (int i = 0; i < numElementsPerThread; i++) {
     const uint32_t k = i * raft::WarpSize + lane_id;
