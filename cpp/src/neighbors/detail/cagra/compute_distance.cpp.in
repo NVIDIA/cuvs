@@ -1,0 +1,18 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "compute_distance-ext.cuh"
+#include <neighbors/detail/cagra/compute_distance_standard-impl.cuh>
+#include <neighbors/detail/cagra/compute_distance_vpq-impl.cuh>
+
+namespace cuvs::neighbors::cagra::detail {
+
+using namespace cuvs::distance;
+
+@cagra_compute_distance_standard_explicit_inst@@cagra_compute_distance_vpq_explicit_inst@
+
+  template struct instance_selector<@cagra_compute_distance_standard_selector_template_params@, @cagra_compute_distance_vpq_selector_template_params@>;
+
+}  // namespace cuvs::neighbors::cagra::detail

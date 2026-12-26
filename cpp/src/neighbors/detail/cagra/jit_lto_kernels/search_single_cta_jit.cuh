@@ -9,10 +9,10 @@
 #include "search_single_cta_device_helpers.cuh"
 
 // neighbors_device_intrinsics / memory_ops come via search_single_cta_device_helpers.cuh
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
 #include "../multi_partition_desc.hpp"
 #include "../topk_by_radix.cuh"
-#include "../utils.hpp"
 
 #include <raft/core/operators.hpp>      // For raft::shfl_xor
 #include <raft/util/integer_utils.hpp>  // For raft::round_up_safe
@@ -339,7 +339,8 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
   __syncthreads();
   // Move invalid index items to the end of the buffer without sorting the entire buffer
-  using scan_op_t    = cub::WarpScan<unsigned>;
+  using scan_op_t = cub::WarpScan<unsigned>;
+  static_assert(sizeof(typename scan_op_t::TempStorage) <= 1);
   auto& temp_storage = *reinterpret_cast<typename scan_op_t::TempStorage*>(smem_work_ptr);
 
   constexpr std::uint32_t warp_size = 32;
@@ -439,7 +440,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       ", restore_hash, %lu"
       ", distance, %lu"
       "\n",
-      __FILE__,
+      "search_single_cta_jit.cuh",
       __LINE__,
       query_id,
       threadIdx.x,

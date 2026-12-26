@@ -13,7 +13,6 @@
 #include <rmm/device_uvector.hpp>
 
 #include <thrust/scan.h>
-#include <thrust/transform.h>
 
 namespace cuvs {
 namespace distance {
@@ -74,6 +73,21 @@ class mask_row_it {
 };
 
 template <typename value_idx>
+RAFT_KERNEL compute_n_chunks_per_row_kernel(const value_idx* indptr,
+                                            const value_idx* mask_row_idx,
+                                            value_idx* n_chunks_out,
+                                            value_idx n_rows,
+                                            value_idx row_chunk_size)
+{
+  auto tid = static_cast<value_idx>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid < n_rows) {
+    auto row          = mask_row_idx[tid];
+    auto degree       = indptr[row + 1] - indptr[row];
+    n_chunks_out[tid] = raft::ceildiv(degree, row_chunk_size);
+  }
+}
+
+template <typename value_idx>
 RAFT_KERNEL fill_chunk_indices_kernel(value_idx* n_chunks_per_row,
                                       value_idx* chunk_indices,
                                       value_idx n_rows)
@@ -90,50 +104,61 @@ RAFT_KERNEL fill_chunk_indices_kernel(value_idx* n_chunks_per_row,
   }
 }
 
+// Unified iterator for hash_strategy handling both unchunked rows (chunk_indices == nullptr)
+// and chunked rows (chunk_indices != nullptr) so both paths share one compiled SpMV kernel.
 template <typename value_idx>
-class chunked_mask_row_it : public mask_row_it<value_idx> {
+class chunked_mask_row_it {
  public:
   chunked_mask_row_it(const value_idx* full_indptr_,
-                      const value_idx& n_rows_,
                       value_idx* mask_row_idx_,
-                      int row_chunk_size_,
-                      const value_idx* n_chunks_per_row_,
-                      const value_idx* chunk_indices_,
-                      const cudaStream_t stream_)
-    : mask_row_it<value_idx>(full_indptr_, n_rows_, mask_row_idx_),
-      row_chunk_size(row_chunk_size_),
+                      int row_chunk_size_                = 0,
+                      const value_idx* n_chunks_per_row_ = nullptr,
+                      const value_idx* chunk_indices_    = nullptr)
+    : full_indptr(full_indptr_),
+      mask_row_idx(mask_row_idx_),
       n_chunks_per_row(n_chunks_per_row_),
       chunk_indices(chunk_indices_),
-      stream(stream_)
+      row_chunk_size(row_chunk_size_)
   {
   }
 
-  static void init(const value_idx* indptr,
-                   const value_idx* mask_row_idx,
-                   const value_idx& n_rows,
-                   const int row_chunk_size,
-                   rmm::device_uvector<value_idx>& n_chunks_per_row,
-                   rmm::device_uvector<value_idx>& chunk_indices,
-                   cudaStream_t stream)
+  static value_idx init(const value_idx* indptr,
+                        const value_idx* mask_row_idx,
+                        const value_idx& n_rows,
+                        const int row_chunk_size,
+                        rmm::device_uvector<value_idx>& n_chunks_per_row,
+                        rmm::device_uvector<value_idx>& chunk_indices,
+                        cudaStream_t stream)
   {
     auto policy = rmm::exec_policy(stream);
 
     n_chunks_per_row.set_element_to_zero_async(0, stream);
-    n_chunks_per_row_functor chunk_functor(indptr, row_chunk_size);
-    thrust::transform(
-      policy, mask_row_idx, mask_row_idx + n_rows, n_chunks_per_row.begin() + 1, chunk_functor);
+    if (n_rows > 0) {
+      constexpr int tpb = 256;
+      auto blocks       = raft::ceildiv(n_rows, static_cast<value_idx>(tpb));
+      compute_n_chunks_per_row_kernel<value_idx>
+        <<<blocks, tpb, 0, stream>>>(indptr,
+                                     mask_row_idx,
+                                     n_chunks_per_row.data() + 1,
+                                     n_rows,
+                                     static_cast<value_idx>(row_chunk_size));
+    }
 
     thrust::inclusive_scan(
       policy, n_chunks_per_row.begin() + 1, n_chunks_per_row.end(), n_chunks_per_row.begin() + 1);
 
-    raft::update_host(&total_row_blocks, n_chunks_per_row.data() + n_rows, 1, stream);
+    value_idx total_blocks = 0;
+    raft::update_host(&total_blocks, n_chunks_per_row.data() + n_rows, 1, stream);
 
-    fill_chunk_indices(n_rows, n_chunks_per_row, chunk_indices, stream);
+    fill_chunk_indices(n_rows, total_blocks, n_chunks_per_row, chunk_indices, stream);
+    return total_blocks;
   }
 
-  __device__ inline value_idx get_row_idx(const int& n_blocks_nnz_b)
+  __device__ inline value_idx get_row_idx(const int& n_blocks_nnz_b) const
   {
-    return this->mask_row_idx[chunk_indices[blockIdx.x / n_blocks_nnz_b]];
+    auto block_row = blockIdx.x / n_blocks_nnz_b;
+    if (chunk_indices != nullptr) { return mask_row_idx[chunk_indices[block_row]]; }
+    return mask_row_idx[block_row];
   }
 
   __device__ inline void get_row_offsets(const value_idx& row_idx,
@@ -141,18 +166,26 @@ class chunked_mask_row_it : public mask_row_it<value_idx> {
                                          value_idx& stop_offset,
                                          const int& n_blocks_nnz_b,
                                          bool& first_a_chunk,
-                                         bool& last_a_chunk)
+                                         bool& last_a_chunk) const
   {
+    if (chunk_indices == nullptr) {
+      start_offset  = full_indptr[row_idx];
+      stop_offset   = full_indptr[row_idx + 1] - 1;
+      first_a_chunk = true;
+      last_a_chunk  = true;
+      return;
+    }
+
     auto chunk_index    = blockIdx.x / n_blocks_nnz_b;
     auto chunk_val      = chunk_indices[chunk_index];
     auto prev_n_chunks  = n_chunks_per_row[chunk_val];
     auto relative_chunk = chunk_index - prev_n_chunks;
     first_a_chunk       = relative_chunk == 0;
 
-    start_offset = this->full_indptr[row_idx] + relative_chunk * row_chunk_size;
+    start_offset = full_indptr[row_idx] + relative_chunk * row_chunk_size;
     stop_offset  = start_offset + row_chunk_size;
 
-    auto final_stop_offset = this->full_indptr[row_idx + 1];
+    auto final_stop_offset = full_indptr[row_idx + 1];
 
     last_a_chunk = stop_offset >= final_stop_offset;
     stop_offset  = last_a_chunk ? final_stop_offset - 1 : stop_offset - 1;
@@ -165,22 +198,24 @@ class chunked_mask_row_it : public mask_row_it<value_idx> {
                                               value_idx& start_index,
                                               value_idx& stop_index,
                                               bool& first_a_chunk,
-                                              bool& last_a_chunk)
+                                              bool& last_a_chunk) const
   {
+    if (chunk_indices == nullptr) { return; }
     start_index = first_a_chunk ? start_index : indices[start_offset - 1] + 1;
     stop_index  = last_a_chunk ? stop_index : indices[stop_offset];
   }
 
   __device__ inline bool check_indices_bounds(value_idx& start_index_a,
                                               value_idx& stop_index_a,
-                                              value_idx& index_b)
+                                              value_idx& index_b) const
   {
-    return (index_b >= start_index_a && index_b <= stop_index_a);
+    return (chunk_indices == nullptr) || (index_b >= start_index_a && index_b <= stop_index_a);
   }
 
-  inline static value_idx total_row_blocks = 0;
-  const cudaStream_t stream;
-  const value_idx *n_chunks_per_row, *chunk_indices;
+  const value_idx* full_indptr;
+  value_idx* mask_row_idx;
+  const value_idx* n_chunks_per_row;
+  const value_idx* chunk_indices;
   value_idx row_chunk_size;
 
   struct n_chunks_per_row_functor {
@@ -202,6 +237,7 @@ class chunked_mask_row_it : public mask_row_it<value_idx> {
 
  private:
   static void fill_chunk_indices(const value_idx& n_rows,
+                                 value_idx total_row_blocks,
                                  rmm::device_uvector<value_idx>& n_chunks_per_row,
                                  rmm::device_uvector<value_idx>& chunk_indices,
                                  cudaStream_t stream)

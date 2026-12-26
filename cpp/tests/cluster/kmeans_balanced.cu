@@ -5,6 +5,7 @@
 
 #include "../../src/cluster/detail/kmeans_balanced.cuh"
 #include "../test_utils.h"
+#include "cluster_test_utils.hpp"
 
 #include <cuvs/cluster/kmeans.hpp>
 
@@ -14,7 +15,6 @@
 #include <raft/linalg/unary_op.cuh>
 #include <raft/random/make_blobs.cuh>
 #include <raft/random/rng.cuh>
-#include <raft/stats/adjusted_rand_index.cuh>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
@@ -138,10 +138,10 @@ class KmeansBalancedTest : public ::testing::TestWithParam<KmeansBalancedInputs<
 
     raft::resource::sync_stream(handle, stream);
 
-    score = raft::stats::adjusted_rand_index(d_labels_ref.data(),
-                                             d_labels.data(),
-                                             p.n_rows,
-                                             raft::resource::get_cuda_stream(handle).get());
+    score = cuvs::cluster_test::adjusted_rand_index(d_labels_ref.data(),
+                                                    d_labels.data(),
+                                                    p.n_rows,
+                                                    raft::resource::get_cuda_stream(handle).get());
 
     if (score < 1.0) {
       std::stringstream ss;

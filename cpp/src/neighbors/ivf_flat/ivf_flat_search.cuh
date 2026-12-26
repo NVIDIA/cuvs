@@ -12,6 +12,7 @@
 #include <cuvs/neighbors/common.hpp>          // none_sample_filter
 #include <cuvs/neighbors/ivf_flat.hpp>        // cuvs::neighbors::ivf_flat::index
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../detail/ann_utils.cuh"      // utils::mapping
 #include <cuvs/distance/distance.hpp>   // is_min_close, DistanceType
 #include <cuvs/selection/select_k.hpp>  // cuvs::selection::select_k
@@ -21,7 +22,6 @@
 #include <raft/core/resources.hpp>  // raft::resources
 #include <raft/linalg/gemm.cuh>     // raft::linalg::gemm
 #include <raft/linalg/map.cuh>      // raft::linalg::map
-#include <raft/linalg/norm.cuh>     // raft::linalg::norm
 #include <raft/matrix/detail/select_warpsort.cuh>
 
 #include <cuda/memory_resource>
@@ -111,12 +111,12 @@ void search_impl(raft::resources const& handle,
     case cuvs::distance::DistanceType::L2SqrtExpanded: {
       alpha = -2.0f;
       beta  = 1.0f;
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const float, IdxT, raft::row_major>(
-          converted_queries_ptr, static_cast<IdxT>(n_queries), static_cast<IdxT>(index.dim())),
-        raft::make_device_vector_view<float, IdxT>(query_norm_dev.data(),
-                                                   static_cast<IdxT>(n_queries)));
+      cuvs::core::detail::row_l2_norm(handle,
+                                      converted_queries_ptr,
+                                      query_norm_dev.data(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(index.dim()),
+                                      false);
       utils::outer_add(query_norm_dev.data(),
                        (IdxT)n_queries,
                        index.center_norms()->data_handle(),
@@ -128,13 +128,12 @@ void search_impl(raft::resources const& handle,
       break;
     }
     case cuvs::distance::DistanceType::CosineExpanded: {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const float, IdxT, raft::row_major>(
-          converted_queries_ptr, static_cast<IdxT>(n_queries), static_cast<IdxT>(index.dim())),
-        raft::make_device_vector_view<float, IdxT>(query_norm_dev.data(),
-                                                   static_cast<IdxT>(n_queries)),
-        raft::sqrt_op{});
+      cuvs::core::detail::row_l2_norm(handle,
+                                      converted_queries_ptr,
+                                      query_norm_dev.data(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(index.dim()),
+                                      true);
       alpha = -1.0f;
       beta  = 0.0f;
       break;

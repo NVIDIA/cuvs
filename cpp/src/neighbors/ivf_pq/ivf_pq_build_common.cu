@@ -13,206 +13,122 @@
 #include <raft/util/cudart_utils.hpp>
 
 namespace cuvs::neighbors::ivf_pq {
+namespace detail {
+
+void row_normalize_l2(raft::resources const& handle, float* data, int64_t n_rows, int64_t n_cols)
+{
+  auto view = raft::make_device_matrix_view<float, int64_t>(data, n_rows, n_cols);
+  raft::linalg::row_normalize<raft::linalg::L2Norm>(handle, raft::make_const_mdspan(view), view);
+}
+
+void finalize_flat_residuals(
+  raft::resources const& handle,
+  float* residuals,
+  float* tmp,
+  size_t n_rows,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> rotation_matrix,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> centers,
+  std::variant<uint32_t, const uint32_t*> labels,
+  cuvs::distance::DistanceType metric)
+{
+  auto stream   = raft::resource::get_cuda_stream(handle);
+  auto dim      = rotation_matrix.extent(1);
+  auto rot_dim  = rotation_matrix.extent(0);
+  auto tmp_view = raft::make_device_vector_view<float, size_t>(tmp, n_rows * size_t(dim));
+
+  if (metric == cuvs::distance::DistanceType::CosineExpanded) {
+    auto tmp_matrix_view = raft::make_device_matrix_view<float, int64_t>(
+      tmp, static_cast<int64_t>(n_rows), static_cast<int64_t>(dim));
+    raft::linalg::row_normalize<raft::linalg::L2Norm>(
+      handle, raft::make_const_mdspan(tmp_matrix_view), tmp_matrix_view);
+  }
+
+  raft::linalg::map_offset(
+    handle,
+    tmp_view,
+    [centers, labels, dim] __device__(size_t i, float val) {
+      auto row_ix = i / dim;
+      auto el_ix  = i % dim;
+      auto label  = std::holds_alternative<uint32_t>(labels)
+                      ? std::get<uint32_t>(labels)
+                      : std::get<const uint32_t*>(labels)[row_ix];
+      return val - centers(label, el_ix);
+    },
+    raft::make_const_mdspan(tmp_view));
+
+  float alpha = 1.0f;
+  float beta  = 0.0f;
+  raft::linalg::gemm(handle,
+                     true,
+                     false,
+                     rot_dim,
+                     n_rows,
+                     dim,
+                     &alpha,
+                     rotation_matrix.data_handle(),
+                     dim,
+                     tmp,
+                     dim,
+                     &beta,
+                     residuals,
+                     rot_dim,
+                     stream.get());
+}
+
+void pad_centers_with_norms(raft::resources const& res,
+                            const float* centers,
+                            uint32_t n_lists,
+                            uint32_t dim,
+                            uint32_t dim_ext,
+                            float* padded_centers)
+{
+  auto stream = raft::resource::get_cuda_stream(res);
+
+  // Make sure to have trailing zeroes between dim and dim_ext;
+  // We rely on this to enable padded tensor gemm kernels during coarse search.
+  cuvs::spatial::knn::detail::utils::memzero(padded_centers, n_lists * dim_ext, stream);
+  // combine cluster_centers and their norms
+  raft::copy_matrix(padded_centers, dim_ext, centers, dim, dim, n_lists, stream);
+
+  rmm::device_uvector<float> center_norms(n_lists, stream);
+  cuvs::core::detail::row_l2_norm(res,
+                                  centers,
+                                  center_norms.data(),
+                                  static_cast<int64_t>(n_lists),
+                                  static_cast<int64_t>(dim),
+                                  false);
+  raft::copy_matrix(
+    padded_centers + dim, dim_ext, center_norms.data(), size_t(1), size_t(1), n_lists, stream);
+}
+
+auto sample_train_indices(raft::resources const& res,
+                          raft::random::RngState random_state,
+                          int64_t n_rows_input,
+                          int64_t n_samples) -> raft::device_vector<int64_t, int64_t>
+{
+  return cuvs::core::detail::excess_subsample_i64(res, random_state, n_rows_input, n_samples);
+}
+
+template auto clone<int64_t>(const raft::resources& res, const index<int64_t>& source)
+  -> index<int64_t>;
+
+template void resize_lists_for_extend<int64_t>(raft::resources const& handle,
+                                               index<int64_t>* index,
+                                               const uint32_t* new_data_labels,
+                                               int64_t n_rows,
+                                               cuda::mr::device_resource_ref device_memory);
+
+template void train_index_from_float_trainset<int64_t>(
+  raft::resources const& handle,
+  const index_params& params,
+  owning_impl<int64_t>* impl,
+  raft::device_matrix_view<float, int64_t> trainset,
+  cuda::mr::device_resource_ref device_memory,
+  cuda::mr::device_resource_ref big_memory_resource);
+
+}  // namespace detail
+
 namespace helpers {
-
-namespace codepacker {
-
-void unpack(raft::resources const& res,
-            raft::device_mdspan<const uint8_t,
-                                list_spec_interleaved<uint32_t, uint32_t>::list_extents,
-                                raft::row_major> list_data,
-            uint32_t pq_bits,
-            uint32_t offset,
-            raft::device_matrix_view<uint8_t, uint32_t, raft::row_major> codes)
-{
-  detail::unpack_list_data(codes, list_data, offset, pq_bits, raft::resource::get_cuda_stream(res));
-}
-
-void unpack_contiguous(raft::resources const& res,
-                       raft::device_mdspan<const uint8_t,
-                                           list_spec_interleaved<uint32_t, uint32_t>::list_extents,
-                                           raft::row_major> list_data,
-                       uint32_t pq_bits,
-                       uint32_t offset,
-                       uint32_t n_rows,
-                       uint32_t pq_dim,
-                       uint8_t* codes)
-{
-  detail::unpack_contiguous_list_data(
-    codes, list_data, n_rows, pq_dim, offset, pq_bits, raft::resource::get_cuda_stream(res));
-}
-void pack(raft::resources const& res,
-          raft::device_matrix_view<const uint8_t, uint32_t, raft::row_major> codes,
-          uint32_t pq_bits,
-          uint32_t offset,
-          raft::device_mdspan<uint8_t,
-                              list_spec_interleaved<uint32_t, uint32_t>::list_extents,
-                              raft::row_major> list_data)
-{
-  detail::pack_list_data(list_data, codes, offset, pq_bits, raft::resource::get_cuda_stream(res));
-}
-
-void pack_contiguous(raft::resources const& res,
-                     const uint8_t* codes,
-                     uint32_t n_rows,
-                     uint32_t pq_dim,
-                     uint32_t pq_bits,
-                     uint32_t offset,
-                     raft::device_mdspan<uint8_t,
-                                         list_spec_interleaved<uint32_t, uint32_t>::list_extents,
-                                         raft::row_major> list_data)
-{
-  detail::pack_contiguous_list_data(
-    list_data, codes, n_rows, pq_dim, offset, pq_bits, raft::resource::get_cuda_stream(res));
-}
-
-void pack_list_data(raft::resources const& res,
-                    index<int64_t>* index,
-                    raft::device_matrix_view<const uint8_t, uint32_t, raft::row_major> codes,
-                    uint32_t label,
-                    uint32_t offset)
-{
-  detail::pack_list_data(res, index, codes, label, offset);
-}
-
-void pack_contiguous_list_data(raft::resources const& res,
-                               index<int64_t>* index,
-                               uint8_t* codes,
-                               uint32_t n_rows,
-                               uint32_t label,
-                               uint32_t offset)
-{
-  detail::pack_contiguous_list_data(res, index, codes, n_rows, label, offset);
-}
-
-void unpack_list_data(raft::resources const& res,
-                      const index<int64_t>& index,
-                      raft::device_matrix_view<uint8_t, uint32_t, raft::row_major> out_codes,
-                      uint32_t label,
-                      uint32_t offset)
-{
-  detail::unpack_list_data(res, index, out_codes, label, offset);
-}
-
-void unpack_list_data(raft::resources const& res,
-                      const index<int64_t>& index,
-                      raft::device_vector_view<const uint32_t> in_cluster_indices,
-                      raft::device_matrix_view<uint8_t, uint32_t, raft::row_major> out_codes,
-                      uint32_t label)
-{
-  detail::unpack_list_data<int64_t>(res, index, out_codes, label, in_cluster_indices.data_handle());
-}
-
-void unpack_contiguous_list_data(raft::resources const& res,
-                                 const index<int64_t>& index,
-                                 uint8_t* out_codes,
-                                 uint32_t n_rows,
-                                 uint32_t label,
-                                 uint32_t offset)
-{
-  detail::unpack_contiguous_list_data(res, index, out_codes, n_rows, label, offset);
-}
-
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_matrix_view<float, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label,
-                           uint32_t offset)
-{
-  detail::reconstruct_list_data<float, int64_t>(res, index, out_vectors, label, offset);
-}
-
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_matrix_view<int8_t, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label,
-                           uint32_t offset)
-{
-  detail::reconstruct_list_data<int8_t, int64_t>(res, index, out_vectors, label, offset);
-}
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_matrix_view<uint8_t, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label,
-                           uint32_t offset)
-{
-  detail::reconstruct_list_data<uint8_t, int64_t>(res, index, out_vectors, label, offset);
-}
-
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_vector_view<const uint32_t> in_cluster_indices,
-                           raft::device_matrix_view<float, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label)
-{
-  detail::reconstruct_list_data<float, int64_t>(
-    res, index, out_vectors, label, in_cluster_indices.data_handle());
-}
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_vector_view<const uint32_t> in_cluster_indices,
-                           raft::device_matrix_view<int8_t, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label)
-{
-  detail::reconstruct_list_data<int8_t, int64_t>(
-    res, index, out_vectors, label, in_cluster_indices.data_handle());
-}
-void reconstruct_list_data(raft::resources const& res,
-                           const index<int64_t>& index,
-                           raft::device_vector_view<const uint32_t> in_cluster_indices,
-                           raft::device_matrix_view<uint8_t, uint32_t, raft::row_major> out_vectors,
-                           uint32_t label)
-{
-  detail::reconstruct_list_data<uint8_t, int64_t>(
-    res, index, out_vectors, label, in_cluster_indices.data_handle());
-}
-
-void extend_list_with_codes(
-  raft::resources const& res,
-  index<int64_t>* index,
-  raft::device_matrix_view<const uint8_t, uint32_t, raft::row_major> new_codes,
-  raft::device_vector_view<const int64_t, uint32_t, raft::row_major> new_indices,
-  uint32_t label)
-{
-  detail::extend_list_with_codes<int64_t>(res, index, new_codes, new_indices, label);
-}
-
-void extend_list_with_contiguous_codes(
-  raft::resources const& res,
-  index<int64_t>* index,
-  raft::device_matrix_view<const uint8_t, uint32_t, raft::row_major> new_codes,
-  raft::device_vector_view<const int64_t, uint32_t, raft::row_major> new_indices,
-  uint32_t label)
-{
-  detail::extend_list_with_contiguous_codes<int64_t>(res, index, new_codes, new_indices, label);
-}
-
-void extend_list(raft::resources const& res,
-                 index<int64_t>* index,
-                 raft::device_matrix_view<const float, uint32_t, raft::row_major> new_vectors,
-                 raft::device_vector_view<const int64_t, uint32_t, raft::row_major> new_indices,
-                 uint32_t label)
-{
-  detail::extend_list<float, int64_t>(res, index, new_vectors, new_indices, label);
-}
-void extend_list(raft::resources const& res,
-                 index<int64_t>* index,
-                 raft::device_matrix_view<const int8_t, uint32_t, raft::row_major> new_vectors,
-                 raft::device_vector_view<const int64_t, uint32_t, raft::row_major> new_indices,
-                 uint32_t label)
-{
-  detail::extend_list<int8_t, int64_t>(res, index, new_vectors, new_indices, label);
-}
-void extend_list(raft::resources const& res,
-                 index<int64_t>* index,
-                 raft::device_matrix_view<const uint8_t, uint32_t, raft::row_major> new_vectors,
-                 raft::device_vector_view<const int64_t, uint32_t, raft::row_major> new_indices,
-                 uint32_t label)
-{
-  detail::extend_list<uint8_t, int64_t>(res, index, new_vectors, new_indices, label);
-}
-
-};  // namespace codepacker
 
 void erase_list(raft::resources const& res, index<int64_t>* index, uint32_t label)
 {

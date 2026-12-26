@@ -5,28 +5,33 @@
 
 #pragma once
 
-#include "vamana_structs.cuh"
-
 #include <cuvs/neighbors/vamana.hpp>
 #include <cuvs/util/file_io.hpp>
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/logger.hpp>
+#include <raft/core/math.hpp>
 #include <raft/core/mdarray.hpp>
 #include <raft/core/mdspan_types.hpp>
 #include <raft/core/nvtx.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/serialize.hpp>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include "../../../util/kvikio_serialize.hpp"
-#include "../dataset_serialize.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <iostream>
 #include <limits>
+#include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace cuvs::neighbors::vamana::detail {
 
@@ -160,7 +165,7 @@ void serialize_sector_aligned(
     if (node_edges < 2) num_single++;
     total_edges += node_edges;
 
-    max_degree = max(max_degree, node_edges);
+    max_degree = std::max(max_degree, node_edges);
     index_size += sizeof(uint32_t) * (node_edges + 1);
   }
 

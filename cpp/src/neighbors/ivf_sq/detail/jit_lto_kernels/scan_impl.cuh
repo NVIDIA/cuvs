@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,8 +8,7 @@
 #include "device_functions.cuh"
 #include "kernel_def.hpp"
 #include <cuvs/detail/jit_lto/ivf_sq/scan_fragments.hpp>
-#include <cuvs/neighbors/ivf_sq.hpp>
-#include <neighbors/ivf_common.cuh>
+#include <neighbors/ivf_common_device.cuh>
 
 #include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
@@ -20,6 +19,10 @@
 #include <type_traits>
 
 namespace cuvs::neighbors::ivf_sq::detail {
+
+// Must match cuvs::neighbors::ivf_sq::kIndexGroupSize and list_spec::kVecLen.
+constexpr uint32_t kIndexGroupSize   = 32;
+constexpr uint32_t kIndexGroupVecLen = 16;
 
 // block_sort type selection: dispatch the dummy block sort when Capacity == 0
 // so the same impl body works for both the fused top-k path (Capacity > 0) and
@@ -147,7 +150,7 @@ __device__ __forceinline__ void ivf_sq_scan_impl(const uint8_t* const* data_ptrs
   const uint32_t* my_coarse = coarse_indices + query_ix * n_probes;
   const uint32_t* my_chunk  = chunk_indices + query_ix * n_probes;
 
-  constexpr uint32_t veclen         = list_spec<uint32_t, uint8_t, int64_t>::kVecLen;
+  constexpr uint32_t veclen         = kIndexGroupVecLen;
   using code_vec_t                  = raft::TxN_t<uint8_t, veclen>;
   constexpr uint32_t kWarpsPerBlock = BlockDim / raft::WarpSize;
   const uint32_t warp_id            = threadIdx.x / raft::WarpSize;

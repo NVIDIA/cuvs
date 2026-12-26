@@ -9,17 +9,23 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
+#include <raft/util/cudart_utils.hpp>
+
+#ifdef __CUDACC__
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/matrix/copy.cuh>
 #include <raft/random/make_blobs.cuh>
 #include <raft/random/sample_without_replacement.cuh>
-#include <raft/util/cudart_utils.hpp>
 
 #include <thrust/copy.h>
 #include <thrust/device_ptr.h>
+#endif
 
+#include <climits>
 #include <fstream>
+#include <iostream>
 
+#ifdef __CUDACC__
 // Fill dataset and queries with synthetic data.
 void generate_dataset(raft::device_resources const& dev_resources,
                       raft::device_matrix_view<float, int64_t> dataset,
@@ -34,6 +40,7 @@ void generate_dataset(raft::device_resources const& dev_resources,
                         -1.0f,
                         1.0f);
 }
+#endif
 
 // Copy the results to host and print a few samples
 template <typename IdxT>
@@ -62,6 +69,7 @@ void print_results(raft::device_resources const& dev_resources,
   }
 }
 
+#ifdef __CUDACC__
 /** Subsample the dataset to create a training set*/
 raft::device_matrix<float, int64_t> subsample(
   raft::device_resources const& dev_resources,
@@ -86,6 +94,7 @@ raft::device_matrix<float, int64_t> subsample(
 
   return trainset;
 }
+#endif
 
 template <typename T, typename idxT>
 raft::device_matrix<T, idxT> read_bin_dataset(raft::device_resources const& dev_resources,
@@ -99,7 +108,7 @@ raft::device_matrix<T, idxT> read_bin_dataset(raft::device_resources const& dev_
   datafile.read((char*)&N, sizeof(uint32_t));
   datafile.read((char*)&dim, sizeof(uint32_t));
 
-  if (N > max_N) N = max_N;
+  if (N > static_cast<uint32_t>(max_N)) N = static_cast<uint32_t>(max_N);
   printf("Read in file - N:%u, dim:%u\n", N, dim);
   std::vector<T> data;
   data.resize((size_t)N * (size_t)dim);

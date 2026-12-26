@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 #include <cuda_fp16.h>
 
@@ -14,12 +19,14 @@ namespace cuvs::distance::detail::ops {
 // Epilogue operator for CUTLASS based kernel
 template <typename DataT, typename AccT>
 struct cosine_cutlass_op {
+#ifdef __CUDACC__
   __device__ cosine_cutlass_op() noexcept {}
   __device__ AccT operator()(AccT& aNorm, const AccT& bNorm, AccT& accVal) const noexcept
   {
     return static_cast<AccT>(1.0) - static_cast<AccT>(accVal / (aNorm * bNorm));
   }
   __device__ AccT operator()(DataT aData) const noexcept { return raft::to_float(aData); }
+#endif
 };
 
 /**
@@ -49,6 +56,7 @@ struct cosine_distance_op {
     return Policy::SmemSize + ((Policy::Mblk + Policy::Nblk) * sizeof(AccT));
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     if constexpr ((std::is_same_v<AccT, float> && std::is_same_v<DataT, half>)) {
@@ -78,6 +86,7 @@ struct cosine_distance_op {
     }
   }
 
+#endif
   constexpr cosine_cutlass_op<DataT, AccT> get_cutlass_op() const
   {
     return cosine_cutlass_op<DataT, AccT>();

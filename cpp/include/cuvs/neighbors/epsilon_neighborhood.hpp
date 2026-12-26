@@ -6,7 +6,7 @@
 #pragma once
 
 #include <cuvs/core/export.hpp>
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
 

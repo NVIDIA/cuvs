@@ -22,7 +22,9 @@
 
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
+#ifdef __CUDACC__
 #include <raft/util/pow2_utils.cuh>
+#endif
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>

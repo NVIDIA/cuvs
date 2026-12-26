@@ -19,28 +19,103 @@
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/distance/distance.hpp>
 
 #include <cuvs/neighbors/cagra.hpp>
-// TODO: Fix these when ivf methods are moved over
-#include "../../ivf_common.cuh"
-#include "../../ivf_pq/ivf_pq_search.cuh"
 #include <cuvs/neighbors/common.hpp>
+#include <cuvs/selection/select_k.hpp>
 
-// TODO: This shouldn't be calling spatial/knn apis
-#include "../ann_utils.cuh"
+#include "../ann_mapping.cuh"
 
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/matrix_vector_op.cuh>
-#include <raft/linalg/norm.cuh>
+#ifdef __CUDACC__
 #include <raft/linalg/reduce.cuh>
-#include <raft/matrix/select_k.cuh>
+#endif
 
+#include <algorithm>
 #include <cstddef>
+#include <optional>
+#include <vector>
 
 // All includes are done before opening namespace to avoid nested namespace issues
 namespace cuvs::neighbors::cagra::detail {
+
+CUVS_EXPORT void scale_float_vector(raft::resources const& res,
+                                    float* data,
+                                    int64_t n,
+                                    float scale);
+
+CUVS_EXPORT void cosine_postprocess_distances(raft::resources const& res,
+                                              float* distances,
+                                              const float* query_norms,
+                                              int64_t n_queries,
+                                              int64_t k);
+
+CUVS_EXPORT void postprocess_distances_float(raft::resources const& res,
+                                             float* out,
+                                             const float* in,
+                                             cuvs::distance::DistanceType metric,
+                                             uint32_t n_queries,
+                                             uint32_t topk,
+                                             float scaling_factor,
+                                             bool account_for_max_close);
+
+CUVS_EXPORT void transpose_partition_distances(raft::resources const& res,
+                                               const float* src,
+                                               float* dst,
+                                               int64_t chunk_queries,
+                                               int64_t num_partitions,
+                                               int64_t per_partition_topk,
+                                               int64_t partition_stride);
+
+CUVS_EXPORT void decode_partition_results(raft::resources const& res,
+                                          const uint32_t* intermediate_neighbors,
+                                          const uint32_t* positions,
+                                          uint32_t* partition_ids,
+                                          uint32_t* neighbors,
+                                          int64_t chunk_queries,
+                                          int64_t partition_stride,
+                                          uint32_t per_partition_topk,
+                                          int64_t topk);
+
+CUVS_EXPORT void decode_partition_results(raft::resources const& res,
+                                          const uint32_t* intermediate_neighbors,
+                                          const uint32_t* positions,
+                                          uint32_t* partition_ids,
+                                          int64_t* neighbors,
+                                          int64_t chunk_queries,
+                                          int64_t partition_stride,
+                                          uint32_t per_partition_topk,
+                                          int64_t topk);
+
+template <typename T>
+void compute_scaled_row_l2_norms(
+  raft::resources const& res, const T* data, float* norms, int64_t n_rows, int64_t n_cols)
+{
+  constexpr float kScale = cuvs::spatial::knn::detail::utils::config<T>::kDivisor /
+                           cuvs::spatial::knn::detail::utils::config<float>::kDivisor;
+  if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, float>) {
+    cuvs::core::detail::row_l2_norm(res, data, norms, n_rows, n_cols, true);
+    if constexpr (kScale != 1.0f) { scale_float_vector(res, norms, n_rows, 1.0f / kScale); }
+  } else {
+#ifdef __CUDACC__
+    auto scaled_sq_op = raft::compose_op(
+      raft::sq_op{}, raft::div_const_op<float>{float(kScale)}, raft::cast_op<float>());
+    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+      res,
+      raft::make_device_matrix_view<const T, int64_t, raft::row_major>(data, n_rows, n_cols),
+      raft::make_device_vector_view<float, int64_t>(norms, n_rows),
+      0.0f,
+      false,
+      scaled_sq_op,
+      raft::add_op(),
+      raft::sqrt_op{});
+#else
+    RAFT_FAIL("Unsupported data type for compute_scaled_row_l2_norms in host-only TU");
+#endif
+  }
+}
 
 template <typename DataT,
           typename IndexT,
@@ -284,40 +359,22 @@ void search_main(raft::resources const& res,
 
   if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
     auto query_norms = raft::make_device_vector<DistanceT, int64_t>(res, queries.extent(0));
-
-    // first scale the queries and then compute norms
-    auto scaled_sq_op = raft::compose_op(
-      raft::sq_op{}, raft::div_const_op<DistanceT>{DistanceT(kScale)}, raft::cast_op<DistanceT>());
-    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-      res,
-      raft::make_device_matrix_view<const T, int64_t, raft::row_major>(
-        queries.data_handle(), queries.extent(0), queries.extent(1)),
-      query_norms.view(),
-      (DistanceT)0,
-      false,
-      scaled_sq_op,
-      raft::add_op(),
-      raft::sqrt_op{});
-
-    const auto n_queries = distances.extent(0);
-    const auto k         = distances.extent(1);
-    auto query_norms_ptr = query_norms.data_handle();
-
-    raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
-      res,
-      raft::make_const_mdspan(distances),
-      raft::make_const_mdspan(query_norms.view()),
-      distances,
-      raft::compose_op(raft::add_const_op<DistanceT>{DistanceT(1)}, raft::div_checkzero_op{}));
+    compute_scaled_row_l2_norms(
+      res, queries.data_handle(), query_norms.data_handle(), queries.extent(0), queries.extent(1));
+    cosine_postprocess_distances(res,
+                                 distances.data_handle(),
+                                 query_norms.data_handle(),
+                                 distances.extent(0),
+                                 distances.extent(1));
   } else {
-    cuvs::neighbors::ivf::detail::postprocess_distances(res,
-                                                        dist_out,
-                                                        dist_in,
-                                                        index.metric(),
-                                                        distances.extent(0),
-                                                        distances.extent(1),
-                                                        kScale,
-                                                        true);
+    postprocess_distances_float(res,
+                                dist_out,
+                                dist_in,
+                                index.metric(),
+                                distances.extent(0),
+                                distances.extent(1),
+                                kScale,
+                                true);
   }
 }
 /** @} */  // end group cagra
@@ -511,21 +568,12 @@ void search_multi_partition(
 
     // Query norms, needed only by CosineExpanded. Each chunk covers a disjoint set of queries, so
     // its norms are computed over just this chunk's rows (each query's norm computed once overall).
-    auto chunk_query_norms =
-      raft::make_device_vector_view<DistanceT, int64_t>(query_norms, chunk_queries);
     if (needs_query_norms) {
-      auto scaled_sq_op =
-        raft::compose_op(raft::sq_op{}, cuvs::spatial::knn::detail::utils::mapping<DistanceT>{});
-      raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-        res,
-        raft::make_device_matrix_view<const T, int64_t, raft::row_major>(
-          queries.data_handle() + static_cast<size_t>(qid) * dim, chunk_queries, dim),
-        chunk_query_norms,
-        (DistanceT)0,
-        false,
-        scaled_sq_op,
-        raft::add_op(),
-        raft::sqrt_op{});
+      compute_scaled_row_l2_norms(res,
+                                  queries.data_handle() + static_cast<size_t>(qid) * dim,
+                                  query_norms,
+                                  chunk_queries,
+                                  dim);
     }
 
     // Per-partition distance post-processing (scale + metric transform). Each partition's slice in
@@ -534,47 +582,30 @@ void search_multi_partition(
       DistanceT* slice_ptr =
         intermediate_distances + static_cast<size_t>(i) * chunk_partition_stride;
       if (indices[i]->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-        auto slice_view = raft::make_device_matrix_view<DistanceT, int64_t, raft::row_major>(
-          slice_ptr, chunk_queries, per_partition_topk);
-        raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
-          res,
-          raft::make_const_mdspan(slice_view),
-          raft::make_const_mdspan(chunk_query_norms),
-          slice_view,
-          raft::compose_op(raft::add_const_op<DistanceT>{DistanceT(1)}, raft::div_checkzero_op{}));
+        cosine_postprocess_distances(
+          res, slice_ptr, query_norms, chunk_queries, per_partition_topk);
       } else {
-        cuvs::neighbors::ivf::detail::postprocess_distances(res,
-                                                            slice_ptr,
-                                                            slice_ptr,
-                                                            indices[i]->metric(),
-                                                            chunk_queries,
-                                                            per_partition_topk,
-                                                            kScale,
-                                                            true);
+        postprocess_distances_float(res,
+                                    slice_ptr,
+                                    slice_ptr,
+                                    indices[i]->metric(),
+                                    chunk_queries,
+                                    per_partition_topk,
+                                    kScale,
+                                    true);
       }
     }
 
     // Transpose intermediate_distances from [num_partitions, chunk_queries, per_partition_topk] to
     // [chunk_queries, num_partitions * per_partition_topk] so batched select_k can pick the global
     // top-k per query. (raft::matrix::select_k requires row-major contiguous input.)
-    {
-      const DistanceT* src     = intermediate_distances;
-      const int64_t row_stride = static_cast<int64_t>(num_partitions) * per_partition_topk;
-      const int64_t partition_stride_i64   = static_cast<int64_t>(chunk_partition_stride);
-      const int64_t per_partition_topk_i64 = per_partition_topk;
-      auto transposed_view = raft::make_device_matrix_view<DistanceT, int64_t, raft::row_major>(
-        transposed_distances, static_cast<int64_t>(chunk_queries), row_stride);
-      raft::linalg::map_offset(
-        res,
-        transposed_view,
-        [src, row_stride, partition_stride_i64, per_partition_topk_i64] __device__(int64_t idx) {
-          const int64_t q   = idx / row_stride;
-          const int64_t rem = idx % row_stride;
-          const int64_t p   = rem / per_partition_topk_i64;
-          const int64_t j   = rem % per_partition_topk_i64;
-          return src[p * partition_stride_i64 + q * per_partition_topk_i64 + j];
-        });
-    }
+    transpose_partition_distances(res,
+                                  intermediate_distances,
+                                  transposed_distances,
+                                  static_cast<int64_t>(chunk_queries),
+                                  static_cast<int64_t>(num_partitions),
+                                  static_cast<int64_t>(per_partition_topk),
+                                  static_cast<int64_t>(chunk_partition_stride));
 
     // Batched select_k: for each query row, find the global top-k across all partition slots.
     // Writes the chunk's `distances` rows directly; positions in
@@ -588,7 +619,7 @@ void search_multi_partition(
     // Cosine transform applied here) are smaller-is-closer, while InnerProduct is larger-is-closer.
     const bool select_min = cuvs::distance::is_min_close(metric);
 
-    raft::matrix::select_k<DistanceT, uint32_t>(
+    cuvs::selection::select_k(
       res,
       raft::make_device_matrix_view<const DistanceT, int64_t, raft::row_major>(
         transposed_distances,
@@ -606,38 +637,15 @@ void search_multi_partition(
     // The output buffers have stride `topk`; the intermediate buffer has per-partition stride
     // `per_partition_topk`. The two differ when the kernel emits more than `topk` candidates per
     // partition (e.g. MULTI_CTA mp).
-    auto partition_ids_slice = raft::make_device_matrix_view<uint32_t, int64_t, raft::row_major>(
-      partition_ids.data_handle() + static_cast<size_t>(qid) * topk, chunk_queries, topk);
-    raft::linalg::map(res,
-                      partition_ids_slice,
-                      raft::div_const_op<uint32_t>{per_partition_topk},
-                      raft::make_const_mdspan(positions_view));
-    auto neighbors_slice = raft::make_device_matrix_view<OutputIdxT, int64_t, raft::row_major>(
-      neighbors.data_handle() + static_cast<size_t>(qid) * topk, chunk_queries, topk);
-    {
-      const graph_idx_type* intermediate_neighbors_ptr = intermediate_neighbors;
-      const uint32_t* positions_ptr                    = positions_buf;
-      const int64_t partition_stride_i64   = static_cast<int64_t>(chunk_partition_stride);
-      const int64_t per_partition_topk_i64 = per_partition_topk;
-      const int64_t topk_i64               = topk;
-      raft::linalg::map_offset(
-        res,
-        neighbors_slice,
-        [intermediate_neighbors_ptr,
-         positions_ptr,
-         partition_stride_i64,
-         per_partition_topk_i64,
-         topk_i64] __device__(int64_t idx) {
-          const int64_t q     = idx / topk_i64;
-          const int64_t j_out = idx % topk_i64;
-          const uint32_t pos  = positions_ptr[q * topk_i64 + j_out];
-          const int64_t p     = pos / static_cast<uint32_t>(per_partition_topk_i64);
-          const int64_t j_in  = pos % static_cast<uint32_t>(per_partition_topk_i64);
-          return static_cast<OutputIdxT>(
-            intermediate_neighbors_ptr[p * partition_stride_i64 + q * per_partition_topk_i64 +
-                                       j_in]);
-        });
-    }
+    decode_partition_results(res,
+                             intermediate_neighbors,
+                             positions_buf,
+                             partition_ids.data_handle() + static_cast<size_t>(qid) * topk,
+                             neighbors.data_handle() + static_cast<size_t>(qid) * topk,
+                             static_cast<int64_t>(chunk_queries),
+                             static_cast<int64_t>(chunk_partition_stride),
+                             per_partition_topk,
+                             static_cast<int64_t>(topk));
   };
 
   if (params.algo == search_algo::SINGLE_CTA) {
@@ -803,3 +811,296 @@ void search_multi_partition(
 }
 
 }  // namespace cuvs::neighbors::cagra::detail
+
+namespace cuvs::neighbors::cagra {
+
+template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+void index<T, IdxT, DatasetViewT>::compute_dataset_norms_(raft::resources const& res)
+{
+  // raft::linalg::reduce wants row-major with leading dim = row pitch in elements.
+  // Skip norm precomputation for VPQ/empty/non-dense views; CosineExpanded with VPQ is handled
+  // (or rejected) on the search path.
+  namespace nb    = cuvs::neighbors;
+  bool skip_norms = false;
+  std::optional<raft::device_matrix_view<const T, int64_t, raft::row_major>> rm_dataset;
+
+  if constexpr (nb::is_padded_dataset_view_v<DatasetViewT> ||
+                nb::is_standard_dataset_view_v<DatasetViewT>) {
+    rm_dataset = nb::dense_row_major_view(dataset_);
+  } else if constexpr (nb::is_vpq_dataset_view_v<DatasetViewT> ||
+                       nb::is_bbq_dataset_view_v<DatasetViewT>) {
+    skip_norms = true;
+  }
+
+  if (skip_norms) { return; }
+  if (!rm_dataset.has_value()) { return; }
+
+  // Allocate norms vector if not already allocated
+  if (!dataset_norms_.has_value() || dataset_norms_->extent(0) != rm_dataset->extent(0)) {
+    dataset_norms_.reset();
+    dataset_norms_ = raft::make_device_vector<float, int64_t>(res, rm_dataset->extent(0));
+  }
+
+  detail::compute_scaled_row_l2_norms(res,
+                                      rm_dataset->data_handle(),
+                                      dataset_norms_->data_handle(),
+                                      rm_dataset->extent(0),
+                                      rm_dataset->extent(1));
+}
+
+/**
+ * @brief Search ANN using the constructed index with the given sample filter.
+ *
+ * Usage example:
+ * @code{.cpp}
+ *   using namespace cuvs::neighbors;
+ *   // use default index parameters
+ *   cagra::index_params index_params;
+ *   // create and fill the index from a [N, D] dataset
+ *   auto index = cagra::build(res, index_params, dataset);
+ *   // use default search parameters
+ *   cagra::search_params search_params;
+ *   // create a bitset to filter the search
+ *   auto removed_indices = raft::make_device_vector<IdxT>(res, n_removed_indices);
+ *   raft::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
+ *     res, removed_indices.view(), dataset.extent(0));
+ *   // search K nearest neighbours according to a bitset
+ *   auto neighbors = raft::make_device_matrix<uint32_t>(res, n_queries, k);
+ *   auto distances = raft::make_device_matrix<float>(res, n_queries, k);
+ *   cagra::search_with_filtering(res, search_params, index, queries, neighbors, distances,
+ *     filtering::bitset_filter(removed_indices_bitset.view()));
+ * @endcode
+ *
+ * @tparam T data element type
+ * @tparam IdxT type of the indices in the CAGRA graph
+ * @tparam CagraSampleFilterT Device filter function, with the signature
+ *         `(uint32_t query ix, uint32_t sample_ix) -> bool`
+ * @tparam OutputIdxT type of the returned indices
+ *
+ * @param[in] res raft resources
+ * @param[in] params configure the search
+ * @param[in] idx cagra index
+ * @param[in] queries a device matrix view to a row-major matrix [n_queries, index->dim()]
+ * @param[out] neighbors a device matrix view to the indices of the neighbors in the source dataset
+ * [n_queries, k]
+ * @param[out] distances a device matrix view to the distances to the selected neighbors [n_queries,
+ * k]
+ * @param[in] sample_filter a device filter function that greenlights samples for a given query
+ */
+template <typename T,
+          typename IdxT,
+          typename CagraSampleFilterT,
+          typename OutputIdxT,
+          cuvs::neighbors::ann_dataset_view DatasetViewT>
+void search_with_filtering(raft::resources const& res,
+                           const search_params& params,
+                           const index<T, IdxT, DatasetViewT>& idx,
+                           raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+                           raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
+                           raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+                           CagraSampleFilterT sample_filter = CagraSampleFilterT())
+{
+  RAFT_EXPECTS(
+    queries.extent(0) == neighbors.extent(0) && queries.extent(0) == distances.extent(0),
+    "Number of rows in output neighbors and distances matrices must equal the number of queries.");
+
+  RAFT_EXPECTS(neighbors.extent(1) == distances.extent(1),
+               "Number of columns in output neighbors and distances matrices must equal k");
+  RAFT_EXPECTS(queries.extent(1) == idx.dim(),
+               "Number of query dimensions should equal number of dimensions in the index.");
+
+  return cagra::detail::search_main<T, OutputIdxT, CagraSampleFilterT, IdxT, float, DatasetViewT>(
+    res, params, idx, queries, neighbors, distances, sample_filter);
+}
+
+/**
+ * Fraction of rows removed by per-partition bitsets (one bitset per partition; an empty view means
+ * the partition is unfiltered), clamped to [0, 0.999] so the plan's itopk scaling stays finite.
+ */
+inline float bitset_filtering_rate(
+  raft::resources const& res,
+  const std::vector<int64_t>& partition_rows,
+  const std::vector<cuvs::core::bitset_view<std::uint32_t, int64_t>>& partition_bitsets)
+{
+  int64_t total_rows = 0;
+  int64_t kept_rows  = 0;
+  for (size_t i = 0; i < partition_rows.size(); i++) {
+    total_rows += partition_rows[i];
+    const bool filtered = i < partition_bitsets.size() && partition_bitsets[i].data() != nullptr &&
+                          partition_bitsets[i].size() > 0;
+    kept_rows +=
+      filtered ? cuvs::core::detail::bitset_count(res, partition_bitsets[i]) : partition_rows[i];
+  }
+  const float rate = static_cast<float>(total_rows - kept_rows) / static_cast<float>(total_rows);
+  return std::min(std::max(rate, 0.0f), 0.999f);
+}
+
+template <typename T,
+          typename IdxT,
+          cuvs::neighbors::ann_dataset_view DatasetViewT,
+          typename OutputIdxT>
+void search(raft::resources const& res,
+            const search_params& params,
+            const index<T, IdxT, DatasetViewT>& idx,
+            raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+            raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
+            raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+            const cuvs::neighbors::filtering::base_filter& sample_filter_ref)
+{
+  try {
+    using none_filter_type    = cuvs::neighbors::filtering::none_sample_filter;
+    auto& sample_filter       = dynamic_cast<const none_filter_type&>(sample_filter_ref);
+    search_params params_copy = params;
+    if (params.filtering_rate < 0.0) { params_copy.filtering_rate = 0.0; }
+    auto sample_filter_copy = sample_filter;
+    return search_with_filtering<T, IdxT, none_filter_type, OutputIdxT, DatasetViewT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
+  } catch (const std::bad_cast&) {
+  }
+
+  try {
+    auto& sample_filter =
+      dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>&>(
+        sample_filter_ref);
+    search_params params_copy = params;
+    if (params.filtering_rate < 0.0) {
+      params_copy.filtering_rate = bitset_filtering_rate(
+        res, {static_cast<int64_t>(idx.dataset().n_rows())}, {sample_filter.bitset_view_});
+    }
+    auto sample_filter_copy = sample_filter;
+    return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
+  } catch (const std::bad_cast&) {
+  }
+
+  try {
+    auto& sample_filter =
+      dynamic_cast<const cuvs::neighbors::filtering::bloom_filter&>(sample_filter_ref);
+    search_params params_copy = params;
+    if (params.filtering_rate < 0.0f) {
+      auto const* bloom_filter_obj =
+        static_cast<const cuvs::core::bloom_filter*>(sample_filter.filter_data);
+      RAFT_EXPECTS(bloom_filter_obj != nullptr,
+                   "bloom_filter must carry a valid cuvs::core::bloom_filter handle.");
+      params_copy.filtering_rate = bloom_filter_obj->estimate_filtering_rate();
+    }
+    auto sample_filter_copy = sample_filter;
+    return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
+  } catch (const std::bad_cast&) {
+  }
+
+  try {
+    auto& sample_filter =
+      dynamic_cast<const cuvs::neighbors::filtering::roaring_bitmap_filter&>(sample_filter_ref);
+    RAFT_EXPECTS(sample_filter.valid(), "roaring_bitmap_filter must be initialized before search.");
+    RAFT_EXPECTS(sample_filter.num_queries() == static_cast<std::size_t>(queries.extent(0)),
+                 "Roaring filter query rows must equal the number of search queries.");
+    RAFT_EXPECTS(sample_filter.dataset_rows() == static_cast<std::size_t>(idx.dataset().n_rows()),
+                 "Roaring filter dataset_rows must equal the number of rows in the index.");
+
+    search_params params_copy = params;
+    if (params.filtering_rate < 0.0f) {
+      params_copy.filtering_rate = sample_filter.filtering_rate();
+    }
+    auto sample_filter_copy = sample_filter;
+    return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
+  } catch (const std::bad_cast&) {
+  }
+
+  try {
+    auto& sample_filter =
+      dynamic_cast<const cuvs::neighbors::filtering::udf_filter&>(sample_filter_ref);
+    search_params params_copy = params;
+    if (params.filtering_rate < 0.0) {
+      const float min_filtering_rate = 0.0f;
+      const float max_filtering_rate = 0.999f;
+      params_copy.filtering_rate =
+        sample_filter.filtering_rate < 0.0f
+          ? 0.0f
+          : std::min(std::max(sample_filter.filtering_rate, min_filtering_rate),
+                     max_filtering_rate);
+    }
+    auto sample_filter_copy = sample_filter;
+    return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
+  } catch (const std::bad_cast&) {
+    RAFT_FAIL("Unsupported sample filter type");
+  }
+}
+
+template <typename T, typename IdxT = uint32_t, typename OutputIdxT = uint32_t>
+void search(
+  raft::resources const& res,
+  search_params const& params,
+  const std::vector<const index<T, IdxT>*>& indices,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> partition_ids,
+  raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
+  raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+  const std::vector<cuvs::core::bitset_view<std::uint32_t, int64_t>>& partition_bitsets = {})
+{
+  RAFT_EXPECTS(!indices.empty(), "At least one index partition must be provided.");
+
+  RAFT_EXPECTS(queries.extent(0) == partition_ids.extent(0) &&
+                 queries.extent(0) == neighbors.extent(0) &&
+                 queries.extent(0) == distances.extent(0),
+               "Number of rows in output partition_ids, neighbors and distances matrices must "
+               "equal the number of queries.");
+
+  RAFT_EXPECTS(
+    neighbors.extent(1) == distances.extent(1) && neighbors.extent(1) == partition_ids.extent(1),
+    "Number of columns in output partition_ids, neighbors and distances matrices must "
+    "equal k");
+
+  for (const auto* idx : indices) {
+    RAFT_EXPECTS(idx != nullptr, "Index partitions must not be null.");
+    RAFT_EXPECTS(queries.extent(1) == idx->dim(),
+                 "Number of query dimensions should equal number of dimensions in the index.");
+  }
+
+  // Select the kernel by filter type: with no per-partition bitset use the (faster) none path;
+  // otherwise use the bitset path (a partition with no filter has an empty view = accept-all). The
+  // representative filter only selects the kernel — the per-partition bitset data is carried in the
+  // partition descriptors, not in this filter.
+  const cuvs::core::bitset_view<std::uint32_t, int64_t>* rep = nullptr;
+  for (const auto& v : partition_bitsets) {
+    if (v.data() != nullptr && v.size() > 0) {
+      rep = &v;
+      break;
+    }
+  }
+
+  search_params params_copy = params;
+  if (params_copy.filtering_rate < 0.0f) {
+    std::vector<int64_t> partition_rows;
+    for (const auto* idx : indices) {
+      partition_rows.push_back(static_cast<int64_t>(idx->size()));
+    }
+    params_copy.filtering_rate = bitset_filtering_rate(res, partition_rows, partition_bitsets);
+  }
+
+  if (rep == nullptr) {
+    cagra::detail::search_multi_partition<T,
+                                          OutputIdxT,
+                                          IdxT,
+                                          float,
+                                          cuvs::neighbors::filtering::none_sample_filter>(
+      res, params_copy, indices, queries, partition_ids, neighbors, distances, partition_bitsets);
+  } else {
+    using bitset_filter_t = cuvs::neighbors::filtering::bitset_filter<std::uint32_t, int64_t>;
+    cagra::detail::search_multi_partition<T, OutputIdxT, IdxT, float, bitset_filter_t>(
+      res,
+      params_copy,
+      indices,
+      queries,
+      partition_ids,
+      neighbors,
+      distances,
+      partition_bitsets,
+      bitset_filter_t{*rep});
+  }
+}
+
+}  // namespace cuvs::neighbors::cagra

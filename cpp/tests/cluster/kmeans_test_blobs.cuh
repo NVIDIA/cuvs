@@ -11,7 +11,6 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cuda_runtime.h>
@@ -67,45 +66,26 @@ struct kmeans_blob_inputs {
  *                             cuVS k-means test suite.
  */
 template <typename T>
+void make_cluster_blobs(raft::resources const& handle,
+                        T* out,
+                        int* labels,
+                        int n_samples,
+                        int n_features,
+                        int n_clusters,
+                        T cluster_std      = T(1.0),
+                        std::uint64_t seed = 1234);
+
+template <typename T>
 kmeans_blob_inputs<T> make_kmeans_blob_inputs(raft::resources const& handle,
                                               int n_samples,
                                               int n_features,
                                               int n_clusters,
                                               bool with_host_mirror = true,
-                                              std::uint64_t seed    = 1234)
-{
-  auto stream = raft::resource::get_cuda_stream(handle);
+                                              std::uint64_t seed    = 1234);
 
-  auto d_X          = raft::make_device_matrix<T, int>(handle, n_samples, n_features);
-  auto d_labels_ref = raft::make_device_vector<int, int>(handle, n_samples);
-
-  raft::random::make_blobs<T, int>(d_X.data_handle(),
-                                   d_labels_ref.data_handle(),
-                                   n_samples,
-                                   n_features,
-                                   n_clusters,
-                                   stream.get(),
-                                   /* row_major          */ true,
-                                   /* centers            */ nullptr,
-                                   /* cluster_std        */ nullptr,
-                                   /* cluster_std_scalar */ T(1.0),
-                                   /* shuffle            */ false,
-                                   /* center_box_min     */ static_cast<T>(-10.0f),
-                                   /* center_box_max     */ static_cast<T>(10.0f),
-                                   seed);
-
-  std::optional<raft::host_matrix<T, int64_t>> h_X;
-  if (with_host_mirror) {
-    h_X.emplace(raft::make_host_matrix<T, int64_t>(n_samples, n_features));
-    raft::update_host(h_X->data_handle(),
-                      d_X.data_handle(),
-                      static_cast<std::size_t>(n_samples) * n_features,
-                      stream);
-    raft::resource::sync_stream(handle, stream);
-  }
-
-  return {std::move(d_X), std::move(d_labels_ref), std::move(h_X)};
-}
+template <typename T>
+void fill_cluster_uniform(
+  raft::resources const& handle, T* out, std::size_t len, T min_val, T max_val, std::uint64_t seed);
 
 // ============================================================================
 // Sample-weight modes

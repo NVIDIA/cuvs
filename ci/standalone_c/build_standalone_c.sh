@@ -70,7 +70,7 @@ sccache --show-adv-stats
 sccache --stop-server >/dev/null 2>&1 || true
 
 rapids-logger "Begin c install"
-cmake --install c/build --prefix c/build/install
+cmake --install c/build --prefix c/build/install --strip
 
 # libcuvs_c contains libcuvs_static, whose ACE implementation uses the private KvikIO shared
 # library. Bundle that runtime library without adding KvikIO headers or CMake metadata to the

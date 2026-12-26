@@ -1,17 +1,20 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "faiss_select/Select.cuh"
+#include <cuvs/core/export.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/pow2_utils.cuh>
 
 #include <cuda_fp16.h>
+
+#include <cstdint>
 
 namespace cuvs::neighbors::detail {
 template <typename value_t, typename distance_t>
@@ -126,6 +129,66 @@ RAFT_KERNEL haversine_knn_kernel(value_idx* out_inds,
  * @param[in] k number of closest neighbors to return
  * @param[in] stream stream to order kernel launch
  */
+template <typename value_idx, int warp_q = 1024, int thread_q = 8, int tpb = 128>
+RAFT_KERNEL haversine_knn_f32_kernel(value_idx* out_inds,
+                                     float* out_dists,
+                                     const void* index,
+                                     const void* query,
+                                     size_t n_index_rows,
+                                     int k,
+                                     bool is_half)
+{
+  constexpr int kNumWarps = tpb / raft::WarpSize;
+
+  __shared__ float smemK[kNumWarps * warp_q];
+  __shared__ value_idx smemV[kNumWarps * warp_q];
+
+  using namespace cuvs::neighbors::detail::faiss_select;
+  BlockSelect<float, value_idx, false, Comparator<float>, warp_q, thread_q, tpb> heap(
+    std::numeric_limits<float>::max(), std::numeric_limits<value_idx>::max(), smemK, smemV, k);
+
+  auto load_pair = [is_half] __device__(const void* base, size_t row) -> float2 {
+    if (is_half) {
+      const half* p = static_cast<const half*>(base) + (row * 2);
+      return float2{__half2float(p[0]), __half2float(p[1])};
+    }
+    const float* p = static_cast<const float*>(base) + (row * 2);
+    return float2{p[0], p[1]};
+  };
+
+  float2 q = load_pair(query, blockIdx.x);
+
+  // Fuse main loop, remainder, and final flush with a warp-uniform induction variable so
+  // mergeWarpQ() is inlined once without BRA.DIV cloning.
+  size_t limit_up = raft::Pow2<tpb>::roundUp(n_index_rows);
+  for (size_t base = 0; base < limit_up; base += tpb) {
+    size_t i = base + threadIdx.x;
+    if (i < n_index_rows) {
+      float2 idx_pt = load_pair(index, i);
+      float dist    = compute_haversine<float, float>(q.x, idx_pt.x, q.y, idx_pt.y);
+      heap.addThreadQ(dist, static_cast<value_idx>(i));
+    }
+    heap.checkThreadQ(base + tpb >= limit_up);
+  }
+
+  heap.finalBlockMerge();
+
+  for (int i = threadIdx.x; i < k; i += tpb) {
+    out_dists[blockIdx.x * k + i] = smemK[i];
+    out_inds[blockIdx.x * k + i]  = smemV[i];
+  }
+}
+
+CUVS_EXPORT void haversine_knn_f32(int64_t* out_inds,
+                                   float* out_dists,
+                                   const void* index,
+                                   const void* query,
+                                   size_t n_index_rows,
+                                   size_t n_query_rows,
+                                   int k,
+                                   bool is_half,
+                                   cudaStream_t stream);
+
 template <typename value_idx, typename value_t, typename distance_t = float>
 void haversine_knn(value_idx* out_inds,
                    distance_t* out_dists,
@@ -136,10 +199,23 @@ void haversine_knn(value_idx* out_inds,
                    int k,
                    cudaStream_t stream)
 {
-  // ensure kernel does not breach shared memory limits
-  constexpr int kWarpQ = sizeof(value_t) > 4 ? 512 : 1024;
-  haversine_knn_kernel<value_idx, value_t, kWarpQ>
-    <<<n_query_rows, 128, 0, stream>>>(out_inds, out_dists, index, query, n_index_rows, k);
+  if constexpr (std::is_same_v<value_idx, int64_t> && std::is_same_v<distance_t, float> &&
+                (std::is_same_v<value_t, float> || std::is_same_v<value_t, half>)) {
+    haversine_knn_f32(out_inds,
+                      out_dists,
+                      index,
+                      query,
+                      n_index_rows,
+                      n_query_rows,
+                      k,
+                      std::is_same_v<value_t, half>,
+                      stream);
+  } else {
+    // ensure kernel does not breach shared memory limits
+    constexpr int kWarpQ = sizeof(value_t) > 4 ? 512 : 1024;
+    haversine_knn_kernel<value_idx, value_t, kWarpQ>
+      <<<n_query_rows, 128, 0, stream>>>(out_inds, out_dists, index, query, n_index_rows, k);
+  }
 }
 
 }  // namespace cuvs::neighbors::detail

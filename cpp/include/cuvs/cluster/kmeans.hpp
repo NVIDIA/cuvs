@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-#include <cuvs/distance/distance.hpp>
-#include <cuvs/neighbors/cagra.hpp>
+#include <cuvs/distance/distance_type.hpp>
+#include <cuvs/neighbors/cagra_params.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>

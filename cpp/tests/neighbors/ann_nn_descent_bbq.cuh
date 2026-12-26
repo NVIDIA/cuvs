@@ -8,10 +8,10 @@
 
 #include <cuvs/core/dataset/bbq.hpp>
 
+#include "../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
 
 #include <gtest/gtest.h>
 
@@ -85,16 +85,16 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     {
       rmm::device_uvector<float> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<uint32_t> indices_naive_dev(queries_size, stream_);
-      naive_knn<float, float, uint32_t>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        database.data_handle(),
-                                        database.data_handle(),
-                                        ps.n_rows,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.graph_degree,
-                                        ps.metric);
+      cuvs::test_helpers::naive_knn<float, float, uint32_t>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indices_naive_dev.data(),
+                                                            database.data_handle(),
+                                                            database.data_handle(),
+                                                            ps.n_rows,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.graph_degree,
+                                                            ps.metric);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -146,7 +146,7 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
   void SetUp() override
   {
     raft::random::RngState r(1234ULL);
-    raft::random::normal(handle_, r, database.data_handle(), ps.n_rows * ps.dim, 0.1f, 2.0f);
+    cuvs::test_helpers::normal(handle_, r, database.data_handle(), ps.n_rows * ps.dim, 0.1f, 2.0f);
     raft::resource::sync_stream(handle_);
   }
 

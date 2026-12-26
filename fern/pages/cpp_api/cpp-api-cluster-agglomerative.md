@@ -57,7 +57,7 @@ scale the algorithm beyond the n^2 memory consumption of implementations that us
 | `X` | in | `raft::device_matrix_view<const float, int, raft::row_major>` | dense input matrix in row-major layout |
 | `dendrogram` | out | `raft::device_matrix_view<int, int, raft::row_major>` | output dendrogram in row-major layout (size [n_rows - 1] * 2) |
 | `labels` | out | `raft::device_vector_view<int, int>` | output labels vector (size n_rows) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use when constructing connectivities graph |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use when constructing connectivities graph |
 | `n_clusters` | in | `size_t` | number of clusters to assign data samples |
 | `linkage` | in | [`cuvs::cluster::agglomerative::Linkage`](/api-reference/cpp-api-cluster-agglomerative#cluster-agglomerative-linkage) | strategy for constructing the linkage. PAIRWISE uses more memory but can be faster for smaller datasets. KNN_GRAPH allows the memory usage to be controlled (using parameter c) at the expense of potentially additional minimum spanning tree iterations.<br />Default: `cuvs::cluster::agglomerative::Linkage::KNN_GRAPH`. |
 | `c` | in | `std::optional<int>` | a constant used when constructing linkage from knn graph. Allows the indirect control of k. The algorithm will set `k = log(n) + c`<br />Default: `std::make_optional<int>(DEFAULT_CONST_C)`. |
@@ -135,7 +135,7 @@ std::optional<raft::device_vector_view<float, int64_t>> core_dists);
 | `handle` | in | `raft::resources const&` | raft handle for resource reuse |
 | `X` | in | `raft::device_matrix_view<const float, int64_t, raft::row_major>` | data points on device memory (size n_rows * d) |
 | `linkage_graph_params` | in | [`std::variant<linkage_graph_params::distance_params, linkage_graph_params::mutual_reachability_params>`](/api-reference/cpp-api-cluster-agglomerative#cluster-agglomerative-helpers-linkage-graph-params-mutual-reachability-params) | Parameters controlling how the KNN graph is built. This can be either:<br />- distance_params: standard distance-based KNN graph construction for traditional agglomerative clustering.<br />- mutual_reachability_params: parameters to compute a mutual reachability graph for density-aware hierarchical clustering (e.g. HDBSCAN). |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use |
 | `out_mst` | out | `raft::device_coo_matrix_view<float, int64_t, int64_t, size_t>` | output MST sorted by edge weights (size n_rows - 1) |
 | `dendrogram` | out | `raft::device_matrix_view<int64_t, int64_t>` | output dendrogram (size [n_rows - 1] * 2) |
 | `out_distances` | out | `raft::device_vector_view<float, int64_t>` | distances for output |
@@ -173,7 +173,7 @@ std::optional<raft::device_vector_view<float, int64_t>> core_dists);
 | `handle` | in | `raft::resources const&` | raft handle for resource reuse |
 | `X` | in | `raft::host_matrix_view<const float, int64_t, raft::row_major>` | data points on host memory (size n_rows * d) |
 | `linkage_graph_params` | in | [`std::variant<linkage_graph_params::distance_params, linkage_graph_params::mutual_reachability_params>`](/api-reference/cpp-api-cluster-agglomerative#cluster-agglomerative-helpers-linkage-graph-params-mutual-reachability-params) | Parameters controlling how the KNN graph is built. This can be either:<br />- distance_params: standard distance-based KNN graph construction for traditional agglomerative clustering.<br />- mutual_reachability_params: parameters to compute a mutual reachability graph for density-aware hierarchical clustering (e.g. HDBSCAN). |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use |
 | `out_mst` | out | `raft::device_coo_matrix_view<float, int64_t, int64_t, size_t>` | output MST sorted by edge weights (size n_rows - 1) |
 | `dendrogram` | out | `raft::device_matrix_view<int64_t, int64_t>` | output dendrogram (size [n_rows - 1] * 2) |
 | `out_distances` | out | `raft::device_vector_view<float, int64_t>` | distances for output |

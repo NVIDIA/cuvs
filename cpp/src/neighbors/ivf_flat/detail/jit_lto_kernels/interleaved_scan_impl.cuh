@@ -1,14 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
-#include "../../../ivf_common.cuh"
+#include "../../../ivf_common_device.cuh"
 #include "device_functions.cuh"
-
-#include <cuvs/neighbors/ivf_flat.hpp>
 
 #include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/util/device_loads_stores.cuh>
@@ -108,7 +106,7 @@ __device__ __forceinline__ void interleaved_scan_impl(const uint32_t query_smem_
   }
 
   // Copy a part of the query into shared memory for faster processing
-  copy_vectorized(query_shared, query, std::min(dim, query_smem_elems));
+  raft::copy_vectorized(query_shared, query, std::min(dim, query_smem_elems));
   __syncthreads();
 
   using local_topk_t = block_sort_t<Capacity, Ascending, float, uint32_t>;

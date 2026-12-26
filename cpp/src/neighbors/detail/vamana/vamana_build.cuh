@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include "../../../sparse/neighbors/cross_component_nn.cuh"
 #include "../../detail/ann_utils.cuh"
 #include "greedy_search.cuh"
 #include "robust_prune.cuh"
@@ -23,15 +22,6 @@
 #include <raft/linalg/gemm.cuh>
 #include <raft/matrix/copy.cuh>
 #include <raft/matrix/init.cuh>
-
-#include <thrust/device_ptr.h>
-#include <thrust/sequence.h>
-#include <thrust/unique.h>
-
-#include <cub/device/device_merge_sort.cuh>
-#include <cub/device/device_scan.cuh>
-
-#include <rmm/exec_policy.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -94,33 +84,110 @@ __global__ void print_queryIds(void* query_list_ptr)
 
 #define KERNEL_TIMING (RAFT_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_DEBUG)
 
+template <typename IdxT>
+struct ReverseEdgesResult {
+  int total_edges;
+  IdxT unique_dests;
+  raft::device_vector<int, int> unique_indices;
+};
+
+template <typename IdxT>
+CUVS_EXPORT void init_graph_upper_bound(raft::resources const& res,
+                                        raft::device_matrix_view<IdxT, int64_t> d_graph);
+
 template <typename accT, typename IdxT>
-__global__ void scatter_prefix_offsets(QueryCandidates<IdxT, accT>* query_list,
-                                       const int* edge_offsets,
-                                       int count)
-{
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
-    query_list[i].size = edge_offsets[i];
-  }
-}
+CUVS_EXPORT int get_sort_smem_size(int degree, int visited_size);
+
+template <typename IdxT, typename accT>
+CUVS_EXPORT void launch_init_query_candidate_list(QueryCandidates<IdxT, accT>* query_list,
+                                                  IdxT* visited_ids,
+                                                  accT* visited_dists,
+                                                  int num_queries,
+                                                  int max_size,
+                                                  int extra_queries_in_list,
+                                                  cudaStream_t stream);
+
+template <typename IdxT, typename accT>
+CUVS_EXPORT void launch_set_query_ids(
+  void* query_list_ptr, IdxT* d_query_ids, int num_blocks, int step_size, cudaStream_t stream);
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_sort_pairs(void* query_list_ptr,
+                                   int num_blocks,
+                                   int sort_smem_size,
+                                   int num_queries,
+                                   int topk,
+                                   cudaStream_t stream);
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_write_graph_edges(raft::device_matrix_view<IdxT, int64_t> d_graph,
+                                          void* query_list_ptr,
+                                          int num_blocks,
+                                          int degree,
+                                          int num_queries,
+                                          cudaStream_t stream);
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT std::pair<size_t, size_t> get_reverse_edge_temp_storage_bytes(
+  DistPair<IdxT, accT>* edge_dist_pair,
+  IdxT* edge_dest,
+  IdxT* edge_src,
+  int* edge_counts,
+  int* edge_offsets,
+  int64_t max_total_edges,
+  int max_batchsize,
+  cudaStream_t stream);
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT ReverseEdgesResult<IdxT> prepare_reverse_edges(raft::resources const& res,
+                                                           QueryCandidates<IdxT, accT>* query_list,
+                                                           int step_size,
+                                                           int degree,
+                                                           int num_blocks,
+                                                           int* edge_counts,
+                                                           int* edge_offsets,
+                                                           uint8_t* scan_temp_storage,
+                                                           size_t scan_temp_bytes,
+                                                           IdxT* edge_src,
+                                                           DistPair<IdxT, accT>* edge_dist_pair,
+                                                           IdxT* edge_dest,
+                                                           IdxT* edge_dest_vec,
+                                                           uint8_t* temp_sort_storage,
+                                                           size_t temp_storage_bytes);
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_populate_reverse_list(QueryCandidates<IdxT, accT>* reverse_list,
+                                              IdxT* edge_src,
+                                              IdxT* edge_dest,
+                                              int* unique_indices,
+                                              int unique_dests,
+                                              int total_edges,
+                                              int N,
+                                              int rev_start,
+                                              int reverse_batch,
+                                              int num_blocks,
+                                              cudaStream_t stream);
+
+CUVS_EXPORT void transpose_pq_encoding_table(
+  raft::resources const& res,
+  raft::device_vector_view<float, uint32_t> pq_encoding_table_device_vec_view,
+  raft::device_matrix_view<float, uint32_t> pq_codebook_view,
+  int pq_dim,
+  int pq_codebook_size,
+  int dim_per_subspace);
 
 /********************************************************************************************
  * Main Vamana building function - insert vectors into empty graph in batches
  * Pre - dataset contains the vector data, host matrix allocated to store the graph
  * Post - graph matrix contains the graph edges of the final Vamana graph
  *******************************************************************************************/
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
-void batched_insert_vamana(
-  raft::resources const& res,
-  const index_params& params,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
-  raft::host_matrix_view<IdxT, int64_t> graph,
-  IdxT* medoid_id,
-  cuvs::distance::DistanceType metric)
+template <typename T, typename accT, typename IdxT = uint32_t>
+void batched_insert_vamana(raft::resources const& res,
+                           const index_params& params,
+                           raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
+                           raft::host_matrix_view<IdxT, int64_t> graph,
+                           IdxT* medoid_id,
+                           cuvs::distance::DistanceType metric)
 {
   auto stream     = raft::resource::get_cuda_stream(res);
   cudaStream_t cs = stream.get();
@@ -162,7 +229,7 @@ void batched_insert_vamana(
 
   // Initialize graph with invalid neighbor indices (raft::upper_bound<IdxT>()).
   auto d_graph = raft::make_device_matrix<IdxT, int64_t>(res, graph.extent(0), graph.extent(1));
-  raft::linalg::map(res, d_graph.view(), raft::const_op<IdxT>{raft::upper_bound<IdxT>()});
+  init_graph_upper_bound<IdxT>(res, d_graph.view());
 
   // Temp storage about each batch of inserts being performed
   auto query_ids      = raft::make_device_vector<IdxT>(res, max_batchsize);
@@ -184,13 +251,13 @@ void batched_insert_vamana(
                                     raft::make_extents<int64_t>(max_batchsize, visited_size));
 
   // Assign memory to query_list structures and initialize
-  init_query_candidate_list<IdxT, accT>
-    <<<256, blockD, 0, stream.get()>>>(query_list,
-                                       visited_ids.data_handle(),
-                                       visited_dists.data_handle(),
-                                       (int)max_batchsize,
-                                       visited_size,
-                                       1);
+  launch_init_query_candidate_list<IdxT, accT>(query_list,
+                                               visited_ids.data_handle(),
+                                               visited_dists.data_handle(),
+                                               (int)max_batchsize,
+                                               visited_size,
+                                               1,
+                                               stream.get());
   auto topk_pq_mem =
     raft::make_device_mdarray<Node<accT>>(res,
                                           raft::resource::get_large_workspace_resource_ref(res),
@@ -210,8 +277,7 @@ void batched_insert_vamana(
   create_insert_permutation<IdxT>(insert_order, (uint32_t)N);
 
   // Calculate the shared memory sizes of each kernel
-  int sort_smem_size = 0;
-  SELECT_SORT_SMEM_SIZE(degree, visited_size);  // Sets sort_smem_size based on dataset
+  int sort_smem_size = get_sort_smem_size<accT, IdxT>(degree, visited_size);
 
   // GreedySearch: per-warp shared memory (4 warps): coords, neighbor_array, candidate_queue
   const int search_coords_size = (dim + align_padding) * greedy_search_query_smem_elem_size<T>(dim);
@@ -268,33 +334,17 @@ void batched_insert_vamana(
   auto edge_offsets =
     raft::make_device_mdarray<int>(res, large_ws, raft::make_extents<int64_t>(max_batchsize + 1));
 
-  size_t temp_storage_bytes_dist = 0;
-  size_t temp_storage_bytes_edge = 0;
-  cub::DeviceMergeSort::SortPairs(nullptr,
-                                  temp_storage_bytes_dist,
-                                  edge_dist_pair.data_handle(),
-                                  edge_src.data_handle(),
-                                  max_total_edges,
-                                  CmpDist<IdxT, accT>(),
-                                  cs);
-  cub::DeviceMergeSort::SortPairs(nullptr,
-                                  temp_storage_bytes_edge,
-                                  edge_dest.data_handle(),
-                                  edge_src.data_handle(),
-                                  max_total_edges,
-                                  CmpEdge<IdxT>(),
-                                  cs);
-  size_t temp_storage_bytes = std::max(temp_storage_bytes_dist, temp_storage_bytes_edge);
-  auto temp_sort_storage    = raft::make_device_mdarray<uint8_t>(
+  auto [temp_storage_bytes, scan_temp_bytes] =
+    get_reverse_edge_temp_storage_bytes<accT, IdxT>(edge_dist_pair.data_handle(),
+                                                    edge_dest.data_handle(),
+                                                    edge_src.data_handle(),
+                                                    edge_counts.data_handle(),
+                                                    edge_offsets.data_handle(),
+                                                    max_total_edges,
+                                                    max_batchsize,
+                                                    cs);
+  auto temp_sort_storage = raft::make_device_mdarray<uint8_t>(
     res, large_ws, raft::make_extents<int64_t>(std::max(temp_storage_bytes, size_t{1})));
-
-  size_t scan_temp_bytes = 0;
-  cub::DeviceScan::ExclusiveSum(nullptr,
-                                scan_temp_bytes,
-                                edge_counts.data_handle(),
-                                edge_offsets.data_handle(),
-                                max_batchsize + 1,
-                                cs);
   auto scan_temp_storage = raft::make_device_mdarray<uint8_t>(
     res, large_ws, raft::make_extents<int64_t>(std::max(scan_temp_bytes, size_t{1})));
 
@@ -335,13 +385,13 @@ void batched_insert_vamana(
 
     // Copy ids to be inserted for this batch
     raft::copy(query_ids.data_handle(), &insert_order.data()[start], step_size, stream);
-    set_query_ids<IdxT, accT><<<num_blocks, blockD, 0, stream.get()>>>(
-      query_list_ptr.data_handle(), query_ids.data_handle(), step_size);
+    launch_set_query_ids<IdxT, accT>(
+      query_list_ptr.data_handle(), query_ids.data_handle(), num_blocks, step_size, stream.get());
 
     // Call greedy search to get candidates for every vector being inserted. The kernel's
     // __launch_bounds__ min-blocks-per-SM is resolved at compile time per target architecture
     // (see greedy_search.cuh) so it doesn't need to be chosen here.
-    GreedySearchKernel<T, accT, IdxT, Accessor>
+    GreedySearchKernel<T, accT, IdxT>
       <<<num_blocks_greedy, blockD_greedy, search_smem_total_size, stream.get()>>>(
         d_graph.view(),
         dataset,
@@ -363,9 +413,8 @@ void batched_insert_vamana(
 #endif
 
     // Segmented sort on query list
-    SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-      query_list_ptr.data_handle(), step_size, visited_size);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    launch_sort_pairs<accT, IdxT>(
+      query_list_ptr.data_handle(), num_blocks, sort_smem_size, step_size, visited_size, cs);
 
 #if KERNEL_TIMING
     RAFT_CUDA_TRY(cudaDeviceSynchronize());
@@ -389,9 +438,8 @@ void batched_insert_vamana(
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
     // Segmented sort on query list
-    SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-      query_list_ptr.data_handle(), step_size, degree);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    launch_sort_pairs<accT, IdxT>(
+      query_list_ptr.data_handle(), num_blocks, sort_smem_size, step_size, degree, cs);
 
 #if KERNEL_TIMING
     RAFT_CUDA_TRY(cudaDeviceSynchronize());
@@ -402,9 +450,8 @@ void batched_insert_vamana(
 #endif
 
     // Write results from first prune to graph edge list
-    write_graph_edges_kernel<accT, IdxT><<<num_blocks, blockD, 0, stream.get()>>>(
-      d_graph.view(), query_list_ptr.data_handle(), degree, step_size);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    launch_write_graph_edges<accT, IdxT>(
+      d_graph.view(), query_list_ptr.data_handle(), num_blocks, degree, step_size, cs);
 
 #if KERNEL_TIMING
     RAFT_CUDA_TRY(cudaDeviceSynchronize());
@@ -414,78 +461,22 @@ void batched_insert_vamana(
     start_t = std::chrono::system_clock::now();
 #endif
 
-    // compute prefix sums of query_list sizes
-    const int prefix_count = step_size + 1;
-    raft::linalg::map_offset(
-      res,
-      raft::make_device_vector_view<int, int64_t>(edge_counts.data_handle(), prefix_count),
-      [query_list] __device__(int64_t i) { return query_list[i].size; });
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-    cub::DeviceScan::ExclusiveSum(scan_temp_storage.data_handle(),
-                                  scan_temp_bytes,
-                                  edge_counts.data_handle(),
-                                  edge_offsets.data_handle(),
-                                  prefix_count,
-                                  cs);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-    scatter_prefix_offsets<accT, IdxT><<<num_blocks, blockD, 0, stream.get()>>>(
-      query_list, edge_offsets.data_handle(), prefix_count);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-    int total_edges;
-    raft::copy(&total_edges, edge_offsets.data_handle() + step_size, 1, stream);
-    raft::resource::sync_stream(res);
-
-    // Create reverse edge list
-    create_reverse_edge_list<accT, IdxT>
-      <<<num_blocks, blockD, 0, stream.get()>>>(query_list_ptr.data_handle(),
-                                                step_size,
-                                                degree,
-                                                edge_src.data_handle(),
-                                                edge_dist_pair.data_handle());
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-    {
-      // Sort by dists first so final edge lists are each sorted by dist
-      cub::DeviceMergeSort::SortPairs(temp_sort_storage.data_handle(),
-                                      temp_storage_bytes,
-                                      edge_dist_pair.data_handle(),
-                                      edge_src.data_handle(),
-                                      total_edges,
-                                      CmpDist<IdxT, accT>(),
-                                      cs);
-    }
-
-    DistPair<IdxT, accT>* edge_dist_pair_ptr = edge_dist_pair.data_handle();
-    raft::linalg::map_offset(
-      res,
-      raft::make_device_vector_view<IdxT, int64_t>(edge_dest.data_handle(), total_edges),
-      [edge_dist_pair_ptr] __device__(size_t i) { return edge_dist_pair_ptr[i].idx; });
-
-    // Sort to group reverse edges by destination
-    cub::DeviceMergeSort::SortPairs(temp_sort_storage.data_handle(),
-                                    temp_storage_bytes,
-                                    edge_dest.data_handle(),
-                                    edge_src.data_handle(),
-                                    total_edges,
-                                    CmpEdge<IdxT>(),
-                                    cs);
-
-    // Get number of unique node destinations
-    IdxT unique_dests =
-      cuvs::sparse::neighbors::get_n_components(edge_dest.data_handle(), total_edges, stream.get());
-
-    // Find which node IDs have reverse edges and their indices in the reverse edge list
-    raft::copy(edge_dest_vec.data_handle(), edge_dest.data_handle(), total_edges, stream);
-    auto unique_indices = raft::make_device_vector<int>(res, total_edges);
-    raft::linalg::map_offset(res, unique_indices.view(), raft::identity_op{});
-
-    thrust::unique_by_key(rmm::exec_policy_nosync(stream, large_ws),
-                          thrust::device_pointer_cast(edge_dest_vec.data_handle()),
-                          thrust::device_pointer_cast(edge_dest_vec.data_handle() + total_edges),
-                          thrust::device_pointer_cast(unique_indices.data_handle()));
+    auto [total_edges, unique_dests, unique_indices] =
+      prepare_reverse_edges<accT, IdxT>(res,
+                                        query_list,
+                                        step_size,
+                                        degree,
+                                        num_blocks,
+                                        edge_counts.data_handle(),
+                                        edge_offsets.data_handle(),
+                                        scan_temp_storage.data_handle(),
+                                        scan_temp_bytes,
+                                        edge_src.data_handle(),
+                                        edge_dist_pair.data_handle(),
+                                        edge_dest.data_handle(),
+                                        edge_dest_vec.data_handle(),
+                                        temp_sort_storage.data_handle(),
+                                        temp_storage_bytes);
 
 #if KERNEL_TIMING
     RAFT_CUDA_TRY(cudaDeviceSynchronize());
@@ -502,28 +493,29 @@ void batched_insert_vamana(
         reverse_batch = (int)unique_dests - rev_start;
       }
 
-      init_query_candidate_list<IdxT, accT>
-        <<<256, blockD, 0, stream.get()>>>(reverse_list,
-                                           rev_ids.data_handle(),
-                                           rev_dists.data_handle(),
-                                           (int)reverse_batch,
-                                           visited_size);
+      launch_init_query_candidate_list<IdxT, accT>(reverse_list,
+                                                   rev_ids.data_handle(),
+                                                   rev_dists.data_handle(),
+                                                   (int)reverse_batch,
+                                                   visited_size,
+                                                   0,
+                                                   cs);
 
       // May need more blocks for reverse list
       num_blocks = min(maxBlocks, reverse_batch);
 
       // Populate reverse list ids and candidate lists from edge_src and edge_dest
-      populate_reverse_list_struct<T, accT, IdxT>
-        <<<num_blocks, blockD, 0, stream.get()>>>(reverse_list,
-                                                  edge_src.data_handle(),
-                                                  edge_dest.data_handle(),
-                                                  unique_indices.data_handle(),
-                                                  unique_dests,
-                                                  total_edges,
-                                                  dataset.extent(0),
-                                                  rev_start,
-                                                  reverse_batch);
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      launch_populate_reverse_list<accT, IdxT>(reverse_list,
+                                               edge_src.data_handle(),
+                                               edge_dest.data_handle(),
+                                               unique_indices.data_handle(),
+                                               unique_dests,
+                                               total_edges,
+                                               dataset.extent(0),
+                                               rev_start,
+                                               reverse_batch,
+                                               num_blocks,
+                                               cs);
 
       // Recompute distances (avoided keeping it during sorting)
       recompute_reverse_dists<T, accT, IdxT>
@@ -544,14 +536,12 @@ void batched_insert_vamana(
       RAFT_CUDA_TRY(cudaPeekAtLastError());
 
       // Segmented sort on reverse_list
-      SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-        reverse_list_ptr.data_handle(), reverse_batch, degree);
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      launch_sort_pairs<accT, IdxT>(
+        reverse_list_ptr.data_handle(), num_blocks, sort_smem_size, reverse_batch, degree, cs);
 
       // Write new edge lists to graph
-      write_graph_edges_kernel<accT, IdxT><<<num_blocks, blockD, 0, stream.get()>>>(
-        d_graph.view(), reverse_list_ptr.data_handle(), degree, reverse_batch);
-      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      launch_write_graph_edges<accT, IdxT>(
+        d_graph.view(), reverse_list_ptr.data_handle(), num_blocks, degree, reverse_batch, cs);
     }
 
 #if KERNEL_TIMING
@@ -588,6 +578,110 @@ void batched_insert_vamana(
   RAFT_CHECK_CUDA(stream.get());
 }
 
+template <typename T>
+auto encode_vamana_codebooks(raft::resources const& res,
+                             const codebook_params<float>& codebook_params,
+                             const T* dataset_ptr,
+                             int64_t n_rows_i64,
+                             int dim) -> raft::device_matrix<uint8_t, int64_t, raft::row_major>
+{
+  // Full codebook should be a raft::matrix of dimension [2^PQ_BITS * PQ_DIM, VEC_DIM / PQ_DIM]
+  // Every row is (VEC_DIM/PQ_DIM) floats representing a group of cluster centroids.
+  // Every consecutive [PQ_DIM] rows is a set.
+
+  int pq_codebook_size = codebook_params.pq_codebook_size;
+  int pq_dim           = codebook_params.pq_dim;
+
+  auto pq_params          = cuvs::preprocessing::quantize::pq::params{};
+  pq_params.pq_bits       = raft::log2(pq_codebook_size);
+  pq_params.pq_dim        = pq_dim;
+  pq_params.use_subspaces = true;
+  pq_params.use_vq        = false;
+
+  // transform pq_encoding_table (dimensions: pq_codebook_size x dim_per_subspace * pq_dim ) to
+  // pq_codebook (dimensions: pq_codebook_size * pq_dim, dim_per_subspace)
+  auto pq_encoding_table_device_vec = raft::make_device_vector<float, uint32_t>(
+    res,
+    codebook_params.pq_encoding_table.size());  // logically a 2D matrix with dimensions
+                                                // pq_codebook_size x dim_per_subspace * pq_dim
+  raft::copy(pq_encoding_table_device_vec.data_handle(),
+             codebook_params.pq_encoding_table.data(),
+             codebook_params.pq_encoding_table.size(),
+             raft::resource::get_cuda_stream(res));
+  int dim_per_subspace = dim / pq_dim;
+  auto pq_codebook =
+    raft::make_device_matrix<float, uint32_t>(res, pq_codebook_size * pq_dim, dim_per_subspace);
+  transpose_pq_encoding_table(res,
+                              pq_encoding_table_device_vec.view(),
+                              pq_codebook.view(),
+                              pq_dim,
+                              pq_codebook_size,
+                              dim_per_subspace);
+
+  // prepare rotation matrix
+  auto rotation_matrix_device = raft::make_device_matrix<float, int64_t>(res, dim, dim);
+  raft::copy(rotation_matrix_device.data_handle(),
+             codebook_params.rotation_matrix.data(),
+             codebook_params.rotation_matrix.size(),
+             raft::resource::get_cuda_stream(res));
+
+  // process in batches
+  const uint32_t n_rows = static_cast<uint32_t>(n_rows_i64);
+
+  auto quantizer = cuvs::preprocessing::quantize::pq::quantizer<float>(
+    pq_params,
+    cuvs::neighbors::device_vpq_dataset<float, int64_t>{
+      raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, 0, 0),
+      {raft::make_device_matrix<float, uint32_t, raft::row_major>(res, 0, 0),
+       std::move(pq_codebook)}});
+  const int64_t codes_rowlen = cuvs::preprocessing::quantize::pq::get_quantized_dim(pq_params);
+  auto quantized_vectors =
+    raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, n_rows, codes_rowlen);
+  // TODO: with scaling workspace we could choose the batch size dynamically
+  constexpr uint32_t kReasonableMaxBatchSize = 65536;
+  const uint32_t max_batch_size              = std::min(n_rows, kReasonableMaxBatchSize);
+  auto _vamana_batches = cuvs::spatial::knn::detail::utils::make_batch_load_iterator<T>(
+    res,
+    dataset_ptr,
+    static_cast<int64_t>(n_rows),
+    static_cast<int64_t>(dim),
+    static_cast<size_t>(max_batch_size),
+    raft::resource::get_cuda_stream(res),
+    raft::resource::get_workspace_resource_ref(res));
+  for (const auto& batch : _vamana_batches) {
+    // perform rotation
+    auto dataset_rotated = raft::make_device_matrix<float, int64_t>(res, batch.size(), dim);
+    if constexpr (std::is_same_v<T, float>) {
+      auto dataset_view = raft::make_device_matrix_view(const_cast<T*>(batch.data()),
+                                                        static_cast<int64_t>(batch.size()),
+                                                        static_cast<int64_t>(dim));
+      raft::linalg::gemm(res, dataset_view, rotation_matrix_device.view(), dataset_rotated.view());
+    } else {
+      // convert dataset to float
+      auto dataset_float = raft::make_device_matrix<float, int64_t>(res, batch.size(), dim);
+      auto dataset_view  = raft::make_device_matrix_view(
+        batch.data(), static_cast<int64_t>(batch.size()), static_cast<int64_t>(dim));
+      raft::linalg::map_offset(res, dataset_float.view(), [dataset_view, dim] __device__(size_t i) {
+        int row_idx = i / dim;
+        int col_idx = i % dim;
+        return static_cast<float>(dataset_view(row_idx, col_idx));
+      });
+      raft::linalg::gemm(
+        res, dataset_float.view(), rotation_matrix_device.view(), dataset_rotated.view());
+    }
+
+    cuvs::preprocessing::quantize::pq::transform(
+      res,
+      quantizer,
+      raft::make_const_mdspan(dataset_rotated.view()),
+      raft::make_device_matrix_view<uint8_t, int64_t>(
+        quantized_vectors.data_handle() + batch.offset() * quantized_vectors.extent(1),
+        batch.size(),
+        quantized_vectors.extent(1)));
+  }
+  return quantized_vectors;
+}
+
 template <typename T,
           typename IdxT = uint64_t,
           typename Accessor =
@@ -619,121 +713,15 @@ index<T, IdxT> build(
   RAFT_LOG_DEBUG("Running Vamana batched insert algorithm");
 
   IdxT medoid_id;
-  batched_insert_vamana<T, float, IdxT, Accessor>(
-    res, params, dataset, vamana_graph.view(), &medoid_id, params.metric);
+  auto dataset_dev_view = raft::make_device_matrix_view<const T, int64_t, raft::row_major>(
+    dataset.data_handle(), dataset.extent(0), dataset.extent(1));
+  batched_insert_vamana<T, float, IdxT>(
+    res, params, dataset_dev_view, vamana_graph.view(), &medoid_id, params.metric);
 
   std::optional<raft::device_matrix<uint8_t, int64_t, raft::row_major>> quantized_vectors;
   if (params.codebooks) {
-    // Full codebook should be a raft::matrix of dimension [2^PQ_BITS * PQ_DIM, VEC_DIM / PQ_DIM]
-    // Every row is (VEC_DIM/PQ_DIM) floats representing a group of cluster centroids.
-    // Every consecutive [PQ_DIM] rows is a set.
-
-    // short-hand
-    auto& codebook_params = params.codebooks.value();
-    int pq_codebook_size  = codebook_params.pq_codebook_size;
-    int pq_dim            = codebook_params.pq_dim;
-
-    auto pq_params          = cuvs::preprocessing::quantize::pq::params{};
-    pq_params.pq_bits       = raft::log2(pq_codebook_size);
-    pq_params.pq_dim        = pq_dim;
-    pq_params.use_subspaces = true;
-    pq_params.use_vq        = false;
-
-    // transform pq_encoding_table (dimensions: pq_codebook_size x dim_per_subspace * pq_dim ) to
-    // pq_codebook (dimensions: pq_codebook_size * pq_dim, dim_per_subspace)
-    auto pq_encoding_table_device_vec = raft::make_device_vector<float, uint32_t>(
-      res,
-      codebook_params.pq_encoding_table.size());  // logically a 2D matrix with dimensions
-                                                  // pq_codebook_size x dim_per_subspace * pq_dim
-    raft::copy(pq_encoding_table_device_vec.data_handle(),
-               codebook_params.pq_encoding_table.data(),
-               codebook_params.pq_encoding_table.size(),
-               raft::resource::get_cuda_stream(res));
-    int dim_per_subspace = dim / pq_dim;
-    auto pq_codebook =
-      raft::make_device_matrix<float, uint32_t>(res, pq_codebook_size * pq_dim, dim_per_subspace);
-    auto pq_encoding_table_device_vec_view = pq_encoding_table_device_vec.view();
-    raft::linalg::map_offset(
-      res,
-      pq_codebook.view(),
-      [pq_encoding_table_device_vec_view,
-       pq_dim,
-       pq_codebook_size,
-       dim_per_subspace,
-       dim] __device__(size_t i) {
-        int row_idx        = i / dim_per_subspace;
-        int subspace_id    = row_idx / pq_codebook_size;  // idx_pq_dim
-        int codebook_id    = row_idx % pq_codebook_size;  // idx_pq_codebook_size
-        int id_in_subspace = i % dim_per_subspace;        // idx_dim_per_subspace
-
-        return pq_encoding_table_device_vec_view[codebook_id * pq_dim * dim_per_subspace +
-                                                 subspace_id * dim_per_subspace + id_in_subspace];
-      });
-
-    // prepare rotation matrix
-    auto rotation_matrix_device = raft::make_device_matrix<float, int64_t>(res, dim, dim);
-    raft::copy(rotation_matrix_device.data_handle(),
-               codebook_params.rotation_matrix.data(),
-               codebook_params.rotation_matrix.size(),
-               raft::resource::get_cuda_stream(res));
-
-    // process in batches
-    const uint32_t n_rows = dataset.extent(0);
-
-    auto quantizer = cuvs::preprocessing::quantize::pq::quantizer<float>(
-      pq_params,
-      cuvs::neighbors::device_vpq_dataset<float, int64_t>{
-        raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, 0, 0),
-        {raft::make_device_matrix<float, uint32_t, raft::row_major>(res, 0, 0),
-         std::move(pq_codebook)}});
-    const int64_t codes_rowlen = cuvs::preprocessing::quantize::pq::get_quantized_dim(pq_params);
-    quantized_vectors =
-      raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, n_rows, codes_rowlen);
-    // TODO: with scaling workspace we could choose the batch size dynamically
-    constexpr uint32_t kReasonableMaxBatchSize = 65536;
-    const uint32_t max_batch_size              = std::min(n_rows, kReasonableMaxBatchSize);
-    auto _vamana_batches = cuvs::spatial::knn::detail::utils::make_batch_load_iterator<T>(
-      res,
-      dataset.data_handle(),
-      static_cast<int64_t>(n_rows),
-      static_cast<int64_t>(dim),
-      static_cast<size_t>(max_batch_size),
-      raft::resource::get_cuda_stream(res),
-      raft::resource::get_workspace_resource_ref(res));
-    for (const auto& batch : _vamana_batches) {
-      // perform rotation
-      auto dataset_rotated = raft::make_device_matrix<float, int64_t>(res, batch.size(), dim);
-      if constexpr (std::is_same_v<T, float>) {
-        auto dataset_view = raft::make_device_matrix_view(const_cast<T*>(batch.data()),
-                                                          static_cast<int64_t>(batch.size()),
-                                                          static_cast<int64_t>(dim));
-        raft::linalg::gemm(
-          res, dataset_view, rotation_matrix_device.view(), dataset_rotated.view());
-      } else {
-        // convert dataset to float
-        auto dataset_float = raft::make_device_matrix<float, int64_t>(res, batch.size(), dim);
-        auto dataset_view  = raft::make_device_matrix_view(
-          batch.data(), static_cast<int64_t>(batch.size()), static_cast<int64_t>(dim));
-        raft::linalg::map_offset(
-          res, dataset_float.view(), [dataset_view, dim] __device__(size_t i) {
-            int row_idx = i / dim;
-            int col_idx = i % dim;
-            return static_cast<float>(dataset_view(row_idx, col_idx));
-          });
-        raft::linalg::gemm(
-          res, dataset_float.view(), rotation_matrix_device.view(), dataset_rotated.view());
-      }
-
-      cuvs::preprocessing::quantize::pq::transform(
-        res,
-        quantizer,
-        raft::make_const_mdspan(dataset_rotated.view()),
-        raft::make_device_matrix_view<uint8_t, int64_t>(
-          quantized_vectors.value().data_handle() +
-            batch.offset() * quantized_vectors.value().extent(1),
-          batch.size(),
-          quantized_vectors.value().extent(1)));
-    }
+    quantized_vectors = encode_vamana_codebooks<T>(
+      res, params.codebooks.value(), dataset.data_handle(), dataset.extent(0), dim);
   }
 
   try {

@@ -1,14 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
-#include "utils.hpp"
+#include <raft/core/detail/macros.hpp>
+#ifdef __CUDACC__
+#include "device_utils.hpp"
 
 // TODO: This shouldn't be invoking anything from detail outside of neighbors/
-#include <raft/core/detail/macros.hpp>
 #include <raft/util/device_atomics.cuh>
+#endif
 
 #include <cstdint>
 
@@ -21,6 +23,8 @@ namespace cuvs::neighbors::cagra::detail {
 namespace hashmap {
 
 RAFT_INLINE_FUNCTION uint32_t get_size(const uint32_t bitlen) { return 1U << bitlen; }
+
+#ifdef __CUDACC__
 
 template <class IdxT>
 RAFT_DEVICE_INLINE_FUNCTION void init(IdxT* const table,
@@ -143,6 +147,8 @@ insert(unsigned team_size, IdxT* const table, const uint32_t bitlen, const IdxT 
   }
   return ret;
 }
+
+#endif  // __CUDACC__
 
 }  // namespace hashmap
 }  // namespace cuvs::neighbors::cagra::detail

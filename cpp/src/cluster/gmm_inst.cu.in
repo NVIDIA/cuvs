@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cluster/detail/gmm_kernels.cuh>
+
+#ifndef __CUDA_ARCH__
+
 #include <cluster/gmm.cuh>
 
 #include <cuvs/cluster/gmm.hpp>
@@ -78,3 +82,166 @@ void score_samples(raft::resources const& handle,
 }
 
 }  // namespace cuvs::cluster::gmm
+
+#else
+
+// Host-only cuBLAS/cuSOLVER/RAFT orchestration in gmm_impl.cuh is skipped during per-arch
+// __CUDA_ARCH__ device passes; explicitly instantiate the launched kernels here so cicc
+// compiles only the lean device-only gmm_kernels.cuh header.
+namespace cuvs::cluster::gmm::detail {
+
+using data_t                  = @data_type@;
+constexpr int kEstepTiledCell = (sizeof(data_t) == 4) ? 64 : 32;
+
+template __global__ void e_step_log_prob_small_kernel<data_t, 0>(const data_t*,
+                                                                 const data_t*,
+                                                                 const data_t*,
+                                                                 const data_t*,
+                                                                 const data_t*,
+                                                                 int,
+                                                                 int,
+                                                                 int,
+                                                                 int,
+                                                                 data_t*);
+template __global__ void e_step_log_prob_small_kernel<data_t, 16>(const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  data_t*);
+template __global__ void e_step_log_prob_small_kernel<data_t, 32>(const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  data_t*);
+template __global__ void e_step_log_prob_small_kernel<data_t, 50>(const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  data_t*);
+template __global__ void e_step_log_prob_small_kernel<data_t, 64>(const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  const data_t*,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  int,
+                                                                  data_t*);
+template __global__ void e_step_log_prob_large_d_thread64_kernel<data_t, 64>(const data_t*,
+                                                                             const data_t*,
+                                                                             const data_t*,
+                                                                             const data_t*,
+                                                                             const data_t*,
+                                                                             int,
+                                                                             int,
+                                                                             int,
+                                                                             int,
+                                                                             data_t*);
+template __global__ void e_step_center_kernel<data_t>(
+  const data_t*, const data_t*, int, int, int, data_t*);
+template __global__ void fused_center_proj_kernel<data_t>(
+  const data_t*, const data_t*, int, int, int, data_t*);
+template __global__ void e_step_log_prob_from_y_kernel<data_t>(
+  const data_t*, const data_t*, const data_t*, int, int, int, int, data_t*);
+template __global__ void e_step_normalize_kernel<data_t>(const data_t*, int, int, data_t*, data_t*);
+template __global__ void m_step_finalize_means_kernel<data_t>(
+  const data_t*, const data_t*, data_t*, data_t*, data_t, int, int, int);
+template __global__ void weighted_center_kernel<data_t>(
+  const data_t*, const data_t*, const data_t*, int, int, int, int, data_t*);
+template __global__ void m_step_finalize_cov_full_kernel<data_t>(
+  const data_t*, data_t*, data_t, data_t, int, int);
+template __global__ void elementwise_square_kernel<data_t>(const data_t*, size_t, data_t*);
+template __global__ void m_step_finalize_diag_kernel<data_t>(
+  const data_t*, const data_t*, const data_t*, data_t, data_t, int, int, data_t*);
+template __global__ void m_step_spherical_from_diag_kernel<data_t>(const data_t*,
+                                                                   int,
+                                                                   int,
+                                                                   data_t*);
+template __global__ void scale_rows_by_kernel<data_t>(
+  const data_t*, const data_t*, data_t, int, int, data_t*);
+template __global__ void m_step_finalize_tied_kernel<data_t>(
+  const data_t*, const data_t*, data_t, data_t, int, data_t*);
+template __global__ void recip_sqrt_kernel<data_t>(const data_t*, size_t, data_t*);
+template __global__ void log_det_full_kernel<data_t>(const data_t*, int, int, data_t*);
+template __global__ void log_det_tied_kernel<data_t>(const data_t*, int, int, data_t*);
+template __global__ void log_det_diag_kernel<data_t>(const data_t*, int, int, data_t*);
+template __global__ void log_det_spherical_kernel<data_t>(const data_t*, int, int, data_t*);
+template __global__ void set_identity_kernel<data_t>(data_t*, int);
+template __global__ void set_identity_batched_kernel<data_t>(data_t*, int, int);
+template __global__ void argmax_kernel<data_t>(const data_t*, int, int, int*);
+template __global__ void labels_to_onehot_kernel<data_t>(const int*, int, int, data_t*);
+template __global__ void scatter_onehot_tile_kernel<data_t>(const int*, int, int, int, data_t*);
+template __global__ void normalize_rows_kernel<data_t>(data_t*, int, int);
+template __global__ void fused_const_kernel<data_t>(
+  const data_t*, const data_t*, int, int, data_t*);
+template __global__ void fused_lse_init_kernel<data_t>(data_t*, data_t*, data_t*, int*, int);
+template __global__ void fused_fold_from_y_kernel<data_t>(
+  const data_t*, const data_t*, const data_t*, int, int, int, data_t*, data_t*, data_t*, int*);
+template __global__ void fused_lse_finalize_kernel<data_t>(const data_t*,
+                                                           const data_t*,
+                                                           int,
+                                                           data_t*);
+template __global__ void estep_tiled_kernel<data_t, kEstepTiledCell, 32, true, false>(const data_t*,
+                                                                                      const data_t*,
+                                                                                      const data_t*,
+                                                                                      const data_t*,
+                                                                                      int,
+                                                                                      int,
+                                                                                      int,
+                                                                                      data_t*,
+                                                                                      int*,
+                                                                                      data_t*);
+template __global__ void estep_tiled_kernel<data_t, kEstepTiledCell, 32, false, false>(
+  const data_t*,
+  const data_t*,
+  const data_t*,
+  const data_t*,
+  int,
+  int,
+  int,
+  data_t*,
+  int*,
+  data_t*);
+template __global__ void estep_tiled_kernel<data_t, kEstepTiledCell, 32, true, true>(const data_t*,
+                                                                                     const data_t*,
+                                                                                     const data_t*,
+                                                                                     const data_t*,
+                                                                                     int,
+                                                                                     int,
+                                                                                     int,
+                                                                                     data_t*,
+                                                                                     int*,
+                                                                                     data_t*);
+template __global__ void estep_tiled_kernel<data_t, kEstepTiledCell, 32, false, true>(const data_t*,
+                                                                                      const data_t*,
+                                                                                      const data_t*,
+                                                                                      const data_t*,
+                                                                                      int,
+                                                                                      int,
+                                                                                      int,
+                                                                                      data_t*,
+                                                                                      int*,
+                                                                                      data_t*);
+template __global__ void fill_scalar_kernel<data_t>(data_t*, size_t, data_t);
+template __global__ void check_positive_kernel<data_t>(const data_t*, size_t, int*);
+template __global__ void fill_uniform_philox_kernel<data_t>(data_t*, size_t, uint64_t);
+
+}  // namespace cuvs::cluster::gmm::detail
+
+#endif

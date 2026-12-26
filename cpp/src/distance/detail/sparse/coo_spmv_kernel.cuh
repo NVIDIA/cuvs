@@ -1,83 +1,178 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <raft/core/detail/macros.hpp>
+#include <raft/core/math.hpp>
+#include <raft/core/operators.hpp>
 #include <raft/util/cuda_dev_essentials.cuh>
 
-#include <cub/block/block_load.cuh>
-#include <cub/block/block_radix_sort.cuh>
-#include <cub/block/block_store.cuh>
 #include <cub/warp/warp_reduce.cuh>
+
+#include <cstdint>
 
 namespace cuvs {
 namespace distance {
 namespace detail {
 namespace sparse {
+
+enum class sparse_algebraic_op_kind : uint8_t {
+  mul,
+  absdiff,
+  sqdiff,
+  notequal,
+  canberra,
+};
+
+// Runtime-dispatched algebraic product ops share one SpMV kernel per (strategy, dtype)
+// without pulling in transcendental libm tables or raising register pressure.
+template <typename value_t>
+struct sparse_algebraic_product_op {
+  sparse_algebraic_op_kind kind;
+
+  __host__ __device__ constexpr explicit sparse_algebraic_product_op(
+    sparse_algebraic_op_kind k) noexcept
+    : kind(k)
+  {
+  }
+
+  __device__ __forceinline__ value_t operator()(value_t a, value_t b) const
+  {
+    switch (kind) {
+      case sparse_algebraic_op_kind::mul: return a * b;
+      case sparse_algebraic_op_kind::absdiff: return raft::abs(a - b);
+      case sparse_algebraic_op_kind::sqdiff: {
+        value_t diff = a - b;
+        return diff * diff;
+      }
+      case sparse_algebraic_op_kind::notequal: return static_cast<value_t>(a != b);
+      case sparse_algebraic_op_kind::canberra: {
+        value_t d = fabs(a) + fabs(b);
+        return ((d != 0) * fabs(a - b)) / (d + (d == 0));
+      }
+    }
+    return value_t{0};
+  }
+};
+
+enum class sparse_transcendental_op_kind : uint8_t {
+  hellinger,
+  lp,
+  jensen_shannon,
+  kl_divergence,
+};
+
+// Transcendental product ops share a separate SpMV kernel so their higher register
+// usage stays isolated from the algebraic fast path.
+template <typename value_t>
+struct sparse_transcendental_product_op {
+  sparse_transcendental_op_kind kind;
+  value_t param;
+
+  __host__ __device__ constexpr explicit sparse_transcendental_product_op(
+    sparse_transcendental_op_kind k, value_t p = value_t{0}) noexcept
+    : kind(k), param(p)
+  {
+  }
+
+  __device__ __forceinline__ value_t operator()(value_t a, value_t b) const
+  {
+    switch (kind) {
+      case sparse_transcendental_op_kind::hellinger: return raft::sqrt(a) * raft::sqrt(b);
+      case sparse_transcendental_op_kind::lp: return raft::pow(a - b, param);
+      case sparse_transcendental_op_kind::jensen_shannon: {
+        value_t m   = value_t(0.5f) * (a + b);
+        bool a_zero = a == 0;
+        bool b_zero = b == 0;
+
+        value_t x = (!a_zero * m) / (a_zero + a);
+        value_t y = (!b_zero * m) / (b_zero + b);
+
+        bool x_zero = x == 0;
+        bool y_zero = y == 0;
+
+        return (-a * (!x_zero * log(x + x_zero))) + (-b * (!y_zero * log(y + y_zero)));
+      }
+      case sparse_transcendental_op_kind::kl_divergence: return a * log(a / b);
+    }
+    return value_t{0};
+  }
+};
+
+enum class sparse_postprocess_kind : uint8_t {
+  l2_sqrt_expanded,
+  l2_sqrt_unexpanded,
+  hellinger,
+  jensen_shannon,
+  russelrao,
+  scale,
+  pow,
+};
+
+template <typename value_t>
+RAFT_KERNEL sparse_postprocess_kernel(
+  value_t* out, uint64_t n, sparse_postprocess_kind kind, value_t a, value_t b)
+{
+  uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) { return; }
+  value_t input = out[i];
+  value_t res   = input;
+  switch (kind) {
+    case sparse_postprocess_kind::l2_sqrt_expanded:
+      res = input < value_t{0} ? value_t{0} : raft::sqrt(input);
+      break;
+    case sparse_postprocess_kind::l2_sqrt_unexpanded: {
+      int neg = input < 0 ? -1 : 1;
+      res     = raft::sqrt(abs(input) * neg);
+      break;
+    }
+    case sparse_postprocess_kind::hellinger: {
+      bool rectifier = (1 - input) > 0;
+      res            = raft::sqrt(rectifier * (1 - input));
+      break;
+    }
+    case sparse_postprocess_kind::jensen_shannon: res = raft::sqrt(value_t(0.5) * input); break;
+    case sparse_postprocess_kind::russelrao: res = (a - input) * b; break;
+    case sparse_postprocess_kind::scale: res = input * a; break;
+    case sparse_postprocess_kind::pow: res = raft::pow(input, a); break;
+  }
+  out[i] = res;
+}
+
+template <typename value_t>
+inline void launch_sparse_postprocess(value_t* out,
+                                      uint64_t n,
+                                      sparse_postprocess_kind kind,
+                                      cudaStream_t stream,
+                                      value_t a = value_t{0},
+                                      value_t b = value_t{0})
+{
+  if (n == 0) { return; }
+  constexpr uint64_t tpb = 256;
+  uint64_t blocks        = (n + tpb - 1) / tpb;
+  sparse_postprocess_kernel<value_t><<<blocks, tpb, 0, stream>>>(out, n, kind, a, b);
+  RAFT_CUDA_TRY(cudaGetLastError());
+}
+
+template <typename value_idx, typename value_t>
+RAFT_KERNEL zero_diagonal_kernel(value_t* out, value_idx a_nrows, value_idx b_nrows)
+{
+  value_idx i = static_cast<value_idx>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < a_nrows) { out[static_cast<size_t>(i) * b_nrows + i] = value_t{0}; }
+}
+
 __device__ __inline__ unsigned int get_lowest_peer(unsigned int peer_group)
 {
   return __ffs(peer_group) - 1;
 }
 
-/**
- * Load-balanced sparse-matrix-sparse-matrix multiplication (SPMM) kernel with
- * sparse-matrix-sparse-vector multiplication layout (SPMV).
- * This is intended to be scheduled n_chunks_b times for each row of a.
- * The steps are as follows:
- *
- * 1. Load row from A into dense vector in shared memory.
- *    This can be further chunked in the future if necessary to support larger
- *    column sizes.
- * 2. Threads of block all step through chunks of B in parallel.
- *    When a new row is encountered in row_indices_b, a segmented
- *    reduction is performed across the warps and then across the
- *    block and the final value written out to host memory.
- *
- * Reference: https://www.icl.utk.edu/files/publications/2020/icl-utk-1421-2020.pdf
- *
- * @tparam value_idx index type
- * @tparam value_t value type
- * @tparam tpb threads per block configured on launch
- * @tparam rev if this is true, the reduce/accumulate functions are only
- *         executed when A[col] == 0.0. when executed before/after !rev
- *         and A & B are reversed, this allows the full symmetric difference
- *         and intersection to be computed.
- * @tparam kv_t data type stored in shared mem cache
- * @tparam product_f reduce function type (semiring product() function).
- *                  accepts two arguments of value_t and returns a value_t
- * @tparam accum_f accumulation function type (semiring sum() function).
- *                 accepts two arguments of value_t and returns a value_t
- * @tparam write_f function to write value out. this should be mathematically
- *                 equivalent to the accumulate function but implemented as
- *                 an atomic operation on global memory. Accepts two arguments
- *                 of value_t* and value_t and updates the value given by the
- *                 pointer.
- * @param[in] indptrA column pointer array for A
- * @param[in] indicesA column indices array for A
- * @param[in] dataA data array for A
- * @param[in] rowsB coo row array for B
- * @param[in] indicesB column indices array for B
- * @param[in] dataB data array for B
- * @param[in] m number of rows in A
- * @param[in] n number of rows in B
- * @param[in] dim number of features
- * @param[in] nnz_b number of nonzeros in B
- * @param[out] out array of size m*n
- * @param[in] n_blocks_per_row number of blocks of B per row of A
- * @param[in] chunk_size number of nnz for B to use for each row of A
- * @param[in] buffer_size amount of smem to use for each row of A
- * @param[in] product_func semiring product() function
- * @param[in] accum_func semiring sum() function
- * @param[in] write_func atomic semiring sum() function
- */
 template <typename strategy_t,
           typename indptr_it,
           typename value_idx,
           typename value_t,
-          bool rev,
           int tpb,
           typename product_f,
           typename accum_f,
@@ -98,6 +193,7 @@ RAFT_KERNEL balanced_coo_generalized_spmv_kernel(strategy_t strategy,
                                                  int n_blocks_per_row,
                                                  int chunk_size,
                                                  value_idx b_ncols,
+                                                 bool rev,
                                                  product_f product_func,
                                                  accum_f accum_func,
                                                  write_f write_func)

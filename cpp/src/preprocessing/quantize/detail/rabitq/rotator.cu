@@ -14,8 +14,8 @@
 //
 
 #include "../../../detail/rotation_matrix.cuh"
-#include "fht.cuh"
 #include "rotator.cuh"
+#include "rotator_fht.cuh"
 
 #include <raft/core/cublas_macros.hpp>
 #include <raft/core/error.hpp>

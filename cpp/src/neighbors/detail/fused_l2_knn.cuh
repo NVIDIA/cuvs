@@ -1,16 +1,21 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "../../core/detail/shared_primitives.hpp"
 #include "faiss_select/Select.cuh"
+#include <raft/core/error.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/linalg/norm.cuh>
 #include <raft/util/cuda_utils.cuh>
 
 #include <cub/util_type.cuh>
 
+#include <cuda_fp16.h>
+
 #include <limits>
+#include <type_traits>
 
 #include "../../distance/detail/distance.cuh"
 #include "../../distance/detail/distance_ops/l2_exp.cuh"
@@ -782,8 +787,13 @@ void fusedL2ExpKnnImpl(const DataT* x,
       AccT* xn_ = (AccT*)workspace;
       workspace = xn_ + m;
       if (isRowMajor) {
-        raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-          xn_, x, k, m, stream, raft::identity_op{});
+        if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, AccT>) {
+          cuvs::core::detail::row_l2_norm(
+            stream, x, xn_, static_cast<int64_t>(m), static_cast<int64_t>(k), false);
+        } else {
+          raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+            xn_, x, k, m, stream, raft::identity_op{});
+        }
       } else {
         raft::linalg::rowNorm<raft::linalg::L2Norm, false>(
           xn_, x, k, m, stream, raft::identity_op{});
@@ -796,8 +806,13 @@ void fusedL2ExpKnnImpl(const DataT* x,
       } else {
         AccT* yn_ = (AccT*)(workspace);
         if (isRowMajor) {
-          raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-            yn_, y, k, n, stream, raft::identity_op{});
+          if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, AccT>) {
+            cuvs::core::detail::row_l2_norm(
+              stream, y, yn_, static_cast<int64_t>(n), static_cast<int64_t>(k), false);
+          } else {
+            raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+              yn_, y, k, n, stream, raft::identity_op{});
+          }
         } else {
           raft::linalg::rowNorm<raft::linalg::L2Norm, false>(
             yn_, y, k, n, stream, raft::identity_op{});
@@ -974,33 +989,16 @@ void fusedL2Knn(size_t D,
   switch (metric) {
     case cuvs::distance::DistanceType::L2SqrtExpanded:
     case cuvs::distance::DistanceType::L2Expanded:
-      tempWorksize =
-        cuvs::distance::getWorkspaceSize<cuvs::distance::DistanceType::L2Expanded,
-                                         value_t,
-                                         distance_t,
-                                         distance_t,
-                                         value_idx>(query, index, n_query_rows, n_index_rows, D);
-      worksize = tempWorksize;
-      workspace.resize(worksize, stream);
-      fusedL2ExpKnn<value_t, distance_t, distance_t, value_idx, usePrevTopKs, true>(
-        n_query_rows,
-        n_index_rows,
-        D,
-        lda,
-        ldb,
-        ldd,
-        query,
-        index,
-        query_norms,
-        index_norms,
-        sqrt,
-        out_dists,
-        out_inds,
-        k,
-        stream,
-        workspace.data(),
-        worksize);
-      if (worksize > tempWorksize) {
+      // half expanded L2 routes through tiled GEMM (knn_brute_force.cuh), so avoid instantiating
+      // the dead half fusedL2ExpKnn kernels.
+      if constexpr (!std::is_same_v<value_t, half>) {
+        tempWorksize =
+          cuvs::distance::getWorkspaceSize<cuvs::distance::DistanceType::L2Expanded,
+                                           value_t,
+                                           distance_t,
+                                           distance_t,
+                                           value_idx>(query, index, n_query_rows, n_index_rows, D);
+        worksize = tempWorksize;
         workspace.resize(worksize, stream);
         fusedL2ExpKnn<value_t, distance_t, distance_t, value_idx, usePrevTopKs, true>(
           n_query_rows,
@@ -1020,6 +1018,29 @@ void fusedL2Knn(size_t D,
           stream,
           workspace.data(),
           worksize);
+        if (worksize > tempWorksize) {
+          workspace.resize(worksize, stream);
+          fusedL2ExpKnn<value_t, distance_t, distance_t, value_idx, usePrevTopKs, true>(
+            n_query_rows,
+            n_index_rows,
+            D,
+            lda,
+            ldb,
+            ldd,
+            query,
+            index,
+            query_norms,
+            index_norms,
+            sqrt,
+            out_dists,
+            out_inds,
+            k,
+            stream,
+            workspace.data(),
+            worksize);
+        }
+      } else {
+        RAFT_FAIL("fusedL2Knn does not support L2Expanded or L2SqrtExpanded for half");
       }
       break;
     case cuvs::distance::DistanceType::L2Unexpanded:

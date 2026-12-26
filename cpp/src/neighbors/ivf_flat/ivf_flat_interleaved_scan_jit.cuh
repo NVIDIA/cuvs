@@ -5,7 +5,9 @@
 
 #pragma once
 
+#ifdef __CUDACC__
 #include "../ivf_common.cuh"
+#endif
 #include "detail/jit_lto_kernels/interleaved_scan_planner.hpp"
 #include "detail/jit_lto_kernels/kernel_def.hpp"
 #include <cstdint>
@@ -23,7 +25,10 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>  // RAFT_CUDA_TRY
+#include <raft/util/integer_utils.hpp>
+#ifdef __CUDACC__
 #include <raft/util/pow2_utils.cuh>
+#endif
 
 #include <cuda/stream>
 
@@ -121,7 +126,7 @@ inline uint32_t configure_launch_x(uint32_t numQueries,
     &num_blocks_per_sm, func, kThreadsPerBlock, sMemSize));
 
   size_t min_grid_size = num_sms * num_blocks_per_sm;
-  size_t min_grid_x    = raft::ceildiv<size_t>(min_grid_size, numQueries);
+  size_t min_grid_x    = raft::div_rounding_up_safe<size_t>(min_grid_size, numQueries);
   return min_grid_x > n_probes ? n_probes : static_cast<uint32_t>(min_grid_x);
 }
 
@@ -182,14 +187,16 @@ void launch_kernel(const index<T, IdxT>& index,
 
   const int max_query_smem  = 16384;
   uint32_t query_smem_elems = std::min<int>(
-    max_query_smem / sizeof(T), raft::Pow2<Veclen * raft::WarpSize>::roundUp(index.dim()));
+    max_query_smem / sizeof(T), raft::round_up_safe<uint32_t>(index.dim(), Veclen * 32u));
   size_t smem_size = query_smem_elems * sizeof(T);
 
   if constexpr (Capacity > 0) {
-    constexpr int kSubwarpSize = std::min<int>(Capacity, raft::WarpSize);
-    auto block_merge_mem =
-      raft::matrix::detail::select::warpsort::calc_smem_size_for_block_wide<float, IdxT>(
-        kThreadsPerBlock / kSubwarpSize, k);
+    constexpr int kSubwarpSize = std::min<int>(Capacity, 32);
+    const size_t half_warps =
+      raft::div_rounding_up_safe<size_t>(kThreadsPerBlock / kSubwarpSize, 2);
+    const int block_merge_mem =
+      static_cast<int>(raft::round_up_safe<size_t>(half_warps * sizeof(float) * k, 256) +
+                       half_warps * sizeof(IdxT) * k);
     smem_size += std::max<int>(smem_size, block_merge_mem);
   }
 
@@ -351,7 +358,7 @@ template <typename T,
           typename AccT,
           typename IdxT,
           typename IvfSampleFilterTag,
-          int Capacity = raft::matrix::detail::select::warpsort::kMaxCapacity,
+          int Capacity = 256,
           int Veclen   = std::max<int>(1, 16 / sizeof(T))>
 struct select_interleaved_scan_kernel {
   /**
@@ -393,7 +400,7 @@ struct select_interleaved_scan_kernel {
     RAFT_EXPECTS(Capacity == 0 || k_max == Capacity,
                  "Capacity must be either 0 or a power-of-two not bigger than the maximum "
                  "allowed size matrix::detail::select::warpsort::kMaxCapacity (%d).",
-                 raft::matrix::detail::select::warpsort::kMaxCapacity);
+                 256);
     RAFT_EXPECTS(
       veclen == Veclen,
       "Veclen must be power-of-two not bigger than the maximum allowed size for this data type.");

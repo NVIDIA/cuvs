@@ -177,11 +177,12 @@ outputs:
       script:
         content: |
           cmake --install cpp/build --component cuvs
-          cmake --install cpp/build --component cuvs_shared
-          cmake --install cpp/build --component c_api
+          cmake --install cpp/build --component cuvs_shared --strip
+          cmake --install cpp/build --component c_api --strip
           cmake --install cpp/build --component hnswlib
     requirements:
       build:
+        - binutils
         - cmake ${{ cmake_version }}
         - ${{ stdlib("c") }}
       host:

@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import cuda.tile as ct
@@ -105,17 +108,45 @@ def main() -> int:
     parser.add_argument("--tile-k", type=int, required=True)
     parser.add_argument("--gpu-code", required=True)
     parser.add_argument("--occupancy", type=int)
+    parser.add_argument("--lineinfo", action="store_true")
     args = parser.parse_args()
 
-    export_kernel(
-        kernel=make_kernel(gpu_code=args.gpu_code, occupancy=args.occupancy),
-        signatures=[
-            _signature(args.data_type, args.tile_m, args.tile_n, args.tile_k)
-        ],
-        output_file=str(args.output_file),
-        gpu_code=args.gpu_code,
-        output_format=args.format,
-    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bytecode_file = Path(tmpdir) / "kernel.tileir"
+        export_kernel(
+            kernel=make_kernel(
+                gpu_code=args.gpu_code, occupancy=args.occupancy
+            ),
+            signatures=[
+                _signature(
+                    args.data_type, args.tile_m, args.tile_n, args.tile_k
+                )
+            ],
+            output_file=str(bytecode_file),
+            gpu_code=args.gpu_code,
+            output_format="tileir_bytecode",
+        )
+        flags = ["--gpu-name", args.gpu_code, "-O3"]
+        if args.lineinfo:
+            flags.append("--lineinfo")
+        tileiras = shutil.which("tileiras")
+        if tileiras is not None:
+            subprocess.run(
+                [
+                    tileiras,
+                    str(bytecode_file),
+                    "-o",
+                    str(args.output_file),
+                    *flags,
+                ],
+                check=True,
+            )
+        else:
+            from cuda.tile._compile import _find_compiler_bin
+
+            _find_compiler_bin().run(
+                [str(bytecode_file), "-o", str(args.output_file)], flags, None
+            )
     return 0
 
 

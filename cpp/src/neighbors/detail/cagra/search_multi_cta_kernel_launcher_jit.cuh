@@ -11,12 +11,12 @@
 #include <cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>
 
 #include "compute_distance.hpp"  // For dataset_descriptor_host
+#include "hashmap.hpp"
 #include "jit_lto_kernels/cagra_jit_launcher_factory.hpp"
 #include "jit_lto_kernels/kernel_def.hpp"
 #include "multi_partition_desc.hpp"
 #include "sample_filter_utils.cuh"  // For CagraSampleFilterWithQueryIdOffset
 #include "search_plan.cuh"          // For search_params
-#include "set_value_batch.cuh"      // For set_value_batch
 #include "shared_launcher_jit.hpp"  // For shared JIT helper functions
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -84,12 +84,12 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
 
   // Initialize hash table
   const uint32_t traversed_hash_size = hashmap::get_size(traversed_hash_bitlen);
-  set_value_batch(traversed_hashmap_ptr,
-                  traversed_hash_size,
-                  ~static_cast<IndexT>(0),
-                  traversed_hash_size,
-                  num_queries,
-                  stream);
+  static_assert(std::is_unsigned_v<IndexT>);
+  RAFT_CUDA_TRY(
+    cudaMemsetAsync(traversed_hashmap_ptr,
+                    0xff,
+                    static_cast<std::size_t>(traversed_hash_size) * num_queries * sizeof(IndexT),
+                    stream));
 
   dim3 block_dims(block_size, 1, 1);
   dim3 grid_dims(num_cta_per_query, num_queries, 1);
@@ -202,12 +202,12 @@ void select_and_run_mp(const dataset_descriptor_host<DataT, IndexT, DistanceT>& 
   }
 
   const uint32_t traversed_hash_size = hashmap::get_size(traversed_hash_bitlen);
-  set_value_batch(traversed_hashmap_ptr,
-                  traversed_hash_size,
-                  ~static_cast<IndexT>(0),
-                  traversed_hash_size,
-                  static_cast<std::size_t>(num_queries) * num_partitions,
-                  stream);
+  static_assert(std::is_unsigned_v<IndexT>);
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    traversed_hashmap_ptr,
+    0xff,
+    static_cast<std::size_t>(traversed_hash_size) * num_queries * num_partitions * sizeof(IndexT),
+    stream));
 
   dim3 block_dims(block_size, 1, 1);
   dim3 grid_dims(num_cta_per_query, num_queries, num_partitions);

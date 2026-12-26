@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import cuda.tile as ct
@@ -190,6 +193,26 @@ def _kernel_signature(
     ).with_symbol(symbol)
 
 
+def _compile_tileir_to_cubin(
+    bytecode_file: Path, output_file: Path, gpu_code: str, *, lineinfo: bool
+) -> None:
+    flags = ["--gpu-name", gpu_code, "-O3"]
+    if lineinfo:
+        flags.append("--lineinfo")
+    tileiras = shutil.which("tileiras")
+    if tileiras is not None:
+        subprocess.run(
+            [tileiras, str(bytecode_file), "-o", str(output_file), *flags],
+            check=True,
+        )
+        return
+    from cuda.tile._compile import _find_compiler_bin
+
+    _find_compiler_bin().run(
+        [str(bytecode_file), "-o", str(output_file)], flags, None
+    )
+
+
 def export_binary(
     output_file: Path,
     *,
@@ -203,6 +226,7 @@ def export_binary(
     matrix_layout: str = "strict",
     occupancy: int | None = None,
     num_ctas: int | None = None,
+    lineinfo: bool = False,
 ) -> str:
     if matrix_layout == "high_dim" and (num_ctas is None or num_ctas <= 1):
         raise ValueError("high_dim exports must specify num_ctas > 1")
@@ -231,13 +255,18 @@ def export_binary(
             num_ctas=num_ctas,
             mma_rounding=mma_rounding,
         )
-        export_kernel(
-            kernel=kernel,
-            signatures=[signature],
-            output_file=str(output_file),
-            gpu_code=gpu_code,
-            output_format="cubin",
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bytecode_file = Path(tmpdir) / "kernel.tileir"
+            export_kernel(
+                kernel=kernel,
+                signatures=[signature],
+                output_file=str(bytecode_file),
+                gpu_code=gpu_code,
+                output_format="tileir_bytecode",
+            )
+            _compile_tileir_to_cubin(
+                bytecode_file, output_file, gpu_code, lineinfo=lineinfo
+            )
 
     try:
         export(mma_rounding=True)
@@ -274,6 +303,7 @@ def main() -> int:
     )
     parser.add_argument("--occupancy", type=int)
     parser.add_argument("--num-ctas", type=int)
+    parser.add_argument("--lineinfo", action="store_true")
     args = parser.parse_args()
 
     export_binary(
@@ -288,6 +318,7 @@ def main() -> int:
         matrix_layout=args.matrix_layout,
         occupancy=args.occupancy,
         num_ctas=args.num_ctas,
+        lineinfo=args.lineinfo,
     )
     return 0
 

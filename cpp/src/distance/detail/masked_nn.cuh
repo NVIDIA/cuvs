@@ -6,7 +6,8 @@
 #pragma once
 
 #include "compress_to_bits.cuh"
-#include "fused_distance_nn/fused_l2_nn.cuh"
+#include "fused_distance_nn/helper_structs.cuh"
+#include "fused_distance_nn/simt_kernel.cuh"
 #include "masked_distance_base.cuh"
 #include <cuda/memory_resource>
 #include <raft/core/resource/cuda_stream.hpp>

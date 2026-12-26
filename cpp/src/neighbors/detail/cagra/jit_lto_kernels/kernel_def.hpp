@@ -9,9 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <cuvs/neighbors/common.hpp>
-
-#include "../compute_distance.hpp"  // dataset_descriptor_base_t
+#include "../dataset_descriptor_base.hpp"  // dataset_descriptor_base_t
 #include "../multi_partition_desc.hpp"
 #include "cagra_bitset.cuh"          // multi-partition payload helpers
 #include "cagra_filter_payload.cuh"  // single-partition / UDF payload

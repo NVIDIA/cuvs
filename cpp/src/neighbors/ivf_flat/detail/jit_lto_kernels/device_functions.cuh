@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,9 @@
 #include <cstdint>
 
 namespace cuvs::neighbors::ivf_flat::detail {
+
+// Must match cuvs::neighbors::ivf_flat::kIndexGroupSize in <cuvs/neighbors/ivf_flat.hpp>.
+constexpr uint32_t kIndexGroupSize = 32;
 
 template <typename T, typename AccT>
 __device__ float load_and_compute_dist(AccT& dist,

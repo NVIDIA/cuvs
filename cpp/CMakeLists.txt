@@ -59,6 +59,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_SHARED_LIBS "Build cuvs shared libraries" ON)
 option(BUILD_TESTS "Build cuvs unit-tests" ON)
+option(BUILD_C_TESTS "Build cuvs_c unit-tests" ${BUILD_TESTS})
 option(BUILD_C_LIBRARY "Build cuVS C API library" ON)
 option(BUILD_CUVS_BENCH "Build cuVS ann benchmarks" OFF)
 option(BUILD_CAGRA_HNSWLIB "Build CAGRA+hnswlib interface" ON)
@@ -88,11 +89,13 @@ option(CUVS_RAFT_CLONE_ON_PIN "Explicitly clone RAFT branch when pinned to non-f
 if(BUILD_CPU_ONLY)
   set(BUILD_SHARED_LIBS OFF)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
   set(INSTALL_CPP_HEADERS OFF)
 elseif(NOT BUILD_SHARED_LIBS)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
 endif()
@@ -238,20 +241,11 @@ if(NOT BUILD_CPU_ONLY)
   generate_inst_matrix(
     cagra_search_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_search_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_search_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_search_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_search_inst_data_@data_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_search_inst_data_@data_abbrev@.cpp"
   )
 
-  generate_inst_matrix(
-    cagra_compute_distance_standard_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance_standard_inst_data_@data_abbrev@_index_@index_abbrev@_distance_@distance_abbrev@_metric_@metric@_team_@team_size@_dim_@dim@.cu"
-  )
   generate_string_matrix(
     cagra_compute_distance_standard_selector_template_params
     ITEM_FORMAT
@@ -270,16 +264,10 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_matrix.json"
   )
-
-  generate_inst_matrix(
-    cagra_compute_distance_vpq_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_inst_data_@data_abbrev@_index_@index_abbrev@_distance_@distance_abbrev@_codebook_@codebook_abbrev@_metric_@metric@_team_@team_size@_dim_@dim@_pq_bits_@pq_bits@_pq_len_@pq_len@_smem_@smem_abbrev@.cu"
+  string(REPLACE "extern template" "template" cagra_compute_distance_standard_explicit_inst
+                 "${cagra_compute_distance_standard_template_inst}"
   )
+
   generate_string_matrix(
     cagra_compute_distance_vpq_selector_template_params
     ITEM_FORMAT
@@ -298,22 +286,26 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_matrix.json"
   )
+  string(REPLACE "extern template" "template" cagra_compute_distance_vpq_explicit_inst
+                 "${cagra_compute_distance_vpq_template_inst}"
+  )
 
   generate_inst_matrix(
     cagra_search_multi_cta_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_multi_cta_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst_data_@data_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst_data_@data_abbrev@.cpp"
   )
   generate_inst_matrix(
     cagra_search_single_cta_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_single_cta_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_single_cta_inst.cu.in"
+    INPUT_FILE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_single_cta_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_single_cta_inst_data_@data_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_single_cta_inst_data_@data_abbrev@.cpp"
   )
 
   configure_file(
@@ -321,15 +313,13 @@ if(NOT BUILD_CPU_ONLY)
     "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance-ext.cuh" @ONLY
   )
   configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance.cu.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cu" @ONLY
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp" @ONLY
   )
 
   set(cuvs_cagra_search_cuda_inst_files
       ${cagra_search_inst_files}
-      ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cu
-      ${cagra_compute_distance_standard_inst_files}
-      ${cagra_compute_distance_vpq_inst_files}
+      ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp
       ${cagra_search_multi_cta_inst_files}
       ${cagra_search_single_cta_inst_files}
   )
@@ -338,24 +328,25 @@ if(NOT BUILD_CPU_ONLY)
     generate_inst_matrix(
       CUVS_MG_ALGOS
       MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_flat_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_flat_inst.cu.in"
+      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_flat_inst.cpp.in"
       OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_flat_inst_data_@data_abbrev@.cu"
+        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_flat_inst_data_@data_abbrev@.cpp"
     )
     generate_inst_matrix(
       CUVS_MG_ALGOS
       MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_pq_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_pq_inst.cu.in"
+      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_pq_inst.cpp.in"
       OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_pq_inst_data_@data_abbrev@.cu"
+        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_pq_inst_data_@data_abbrev@.cpp"
     )
     generate_inst_matrix(
       CUVS_MG_ALGOS
       MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_cagra_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_cagra_inst.cu.in"
+      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_cagra_inst.cpp.in"
       OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_cagra_inst_data_@data_abbrev@.cu"
+        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_cagra_inst_data_@data_abbrev@.cpp"
     )
+    list(APPEND CUVS_MG_ALGOS src/neighbors/mg/snmg_helpers.cu)
   endif()
 
   set(JIT_LTO_TARGET_ARCHITECTURE "70-real")
@@ -371,9 +362,16 @@ if(NOT BUILD_CPU_ONLY)
     INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src"
               "${CMAKE_CURRENT_SOURCE_DIR}/../c/include"
   )
+  # Single-arch JIT-LTO targets already receive -Xfatbin=--compress-all from rtcx and do not benefit
+  # from multi-arch -Xfatbin=--concat (which also changes nvcc cache keys).
+  set(_cuvs_jit_lto_cuda_flags ${CUVS_CUDA_FLAGS})
+  list(REMOVE_ITEM _cuvs_jit_lto_cuda_flags -Xfatbin=--concat -Xfatbin=-compress-all
+       -Xfatbin=--compress-all
+  )
   target_compile_options(
-    jit_lto_kernel_usage_requirements INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
-                                                "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+    jit_lto_kernel_usage_requirements
+    INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+              "$<$<COMPILE_LANGUAGE:CUDA>:${_cuvs_jit_lto_cuda_flags}>"
   )
   target_compile_features(jit_lto_kernel_usage_requirements INTERFACE cuda_std_20)
   target_link_libraries(
@@ -930,14 +928,13 @@ if(NOT BUILD_CPU_ONLY)
   )
   generate_jit_lto_kernels(
     jit_lto_files
-    NAME_FORMAT
-      "cagra_apply_normalization_standard_@norm_kind@_team_size_@team_size@_dataset_block_dim_@dataset_block_dim@_data_@data_abbrev@_query_@query_abbrev@"
+    NAME_FORMAT "cagra_apply_normalization_standard_@norm_kind@"
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/apply_normalization_standard_matrix.json"
     KERNEL_INPUT_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/apply_normalization_standard_kernel.cu.in"
     FRAGMENT_TAG_FORMAT
-      "${cagra_ns}::fragment_tag_apply_normalization_standard<${neighbors_ns}::tag_@data_abbrev@, ${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${neighbors_ns}::tag_@query_abbrev@, @team_size@, @dataset_block_dim@, ${cagra_ns}::tag_norm_@norm_kind@>"
+      "${cagra_ns}::fragment_tag_apply_normalization_standard<${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${cagra_ns}::tag_norm_@norm_kind@>"
     FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>"
                               "<cuvs/detail/jit_lto/common_fragments.hpp>"
     OUTPUT_DIRECTORY
@@ -1181,24 +1178,28 @@ if(NOT BUILD_CPU_ONLY)
   endif()
   cuvs_cutile_setup(CUVS_CUTILE_ENABLED cutile_python cutile_bin2c)
   if(CUVS_CUTILE_ENABLED)
-    set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
-    set(cutile_smoke_generated_dir
-        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
-    )
-    generate_cutile_kernels(
-      cutile_smoke_files
-      KERNEL_DIR "${cutile_smoke_dir}"
-      KERNEL_BASENAME "cutile_smoke"
-      KERNEL_PYTHON "smoke_kernel.py"
-      EXPORT_SCRIPT "export_smoke.py"
-      OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
-      MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
-                                                                      BIN2C "${cutile_bin2c}"
-      FRAGMENT_TAG_FORMAT_CUBIN
-        "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
-      FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
-                                "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
-    )
+    enable_language(ASM)
+    if(BUILD_TESTS)
+      set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
+      set(cutile_smoke_generated_dir
+          "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
+      )
+      generate_cutile_kernels(
+        cutile_smoke_files
+        KERNEL_DIR "${cutile_smoke_dir}"
+        KERNEL_BASENAME "cutile_smoke"
+        KERNEL_PYTHON "smoke_kernel.py"
+        EXPORT_SCRIPT "export_smoke.py"
+        OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
+        MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
+                                                                        BIN2C "${cutile_bin2c}"
+        FRAGMENT_TAG_FORMAT_CUBIN
+          "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
+        FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
+                                  "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
+      )
+      add_custom_target(cutile_smoke_gen DEPENDS ${cutile_smoke_files})
+    endif()
 
     set(fused_1nn_cutile_dir
         "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/fused_distance_nn/cutile"
@@ -1273,16 +1274,16 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_matrix.json"
     INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_inst.cu.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.@file_ext@"
   )
   generate_inst_matrix(
     pairwise_matrix_dispatch_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_matrix.json"
     INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst.cu.in"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.cpp"
   )
   generate_inst_matrix(
     cagra_build_inst_files
@@ -1315,23 +1316,23 @@ if(NOT BUILD_CPU_ONLY)
   generate_inst_matrix(
     iface_cagra_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_cagra_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_cagra_inst_data_@data_abbrev@_index_@index_abbrev@.cpp"
   )
   generate_inst_matrix(
     iface_flat_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_flat_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_flat_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_flat_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_flat_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_flat_inst_data_@data_abbrev@_index_@index_abbrev@.cpp"
   )
   generate_inst_matrix(
     iface_pq_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_pq_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_pq_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_pq_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_pq_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_pq_inst_data_@data_abbrev@_index_@index_abbrev@.cpp"
   )
   generate_inst_matrix(
     ivf_flat_build_extend_inst_files
@@ -1354,9 +1355,9 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_flat/ivf_flat_interleaved_scan_matrix.json"
     INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_flat/ivf_flat_interleaved_scan_inst.cu.in"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_flat/ivf_flat_interleaved_scan_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_flat/ivf_flat_interleaved_scan_inst_data_@data_abbrev@_index_@index_abbrev@_filter_@filter_name@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_flat/ivf_flat_interleaved_scan_inst_data_@data_abbrev@_index_@index_abbrev@_filter_@filter_name@.cpp"
   )
   generate_inst_matrix(
     ivf_flat_serialize_inst_files
@@ -1380,18 +1381,18 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_matrix.json"
     INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst.cu.in"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst_out_@out_abbrev@_lut_@lut_abbrev@_filter_@filter_name@_metric_@metric@_@increment_score_str@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst_out_@out_abbrev@_lut_@lut_abbrev@_filter_@filter_name@_metric_@metric@_@increment_score_str@.cpp"
   )
   generate_inst_matrix(
     ivf_pq_compute_similarity_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_matrix.json"
     INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst.cu.in"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst_out_@out_abbrev@_lut_@lut_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst_out_@out_abbrev@_lut_@lut_abbrev@.cpp"
   )
   generate_inst_matrix(
     ivf_pq_search_inst_files
@@ -1432,9 +1433,9 @@ if(NOT BUILD_CPU_ONLY)
   generate_inst_matrix(
     vamana_serialize_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_serialize_inst.cu.in"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_serialize_inst.cpp.in"
     OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/vamana_serialize_inst_data_@data_abbrev@.cu"
+      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/vamana_serialize_inst_data_@data_abbrev@.cpp"
   )
   generate_inst_matrix(
     refine_device_inst_files
@@ -1460,159 +1461,188 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
 
+  # Order cuvs_objs sources longest-processing-time first (heavy multi-arch CUDA TUs first, fast
+  # host-only .cpp TUs last) so Ninja launches critical-path compilations immediately instead of
+  # leaving a multi-minute low-concurrency tail.
   add_library(
     cuvs_objs OBJECT
-    src/cluster/detail/minClusterDistanceCompute.cu
-    src/cluster/agglomerative.cu
-    ${gmm_inst_files}
-    src/cluster/kmeans_cluster_cost.cu
-    src/cluster/kmeans_fit_double.cu
-    src/cluster/kmeans_fit_float.cu
+    src/preprocessing/spectral/spectral_embedding_float.cu
+    src/preprocessing/spectral/spectral_embedding_double.cu
+    src/cluster/single_linkage_float_i64.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
+    src/distance/detail/fused_distance_nn/cutlass_fused_distance_nn_float.cu
+    src/preprocessing/spectral/spectral_embedding_laplacian.cu
+    ${select_k_inst_files}
+    src/distance/top_1_nn_double.cu
+    src/cluster/single_linkage_float.cu
+    src/cluster/kmeans_balanced_fit_float.cu
+    src/neighbors/gpipnn_build.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_half.cu
+    src/preprocessing/quantize/pq.cu
+    src/neighbors/nn_descent_gnnd_inst.cu
+    src/cluster/kmeans_common_float.cu
+    src/cluster/kmeans_common_double.cu
+    src/core/detail/shared_primitives.cu
+    src/neighbors/ivf_pq/ivf_pq_select_clusters.cu
+    src/neighbors/scann/scann_build_float.cu
+    src/neighbors/nn_descent_bbq.cu
+    src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
+    src/neighbors/ball_cover.cu
+    src/neighbors/ivf_pq/ivf_pq_build_common.cu
+    src/cluster/kmeans_superkmeans.cu
+    src/neighbors/brute_force_float.cu
+    src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
+    src/neighbors/all_neighbors/all_neighbors.cu
+    src/preprocessing/quantize/detail/rabitq/rotator.cu
+    src/core/bitset.cu
+    src/cluster/kmeans_balanced_fit_uint8.cu
+    src/neighbors/ivf_binary/ivf_binary.cu
     $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_float.cu>
     $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_double.cu>
+    src/cluster/detail/minClusterDistanceCompute.cu
+    src/distance/sparse_distance.cu
+    src/neighbors/detail/cagra/cagra_merge_scaffold_shared.cu
+    src/neighbors/ivf_pq/ivf_pq_build_codepacker.cu
+    src/distance/top_1_nn_float.cu
+    src/neighbors/ivf_pq/ivf_pq_search_common.cu
+    src/neighbors/brute_force_fused_l2_float.cu
+    src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
+    src/neighbors/knn_merge_parts.cu
+    src/cluster/kmeans_balanced_fit_int8.cu
+    src/neighbors/vamana_build_common.cu
+    src/core/roaring_allowlist.cu
+    src/neighbors/brute_force_half.cu
+    src/cluster/kmeans_balanced_fit_half.cu
+    src/neighbors/ivf_rabitq/gpu_index/ivf_gpu.cu
+    src/preprocessing/quantize/binary.cu
+    src/preprocessing/pca/pca.cu
+    src/cluster/kmeans_fit_double.cu
+    src/neighbors/detail/cagra/graph_shared_sort_int.cu
+    src/neighbors/detail/cagra/graph_shared_sort_float.cu
+    src/cluster/kmeans_fit_float.cu
+    src/stats/trustworthiness_score.cu
+    src/neighbors/ivf_sq/ivf_sq_search_uint8_t_int64_t.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_double.cu
+    src/preprocessing/quantize/scalar.cu
+    src/neighbors/dynamic_batching.cu
+    src/neighbors/detail/cagra/graph_shared_optimize.cu
+    src/neighbors/ivf_sq/ivf_sq_build_extend_float_uint8_t_int64_t.cu
+    src/neighbors/ivf_rabitq/gpu_index/quantizer_gpu.cu
+    src/cluster/kmeans_balanced_predict_float.cu
+    src/distance/distance.cu
+    src/cluster/kmeans_predict_float.cu
+    src/neighbors/ivf_sq/ivf_sq_build_extend_half_uint8_t_int64_t.cu
+    src/distance/kde_double.cu
     src/cluster/kmeans_auto_find_k_float.cu
+    src/neighbors/brute_force_fused_l2_half.cu
+    src/cluster/kmeans_predict_double.cu
+    src/neighbors/ivf_pq/detail/ivf_pq_build_precomputed_int64_t.cu
+    src/cluster/kmeans_transform_float.cu
+    src/neighbors/detail/cagra/graph_shared_bbq.cu
+    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
+    src/cluster/kmeans_cluster_cost.cu
+    src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
+    src/cluster/kmeans_transform_double.cu
+    src/neighbors/tiered_index.cu
+    src/cluster/kmeans_balanced_predict_half.cu
+    src/cluster/kmeans_balanced_predict_uint8.cu
+    src/cluster/kmeans_balanced_predict_int8.cu
+    src/core/bloom_filter.cu
+    ${gmm_inst_files}
+    src/distance/kde_float.cu
+    src/neighbors/ivf_flat/ivf_flat_helpers.cu
+    src/neighbors/ivf_pq/ivf_pq_deserialize.cu
+    src/neighbors/ivf_common.cu
+    src/stats/silhouette_score.cu
+    src/neighbors/ivf_sq/ivf_sq_serialize_uint8_t.cu
+    src/cluster/agglomerative.cu
+    src/neighbors/brute_force_sparse_select_k.cu
+    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu.cu
+    src/preprocessing/quantize/bbq.cu
+    src/neighbors/ivf_rabitq/gpu_index/rotator_gpu.cu
+    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
+    src/neighbors/vamana_codebooks.cu
+    src/neighbors/ivf_rabitq.cu
+    src/neighbors/ivf_pq/ivf_pq_serialize.cu
+    src/core/detail/histogram_helpers.cu
+    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_shared_mem_opt.cu
+    src/neighbors/composite/index.cu
+    src/neighbors/detail/cagra/topk_for_cagra/topk.cu
+    src/neighbors/sparse_brute_force.cu
+    src/distance/detail/kernels/kernel_matrices.cu
+    src/neighbors/nn_descent.cu
+    src/neighbors/brute_force_serialize.cu
+    src/neighbors/ivf_pq/detail/ivf_pq_contiguous_list_data.cu
+    src/neighbors/sample_filter.cu
+    src/neighbors/ivf_pq_index.cu
+    src/distance/detail/kernels/gram_matrix.cu
+    src/neighbors/ivf_pq/detail/ivf_pq_process_and_fill_codes.cu
+    src/cluster/spectral.cu
+    src/neighbors/roaring_bitmap_filter.cu
+    src/neighbors/scann/scann_serialize_float.cu
+    src/neighbors/ivf_pq/detail/ivf_pq_list_data.cu
+    src/preprocessing/quantize/detail/rabitq/rescale_search.cu
+    src/cluster/kmeans_balanced_fit_predict_int8.cu
     src/cluster/kmeans_fit_predict_double.cu
     src/cluster/kmeans_fit_predict_float.cu
-    src/cluster/kmeans_predict_double.cu
-    src/cluster/kmeans_predict_float.cu
-    src/cluster/kmeans_balanced_fit_float.cu
-    src/cluster/kmeans_balanced_fit_half.cu
-    src/cluster/kmeans_balanced_fit_predict_float.cu
-    src/cluster/kmeans_balanced_predict_float.cu
-    src/cluster/kmeans_balanced_predict_half.cu
-    src/cluster/kmeans_balanced_fit_int8.cu
-    src/cluster/kmeans_balanced_fit_uint8.cu
-    src/cluster/kmeans_balanced_fit_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_uint8.cu
-    src/cluster/kmeans_superkmeans.cu
-    src/cluster/kmeans_transform_double.cu
-    src/cluster/kmeans_transform_float.cu
-    src/cluster/single_linkage_float.cu
-    src/cluster/spectral.cu
-    src/core/bitset.cu
-    src/core/bloom_filter.cu
-    src/core/roaring_allowlist.cu
-    src/neighbors/roaring_bitmap_filter.cu
-    src/core/omp_wrapper.cpp
-    src/util/file_io.cpp
-    src/util/host_memory.cpp
-    src/detail/jit_lto/TileAlgorithmPlanner.cpp
-    src/distance/detail/kernels/gram_matrix.cu
-    src/distance/detail/kernels/kernel_factory.cu
-    src/distance/detail/kernels/kernel_matrices.cu
-    ${pairwise_matrix_dispatch_inst_files}
-    src/distance/distance.cu
-    src/distance/top_1_nn.cu
-    src/distance/kde.cu
-    src/distance/pairwise_distance.cu
-    src/distance/rowwise_distance.cu
-    src/distance/sparse_distance.cu
-    src/neighbors/all_neighbors/all_neighbors.cu
-    src/neighbors/ball_cover.cu
+    $<$<BOOL:${CUVS_CUTILE_ENABLED}>:src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu>
     src/neighbors/epsilon_neighborhood.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
-    src/neighbors/brute_force.cu
-    src/neighbors/brute_force_serialize.cu
-    src/neighbors/cagra.cpp
+    src/preprocessing/quantize/rabitq.cu
+    src/cluster/kmeans_balanced_fit_predict_float.cu
+    src/preprocessing/quantize/detail/rabitq/pipeline.cu
+    src/distance/rowwise_distance.cu
+    src/neighbors/ivf_rabitq/gpu_index/initializer_gpu.cu
+    src/preprocessing/quantize/detail/rabitq/quantize.cu
+    src/distance/pairwise_distance.cu
+    src/distance/detail/kernels/kernel_factory.cu
+    $<$<BOOL:${CUVS_CUTILE_ENABLED}>:src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu>
+    ${cuvs_cagra_search_cuda_inst_files}
+    ${CUVS_MG_ALGOS}
     ${cagra_build_inst_files}
     ${cagra_extend_inst_files}
-    src/neighbors/cagra_optimize.cu
-    src/neighbors/detail/cagra/graph_shared.cu
-    src/neighbors/detail/cagra/cagra_merge_scaffold_shared.cu
-    ${cagra_serialize_inst_files}
     ${cagra_merge_inst_files}
+    ${cagra_serialize_inst_files}
     ${iface_cagra_inst_files}
     ${iface_flat_inst_files}
     ${iface_pq_inst_files}
-    src/neighbors/detail/cagra/topk_for_cagra/topk.cu
-    ${cuvs_cagra_search_cuda_inst_files}
-    src/neighbors/detail/cagra/cagra_helpers.cpp
-    src/neighbors/dynamic_batching.cu
-    src/neighbors/composite/index.cu
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/cagra.cpp>
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
-    src/neighbors/ivf_binary_index.cpp
-    src/neighbors/ivf_binary/ivf_binary.cu
-    src/neighbors/ivf_common.cu
-    src/neighbors/ivf_flat_index.cpp
     ${ivf_flat_build_extend_inst_files}
-    ${ivf_flat_search_inst_files}
-    src/neighbors/ivf_flat/ivf_flat_helpers.cu
     ${ivf_flat_interleaved_scan_inst_files}
+    ${ivf_flat_search_inst_files}
     ${ivf_flat_serialize_inst_files}
-    src/neighbors/ivf_pq_index.cu
-    src/neighbors/ivf_pq/ivf_pq_build_common.cu
-    src/neighbors/ivf_pq/ivf_pq_serialize.cu
-    src/neighbors/ivf_pq/ivf_pq_deserialize.cu
     ${ivf_pq_build_extend_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_build_precomputed_int64_t.cu
     ${ivf_pq_compute_similarity_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_contiguous_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_process_and_fill_codes.cu
     ${ivf_pq_search_inst_files}
     ${ivf_pq_transform_inst_files}
-    src/neighbors/ivf_rabitq.cu
-    src/neighbors/ivf_rabitq/gpu_index/ivf_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/initializer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/quantizer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/rotator_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_shared_mem_opt.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
-    src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
-    src/neighbors/ivf_sq_index.cpp
-    src/neighbors/ivf_sq/ivf_sq_build_extend_float_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_build_extend_half_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_search_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_serialize_uint8_t.cu
-    src/neighbors/knn_merge_parts.cu
-    src/neighbors/nn_descent.cu
     ${nn_descent_inst_files}
-    src/neighbors/nn_descent_gnnd_inst.cu
-    src/neighbors/nn_descent_index.cpp
     ${refine_device_inst_files}
     ${refine_host_inst_files}
-    src/neighbors/scann/scann_build_float.cu
-    src/neighbors/scann/scann_serialize_float.cu
-    src/neighbors/sample_filter.cu
-    src/neighbors/tiered_index.cu
-    src/neighbors/sparse_brute_force.cu
     ${vamana_build_inst_files}
-    src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}
-    src/neighbors/gpipnn_build.cu
-    src/preprocessing/quantize/scalar.cu
-    src/preprocessing/quantize/binary.cu
-    src/preprocessing/quantize/pq.cu
-    src/preprocessing/quantize/bbq.cu
-    src/preprocessing/quantize/rabitq.cu
-    src/preprocessing/quantize/detail/rabitq/rotator.cu
-    src/preprocessing/quantize/detail/rabitq/rescale_search.cu
-    src/preprocessing/quantize/detail/rabitq/quantize.cu
-    src/preprocessing/quantize/detail/rabitq/pipeline.cu
-    src/preprocessing/spectral/spectral_embedding.cu
-    src/preprocessing/pca/pca.cu
-    ${select_k_inst_files}
-    src/stats/silhouette_score.cu
-    src/stats/trustworthiness_score.cu
-    ${CUVS_MG_ALGOS}
-    ${jit_lto_files}
+    ${pairwise_matrix_dispatch_inst_files}
+    src/neighbors/ivf_flat_index.cpp
+    src/neighbors/cagra.cpp
+    src/neighbors/detail/cagra/cagra_helpers.cpp
+    src/neighbors/ivf_binary_index.cpp
+    src/neighbors/ivf_sq_index.cpp
+    src/neighbors/cagra_optimize.cpp
+    src/neighbors/nn_descent_index.cpp
+    src/selection/select_k_int.cpp
+    src/distance/top_1_nn_half.cpp
+    src/util/file_io.cpp
+    src/detail/jit_lto/TileAlgorithmPlanner.cpp
+    src/util/host_memory.cpp
+    src/core/omp_wrapper.cpp
   )
 
-  if(CUVS_CUTILE_ENABLED)
-    target_sources(
-      cuvs_objs
-      PRIVATE ${cutile_fused_1nn_files}
-              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
-              ${cutile_smoke_files}
-              ${cutile_pruned_1nn_files}
-              src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
-    )
-  endif()
+  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
+  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
+  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
+  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
+
+  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
+                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
+  )
 
   set_target_properties(
     cuvs_objs
@@ -1659,12 +1689,55 @@ if(NOT BUILD_CPU_ONLY)
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../c/include>"
     INTERFACE "$<INSTALL_INTERFACE:include>"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-            "${CMAKE_CURRENT_BINARY_DIR}/src"
-            "${cutile_fused_1nn_generated_dir}"
-            "${cutile_smoke_generated_dir}"
-            "${cutile_pruned_1nn_generated_dir}"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+            "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
   )
+
+  # Keep JIT-LTO and cuTile fragment registration in separate OBJECT libraries so their generated
+  # fatbin/cubin headers do not become order-only dependencies blocking AOT compilation in
+  # cuvs_objs.
+  add_library(cuvs_jit_lto_objs OBJECT ${jit_lto_files})
+  set_target_properties(
+    cuvs_jit_lto_objs
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_compile_options(cuvs_jit_lto_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+  target_link_libraries(cuvs_jit_lto_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+  target_include_directories(
+    cuvs_jit_lto_objs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+  )
+
+  set(_cuvs_target_objects $<TARGET_OBJECTS:cuvs_objs> $<TARGET_OBJECTS:cuvs_jit_lto_objs>)
+
+  if(CUVS_CUTILE_ENABLED)
+    add_library(cuvs_cutile_objs OBJECT ${cutile_fused_1nn_files} ${cutile_pruned_1nn_files})
+    set_target_properties(
+      cuvs_cutile_objs
+      PROPERTIES CXX_STANDARD 20
+                 CXX_STANDARD_REQUIRED ON
+                 POSITION_INDEPENDENT_CODE ON
+                 CXX_VISIBILITY_PRESET hidden
+                 VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_compile_options(cuvs_cutile_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+    target_compile_definitions(
+      cuvs_cutile_objs
+      PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUTILE_ENABLED}
+              CUVS_CUTILE_SM103_ENABLED=${CUVS_CUTILE_SM103_ENABLED}
+              CUVS_CUTILE_SM107_ENABLED=${CUVS_CUTILE_SM107_ENABLED}
+    )
+    target_link_libraries(cuvs_cutile_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+    target_include_directories(
+      cuvs_cutile_objs
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+              "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
+    )
+    list(APPEND _cuvs_target_objects $<TARGET_OBJECTS:cuvs_cutile_objs>)
+  endif()
 
   # Endian detection
   include(TestBigEndian)
@@ -1685,17 +1758,8 @@ if(NOT BUILD_CPU_ONLY)
     target_link_libraries(cuvs_objs PUBLIC $<BUILD_LOCAL_INTERFACE:NCCL::NCCL>)
   endif()
 
-  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
-  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
-  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
-  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
-
-  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
-                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
-  )
-
   if(NOT cuvs_compile_mode STREQUAL "static_only")
-    add_library(cuvs SHARED $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs SHARED ${_cuvs_target_objects})
     add_library(cuvs::cuvs ALIAS cuvs)
     set_target_properties(
       cuvs
@@ -1739,7 +1803,7 @@ if(NOT BUILD_CPU_ONLY)
   endif()
 
   if(NOT cuvs_compile_mode STREQUAL "shared_only")
-    add_library(cuvs_static STATIC $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs_static STATIC ${_cuvs_target_objects})
     add_library(cuvs::cuvs_static ALIAS cuvs_static)
 
     set_target_properties(
@@ -1763,9 +1827,6 @@ if(NOT BUILD_CPU_ONLY)
     )
 
     target_include_directories(cuvs_static INTERFACE "$<INSTALL_INTERFACE:include>")
-
-    # ensure CUDA symbols aren't relocated to the middle of the debug build binaries
-    target_link_options(cuvs_static PRIVATE $<HOST_LINK:${CMAKE_CURRENT_BINARY_DIR}/fatbin.ld>)
 
     target_link_libraries(
       cuvs_static

@@ -6,10 +6,6 @@
 #include "kmeans.cuh"
 #include "kmeans_impl.cuh"
 
-#ifdef CUVS_BUILD_MG_ALGOS
-#include "./detail/kmeans_mg.cuh"
-#endif
-
 #include <raft/core/resource/comms.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
 #include <raft/core/resources.hpp>
@@ -18,6 +14,19 @@
 #include <vector>
 
 namespace cuvs::cluster::kmeans {
+
+#ifdef CUVS_BUILD_MG_ALGOS
+namespace mg::detail {
+template <typename DataT, typename IndexT>
+void batched_fit_omp(const raft::resources& clique,
+                     const cuvs::cluster::kmeans::params& params,
+                     raft::host_matrix_view<const DataT, IndexT> X,
+                     std::optional<raft::host_vector_view<const DataT, IndexT>> sample_weight,
+                     raft::device_matrix_view<DataT, IndexT> centroids,
+                     raft::host_scalar_view<DataT> inertia,
+                     raft::host_scalar_view<IndexT> n_iter);
+}  // namespace mg::detail
+#endif
 
 #define INSTANTIATE_FIT(DataT, IndexT)                                          \
   template void fit<DataT, IndexT>(                                             \
@@ -49,8 +58,7 @@ void fit(raft::resources const& handle,
     if (sample_weight.has_value()) {
       sw_parts = std::vector<raft::device_vector_view<const double, int>>{*sample_weight};
     }
-    cuvs::cluster::kmeans::mg::detail::mnmg_fit<double, int>(
-      handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
+    cuvs::cluster::kmeans::fit(handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
     return;
   }
 #endif
@@ -73,8 +81,7 @@ void fit(raft::resources const& handle,
     if (sample_weight.has_value()) {
       sw_parts = std::vector<raft::device_vector_view<const double, int64_t>>{*sample_weight};
     }
-    cuvs::cluster::kmeans::mg::detail::mnmg_fit<double, int64_t>(
-      handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
+    cuvs::cluster::kmeans::fit(handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
     return;
   }
 #endif
@@ -102,8 +109,7 @@ void fit(raft::resources const& handle,
     if (sample_weight.has_value()) {
       sw_parts = std::vector<raft::host_vector_view<const double, int64_t>>{*sample_weight};
     }
-    cuvs::cluster::kmeans::mg::detail::mnmg_fit<double, int64_t>(
-      handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
+    cuvs::cluster::kmeans::fit(handle, params, X_parts, sw_parts, centroids, inertia, n_iter);
     return;
   }
 #endif

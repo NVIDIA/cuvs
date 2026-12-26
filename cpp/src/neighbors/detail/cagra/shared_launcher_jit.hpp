@@ -8,7 +8,10 @@
 #include <cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>
 #include <cuvs/detail/jit_lto/common_fragments.hpp>
 
-#include "../../sample_filter.cuh"           // For none_sample_filter, bitset_filter
+#include <cuvs/neighbors/common.hpp>  // For none_sample_filter, bitset_filter
+#ifdef __CUDACC__
+#include "../../sample_filter.cuh"
+#endif
 #include "cagra_filter_payload.hpp"          // sample-filter payload helpers
 #include "jit_lto_kernels/cagra_bitset.cuh"  // cagra_bitset alias
 

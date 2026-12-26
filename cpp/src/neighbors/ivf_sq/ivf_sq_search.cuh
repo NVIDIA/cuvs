@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/nvtx.hpp"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
@@ -409,11 +410,12 @@ void search_impl(raft::resources const& handle,
     case cuvs::distance::DistanceType::L2SqrtExpanded: {
       alpha = -2.0f;
       beta  = 1.0f;
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(query_norm_dev->data_handle(),
-                                                        converted_queries_ptr,
-                                                        static_cast<int64_t>(dim),
-                                                        static_cast<int64_t>(n_queries),
-                                                        stream.get());
+      cuvs::core::detail::row_l2_norm(stream.get(),
+                                      converted_queries_ptr,
+                                      query_norm_dev->data_handle(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(dim),
+                                      false);
       utils::outer_add(query_norm_dev->data_handle(),
                        (int64_t)n_queries,
                        index.center_norms()->data_handle(),
@@ -423,12 +425,12 @@ void search_impl(raft::resources const& handle,
       break;
     }
     case cuvs::distance::DistanceType::CosineExpanded: {
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(query_norm_dev->data_handle(),
-                                                        converted_queries_ptr,
-                                                        static_cast<int64_t>(dim),
-                                                        static_cast<int64_t>(n_queries),
-                                                        stream.get(),
-                                                        raft::sqrt_op{});
+      cuvs::core::detail::row_l2_norm(stream.get(),
+                                      converted_queries_ptr,
+                                      query_norm_dev->data_handle(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(dim),
+                                      true);
       alpha = -1.0f;
       beta  = 0.0f;
       break;

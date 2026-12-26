@@ -10,6 +10,7 @@
 
 #include <cuvs/distance/distance.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/gemm.cuh>
@@ -141,40 +142,42 @@ void distance_impl(raft::resources const& handle,
   // TODO: Column major case looks to have lower accuracy for X == Y,
   // perhaps the use of stridedSummationKernel could be causing this,
   // need to investigate and fix.
+  auto run_row_sum_rm = [&](const DataT* ptr, AccT* out_ptr, IdxT rows) {
+    if constexpr (cuvs::core::detail::is_precompiled_row_sum_v<DataT, AccT>) {
+      cuvs::core::detail::row_sum(
+        handle, ptr, out_ptr, static_cast<int64_t>(rows), static_cast<int64_t>(k));
+    } else {
+      raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+        handle,
+        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(ptr, rows, k),
+        raft::make_device_vector_view<AccT, IdxT>(out_ptr, rows),
+        (AccT)0,
+        false,
+        raft::identity_op(),
+        raft::add_op());
+    }
+  };
+  auto run_row_l2_rm = [&](const DataT* ptr, AccT* out_ptr, IdxT rows) {
+    if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, AccT>) {
+      cuvs::core::detail::row_l2_norm(
+        handle, ptr, out_ptr, static_cast<int64_t>(rows), static_cast<int64_t>(k), false);
+    } else {
+      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        handle,
+        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(ptr, rows, k),
+        raft::make_device_vector_view(out_ptr, rows));
+    }
+  };
   if (x == y && is_row_major) {
-    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, std::max(m, n), k),
-      raft::make_device_vector_view<AccT, IdxT>(x_norm, std::max(m, n)),
-      (AccT)0,
-      false,
-      raft::identity_op(),
-      raft::add_op());
+    run_row_sum_rm(x, x_norm, std::max(m, n));
     sq_x_norm += std::max(m, n);
     sq_y_norm = sq_x_norm;
-    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, std::max(m, n), k),
-      raft::make_device_vector_view(sq_x_norm, std::max(m, n)));
+    run_row_l2_rm(x, sq_x_norm, std::max(m, n));
   } else {
     y_norm += m;
     if (is_row_major) {
-      raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, m, k),
-        raft::make_device_vector_view<AccT, IdxT>(x_norm, m),
-        (AccT)0,
-        false,
-        raft::identity_op(),
-        raft::add_op());
-      raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(y, n, k),
-        raft::make_device_vector_view<AccT, IdxT>(y_norm, n),
-        (AccT)0,
-        false,
-        raft::identity_op(),
-        raft::add_op());
+      run_row_sum_rm(x, x_norm, m);
+      run_row_sum_rm(y, y_norm, n);
     } else {
       raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
         handle,
@@ -197,14 +200,8 @@ void distance_impl(raft::resources const& handle,
     sq_x_norm += (m + n);
     sq_y_norm = sq_x_norm + m;
     if (is_row_major) {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, m, k),
-        raft::make_device_vector_view(sq_x_norm, m));
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(y, n, k),
-        raft::make_device_vector_view(sq_y_norm, n));
+      run_row_l2_rm(x, sq_x_norm, m);
+      run_row_l2_rm(y, sq_y_norm, n);
     } else {
       raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
         handle,
@@ -253,25 +250,25 @@ void distance_impl(raft::resources const& handle,
   // TODO: Column major case looks to have lower accuracy for X == Y,
   // perhaps the use of stridedSummationKernel could be causing this,
   // need to investigate and fix.
+  auto run_cosine_norm_rm = [&](const DataT* ptr, OutT* out_ptr, IdxT rows) {
+    if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, OutT>) {
+      cuvs::core::detail::row_l2_norm(
+        handle, ptr, out_ptr, static_cast<int64_t>(rows), static_cast<int64_t>(k), true);
+    } else {
+      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        handle,
+        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(ptr, rows, k),
+        raft::make_device_vector_view(out_ptr, rows),
+        raft::sqrt_op{});
+    }
+  };
   if (x == y && is_row_major) {
-    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, std::max(m, n), k),
-      raft::make_device_vector_view(x_norm, std::max(m, n)),
-      raft::sqrt_op{});
+    run_cosine_norm_rm(x, x_norm, std::max(m, n));
   } else {
     y_norm += m;
     if (is_row_major) {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(x, m, k),
-        raft::make_device_vector_view(x_norm, m),
-        raft::sqrt_op{});
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const DataT, IdxT, raft::row_major>(y, n, k),
-        raft::make_device_vector_view(y_norm, n),
-        raft::sqrt_op{});
+      run_cosine_norm_rm(x, x_norm, m);
+      run_cosine_norm_rm(y, y_norm, n);
     } else {
       raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
         handle,
@@ -584,16 +581,22 @@ void distance_impl_l2_expanded(  // NOTE: different name
   // TODO: Column major case looks to have lower accuracy for X == Y,
   // perhaps the use of stridedSummationKernel could be causing this,
   // need to investigate and fix.
+  auto run_l2_norm_rm = [&](const DataT* ptr, OutT* out_ptr, IdxT rows) {
+    if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<DataT, OutT>) {
+      cuvs::core::detail::row_l2_norm(
+        stream, ptr, out_ptr, static_cast<int64_t>(rows), static_cast<int64_t>(k), false);
+    } else {
+      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
+        out_ptr, ptr, k, rows, stream, raft::identity_op{});
+    }
+  };
   if ((x == y) && is_row_major) {
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-      x_norm, x, k, std::max(m, n), stream, raft::identity_op{});
+    run_l2_norm_rm(x, x_norm, std::max(m, n));
   } else {
     y_norm += m;
     if (is_row_major) {
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-        x_norm, x, k, m, stream, raft::identity_op{});
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-        y_norm, y, k, n, stream, raft::identity_op{});
+      run_l2_norm_rm(x, x_norm, m);
+      run_l2_norm_rm(y, y_norm, n);
     } else {
       raft::linalg::rowNorm<raft::linalg::L2Norm, false>(
         x_norm, x, k, m, stream, raft::identity_op{});

@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -124,8 +124,7 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v)
     }
   }
 
-#pragma unroll
-  for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+  auto merge_step = [&](int stride) {
     K otherK = shfl_xor(k, stride);
     V otherV = shfl_xor(v, stride);
 
@@ -141,6 +140,18 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v)
       bool s = small ? Comp::lt(k, otherK) : Comp::gt(k, otherK);
       assign(s, k, otherK);
       assign(s, v, otherV);
+    }
+  };
+
+  if constexpr (L >= 4) {
+#pragma unroll 1
+    for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+      merge_step(stride);
+    }
+  } else {
+#pragma unroll
+    for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+      merge_step(stride);
     }
   }
 }

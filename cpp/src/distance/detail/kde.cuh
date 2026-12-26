@@ -88,12 +88,21 @@ struct DistOp<T, cuvs::distance::DistanceType::Linf> {
   inline __device__ static T finalize(T* acc, int, T) { return acc[0]; }
 };
 
+template <typename T>
+__device__ __noinline__ T kde_lp_term(T a, T b, T p)
+{
+  return pow(abs(a - b), p);
+}
+
 // minkowski: (sum(|a-b|^p))^(1/p)
 template <typename T>
 struct DistOp<T, cuvs::distance::DistanceType::LpUnexpanded> {
   static constexpr int N_ACC = 1;
   inline __device__ static void init(T* acc) { acc[0] = T(0); }
-  inline __device__ static void accumulate(T* acc, T a, T b, T p) { acc[0] += pow(abs(a - b), p); }
+  inline __device__ static void accumulate(T* acc, T a, T b, T p)
+  {
+    acc[0] += kde_lp_term(a, b, p);
+  }
   inline __device__ static T finalize(T* acc, int, T p) { return pow(acc[0], T(1) / p); }
 };
 
@@ -169,20 +178,23 @@ struct DistOp<T, cuvs::distance::DistanceType::HellingerExpanded> {
   }
 };
 
+template <typename T>
+__device__ __noinline__ T kde_js_term(T a, T b)
+{
+  const T m     = T(0.5) * (a + b);
+  const bool mz = (m == T(0));
+  const T logM  = (!mz) * log(m + mz);
+  const bool xz = (a == T(0));
+  const bool yz = (b == T(0));
+  return (-a * (logM - log(a + xz))) + (-b * (logM - log(b + yz)));
+}
+
 // jensen-shannon
 template <typename T>
 struct DistOp<T, cuvs::distance::DistanceType::JensenShannon> {
   static constexpr int N_ACC = 1;
   inline __device__ static void init(T* acc) { acc[0] = T(0); }
-  inline __device__ static void accumulate(T* acc, T a, T b, T)
-  {
-    const T m     = T(0.5) * (a + b);
-    const bool mz = (m == T(0));
-    const T logM  = (!mz) * log(m + mz);
-    const bool xz = (a == T(0));
-    const bool yz = (b == T(0));
-    acc[0] += (-a * (logM - log(a + xz))) + (-b * (logM - log(b + yz)));
-  }
+  inline __device__ static void accumulate(T* acc, T a, T b, T) { acc[0] += kde_js_term(a, b); }
   inline __device__ static T finalize(T* acc, int, T) { return sqrt(T(0.5) * acc[0]); }
 };
 
@@ -217,56 +229,68 @@ struct DistOp<T, cuvs::distance::DistanceType::RusselRaoExpanded> {
 };
 
 // ============================================================================
-// Log-kernel traits — one specialisation per DensityKernelType
+// Runtime log-kernel evaluation and outlined streaming logsumexp epilogue
 // ============================================================================
 
-template <typename T, DensityKernelType K>
-struct LogKernel;
-
 template <typename T>
-struct LogKernel<T, DensityKernelType::Gaussian> {
-  inline __device__ static T eval(T x, T h) { return -(x * x) / (T(2) * h * h); }
-};
-
-template <typename T>
-struct LogKernel<T, DensityKernelType::Tophat> {
-  inline __device__ static T eval(T x, T h)
-  {
-    return (x < h) ? T(0) : cuda::std::numeric_limits<T>::lowest();
+inline __device__ T eval_log_kernel(DensityKernelType kernel, T x, T h)
+{
+  switch (kernel) {
+    case DensityKernelType::Gaussian: return -(x * x) / (T(2) * h * h);
+    case DensityKernelType::Tophat: return (x < h) ? T(0) : cuda::std::numeric_limits<T>::lowest();
+    case DensityKernelType::Epanechnikov: {
+      T z = max(T(1) - (x * x) / (h * h), T(1e-30));
+      return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
+    }
+    case DensityKernelType::Exponential: return -x / h;
+    case DensityKernelType::Linear: {
+      T z = max(T(1) - x / h, T(1e-30));
+      return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
+    }
+    case DensityKernelType::Cosine: {
+      T z = max(cos(T(0.5) * T(M_PI) * x / h), T(1e-30));
+      return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
+    }
+    default: return cuda::std::numeric_limits<T>::lowest();
   }
+}
+
+template <typename T, int N>
+struct acc_pack {
+  T vals[N];
 };
 
 template <typename T>
-struct LogKernel<T, DensityKernelType::Epanechnikov> {
-  inline __device__ static T eval(T x, T h)
-  {
-    T z = max(T(1) - (x * x) / (h * h), T(1e-30));
-    return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
+struct logsumexp_state {
+  T running_max;
+  T running_sum;
+};
+
+// Outlined so the unrolled per-cell epilogue keeps acc[] in registers without duplicating
+// distance finalize, kernel evaluation, and logsumexp math CELL_TILE times per metric kernel.
+template <typename T, typename DOp>
+__device__ __noinline__ logsumexp_state<T> finalize_and_fold_kde_cell(acc_pack<T, DOp::N_ACC> cell,
+                                                                      int d,
+                                                                      T metric_arg,
+                                                                      T bandwidth,
+                                                                      DensityKernelType kernel,
+                                                                      const T* __restrict__ weights,
+                                                                      int train_idx,
+                                                                      T running_max,
+                                                                      T running_sum)
+{
+  T dist  = DOp::finalize(cell.vals, d, metric_arg);
+  T log_k = eval_log_kernel(kernel, dist, bandwidth);
+  if (weights) log_k += log(weights[train_idx]);
+
+  if (log_k > running_max) {
+    running_sum = running_sum * exp(running_max - log_k) + T(1);
+    running_max = log_k;
+  } else {
+    running_sum += exp(log_k - running_max);
   }
-};
-
-template <typename T>
-struct LogKernel<T, DensityKernelType::Exponential> {
-  inline __device__ static T eval(T x, T h) { return -x / h; }
-};
-
-template <typename T>
-struct LogKernel<T, DensityKernelType::Linear> {
-  inline __device__ static T eval(T x, T h)
-  {
-    T z = max(T(1) - x / h, T(1e-30));
-    return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
-  }
-};
-
-template <typename T>
-struct LogKernel<T, DensityKernelType::Cosine> {
-  inline __device__ static T eval(T x, T h)
-  {
-    T z = max(cos(T(0.5) * T(M_PI) * x / h), T(1e-30));
-    return (x < h) ? log(z) : cuda::std::numeric_limits<T>::lowest();
-  }
-};
+  return {running_max, running_sum};
+}
 
 // ============================================================================
 // Host-side normalization functions (mirror the Python implementations)
@@ -336,7 +360,7 @@ T norm_factor(DensityKernelType kernel, T h, int d)
 // train dimension via a 2D grid.
 // ============================================================================
 
-template <typename T, cuvs::distance::DistanceType Metric, DensityKernelType Kernel, int CELL_TILE>
+template <typename T, cuvs::distance::DistanceType Metric, int CELL_TILE>
 __global__ void kde_tiled_kernel(const T* __restrict__ query,
                                  const T* __restrict__ train,
                                  const T* __restrict__ weights,
@@ -346,6 +370,7 @@ __global__ void kde_tiled_kernel(const T* __restrict__ query,
                                  int n_train,
                                  int d,
                                  T bandwidth,
+                                 DensityKernelType kernel,
                                  T metric_arg,
                                  T log_norm,
                                  int train_chunk,
@@ -417,16 +442,15 @@ __global__ void kde_tiled_kernel(const T* __restrict__ query,
 #pragma unroll
       for (int c = 0; c < CELL_TILE; ++c) {
         if (c >= cells_in_tile) break;
-        T dist  = DOp::finalize(&acc[c * N_ACC], d, metric_arg);
-        T log_k = LogKernel<T, Kernel>::eval(dist, bandwidth);
-        if (weights) log_k += log(weights[j_base + c]);
-
-        if (log_k > running_max) {
-          running_sum = running_sum * exp(running_max - log_k) + T(1);
-          running_max = log_k;
-        } else {
-          running_sum += exp(log_k - running_max);
+        acc_pack<T, N_ACC> cell;
+#pragma unroll
+        for (int a = 0; a < N_ACC; ++a) {
+          cell.vals[a] = acc[c * N_ACC + a];
         }
+        auto state = finalize_and_fold_kde_cell<T, DOp>(
+          cell, d, metric_arg, bandwidth, kernel, weights, j_base + c, running_max, running_sum);
+        running_max = state.running_max;
+        running_sum = state.running_sum;
       }
     }
   }
@@ -477,7 +501,7 @@ __global__ void kde_reduce_kernel(const T* __restrict__ partial_max,
 }
 
 // ============================================================================
-// Double dispatch: runtime enum → compile-time template
+// Metric dispatch: runtime enum → compile-time template
 // ============================================================================
 
 template <typename T, typename Fn>
@@ -499,32 +523,6 @@ void dispatch_metric(cuvs::distance::DistanceType metric, Fn&& fn)
     case DT::KLDivergence: fn(std::integral_constant<DT, DT::KLDivergence>{}); break;
     case DT::RusselRaoExpanded: fn(std::integral_constant<DT, DT::RusselRaoExpanded>{}); break;
     default: throw std::invalid_argument("Unsupported distance metric for KDE");
-  }
-}
-
-template <typename T, typename Fn>
-void dispatch_kernel(DensityKernelType kernel, Fn&& fn)
-{
-  switch (kernel) {
-    case DensityKernelType::Gaussian:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Gaussian>{});
-      break;
-    case DensityKernelType::Tophat:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Tophat>{});
-      break;
-    case DensityKernelType::Epanechnikov:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Epanechnikov>{});
-      break;
-    case DensityKernelType::Exponential:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Exponential>{});
-      break;
-    case DensityKernelType::Linear:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Linear>{});
-      break;
-    case DensityKernelType::Cosine:
-      fn(std::integral_constant<DensityKernelType, DensityKernelType::Cosine>{});
-      break;
-    default: throw std::invalid_argument("Unsupported kernel type for KDE");
   }
 }
 
@@ -575,89 +573,87 @@ void kde(raft::resources const& handle,
   int n_query_blocks = (n_query + threads - 1) / threads;
 
   dispatch_metric<T>(metric, [&](auto metric_tag) {
-    dispatch_kernel<T>(kernel, [&](auto kernel_tag) {
-      constexpr auto M = decltype(metric_tag)::value;
-      constexpr auto K = decltype(kernel_tag)::value;
+    constexpr auto M = decltype(metric_tag)::value;
 
-      // Adapt CELL_TILE to keep accumulator register pressure under ~128 regs.
-      // LpUnexpanded uses pow() which decomposes to exp2+log2 with no HW
-      // intrinsic — cap its tile at 32 to avoid cudaErrorLaunchOutOfResources
-      // across all architectures (V100–Blackwell).
-      constexpr int N_ACC     = DistOp<T, M>::N_ACC;
-      constexpr int ACC_REGS  = sizeof(T) / 4;
-      constexpr int RAW_TILE  = 128 / (N_ACC * ACC_REGS);
-      constexpr int MAX_TILE  = (M == cuvs::distance::DistanceType::LpUnexpanded) ? 32 : 64;
-      constexpr int CELL_TILE = RAW_TILE >= MAX_TILE ? MAX_TILE
-                                : RAW_TILE >= 32     ? 32
-                                : RAW_TILE >= 16     ? 16
-                                : RAW_TILE >= 8      ? 8
-                                                     : 4;
+    // Adapt CELL_TILE to keep accumulator register pressure under ~128 regs.
+    // LpUnexpanded uses pow() which decomposes to exp2+log2 with no HW
+    // intrinsic — cap its tile at 32 to avoid cudaErrorLaunchOutOfResources
+    // across all architectures (V100–Blackwell).
+    constexpr int N_ACC     = DistOp<T, M>::N_ACC;
+    constexpr int ACC_REGS  = sizeof(T) / 4;
+    constexpr int RAW_TILE  = 128 / (N_ACC * ACC_REGS);
+    constexpr int MAX_TILE  = (M == cuvs::distance::DistanceType::LpUnexpanded) ? 32 : 64;
+    constexpr int CELL_TILE = RAW_TILE >= MAX_TILE ? MAX_TILE
+                              : RAW_TILE >= 32     ? 32
+                              : RAW_TILE >= 16     ? 16
+                              : RAW_TILE >= 8      ? 8
+                                                   : 4;
 
-      size_t smem_bytes = feat_tile * CELL_TILE * sizeof(T);
+    size_t smem_bytes = feat_tile * CELL_TILE * sizeof(T);
 
-      // Determine whether to split the train dimension across blocks.
-      // When n_query is small the GPU is underutilised; splitting the train
-      // set across a 2D grid exposes more parallelism.
-      int dev, sm_count;
-      RAFT_CUDA_TRY(cudaGetDevice(&dev));
-      RAFT_CUDA_TRY(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
-      int target_blocks   = sm_count * 4;
-      int n_train_blocks  = max(1, target_blocks / n_query_blocks);
-      int min_train_chunk = CELL_TILE * 4;
-      n_train_blocks      = min(n_train_blocks, max(1, n_train / min_train_chunk));
+    // Determine whether to split the train dimension across blocks.
+    // When n_query is small the GPU is underutilised; splitting the train
+    // set across a 2D grid exposes more parallelism.
+    int dev, sm_count;
+    RAFT_CUDA_TRY(cudaGetDevice(&dev));
+    RAFT_CUDA_TRY(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
+    int target_blocks   = sm_count * 4;
+    int n_train_blocks  = max(1, target_blocks / n_query_blocks);
+    int min_train_chunk = CELL_TILE * 4;
+    n_train_blocks      = min(n_train_blocks, max(1, n_train / min_train_chunk));
 
-      if (n_train_blocks <= 1) {
-        // Single-pass: process all train points, write directly to output
-        dim3 grid(n_query_blocks);
-        kde_tiled_kernel<T, M, K, CELL_TILE>
-          <<<grid, threads, smem_bytes, stream>>>(query_ptr,
-                                                  train_ptr,
-                                                  weights_ptr,
-                                                  output_ptr,
-                                                  static_cast<T*>(nullptr),
-                                                  n_query,
-                                                  n_train,
-                                                  d,
-                                                  bandwidth,
-                                                  metric_arg,
-                                                  log_norm,
-                                                  n_train,
-                                                  feat_tile);
-        RAFT_CUDA_TRY(cudaPeekAtLastError());
-      } else {
-        // Multi-pass: split train dimension, write partial (max, sum), then reduce
-        int train_chunk = (n_train + n_train_blocks - 1) / n_train_blocks;
-        // Round up to CELL_TILE for clean tiling
-        train_chunk = ((train_chunk + CELL_TILE - 1) / CELL_TILE) * CELL_TILE;
-        // Recompute actual number of blocks after rounding
-        n_train_blocks = (n_train + train_chunk - 1) / train_chunk;
+    if (n_train_blocks <= 1) {
+      // Single-pass: process all train points, write directly to output
+      dim3 grid(n_query_blocks);
+      kde_tiled_kernel<T, M, CELL_TILE>
+        <<<grid, threads, smem_bytes, stream>>>(query_ptr,
+                                                train_ptr,
+                                                weights_ptr,
+                                                output_ptr,
+                                                static_cast<T*>(nullptr),
+                                                n_query,
+                                                n_train,
+                                                d,
+                                                bandwidth,
+                                                kernel,
+                                                metric_arg,
+                                                log_norm,
+                                                n_train,
+                                                feat_tile);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    } else {
+      // Multi-pass: split train dimension, write partial (max, sum), then reduce
+      int train_chunk = (n_train + n_train_blocks - 1) / n_train_blocks;
+      // Round up to CELL_TILE for clean tiling
+      train_chunk = ((train_chunk + CELL_TILE - 1) / CELL_TILE) * CELL_TILE;
+      // Recompute actual number of blocks after rounding
+      n_train_blocks = (n_train + train_chunk - 1) / train_chunk;
 
-        size_t buf_elems = static_cast<size_t>(n_query) * n_train_blocks;
-        rmm::device_uvector<T> partial_max(buf_elems, stream);
-        rmm::device_uvector<T> partial_sum(buf_elems, stream);
+      size_t buf_elems = static_cast<size_t>(n_query) * n_train_blocks;
+      rmm::device_uvector<T> partial_max(buf_elems, stream);
+      rmm::device_uvector<T> partial_sum(buf_elems, stream);
 
-        dim3 grid(n_query_blocks, n_train_blocks);
-        kde_tiled_kernel<T, M, K, CELL_TILE>
-          <<<grid, threads, smem_bytes, stream>>>(query_ptr,
-                                                  train_ptr,
-                                                  weights_ptr,
-                                                  partial_max.data(),
-                                                  partial_sum.data(),
-                                                  n_query,
-                                                  n_train,
-                                                  d,
-                                                  bandwidth,
-                                                  metric_arg,
-                                                  log_norm,
-                                                  train_chunk,
-                                                  feat_tile);
-        RAFT_CUDA_TRY(cudaPeekAtLastError());
+      dim3 grid(n_query_blocks, n_train_blocks);
+      kde_tiled_kernel<T, M, CELL_TILE><<<grid, threads, smem_bytes, stream>>>(query_ptr,
+                                                                               train_ptr,
+                                                                               weights_ptr,
+                                                                               partial_max.data(),
+                                                                               partial_sum.data(),
+                                                                               n_query,
+                                                                               n_train,
+                                                                               d,
+                                                                               bandwidth,
+                                                                               kernel,
+                                                                               metric_arg,
+                                                                               log_norm,
+                                                                               train_chunk,
+                                                                               feat_tile);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-        kde_reduce_kernel<T><<<n_query_blocks, threads, 0, stream>>>(
-          partial_max.data(), partial_sum.data(), output_ptr, n_query, n_train_blocks, log_norm);
-        RAFT_CUDA_TRY(cudaPeekAtLastError());
-      }
-    });
+      kde_reduce_kernel<T><<<n_query_blocks, threads, 0, stream>>>(
+        partial_max.data(), partial_sum.data(), output_ptr, n_query, n_train_blocks, log_norm);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
   });
 }
 

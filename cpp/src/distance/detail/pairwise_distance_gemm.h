@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -24,6 +24,31 @@ namespace gemm {
 namespace kernel {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
+
+// PairwiseDistanceGemm targets SM80+ TensorOp instructions and is only dispatched on SM80+
+// (dispatch-inl.cuh falls back to JIT-LTO on pre-Ampere GPUs); skip device codegen below SM80.
+template <typename BaseGemmKernel>
+struct Sm80OnlyGemmKernel : BaseGemmKernel {
+  using BaseGemmKernel::BaseGemmKernel;
+
+  CUTLASS_DEVICE
+  static void invoke(typename BaseGemmKernel::Params const& params,
+                     typename BaseGemmKernel::SharedStorage& shared_storage)
+  {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    BaseGemmKernel::invoke(params, shared_storage);
+#endif
+  }
+
+  CUTLASS_DEVICE
+  void operator()(typename BaseGemmKernel::Params const& params,
+                  typename BaseGemmKernel::SharedStorage& shared_storage)
+  {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    BaseGemmKernel::operator()(params, shared_storage);
+#endif
+  }
+};
 
 template <
   /// Element type for A matrix operand
@@ -123,8 +148,10 @@ struct PairwiseDistanceGemm {
     GemmBase::Epilogue::kElementsPerAccess>::Epilogue;
 
   // Compose the GEMM kernel
-  using GemmKernel = cutlass::gemm::kernel::
-    GemmWithFusedEpilogue<typename GemmBase::Mma, Epilogue, ThreadblockSwizzle>;
+  using GemmKernel =
+    Sm80OnlyGemmKernel<cutlass::gemm::kernel::GemmWithFusedEpilogue<typename GemmBase::Mma,
+                                                                    Epilogue,
+                                                                    ThreadblockSwizzle>>;
 };
 
 template <
@@ -224,8 +251,10 @@ struct PairwiseDistanceGemm<double,
     GemmBase::Epilogue::kElementsPerAccess>::Epilogue;
 
   // Compose the GEMM kernel
-  using GemmKernel = cutlass::gemm::kernel::
-    GemmWithFusedEpilogue<typename GemmBase::Mma, Epilogue, ThreadblockSwizzle>;
+  using GemmKernel =
+    Sm80OnlyGemmKernel<cutlass::gemm::kernel::GemmWithFusedEpilogue<typename GemmBase::Mma,
+                                                                    Epilogue,
+                                                                    ThreadblockSwizzle>>;
 };
 
 template <
@@ -321,8 +350,10 @@ struct PairwiseDistanceGemm<half,
     GemmBase::Epilogue::kElementsPerAccess>::Epilogue;
 
   // Compose the GEMM kernel
-  using GemmKernel = cutlass::gemm::kernel::
-    GemmWithFusedEpilogue<typename GemmBase::Mma, Epilogue, ThreadblockSwizzle>;
+  using GemmKernel =
+    Sm80OnlyGemmKernel<cutlass::gemm::kernel::GemmWithFusedEpilogue<typename GemmBase::Mma,
+                                                                    Epilogue,
+                                                                    ThreadblockSwizzle>>;
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cub/device/device_histogram.cuh>
+#include "../../../core/detail/histogram_helpers.hpp"
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cuda/memory_resource>
@@ -15,6 +16,7 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/cusolver_dn_handle.hpp>
 #include <raft/linalg/detail/cublas_wrappers.hpp>
 #include <raft/linalg/detail/cusolver_wrappers.hpp>
 #include <raft/linalg/dot.cuh>
@@ -23,7 +25,6 @@
 #include <raft/linalg/matrix_vector.cuh>
 #include <raft/linalg/matrix_vector_op.cuh>
 #include <raft/linalg/multiply.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/linalg/power.cuh>
 #include <raft/linalg/reduce.cuh>
 #include <raft/linalg/transpose.cuh>
@@ -62,55 +63,39 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
   cuda::mr::device_resource_ref device_memory =
     raft::resource::get_workspace_resource_ref(dev_resources);
 
-  // Histrogram to compute cluster sizes
-  int num_levels  = cluster_sizes.extent(0) + 1;
-  int lower_level = 0;
-  int upper_level = cluster_sizes.extent(0);
+  cuvs::core::detail::histogram_even(stream,
+                                     device_memory,
+                                     clusters.data_handle(),
+                                     cluster_sizes.data_handle(),
+                                     static_cast<int>(cluster_sizes.extent(0)),
+                                     static_cast<int64_t>(clusters.extent(0)));
 
   size_t temp_storage_bytes = 0;
-
-  cub::DeviceHistogram::HistogramEven(nullptr,
-                                      temp_storage_bytes,
-                                      clusters.data_handle(),
-                                      cluster_sizes.data_handle(),
-                                      num_levels,
-                                      lower_level,
-                                      upper_level,
-                                      clusters.extent(0),
-                                      stream);
-
-  rmm::device_uvector<char> temp_storage_hist(temp_storage_bytes, stream, device_memory);
-
-  cub::DeviceHistogram::HistogramEven(temp_storage_hist.data(),
-                                      temp_storage_bytes,
-                                      clusters.data_handle(),
-                                      cluster_sizes.data_handle(),
-                                      num_levels,
-                                      lower_level,
-                                      upper_level,
-                                      clusters.extent(0),
-                                      stream);
 
   int num_items = cluster_sizes.extent(0);
 
   // Compute max cluster size
-  // auto d_max_cluster_size = rmmo::make_device_scalar<int64_t>(dev_resources, 0);
-  rmm::device_scalar<int64_t> d_max_cluster_size(stream);
+  rmm::device_scalar<uint32_t> d_max_cluster_size(stream);
 
   temp_storage_bytes = 0;
 
-  cub::DeviceReduce::Max(
-    nullptr, temp_storage_bytes, cluster_sizes.data_handle(), d_max_cluster_size.data(), num_items);
+  cub::DeviceReduce::Max(nullptr,
+                         temp_storage_bytes,
+                         cluster_sizes.data_handle(),
+                         d_max_cluster_size.data(),
+                         num_items,
+                         stream);
 
-  rmm::device_uvector<int64_t> temp_storage_max(temp_storage_bytes, stream, device_memory);
+  rmm::device_uvector<char> temp_storage_max(temp_storage_bytes, stream, device_memory);
 
   cub::DeviceReduce::Max(temp_storage_max.data(),
                          temp_storage_bytes,
                          cluster_sizes.data_handle(),
                          d_max_cluster_size.data(),
-                         num_items);
+                         num_items,
+                         stream);
 
-  max_cluster_size = d_max_cluster_size.value(stream);
+  max_cluster_size = static_cast<int64_t>(d_max_cluster_size.value(stream));
 
   // Scan to sum cluster sizes and get cluster start ptrs in flat array
   // Done in place
@@ -120,7 +105,8 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
                                 temp_storage_bytes,
                                 cluster_sizes.data_handle(),
                                 cluster_sizes.data_handle(),
-                                num_items);
+                                num_items,
+                                stream);
 
   rmm::device_uvector<char> temp_storage_sum(temp_storage_bytes, stream, device_memory);
 
@@ -128,7 +114,8 @@ void compute_cluster_offsets(raft::resources const& dev_resources,
                                 temp_storage_bytes,
                                 cluster_sizes.data_handle(),
                                 cluster_sizes.data_handle(),
-                                num_items);
+                                num_items,
+                                stream);
 }
 
 // Sum elements of device vector into device scalar
@@ -141,16 +128,19 @@ void sum_reduce_vector(raft::resources const& dev_resources,
   cuda::mr::device_resource_ref device_memory =
     raft::resource::get_workspace_resource_ref(dev_resources);
 
+  RAFT_EXPECTS(v.extent(0) <= std::numeric_limits<int>::max(),
+               "sum_reduce_vector length (%ld) exceeds INT_MAX",
+               static_cast<long>(v.extent(0)));
+  const int num_items       = static_cast<int>(v.extent(0));
   size_t temp_storage_bytes = 0;
 
   cub::DeviceReduce::Sum(
-    nullptr, temp_storage_bytes, v.data_handle(), s.data_handle(), v.extent(0), stream);
+    nullptr, temp_storage_bytes, v.data_handle(), s.data_handle(), num_items, stream);
 
   rmm::device_uvector<char> temp_storage(temp_storage_bytes, stream, device_memory);
-  // cudaMalloc(&d_temp_storage, temp_storage_bytes);
 
   cub::DeviceReduce::Sum(
-    temp_storage.data(), temp_storage_bytes, v.data_handle(), s.data_handle(), v.extent(0), stream);
+    temp_storage.data(), temp_storage_bytes, v.data_handle(), s.data_handle(), num_items, stream);
 
   // raft::resource::sync_stream(dev_resources, stream);
 
@@ -218,8 +208,8 @@ void compute_avq_centroid(raft::resources const& dev_resources,
   // Compute and scale norms
   auto norms = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
 
-  raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
-    dev_resources, raft::make_const_mdspan(x), norms.view());
+  cuvs::core::detail::row_l2_norm(
+    dev_resources, x.data_handle(), norms.data_handle(), x.extent(0), x.extent(1), false);
 
   // Compute || x_i || ^ 0.5 * (eta -3)
   auto norms_eta_3 = raft::make_device_vector<float, int64_t>(dev_resources, x.extent(0));
@@ -595,11 +585,13 @@ void apply_avq(raft::resources const& res,
   dim3 block(32, 1, 1);
   dim3 grid((dataset.extent(0) + block.x - 1) / block.x, 1, 1);
 
-  build_clusters<uint32_t, uint32_t><<<grid, block>>>(labels_view.data_handle(),
-                                                      clusters.view().data_handle(),
-                                                      cluster_offsets.view().data_handle(),
-                                                      dataset.extent(0),
-                                                      labels_view.extent(0));
+  build_clusters<uint32_t, uint32_t>
+    <<<grid, block, 0, raft::resource::get_cuda_stream(res).get()>>>(
+      labels_view.data_handle(),
+      clusters.view().data_handle(),
+      cluster_offsets.view().data_handle(),
+      dataset.extent(0),
+      labels_view.extent(0));
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   auto rescale_num   = raft::make_device_vector<float, int64_t>(res, centroids_view.extent(0));

@@ -4,10 +4,10 @@
  */
 
 #pragma once
-#include "../../distance/sparse_distance.cuh"
 #include <cuvs/distance/distance.hpp>
 
 #include <raft/core/copy.cuh>
+#include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -396,24 +396,32 @@ class sparse_knn_t {
     /**
      * Compute distances
      */
-    cuvs::distance::detail::sparse::distances_config_t<value_idx, value_t> dist_config(handle);
-    dist_config.b_nrows = idx_batcher.batch_rows();
-    dist_config.b_ncols = n_idx_cols;
-    dist_config.b_nnz   = idx_batch_nnz;
+    auto query_structure =
+      raft::make_device_compressed_structure_view<value_idx, value_idx, value_idx>(
+        query_batch_indptr,
+        query_batch_indices,
+        static_cast<value_idx>(query_batcher.batch_rows()),
+        static_cast<value_idx>(n_query_cols),
+        static_cast<value_idx>(query_batch_nnz));
+    auto query_csr = raft::make_device_csr_matrix_view<const value_t>(
+      const_cast<const value_t*>(query_batch_data), query_structure);
 
-    dist_config.b_indptr  = idx_batch_indptr;
-    dist_config.b_indices = idx_batch_indices;
-    dist_config.b_data    = idx_batch_data;
+    auto idx_structure =
+      raft::make_device_compressed_structure_view<value_idx, value_idx, value_idx>(
+        idx_batch_indptr,
+        idx_batch_indices,
+        static_cast<value_idx>(idx_batcher.batch_rows()),
+        static_cast<value_idx>(n_idx_cols),
+        static_cast<value_idx>(idx_batch_nnz));
+    auto idx_csr = raft::make_device_csr_matrix_view<const value_t>(
+      const_cast<const value_t*>(idx_batch_data), idx_structure);
 
-    dist_config.a_nrows = query_batcher.batch_rows();
-    dist_config.a_ncols = n_query_cols;
-    dist_config.a_nnz   = query_batch_nnz;
+    auto dist_view = raft::make_device_matrix_view<value_t, value_idx, raft::row_major>(
+      batch_dists,
+      static_cast<value_idx>(query_batcher.batch_rows()),
+      static_cast<value_idx>(idx_batcher.batch_rows()));
 
-    dist_config.a_indptr  = query_batch_indptr;
-    dist_config.a_indices = query_batch_indices;
-    dist_config.a_data    = query_batch_data;
-
-    cuvs::distance::pairwiseDistance(batch_dists, dist_config, metric, metricArg);
+    cuvs::distance::pairwise_distance(handle, query_csr, idx_csr, dist_view, metric, metricArg);
   }
 
   const value_idx *idxIndptr, *idxIndices, *queryIndptr, *queryIndices;

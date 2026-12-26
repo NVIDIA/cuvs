@@ -6,11 +6,11 @@
 #pragma once
 
 #include "../../neighbors_device_intrinsics.cuh"
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 #include "extern_device_functions.cuh"
 
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/util/integer_utils.hpp>
 #include <type_traits>

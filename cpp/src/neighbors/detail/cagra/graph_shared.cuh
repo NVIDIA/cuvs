@@ -54,11 +54,43 @@ CUVS_DECL_CAGRA_GRAPH_SORT_BBQ(uint8_t);
 #undef CUVS_DECL_CAGRA_GRAPH_SORT_BBQ
 
 /** Run the existing CAGRA optimizer through one compiled instantiation instead of rematerializing
- *  its reverse-graph, prune, merge, and MST kernels in every Fastener dtype TU. */
+ *  its reverse-graph, prune, merge, and MST kernels in every CAGRA build/merge/optimize TU. */
 CUVS_EXPORT void optimize_device_graph(
   raft::resources const& res,
   raft::device_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
   raft::device_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
   bool guarantee_connectivity);
+
+CUVS_EXPORT void optimize_graph(
+  raft::resources const& res,
+  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
+  bool guarantee_connectivity,
+  bool use_gpu_for_mst_optimization,
+  double variable_graph_degree_fraction);
+
+CUVS_EXPORT void optimize_graph(
+  raft::resources const& res,
+  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
+  bool guarantee_connectivity,
+  bool use_gpu_for_mst_optimization,
+  double variable_graph_degree_fraction);
+
+CUVS_EXPORT void optimize_graph(
+  raft::resources const& res,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
+  bool guarantee_connectivity,
+  bool use_gpu_for_mst_optimization,
+  double variable_graph_degree_fraction);
+
+CUVS_EXPORT void optimize_graph(
+  raft::resources const& res,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> knn_graph,
+  raft::device_matrix_view<uint32_t, int64_t, raft::row_major> output_graph,
+  bool guarantee_connectivity,
+  bool use_gpu_for_mst_optimization,
+  double variable_graph_degree_fraction);
 
 }  // namespace cuvs::neighbors::cagra::detail::graph

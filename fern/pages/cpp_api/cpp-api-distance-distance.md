@@ -8,69 +8,6 @@ _Source header: `cuvs/distance/distance.hpp`_
 
 ## Types
 
-<a id="distance-distancetype"></a>
-### distance::DistanceType
-
-enum to tell how to compute distance
-
-```cpp
-enum class DistanceType : int {
-  L2Expanded = 0,
-  L2SqrtExpanded = 1,
-  CosineExpanded = 2,
-  L1 = 3,
-  L2Unexpanded = 4,
-  L2SqrtUnexpanded = 5,
-  InnerProduct = 6,
-  Linf = 7,
-  Canberra = 8,
-  LpUnexpanded = 9,
-  CorrelationExpanded = 10,
-  JaccardExpanded = 11,
-  HellingerExpanded = 12,
-  Haversine = 13,
-  BrayCurtis = 14,
-  JensenShannon = 15,
-  HammingUnexpanded = 16,
-  KLDivergence = 17,
-  RusselRaoExpanded = 18,
-  DiceExpanded = 19,
-  BitwiseHamming = 20,
-  BitwiseJaccard = 21,
-  Precomputed = 100,
-  CustomUDF = 101
-};
-```
-
-**Values**
-
-| Name | Value |
-| --- | --- |
-| `L2Expanded` | `0` |
-| `L2SqrtExpanded` | `1` |
-| `CosineExpanded` | `2` |
-| `L1` | `3` |
-| `L2Unexpanded` | `4` |
-| `L2SqrtUnexpanded` | `5` |
-| `InnerProduct` | `6` |
-| `Linf` | `7` |
-| `Canberra` | `8` |
-| `LpUnexpanded` | `9` |
-| `CorrelationExpanded` | `10` |
-| `JaccardExpanded` | `11` |
-| `HellingerExpanded` | `12` |
-| `Haversine` | `13` |
-| `BrayCurtis` | `14` |
-| `JensenShannon` | `15` |
-| `HammingUnexpanded` | `16` |
-| `KLDivergence` | `17` |
-| `RusselRaoExpanded` | `18` |
-| `DiceExpanded` | `19` |
-| `BitwiseHamming` | `20` |
-| `BitwiseJaccard` | `21` |
-| `Precomputed` | `100` |
-| `CustomUDF` | `101` |
-
 <a id="distance-densitykerneltype"></a>
 ### distance::DensityKernelType
 
@@ -159,7 +96,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<float, std::int64_t, raft::layout_c_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -192,7 +129,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const double, std::int64_t, raft::layout_c_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const double, std::int64_t, raft::layout_c_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<double, std::int64_t, raft::layout_c_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `double` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -225,7 +162,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const half, std::int64_t, raft::layout_c_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const half, std::int64_t, raft::layout_c_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<float, std::int64_t, raft::layout_c_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -258,7 +195,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_f_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_f_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<float, std::int64_t, raft::layout_f_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -291,7 +228,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const double, std::int64_t, raft::layout_f_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const double, std::int64_t, raft::layout_f_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<double, std::int64_t, raft::layout_f_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `double` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -324,7 +261,7 @@ Usage example:
 | `x` | in | `raft::device_matrix_view<const half, std::int64_t, raft::layout_f_contiguous> const` | first set of points (size n*k) |
 | `y` | in | `raft::device_matrix_view<const half, std::int64_t, raft::layout_f_contiguous> const` | second set of points (size m*k) |
 | `dist` | out | `raft::device_matrix_view<float, std::int64_t, raft::layout_f_contiguous>` | output distance matrix (size n*m) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance to evaluate |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance to evaluate |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -352,7 +289,7 @@ float metric_arg = 2.0f);
 | `x` | in | `raft::device_csr_matrix_view<const float, int, int, int>` | raft::device_csr_matrix_view |
 | `y` | in | `raft::device_csr_matrix_view<const float, int, int, int>` | raft::device_csr_matrix_view |
 | `dist` | out | `raft::device_matrix_view<float, int, raft::row_major>` | raft::device_matrix_view dense matrix |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -380,7 +317,7 @@ float metric_arg = 2.0f);
 | `x` | in | `raft::device_csr_matrix_view<const double, int, int, int>` | raft::device_csr_matrix_view |
 | `y` | in | `raft::device_csr_matrix_view<const double, int, int, int>` | raft::device_csr_matrix_view |
 | `dist` | out | `raft::device_matrix_view<double, int, raft::row_major>` | raft::device_matrix_view dense matrix |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use |
 | `metric_arg` | in | `float` | metric argument (used for Minkowski distance)<br />Default: `2.0f`. |
 
 **Returns**
@@ -455,7 +392,7 @@ The score buffer must be disjoint from the inputs. Work is enqueued on the strea
 | `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Left-hand input matrix. |
 | `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Right-hand input matrix. |
 | `out` | out | `raft::device_vector_view<float, std::int64_t>` | One score per row after broadcasting. |
-| `metric` | in | [`DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric to evaluate. |
+| `metric` | in | `DistanceType` | Metric to evaluate. |
 
 **Returns**
 
@@ -491,7 +428,7 @@ The output mask starts at bit 0 and requires ceil(out.size() / 32) words. Unused
 | `x` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Left-hand input matrix. |
 | `y` | in | `raft::device_matrix_view<const float, std::int64_t, raft::layout_c_contiguous>` | Right-hand input matrix. |
 | `out` | out | `raft::device_vector_view<float, std::int64_t>` | One score per row after broadcasting. |
-| `metric` | in | [`DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric to evaluate. |
+| `metric` | in | `DistanceType` | Metric to evaluate. |
 | `x_validity` | in | [`InputValidity`](/api-reference/cpp-api-distance-distance#distance-inputvalidity) | Row and element masks for x. |
 | `y_validity` | in | [`InputValidity`](/api-reference/cpp-api-distance-distance#distance-inputvalidity) | Row and element masks for y. |
 | `out_validity` | out | `raft::device_vector_view<std::uint32_t, std::int64_t>` | Packed mask with one bit per score. |

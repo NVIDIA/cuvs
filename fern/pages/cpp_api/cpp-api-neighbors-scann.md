@@ -72,7 +72,7 @@ Distance metric used for clustering.
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-experimental-scann-index-size"></a>
 ### neighbors::experimental::scann::index::size

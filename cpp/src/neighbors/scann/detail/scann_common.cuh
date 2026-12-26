@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include "../../../core/omp_wrapper.hpp"
 
 #include <raft/core/copy.cuh>
@@ -23,8 +24,14 @@ struct gather_functor {
                   raft::device_matrix_view<T, int64_t> cluster_vecs,
                   cudaStream_t stream)
   {
-    raft::matrix::gather(
-      res, raft::make_const_mdspan(dataset), raft::make_const_mdspan(cluster_ids), cluster_vecs);
+    if constexpr (std::is_same_v<IdxT, int64_t> &&
+                  cuvs::core::detail::is_precompiled_row_copy_type_v<T>) {
+      cuvs::core::detail::gather_rows_device(
+        res, raft::make_const_mdspan(dataset), raft::make_const_mdspan(cluster_ids), cluster_vecs);
+    } else {
+      raft::matrix::gather(
+        res, raft::make_const_mdspan(dataset), raft::make_const_mdspan(cluster_ids), cluster_vecs);
+    }
   }
 
   auto operator()(raft::resources const& res,

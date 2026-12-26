@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -148,9 +148,9 @@ struct BlockSelect {
     }
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool force_merge = false)
   {
-    bool needSort = (numVals == NumThreadQ);
+    bool needSort = force_merge || (numVals == NumThreadQ);
 
 #if CUDA_VERSION >= 9000
     needSort = __any_sync(0xffffffff, needSort);
@@ -228,12 +228,8 @@ struct BlockSelect {
     checkThreadQ();
   }
 
-  __device__ inline void reduce()
+  __device__ inline void finalBlockMerge()
   {
-    // Have all warps dump and merge their queues; this will produce
-    // the final per-warp results
-    mergeWarpQ();
-
     // block-wide dep; thus far, all warps have been completely
     // independent
     __syncthreads();
@@ -244,6 +240,14 @@ struct BlockSelect {
     FinalBlockMerge<kNumWarps, ThreadsPerBlock, K, V, NumWarpQ, Dir, Comp>::merge(sharedK, sharedV);
 
     // The block-wide merge has a trailing syncthreads
+  }
+
+  __device__ inline void reduce()
+  {
+    // Have all warps dump and merge their queues; this will produce
+    // the final per-warp results
+    mergeWarpQ();
+    finalBlockMerge();
   }
 
   // Default element key
@@ -292,11 +296,13 @@ struct BlockSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
     threadV   = swap ? v : threadV;
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool = false)
   {
     // We don't need to do anything here, since the warp doesn't
     // cooperate until the end
   }
+
+  __device__ inline void finalBlockMerge() { reduce(); }
 
   __device__ inline void add(K k, V v) { addThreadQ(k, v); }
 
@@ -361,6 +367,24 @@ struct BlockSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
 //
 // per-warp WarpSelect
 //
+
+template <typename K, typename V, int N>
+struct KVRegArray {
+  K k[N];
+  V v[N];
+};
+
+// Outlined by-value helper keeps warp/thread queues in registers (zero local-memory spill) while
+// preventing 20+ unrolled add()/reduce() sites in fusedL2kNN from duplicating the merge network.
+template <typename K, typename V, bool Dir, typename Comp, int NumWarpQRegs, int NumThreadQ>
+__device__ __noinline__ KVRegArray<K, V, NumWarpQRegs> mergeWarpQRegisters(
+  KVRegArray<K, V, NumWarpQRegs> warp_q, KVRegArray<K, V, NumThreadQ> thread_q)
+{
+  warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(thread_q.k, thread_q.v);
+  warpMergeAnyRegisters<K, V, NumWarpQRegs, NumThreadQ, !Dir, Comp, false>(
+    warp_q.k, warp_q.v, thread_q.k, thread_q.v);
+  return warp_q;
+}
 
 // `Dir` true, produce largest values.
 // `Dir` false, produce smallest values.
@@ -447,14 +471,24 @@ struct WarpSelect {
   /// list across both
   __device__ inline void mergeWarpQ()
   {
-    // Sort all of the per-thread queues
-    warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(threadK, threadV);
-
-    // The warp queue is already sorted, and now that we've sorted the
-    // per-thread queue, merge both sorted lists together, producing
-    // one sorted list
-    warpMergeAnyRegisters<K, V, kNumWarpQRegisters, NumThreadQ, !Dir, Comp, false>(
-      warpK, warpV, threadK, threadV);
+    KVRegArray<K, V, kNumWarpQRegisters> warp_q;
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warp_q.k[i] = warpK[i];
+      warp_q.v[i] = warpV[i];
+    }
+    KVRegArray<K, V, NumThreadQ> thread_q;
+#pragma unroll
+    for (int i = 0; i < NumThreadQ; ++i) {
+      thread_q.k[i] = threadK[i];
+      thread_q.v[i] = threadV[i];
+    }
+    warp_q = mergeWarpQRegisters<K, V, Dir, Comp, kNumWarpQRegisters, NumThreadQ>(warp_q, thread_q);
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warpK[i] = warp_q.k[i];
+      warpV[i] = warp_q.v[i];
+    }
   }
 
   /// WARNING: all threads in a warp must participate in this.

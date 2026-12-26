@@ -5,7 +5,10 @@
 
 #pragma once
 
+#ifdef __CUDACC__
 #include <cuco/bloom_filter.cuh>
+#endif
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +30,7 @@ struct bitset_filter_data_t {
   SourceIndexT original_nbits{};
 };
 
+#ifdef __CUDACC__
 /// Global cuco bloom filter ref for linked @c sample_filter in CAGRA JIT LTO.
 template <typename Key = std::uint32_t>
 struct bloom_filter_data_t {
@@ -36,9 +40,15 @@ struct bloom_filter_data_t {
 
   ref_type filter;
 };
+#endif
 
 struct bloom_filter_factory {
+#ifdef __CUDACC__
   static bloom_filter_data_t<std::uint32_t> make(cuvs::core::bloom_filter const& filter);
+#endif
+  static void* get_cagra_device_payload(cuvs::core::bloom_filter const& filter,
+                                        cudaStream_t stream);
+  static std::uint64_t get_cagra_payload_hash(cuvs::core::bloom_filter const& filter);
 };
 
 }  // namespace cuvs::neighbors::detail

@@ -48,14 +48,13 @@ class coo_spmv_strategy {
                                                                               indptr_it,
                                                                               value_idx,
                                                                               value_t,
-                                                                              false,
                                                                               tpb,
                                                                               product_f,
                                                                               accum_f,
                                                                               write_f>,
                                          cudaFuncCachePreferShared));
 
-    balanced_coo_generalized_spmv_kernel<strategy_t, indptr_it, value_idx, value_t, false, tpb>
+    balanced_coo_generalized_spmv_kernel<strategy_t, indptr_it, value_idx, value_t, tpb>
       <<<n_blocks, tpb, smem, raft::resource::get_cuda_stream(config.handle).get()>>>(
         strategy,
         a_indptr,
@@ -73,6 +72,7 @@ class coo_spmv_strategy {
         n_blocks_per_row,
         chunk_size,
         config.b_ncols,
+        false,
         product_func,
         accum_func,
         write_func);
@@ -99,14 +99,13 @@ class coo_spmv_strategy {
                                                                               indptr_it,
                                                                               value_idx,
                                                                               value_t,
-                                                                              true,
                                                                               tpb,
                                                                               product_f,
                                                                               accum_f,
                                                                               write_f>,
                                          cudaFuncCachePreferShared));
 
-    balanced_coo_generalized_spmv_kernel<strategy_t, indptr_it, value_idx, value_t, true, tpb>
+    balanced_coo_generalized_spmv_kernel<strategy_t, indptr_it, value_idx, value_t, tpb>
       <<<n_blocks, tpb, smem, raft::resource::get_cuda_stream(config.handle).get()>>>(
         strategy,
         b_indptr,
@@ -124,6 +123,7 @@ class coo_spmv_strategy {
         n_blocks_per_row,
         chunk_size,
         config.a_ncols,
+        true,
         product_func,
         accum_func,
         write_func);

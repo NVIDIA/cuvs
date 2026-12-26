@@ -6,8 +6,8 @@
 #pragma once
 
 #include "../../neighbors_device_intrinsics.cuh"
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 #include "cagra_filter_payload.cuh"
 
 #include <cstdint>

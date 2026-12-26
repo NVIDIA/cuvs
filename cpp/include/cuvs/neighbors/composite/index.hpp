@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/device_mdspan.hpp>
 

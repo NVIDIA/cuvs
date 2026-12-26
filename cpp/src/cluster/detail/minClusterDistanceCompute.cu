@@ -5,6 +5,7 @@
 
 #include "../../distance/top_1_nn.cuh"
 #include "kmeans_common.cuh"
+#include <raft/linalg/coalesced_reduction.cuh>
 
 #include <raft/matrix/init.cuh>
 #include <raft/util/integer_utils.hpp>
@@ -45,18 +46,20 @@ void* reserve_aligned_workspace(rmm::device_uvector<char>& workspace,
  * `LanesPerRow` lanes reduce one row, so short rows do not leave most of a warp idle, and each
  * lane group handles kRows rows at a time to keep more loads in flight.
  */
-template <typename IndexT, int LanesPerRow, bool Fp32>
+template <bool Fp32>
 __global__ void fp32_tf32_norms_kernel(const float* input,
                                        float* fp32_norms,
                                        float* tf32_norms,
-                                       IndexT rows,
-                                       IndexT cols,
-                                       bool take_sqrt)
+                                       std::int64_t rows,
+                                       std::int64_t cols,
+                                       bool take_sqrt,
+                                       int lanes_per_row,
+                                       int log2_lanes)
 {
-  constexpr int kRows           = 2;
-  constexpr int groups_per_warp = raft::WarpSize / LanesPerRow;
-  const int lane                = threadIdx.x % raft::WarpSize;
-  const int sub                 = lane % LanesPerRow;
+  constexpr int kRows       = 2;
+  const int groups_per_warp = raft::WarpSize >> log2_lanes;
+  const int lane            = threadIdx.x & (raft::WarpSize - 1);
+  const int sub             = lane & (lanes_per_row - 1);
   // Rows are counted in 64 bits: with a 32-bit IndexT, base + stride can pass INT_MAX.
   const auto warp =
     (static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / raft::WarpSize;
@@ -66,7 +69,7 @@ __global__ void fp32_tf32_norms_kernel(const float* input,
   for (std::int64_t base = warp * groups_per_warp * kRows; base < rows; base += stride) {
     float fp32_sum[kRows]{};
     float tf32_sum[kRows]{};
-    const std::int64_t first_row = base + lane / LanesPerRow;
+    const std::int64_t first_row = base + (lane >> log2_lanes);
 #pragma unroll
     for (int r = 0; r < kRows; r++) {
       const std::int64_t row = first_row + r * groups_per_warp;
@@ -79,13 +82,13 @@ __global__ void fp32_tf32_norms_kernel(const float* input,
         tf32_sum[r] += value * value;
       };
       const float* row_ptr = input + row * static_cast<std::int64_t>(cols);
-      for (IndexT col = sub; col < cols; col += LanesPerRow) {
+      for (std::int64_t col = sub; col < cols; col += lanes_per_row) {
         add(row_ptr[col]);
       }
     }
 #pragma unroll
     for (int r = 0; r < kRows; r++) {
-      for (int offset = LanesPerRow / 2; offset > 0; offset /= 2) {
+      for (int offset = lanes_per_row >> 1; offset > 0; offset >>= 1) {
         if constexpr (Fp32) { fp32_sum[r] += __shfl_xor_sync(0xffffffff, fp32_sum[r], offset); }
         tf32_sum[r] += __shfl_xor_sync(0xffffffff, tf32_sum[r], offset);
       }
@@ -99,53 +102,45 @@ __global__ void fp32_tf32_norms_kernel(const float* input,
 }
 
 /** Launches fp32_tf32_norms_kernel; `fp32_norms` is written only when `Fp32`. */
-template <bool Fp32, typename IndexT>
+template <bool Fp32>
 void launch_row_norms(raft::resources const& handle,
                       const float* x,
                       float* fp32_norms,
                       float* tf32_norms,
-                      IndexT rows,
-                      IndexT cols,
+                      std::int64_t rows,
+                      std::int64_t cols,
                       bool take_sqrt)
 {
   // About 8 elements of a row per lane: the largest power-of-two lane group up to a warp.
-  int lanes = 1;
+  int lanes      = 1;
+  int log2_lanes = 0;
   while (lanes < raft::WarpSize && lanes * 2 * 8 <= cols) {
     lanes *= 2;
+    log2_lanes++;
   }
   constexpr int threads_per_block = 256;
-  auto launch                     = [&](auto lanes_per_row) {
-    constexpr int kLanes      = decltype(lanes_per_row)::value;
-    const auto rows_per_block = std::size_t{threads_per_block / kLanes * 2};
-    const auto blocks         = static_cast<unsigned int>(std::min<std::size_t>(
-      raft::ceildiv<std::size_t>(static_cast<std::size_t>(rows), rows_per_block), 65535));
-    raft::launch_kernel(handle,
-                        blocks,
-                        threads_per_block,
-                        fp32_tf32_norms_kernel<IndexT, kLanes, Fp32>,
-                        x,
-                        fp32_norms,
-                        tf32_norms,
-                        rows,
-                        cols,
-                        take_sqrt);
-  };
-  switch (lanes) {
-    case 1: launch(std::integral_constant<int, 1>{}); break;
-    case 2: launch(std::integral_constant<int, 2>{}); break;
-    case 4: launch(std::integral_constant<int, 4>{}); break;
-    case 8: launch(std::integral_constant<int, 8>{}); break;
-    case 16: launch(std::integral_constant<int, 16>{}); break;
-    default: launch(std::integral_constant<int, 32>{}); break;
-  }
+  const auto rows_per_block       = static_cast<std::size_t>(threads_per_block / lanes * 2);
+  const auto blocks               = static_cast<unsigned int>(std::min<std::size_t>(
+    raft::ceildiv<std::size_t>(static_cast<std::size_t>(rows), rows_per_block), 65535));
+  raft::launch_kernel(handle,
+                      blocks,
+                      threads_per_block,
+                      fp32_tf32_norms_kernel<Fp32>,
+                      x,
+                      fp32_norms,
+                      tf32_norms,
+                      rows,
+                      cols,
+                      take_sqrt,
+                      lanes,
+                      log2_lanes);
 }
 
-template <typename IndexT>
 void compute_tf32_norms(raft::resources const& handle,
                         const float* matrix,
                         float* norms,
-                        IndexT rows,
-                        IndexT cols,
+                        std::int64_t rows,
+                        std::int64_t cols,
                         bool take_sqrt)
 {
   launch_row_norms<false>(handle, matrix, nullptr, norms, rows, cols, take_sqrt);
@@ -297,16 +292,12 @@ MinClusterAndDistanceResult<DataT, IndexT> minClusterAndDistanceCompute(
         break;
       case Top1nnNormPolicy::Native: {
         auto native_norms = [&](raft::device_matrix_view<const DataT, IndexT> matrix, DataT* out) {
-          auto rows = raft::make_device_matrix_view<const DataT, int64_t>(
-            matrix.data_handle(), matrix.extent(0), matrix.extent(1));
-          auto out_view = raft::make_device_vector_view<DataT, int64_t>(out, rows.extent(0));
-          if (take_sqrt) {
-            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-              handle, rows, out_view, raft::sqrt_op{});
-          } else {
-            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-              handle, rows, out_view);
-          }
+          cuvs::core::detail::row_l2_norm(handle,
+                                          matrix.data_handle(),
+                                          out,
+                                          static_cast<int64_t>(matrix.extent(0)),
+                                          static_cast<int64_t>(matrix.extent(1)),
+                                          take_sqrt);
         };
         if (need_compute_x_norms) { native_norms(X, computed_x_norm); }
         native_norms(centroids, y_norm);
@@ -519,15 +510,12 @@ void minClusterDistanceCompute(
     }
     if (y_norm == nullptr) {
       L2NormBuf_OR_DistBuf.resize(n_clusters, stream);
-      auto centroids_norm =
-        raft::make_device_vector_view<DataT, IndexT>(L2NormBuf_OR_DistBuf.data(), n_clusters);
-      if (take_sqrt) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_const, centroids_norm, raft::sqrt_op{});
-      } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centroids_const, centroids_norm);
-      }
+      cuvs::core::detail::row_l2_norm(handle,
+                                      centroids_const.data_handle(),
+                                      L2NormBuf_OR_DistBuf.data(),
+                                      static_cast<int64_t>(centroids_const.extent(0)),
+                                      static_cast<int64_t>(centroids_const.extent(1)),
+                                      take_sqrt);
       y_norm = L2NormBuf_OR_DistBuf.data();
     }
 
@@ -589,8 +577,8 @@ void minClusterDistanceCompute(
         handle, datasetView, centroidsView, pairwiseDistanceView, metric);
       raft::linalg::coalescedReduction(minDistanceView.data_handle(),
                                        pairwiseDistanceView.data_handle(),
-                                       pairwiseDistanceView.extent(1),
-                                       pairwiseDistanceView.extent(0),
+                                       static_cast<int64_t>(pairwiseDistanceView.extent(1)),
+                                       static_cast<int64_t>(pairwiseDistanceView.extent(0)),
                                        std::numeric_limits<DataT>::max(),
                                        stream.get(),
                                        true,

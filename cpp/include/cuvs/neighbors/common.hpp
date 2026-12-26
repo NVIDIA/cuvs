@@ -6,9 +6,8 @@
 #pragma once
 
 #include <cstdint>
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 #include <raft/core/device_container_policy.hpp>
-#include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_container_policy.hpp>

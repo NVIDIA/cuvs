@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cuvs/preprocessing/quantize/binary.hpp>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdspan.hpp>
@@ -13,9 +14,7 @@
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/transpose.cuh>
 #include <raft/matrix/init.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng.cuh>
-#include <raft/random/sample_without_replacement.cuh>
 #include <raft/stats/mean.cuh>
 #include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -90,6 +89,13 @@ RAFT_KERNEL binary_quantization_kernel(const T* const in_ptr,
         static_cast<pack_t>(lane_ballot >> ((lane_id % packs_per_ballot) * bits_per_pack));
     }
   }
+}
+
+template <typename DstT, typename SrcT>
+RAFT_KERNEL cast_elements_kernel(DstT* const dst, const SrcT* const src, const size_t n)
+{
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) { dst[i] = static_cast<DstT>(src[i]); }
 }
 
 RAFT_KERNEL mean_f16_in_f32_kernel_sum(float* const result_ptr,
@@ -210,7 +216,7 @@ auto train(raft::resources const& res,
         raft::make_device_matrix_view<T, int64_t>(sampled_dataset_chunk.data_handle(),
                                                   static_cast<int64_t>(num_samples),
                                                   static_cast<int64_t>(dim_chunk));
-      raft::matrix::sample_rows(
+      cuvs::core::detail::sample_rows(
         res,
         rng,
         raft::make_device_strided_matrix_view<const T, int64_t>(
@@ -220,9 +226,28 @@ auto train(raft::resources const& res,
         transposed_sampled_dataset_chunk.data_handle(), dim_chunk, num_samples);
       raft::linalg::transpose(res, sampled_view, transposed_sampled_view);
 
-      for (uint32_t i = 0; i < dim_chunk; i++) {
-        auto start_ptr = transposed_sampled_dataset_chunk.data_handle() + i * num_samples;
-        thrust::sort(thrust::device, start_ptr, start_ptr + num_samples);
+      if constexpr (std::is_same_v<T, half>) {
+        // Every fp16 value is exactly representable in fp32 with identical ordering; sort in
+        // fp32 to reuse the float CUB Onesweep kernel instead of instantiating legacy half sort.
+        auto stream   = raft::resource::get_cuda_stream(res);
+        auto sort_buf = raft::make_device_mdarray<float, int64_t>(
+          res, mr, raft::make_extents<int64_t>(num_samples));
+        constexpr uint32_t block_size = 256;
+        const auto grid_size          = raft::div_rounding_up_safe<size_t>(num_samples, block_size);
+        for (uint32_t i = 0; i < dim_chunk; i++) {
+          auto start_ptr = transposed_sampled_dataset_chunk.data_handle() + i * num_samples;
+          cast_elements_kernel<<<grid_size, block_size, 0, stream.get()>>>(
+            sort_buf.data_handle(), start_ptr, num_samples);
+          thrust::sort(
+            thrust::device, sort_buf.data_handle(), sort_buf.data_handle() + num_samples);
+          cast_elements_kernel<<<grid_size, block_size, 0, stream.get()>>>(
+            start_ptr, sort_buf.data_handle(), num_samples);
+        }
+      } else {
+        for (uint32_t i = 0; i < dim_chunk; i++) {
+          auto start_ptr = transposed_sampled_dataset_chunk.data_handle() + i * num_samples;
+          thrust::sort(thrust::device, start_ptr, start_ptr + num_samples);
+        }
       }
 
       raft::copy_matrix(threshold_ptr + dim_offset,

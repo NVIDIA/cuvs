@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include <thrust/sort.h>
-
 #include <raft/util/cuda_dev_essentials.cuh>
 
 #include <type_traits>
@@ -50,14 +48,10 @@ namespace {
   Output - candidate_ptr contains the new set of *degree* new neighbors that each node
            should have.
 **********************************************************************************************/
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
+template <typename T, typename accT, typename IdxT = uint32_t>
 __global__ void RobustPruneKernel(
   raft::device_matrix_view<IdxT, int64_t> graph,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
   void* query_list_ptr,
   int num_queries,
   int visited_size,

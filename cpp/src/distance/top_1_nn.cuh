@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "detail/fused_distance_nn.cuh"
+#include "detail/top_1_nn_types.hpp"
 
 #include <cuvs/core/export.hpp>
 
@@ -13,6 +13,7 @@
 #include <raft/core/resources.hpp>
 
 #include <cuda/iterator>
+#include <cuda_fp16.h>
 
 #include <cstdint>
 #include <type_traits>
@@ -348,8 +349,12 @@ CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(float, int);
 CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(float, int64_t);
 CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(double, int);
 CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(double, int64_t);
-CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(half, int);
-CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE(half, int64_t);
+template <>
+CUVS_EXPORT std::size_t top_1_nn_workspace_size<half, int>(
+  int, int, int, const detail::Top1nnTuning&, detail::Top1nnBackend, bool);
+template <>
+CUVS_EXPORT std::size_t top_1_nn_workspace_size<half, int64_t>(
+  int64_t, int64_t, int64_t, const detail::Top1nnTuning&, detail::Top1nnBackend, bool);
 
 #undef CUVS_EXTERN_TOP_1_NN_WORKSPACE_SIZE
 
@@ -371,8 +376,30 @@ CUVS_EXTERN_PROBE_TOP_1_NN(float, int);
 CUVS_EXTERN_PROBE_TOP_1_NN(float, int64_t);
 CUVS_EXTERN_PROBE_TOP_1_NN(double, int);
 CUVS_EXTERN_PROBE_TOP_1_NN(double, int64_t);
-CUVS_EXTERN_PROBE_TOP_1_NN(half, int);
-CUVS_EXTERN_PROBE_TOP_1_NN(half, int64_t);
+template <>
+CUVS_EXPORT detail::Top1nnPlan<int> probe_top_1_nn<half, int>(raft::resources const&,
+                                                              const half*,
+                                                              const half*,
+                                                              int,
+                                                              int,
+                                                              int,
+                                                              const detail::Top1nnTuning&,
+                                                              DistanceType,
+                                                              detail::Top1nnBackend,
+                                                              bool,
+                                                              bool);
+template <>
+CUVS_EXPORT detail::Top1nnPlan<int64_t> probe_top_1_nn<half, int64_t>(raft::resources const&,
+                                                                      const half*,
+                                                                      const half*,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      int64_t,
+                                                                      const detail::Top1nnTuning&,
+                                                                      DistanceType,
+                                                                      detail::Top1nnBackend,
+                                                                      bool,
+                                                                      bool);
 
 #undef CUVS_EXTERN_PROBE_TOP_1_NN
 
@@ -408,8 +435,48 @@ CUVS_EXTERN_TOP_1_NN(double, int, double, kvp);
 CUVS_EXTERN_TOP_1_NN(double, int, double, scalar);
 CUVS_EXTERN_TOP_1_NN(double, int64_t, double, kvp);
 CUVS_EXTERN_TOP_1_NN(double, int64_t, double, scalar);
-CUVS_EXTERN_TOP_1_NN(half, int, float, separate);
-CUVS_EXTERN_TOP_1_NN(half, int64_t, float, separate);
+template <>
+CUVS_EXPORT void
+top_1_nn<half, int, typename detail::Top1nnOutputTypes<half, int>::separate, float>(
+  raft::resources const&,
+  typename detail::Top1nnOutputTypes<half, int>::separate,
+  const half*,
+  const half*,
+  const float*,
+  const float*,
+  int,
+  int,
+  int,
+  const detail::Top1nnTuning&,
+  void*,
+  std::size_t,
+  bool,
+  bool,
+  bool,
+  DistanceType,
+  float,
+  const detail::Top1nnPlan<int>&);
+template <>
+CUVS_EXPORT void
+top_1_nn<half, int64_t, typename detail::Top1nnOutputTypes<half, int64_t>::separate, float>(
+  raft::resources const&,
+  typename detail::Top1nnOutputTypes<half, int64_t>::separate,
+  const half*,
+  const half*,
+  const float*,
+  const float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  const detail::Top1nnTuning&,
+  void*,
+  std::size_t,
+  bool,
+  bool,
+  bool,
+  DistanceType,
+  float,
+  const detail::Top1nnPlan<int64_t>&);
 
 #undef CUVS_EXTERN_TOP_1_NN
 

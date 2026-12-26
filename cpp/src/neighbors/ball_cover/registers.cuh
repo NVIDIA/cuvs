@@ -15,7 +15,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/linalg/map.cuh>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cuda_utils.cuh>
 
 #include <cuda/functional>
@@ -176,37 +175,36 @@ RAFT_KERNEL compute_final_dists_registers(const value_t* X_reordered,
     shared_memV,
     k);
 
-  const value_int n_k = raft::Pow2<raft::WarpSize>::roundDown(k);
-  value_int i         = threadIdx.x;
-  for (; i < n_k; i += tpb) {
-    value_idx ind = knn_inds[blockIdx.x * k + i];
-    heap.add(knn_dists[blockIdx.x * k + i], R_closest_landmark_dists[ind], ind);
-  }
+  // Unify initial k-loading (stage == -1), candidate landmarks (0 <= stage < n_landmarks),
+  // and final flush (stage == n_landmarks) so mergeWarpQ() is inlined once with a warp-uniform
+  // loop.
+  for (int64_t stage = -1; stage <= n_landmarks; ++stage) {
+    bool is_init             = (stage == -1);
+    bool is_flush            = (stage == n_landmarks);
+    value_idx R_start_offset = 0;
+    int64_t R_size           = 0;
+    int64_t limit_up         = tpb;
 
-  if (i < k) {
-    value_idx ind = knn_inds[blockIdx.x * k + i];
-    heap.addThreadQ(knn_dists[blockIdx.x * k + i], R_closest_landmark_dists[ind], ind);
-  }
+    if (is_init) {
+      R_size   = k;
+      limit_up = raft::Pow2<tpb>::roundUp(k);
+    } else if (!is_flush) {
+      value_int cur_R_ind = static_cast<value_int>(stage);
+      if (!_get_val(bitset + (blockIdx.x * bitset_size), cur_R_ind)) { continue; }
+      R_start_offset          = R_indptr[cur_R_ind];
+      value_idx R_stop_offset = R_indptr[cur_R_ind + 1];
+      R_size                  = R_stop_offset - R_start_offset;
+      limit_up                = raft::Pow2<tpb>::roundUp(static_cast<int64_t>(R_size));
+    }
 
-  heap.checkThreadQ();
-
-  for (value_int cur_R_ind = 0; cur_R_ind < n_landmarks; ++cur_R_ind) {
-    // if cur R overlaps cur point's closest R, it could be a
-    // candidate
-    if (_get_val(bitset + (blockIdx.x * bitset_size), cur_R_ind)) {
-      value_idx R_start_offset = R_indptr[cur_R_ind];
-      value_idx R_stop_offset  = R_indptr[cur_R_ind + 1];
-      value_idx R_size         = R_stop_offset - R_start_offset;
-
-      // Loop through R's neighborhood in parallel
-
-      // Round R_size to the nearest warp threads so they can
-      // all be computing in parallel.
-
-      const value_int limit = raft::Pow2<raft::WarpSize>::roundDown(R_size);
-
-      i = threadIdx.x;
-      for (; i < limit; i += tpb) {
+    for (int64_t base = 0; base < limit_up; base += tpb) {
+      int64_t i = base + threadIdx.x;
+      if (is_init) {
+        if (i < k) {
+          value_idx ind = knn_inds[blockIdx.x * k + i];
+          heap.addThreadQ(knn_dists[blockIdx.x * k + i], R_closest_landmark_dists[ind], ind);
+        }
+      } else if (!is_flush && i < R_size) {
         value_idx cur_candidate_ind = R_1nn_inds[R_start_offset + i];
         value_t cur_candidate_dist  = R_1nn_dists[R_start_offset + i];
 
@@ -226,44 +224,16 @@ RAFT_KERNEL compute_final_dists_registers(const value_t* X_reordered,
           for (value_int j = 0; j < n_cols; ++j) {
             local_y_ptr[j] = y_ptr[j];
           }
-
           dist = compute_distance_by_metric(local_x_ptr, local_y_ptr, n_cols, metric);
         }
 
-        heap.add(dist, cur_candidate_dist, cur_candidate_ind);
-      }
-
-      // second round guarantees to be only a single warp.
-      if (i < R_size) {
-        value_idx cur_candidate_ind = R_1nn_inds[R_start_offset + i];
-        value_t cur_candidate_dist  = R_1nn_dists[R_start_offset + i];
-
-        value_t z = heap.warpKTopRDist == 0.00 ? 0.0
-                                               : (abs(heap.warpKTop - heap.warpKTopRDist) *
-                                                    abs(heap.warpKTopRDist - cur_candidate_dist) -
-                                                  heap.warpKTop * cur_candidate_dist) /
-                                                   heap.warpKTopRDist;
-
-        z = isnan(z) || isinf(z) ? 0.0 : z;
-
-        // If lower bound on distance could possibly be in
-        // the closest k neighbors, compute it and add to k-select
-        value_t dist = std::numeric_limits<value_t>::max();
-        if (z <= heap.warpKTop) {
-          const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
-          value_t local_y_ptr[MAX_COL_Q];
-          for (value_int j = 0; j < n_cols; ++j) {
-            local_y_ptr[j] = y_ptr[j];
-          }
-          dist = compute_distance_by_metric(local_x_ptr, local_y_ptr, n_cols, metric);
-        }
         heap.addThreadQ(dist, cur_candidate_dist, cur_candidate_ind);
       }
-      heap.checkThreadQ();
+      heap.checkThreadQ(is_flush);
     }
   }
 
-  heap.reduce();
+  heap.finalBlockMerge();
 
   for (value_int i = threadIdx.x; i < k; i += tpb) {
     knn_dists[blockIdx.x * k + i] = shared_memK[i];
@@ -345,90 +315,75 @@ RAFT_KERNEL block_rbc_kernel_registers(const value_t* X_reordered,
    */
   // Start iterating through elements of each set from closest R elements,
   // determining if the distance could even potentially be in the heap.
-  for (int64_t cur_k = 0; cur_k < k; ++cur_k) {
-    // index and distance to current blockIdx.x's closest landmark
-    value_t cur_R_dist  = R_knn_dists[blockIdx.x * k + cur_k];
-    value_idx cur_R_ind = R_knn_inds[blockIdx.x * k + cur_k];
+  // Run a final flush iteration (cur_k == k) so mergeWarpQ() is inlined once with a warp-uniform
+  // loop.
+  for (int64_t cur_k = 0; cur_k <= k; ++cur_k) {
+    bool is_flush            = (cur_k == k);
+    value_idx R_start_offset = 0;
+    value_idx R_size         = 0;
+    int64_t limit_up         = tpb;
 
-    // Equation (2) in Cayton's paper- prune out R's which are > 3 * p(q, r_q)
-    if (cur_R_dist > weight * (min_R_dist + R_radius[cur_R_ind])) continue;
-    if (cur_R_dist > 3 * min_R_dist) return;
+    if (!is_flush) {
+      // index and distance to current blockIdx.x's closest landmark
+      value_t cur_R_dist  = R_knn_dists[blockIdx.x * k + cur_k];
+      value_idx cur_R_ind = R_knn_inds[blockIdx.x * k + cur_k];
 
-    // The whole warp should iterate through the elements in the current R
-    value_idx R_start_offset = R_indptr[cur_R_ind];
-    value_idx R_stop_offset  = R_indptr[cur_R_ind + 1];
+      // Equation (2) in Cayton's paper- prune out R's which are > 3 * p(q, r_q)
+      if (cur_R_dist > weight * (min_R_dist + R_radius[cur_R_ind])) continue;
+      if (cur_R_dist > 3 * min_R_dist) return;
 
-    value_idx R_size = R_stop_offset - R_start_offset;
+      // The whole warp should iterate through the elements in the current R
+      R_start_offset          = R_indptr[cur_R_ind];
+      value_idx R_stop_offset = R_indptr[cur_R_ind + 1];
 
-    int64_t limit = raft::Pow2<raft::WarpSize>::roundDown(R_size);
-    int64_t i     = threadIdx.x;
-    for (; i < limit; i += tpb) {
-      // Index and distance of current candidate's nearest landmark
-      value_idx cur_candidate_ind = R_1nn_cols[R_start_offset + i];
-      value_t cur_candidate_dist  = R_1nn_dists[R_start_offset + i];
-
-      // Take 2 landmarks l_1 and l_2 where l_1 is the furthest point in the heap
-      // and l_2 is the current landmark R. s is the current data point and
-      // t is the new candidate data point. We know that:
-      // d(s, t) cannot possibly be any smaller than | d(s, l_1) - d(l_1, l_2) | * | d(l_1, l_2)
-      // - d(l_2, t) | - d(s, l_1) * d(l_2, t)
-
-      // Therefore, if d(s, t) >= d(s, l_1) from the computation above, we know that the
-      // distance to the candidate point cannot possibly be in the nearest neighbors. However,
-      // if d(s, t) < d(s, l_1) then we should compute the distance because it's possible it
-      // could be smaller.
-      //
-      value_t z = heap.warpKTopRDist == 0.00 ? 0.0
-                                             : (abs(heap.warpKTop - heap.warpKTopRDist) *
-                                                  abs(heap.warpKTopRDist - cur_candidate_dist) -
-                                                heap.warpKTop * cur_candidate_dist) /
-                                                 heap.warpKTopRDist;
-
-      z            = isnan(z) || isinf(z) ? 0.0 : z;
-      value_t dist = std::numeric_limits<value_t>::max();
-
-      if (z <= heap.warpKTop) {
-        const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
-        value_t local_y_ptr[MAX_COL_Q];
-        for (int64_t j = 0; j < n_cols; ++j) {
-          local_y_ptr[j] = y_ptr[j];
-        }
-        dist = compute_distance_by_metric(local_x_ptr, local_y_ptr, n_cols, metric);
-        ++n_dists_computed;
-      }
-
-      heap.add(dist, cur_candidate_dist, cur_candidate_ind);
+      R_size   = R_stop_offset - R_start_offset;
+      limit_up = raft::Pow2<tpb>::roundUp(static_cast<int64_t>(R_size));
     }
 
-    if (i < R_size) {
-      value_idx cur_candidate_ind = R_1nn_cols[R_start_offset + i];
-      value_t cur_candidate_dist  = R_1nn_dists[R_start_offset + i];
-      value_t z                   = heap.warpKTopRDist == 0.0 ? 0.0
-                                                              : (abs(heap.warpKTop - heap.warpKTopRDist) *
-                                                 abs(heap.warpKTopRDist - cur_candidate_dist) -
-                                               heap.warpKTop * cur_candidate_dist) /
-                                                heap.warpKTopRDist;
+    for (int64_t base = 0; base < limit_up; base += tpb) {
+      int64_t i = base + threadIdx.x;
+      if (!is_flush && i < R_size) {
+        // Index and distance of current candidate's nearest landmark
+        value_idx cur_candidate_ind = R_1nn_cols[R_start_offset + i];
+        value_t cur_candidate_dist  = R_1nn_dists[R_start_offset + i];
 
-      z            = isnan(z) || isinf(z) ? 0.0 : z;
-      value_t dist = std::numeric_limits<value_t>::max();
+        // Take 2 landmarks l_1 and l_2 where l_1 is the furthest point in the heap
+        // and l_2 is the current landmark R. s is the current data point and
+        // t is the new candidate data point. We know that:
+        // d(s, t) cannot possibly be any smaller than | d(s, l_1) - d(l_1, l_2) | * | d(l_1, l_2)
+        // - d(l_2, t) | - d(s, l_1) * d(l_2, t)
 
-      if (z <= heap.warpKTop) {
-        const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
-        value_t local_y_ptr[MAX_COL_Q];
-        for (int64_t j = 0; j < n_cols; ++j) {
-          local_y_ptr[j] = y_ptr[j];
+        // Therefore, if d(s, t) >= d(s, l_1) from the computation above, we know that the
+        // distance to the candidate point cannot possibly be in the nearest neighbors. However,
+        // if d(s, t) < d(s, l_1) then we should compute the distance because it's possible it
+        // could be smaller.
+        //
+        value_t z = heap.warpKTopRDist == 0.00 ? 0.0
+                                               : (abs(heap.warpKTop - heap.warpKTopRDist) *
+                                                    abs(heap.warpKTopRDist - cur_candidate_dist) -
+                                                  heap.warpKTop * cur_candidate_dist) /
+                                                   heap.warpKTopRDist;
+
+        z            = isnan(z) || isinf(z) ? 0.0 : z;
+        value_t dist = std::numeric_limits<value_t>::max();
+
+        if (z <= heap.warpKTop) {
+          const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
+          value_t local_y_ptr[MAX_COL_Q];
+          for (int64_t j = 0; j < n_cols; ++j) {
+            local_y_ptr[j] = y_ptr[j];
+          }
+          dist = compute_distance_by_metric(local_x_ptr, local_y_ptr, n_cols, metric);
+          ++n_dists_computed;
         }
-        dist = compute_distance_by_metric(local_x_ptr, local_y_ptr, n_cols, metric);
-        ++n_dists_computed;
+
+        heap.addThreadQ(dist, cur_candidate_dist, cur_candidate_ind);
       }
-
-      heap.addThreadQ(dist, cur_candidate_dist, cur_candidate_ind);
+      heap.checkThreadQ(is_flush);
     }
-
-    heap.checkThreadQ();
   }
 
-  heap.reduce();
+  heap.finalBlockMerge();
 
   for (int i = threadIdx.x; i < k; i += tpb) {
     out_dists[blockIdx.x * k + i] = shared_memK[i];
@@ -1134,9 +1089,6 @@ void rbc_low_dim_pass_two(raft::resources const& handle,
 
   rmm::device_uvector<std::uint32_t> bitset(bitset_size * n_query_rows,
                                             raft::resource::get_cuda_stream(handle));
-  raft::matrix::fill(handle,
-                     raft::make_device_vector_view<std::uint32_t>(bitset.data(), bitset.size()),
-                     std::uint32_t(0));
 
   perform_post_filter_registers<value_idx, value_t, std::uint32_t, 128>
     <<<n_query_rows,

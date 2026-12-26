@@ -9,14 +9,16 @@
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdarray.hpp>  // raft::make_device_matrix
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/copy.cuh>
-#include <raft/matrix/detail/select_k.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#ifdef __CUDACC__
+#include <raft/util/cuda_utils.cuh>
+#endif
 
 #include <rmm/device_uvector.hpp>
 
+#ifdef __CUDACC__
 #include "naive_knn.cuh"
+#endif
 
 #include "../test_utils.cuh"
 #include <atomic>
@@ -317,6 +319,7 @@ auto eval_neighbours(const std::vector<T>& expected_idx,
     return testing::AssertionSuccess();
 }
 
+#ifdef __CUDACC__
 template <typename T, typename DistT, typename IdxT>
 auto eval_distances(raft::resources const& handle,
                     const T* x,              // dataset, n_rows * n_cols
@@ -365,6 +368,7 @@ auto eval_distances(raft::resources const& handle,
   }
   return testing::AssertionSuccess();
 }
+#endif
 
 /**
  * A helper class to create a temporary file for a cuVS index object in the system's temp directory.

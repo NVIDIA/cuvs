@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,7 +7,6 @@
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/distance/grammian.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -20,7 +19,7 @@ namespace distance {
 namespace kernels {
 
 // Get the offset of element [i,k].
-HDI int get_offset(int i, int k, int ld, bool is_row_major)
+inline int get_offset(int i, int k, int ld, bool is_row_major)
 {
   return is_row_major ? i * ld + k : i + k * ld;
 }

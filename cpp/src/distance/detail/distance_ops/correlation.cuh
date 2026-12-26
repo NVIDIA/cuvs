@@ -1,14 +1,20 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/core/operators.hpp>            // raft::sqrt
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include <raft/core/operators.hpp>  // raft::sqrt
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 #include <cuda_fp16.h>
+#include <utility>
 
 namespace cuvs::distance::detail::ops {
 
@@ -58,6 +64,7 @@ struct correlation_distance_op {
     return Policy::SmemSize + (2 * (Policy::Mblk + Policy::Nblk) * sizeof(AccT));
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     acc += raft::to_float(x) * raft::to_float(y);
@@ -115,6 +122,7 @@ struct correlation_distance_op {
       }
     }
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

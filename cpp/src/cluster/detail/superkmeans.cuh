@@ -15,6 +15,7 @@
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "../kmeans_balanced.cuh"
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/dry_run_resources.hpp>
@@ -25,7 +26,6 @@
 #include <raft/core/resources.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/map_then_reduce.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng_state.hpp>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
@@ -37,6 +37,26 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+
+namespace cuvs::cluster::kmeans::detail {
+
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<half,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const half*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+
+}  // namespace cuvs::cluster::kmeans::detail
 
 namespace cuvs::cluster::kmeans::detail::superkmeans {
 
@@ -110,12 +130,7 @@ void predict(const raft::resources& handle,
   cuvs::cluster::kmeans::balanced_params assign_params;
   assign_params.metric = params.metric;
   // Balanced k-means predict already validates the input and output shapes.
-  cuvs::cluster::kmeans_balanced::predict(handle,
-                                          assign_params,
-                                          X,
-                                          centroids,
-                                          labels,
-                                          cuvs::spatial::knn::detail::utils::mapping<float>{});
+  cuvs::cluster::kmeans::predict(handle, assign_params, X, centroids, labels);
 }
 
 /**
@@ -302,11 +317,11 @@ void fit(const raft::resources& handle,
   // The start centroids: rows sampled at random
   raft::random::RngState random_state(params.rng_state.seed);
   if constexpr (std::is_same_v<T, float>) {
-    raft::matrix::sample_rows(handle, random_state, X, centroids);
+    cuvs::core::detail::sample_rows(handle, random_state, X, centroids);
   } else {
     auto start = raft::make_device_mdarray<T, int64_t>(
       handle, mr, raft::make_extents<int64_t>(n_clusters, dim));
-    raft::matrix::sample_rows(handle, random_state, X, start.view());
+    cuvs::core::detail::sample_rows(handle, random_state, X, start.view());
     raft::linalg::map(handle, centroids, mapping_op, raft::make_const_mdspan(start.view()));
   }
 

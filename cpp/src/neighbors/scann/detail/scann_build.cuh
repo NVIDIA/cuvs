@@ -11,6 +11,7 @@
 #include <cuvs/neighbors/scann.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <cuda_bf16.h>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
@@ -21,9 +22,8 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/matrix/copy.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/matrix/slice.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 
 #include "scann_avq.cuh"
 #include "scann_common.cuh"
@@ -32,6 +32,28 @@
 
 namespace cuvs::neighbors::experimental::scann::detail {
 using namespace cuvs::spatial::knn::detail;  // NOLINT
+
+inline void convert_pq_codebook(
+  raft::resources const& res,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> full_codebook_view,
+  raft::device_matrix_view<float, uint32_t, raft::row_major> dst_codebook,
+  uint32_t num_subspaces,
+  uint32_t dim_per_subspace,
+  uint32_t num_clusters)
+{
+  raft::linalg::map_offset(
+    res,
+    dst_codebook,
+    [full_codebook_view, num_subspaces, dim_per_subspace, num_clusters] __device__(size_t i) {
+      int codebook_dim   = num_subspaces * dim_per_subspace;
+      int row_idx        = i / codebook_dim;
+      int el_idx         = i % codebook_dim;
+      int subspace_id    = el_idx / dim_per_subspace;
+      int id_in_subspace = el_idx % dim_per_subspace;
+
+      return full_codebook_view(row_idx + subspace_id * num_clusters, id_in_subspace);
+    });
+}
 
 /* @defgroup scann_build_detail scann build
  * @{
@@ -86,7 +108,7 @@ void train_kmeans(
     throw;
   }
 
-  raft::matrix::sample_rows(res, random_state, dataset, trainset.view());
+  cuvs::core::detail::sample_rows(res, random_state, dataset, trainset.view());
 
   if (type == cuvs::cluster::kmeans::kmeans_type::KMeansBalanced) {
     cuvs::cluster::kmeans::balanced_params kmeans_params;
@@ -232,7 +254,7 @@ index<T, IdxT> build(
             centers_view,
             raft::make_const_mdspan(labels_view),
             params.partitioning_eta,
-            copy_stream.get());
+            copy_stream);
 
   if (params.n_coarse_clusters > 0) {
     raft::device_matrix_view<float, int64_t> coarse_centers   = idx.coarse_centers();
@@ -440,18 +462,8 @@ index<T, IdxT> build(
   // with open-source ScaNN search
   auto full_codebook_view = pq_quantizer.vpq_codebooks.manifest_view().pq_code_book;
 
-  raft::linalg::map_offset(
-    res,
-    idx.pq_codebook(),
-    [full_codebook_view, num_subspaces, dim_per_subspace, num_clusters] __device__(size_t i) {
-      int codebook_dim   = num_subspaces * dim_per_subspace;
-      int row_idx        = i / codebook_dim;
-      int el_idx         = i % codebook_dim;
-      int subspace_id    = el_idx / dim_per_subspace;
-      int id_in_subspace = el_idx % dim_per_subspace;
-
-      return full_codebook_view(row_idx + subspace_id * num_clusters, id_in_subspace);
-    });
+  convert_pq_codebook(
+    res, full_codebook_view, idx.pq_codebook(), num_subspaces, dim_per_subspace, num_clusters);
 
   raft::resource::sync_stream(res);
 

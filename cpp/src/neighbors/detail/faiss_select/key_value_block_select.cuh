@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -91,9 +91,9 @@ struct KeyValueBlockSelect {
     }
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool force_merge = false)
   {
-    bool needSort = (numVals == NumThreadQ);
+    bool needSort = force_merge || (numVals == NumThreadQ);
 
 #if CUDA_VERSION >= 9000
     needSort = __any_sync(0xffffffff, needSort);
@@ -175,12 +175,8 @@ struct KeyValueBlockSelect {
     checkThreadQ();
   }
 
-  __device__ inline void reduce()
+  __device__ inline void finalBlockMerge()
   {
-    // Have all warps dump and merge their queues; this will produce
-    // the final per-warp results
-    mergeWarpQ();
-
     // block-wide dep; thus far, all warps have been completely
     // independent
     __syncthreads();
@@ -192,6 +188,14 @@ struct KeyValueBlockSelect {
       sharedK, sharedV);
 
     // The block-wide merge has a trailing syncthreads
+  }
+
+  __device__ inline void reduce()
+  {
+    // Have all warps dump and merge their queues; this will produce
+    // the final per-warp results
+    mergeWarpQ();
+    finalBlockMerge();
   }
 
   // Default element key

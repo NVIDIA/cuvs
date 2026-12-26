@@ -18,6 +18,11 @@ namespace cuvs {
 namespace distance {
 namespace detail {
 
+template <typename = void>
+RAFT_KERNEL fused_distance_nn_arch_probe_kernel()
+{
+}
+
 // TODO: specialize this function for MinAndDistanceReduceOp<int, float>
 // with atomicCAS of 64 bit which will eliminate mutex and shfls
 template <typename P, typename OutT, typename IdxT, typename KVPair, typename ReduceOpT>

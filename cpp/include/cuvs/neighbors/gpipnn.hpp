@@ -7,7 +7,7 @@
 
 #include <cuvs/core/cuda_fp16.hpp>
 #include <cuvs/core/export.hpp>
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 #include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_mdspan.hpp>

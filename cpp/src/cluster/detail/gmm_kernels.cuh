@@ -11,7 +11,11 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <curand_philox4x32_x.h>
+
 #include <math_constants.h>
+
+#include <cstdint>
 
 namespace cuvs::cluster::gmm::detail {
 
@@ -181,7 +185,7 @@ __global__ void e_step_log_prob_large_d_thread64_kernel(const T* __restrict__ X,
       __syncthreads();
 
       if (row < n) {
-#pragma unroll
+#pragma unroll 1
         for (int feat = 0; feat < TILE_D; ++feat) {
           if (feat >= feats_in_tile) break;
           T diff = X[(size_t)row * d + dd_base + feat] - sh_mean[feat];
@@ -789,6 +793,30 @@ __global__ void fused_lse_finalize_kernel(const T* __restrict__ rmax,
 // N×K. WRITE_FULL=true: also write the full per-component log_prob[n,k] (for the
 // materialized fit / predict_proba path, replacing the slow per-mode kernels);
 // log_prob_norm/labels are then left to the normalize kernel.
+template <typename T>
+struct estep_lse_state {
+  T rmax;
+  T rsum;
+  T best_lp;
+  int best;
+};
+
+template <typename T>
+__device__ __noinline__ estep_lse_state<T> fold_estep_lse(estep_lse_state<T> st,
+                                                          T lp,
+                                                          int k,
+                                                          bool track_label)
+{
+  if (track_label && lp > st.best_lp) {
+    st.best_lp = lp;
+    st.best    = k;
+  }
+  T nm    = fmax(st.rmax, lp);
+  st.rsum = st.rsum * exp(st.rmax - nm) + exp(lp - nm);
+  st.rmax = nm;
+  return st;
+}
+
 template <typename T, int CELL, int FEAT, bool DIAG, bool WRITE_FULL>
 __global__ void estep_tiled_kernel(const T* __restrict__ X,
                                    const T* __restrict__ means,
@@ -856,13 +884,12 @@ __global__ void estep_tiled_kernel(const T* __restrict__ X,
         if constexpr (WRITE_FULL) {
           log_prob[(size_t)i * K + k] = lp;
         } else {
-          if (labels && lp > best_lp) {
-            best_lp = lp;
-            best    = k;
-          }
-          T nm = fmax(rmax, lp);
-          rsum = rsum * exp(rmax - nm) + exp(lp - nm);
-          rmax = nm;
+          auto st =
+            fold_estep_lse(estep_lse_state<T>{rmax, rsum, best_lp, best}, lp, k, labels != nullptr);
+          rmax    = st.rmax;
+          rsum    = st.rsum;
+          best_lp = st.best_lp;
+          best    = st.best;
         }
       }
     }
@@ -870,6 +897,39 @@ __global__ void estep_tiled_kernel(const T* __restrict__ X,
   if (valid && !WRITE_FULL) {
     log_prob_norm[i] = rmax + log(rsum);
     if (labels) labels[i] = best;
+  }
+}
+
+template <typename T>
+__global__ void fill_scalar_kernel(T* __restrict__ out, size_t n, T val)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) out[idx] = val;
+}
+
+template <typename T>
+__global__ void check_positive_kernel(const T* __restrict__ var,
+                                      size_t total,
+                                      int* __restrict__ has_nonpos)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < total && var[idx] <= T(0)) *has_nonpos = 1;
+}
+
+template <typename T>
+__global__ void fill_uniform_philox_kernel(T* __restrict__ out, size_t n, uint64_t seed)
+{
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  uint4 ctr =
+    make_uint4(0u, 0u, static_cast<unsigned int>(idx), static_cast<unsigned int>(idx >> 32));
+  uint2 key = make_uint2(static_cast<unsigned int>(seed), static_cast<unsigned int>(seed >> 32));
+  uint4 r   = curand_Philox4x32_10(ctr, key);
+  if constexpr (sizeof(T) == 4) {
+    out[idx] = static_cast<T>(r.x >> 8) * (T(1) / T(1u << 24));
+  } else {
+    uint64_t u = (static_cast<uint64_t>(r.x) | (static_cast<uint64_t>(r.y) << 32)) >> 11;
+    out[idx]   = static_cast<T>(u) * (T(1) / T(uint64_t(1) << 53));
   }
 }
 

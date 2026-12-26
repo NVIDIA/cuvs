@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -51,43 +51,22 @@ RAFT_KERNEL knn_merge_parts_kernel(const value_t* inK,
     heap(initK, initV, smemK, smemV, k);
 
   // Grid is exactly sized to rows available
-  int row     = blockIdx.x;
-  int total_k = k * n_parts;
+  int row      = blockIdx.x;
+  int total_k  = k * n_parts;
+  int limit_up = raft::Pow2<tpb>::roundUp(total_k);
 
-  int i = threadIdx.x;
-
-  // Get starting pointers for cols in current thread
-  int part       = i / k;
-  size_t row_idx = (row * k) + (part * n_samples * k);
-
-  int col = i % k;
-
-  const value_t* inKStart   = inK + (row_idx + col);
-  const value_idx* inVStart = inV + (row_idx + col);
-
-  int limit             = raft::Pow2<raft::WarpSize>::roundDown(total_k);
-  value_idx translation = 0;
-
-  for (; i < limit; i += tpb) {
-    translation = translations[part];
-    heap.add(*inKStart, (*inVStart) + translation);
-
-    part    = (i + tpb) / k;
-    row_idx = (row * k) + (part * n_samples * k);
-
-    col = (i + tpb) % k;
-
-    inKStart = inK + (row_idx + col);
-    inVStart = inV + (row_idx + col);
+  for (int base = 0; base < limit_up; base += tpb) {
+    int i = base + threadIdx.x;
+    if (i < total_k) {
+      int part       = i / k;
+      size_t row_idx = (row * k) + (part * n_samples * k);
+      int col        = i % k;
+      heap.addThreadQ(inK[row_idx + col], inV[row_idx + col] + translations[part]);
+    }
+    heap.checkThreadQ(base + tpb >= limit_up);
   }
 
-  // Handle last remainder fraction of a warp of elements
-  if (i < total_k) {
-    translation = translations[part];
-    heap.addThreadQ(*inKStart, (*inVStart) + translation);
-  }
-
-  heap.reduce();
+  heap.finalBlockMerge();
 
   for (int i = threadIdx.x; i < k; i += tpb) {
     outK[row * k + i] = smemK[i];
