@@ -767,11 +767,15 @@ void brute_force_search_gathered(
 
   // 1. enumerate the rows the filter keeps
   auto passing = raft::make_device_vector<IdxT, IdxT>(res, n_pass);
-  thrust::copy_if(policy,
-                  thrust::make_counting_iterator<IdxT>(0),
-                  thrust::make_counting_iterator<IdxT>(n_dataset),
-                  passing.data_handle(),
-                  [filter_view] __device__(IdxT i) { return filter_view.test(i); });
+  if constexpr (std::is_same_v<BitsT, uint32_t> && std::is_same_v<IdxT, int64_t>) {
+    cuvs::core::detail::bitset_extract_indices(res, filter_view, n_dataset, passing.data_handle());
+  } else {
+    thrust::copy_if(policy,
+                    thrust::make_counting_iterator<IdxT>(0),
+                    thrust::make_counting_iterator<IdxT>(n_dataset),
+                    passing.data_handle(),
+                    [filter_view] __device__(IdxT i) { return filter_view.test(i); });
+  }
 
   // 2. compact those rows, and their norms, into a dense dataset
   auto gathered = raft::make_device_matrix<T, IdxT, raft::row_major>(res, n_pass, dim);

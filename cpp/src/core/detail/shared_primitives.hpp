@@ -132,6 +132,11 @@ inline void row_sum(
 CUVS_EXPORT int64_t bitset_count(raft::resources const& handle,
                                  cuvs::core::bitset_view<uint32_t, int64_t> view);
 
+CUVS_EXPORT void bitset_extract_indices(raft::resources const& handle,
+                                        cuvs::core::bitset_view<uint32_t, int64_t> view,
+                                        int64_t n_elements,
+                                        int64_t* out_indices);
+
 // ---------------------------------------------------------------------------
 // 3. RAFT auto histogram (uint32_t samples, int64_t extents)
 // ---------------------------------------------------------------------------
