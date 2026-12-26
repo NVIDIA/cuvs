@@ -5,17 +5,18 @@
 
 #pragma once
 
-#include <raft/core/copy.cuh>
+#include "snmg_helpers.hpp"
+
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
 #include <raft/core/resource/nccl_comm.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/util/cuda_dev_essentials.cuh>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include "../../core/omp_wrapper.hpp"
 #include <cuvs/distance/distance.hpp>
@@ -99,7 +100,7 @@ void build(const raft::resources& clique,
            raft::host_matrix_view<const T, int64_t, row_major> index_dataset)
 {
   if (index.mode_ == REPLICATED) {
-    int64_t n_rows = index_dataset.extent(0);
+    [[maybe_unused]] int64_t n_rows = index_dataset.extent(0);
     RAFT_LOG_DEBUG("REPLICATED BUILD: %d*%drows", index.num_ranks_, n_rows);
 
     index.ann_interfaces_.resize(index.num_ranks_);
@@ -389,10 +390,7 @@ void sharded_search_with_direct_merge(
       out_neighbors.data_handle(), n_rows_of_current_batch, n_neighbors);
 
     if (!select_min) {
-      raft::linalg::map(root_handle_,
-                        in_distances_batch,
-                        raft::mul_const_op<float>(-1),
-                        raft::make_const_mdspan(in_distances_batch));
+      negate_floats(root_handle_, in_distances_batch.data_handle(), in_distances_batch.size());
     }
 
     knn_merge_parts(root_handle_,
@@ -403,10 +401,7 @@ void sharded_search_with_direct_merge(
                     d_trans.view());
 
     if (!select_min) {
-      raft::linalg::map(root_handle_,
-                        out_distances_batch,
-                        raft::mul_const_op<float>(-1),
-                        raft::make_const_mdspan(out_distances_batch));
+      negate_floats(root_handle_, out_distances_batch.data_handle(), out_distances_batch.size());
     }
 
     raft::copy(
@@ -467,24 +462,20 @@ void sharded_search_with_tree_merge(
         dev_res, ann_if, search_params, query_partition, neighbors_view, distances_view);
 
       if (!select_min) {
-        raft::linalg::map(dev_res,
-                          distances_view,
-                          raft::mul_const_op<float>(-1),
-                          raft::make_const_mdspan(distances_view));
+        negate_floats(dev_res, distances_view.data_handle(), distances_view.size());
       }
 
       searchIdxT translation_offset = 0;
       for (int r = 0; r < rank; r++) {
         translation_offset += index.ann_interfaces_[r].size();
       }
-      raft::linalg::addScalar(neighbors_view.data_handle(),
-                              neighbors_view.data_handle(),
-                              translation_offset,
-                              part_size,
-                              raft::resource::get_cuda_stream(dev_res).get());
+      add_scalar(dev_res, neighbors_view.data_handle(), translation_offset, part_size);
 
       auto d_trans = raft::make_device_vector<searchIdxT>(dev_res, 2);
-      raft::matrix::fill(dev_res, d_trans.view(), searchIdxT(0));
+      RAFT_CUDA_TRY(cudaMemsetAsync(d_trans.data_handle(),
+                                    0,
+                                    d_trans.size() * sizeof(searchIdxT),
+                                    raft::resource::get_cuda_stream(dev_res).get()));
 
       int64_t remaining = index.num_ranks_;
       int64_t radix     = 2;
@@ -556,10 +547,7 @@ void sharded_search_with_tree_merge(
           // If done, copy the final result
           if (remaining <= 1) {
             if (!select_min) {
-              raft::linalg::map(dev_res,
-                                distances_view,
-                                raft::mul_const_op<float>(-1),
-                                raft::make_const_mdspan(distances_view));
+              negate_floats(dev_res, distances_view.data_handle(), distances_view.size());
             }
             raft::copy(
               dev_res,
@@ -658,10 +646,10 @@ void search(const raft::resources& clique,
     }
 
     if (search_mode == LOAD_BALANCER) {
-      int64_t n_rows_per_rank = raft::ceildiv(n_rows, (int64_t)index.num_ranks_);
+      int64_t n_rows_per_rank = raft::div_rounding_up_safe(n_rows, (int64_t)index.num_ranks_);
       n_rows_per_batch =
         std::min(n_rows_per_batch, n_rows_per_rank);  // get at least num_ranks_ batches
-      int64_t n_batches = raft::ceildiv(n_rows, (int64_t)n_rows_per_batch);
+      int64_t n_batches = raft::div_rounding_up_safe(n_rows, (int64_t)n_rows_per_batch);
       if (n_batches <= 1) n_rows_per_batch = n_rows;
 
       RAFT_LOG_DEBUG(
@@ -737,7 +725,7 @@ void search(const raft::resources& clique,
       n_rows_per_batch = mg_search_params->n_rows_per_batch;
     }
 
-    int64_t n_batches = raft::ceildiv(n_rows, (int64_t)n_rows_per_batch);
+    int64_t n_batches = raft::div_rounding_up_safe(n_rows, (int64_t)n_rows_per_batch);
     if (n_batches <= 1) n_rows_per_batch = n_rows;
 
     if (merge_mode == MERGE_ON_ROOT_RANK && index.num_ranks_ > 1) {

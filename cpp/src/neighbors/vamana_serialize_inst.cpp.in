@@ -6,7 +6,7 @@
 #include <cuvs/core/cuda_fp16.hpp>
 
 #include <cuvs/neighbors/vamana.hpp>
-#include <neighbors/vamana.cuh>
+#include <neighbors/detail/vamana/vamana_serialize.cuh>
 
 namespace {
 
@@ -23,7 +23,7 @@ void serialize(raft::resources const& handle,
                bool include_dataset,
                bool sector_aligned)
 {
-  cuvs::neighbors::vamana::serialize<data_t, index_t>(
+  cuvs::neighbors::vamana::detail::serialize<data_t, index_t>(
     handle, file_prefix, index_, include_dataset, sector_aligned);
 }
 
