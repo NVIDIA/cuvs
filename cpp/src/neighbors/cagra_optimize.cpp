@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "cagra.cuh"
+#include "detail/cagra/graph_shared.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
 namespace cuvs::neighbors::cagra::helpers {
@@ -13,7 +13,8 @@ void optimize(raft::resources const& handle,
               raft::host_matrix_view<uint32_t, int64_t, raft::row_major> new_graph,
               bool guarantee_connectivity)
 {
-  cuvs::neighbors::cagra::optimize(handle, knn_graph, new_graph, guarantee_connectivity);
+  cagra::detail::graph::optimize_graph(
+    handle, knn_graph, new_graph, guarantee_connectivity, true, 1.0);
 }
 
 void optimize(raft::resources const& handle,
@@ -21,7 +22,8 @@ void optimize(raft::resources const& handle,
               raft::device_matrix_view<uint32_t, int64_t, raft::row_major> new_graph,
               bool guarantee_connectivity)
 {
-  cuvs::neighbors::cagra::optimize(handle, knn_graph, new_graph, guarantee_connectivity);
+  cagra::detail::graph::optimize_graph(
+    handle, knn_graph, new_graph, guarantee_connectivity, true, 1.0);
 }
 
 }  // namespace cuvs::neighbors::cagra::helpers

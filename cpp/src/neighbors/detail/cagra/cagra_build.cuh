@@ -519,12 +519,25 @@ void optimize(
       knn_graph.extent(0),
       knn_graph.extent(1));
 
-  cagra::detail::graph::optimize(res,
-                                 knn_graph_internal,
-                                 new_graph_internal,
-                                 guarantee_connectivity,
-                                 true,
-                                 variable_graph_degree_fraction);
+  if constexpr (std::is_same_v<internal_IdxT, uint32_t> &&
+                (g_accessor::mem_type == raft::memory_type::host ||
+                 g_accessor::mem_type == raft::memory_type::device) &&
+                (n_accessor::mem_type == raft::memory_type::host ||
+                 n_accessor::mem_type == raft::memory_type::device)) {
+    cagra::detail::graph::optimize_graph(res,
+                                         knn_graph_internal,
+                                         new_graph_internal,
+                                         guarantee_connectivity,
+                                         true,
+                                         variable_graph_degree_fraction);
+  } else {
+    cagra::detail::graph::optimize(res,
+                                   knn_graph_internal,
+                                   new_graph_internal,
+                                   guarantee_connectivity,
+                                   true,
+                                   variable_graph_degree_fraction);
+  }
 }
 
 template <typename T, typename MathT>
@@ -697,12 +710,21 @@ auto search_and_optimize(
   prev_graph        = raft::make_device_matrix<IdxT, int64_t>(res, 0, 0);
   auto output_graph = raft::make_device_matrix<IdxT, int64_t>(
     res, curr_query_size, static_cast<int64_t>(next_graph_degree));
-  graph::optimize<IdxT>(res,
-                        knn_graph,
-                        output_graph.view(),
-                        guarantee_connectivity,
-                        true,
-                        variable_graph_degree_fraction);
+  if constexpr (std::is_same_v<IdxT, uint32_t>) {
+    graph::optimize_graph(res,
+                          knn_graph,
+                          output_graph.view(),
+                          guarantee_connectivity,
+                          true,
+                          variable_graph_degree_fraction);
+  } else {
+    graph::optimize<IdxT>(res,
+                          knn_graph,
+                          output_graph.view(),
+                          guarantee_connectivity,
+                          true,
+                          variable_graph_degree_fraction);
+  }
   return output_graph;
 }
 

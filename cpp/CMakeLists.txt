@@ -1522,7 +1522,7 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/cagra.cpp
     ${cagra_build_inst_files}
     ${cagra_extend_inst_files}
-    src/neighbors/cagra_optimize.cu
+    src/neighbors/cagra_optimize.cpp
     src/neighbors/detail/cagra/graph_shared_bbq.cu
     src/neighbors/detail/cagra/graph_shared_optimize.cu
     src/neighbors/detail/cagra/graph_shared_sort_float.cu

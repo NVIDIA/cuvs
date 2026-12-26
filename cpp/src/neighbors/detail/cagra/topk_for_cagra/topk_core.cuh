@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -58,13 +58,13 @@ struct u16_vector {
 template <int vecLen>
 RAFT_DEVICE_INLINE_FUNCTION void load_u32_vector(struct u32_vector& vec, const uint32_t* x, int i)
 {
-  if (vecLen == 1) {
+  if constexpr (vecLen == 1) {
     vec.x1 = ((uint1*)(x + i))[0];
-  } else if (vecLen == 2) {
+  } else if constexpr (vecLen == 2) {
     vec.x2 = ((uint2*)(x + i))[0];
-  } else if (vecLen == 4) {
+  } else if constexpr (vecLen == 4) {
     vec.x4 = ((uint4*)(x + i))[0];
-  } else if (vecLen == 8) {
+  } else if constexpr (vecLen == 8) {
     vec.x8 = ((ulonglong4*)(x + i))[0];
   }
 }
@@ -73,13 +73,13 @@ RAFT_DEVICE_INLINE_FUNCTION void load_u32_vector(struct u32_vector& vec, const u
 template <int vecLen>
 RAFT_DEVICE_INLINE_FUNCTION void load_u16_vector(struct u16_vector& vec, const uint16_t* x, int i)
 {
-  if (vecLen == 1) {
+  if constexpr (vecLen == 1) {
     vec.x1 = ((ushort1*)(x + i))[0];
-  } else if (vecLen == 2) {
+  } else if constexpr (vecLen == 2) {
     vec.x2 = ((ushort2*)(x + i))[0];
-  } else if (vecLen == 4) {
+  } else if constexpr (vecLen == 4) {
     vec.x4 = ((ushort4*)(x + i))[0];
-  } else if (vecLen == 8) {
+  } else if constexpr (vecLen == 8) {
     vec.x8 = ((uint4*)(x + i))[0];
   }
 }
@@ -88,15 +88,15 @@ RAFT_DEVICE_INLINE_FUNCTION void load_u16_vector(struct u16_vector& vec, const u
 template <int vecLen>
 RAFT_DEVICE_INLINE_FUNCTION uint32_t get_element_from_u32_vector(struct u32_vector& vec, int i)
 {
-  uint32_t xi;
-  if (vecLen == 1) {
+  uint32_t xi = 0;
+  if constexpr (vecLen == 1) {
     xi = convert(vec.x1.x);
-  } else if (vecLen == 2) {
+  } else if constexpr (vecLen == 2) {
     if (i == 0)
       xi = convert(vec.x2.x);
     else
       xi = convert(vec.x2.y);
-  } else if (vecLen == 4) {
+  } else if constexpr (vecLen == 4) {
     if (i == 0)
       xi = convert(vec.x4.x);
     else if (i == 1)
@@ -105,7 +105,7 @@ RAFT_DEVICE_INLINE_FUNCTION uint32_t get_element_from_u32_vector(struct u32_vect
       xi = convert(vec.x4.z);
     else
       xi = convert(vec.x4.w);
-  } else if (vecLen == 8) {
+  } else if constexpr (vecLen == 8) {
     if (i == 0)
       xi = convert((uint32_t)(vec.x8.x & 0xffffffff));
     else if (i == 1)
@@ -130,15 +130,15 @@ RAFT_DEVICE_INLINE_FUNCTION uint32_t get_element_from_u32_vector(struct u32_vect
 template <int vecLen>
 RAFT_DEVICE_INLINE_FUNCTION uint16_t get_element_from_u16_vector(struct u16_vector& vec, int i)
 {
-  uint16_t xi;
-  if (vecLen == 1) {
+  uint16_t xi = 0;
+  if constexpr (vecLen == 1) {
     xi = convert(vec.x1.x);
-  } else if (vecLen == 2) {
+  } else if constexpr (vecLen == 2) {
     if (i == 0)
       xi = convert(vec.x2.x);
     else
       xi = convert(vec.x2.y);
-  } else if (vecLen == 4) {
+  } else if constexpr (vecLen == 4) {
     if (i == 0)
       xi = convert(vec.x4.x);
     else if (i == 1)
@@ -147,7 +147,7 @@ RAFT_DEVICE_INLINE_FUNCTION uint16_t get_element_from_u16_vector(struct u16_vect
       xi = convert(vec.x4.z);
     else
       xi = convert(vec.x4.w);
-  } else if (vecLen == 8) {
+  } else if constexpr (vecLen == 8) {
     if (i == 0)
       xi = convert((uint16_t)(vec.x8.x & 0xffff));
     else if (i == 1)
@@ -168,41 +168,47 @@ RAFT_DEVICE_INLINE_FUNCTION uint16_t get_element_from_u16_vector(struct u16_vect
   return xi;
 }
 
-template <typename T>
+template <typename T, uint32_t BlockDimX = 0>
 RAFT_DEVICE_INLINE_FUNCTION void block_scan(const T input, T& output)
 {
-  switch (blockDim.x) {
-    case 32: {
-      typedef cub::BlockScan<T, 32> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    case 64: {
-      typedef cub::BlockScan<T, 64> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    case 128: {
-      typedef cub::BlockScan<T, 128> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    case 256: {
-      typedef cub::BlockScan<T, 256> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    case 512: {
-      typedef cub::BlockScan<T, 512> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    case 1024: {
-      typedef cub::BlockScan<T, 1024> BlockScanT;
-      __shared__ typename BlockScanT::TempStorage temp_storage;
-      BlockScanT(temp_storage).InclusiveSum(input, output);
-    } break;
-    default: break;
+  if constexpr (BlockDimX != 0) {
+    typedef cub::BlockScan<T, BlockDimX, cub::BLOCK_SCAN_WARP_SCANS> BlockScanT;
+    __shared__ typename BlockScanT::TempStorage temp_storage;
+    BlockScanT(temp_storage).InclusiveSum(input, output);
+  } else {
+    switch (blockDim.x) {
+      case 32: {
+        typedef cub::BlockScan<T, 32> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      case 64: {
+        typedef cub::BlockScan<T, 64> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      case 128: {
+        typedef cub::BlockScan<T, 128> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      case 256: {
+        typedef cub::BlockScan<T, 256> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      case 512: {
+        typedef cub::BlockScan<T, 512> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      case 1024: {
+        typedef cub::BlockScan<T, 1024> BlockScanT;
+        __shared__ typename BlockScanT::TempStorage temp_storage;
+        BlockScanT(temp_storage).InclusiveSum(input, output);
+      } break;
+      default: break;
+    }
   }
 }
 
@@ -222,7 +228,7 @@ RAFT_DEVICE_INLINE_FUNCTION void update_histogram(int itr,
                                                   uint32_t* output,  // [topk]
                                                   uint32_t* output_count)
 {
-  if (sizeof(T) == 4) {
+  if constexpr (sizeof(T) == 4) {
     // 32-bit (uint32_t)
     // itr:0, calculate histogram with 11 bits from bit-21 to bit-31
     // itr:1, calculate histogram with 11 bits from bit-10 to bit-20
@@ -237,7 +243,7 @@ RAFT_DEVICE_INLINE_FUNCTION void update_histogram(int itr,
       shift    = 0;
       num_bins = 1024;
     }
-  } else if (sizeof(T) == 2) {
+  } else if constexpr (sizeof(T) == 2) {
     // 16-bit (uint16_t)
     // itr:0, calculate histogram with 8 bits from bit-8 to bit-15
     // itr:1, calculate histogram with 8 bits from bit-0 to bit-7
@@ -274,7 +280,7 @@ RAFT_DEVICE_INLINE_FUNCTION void update_histogram(int itr,
 
       struct u32_vector x_u32_vec;
       struct u16_vector x_u16_vec;
-      if (sizeof(T) == 4) {
+      if constexpr (sizeof(T) == 4) {
         load_u32_vector<vecLen>(x_u32_vec, (const uint32_t*)x, iv);
       } else {
         load_u16_vector<vecLen>(x_u16_vec, (const uint16_t*)x, iv);
@@ -285,10 +291,12 @@ RAFT_DEVICE_INLINE_FUNCTION void update_histogram(int itr,
         if (ivu >= nx) break;
 
         uint8_t mask = (uint8_t)0x1 << (v + u);
-        if ((stateBitLen == 8) && (iState & mask)) continue;
+        if constexpr (stateBitLen == 8) {
+          if (iState & mask) continue;
+        }
 
         uint32_t xi;
-        if (sizeof(T) == 4) {
+        if constexpr (sizeof(T) == 4) {
           xi = get_element_from_u32_vector<vecLen>(x_u32_vec, u);
         } else {
           xi = get_element_from_u16_vector<vecLen>(x_u16_vec, u);
@@ -317,7 +325,7 @@ RAFT_DEVICE_INLINE_FUNCTION void update_histogram(int itr,
   __syncthreads();
 }
 
-template <unsigned blockDim_x>
+template <unsigned blockDim_x, cub::BlockScanAlgorithm ScanAlgo = cub::BLOCK_SCAN_RAKING>
 RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold_core(
   uint32_t& my_index,
   uint32_t& my_csum,
@@ -329,7 +337,7 @@ RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold_core(
   const uint32_t shift,
   const uint32_t topk)
 {
-  typedef cub::BlockScan<uint32_t, blockDim_x> BlockScanT;
+  typedef cub::BlockScan<uint32_t, blockDim_x, ScanAlgo> BlockScanT;
   __shared__ typename BlockScanT::TempStorage temp_storage;
   if (num_bins == 2048) {
     constexpr int n_data = 2048 / blockDim_x;
@@ -346,25 +354,29 @@ RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold_core(
       my_csum  = csum[i];
       break;
     }
-  } else if (num_bins == 1024) {
-    constexpr int n_data = 1024 / blockDim_x;
-    uint32_t csum[n_data];
-    for (int i = 0; i < n_data; i++) {
-      csum[i] = hist[i + (n_data * threadIdx.x)];
-    }
-    BlockScanT(temp_storage).InclusiveSum(csum, csum);
-    for (int i = n_data - 1; i >= 0; i--) {
-      if (nx_below_threshold + csum[i] > topk) continue;
-      const uint32_t index = i + (n_data * threadIdx.x);
-      if (threshold + (index << shift) > max_threshold) continue;
-      my_index = index;
-      my_csum  = csum[i];
-      break;
+  } else if constexpr (blockDim_x < 1024) {
+    if (num_bins == 1024) {
+      constexpr int n_data = 1024 / blockDim_x;
+      uint32_t csum[n_data];
+      for (int i = 0; i < n_data; i++) {
+        csum[i] = hist[i + (n_data * threadIdx.x)];
+      }
+      BlockScanT(temp_storage).InclusiveSum(csum, csum);
+      for (int i = n_data - 1; i >= 0; i--) {
+        if (nx_below_threshold + csum[i] > topk) continue;
+        const uint32_t index = i + (n_data * threadIdx.x);
+        if (threshold + (index << shift) > max_threshold) continue;
+        my_index = index;
+        my_csum  = csum[i];
+        break;
+      }
     }
   }
 }
 
-//
+// When BlockDimX != 0 (fixed-CTA kern_topk_cta_11), specialize cub::BlockScan for BlockDimX so
+// dead block-size switches and their __shared__ TempStorage are not instantiated.
+template <uint32_t BlockDimX = 0>
 RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold(
   const uint32_t topk,
   const uint32_t threshold,
@@ -380,12 +392,13 @@ RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold(
   // index under the condition that the sum of the number of elements found
   // so far ('nx_below_threshold') and the csum value does not exceed the
   // topk value.
-  uint32_t my_index = 0xffffffff;
-  uint32_t my_csum  = 0;
-  if (num_bins <= blockDim.x) {
+  uint32_t my_index             = 0xffffffff;
+  uint32_t my_csum              = 0;
+  const uint32_t active_threads = (BlockDimX != 0) ? BlockDimX : blockDim.x;
+  if (num_bins <= active_threads) {
     uint32_t csum = 0;
     if (threadIdx.x < num_bins) { csum = hist[threadIdx.x]; }
-    detail::block_scan(csum, csum);
+    detail::block_scan<uint32_t, BlockDimX>(csum, csum);
     if (threadIdx.x < num_bins) {
       const uint32_t index = threadIdx.x;
       if ((nx_below_threshold + csum <= topk) && (threshold + (index << shift) <= max_threshold)) {
@@ -394,53 +407,21 @@ RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold(
       }
     }
   } else {
-    switch (blockDim.x) {
-      case 64:
-        select_best_index_for_next_threshold_core<64>(my_index,
-                                                      my_csum,
-                                                      num_bins,
-                                                      hist,
-                                                      nx_below_threshold,
-                                                      max_threshold,
-                                                      threshold,
-                                                      shift,
-                                                      topk);
-        break;
-      case 128:
-        select_best_index_for_next_threshold_core<128>(my_index,
-                                                       my_csum,
-                                                       num_bins,
-                                                       hist,
-                                                       nx_below_threshold,
-                                                       max_threshold,
-                                                       threshold,
-                                                       shift,
-                                                       topk);
-        break;
-      case 256:
-        select_best_index_for_next_threshold_core<256>(my_index,
-                                                       my_csum,
-                                                       num_bins,
-                                                       hist,
-                                                       nx_below_threshold,
-                                                       max_threshold,
-                                                       threshold,
-                                                       shift,
-                                                       topk);
-        break;
-      case 512:
-        select_best_index_for_next_threshold_core<512>(my_index,
-                                                       my_csum,
-                                                       num_bins,
-                                                       hist,
-                                                       nx_below_threshold,
-                                                       max_threshold,
-                                                       threshold,
-                                                       shift,
-                                                       topk);
-        break;
-      case 1024:
-        select_best_index_for_next_threshold_core<1024>(my_index,
+    if constexpr (BlockDimX != 0) {
+      select_best_index_for_next_threshold_core<BlockDimX, cub::BLOCK_SCAN_WARP_SCANS>(
+        my_index,
+        my_csum,
+        num_bins,
+        hist,
+        nx_below_threshold,
+        max_threshold,
+        threshold,
+        shift,
+        topk);
+    } else {
+      switch (blockDim.x) {
+        case 64:
+          select_best_index_for_next_threshold_core<64>(my_index,
                                                         my_csum,
                                                         num_bins,
                                                         hist,
@@ -449,7 +430,52 @@ RAFT_DEVICE_INLINE_FUNCTION void select_best_index_for_next_threshold(
                                                         threshold,
                                                         shift,
                                                         topk);
-        break;
+          break;
+        case 128:
+          select_best_index_for_next_threshold_core<128>(my_index,
+                                                         my_csum,
+                                                         num_bins,
+                                                         hist,
+                                                         nx_below_threshold,
+                                                         max_threshold,
+                                                         threshold,
+                                                         shift,
+                                                         topk);
+          break;
+        case 256:
+          select_best_index_for_next_threshold_core<256>(my_index,
+                                                         my_csum,
+                                                         num_bins,
+                                                         hist,
+                                                         nx_below_threshold,
+                                                         max_threshold,
+                                                         threshold,
+                                                         shift,
+                                                         topk);
+          break;
+        case 512:
+          select_best_index_for_next_threshold_core<512>(my_index,
+                                                         my_csum,
+                                                         num_bins,
+                                                         hist,
+                                                         nx_below_threshold,
+                                                         max_threshold,
+                                                         threshold,
+                                                         shift,
+                                                         topk);
+          break;
+        case 1024:
+          select_best_index_for_next_threshold_core<1024>(my_index,
+                                                          my_csum,
+                                                          num_bins,
+                                                          hist,
+                                                          nx_below_threshold,
+                                                          max_threshold,
+                                                          threshold,
+                                                          shift,
+                                                          topk);
+          break;
+      }
     }
   }
   if (threadIdx.x < num_bins) {
@@ -490,7 +516,7 @@ RAFT_DEVICE_INLINE_FUNCTION void output_index_below_threshold(const uint32_t top
 
       struct u32_vector u32_vec;
       struct u16_vector u16_vec;
-      if (sizeof(T) == 4) {
+      if constexpr (sizeof(T) == 4) {
         load_u32_vector<vecLen>(u32_vec, (const uint32_t*)x, iv);
       } else {
         load_u16_vector<vecLen>(u16_vec, (const uint16_t*)x, iv);
@@ -501,10 +527,12 @@ RAFT_DEVICE_INLINE_FUNCTION void output_index_below_threshold(const uint32_t top
         if (ivu >= nx) break;
 
         const uint8_t mask = (uint8_t)0x1 << (v + u);
-        if ((stateBitLen == 8) && (iState & mask)) continue;
+        if constexpr (stateBitLen == 8) {
+          if (iState & mask) continue;
+        }
 
         uint32_t xi;
-        if (sizeof(T) == 4) {
+        if constexpr (sizeof(T) == 4) {
           xi = get_element_from_u32_vector<vecLen>(u32_vec, u);
         } else {
           xi = get_element_from_u16_vector<vecLen>(u16_vec, u);
@@ -600,7 +628,12 @@ RAFT_INLINE_FUNCTION constexpr uint32_t get_state_size(uint32_t len_x)
 }
 
 //
-template <int stateBitLen, int vecLen, int maxTopk, int numSortThreads, class ValT>
+template <int stateBitLen,
+          int vecLen,
+          int maxTopk,
+          int numSortThreads,
+          class ValT,
+          uint32_t BlockDimX = 0>
 RAFT_DEVICE_INLINE_FUNCTION void topk_cta_11_core(uint32_t topk,
                                                   uint32_t len_x,
                                                   const uint32_t* _x,    // [size_batch, ld_x,]
@@ -643,8 +676,7 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_cta_11_core(uint32_t topk,
   //
   // Search for the maximum threshold that satisfies "(x < threshold).sum() <= topk".
   //
-#pragma unroll
-  for (int j = 0; j < 3; j += 1) {
+  auto run_radix_pass = [&](int j) {
     uint32_t num_bins;
     uint32_t shift;
 
@@ -661,19 +693,32 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_cta_11_core(uint32_t topk,
                                                     state,
                                                     smem_out_vals,
                                                     output_count);
-    select_best_index_for_next_threshold(topk,
-                                         threshold,
-                                         hint,
-                                         nx_below_threshold,
-                                         num_bins,
-                                         shift,
-                                         hist,
-                                         best_index + j,
-                                         best_csum + j);
+    select_best_index_for_next_threshold<BlockDimX>(topk,
+                                                    threshold,
+                                                    hint,
+                                                    nx_below_threshold,
+                                                    num_bins,
+                                                    shift,
+                                                    hist,
+                                                    best_index + j,
+                                                    best_csum + j);
 
     threshold += (best_index[j] << shift);
     nx_below_threshold += best_csum[j];
-    if (nx_below_threshold == topk) break;
+    return nx_below_threshold == topk;
+  };
+  if constexpr (BlockDimX != 0) {
+    // Keep the radix passes rolled in standalone kern_topk_cta_11 so update_histogram and
+    // BlockScan are emitted once per kernel rather than duplicated per pass.
+#pragma unroll 1
+    for (int j = 0; j < 3; j += 1) {
+      if (run_radix_pass(j)) break;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 3; j += 1) {
+      if (run_radix_pass(j)) break;
+    }
   }
 
   if ((_hint != NULL) && (thread_id == 0)) { *_hint = min(threshold, hint); }
@@ -887,7 +932,8 @@ __launch_bounds__(1024, 1) RAFT_KERNEL
                 "maxTopk * sizeof(ValT) must be smaller or equal to 8192 byte");
   __shared__ uint32_t _smem[smem_len];
 
-  topk_cta_11_core<stateBitLen, vecLen, maxTopk, numSortThreads, ValT>(
+  assert(blockDim.x == NUM_THREADS);
+  topk_cta_11_core<stateBitLen, vecLen, maxTopk, numSortThreads, ValT, NUM_THREADS>(
     topk,
     len_x,
     (_x == NULL ? NULL : _x + i_batch * ld_x),
