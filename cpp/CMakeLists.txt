@@ -361,9 +361,16 @@ if(NOT BUILD_CPU_ONLY)
     INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src"
               "${CMAKE_CURRENT_SOURCE_DIR}/../c/include"
   )
+  # Single-arch JIT-LTO targets already receive -Xfatbin=--compress-all from rtcx and do not benefit
+  # from multi-arch -Xfatbin=--concat (which also changes nvcc cache keys).
+  set(_cuvs_jit_lto_cuda_flags ${CUVS_CUDA_FLAGS})
+  list(REMOVE_ITEM _cuvs_jit_lto_cuda_flags -Xfatbin=--concat -Xfatbin=-compress-all
+       -Xfatbin=--compress-all
+  )
   target_compile_options(
-    jit_lto_kernel_usage_requirements INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
-                                                "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+    jit_lto_kernel_usage_requirements
+    INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+              "$<$<COMPILE_LANGUAGE:CUDA>:${_cuvs_jit_lto_cuda_flags}>"
   )
   target_compile_features(jit_lto_kernel_usage_requirements INTERFACE cuda_std_20)
   target_link_libraries(
