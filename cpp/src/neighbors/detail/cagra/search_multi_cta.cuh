@@ -4,11 +4,9 @@
  */
 #pragma once
 
-#include "../neighbors_device_intrinsics.cuh"
-#include "bitonic.hpp"
-#include "device_memory_ops.hpp"
 #include "hashmap.hpp"
 #include "search_multi_cta_kernel.cuh"
+#include "search_multi_kernel_helpers.cuh"
 #include "search_plan.cuh"
 #include "topk_for_cagra/topk.h"  // TODO replace with raft topk if possible
 #include "utils.hpp"
@@ -23,13 +21,9 @@
 
 #include <cuvs/distance/distance.hpp>
 
-#include <raft/linalg/map.cuh>
-
-// TODO: This shouldn't be invoking anything in spatial/knn
-#include "../ann_utils.cuh"
-
 #include <raft/util/cuda_rt_essentials.hpp>
-#include <raft/util/cudart_utils.hpp>  // RAFT_CUDA_TRY_NOT_THROW is used TODO(tfeher): consider moving this to cuda_rt_essentials.hpp
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>  // RAFT_CUDA_TRY_NOT_THROW is used TODO(tfeher): consider moving this to cuda_rt_essentials.hpp
 
 #include <rmm/device_uvector.hpp>
 
@@ -122,11 +116,11 @@ struct search
     search_width                            = 1;
     RAFT_LOG_DEBUG("params.itopk_size: %lu", (uint64_t)params.itopk_size);
     RAFT_LOG_DEBUG("global_itopk_size: %lu", (uint64_t)global_itopk_size);
-    num_cta_per_query =
-      max(params.search_width, raft::ceildiv(global_itopk_size, (size_t)multi_cta_itopk_size));
-    result_buffer_size = itopk_size + (search_width * graph_degree);
-    typedef raft::Pow2<32> AlignBytes;
-    unsigned result_buffer_size_32 = AlignBytes::roundUp(result_buffer_size);
+    num_cta_per_query = std::max(
+      params.search_width,
+      raft::div_rounding_up_safe(global_itopk_size, static_cast<size_t>(multi_cta_itopk_size)));
+    result_buffer_size             = itopk_size + (search_width * graph_degree);
+    unsigned result_buffer_size_32 = raft::round_up_safe<unsigned>(result_buffer_size, 32u);
     // constexpr unsigned max_result_buffer_size = 256;
     RAFT_EXPECTS(result_buffer_size_32 <= 256, "Result buffer size cannot exceed 256");
 
@@ -265,21 +259,11 @@ struct search
                      NULL,
                      stream);
     if (source_indices_ptr != nullptr) {
-      raft::linalg::map(
-        res,
-        raft::make_device_matrix_view<OutputIndexT, int64_t>(topk_indices_ptr, num_queries, topk),
-        [source_indices_ptr] __device__(IndexT x) {
-          return static_cast<OutputIndexT>(source_indices_ptr[x]);
-        },
-        raft::make_device_matrix_view<const IndexT, int64_t>(
-          output_indices_ptr, num_queries, topk));
+      gather_source_indices(
+        res, topk_indices_ptr, source_indices_ptr, output_indices_ptr, topk, num_queries, topk);
     } else if constexpr (kNeedIndexCopy) {
-      raft::linalg::map(
-        res,
-        raft::make_device_matrix_view<OutputIndexT, int64_t>(topk_indices_ptr, num_queries, topk),
-        raft::cast_op<OutputIndexT>{},
-        raft::make_device_matrix_view<const IndexT, int64_t>(
-          output_indices_ptr, num_queries, topk));
+      multi_kernel_search::batched_memcpy(
+        topk_indices_ptr, topk, output_indices_ptr, topk, topk, num_queries, stream);
     }
   }
 

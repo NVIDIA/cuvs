@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../ivf_common.cuh"
 #include "graph_core.cuh"
 #include "graph_shared.cuh"
+#include "search_multi_kernel_helpers.cuh"
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/operators.hpp>
@@ -231,5 +233,132 @@ CUVS_EXPORT void decode_partition_results(raft::resources const& res,
                                 per_partition_topk,
                                 topk);
 }
+
+CUVS_EXPORT void postprocess_distances_float(raft::resources const& res,
+                                             float* out,
+                                             const float* in,
+                                             cuvs::distance::DistanceType metric,
+                                             uint32_t n_queries,
+                                             uint32_t topk,
+                                             float scaling_factor,
+                                             bool account_for_max_close)
+{
+  cuvs::neighbors::ivf::detail::postprocess_distances(
+    res, out, in, metric, n_queries, topk, scaling_factor, account_for_max_close);
+}
+
+namespace {
+
+template <typename OutputIdxT>
+__global__ void gather_source_indices_kernel(OutputIdxT* dst,
+                                             const uint32_t* source_indices,
+                                             const uint32_t* src_indices,
+                                             std::size_t ld_src,
+                                             uint32_t num_queries,
+                                             uint32_t topk)
+{
+  const std::size_t total = static_cast<std::size_t>(num_queries) * topk;
+  for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total;
+       idx += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    const std::size_t q = idx / topk;
+    const std::size_t j = idx % topk;
+    dst[idx]            = static_cast<OutputIdxT>(source_indices[src_indices[q * ld_src + j]]);
+  }
+}
+
+template <typename OutputIdxT>
+void gather_source_indices_impl(raft::resources const& res,
+                                OutputIdxT* dst,
+                                const uint32_t* source_indices,
+                                const uint32_t* src_indices,
+                                std::size_t ld_src,
+                                uint32_t num_queries,
+                                uint32_t topk)
+{
+  const std::size_t total = static_cast<std::size_t>(num_queries) * topk;
+  if (total == 0) { return; }
+  constexpr uint32_t kThreads = 256;
+  const uint32_t blocks       = static_cast<uint32_t>(
+    std::min<std::size_t>(raft::ceildiv<std::size_t>(total, kThreads), 65535));
+  gather_source_indices_kernel<OutputIdxT>
+    <<<blocks, kThreads, 0, raft::resource::get_cuda_stream(res).get()>>>(
+      dst, source_indices, src_indices, ld_src, num_queries, topk);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+}  // namespace
+
+CUVS_EXPORT void gather_source_indices(raft::resources const& res,
+                                       uint32_t* dst,
+                                       const uint32_t* source_indices,
+                                       const uint32_t* src_indices,
+                                       std::size_t ld_src,
+                                       uint32_t num_queries,
+                                       uint32_t topk)
+{
+  gather_source_indices_impl(res, dst, source_indices, src_indices, ld_src, num_queries, topk);
+}
+
+CUVS_EXPORT void gather_source_indices(raft::resources const& res,
+                                       int64_t* dst,
+                                       const uint32_t* source_indices,
+                                       const uint32_t* src_indices,
+                                       std::size_t ld_src,
+                                       uint32_t num_queries,
+                                       uint32_t topk)
+{
+  gather_source_indices_impl(res, dst, source_indices, src_indices, ld_src, num_queries, topk);
+}
+
+template CUVS_EXPORT void set_value_batch<uint32_t>(uint32_t* const,
+                                                    const std::size_t,
+                                                    const uint32_t,
+                                                    const std::size_t,
+                                                    const std::size_t,
+                                                    cudaStream_t);
+
+namespace multi_kernel_search {
+template CUVS_EXPORT void set_value<uint32_t>(uint32_t* const, const uint32_t, cudaStream_t);
+template CUVS_EXPORT void set_value<uint32_t>(uint32_t* const,
+                                              const uint32_t,
+                                              const std::size_t,
+                                              cudaStream_t);
+template CUVS_EXPORT void pickup_next_parents<uint32_t>(uint32_t* const,
+                                                        const std::size_t,
+                                                        const std::size_t,
+                                                        const std::size_t,
+                                                        uint32_t* const,
+                                                        const std::size_t,
+                                                        const std::size_t,
+                                                        uint32_t* const,
+                                                        const std::size_t,
+                                                        const std::size_t,
+                                                        std::uint32_t* const,
+                                                        cudaStream_t);
+template CUVS_EXPORT void remove_parent_bit<uint32_t>(
+  const std::uint32_t, const std::uint32_t, uint32_t* const, const std::uint32_t, cudaStream_t);
+template CUVS_EXPORT void batched_memcpy<uint32_t, uint32_t>(uint32_t* const,
+                                                             const uint64_t,
+                                                             const uint32_t* const,
+                                                             const uint64_t,
+                                                             const uint64_t,
+                                                             const uint64_t,
+                                                             cudaStream_t);
+template CUVS_EXPORT void batched_memcpy<int64_t, uint32_t>(int64_t* const,
+                                                            const uint64_t,
+                                                            const uint32_t* const,
+                                                            const uint64_t,
+                                                            const uint64_t,
+                                                            const uint64_t,
+                                                            cudaStream_t);
+template CUVS_EXPORT void batched_memcpy<float, float>(float* const,
+                                                       const uint64_t,
+                                                       const float* const,
+                                                       const uint64_t,
+                                                       const uint64_t,
+                                                       const uint64_t,
+                                                       cudaStream_t);
+}  // namespace multi_kernel_search
 
 }  // namespace cuvs::neighbors::cagra::detail

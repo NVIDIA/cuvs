@@ -1,10 +1,13 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
+#ifdef __CUDACC__
 #include "topk_for_cagra/topk_core.cuh"
+#endif
+#include <cstdint>
 
 namespace cuvs::neighbors::cagra::detail {
 namespace single_cta_search {
@@ -16,6 +19,7 @@ struct topk_by_radix_sort_base {
   static constexpr uint32_t smem_size(uint32_t max_itopk) { return max_itopk * 2 + 2048 + 8; }
 };
 
+#ifdef __CUDACC__
 RAFT_DEVICE_INLINE_FUNCTION void topk_cta_11_core_wrapper_256(uint32_t topk,
                                                               uint32_t len_x,
                                                               const uint32_t* _x,
@@ -52,8 +56,11 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_cta_11_core_wrapper_512(uint32_t topk,
                    uint32_t>(topk, len_x, _x, _in_vals, _y, _out_vals, state, _hints, sort, _smem);
 }
 
+#endif  // __CUDACC__
+
 template <class IdxT>
 struct topk_by_radix_sort : topk_by_radix_sort_base {
+#ifdef __CUDACC__
   RAFT_DEVICE_INLINE_FUNCTION void operator()(uint32_t max_itopk,
                                               uint32_t topk,
                                               uint32_t len_x,
@@ -99,6 +106,7 @@ struct topk_by_radix_sort : topk_by_radix_sort_base {
       }
     }
   }
+#endif  // __CUDACC__
 };
 
 }  // namespace single_cta_search

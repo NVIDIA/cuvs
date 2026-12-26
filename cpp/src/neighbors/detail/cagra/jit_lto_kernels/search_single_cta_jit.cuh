@@ -339,7 +339,8 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
   __syncthreads();
   // Move invalid index items to the end of the buffer without sorting the entire buffer
-  using scan_op_t    = cub::WarpScan<unsigned>;
+  using scan_op_t = cub::WarpScan<unsigned>;
+  static_assert(sizeof(typename scan_op_t::TempStorage) <= 1);
   auto& temp_storage = *reinterpret_cast<typename scan_op_t::TempStorage*>(smem_work_ptr);
 
   constexpr std::uint32_t warp_size = 32;

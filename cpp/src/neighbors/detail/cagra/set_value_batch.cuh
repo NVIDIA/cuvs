@@ -1,13 +1,27 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
-#include <cuda_runtime.h>
+#include <cuvs/core/export.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <cuda_runtime.h>
+
 namespace cuvs::neighbors::cagra::detail {
+
+template <class T>
+void set_value_batch(T* const dev_ptr,
+                     const std::size_t ld,
+                     const T val,
+                     const std::size_t count,
+                     const std::size_t batch_size,
+                     cudaStream_t cuda_stream);
+
+#ifdef __CUDACC__
 
 template <class T>
 __global__ void set_value_batch_kernel(T* const dev_ptr,
@@ -36,5 +50,14 @@ void set_value_batch(T* const dev_ptr,
   set_value_batch_kernel<T>
     <<<grid_size, block_size, 0, cuda_stream>>>(dev_ptr, ld, val, count, batch_size);
 }
+
+#endif  // __CUDACC__
+
+extern template CUVS_EXPORT void set_value_batch<uint32_t>(uint32_t* const,
+                                                           const std::size_t,
+                                                           const uint32_t,
+                                                           const std::size_t,
+                                                           const std::size_t,
+                                                           cudaStream_t);
 
 }  // namespace cuvs::neighbors::cagra::detail

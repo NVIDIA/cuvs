@@ -24,18 +24,14 @@
 #include <cuvs/distance/distance.hpp>
 
 #include <cuvs/neighbors/cagra.hpp>
-// TODO: Fix these when ivf methods are moved over
-#include "../../ivf_common.cuh"
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/selection/select_k.hpp>
 
-// TODO: This shouldn't be calling spatial/knn apis
-#include "../ann_utils.cuh"
+#include "../ann_mapping.cuh"
 
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/matrix_vector_op.cuh>
-#include <raft/linalg/norm.cuh>
+#ifdef __CUDACC__
 #include <raft/linalg/reduce.cuh>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -55,6 +51,15 @@ CUVS_EXPORT void cosine_postprocess_distances(raft::resources const& res,
                                               const float* query_norms,
                                               int64_t n_queries,
                                               int64_t k);
+
+CUVS_EXPORT void postprocess_distances_float(raft::resources const& res,
+                                             float* out,
+                                             const float* in,
+                                             cuvs::distance::DistanceType metric,
+                                             uint32_t n_queries,
+                                             uint32_t topk,
+                                             float scaling_factor,
+                                             bool account_for_max_close);
 
 CUVS_EXPORT void transpose_partition_distances(raft::resources const& res,
                                                const float* src,
@@ -94,6 +99,7 @@ void compute_scaled_row_l2_norms(
     cuvs::core::detail::row_l2_norm(res, data, norms, n_rows, n_cols, true);
     if constexpr (kScale != 1.0f) { scale_float_vector(res, norms, n_rows, 1.0f / kScale); }
   } else {
+#ifdef __CUDACC__
     auto scaled_sq_op = raft::compose_op(
       raft::sq_op{}, raft::div_const_op<float>{float(kScale)}, raft::cast_op<float>());
     raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
@@ -105,6 +111,9 @@ void compute_scaled_row_l2_norms(
       scaled_sq_op,
       raft::add_op(),
       raft::sqrt_op{});
+#else
+    RAFT_FAIL("Unsupported data type for compute_scaled_row_l2_norms in host-only TU");
+#endif
   }
 }
 
@@ -358,14 +367,14 @@ void search_main(raft::resources const& res,
                                  distances.extent(0),
                                  distances.extent(1));
   } else {
-    cuvs::neighbors::ivf::detail::postprocess_distances(res,
-                                                        dist_out,
-                                                        dist_in,
-                                                        index.metric(),
-                                                        distances.extent(0),
-                                                        distances.extent(1),
-                                                        kScale,
-                                                        true);
+    postprocess_distances_float(res,
+                                dist_out,
+                                dist_in,
+                                index.metric(),
+                                distances.extent(0),
+                                distances.extent(1),
+                                kScale,
+                                true);
   }
 }
 /** @} */  // end group cagra
@@ -576,14 +585,14 @@ void search_multi_partition(
         cosine_postprocess_distances(
           res, slice_ptr, query_norms, chunk_queries, per_partition_topk);
       } else {
-        cuvs::neighbors::ivf::detail::postprocess_distances(res,
-                                                            slice_ptr,
-                                                            slice_ptr,
-                                                            indices[i]->metric(),
-                                                            chunk_queries,
-                                                            per_partition_topk,
-                                                            kScale,
-                                                            true);
+        postprocess_distances_float(res,
+                                    slice_ptr,
+                                    slice_ptr,
+                                    indices[i]->metric(),
+                                    chunk_queries,
+                                    per_partition_topk,
+                                    kScale,
+                                    true);
       }
     }
 

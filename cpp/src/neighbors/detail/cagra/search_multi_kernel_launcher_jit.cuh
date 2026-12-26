@@ -17,6 +17,7 @@
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/logger.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 #include <rtcx/algorithm_launcher.hpp>
 
@@ -161,7 +162,8 @@ void apply_filter_jit(const SourceIndexT* source_indices_ptr,
   const auto effective_query_id_offset = query_id_offset + filter_payload.query_id_offset;
 
   const std::uint32_t block_size = 256;
-  const std::uint32_t grid_size  = raft::ceildiv(num_queries * result_buffer_size, block_size);
+  const std::uint32_t grid_size =
+    raft::div_rounding_up_safe(num_queries * result_buffer_size, block_size);
 
   raft::launch_kernel(
     cuda_stream,

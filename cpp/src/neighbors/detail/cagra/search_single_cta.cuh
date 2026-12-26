@@ -4,14 +4,10 @@
  */
 #pragma once
 
-#include "../neighbors_device_intrinsics.cuh"
-#include "bitonic.hpp"
-#include "device_memory_ops.hpp"
 #include "hashmap.hpp"
 #include "search_plan.cuh"
 #include "search_single_cta_kernel.cuh"
 #include "topk_by_radix.cuh"
-#include "topk_for_cagra/topk.h"  // TODO replace with raft topk
 #include "utils.hpp"
 #include <neighbors/detail/cagra/compute_distance-ext.cuh>
 
@@ -21,14 +17,12 @@
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
 
-// TODO: This shouldn't be invoking anything from spatial/knn
-#include "../ann_utils.cuh"
-
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>  // RAFT_CUDA_TRY_NOT_THROW is used TODO(tfeher): consider moving this to cuda_rt_essentials.hpp
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <iostream>
 #include <memory>
@@ -115,8 +109,7 @@ struct search
     num_itopk_candidates = search_width * graph_degree;
     result_buffer_size   = itopk_size + num_itopk_candidates;
 
-    typedef raft::Pow2<32> AlignBytes;
-    unsigned result_buffer_size_32 = AlignBytes::roundUp(result_buffer_size);
+    unsigned result_buffer_size_32 = raft::round_up_safe<unsigned>(result_buffer_size, 32u);
 
     constexpr unsigned max_itopk = 512;
     RAFT_EXPECTS(itopk_size <= max_itopk, "itopk_size cannot be larger than %u", max_itopk);
@@ -153,10 +146,10 @@ struct search
     }
 
     if (!std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>) {
-      // For filtering postprocess
-      using scan_op_t = cub::WarpScan<unsigned>;
+      // cub::WarpScan<unsigned>::TempStorage is WarpScanShfl::TempStorage (cub::NullType, 1 byte)
+      constexpr std::uint32_t kFilterWarpScanSmemBytes = 1;
       additional_smem_size =
-        std::max<std::uint32_t>(additional_smem_size, sizeof(scan_op_t::TempStorage));
+        std::max<std::uint32_t>(additional_smem_size, kFilterWarpScanSmemBytes);
     }
 
     smem_size = base_smem_size + additional_smem_size;
@@ -289,9 +282,10 @@ struct search
     uint32_t topk,
     SAMPLE_FILTER_T sample_filter)
   {
-    cudaStream_t stream                 = raft::resource::get_cuda_stream(res).get();
-    constexpr uintptr_t kOutputIndexTag = raft::Pow2<sizeof(OutputIndexT)>::Log2;
-    const auto result_indices_uintptr   = reinterpret_cast<uintptr_t>(result_indices_ptr);
+    cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+    constexpr uintptr_t kOutputIndexTag =
+      static_cast<uintptr_t>(std::countr_zero(sizeof(OutputIndexT)));
+    const auto result_indices_uintptr = reinterpret_cast<uintptr_t>(result_indices_ptr);
     static_assert(kOutputIndexTag <= 3, "OutputIndexT can't be more than 8 bytes");
     if constexpr (kOutputIndexTag <= 1) {
       // NB: there's no need for runtime check here for larger OutputIndexT naturally aligned
