@@ -7,8 +7,8 @@
 
 #include <cstdint>
 
-#include "../compute_distance.hpp"
-#include <cuvs/distance/distance.hpp>
+#include "../dataset_descriptor_base.hpp"
+#include <cuvs/distance/distance_type.hpp>
 
 namespace cuvs::neighbors::cagra::detail {
 

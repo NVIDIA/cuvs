@@ -7,11 +7,11 @@
 
 #include "extern_device_functions.cuh"
 
+#include "../../ann_mapping.cuh"
 #include "../../neighbors_device_intrinsics.cuh"
-#include "../compute_distance_standard-impl.cuh"
-#include "../compute_distance_standard.hpp"
-#include "../compute_distance_vpq-impl.cuh"
-#include "../compute_distance_vpq.hpp"
+#define CUVS_CAGRA_JIT_LTO_STANDALONE
+#include "../dataset_descriptor_device.cuh"
+#undef CUVS_CAGRA_JIT_LTO_STANDALONE
 #include "../device_memory_ops.hpp"
 
 #include <raft/util/integer_utils.hpp>

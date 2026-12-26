@@ -4,9 +4,6 @@
  */
 #pragma once
 
-#ifdef __CUDACC__
-#include "../../../sample_filter.cuh"  // bitset_filter, none_sample_filter
-#endif
 #include "../../sample_filter_data.cuh"
 
 #include <cstdint>

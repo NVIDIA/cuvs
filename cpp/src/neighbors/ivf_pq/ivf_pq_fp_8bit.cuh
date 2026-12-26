@@ -5,24 +5,12 @@
 
 #pragma once
 
-#include <cuvs/neighbors/ivf_pq.hpp>
-
 #include <raft/core/detail/macros.hpp>
-#include <raft/core/device_mdarray.hpp>
-#include <raft/core/logger.hpp>
-#include <raft/core/nvtx.hpp>
-#include <raft/core/operators.hpp>
-#include <raft/core/resources.hpp>
-#include <raft/util/cudart_utils.hpp>
-#ifdef __CUDACC__
-#include <raft/util/cuda_utils.cuh>
-#include <raft/util/vectorized.cuh>
-#endif
-#include <cmath>
-
-#include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda_fp16.h>
+
+#include <cmath>
+#include <cstdint>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

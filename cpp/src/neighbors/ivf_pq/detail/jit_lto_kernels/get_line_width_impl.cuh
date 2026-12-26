@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,9 +7,8 @@
 
 #include <cstdint>
 
-#include <raft/util/cudart_utils.hpp>
-
-#include <cuvs/neighbors/ivf_pq.hpp>
+#include "ivf_pq_device_types.cuh"
+#include <raft/util/integer_utils.hpp>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

@@ -6,7 +6,7 @@
 
 #include <raft/core/detail/macros.hpp>
 #ifdef __CUDACC__
-#include "utils.hpp"
+#include "device_utils.hpp"
 
 // TODO: This shouldn't be invoking anything from detail outside of neighbors/
 #include <raft/util/device_atomics.cuh>

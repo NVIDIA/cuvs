@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,12 @@
 
 #include "block_sort.cuh"
 #include "device_functions.cuh"
+
+#include <raft/util/device_atomics.cuh>
+
+#include <raft/util/device_atomics.cuh>
+
+#include <raft/util/device_atomics.cuh>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

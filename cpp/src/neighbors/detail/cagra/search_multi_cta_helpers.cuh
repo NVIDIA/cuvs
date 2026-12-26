@@ -1,13 +1,13 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <neighbors/detail/cagra/bitonic.hpp>
+#include <neighbors/detail/cagra/device_utils.hpp>
 #include <neighbors/detail/cagra/hashmap.hpp>
-#include <neighbors/detail/cagra/utils.hpp>
 #include <raft/core/operators.hpp>
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {

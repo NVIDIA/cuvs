@@ -7,10 +7,15 @@
 
 #include <cstdint>
 
-#include <cuvs/neighbors/ivf_pq.hpp>
-#ifdef __CUDACC__
-#include <neighbors/sample_filter.cuh>
-#endif
+#include <cuvs/core/export.hpp>
+
+namespace CUVS_EXPORT cuvs {
+namespace neighbors {
+namespace ivf_pq {
+enum class codebook_gen;
+}  // namespace ivf_pq
+}  // namespace neighbors
+}  // namespace CUVS_EXPORT cuvs
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

@@ -5,8 +5,8 @@
 
 #pragma once
 
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 
 #include <neighbors/detail/cagra/multi_partition_desc.hpp>
 #include <neighbors/detail/cagra/search_multi_cta_helpers.cuh>

@@ -10,8 +10,8 @@
 #include "../../neighbors_device_intrinsics.cuh"
 #include "../bitonic.hpp"
 #include "../device_memory_ops.hpp"
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 
 #include <raft/util/warp_primitives.cuh>
 #endif

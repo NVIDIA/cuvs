@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include "../utils.hpp"
+#include "../device_utils.hpp"
 #include "topk.h"
 
 #include <cub/block/block_scan.cuh>
