@@ -525,6 +525,8 @@ Use brute-force instead when exact results are required or the dataset is small 
 
 ## Interoperability with HNSW
 
+For a Faiss Python example and matching cuVS Bench configurations, see [HNSW to CAGRA with Faiss](/user-guide/api-guides/indexing-guide/hnsw-to-cagra-with-faiss).
+
 NVIDIA cuVS can convert a CAGRA graph to an HNSW graph. This lets the GPU build the graph while the CPU handles search later. This is useful when GPUs are available for indexing, but production search runs on CPUs.
 
 If the graph is being serialized or converted to HNSW right after build, avoid keeping the dataset attached to the CAGRA index when the binding exposes that option. In C++, for example, set `attach_dataset_on_build` to `false`.
