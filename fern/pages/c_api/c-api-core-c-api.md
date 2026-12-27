@@ -554,7 +554,7 @@ size_t initial_pool_size_bytes,
 size_t max_pool_size_bytes);
 ```
 
-initial_pool_size_bytes are reserved here. The pool grows on demand up to max_pool_size_bytes, which must be at least initial_pool_size_bytes. An allocation that does not fit within the maximum returns an error and does not fall back to cudaMallocHost. Destroy drops this handle. The pool is released when its last copy is gone; a cuvsResources_t that was given the pool holds its own copy.
+initial_pool_size_bytes are reserved here. The pool grows on demand up to max_pool_size_bytes, which must be at least initial_pool_size_bytes. CUDA may round that maximum up to the pool's allocation chunk. An allocation that does not fit within the rounded maximum returns an error and does not fall back to cudaMallocHost. Destroy drops this handle. The pool is released when its last copy is gone; a cuvsResources_t that was given the pool holds its own copy.
 
 **Parameters**
 
@@ -562,7 +562,7 @@ initial_pool_size_bytes are reserved here. The pool grows on demand up to max_po
 | --- | --- | --- | --- |
 | `pool` | out | [`cuvsPinnedMemoryPool_t*`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | The new pool handle |
 | `initial_pool_size_bytes` | in | `size_t` | Bytes reserved at creation |
-| `max_pool_size_bytes` | in | `size_t` | Maximum size, in bytes |
+| `max_pool_size_bytes` | in | `size_t` | Requested maximum size, in bytes. CUDA may round it up. |
 
 **Returns**
 
@@ -643,7 +643,7 @@ cuvsError_t cuvsResourcesSetPinnedMemoryPool(cuvsResources_t res,
 cuvsPinnedMemoryPool_t pool);
 ```
 
-cuVS calls that take this resources, and cuvsResourcesPinnedAlloc, then draw from the pool and share its maximum. The caller's handle stays valid. cuvsRMMHostAlloc is unchanged. Not calling this leaves internal pinned allocations on one cudaMallocHost per call.
+cuVS calls that take this resources, and cuvsResourcesPinnedAlloc, then draw from the pool and share its maximum. The caller's handle stays valid. cuvsRMMHostAlloc is unchanged. Not calling this leaves internal pinned allocations on one cudaMallocHost per call. Free outstanding cuvsResourcesPinnedAlloc pointers on this resources first. cuvsResourcesPinnedFree uses the allocator installed at free time, and cuVS internals do the same.
 
 **Parameters**
 
@@ -687,6 +687,8 @@ Frees pinned host memory allocated by cuvsResourcesPinnedAlloc on this resources
 ```c
 cuvsError_t cuvsResourcesPinnedFree(cuvsResources_t res, void* ptr, size_t bytes);
 ```
+
+Uses the pinned allocator installed on this resources at free time.
 
 **Parameters**
 

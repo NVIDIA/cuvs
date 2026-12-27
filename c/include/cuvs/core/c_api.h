@@ -324,14 +324,15 @@ typedef uintptr_t cuvsPinnedMemoryPool_t;
  * @brief Creates a pinned host pool.
  *
  * initial_pool_size_bytes are reserved here. The pool grows on demand up to
- * max_pool_size_bytes, which must be at least initial_pool_size_bytes. An allocation that does
- * not fit within the maximum returns an error and does not fall back to cudaMallocHost.
- * Destroy drops this handle. The pool is released when its last copy is gone; a cuvsResources_t
- * that was given the pool holds its own copy.
+ * max_pool_size_bytes, which must be at least initial_pool_size_bytes. CUDA may round that
+ * maximum up to the pool's allocation chunk. An allocation that does not fit within the rounded
+ * maximum returns an error and does not fall back to cudaMallocHost. Destroy drops this handle.
+ * The pool is released when its last copy is gone; a cuvsResources_t that was given the pool
+ * holds its own copy.
  *
  * @param[out] pool The new pool handle
  * @param[in] initial_pool_size_bytes Bytes reserved at creation
- * @param[in] max_pool_size_bytes Maximum size, in bytes
+ * @param[in] max_pool_size_bytes Requested maximum size, in bytes. CUDA may round it up.
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t cuvsPinnedMemoryPoolCreate(cuvsPinnedMemoryPool_t* pool,
@@ -372,7 +373,9 @@ CUVS_EXPORT cuvsError_t cuvsPinnedMemoryPoolFree(cuvsPinnedMemoryPool_t pool,
  *
  * cuVS calls that take this resources, and cuvsResourcesPinnedAlloc, then draw from the pool and
  * share its maximum. The caller's handle stays valid. cuvsRMMHostAlloc is unchanged. Not calling
- * this leaves internal pinned allocations on one cudaMallocHost per call.
+ * this leaves internal pinned allocations on one cudaMallocHost per call. Free outstanding
+ * cuvsResourcesPinnedAlloc pointers on this resources first. cuvsResourcesPinnedFree uses the
+ * allocator installed at free time, and cuVS internals do the same.
  *
  * @param[in] res cuvsResources_t opaque C handle
  * @param[in] pool Pool handle
@@ -395,6 +398,8 @@ CUVS_EXPORT cuvsError_t cuvsResourcesPinnedAlloc(cuvsResources_t res, void** ptr
 
 /**
  * @brief Frees pinned host memory allocated by cuvsResourcesPinnedAlloc on this resources.
+ *
+ * Uses the pinned allocator installed on this resources at free time.
  * @param[in] res cuvsResources_t opaque C handle
  * @param[in] ptr Pointer from cuvsResourcesPinnedAlloc
  * @param[in] bytes Size passed to cuvsResourcesPinnedAlloc
