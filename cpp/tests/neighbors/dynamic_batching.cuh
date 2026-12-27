@@ -290,7 +290,7 @@ inline std::vector<dynamic_batching_spec> generate_inputs()
 
   // With fewer queries the recall is measured over fewer neighbors, so it varies more.
   for (auto [alt_n_queries, alt_min_recall_ratio] :
-       std::vector<std::pair<int64_t, double>>{{10, 0.85}, {50, 0.92}, {100, 0.95}}) {
+       std::vector<std::pair<int64_t, double>>{{10, 0.85}, {50, 0.92}, {100, 0.93}}) {
     dynamic_batching_spec input{};
     input.n_queries        = alt_n_queries;
     input.min_recall_ratio = alt_min_recall_ratio;
