@@ -38,7 +38,7 @@ jobs:
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
       script: ci/build_cpp.sh
-      matrix_filter: 'map(select((.CUDA_VER == "13.0.3" and .ARCH == "arm64") or (.CUDA_VER == "13.4.3" and .ARCH == "amd64")))'
+      matrix_filter: 'map(select((.CUDA_VER == "12.2.2" and .ARCH == "amd64") or (.CUDA_VER == "13.4.3" and .ARCH == "amd64")))'
       matrix_type: pull-request
   conda-cpp-tests:
     needs: [conda-cpp-build]
@@ -52,7 +52,7 @@ jobs:
     with:
       build_type: pull-request
       script: ci/test_cpp.sh
-      matrix_filter: 'map(select((.CUDA_VER == "13.0.3" and .ARCH == "arm64" and .GPU == "l4") or (.CUDA_VER == "13.4.3" and .ARCH == "amd64" and .GPU == "rtxpro6000")))'
+      matrix_filter: 'map(select((.CUDA_VER == "12.2.2" and .ARCH == "amd64" and .GPU == "l4") or (.CUDA_VER == "13.4.3" and .ARCH == "amd64" and .GPU == "rtxpro6000")))'
       matrix_type: pull-request
   conda-java-build:
     needs: [conda-cpp-build]

@@ -58,6 +58,7 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
   static float[][] dataset;
   // Whether each document of the dataset was indexed with a vector; only those can be hits.
   static boolean[] hasVector;
+  static int vectorCount;
 
   @BeforeClass
   public static void beforeClass() throws Exception {
@@ -80,6 +81,7 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
     int dimensions = random.nextInt(DIMENSIONS_LIMIT) + 1;
     dataset = generateDataset(random, datasetSize, dimensions);
     hasVector = new boolean[datasetSize];
+    vectorCount = 0;
     for (int i = 0; i < datasetSize; i++) {
       Document doc = new Document();
       doc.add(new StringField("id", String.valueOf(i), Field.Store.YES));
@@ -90,6 +92,7 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
       if (!skipVector
           || datasetSize < 100) { // about 10th of the documents shouldn't have a single vector
         hasVector[i] = true;
+        vectorCount++;
         doc.add(new KnnFloatVectorField("vector", dataset[i], VectorSimilarityFunction.EUCLIDEAN));
         doc.add(new KnnFloatVectorField("vector2", dataset[i], VectorSimilarityFunction.EUCLIDEAN));
       }
@@ -114,11 +117,10 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
 
   @Test
   public void testVectorSearch() throws IOException {
+    assumeTrue("Need at least one document with vector", vectorCount > 0);
     Random random = random();
     int numQueries = random.nextInt(NUM_QUERIES_LIMIT) + 1;
-    int topK = Math.min(random.nextInt(TOP_K_LIMIT) + 1, dataset.length);
-
-    if (dataset.length < topK) topK = dataset.length;
+    int topK = Math.min(random.nextInt(TOP_K_LIMIT) + 1, vectorCount);
 
     float[][] queries = generateQueries(random, dataset[0].length, numQueries);
     List<List<Integer>> expected = generateExpectedResults(topK, dataset, queries);
@@ -129,8 +131,6 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
 
     GPUKnnFloatVectorQuery query =
         new GPUKnnFloatVectorQuery("vector", queries[0], topK, null, topK, 1);
-    int correct[] = new int[topK];
-    for (int i = 0; i < topK; i++) correct[i] = expected.get(0).get(i);
 
     ScoreDoc[] hits = searcher.search(query, topK).scoreDocs;
     log.log(Level.FINE, "RESULTS: " + Arrays.toString(hits));
@@ -184,11 +184,10 @@ public class TestCuVSRandomizedVectorSearch extends LuceneTestCase {
   @Test
   public void testVectorSearchWithFilter() throws IOException {
     assumeTrue("cuVS not supported", isSupported());
+    assumeTrue("Need at least one document with vector for filtering test", vectorCount > 0);
 
     Random random = random();
-    int topK = Math.min(random.nextInt(TOP_K_LIMIT) + 1, dataset.length);
-
-    if (dataset.length < topK) topK = dataset.length;
+    int topK = Math.min(random.nextInt(TOP_K_LIMIT) + 1, vectorCount);
 
     // Find a document that has a vector by doing a search first
     GPUKnnFloatVectorQuery unfiltered =
