@@ -2050,6 +2050,11 @@ from_cagra(raft::resources const& res,
       if (batch_i < 0) { continue; }
       const auto i0 = batch_i * max_batch_size;
       const auto i1 = std::min(i0 + max_batch_size, n_rows);
+      // hnswlib's getRandomLevel mutates a shared std::default_random_engine without locking,
+      // so sample levels sequentially before the parallel linklist initialization loop.
+      for (int64_t i = i0; i < i1; i++) {
+        levels[i] = appr_algo->getRandomLevel(appr_algo->mult_);
+      }
 #pragma omp parallel for num_threads(num_threads)
       for (int64_t i = i0; i < i1; i++) {
         // clear the storage (TODO: it's not clear if this is necessary)
@@ -2060,8 +2065,7 @@ from_cagra(raft::resources const& res,
         memcpy(appr_algo->getDataByInternalId(i), source_ptr, appr_algo->data_size_);
         // As we build the index from scratch, we assign labels 1-1 in data order
         *appr_algo->getExternalLabeLp(i) = static_cast<hnswlib::labeltype>(i);
-        int32_t curlevel                 = appr_algo->getRandomLevel(appr_algo->mult_);
-        levels[i]                        = curlevel;
+        const int32_t curlevel           = levels[i];
         if (curlevel) {
           appr_algo->linkLists_[i] =
             (char*)malloc(appr_algo->size_links_per_element_ * curlevel + 1);
