@@ -144,13 +144,20 @@ rapids-logger "Run cuvs-lucene tests against the amd64-built classes"
 # instead of letting it pass without running any. --fail-at-end tests every module
 # even if an earlier one fails.
 pushd java/cuvs-lucene
-MAVEN_TEST_ARGS=(--fail-at-end -Dskip.compile=true -DfailIfNoTests=true)
-if [ "${MIN_JDK}" = true ]; then
-  NEWEST_MODULE="$(find . -maxdepth 1 -type d -name 'lucene-*' -printf '%f\n' | sort -V | tail -1)"
-  rapids-logger "Testing ${NEWEST_MODULE} on JDK ${JDK_VERSION}"
-  MAVEN_TEST_ARGS+=(-pl "${NEWEST_MODULE}")
-fi
-mvn --batch-mode test "${MAVEN_TEST_ARGS[@]}"
+rapids-logger "Repro Flake 2: TestCuVSRandomizedVectorSearch exact failing seed 8071F659C5525787:1478E4BF998EFA14"
+mvn --batch-mode -ntp -pl lucene-10.6 test \
+  -Dskip.compile=true -DfailIfNoTests=true \
+  -Dtest='TestCuVSRandomizedVectorSearch#testVectorSearch' \
+  -Dtests.seed=8071F659C5525787:1478E4BF998EFA14 || true
+
+rapids-logger "Repro Flake 1 (#3082): TestCagraToHnswSerializationAndSearch x 200 iterations"
+mvn --batch-mode -ntp -pl lucene-10.6 test \
+  -Dskip.compile=true -DfailIfNoTests=true \
+  -Dtest='TestCagraToHnswSerializationAndSearch#testCagraToHnswSerializationAndSearch' \
+  -Dtests.iters=200 > /tmp/lucene_3082.log 2>&1 || true
+grep -E "results were not among the closest|Tests run:" /tmp/lucene_3082.log | head -n 60 || true
+echo "Total #3082 assertion failures out of 200:"
+grep -c "results were not among the closest" /tmp/lucene_3082.log || true
 popd
 
 rapids-logger "Test script exiting with value: $EXITCODE"

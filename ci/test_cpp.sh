@@ -59,17 +59,66 @@ EXITCODE=0
 trap "EXITCODE=1" ERR
 set +e
 
-# Run Python build utilities tests (once, in the first shard)
-if [[ "${SHARD}" == "1" ]]; then
-  rapids-logger "Run libcuvs Python build utilities tests"
-  pytest cpp/tests/python
-fi
+# [DO NOT MERGE] Aggressive flaky reproducer for dynamic_batching/cagra_F32.multi_cta/23 and AnnHNSWTest/AnnHNSW_H.AnnHNSW/33
+GT="$CONDA_PREFIX"/bin/gtests/libcuvs
+export KVIKIO_COMPAT_MODE=ON
 
-# Run libcuvs gtests from libcuvs-tests package
-rapids-logger "Run libcuvs tests (shard ${SHARD} of ${NUM_SHARDS})"
-pushd "$CONDA_PREFIX"/bin/gtests/libcuvs
-timeout -v --signal=SIGINT --kill-after=60s 100m ctest -j8 --output-on-failure -I "${SHARD},,${NUM_SHARDS}"
-popd
+rapids-logger "Repro Flake 3a: dynamic_batching/cagra_F32.multi_cta/23 x 200"
+"${GT}/NEIGHBORS_DYNAMIC_BATCHING_TEST" \
+  --gtest_filter='dynamic_batching/cagra_F32.multi_cta/23' \
+  --gtest_repeat=200 > "${RAPIDS_TESTS_DIR}/db_23.log" 2>&1 || true
+python3 - "${RAPIDS_TESTS_DIR}/db_23.log" << 'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+rows = [(float(a), float(b), float(c)) for a, b, c in re.findall(r"recall upstream=([\d.]+), batched=([\d.]+), ratio=([\d.]+)", txt)]
+fails = [r for r in rows if r[2] < 0.95]
+rs = sorted(r[2] for r in rows)
+print(f"DB23_SOLO N={len(rows)} fails(<0.95)={len(fails)} ups=[{min(r[0] for r in rows):.4f}..{max(r[0] for r in rows):.4f}] dyn=[{min(r[1] for r in rows):.4f}..{max(r[1] for r in rows):.4f}] ratio=[{rs[0]:.4f}..{rs[-1]:.4f}] mean={sum(rs)/len(rs):.4f} p01={rs[max(0,len(rs)//100)]:.4f}")
+for f in fails[:20]:
+    print("  FAIL:", f)
+PY
+
+rapids-logger "Repro Flake 3b: dynamic_batching/cagra_F32.multi_cta/* x 10 (single-graph reuse like CI)"
+"${GT}/NEIGHBORS_DYNAMIC_BATCHING_TEST" \
+  --gtest_filter='dynamic_batching/cagra_F32.multi_cta/*' \
+  --gtest_repeat=10 > "${RAPIDS_TESTS_DIR}/db_all.log" 2>&1 || true
+grep -E "FAILED|Expected:|batched recall" "${RAPIDS_TESTS_DIR}/db_all.log" | head -n 40 || true
+python3 - "${RAPIDS_TESTS_DIR}/db_all.log" << 'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+by_case = {}
+for name, nq, k, u, d, rt, req in re.findall(r"dynamic batching (\S+) \(n_queries=(\d+), k=(\d+), conservative_dispatch=\d+\): recall upstream=([\d.]+), batched=([\d.]+), ratio=([\d.]+) \(required >= ([\d.]+)\)", txt):
+    by_case.setdefault((name, int(nq), int(k), float(req)), []).append((float(u), float(d), float(rt)))
+for (name, nq, k, req), vals in sorted(by_case.items(), key=lambda kv: min(x[2] for x in kv[1]))[:12]:
+    rs = sorted(x[2] for x in vals)
+    nf = sum(x[2] < req for x in vals)
+    print(f"DB_ALL {name:16s} nq={nq:4d} k={k:3d} req={req:.3f} n={len(vals)} fails={nf} min_ratio={rs[0]:.4f} mean={sum(rs)/len(rs):.4f}")
+PY
+
+for nt in default 1; do
+  rapids-logger "Repro Flake 4 (OMP=${nt}): AnnHNSWTest/AnnHNSW_H.AnnHNSW/33 x 400"
+  if [[ "${nt}" == "default" ]]; then
+    "${GT}/NEIGHBORS_HNSW_TEST" \
+      --gtest_filter='AnnHNSWTest/AnnHNSW_H.AnnHNSW/33' \
+      --gtest_repeat=400 > "${RAPIDS_TESTS_DIR}/hnsw_${nt}.log" 2>&1 || true
+  else
+    OMP_NUM_THREADS="${nt}" "${GT}/NEIGHBORS_HNSW_TEST" \
+      --gtest_filter='AnnHNSWTest/AnnHNSW_H.AnnHNSW/33' \
+      --gtest_repeat=400 > "${RAPIDS_TESTS_DIR}/hnsw_${nt}.log" 2>&1 || true
+  fi
+  python3 - "${RAPIDS_TESTS_DIR}/hnsw_${nt}.log" "${nt}" << 'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+nt = sys.argv[2]
+recs = [float(x) for x in re.findall(r"Recall = ([\d.]+)", txt)]
+warns = len(re.findall(r"reducing it to", txt))
+rs = sorted(recs)
+fails = [r for r in rs if r < 0.98]
+print(f"HNSW33 OMP={nt:7s} N={len(recs)} fails(<0.98)={len(fails)} small_warn={warns} min={rs[0]:.5f} p01={rs[max(0,len(rs)//100)]:.5f} p05={rs[len(rs)//20]:.5f} mean={sum(rs)/len(rs):.5f} max={rs[-1]:.5f}")
+if fails:
+    print("  FAILS:", [round(x, 5) for x in fails[:20]])
+PY
+done
 
 # Every kernel that was not in the restored cache and had to be linked adds files.
 echo "CUDA JIT cache ${CUDA_CACHE_PATH}: $(find "${CUDA_CACHE_PATH}" -type f | wc -l) files ($(du -sh "${CUDA_CACHE_PATH}" | cut -f1)) after the tests"
