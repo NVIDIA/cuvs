@@ -67,6 +67,38 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 f"C++ benchmark executable not found: {self.executable_path}"
             )
 
+    @staticmethod
+    def _dataset_config(dataset: Dataset, *, search: bool) -> Dict[str, Any]:
+        """Build the dataset section shared by both C++ phases."""
+        if not dataset.base_file:
+            raise ValueError(
+                "dataset.base_file is required (C++ parser requires it)"
+            )
+        if not dataset.query_file:
+            raise ValueError(
+                "dataset.query_file is required (C++ parser requires it)"
+            )
+
+        dataset_config: Dict[str, Any] = {
+            "name": dataset.name,
+            "base_file": dataset.base_file,
+            "query_file": dataset.query_file,
+            "distance": dataset.distance_metric,
+        }
+        if dataset.metadata.get("subset_size") is not None:
+            dataset_config["subset_size"] = dataset.metadata["subset_size"]
+        # Only search uses recall. Supplying IDs also loads them at build time.
+        if search and dataset.groundtruth_neighbors_file:
+            # benchmark.hpp instantiates dataset<T> with int32_t neighbor IDs.
+            if str(dataset.groundtruth_neighbors_file).endswith(".u64bin"):
+                raise ValueError(
+                    "cpp_gbench cannot read .u64bin ground truth (requires int32 IDs)"
+                )
+            dataset_config["groundtruth_neighbors_file"] = (
+                dataset.groundtruth_neighbors_file
+            )
+        return dataset_config
+
     def build(
         self,
         dataset: Dataset,
@@ -131,18 +163,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 success=True,
             )
 
-        # Note: runners.py doesn't validate and lets C++ fail. We validate here for
-        # better Python-side error messages.
-        # C++ requires: name, base_file, query_file, distance (see conf.hpp parse_dataset)
-        # C++ optional: groundtruth_neighbors_file
-        if not dataset.base_file:
-            raise ValueError(
-                "dataset.base_file is required (C++ parser requires it)"
-            )
-        if not dataset.query_file:
-            raise ValueError(
-                "dataset.query_file is required (C++ parser requires it)"
-            )
+        dataset_config = self._dataset_config(dataset, search=False)
 
         # Create temporary JSON config (Google Benchmark format)
         # Structure matches runners.py temp_conf exactly
@@ -155,18 +176,6 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             delete=False,
         ) as f:
             temp_config_path = f.name
-            dataset_config = {
-                "name": dataset.name,
-                "base_file": dataset.base_file,
-                "query_file": dataset.query_file,
-                "distance": dataset.distance_metric,
-            }
-            # groundtruth_neighbors_file is optional in C++
-            if dataset.groundtruth_neighbors_file:
-                dataset_config["groundtruth_neighbors_file"] = (
-                    dataset.groundtruth_neighbors_file
-                )
-
             # Build index list from ALL IndexConfig objects (matches runners.py)
             index_list = [
                 {
@@ -379,18 +388,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 )
             ]
 
-        # Note: runners.py doesn't validate and lets C++ fail. We validate here for
-        # better Python-side error messages.
-        # C++ requires: name, base_file, query_file, distance (see conf.hpp parse_dataset)
-        # C++ optional: groundtruth_neighbors_file (but needed for recall calculation)
-        if not dataset.base_file:
-            raise ValueError(
-                "dataset.base_file is required (C++ parser requires it)"
-            )
-        if not dataset.query_file:
-            raise ValueError(
-                "dataset.query_file is required (C++ parser requires it)"
-            )
+        dataset_config = self._dataset_config(dataset, search=True)
 
         # Create temporary JSON config
         # Structure matches runners.py temp_conf exactly
@@ -403,18 +401,6 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             delete=False,
         ) as f:
             temp_config_path = f.name
-            dataset_config = {
-                "name": dataset.name,
-                "base_file": dataset.base_file,
-                "query_file": dataset.query_file,
-                "distance": dataset.distance_metric,
-            }
-            # groundtruth_neighbors_file is optional in C++, but needed for recall calculation
-            if dataset.groundtruth_neighbors_file:
-                dataset_config["groundtruth_neighbors_file"] = (
-                    dataset.groundtruth_neighbors_file
-                )
-
             # Build index list from ALL IndexConfig objects (matches runners.py)
             index_list = [
                 {

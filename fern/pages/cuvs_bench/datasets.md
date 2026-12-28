@@ -83,13 +83,13 @@ If a dataset does not include ground truth, generate it with `cuvs_bench.generat
 
 ```bash
 # With an existing query file
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --output=groundtruth_dir --queries=/dataset/query.public.10K.fbin
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --output=groundtruth_dir --queries=/dataset/query.public.10K.fbin
 
 # With randomly generated queries
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --output=groundtruth_dir --queries=random --n_queries=10000
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --output=groundtruth_dir --queries=random --n_queries=10000
 
 # With random queries selected from a subset of the dataset
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --nrows=2000000 --output=groundtruth_dir --queries=random-choice --n_queries=10000
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --rows=2000000 --output=groundtruth_dir --queries=random-choice --n_queries=10000
 ```
 
 For billion-scale sources that provide ground truth for only the first 10M or 100M base vectors, use `subset_size` in the dataset configuration so the benchmark uses the matching prefix of the base file.
@@ -122,6 +122,20 @@ For a new dataset, create a descriptor such as `mydataset.yaml`:
 ```
 
 Choose any `name` and pass it as `--dataset`. File paths are relative to `--dataset-path`. The optional `subset_size` uses the first `subset_size` vectors, which lets you benchmark subsets without duplicating base files. Generate separate ground truth for each subset.
+
+To generate ground truth from the same descriptor, select the dataset by name:
+
+```bash
+python -m cuvs_bench.generate_groundtruth --dataset mydata-1M --dataset-path=/path/to/data/folder --dataset-configuration=mydataset.yaml -k 100
+```
+
+The generator uses the configured base and query files, checks `dims`, and applies `subset_size` when present. It maps `euclidean` to squared Euclidean distance. Paths are relative to `--dataset-path`, which defaults to `RAPIDS_DATASET_ROOT_DIR` or the benchmark package’s `run/datasets` directory. Set `groundtruth_distances_file` to choose the distance file. By default, `groundtruth.neighbors.ibin` pairs with `groundtruth.distances.fbin`. Other filenames get a `.distances.fbin` suffix, so `small.ibin` and `large.ibin` can share a directory.
+
+For custom YAML, the benchmark uses the same `subset_size` for build and search unless you specify `--subset-size`. If an override differs from the configured row count (including a full dataset), the benchmark warns and skips recall. For recall, set `subset_size` in the descriptor and generate matching neighbor IDs. Rebuild any index created with a different row count. Use `.ibin` for neighbor IDs through 2,147,483,647 base rows and `.u64bin` above that limit. Distances use `.fbin`. The default `cpp_gbench` backend omits neighbor IDs during build and rejects `.u64bin` during search. Use a Python backend that supports 64-bit IDs for larger bases.
+
+Overrides to rows, columns, queries, type or metric require a separate `--output` directory. In YAML mode, `--cols N` takes the first N features from each base vector. Supply queries of that width or generate them with `--queries random --n_queries 100`.
+
+Run one generator at a time per output pair, with permission to create staging directories beside both files. Run the benchmark only after generation succeeds. The generator stages both files and publishes neighbors last. It updates existing files in place to preserve ownership and access controls. Use regular files without links and regenerate both files after an interrupted write.
 
 Run the custom dataset with:
 

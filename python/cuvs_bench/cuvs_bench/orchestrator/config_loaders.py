@@ -171,8 +171,31 @@ class ConfigLoader(ABC):
         )
         ds_conf_all = self.load_yaml_file(ds_yaml_path)
         ds_conf = self.get_dataset_configuration(dataset, ds_conf_all)
+        # Honor custom descriptors without changing built-in benchmark sizes.
+        subset_size = kwargs.get("subset_size")
+        if subset_size is None and kwargs.get("dataset_configuration"):
+            subset_size = ds_conf.get("subset_size")
+            if subset_size is not None and (
+                type(subset_size) is not int or subset_size <= 0
+            ):
+                raise ValueError("Expected a positive subset size")
+        if (
+            subset_size is not None
+            and subset_size != ds_conf.get("subset_size")
+            and (
+                ds_conf.get("groundtruth_neighbors_file")
+                or ds_conf.get("groundtruth_distances_file")
+            )
+        ):
+            warnings.warn(
+                "Subset override differs from the dataset descriptor. "
+                "Skipping recall. Configure matching ground truth for this subset."
+            )
+            ds_conf = ds_conf.copy()
+            ds_conf.pop("groundtruth_neighbors_file", None)
+            ds_conf.pop("groundtruth_distances_file", None)
         dataset_config = self.build_dataset_config(
-            ds_conf, dataset_path, kwargs.get("subset_size")
+            ds_conf, dataset_path, subset_size
         )
 
         algo_groups = self._discover_algo_groups(
