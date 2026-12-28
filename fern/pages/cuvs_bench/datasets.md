@@ -129,11 +129,11 @@ To generate ground truth from the same descriptor, select the dataset by name:
 python -m cuvs_bench.generate_groundtruth --dataset mydata-1M --dataset-path=/path/to/data/folder --dataset-configuration=mydataset.yaml -k 100
 ```
 
-The generator uses the configured base and query files, checks `dims`, and applies `subset_size` when present. It maps `euclidean` to squared Euclidean distance. Paths are relative to `--dataset-path`, which defaults to `RAPIDS_DATASET_ROOT_DIR` or the current directory. Distances go to `groundtruth_distances_file` or to `groundtruth.distances.fbin` beside `groundtruth_neighbors_file`.
+The generator uses the configured base and query files, checks `dims`, and applies `subset_size` when present. It maps `euclidean` to squared Euclidean distance. Paths are relative to `--dataset-path`, which defaults to `RAPIDS_DATASET_ROOT_DIR` or the current directory. Set `groundtruth_distances_file` to choose the distance file. By default, `groundtruth.neighbors.ibin` pairs with `groundtruth.distances.fbin`. Other filenames get a `.distances.fbin` suffix, so `small.ibin` and `large.ibin` can share a directory.
 
-For custom YAML, the benchmark uses the same `subset_size` for build and search unless you specify `--subset-size`. Rebuild any index created with a different row count. Use `.ibin` for neighbor IDs through 2,147,483,647 base rows and `.u64bin` above that limit. Distances use `.fbin`. The default `cpp_gbench` backend requires 32-bit neighbor IDs and rejects `.u64bin`. Use a Python backend that supports 64-bit IDs for larger bases.
+For custom YAML, the benchmark uses the same `subset_size` for build and search unless you specify `--subset-size`. Rebuild any index created with a different row count. Use `.ibin` for neighbor IDs through 2,147,483,647 base rows and `.u64bin` above that limit. Distances use `.fbin`. The default `cpp_gbench` backend omits neighbor IDs during build and rejects `.u64bin` during search. Use a Python backend that supports 64-bit IDs for larger bases.
 
-Overrides to rows, columns, queries, type or metric require a separate `--output` directory. Run the benchmark only after generation succeeds. The generator stages both files and replaces them individually, with neighbors last. If interrupted during replacement, regenerate the pair before use.
+Overrides to rows, columns, queries, type or metric require a separate `--output` directory. Run the benchmark only after generation succeeds. The generator stages both files and publishes neighbors last. It updates existing files in place to preserve ownership and access controls. Use regular files without links and regenerate both files after an interrupted write.
 
 Run the custom dataset with:
 

@@ -227,6 +227,8 @@ def test_benchmark_subset(config, monkeypatch, override):
     monkeypatch.setattr(json, "dump", capture)
     backend.build(dataset, indexes, dry_run=True)
     backend.search(dataset, indexes, k=2, dry_run=True)
+    assert "groundtruth_neighbors_file" not in configs[0]
+    assert configs[1]["groundtruth_neighbors_file"].endswith("sample.ibin")
     assert [c.get("subset_size") for c in configs] == [override or 2] * 2
 
 
@@ -258,13 +260,14 @@ def test_preserve_output_permissions(config):
     paths = [results / "sample.ibin", results / "scores.fbin"]
     for path in paths:
         path.touch(mode=0o600)
+    before = [path.stat().st_ino for path in paths]
     gt.main()
+    assert [path.stat().st_ino for path in paths] == before
     for path in paths:
         assert path.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("phase", ["build", "search"])
-def test_cpp_rejects_u64_neighbors(config, phase):
+def test_cpp_u64_neighbors_only_matter_for_search(config):
     from cuvs_bench.backends import CppGoogleBenchmarkBackend
     from cuvs_bench.orchestrator.config_loaders import IndexConfig
     from cuvs_bench.orchestrator.orchestrator import BenchmarkOrchestrator
@@ -279,8 +282,44 @@ def test_cpp_rejects_u64_neighbors(config, phase):
         {"executable_path": sys.executable, "data_prefix": str(config.parent)}
     )
     index = IndexConfig("test", "test", {}, [{}], "idx")
+    backend.build(dataset, [index], dry_run=True)
     with pytest.raises(ValueError, match="u64bin"):
-        if phase == "build":
-            backend.build(dataset, [index], dry_run=True)
-        else:
-            backend.search(dataset, [index], k=2, dry_run=True)
+        backend.search(dataset, [index], k=2, dry_run=True)
+
+
+def test_independent_subset_distances(config):
+    entry = yaml.safe_load(config.read_text())[1]
+    del entry["groundtruth_distances_file"]
+    results = config.parent / "results"
+    for name, size in [("small", 2), ("large", 3)]:
+        entry["groundtruth_neighbors_file"] = f"results/{name}.ibin"
+        entry["subset_size"] = size
+        config.write_text(yaml.safe_dump([entry]))
+        gt.main()
+    for name, expected in [("small", [4, 1]), ("large", [12, 4])]:
+        np.testing.assert_array_equal(
+            gt.memmap_bin_file(results / f"{name}.ibin.distances.fbin", None),
+            [expected],
+        )
+
+
+def test_linked_output(config):
+    results = config.parent / "results"
+    results.mkdir()
+    old = results / "original.ibin"
+    old.write_bytes(b"original")
+    (results / "sample.ibin").hardlink_to(old)
+    with pytest.raises(SystemExit, match="2"):
+        gt.main()
+    assert old.read_bytes() == b"original"
+    assert not (results / "scores.fbin").exists()
+
+
+def test_default_distance_file(config):
+    entry = yaml.safe_load(config.read_text())[1]
+    del entry["groundtruth_distances_file"]
+    entry["groundtruth_neighbors_file"] = "results/groundtruth.neighbors.ibin"
+    config.write_text(yaml.safe_dump([entry]))
+    gt.main()
+    path = config.parent / "results/groundtruth.distances.fbin"
+    np.testing.assert_array_equal(gt.memmap_bin_file(path, None), [[4, 1]])

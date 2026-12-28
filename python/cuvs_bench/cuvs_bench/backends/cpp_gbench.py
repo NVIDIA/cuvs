@@ -68,7 +68,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             )
 
     @staticmethod
-    def _dataset_config(dataset: Dataset) -> Dict[str, Any]:
+    def _dataset_config(dataset: Dataset, *, search: bool) -> Dict[str, Any]:
         """Build the dataset section shared by both C++ phases."""
         if not dataset.base_file:
             raise ValueError(
@@ -79,14 +79,6 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 "dataset.query_file is required (C++ parser requires it)"
             )
 
-        # benchmark.hpp instantiates dataset<T> with int32_t neighbor IDs.
-        if dataset.groundtruth_neighbors_file and str(
-            dataset.groundtruth_neighbors_file
-        ).endswith(".u64bin"):
-            raise ValueError(
-                "cpp_gbench cannot read .u64bin ground truth (requires int32 IDs)"
-            )
-
         dataset_config: Dict[str, Any] = {
             "name": dataset.name,
             "base_file": dataset.base_file,
@@ -95,8 +87,13 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
         }
         if dataset.metadata.get("subset_size") is not None:
             dataset_config["subset_size"] = dataset.metadata["subset_size"]
-        # groundtruth_neighbors_file is optional in C++
-        if dataset.groundtruth_neighbors_file:
+        # Only search uses recall. Supplying IDs also loads them at build time.
+        if search and dataset.groundtruth_neighbors_file:
+            # benchmark.hpp instantiates dataset<T> with int32_t neighbor IDs.
+            if str(dataset.groundtruth_neighbors_file).endswith(".u64bin"):
+                raise ValueError(
+                    "cpp_gbench cannot read .u64bin ground truth (requires int32 IDs)"
+                )
             dataset_config["groundtruth_neighbors_file"] = (
                 dataset.groundtruth_neighbors_file
             )
@@ -166,7 +163,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 success=True,
             )
 
-        dataset_config = self._dataset_config(dataset)
+        dataset_config = self._dataset_config(dataset, search=False)
 
         # Create temporary JSON config (Google Benchmark format)
         # Structure matches runners.py temp_conf exactly
@@ -391,7 +388,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 )
             ]
 
-        dataset_config = self._dataset_config(dataset)
+        dataset_config = self._dataset_config(dataset, search=True)
 
         # Create temporary JSON config
         # Structure matches runners.py temp_conf exactly

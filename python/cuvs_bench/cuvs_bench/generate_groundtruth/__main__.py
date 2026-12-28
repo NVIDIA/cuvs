@@ -6,6 +6,7 @@
 import argparse
 import importlib
 import os
+import shutil
 import sys
 import tempfile
 import warnings
@@ -278,24 +279,23 @@ def apply_dataset_configuration(args, parser):
             args.metric = (
                 "sqeuclidean" if distance == "euclidean" else distance
             )
-        if args.output is not None:
-            args.protected = [
-                os.path.join(root, config[key])
-                for key in (
-                    "groundtruth_neighbors_file",
-                    "groundtruth_distances_file",
-                )
-                if key in config
-            ]
-        else:
-            args.neighbors = os.path.join(
-                root, config["groundtruth_neighbors_file"]
+        neighbors = os.path.join(root, config["groundtruth_neighbors_file"])
+        if "groundtruth_distances_file" in config:
+            distances = os.path.join(
+                root, config["groundtruth_distances_file"]
             )
-            args.output = os.path.dirname(args.neighbors)
-            if "groundtruth_distances_file" in config:
-                args.distances = os.path.join(
-                    root, config["groundtruth_distances_file"]
-                )
+        elif os.path.basename(neighbors) == "groundtruth.neighbors.ibin":
+            distances = os.path.join(
+                os.path.dirname(neighbors), "groundtruth.distances.fbin"
+            )
+        else:
+            distances = neighbors + ".distances.fbin"
+        if args.output is not None:
+            args.protected = [neighbors, distances]
+        else:
+            args.neighbors = neighbors
+            args.distances = distances
+            args.output = os.path.dirname(neighbors)
     except (OSError, yaml.YAMLError, KeyError, TypeError) as exc:
         parser.error(f"Invalid dataset configuration: {exc}")
     if args.rows is not None and (
@@ -513,6 +513,14 @@ def main():
         else:
             outputs.append(queries_filename)
         for output in outputs:
+            if os.path.islink(output) or (
+                os.path.exists(output) and os.stat(output).st_nlink > 1
+            ):
+                parser.error(f"Refusing to overwrite linked output: {output}")
+            if os.path.exists(output) and (
+                not os.path.isfile(output) or not os.access(output, os.W_OK)
+            ):
+                parser.error(f"Expected writable output file: {output}")
             for path in inputs:
                 if os.path.realpath(output) == os.path.realpath(path) or (
                     os.path.exists(output)
@@ -535,7 +543,7 @@ def main():
         write_bin(distances_path, distances.astype(xp.float32))
         return
 
-    # Finish both writes before replacing either file. Publish the IDs
+    # Finish both writes before publishing either file. Publish the IDs
     # consumed by the C++ recall calculation last.
     with (
         tempfile.TemporaryDirectory(
@@ -549,12 +557,12 @@ def main():
         scores = os.path.join(scores_dir, os.path.basename(distances_path))
         write_groundtruth_neighbors(ids, indices, n_base)
         write_bin(scores, distances.astype(xp.float32))
-        # Preserve existing access bits before either file becomes visible.
         for staged, target in ((scores, distances_path), (ids, neighbors)):
             if os.path.exists(target):
-                os.chmod(staged, os.stat(target).st_mode & 0o777)
-        os.replace(scores, distances_path)
-        os.replace(ids, neighbors)
+                # Keep the existing inode, including ownership and ACLs.
+                shutil.copyfile(staged, target)
+            else:
+                os.replace(staged, target)
 
 
 if __name__ == "__main__":
