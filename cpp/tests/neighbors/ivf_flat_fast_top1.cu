@@ -112,6 +112,7 @@ class FastTop1Test : public ::testing::TestWithParam<inputs> {
     search_with(fast_top1_mode::ON, ids_on, d_on);
     const bool min_close = cuvs::distance::is_min_close(p.metric);
     int64_t same         = 0;
+    int64_t far          = 0;
     for (int64_t q = 0; q < p.n_queries; q++) {
       ASSERT_GE(ids_on[q], kIdOffset) << "query " << q;
       const double tol = 1e-3 * std::max(1.0, std::fabs(double(d_off[q])));
@@ -121,13 +122,20 @@ class FastTop1Test : public ::testing::TestWithParam<inputs> {
       } else {
         // A near-tie: the fast path's winner is at most marginally worse.
         const double worse = min_close ? double(d_on[q]) - d_off[q] : double(d_off[q]) - d_on[q];
-        EXPECT_LE(worse, 0.02 * std::max(1.0, std::fabs(double(d_off[q])))) << "query " << q;
+        const double near  = 0.02 * std::max(1.0, std::fabs(double(d_off[q])));
+        if (p.n_probes == 0) {
+          EXPECT_LE(worse, near) << "query " << q;
+        } else if (worse > near) {
+          far++;
+        }
       }
     }
     // Probing every list makes both searches exhaustive; with fewer probes the lists chosen can
-    // differ between the TF32 and fp32 routing.
+    // differ between the TF32 and fp32 routing. A query whose nearest vector is in a list that only
+    // one of them probed ends up far from the other's winner, so a few such queries are expected.
     const double min_agree = p.n_probes == 0 ? 0.99 : 0.9;
     EXPECT_GE(double(same) / double(p.n_queries), min_agree);
+    EXPECT_LE(far, p.n_queries / 200);
   }
 
   raft::device_resources res_;

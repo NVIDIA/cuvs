@@ -80,7 +80,8 @@ struct index_params : cuvs::neighbors::index_params {
  *
  * It trades accuracy for speed: the winner is picked by scores computed in TF32, so on near-ties
  * it can differ from the default path's. The distance it returns is the winner's own, computed in
- * fp32. The lists probed are the same as in the default path.
+ * fp32. The lists to probe are also chosen from TF32 scores of the list centers, so on near-ties at
+ * the probe boundary they can differ from the default path's.
  *
  * For the L2 and cosine metrics the fast path needs the squared norm of every vector. The first
  * call that uses it computes them with one pass over the index and the index keeps them (4 bytes
