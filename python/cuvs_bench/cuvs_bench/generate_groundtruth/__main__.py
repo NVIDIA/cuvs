@@ -9,6 +9,8 @@ import os
 import sys
 import warnings
 
+import yaml
+
 from .utils import (
     add_jitter,
     groundtruth_neighbors_filename,
@@ -235,6 +237,52 @@ def calc_truth(dataset, queries, k, metric="sqeuclidean"):
     return distances, indices
 
 
+def apply_dataset_configuration(args, parser):
+    """Resolve a named cuvs_bench dataset, keeping explicit CLI overrides."""
+    root = args.dataset_path or os.environ.get("RAPIDS_DATASET_ROOT_DIR", ".")
+    try:
+        with open(args.dataset_configuration) as stream:
+            entries = yaml.safe_load(stream)
+        if not isinstance(entries, list):
+            parser.error("Expected a list of datasets")
+        matches = [
+            entry
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("name") == args.dataset
+        ]
+        if len(matches) != 1:
+            parser.error(
+                f"Expected exactly one dataset named {args.dataset!r}"
+            )
+        config = matches[0]
+        args.dataset = os.path.join(root, config["base_file"])
+        if args.queries is None:
+            args.queries = os.path.join(root, config["query_file"])
+        if args.rows is None:
+            args.rows = config.get("subset_size")
+        if args.metric is None:
+            distance = config["distance"]
+            args.metric = (
+                "sqeuclidean" if distance == "euclidean" else distance
+            )
+        if args.output is None:
+            args.neighbors = os.path.join(
+                root, config["groundtruth_neighbors_file"]
+            )
+            args.output = os.path.dirname(args.neighbors)
+            if "groundtruth_distances_file" in config:
+                args.distances = os.path.join(
+                    root, config["groundtruth_distances_file"]
+                )
+    except (OSError, yaml.YAMLError, KeyError, TypeError) as exc:
+        parser.error(f"Invalid dataset configuration: {exc}")
+    if args.rows is not None and (
+        type(args.rows) is not int or args.rows <= 0
+    ):
+        parser.error("Expected a positive subset size")
+    return config.get("dims")
+
+
 def main():
     if gpu_system and xp.__name__ == "cupy":
         pool = rmm.mr.PoolMemoryResource(
@@ -272,11 +320,24 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument("dataset", type=str, help="input dataset file name")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "dataset_file", nargs="?", help="input dataset file name"
+    )
+    source.add_argument(
+        "--dataset", help="dataset name in the YAML configuration"
+    )
+    parser.add_argument(
+        "--dataset-configuration", help="benchmark dataset YAML file"
+    )
+    parser.add_argument(
+        "--dataset-path",
+        help="root for paths in the YAML file (default RAPIDS_DATASET_ROOT_DIR or current directory)",
+    )
+    parser.set_defaults(neighbors=None, distances=None)
     parser.add_argument(
         "--queries",
         type=str,
-        default="random",
         help="Queries file name, or one of 'random-choice', 'random-jitter', "
         "or 'random' (default). 'random-choice': select n_queries vectors "
         "from the input dataset. 'random-jitter': same as 'random-choice', "
@@ -286,7 +347,6 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        default="",
         help="output directory name (default current dir)",
     )
 
@@ -330,7 +390,6 @@ def main():
     parser.add_argument(
         "--metric",
         type=str,
-        default="sqeuclidean",
         help="Metric to use while calculating distances. Valid metrics are "
         "those that are accepted by cuvs.neighbors.brute_force.knn. Most"
         " commonly used with cuVS are 'sqeuclidean' and 'inner_product'",
@@ -340,6 +399,18 @@ def main():
         parser.print_help()
         sys.exit(1)
     args = parser.parse_args()
+    if (args.dataset_configuration is None) != (args.dataset is None):
+        parser.error("Use --dataset and --dataset-configuration together")
+    if args.dataset_path and not args.dataset_configuration:
+        parser.error("--dataset-path requires --dataset-configuration")
+    dims = None
+    if args.dataset_configuration is not None:
+        dims = apply_dataset_configuration(args, parser)
+    else:
+        args.dataset = args.dataset_file
+    args.queries = args.queries or "random"
+    args.output = args.output or ""
+    args.metric = args.metric or "sqeuclidean"
 
     if args.rows is not None:
         print("Reading subset of the data, nrows=", args.rows)
@@ -351,6 +422,10 @@ def main():
         args.dataset, args.dtype, shape=(args.rows, args.cols)
     )
     n_features = dataset.shape[1]
+    if dims is not None and dims != n_features:
+        parser.error(
+            f"Configured dims {dims} do not match {n_features} columns"
+        )
     dtype = dataset.dtype
 
     print(
@@ -389,19 +464,38 @@ def main():
         print("Reading queries from file", args.queries)
         queries = memmap_bin_file(args.queries, dtype)
 
+    if queries.shape[1] != n_features:
+        parser.error("Query and base dimensions must match")
+    n_base = dataset.shape[0]
+    neighbors = args.neighbors or os.path.join(
+        args.output, groundtruth_neighbors_filename(n_base)
+    )
+    distances_path = args.distances or os.path.join(
+        args.output, "groundtruth.distances.fbin"
+    )
+    if args.dataset_configuration:
+        outputs = {
+            os.path.realpath(path) for path in (neighbors, distances_path)
+        }
+        inputs = {
+            os.path.realpath(path)
+            for path in (
+                args.dataset,
+                args.queries,
+                args.dataset_configuration,
+            )
+        }
+        if len(outputs) != 2 or outputs & inputs:
+            parser.error(
+                "Ground truth outputs must be distinct from each other and inputs"
+            )
+
     print("Calculating true nearest neighbors")
     distances, indices = calc_truth(dataset, queries, args.k, args.metric)
-
-    n_base = dataset.shape[0]
-    write_groundtruth_neighbors(
-        os.path.join(args.output, groundtruth_neighbors_filename(n_base)),
-        indices,
-        n_base,
-    )
-    write_bin(
-        os.path.join(args.output, "groundtruth.distances.fbin"),
-        distances.astype(xp.float32),
-    )
+    if args.distances:
+        os.makedirs(os.path.dirname(args.distances) or ".", exist_ok=True)
+    write_groundtruth_neighbors(neighbors, indices, n_base)
+    write_bin(distances_path, distances.astype(xp.float32))
 
 
 if __name__ == "__main__":

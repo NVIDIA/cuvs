@@ -83,13 +83,13 @@ If a dataset does not include ground truth, generate it with `cuvs_bench.generat
 
 ```bash
 # With an existing query file
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --output=groundtruth_dir --queries=/dataset/query.public.10K.fbin
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --output=groundtruth_dir --queries=/dataset/query.public.10K.fbin
 
 # With randomly generated queries
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --output=groundtruth_dir --queries=random --n_queries=10000
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --output=groundtruth_dir --queries=random --n_queries=10000
 
 # With random queries selected from a subset of the dataset
-python -m cuvs_bench.generate_groundtruth --dataset /dataset/base.fbin --nrows=2000000 --output=groundtruth_dir --queries=random-choice --n_queries=10000
+python -m cuvs_bench.generate_groundtruth /dataset/base.fbin --rows=2000000 --output=groundtruth_dir --queries=random-choice --n_queries=10000
 ```
 
 For billion-scale sources that provide ground truth for only the first 10M or 100M base vectors, use `subset_size` in the dataset configuration so the benchmark uses the matching prefix of the base file.
@@ -122,6 +122,16 @@ For a new dataset, create a descriptor such as `mydataset.yaml`:
 ```
 
 Choose any `name` and pass it as `--dataset`. File paths are relative to `--dataset-path`. The optional `subset_size` uses the first `subset_size` vectors, which lets you benchmark subsets without duplicating base files. Generate separate ground truth for each subset.
+
+To generate ground truth from the same descriptor, select the dataset by name:
+
+```bash
+python -m cuvs_bench.generate_groundtruth --dataset mydata-1M --dataset-path=/path/to/data/folder --dataset-configuration=mydataset.yaml -k 100
+```
+
+The generator uses the configured base and query files, checks `dims`, and applies `subset_size` when present. It maps `euclidean` to squared Euclidean distance. Paths are relative to `--dataset-path`, which defaults to `RAPIDS_DATASET_ROOT_DIR` or the current directory. Distances go to `groundtruth_distances_file` or to `groundtruth.distances.fbin` beside `groundtruth_neighbors_file`.
+
+Explicit `--rows`, `--queries` and `--metric` take precedence. Use `--output` to write the standard ground-truth filenames in a separate directory when experimenting with overrides.
 
 Run the custom dataset with:
 
