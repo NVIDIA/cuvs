@@ -13,6 +13,7 @@
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <cuvs/core/c_api.h>
 #include <cuvs/distance/distance.h>
@@ -76,26 +77,42 @@ void _search(cuvsResources_t res,
                                          neighbors_mds,
                                          distances_mds,
                                          cuvs::neighbors::filtering::none_sample_filter{});
-  } else if (prefilter.type == BITMAP) {
+    return;
+  }
+
+  RAFT_EXPECTS(prefilter.type == BITMAP || prefilter.type == BITSET, "Unsupported prefilter type");
+  auto* tensor = reinterpret_cast<DLManagedTensor*>(prefilter.addr);
+  RAFT_EXPECTS(tensor != nullptr && tensor->dl_tensor.ndim == 1 &&
+                 tensor->dl_tensor.shape != nullptr && tensor->dl_tensor.shape[0] >= 0,
+               "Expected a one-dimensional prefilter tensor with a valid length");
+  auto prefilter_mds = cuvs::core::from_dlpack<prefilter_mds_type>(tensor);
+
+  // Bitmap rows are packed consecutively. A bitset is shared by all queries.
+  const auto filter_rows = prefilter.type == BITMAP ? queries_mds.extent(0) : 1;
+  const auto filter_cols = index_ptr->dataset().extent(0);
+  RAFT_EXPECTS(filter_rows >= 0 && filter_cols >= 0 &&
+                 (filter_rows == 0 || filter_cols <= INT64_MAX / filter_rows),
+               "Invalid or overflowing prefilter dimensions");
+  const auto required = raft::div_rounding_up_safe<int64_t>(filter_rows * filter_cols, 32);
+  RAFT_EXPECTS(prefilter_mds.extent(0) >= required,
+               "%s prefilter requires at least %lld uint32_t words, got %lld",
+               prefilter.type == BITMAP ? "BITMAP" : "BITSET",
+               static_cast<long long>(required),
+               static_cast<long long>(prefilter_mds.extent(0)));
+  RAFT_EXPECTS(required == 0 || prefilter_mds.data_handle() != nullptr, "Missing prefilter data");
+
+  if (prefilter.type == BITMAP) {
     using prefilter_bmp_type = cuvs::core::bitmap_view<uint32_t, int64_t>;
-    auto prefilter_ptr       = reinterpret_cast<DLManagedTensor*>(prefilter.addr);
-    auto prefilter_mds       = cuvs::core::from_dlpack<prefilter_mds_type>(prefilter_ptr);
     const auto prefilter     = cuvs::neighbors::filtering::bitmap_filter(
-      prefilter_bmp_type((uint32_t*)prefilter_mds.data_handle(),
-                         queries_mds.extent(0),
-                         index_ptr->dataset().extent(0)));
-    cuvs::neighbors::brute_force::search(
-      *res_ptr, params, *index_ptr, queries_mds, neighbors_mds, distances_mds, prefilter);
-  } else if (prefilter.type == BITSET) {
-    using prefilter_bst_type = cuvs::core::bitset_view<uint32_t, int64_t>;
-    auto prefilter_ptr       = reinterpret_cast<DLManagedTensor*>(prefilter.addr);
-    auto prefilter_mds       = cuvs::core::from_dlpack<prefilter_mds_type>(prefilter_ptr);
-    const auto prefilter     = cuvs::neighbors::filtering::bitset_filter(
-      prefilter_bst_type((uint32_t*)prefilter_mds.data_handle(), index_ptr->dataset().extent(0)));
+      prefilter_bmp_type(prefilter_mds, filter_rows, filter_cols));
     cuvs::neighbors::brute_force::search(
       *res_ptr, params, *index_ptr, queries_mds, neighbors_mds, distances_mds, prefilter);
   } else {
-    RAFT_FAIL("Unsupported prefilter type");
+    using prefilter_bst_type = cuvs::core::bitset_view<uint32_t, int64_t>;
+    const auto prefilter     = cuvs::neighbors::filtering::bitset_filter(
+      prefilter_bst_type(prefilter_mds, filter_cols));
+    cuvs::neighbors::brute_force::search(
+      *res_ptr, params, *index_ptr, queries_mds, neighbors_mds, distances_mds, prefilter);
   }
 }
 

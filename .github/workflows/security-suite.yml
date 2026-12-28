@@ -29,7 +29,7 @@ jobs:
       contents: read
       id-token: write # OIDC -> Vault -> nvcr.io image pull
       security-events: write # publish redacted SARIF to code scanning
-    uses: NVIDIA/security-workflows/.github/workflows/security-suite.yml@c736f0454dc99764a66af6b906adfcdfbf621985 # v0.4.0
+    uses: NVIDIA/security-workflows/.github/workflows/security-suite.yml@ddcc8a3be26106f8cbef3ce01ea03b0bacd6c378 # v0.7.0
     with:
       enable-secret-scan: true
       enable-sast-scan: true

@@ -93,6 +93,10 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
    *
    * This class stores a non-owning reference to the dataset and norms.
    * Having precomputed norms gives us a performance advantage at query time.
+   * The caller must keep the borrowed buffers alive until all uses of this index complete.
+   * If the norms are borrowed from another index, updating that owner invalidates its old norms
+   * views. Complete searches using this index before updating the owner, then rebuild this index
+   * or refresh its dataset and norms with update_dataset() before further use.
    */
   index(raft::resources const& res,
         raft::device_matrix_view<const T, int64_t, raft::row_major> dataset_view,
@@ -116,7 +120,11 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
   /** Construct a brute force index from dataset
    *
    * This class stores a non-owning reference to the dataset and norms, with
-   * the dataset being supplied on device in a col_major format
+   * the dataset being supplied on device in a col_major format.
+   * The caller must keep the borrowed norms alive until all uses of this index complete.
+   * If the norms are borrowed from another index, updating that owner invalidates its old norms
+   * views. Complete searches using this index before updating the owner, then rebuild this index
+   * or refresh its dataset and norms with update_dataset() before further use.
    */
   index(raft::resources const& res,
         raft::device_matrix_view<const T, int64_t, raft::col_major> dataset_view,
@@ -126,14 +134,36 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
 
   /**
    * Replace the dataset with a new dataset.
+   * Cached norms are recomputed for distance metrics that use them.
+   * The index stores a non-owning view. The caller must keep the dataset alive.
+   *
+   * Updating invalidates views of the previous index-owned norms, even if the dataset storage
+   * stays the same. Reacquire norms() after the update if has_norms() is true. Rebuild or refresh
+   * any other index borrowing the old norms before using it again.
+   *
+   * Before calling, the caller must ensure all queued work using the previous dataset or norms
+   * has completed, including work on other CUDA streams and work using borrowed views.
+   * The caller must serialize host access to this index during the update and order subsequent
+   * GPU work after the update work on the CUDA stream supplied by res, using stream
+   * synchronization or explicit dependencies when accessing the index from another stream.
    */
   void update_dataset(raft::resources const& res,
                       raft::device_matrix_view<const T, int64_t, raft::row_major> dataset);
 
   /**
    * Replace the dataset with a new dataset.
+   * Cached norms are recomputed for distance metrics that use them.
    *
    * We create a copy of the dataset on the device. The index manages the lifetime of this copy.
+   * Updating invalidates views of the previous index-owned dataset and norms. Reacquire norms()
+   * after the update if has_norms() is true. Rebuild or refresh any other index borrowing the old
+   * buffers before using it again.
+   *
+   * Before calling, the caller must ensure all queued work using the previous dataset or norms
+   * has completed, including work on other CUDA streams and work using borrowed views.
+   * The caller must serialize host access to this index during the update and order subsequent
+   * GPU work after the update work on the CUDA stream supplied by res, using stream
+   * synchronization or explicit dependencies when accessing the index from another stream.
    */
   void update_dataset(raft::resources const& res,
                       raft::host_matrix_view<const T, int64_t, raft::row_major> dataset);
@@ -156,7 +186,13 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
     return dataset_view_;
   }
 
-  /** Dataset norms */
+  /** Dataset norms.
+   *
+   * Returns a non-owning view. Updating this index invalidates views of its previous owned norms.
+   * Complete all work using such views before updating, then reacquire norms() if has_norms() is
+   * true. An index borrowing these norms must be rebuilt or refreshed before further use.
+   * When these norms are borrowed, the caller must also preserve the backing buffer's lifetime.
+   */
   raft::device_vector_view<const DistT, int64_t, raft::row_major> norms() const
   {
     return norms_view_.value();

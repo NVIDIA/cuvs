@@ -1,3 +1,203 @@
+# cuvs 26.12.00 (9 Dec 2026)
+
+### 🚨 Breaking Changes
+* Load cuvs-lucene GPU indexes on first search for readers opened for a merge by @bdice in https://github.com/NVIDIA/cuvs/pull/2795
+* Dataset Specs by @achirkin in https://github.com/NVIDIA/cuvs/pull/2858
+* Integrate Binary Dataset, Quantizer, and IVF Index by @achirkin in https://github.com/NVIDIA/cuvs/pull/2949
+* Use overloads instead of template free functions by @aamijar in https://github.com/NVIDIA/cuvs/pull/2964
+### 🐛 Bug Fixes
+* Remove trailing new lines from GTest names by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2534
+* Bound CAGRA hash table sizing loops so they cannot spin forever by @shaunakkapur in https://github.com/NVIDIA/cuvs/pull/2533
+* Fix multi-threading in single-rank sharded batch search by @tarang-jain in https://github.com/NVIDIA/cuvs/pull/2704
+* Fix flaky testVectorSearch tests by @imotov in https://github.com/NVIDIA/cuvs/pull/2707
+* [ALL_NEIGHBORS] Sync Stream After D2H Copy by @tarang-jain in https://github.com/NVIDIA/cuvs/pull/2706
+* Improve robustness of java builds by @imotov in https://github.com/NVIDIA/cuvs/pull/2688
+* Fix dynamic batching hangs and CAGRA multi-kernel search on NaN queries by @bdice in https://github.com/NVIDIA/cuvs/pull/2729
+* ci: Use citestwheel for rocky8-clib-tests by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2755
+* Fix flaky accelerated HNSW gaps test by @viclafargue in https://github.com/NVIDIA/cuvs/pull/2709
+* Fix flaky TestLucene99AcceleratedHNSWVectorsFormat.testRandomExceptions test by @imotov in https://github.com/NVIDIA/cuvs/pull/2744
+* Clamp Vamana's reverse-edge batch to the dataset size by @bdice in https://github.com/NVIDIA/cuvs/pull/2747
+* Fix the IVF-PQ list codepacking loops to stride over the whole grid by @bdice in https://github.com/NVIDIA/cuvs/pull/2750
+* Fix GB300 cutile test skip by @aamijar in https://github.com/NVIDIA/cuvs/pull/2760
+* Fix KMeans regressions caused by cuTile by @divyegala in https://github.com/NVIDIA/cuvs/pull/2733
+* Symmetrize the connecting-edge CSR in host-data connect_knn_graph by @alexfallin in https://github.com/NVIDIA/cuvs/pull/2478
+* Fix NN-Descent early stopping by @aamijar in https://github.com/NVIDIA/cuvs/pull/2708
+* Make TestCagraToHnswSerializationAndSearch less flaky by @imotov in https://github.com/NVIDIA/cuvs/pull/2775
+* Clamp negative expanded L2 before sqrt in sparse distances by @JulienAu in https://github.com/NVIDIA/cuvs/pull/2738
+* Stable sort COO output of MST by @divyegala in https://github.com/NVIDIA/cuvs/pull/2776
+* Fix bin2c lookup so conda builds enable cuTile by @bdice in https://github.com/NVIDIA/cuvs/pull/2820
+* Fix IVF-RaBitQ builds with OpenMP disabled by @mbrobbel in https://github.com/NVIDIA/cuvs/pull/2701
+* Fix scalar CAGRA graph byte encoding by @nvzm123 in https://github.com/NVIDIA/cuvs/pull/2715
+* Query the entry node's own vector in TestAcceleratedHNSWMultiLayerRoundTrip by @bdice in https://github.com/NVIDIA/cuvs/pull/2831
+* Fix "No growth is allowed" when merging GPU-built HNSW graphs on the CPU by @imotov in https://github.com/NVIDIA/cuvs/pull/2769
+* Use a recall-based check in TestCuVSRandomizedHNSWVectorSearch by @bdice in https://github.com/NVIDIA/cuvs/pull/2824
+* Fix reconstruction test for ScANN by @lowener in https://github.com/NVIDIA/cuvs/pull/2743
+* Fix CAGRA test for balanced k-means centroid validation by @tarang-jain in https://github.com/NVIDIA/cuvs/pull/2740
+* Align CUDA bindings minimums with RMM by @vyasr in https://github.com/NVIDIA/cuvs/pull/2874
+* Fix L2 expanded distance clamp for cutlass and legacy fused backend by @aamijar in https://github.com/NVIDIA/cuvs/pull/2841
+* Fix stream ordering for brute-force L2 sqrt post-processing by @dantegd in https://github.com/NVIDIA/cuvs/pull/2509
+* Pin Maven version and make build more robust by @imotov in https://github.com/NVIDIA/cuvs/pull/2878
+* Reject single-row datasets in CAGRA graph build by @bdice in https://github.com/NVIDIA/cuvs/pull/2805
+* Increase the wheel size to accomodate raft #3158 by @achirkin in https://github.com/NVIDIA/cuvs/pull/2942
+* Fix memory_type_from_pointer for pinned, HMM and ATS memory by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2933
+* Fix host refinement template calls for Clang by @mbrobbel in https://github.com/NVIDIA/cuvs/pull/2850
+* Update cuvs-lucene version in Fern Java install page by @imotov in https://github.com/NVIDIA/cuvs/pull/2945
+* Java: scope the OpenMP thread count to each build; fix builds without index parameters by @maxwbuckley in https://github.com/NVIDIA/cuvs/pull/2844
+* Cap topK in TestCuVSGaps at the number of documents with vectors by @bdice in https://github.com/NVIDIA/cuvs/pull/2799
+* Fix stream handle cast in Resources and MultiGpuResources by @ViderStar in https://github.com/NVIDIA/cuvs/pull/2946
+* Fix flaky test (possibly introduced by #2582) by @sherylll in https://github.com/NVIDIA/cuvs/pull/2956
+* Fix typo in ANN benchmark main compile definition by @mc8max in https://github.com/NVIDIA/cuvs/pull/2974
+* Fix flaky IVF-PQ Python tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2797
+* Handle empty lists when building IVF-RaBitQ indexes by @bdice in https://github.com/NVIDIA/cuvs/pull/2798
+* Fix cuvs-bench faiss_gpu_cagra with host dataset by @aamijar in https://github.com/NVIDIA/cuvs/pull/2951
+* Guard IVF-Flat cosine coarse search against zero-norm centers by @bdice in https://github.com/NVIDIA/cuvs/pull/2828
+* Fuse RaBitQ block reductions into one templated blockReduceSumN<N> by @Stardust-SJF in https://github.com/NVIDIA/cuvs/pull/2362
+* Fix IVF-RaBitQ search for queries on a list centroid by @bdice in https://github.com/NVIDIA/cuvs/pull/2802
+* Retry the jextract download and verify its checksum by @bdice in https://github.com/NVIDIA/cuvs/pull/3004
+* Make balanced k-means donor selection and IVF-PQ codebook grouping independent of scheduling by @bdice in https://github.com/NVIDIA/cuvs/pull/2804
+* Use Lucene 10.3's per-segment top-k in GPUKnnFloatVectorQuery's filter fallback by @imotov in https://github.com/NVIDIA/cuvs/pull/3002
+* Fix HNSW GPU hierarchy copy dimension by @mfoerste4 in https://github.com/NVIDIA/cuvs/pull/3029
+* Avoid CMake 4.5 CUDA target export incompatibility by @vyasr in https://github.com/NVIDIA/cuvs/pull/3062
+* Unify prefilter handling in cuvs-java by @imotov in https://github.com/NVIDIA/cuvs/pull/2992
+* Fix CPU fallback merges of segments written by cuvs-lucene 26.10 and earlier. by @imotov in https://github.com/NVIDIA/cuvs/pull/3078
+### 📖 Documentation
+* Add test parameter space guidance to cpp REVIEW_GUIDELINES by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2711
+* Remove obsolete Doxygen and Sphinx documentation tooling by @bdice in https://github.com/NVIDIA/cuvs/pull/2649
+* Add more javadoc cleanup rules and handle deprecated tag by @imotov in https://github.com/NVIDIA/cuvs/pull/2771
+* Fix Fern parsing of enums by @lowener in https://github.com/NVIDIA/cuvs/pull/2662
+* Update rapidsai references to NVIDIA by @bdice in https://github.com/NVIDIA/cuvs/pull/2724
+* Update docs to match actual project requirements by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2873
+* Hide package-private Java members in docs by @imotov in https://github.com/NVIDIA/cuvs/pull/3042
+### 🚀 New Features
+* Reduce NEIGHBORS_ALL_NEIGHBORS_TEST combinatorial test space by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2573
+* Main merge release/26.10 by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2606
+* Increase CUDA 12 wheel size by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2676
+* Use new `top_1_nn` primitive in KMeans by @divyegala in https://github.com/NVIDIA/cuvs/pull/2249
+* Add `distances` as optional output of `single_linkage` by @jcrist in https://github.com/NVIDIA/cuvs/pull/2686
+* Implemantion for two-level KMeans Trees in ScaNN by @rmaschal in https://github.com/NVIDIA/cuvs/pull/1878
+* CI: Cache finalized JIT kernels in C++ tests by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2665
+* Ci/positive cpp test filters by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2716
+* nn_descent: reuse a persistent host worker thread across iterations by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2754
+* CI: Skip devcontainer build for changes that don't affect it by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2875
+* Remove fatbin linker script from libcuvs builds by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2871
+* [FEA] Binary IVF Flat Index by @tarang-jain in https://github.com/NVIDIA/cuvs/pull/1099
+* Allow overriding build type via env var by @achirkin in https://github.com/NVIDIA/cuvs/pull/2429
+* CAGRA: variable graph degree for CPU-based algorithm by @achirkin in https://github.com/NVIDIA/cuvs/pull/2031
+* Add CAGRA ANN nearest-centroid assignment to Lloyd's k-means by @HowardHuang1 in https://github.com/NVIDIA/cuvs/pull/3019
+* cuvs-bench search `faiss_gpu_cagra_hnsw` on cpu by @aamijar in https://github.com/NVIDIA/cuvs/pull/2944
+* Add the GPiPNN graph build algorithm and standalone build API by @bkarsin in https://github.com/NVIDIA/cuvs/pull/3011
+* Support Standalone RaBitQ in cuVS by @Stardust-SJF in https://github.com/NVIDIA/cuvs/pull/2377
+* Add GPiPNN support for CAGRA index build by @bkarsin in https://github.com/NVIDIA/cuvs/pull/3012
+* Add Jaccard distance support in CAGRA by @allenwu9999 in https://github.com/NVIDIA/cuvs/pull/2997
+* Add BBQ Quantization preprocessing function by @lowener in https://github.com/NVIDIA/cuvs/pull/2865
+### 🛠️ Improvements
+* Update pip devcontainers to UCX 1.21 by @bdice in https://github.com/NVIDIA/cuvs/pull/2574
+* Forward-merge #2543: Move Java example projects by @msarahan in https://github.com/NVIDIA/cuvs/pull/2572
+* docs-build: switch to RTX Pro 6000, add changed-files filter by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2584
+* CI: Migrate custom jobs to RTX PRO 6000 by @bdice in https://github.com/NVIDIA/cuvs/pull/2554
+* Add timeouts to Python test runs by @bdice in https://github.com/NVIDIA/cuvs/pull/2577
+* brute_force_prefiltered test warp boundary but with less input by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2579
+* Use new `verify-dependencies` hook from pre-commit-hooks by @KyleFromNVIDIA in https://github.com/NVIDIA/cuvs/pull/2631
+* Remove api docs owners by @imotov in https://github.com/NVIDIA/cuvs/pull/2647
+* [REVIEW] Add device-memory overload for cagra::helpers::optimize by @mnorris11 in https://github.com/NVIDIA/cuvs/pull/2423
+* Expose Vamana build and serialize through cuvs-java by @shaunakkapur in https://github.com/NVIDIA/cuvs/pull/2555
+* CI: Use isolated build for all wheel packages by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2560
+* Remove `cuvs_internal/neighbors/` by @aamijar in https://github.com/NVIDIA/cuvs/pull/2679
+* Remove unimplemented cagra search apis by @aamijar in https://github.com/NVIDIA/cuvs/pull/2600
+* Lucene: define and validate CAGRA parameter boundaries by @shaunakkapur in https://github.com/NVIDIA/cuvs/pull/2516
+* Add memory and stream pool configuration to resource APIs by @viclafargue in https://github.com/NVIDIA/cuvs/pull/2642
+* Replace CUB umbrella header and remove remaining rmm::cuda_stream_view usage by @bdice in https://github.com/NVIDIA/cuvs/pull/2710
+* Shard C++ tests across 4 CI jobs by @bdice in https://github.com/NVIDIA/cuvs/pull/2720
+* Add gtest peak memory reporting and use async memory resource in C++ tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2722
+* Speed up CPU reference in brute-force KNN test by @bdice in https://github.com/NVIDIA/cuvs/pull/2721
+* ann_cagra remove testing dimension space that wasn't needed by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2685
+* Fix int32 overflow in NN-Descent reverse-edge insertion by @Intron7 in https://github.com/NVIDIA/cuvs/pull/2717
+* Build the upstream index once per dynamic batching test by @bdice in https://github.com/NVIDIA/cuvs/pull/2728
+* Send SIGINT then SIGKILL when Python test timeouts expire, and add timeout to wheel tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2734
+* Speed up CPU reference in prefiltered brute-force tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2725
+* Add 100 minute timeout to C++ ctest runs by @bdice in https://github.com/NVIDIA/cuvs/pull/2746
+* CMake: Refactor generate_cutile_kernels by @robertmaynard in https://github.com/NVIDIA/cuvs/pull/2739
+* ci: use proxy cache for pypi.anaconda.org, remove pip indices from dependencies.yaml by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2753
+* Install only required CUDA libraries in standalone C tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2765
+* Fix GPU and Java-heap OOM when building large vector indexes by @nvzm123 in https://github.com/NVIDIA/cuvs/pull/2476
+* Compute eval_distances reference in a single kernel launch by @bdice in https://github.com/NVIDIA/cuvs/pull/2726
+* Group clib, Java, Lucene, Rust, and Go CI jobs as matrix sub-jobs and split Java/Lucene build and test by @bdice in https://github.com/NVIDIA/cuvs/pull/2761
+* Free the staging buffer in the balanced k-means tests by @bdice in https://github.com/NVIDIA/cuvs/pull/2727
+* Rename NEIGHBORS_ANN_CAGRA_TEST_BUGS to NEIGHBORS_ANN_CAGRA_BUGS_TEST by @bdice in https://github.com/NVIDIA/cuvs/pull/2745
+* Do not zero-fill the kvikio_ofstream staging buffer by @bdice in https://github.com/NVIDIA/cuvs/pull/2749
+* Drop Python 3.11 support by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2773
+* Improvements on NND kernels: u8 MMA and warp guard by @sherylll in https://github.com/NVIDIA/cuvs/pull/2751
+* Fix docs-build changed-files dependency by @vuule in https://github.com/NVIDIA/cuvs/pull/2636
+* Compute the expanded L2 distance in fp32 instead of fp64 by @maxwbuckley in https://github.com/NVIDIA/cuvs/pull/2531
+* Use raft::launch_kernel in cagra search JIT kernels by @achirkin in https://github.com/NVIDIA/cuvs/pull/2520
+* `libcuvs-examples` rebuilds `libcuvs` by @divyegala in https://github.com/NVIDIA/cuvs/pull/2848
+* CuTile kmeans: Support high-dimensional tiles by @huuanhhuyn in https://github.com/NVIDIA/cuvs/pull/2752
+* Vendor upstream FindCUDAToolkit for cuTile bin2c by @divyegala in https://github.com/NVIDIA/cuvs/pull/2852
+* Switch from raft to cuvs for `select_k` in tests by @lowener in https://github.com/NVIDIA/cuvs/pull/2840
+* Key the C++ test JIT cache per test shard by @bdice in https://github.com/NVIDIA/cuvs/pull/2777
+* CAGRA-ACE: Refactor Code Into Its Own Header by @julianmi in https://github.com/NVIDIA/cuvs/pull/2703
+* Use latest rattler-build for conda packaging by @vyasr in https://github.com/NVIDIA/cuvs/pull/2859
+* Use new `constraints` type from DFG by @KyleFromNVIDIA in https://github.com/NVIDIA/cuvs/pull/2860
+* Use Lucene bulk bitset filling for GPU prefilters by @nvzm123 in https://github.com/NVIDIA/cuvs/pull/2870
+* Remove temporary rattler-build installer by @vyasr in https://github.com/NVIDIA/cuvs/pull/2868
+* perf(brute_force): drop the duplicate bitset/bitmap→CSR conversion on the SDDMM path by @maxwbuckley in https://github.com/NVIDIA/cuvs/pull/2505
+* Declare libgomp as a libcuvs and libcuvs-tests host dependency by @bdice in https://github.com/NVIDIA/cuvs/pull/2884
+* Improve CAGRA multi-CTA heuristic: max_iterations by @sherylll in https://github.com/NVIDIA/cuvs/pull/2582
+* Refactor GMM TUs to use `gmm_matrix.json` by @aamijar in https://github.com/NVIDIA/cuvs/pull/2693
+* Refactor Vamana TUs to use `vamana_matrix.json` by @aamijar in https://github.com/NVIDIA/cuvs/pull/2692
+* Add source-specific CagraIndex builders by @imotov in https://github.com/NVIDIA/cuvs/pull/2774
+* Migrate to Maven 3.10 by @imotov in https://github.com/NVIDIA/cuvs/pull/2887
+* Remove `constraints` argument from `rapids-generate-pip-constraints` by @KyleFromNVIDIA in https://github.com/NVIDIA/cuvs/pull/2950
+* Narrow k-means and ScaNN serialization includes by @divyegala in https://github.com/NVIDIA/cuvs/pull/2934
+* Use rapids-github-fetch in ci/check_style.sh by @bdice in https://github.com/NVIDIA/cuvs/pull/2876
+* Remove CI telemetry setup and reporting by @msarahan in https://github.com/NVIDIA/cuvs/pull/2877
+* Use TF32 MMA RA rounding mode for sm 8.x by @huuanhhuyn in https://github.com/NVIDIA/cuvs/pull/2869
+* cuvs-bench: drop unnecessary boost dependency by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2959
+* Pass dataset views by value instead of `const&` by @aamijar in https://github.com/NVIDIA/cuvs/pull/2960
+* Remove `cpp/internal` by @aamijar in https://github.com/NVIDIA/cuvs/pull/2962
+* Prepare for supporting multiple Lucene versions by @imotov in https://github.com/NVIDIA/cuvs/pull/2867
+* Enable OOC KMeans transfer/compute overlap for pageable input by @viclafargue in https://github.com/NVIDIA/cuvs/pull/2851
+* Test that filtered multi-partition CAGRA search returns k neighbors for selective filters by @bdice in https://github.com/NVIDIA/cuvs/pull/2967
+* remove run-clang-compile.py by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2972
+* Build and test with CUDA 13.4.3 by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2965
+* ci: Revert matrix_type overrides in for CUDA 13.4 by @jameslamb in https://github.com/NVIDIA/cuvs/pull/2993
+* Remove deprecated constructs from OmpThreadsIT by @imotov in https://github.com/NVIDIA/cuvs/pull/2995
+* Add support for Lucene 10.3 by @imotov in https://github.com/NVIDIA/cuvs/pull/2970
+* Optimize FP32-accurate cluster cost compute by @huuanhhuyn in https://github.com/NVIDIA/cuvs/pull/2947
+* Handle searches for more hits than CAGRA returns from a segment by @imotov in https://github.com/NVIDIA/cuvs/pull/3001
+* Add support for Lucene 10.4 by @imotov in https://github.com/NVIDIA/cuvs/pull/3013
+* Balanced kmeans gpu fine partition by @sherylll in https://github.com/NVIDIA/cuvs/pull/3016
+* Seed pre-commit cache from main builds by @bdice in https://github.com/NVIDIA/cuvs/pull/2713
+* Keep the sparse Jensen-Shannon and Gram kernel epilogues in the input precision by @maxwbuckley in https://github.com/NVIDIA/cuvs/pull/2535
+* Add sm_103 cuTile fused 1-NN support by @0z5a in https://github.com/NVIDIA/cuvs/pull/3006
+* Expose CAGRA guarantee_connectivity in C and Java by @mayya-sharipova in https://github.com/NVIDIA/cuvs/pull/3010
+* Add support for Lucene 10.5 by @imotov in https://github.com/NVIDIA/cuvs/pull/3021
+* Add support for Lucene 10.6 by @imotov in https://github.com/NVIDIA/cuvs/pull/3032
+* Fail cuvs-lucene CI tests when a module runs no tests by @imotov in https://github.com/NVIDIA/cuvs/pull/3038
+* Refactor NND BBQ kernels by @sherylll in https://github.com/NVIDIA/cuvs/pull/2849
+* Bump libboost-devel to 1.88 so the linux-64 host env solves with icu 78 by @bdice in https://github.com/NVIDIA/cuvs/pull/3069
+* Update pip devcontainers to UCX 1.21.1 by @jameslamb in https://github.com/NVIDIA/cuvs/pull/3076
+* [26.12] Backport K-means allocations, norms compute, row batching (#3047) by @divyegala in https://github.com/NVIDIA/cuvs/pull/3077
+* Support unexpanded L2 metrics in KMeans transform by @viclafargue in https://github.com/NVIDIA/cuvs/pull/3051
+* CAGRA: Always check connected components by @mfoerste4 in https://github.com/NVIDIA/cuvs/pull/3046
+* Automate Java and Lucene Maven releases by @msarahan in https://github.com/NVIDIA/cuvs/pull/2863
+* Use cuda::hash for sparse distance hashing by @PointKernel in https://github.com/NVIDIA/cuvs/pull/2741
+
+## New Contributors
+* @mnorris11 made their first contribution in https://github.com/NVIDIA/cuvs/pull/2423
+* @nvzm123 made their first contribution in https://github.com/NVIDIA/cuvs/pull/2476
+* @alexfallin made their first contribution in https://github.com/NVIDIA/cuvs/pull/2478
+* @vuule made their first contribution in https://github.com/NVIDIA/cuvs/pull/2636
+* @JulienAu made their first contribution in https://github.com/NVIDIA/cuvs/pull/2738
+* @mbrobbel made their first contribution in https://github.com/NVIDIA/cuvs/pull/2701
+* @ViderStar made their first contribution in https://github.com/NVIDIA/cuvs/pull/2946
+* @mc8max made their first contribution in https://github.com/NVIDIA/cuvs/pull/2974
+* @0z5a made their first contribution in https://github.com/NVIDIA/cuvs/pull/3006
+* @mayya-sharipova made their first contribution in https://github.com/NVIDIA/cuvs/pull/3010
+* @allenwu9999 made their first contribution in https://github.com/NVIDIA/cuvs/pull/2997
+
+**Full Changelog**: https://github.com/NVIDIA/cuvs/compare/v26.12.00a...release/26.12
+
 # cuvs 26.10.00 (7 Oct 2026)
 
 ### 🚨 Breaking Changes

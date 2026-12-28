@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -21,17 +21,18 @@
 #include <unordered_set>
 #include <vector>
 
-extern "C" void run_brute_force(int64_t n_rows,
-                                int64_t n_queries,
-                                int64_t n_dim,
-                                uint32_t n_neighbors,
-                                float* index_data,
-                                float* query_data,
-                                uint32_t* prefilter_data,
-                                enum cuvsFilterType filter_type,
-                                float* distances_data,
-                                int64_t* neighbors_data,
-                                cuvsDistanceType metric);
+extern "C" cuvsError_t run_brute_force(int64_t n_rows,
+                                       int64_t n_queries,
+                                       int64_t n_dim,
+                                       uint32_t n_neighbors,
+                                       float* index_data,
+                                       float* query_data,
+                                       uint32_t* prefilter_data,
+                                       int64_t prefilter_words,
+                                       enum cuvsFilterType filter_type,
+                                       float* distances_data,
+                                       int64_t* neighbors_data,
+                                       cuvsDistanceType metric);
 
 template <typename T>
 void generate_random_data(T* devPtr, size_t size)
@@ -413,17 +414,19 @@ TEST(BruteForceC, BuildSearch)
   generate_random_data(index_data.data(), n_rows * n_dim);
   generate_random_data(query_data.data(), n_queries * n_dim);
 
-  run_brute_force(n_rows,
-                  n_queries,
-                  n_dim,
-                  n_neighbors,
-                  index_data.data(),
-                  query_data.data(),
-                  filter_data,
-                  NO_FILTER,
-                  distances_data.data(),
-                  neighbors_data.data(),
-                  metric);
+  ASSERT_EQ(run_brute_force(n_rows,
+                            n_queries,
+                            n_dim,
+                            n_neighbors,
+                            index_data.data(),
+                            query_data.data(),
+                            filter_data,
+                            0,
+                            NO_FILTER,
+                            distances_data.data(),
+                            neighbors_data.data(),
+                            metric),
+            CUVS_SUCCESS);
 
   recall_eval(query_data.data(),
               index_data.data(),
@@ -474,17 +477,19 @@ void run_test_with_filter(int64_t n_samples,
 
   raft::copy(filter_data.data(), filter_h.data(), n_filter, stream);
 
-  run_brute_force(n_samples,
-                  n_queries,
-                  n_dim,
-                  n_neighbors,
-                  index_data.data(),
-                  query_data.data(),
-                  filter_data.data(),
-                  filter_type,
-                  distances_data.data(),
-                  neighbors_data.data(),
-                  metric);
+  ASSERT_EQ(run_brute_force(n_samples,
+                            n_queries,
+                            n_dim,
+                            n_neighbors,
+                            index_data.data(),
+                            query_data.data(),
+                            filter_data.data(),
+                            n_filter,
+                            filter_type,
+                            distances_data.data(),
+                            neighbors_data.data(),
+                            metric),
+            CUVS_SUCCESS);
 
   recall_eval_with_filter(query_data.data(),
                           index_data.data(),
@@ -519,4 +524,48 @@ TEST(BruteForceC, BuildSearchWithBitsetFilter)
   uint32_t n_neighbors = 100;
 
   run_test_with_filter(n_rows, n_queries, n_dim, n_neighbors, BITSET);
+}
+
+TEST(BruteForceC, PrefilterLength)
+{
+  constexpr int64_t n_rows    = 33;
+  constexpr int64_t n_queries = 2;
+  constexpr int64_t n_dim     = 8;
+  raft::resources handle;
+  auto stream    = raft::resource::get_cuda_stream(handle);
+  auto data      = raft::make_device_vector<float, int64_t>(handle, n_rows * n_dim);
+  auto queries   = raft::make_device_vector<float, int64_t>(handle, n_queries * n_dim);
+  auto neighbors = raft::make_device_vector<int64_t, int64_t>(handle, n_queries);
+  auto distances = raft::make_device_vector<float, int64_t>(handle, n_queries);
+  // Keep the allocation large enough even if a regression ignores the declared length.
+  auto words = raft::make_device_vector<uint32_t, int64_t>(handle, 4);
+  generate_random_data(data.data_handle(), data.size());
+  generate_random_data(queries.data_handle(), queries.size());
+  std::vector<uint32_t> mask(words.size(), UINT32_MAX);
+  raft::copy(words.data_handle(), mask.data(), words.size(), stream);
+  raft::resource::sync_stream(handle);
+
+  auto search = [&](cuvsFilterType type, int64_t length) {
+    return run_brute_force(n_rows,
+                           n_queries,
+                           n_dim,
+                           1,
+                           data.data_handle(),
+                           queries.data_handle(),
+                           words.data_handle(),
+                           length,
+                           type,
+                           distances.data_handle(),
+                           neighbors.data_handle(),
+                           L2Expanded);
+  };
+
+  // A shared bitset has 33 bits. The two bitmap rows occupy 66 bits, packed together.
+  EXPECT_EQ(search(BITSET, 0), CUVS_ERROR);
+  EXPECT_EQ(search(BITSET, 1), CUVS_ERROR);
+  EXPECT_EQ(search(BITSET, 2), CUVS_SUCCESS);
+  EXPECT_EQ(search(BITSET, 3), CUVS_SUCCESS);
+  EXPECT_EQ(search(BITMAP, 2), CUVS_ERROR);
+  EXPECT_EQ(search(BITMAP, 3), CUVS_SUCCESS);
+  EXPECT_EQ(search(BITMAP, 4), CUVS_SUCCESS);
 }
