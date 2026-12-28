@@ -14,7 +14,9 @@ A codec that builds HNSW graphs on the GPU over binary-quantized vectors, and wr
 Lucene's HNSW format so that they are searched on the CPU. See `LuceneAcceleratedHNSWBinaryQuantizedVectorsFormat`.
 
 This codec wraps `Lucene104Codec`, the default codec of Lucene 10.4. Once a later Lucene
-release replaces that default, this codec can only read existing indexes; use `CuVSCodecs#acceleratedHNSWBinaryQuantized` to write.
+release replaces that default, this codec can only read existing indexes; use `CuVSCodecs.acceleratedHNSWBinaryQuantized` to write.
+
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:20`_
 
 ## Public and Protected Members
 
@@ -26,7 +28,7 @@ public Lucene104AcceleratedHNSWBinaryQuantizedCodec()
 
 Creates the codec with default parameters.
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:24`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:25`_
 
 ### Lucene104AcceleratedHNSWBinaryQuantizedCodec
 
@@ -42,12 +44,12 @@ Creates the codec.
 | --- | --- |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:33`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:34`_
 
 ### Lucene104AcceleratedHNSWBinaryQuantizedCodec
 
 ```java
-public Lucene104AcceleratedHNSWBinaryQuantizedCodec( String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
+public Lucene104AcceleratedHNSWBinaryQuantizedCodec(String name, Codec delegate, AcceleratedHNSWParams acceleratedHNSWParams)
 ```
 
 Creates the codec with a delegate chosen by the caller, for applications that wrap a codec of
@@ -63,6 +65,4 @@ later Lucene release may stop writing too.
 | `delegate` | the codec to filter |
 | `acceleratedHNSWParams` | the index build parameters |
 
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:51`_
-
-_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:20`_
+_Source: `java/cuvs-lucene/lucene-10.4/src/since/java/com/nvidia/cuvs/lucene/Lucene104AcceleratedHNSWBinaryQuantizedCodec.java:52`_

@@ -15,7 +15,9 @@ to accelerated indexing using GPUs and search using CPUs. Fallbacks to CPU
 based indexing when used on a machine without a GPU and/or cuVS.
 
 This codec wraps `Lucene101Codec`, the default codec of Lucene 10.2. On later Lucene
-releases it can only read existing indexes; use `CuVSCodecs#acceleratedHNSW` to write.
+releases it can only read existing indexes; use `CuVSCodecs.acceleratedHNSW` to write.
+
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:19`_
 
 ## Public and Protected Members
 
@@ -27,7 +29,7 @@ public Lucene101AcceleratedHNSWCodec()
 
 Default constructor for `Lucene101AcceleratedHNSWCodec`.
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:25`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:26`_
 
 ### Lucene101AcceleratedHNSWCodec
 
@@ -44,7 +46,7 @@ Constructor for `Lucene101AcceleratedHNSWCodec`.
 | `name` | the codec's name |
 | `delegate` | the delegate codec to filter |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:35`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:36`_
 
 ### Lucene101AcceleratedHNSWCodec
 
@@ -60,6 +62,4 @@ Constructor for `Lucene101AcceleratedHNSWCodec`.
 | --- | --- |
 | `acceleratedHNSWParams` | instance of `AcceleratedHNSWParams` |
 
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:48`_
-
-_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:19`_
+_Source: `java/cuvs-lucene/src/main/java/com/nvidia/cuvs/lucene/Lucene101AcceleratedHNSWCodec.java:49`_

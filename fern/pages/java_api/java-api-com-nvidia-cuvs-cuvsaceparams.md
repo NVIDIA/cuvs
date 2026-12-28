@@ -17,6 +17,8 @@ partitions using balanced k-means.
 2. Building sub-indexes for each partition independently
 3. Concatenating sub-graphs into a final unified index
 
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:17`_
+
 ## Public and Protected Members
 
 ### getNpartitions
@@ -31,7 +33,7 @@ Gets the number of partitions.
 
 the number of partitions
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:97`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:98`_
 
 ### getEfConstruction
 
@@ -45,7 +47,7 @@ Gets the `ef_construction` parameter.
 
 the `ef_construction` parameter
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:106`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:107`_
 
 ### getBuildDir
 
@@ -59,7 +61,7 @@ Gets the build directory path.
 
 the build directory path
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:115`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:116`_
 
 ### isUseDisk
 
@@ -73,7 +75,7 @@ Gets whether disk-based mode is enabled.
 
 true if disk-based mode is enabled
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:124`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:125`_
 
 ### getMaxHostMemoryGb
 
@@ -87,7 +89,7 @@ Gets the maximum host memory limit in GiB.
 
 the max host memory limit (0 means use available memory)
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:133`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:134`_
 
 ### getMaxGpuMemoryGb
 
@@ -101,7 +103,35 @@ Gets the maximum GPU memory limit in GiB.
 
 the max GPU memory limit (0 means use available memory)
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:142`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:143`_
+
+### toString
+
+```java
+@Override public String toString()
+```
+
+_Overrides an inherited method._
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:148`_
+
+## CuVSAceParams.Builder
+
+```java
+public static class Builder
+```
+
+Builder configures and creates an instance of `CuVSAceParams`.
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:167`_
+
+### Builder
+
+```java
+public Builder()
+```
+
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:187`_
 
 ### withNpartitions
 
@@ -121,7 +151,7 @@ Sets the number of partitions.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:194`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:195`_
 
 ### withEfConstruction
 
@@ -141,7 +171,7 @@ Sets the ef_construction parameter.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:205`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:206`_
 
 ### withBuildDir
 
@@ -161,7 +191,7 @@ Sets the build directory path.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:216`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:217`_
 
 ### withUseDisk
 
@@ -181,7 +211,7 @@ Sets whether to use disk-based mode.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:227`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:228`_
 
 ### withMaxHostMemoryGb
 
@@ -204,7 +234,7 @@ Useful for testing or when running alongside other memory-intensive processes.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:241`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:242`_
 
 ### withMaxGpuMemoryGb
 
@@ -227,7 +257,7 @@ Useful for testing or when running alongside other memory-intensive processes.
 
 an instance of Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:255`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:256`_
 
 ### build
 
@@ -241,6 +271,4 @@ Builds an instance of `CuVSAceParams`.
 
 an instance of `CuVSAceParams`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:265`_
-
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:17`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CuVSAceParams.java:266`_
