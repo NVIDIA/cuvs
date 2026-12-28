@@ -27,6 +27,11 @@ rapids-logger "Downloading artifacts from previous jobs"
 CPP_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcuvs cuvs --cuda "$RAPIDS_CUDA_VERSION")")
 CUVS_JAVA_DIR=$(rapids-download-from-github "${CUVS_JAVA_ARTIFACT}")
 
+# Build with the cuvs-java artifact's version, -SNAPSHOT or not (it may come from a run of another
+# build type), so that this job's poms agree with the artifacts it consumes.
+CHANGELIST=$(java/ci/artifact_changelist.sh "${CUVS_JAVA_DIR}/pom.xml")
+export MAVEN_ARGS="-Dchangelist=${CHANGELIST}"
+
 rapids-logger "Generate Java testing dependencies"
 
 ENV_YAML_DIR="$(mktemp -d)"

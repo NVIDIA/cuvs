@@ -7,11 +7,16 @@ SPDX-License-Identifier: Apache-2.0
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.nvidia.cuvs.examples</groupId>
   <artifactId>cuvs-java-examples</artifactId>
-  <!-- NOTE: The version automatically gets updated when ci/release/update-version.sh is invoked. -->
-  <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+  <version>${revision}${changelist}</version>
   <name>cuvs-java-examples</name>
 
   <properties>
+    <!--
+        The project version is revision followed by changelist. ci/release/update-version.sh maintains
+        revision; CI builds other than releases pass -Dchangelist=-SNAPSHOT (see java/ci/RELEASE.md).
+    -->
+    <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><revision>27.02.0</revision><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+    <changelist></changelist>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>22</maven.compiler.release>
   </properties>
@@ -74,8 +79,7 @@ SPDX-License-Identifier: Apache-2.0
     <dependency>
       <groupId>com.nvidia.cuvs</groupId>
       <artifactId>cuvs-java</artifactId>
-      <!-- NOTE: The version automatically gets updated when ci/release/update-version.sh is invoked. -->
-      <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+      <version>${revision}${changelist}</version>
     </dependency>
 
   </dependencies>

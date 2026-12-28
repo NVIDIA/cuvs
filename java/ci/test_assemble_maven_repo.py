@@ -7,7 +7,12 @@ import zipfile
 
 import pytest
 
-from java.ci.assemble_maven_repo import GROUPS, assemble
+from java.ci.assemble_maven_repo import (
+    GROUPS,
+    assemble,
+    release_version,
+    snapshot_version,
+)
 
 
 def make_jar(path, contents):
@@ -89,9 +94,7 @@ def test_native_classifiers_and_explicit_primary_selection(tmp_path):
     builds = tmp_path / "builds"
     make_build(builds, "cuvs-java", "12.9.2")
     primary = make_build(builds, "cuvs-java", "13.3.0")
-    destination = assemble(
-        "cuvs-java", "v26.12.00", builds, tmp_path / "maven"
-    )
+    destination = assemble("cuvs-java", "26.12.0", builds, tmp_path / "maven")
     assert destination.relative_to(tmp_path / "maven").as_posix() == (
         "com/nvidia/cuvs/cuvs-java/26.12.0"
     )
@@ -114,7 +117,7 @@ def test_lucene_layout_and_dependency_assembly(tmp_path):
     make_build(builds, "cuvs-lucene", "12.9.2")
     make_build(builds, "cuvs-lucene", "13.3.0")
     destination = assemble(
-        "cuvs-lucene", "v26.12.0", builds, tmp_path / "maven"
+        "cuvs-lucene", "26.12.0", builds, tmp_path / "maven"
     )
     assert destination.relative_to(tmp_path / "maven").as_posix() == (
         "com/nvidia/cuvs/lucene"
@@ -156,7 +159,7 @@ def test_incomplete_lucene_reactor_is_rejected(tmp_path, missing):
     build = make_build(builds, "cuvs-lucene", "13.3.0")
     (build / missing).unlink()
     with pytest.raises((ValueError, FileNotFoundError)):
-        assemble("cuvs-lucene", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-lucene", "26.12.0", builds, tmp_path / "maven")
     assert not (tmp_path / "maven").exists()
 
 
@@ -169,7 +172,7 @@ def test_lucene_relocation_must_target_published_coordinate(tmp_path):
         pom.read_text().replace("cuvs-lucene-10.2", "cuvs-lucene-9.9")
     )
     with pytest.raises(ValueError, match="relocation target"):
-        assemble("cuvs-lucene", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-lucene", "26.12.0", builds, tmp_path / "maven")
 
 
 @pytest.mark.parametrize("module", GROUPS)
@@ -178,7 +181,7 @@ def test_pom_tag_mismatch_is_rejected(tmp_path, module):
     builds = tmp_path / "builds"
     make_build(builds, module, "13.3.0", version="26.10.0")
     with pytest.raises(ValueError, match="POM does not match"):
-        assemble(module, "v26.12.0", builds, tmp_path / "maven")
+        assemble(module, "26.12.0", builds, tmp_path / "maven")
     assert not (tmp_path / "maven").exists()
 
 
@@ -188,7 +191,7 @@ def test_native_classifier_collision_is_rejected(tmp_path):
     make_build(builds, "cuvs-java", "13.2.0")
     make_build(builds, "cuvs-java", "13.3.0")
     with pytest.raises(ValueError, match="Conflicting native classifier"):
-        assemble("cuvs-java", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-java", "26.12.0", builds, tmp_path / "maven")
 
 
 @pytest.mark.parametrize("suffix", ["-javadoc.jar", "-x86_64-cuda13.jar"])
@@ -198,7 +201,7 @@ def test_missing_release_artifact_is_rejected(tmp_path, suffix):
     primary = make_build(builds, "cuvs-java", "13.3.0")
     (primary / f"cuvs-java-26.12.0{suffix}").unlink()
     with pytest.raises(ValueError):
-        assemble("cuvs-java", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-java", "26.12.0", builds, tmp_path / "maven")
     assert not (tmp_path / "maven").exists()
 
 
@@ -207,7 +210,7 @@ def test_lucene_dependency_version_must_match(tmp_path):
     builds = tmp_path / "builds"
     make_build(builds, "cuvs-lucene", "13.3.0", dependency="26.10.0")
     with pytest.raises(ValueError, match="matching Java release"):
-        assemble("cuvs-lucene", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-lucene", "26.12.0", builds, tmp_path / "maven")
 
 
 def test_pom_entity_declaration_is_rejected(tmp_path):
@@ -219,4 +222,78 @@ def test_pom_entity_declaration_is_rejected(tmp_path):
         '<!DOCTYPE project [<!ENTITY x "value">]>' + pom.read_text()
     )
     with pytest.raises(ValueError, match="entity declarations"):
-        assemble("cuvs-java", "v26.12.0", builds, tmp_path / "maven")
+        assemble("cuvs-java", "26.12.0", builds, tmp_path / "maven")
+
+
+@pytest.mark.parametrize(
+    ("tag", "version"),
+    [
+        ("v26.12.00", "26.12.0"),
+        ("v26.12.0", "26.12.0"),
+        ("v26.12.01", "26.12.1"),
+    ],
+)
+def test_release_tag_maps_to_maven_version(tag, version):
+    """Drop the zero-padded patch number RAPIDS tags use."""
+    assert release_version(tag) == version
+
+
+@pytest.mark.parametrize("tag", ["26.12.00", "v26.12", "v26.12.00a1"])
+def test_malformed_release_tag_is_rejected(tag):
+    """Only vYY.MM.PP tags publish releases."""
+    with pytest.raises(ValueError, match="Unexpected version"):
+        release_version(tag)
+
+
+def test_snapshot_version_comes_from_version_file(tmp_path):
+    """Nightlies publish the -SNAPSHOT of the source's VERSION file."""
+    version_file = tmp_path / "VERSION"
+    version_file.write_text("27.02.00\n")
+    assert snapshot_version(version_file) == "27.02.0-SNAPSHOT"
+
+
+@pytest.mark.parametrize("module", GROUPS)
+def test_snapshot_assembly(tmp_path, module):
+    """Snapshot builds assemble the same layout under the -SNAPSHOT version."""
+    version = "26.12.0-SNAPSHOT"
+    builds = tmp_path / "builds"
+    make_build(builds, module, "12.9.2", version=version, dependency=version)
+    make_build(builds, module, "13.3.0", version=version, dependency=version)
+    destination = assemble(module, version, builds, tmp_path / "maven")
+    poms = sorted(
+        path.relative_to(tmp_path / "maven").as_posix()
+        for path in destination.rglob("*.pom")
+    )
+    assert poms
+    assert all(f"/{version}/" in pom for pom in poms)
+    if module == "cuvs-java":
+        assert (
+            destination / f"cuvs-java-{version}-x86_64-cuda12.jar"
+        ).is_file()
+        assert (
+            destination / f"cuvs-java-{version}-x86_64-cuda13.jar"
+        ).is_file()
+
+
+@pytest.mark.parametrize("module", GROUPS)
+def test_release_build_is_not_published_as_snapshot(tmp_path, module):
+    """A build that was not stamped -SNAPSHOT must not reach the snapshot repo."""
+    builds = tmp_path / "builds"
+    make_build(builds, module, "13.3.0")
+    with pytest.raises(ValueError, match="POM does not match"):
+        assemble(module, "26.12.0-SNAPSHOT", builds, tmp_path / "maven")
+    assert not (tmp_path / "maven").exists()
+
+
+def test_lucene_snapshot_must_depend_on_java_snapshot(tmp_path):
+    """A Lucene snapshot must resolve the cuvs-java snapshot built with it."""
+    builds = tmp_path / "builds"
+    make_build(
+        builds,
+        "cuvs-lucene",
+        "13.3.0",
+        version="26.12.0-SNAPSHOT",
+        dependency="26.12.0",
+    )
+    with pytest.raises(ValueError, match="matching Java release"):
+        assemble("cuvs-lucene", "26.12.0-SNAPSHOT", builds, tmp_path / "maven")

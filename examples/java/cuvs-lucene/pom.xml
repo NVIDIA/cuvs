@@ -11,10 +11,16 @@
 
   <groupId>com.nvidia.cuvs.lucene.examples</groupId>
   <artifactId>examples</artifactId>
-  <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+  <version>${revision}${changelist}</version>
   <name>examples</name>
 
   <properties>
+    <!--
+        The project version is revision followed by changelist. ci/release/update-version.sh maintains
+        revision; CI builds other than releases pass -Dchangelist=-SNAPSHOT (see java/ci/RELEASE.md).
+    -->
+    <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><revision>27.02.0</revision><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+    <changelist></changelist>
     <maven.compiler.target>22</maven.compiler.target>
     <maven.compiler.source>22</maven.compiler.source>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -97,12 +103,12 @@
     <dependency>
       <groupId>com.nvidia.cuvs</groupId>
       <artifactId>cuvs-java</artifactId>
-      <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+      <version>${revision}${changelist}</version>
     </dependency>
     <dependency>
       <groupId>com.nvidia.cuvs.lucene</groupId>
       <artifactId>${cuvs.lucene.artifactId}</artifactId>
-      <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+      <version>${revision}${changelist}</version>
     </dependency>
   </dependencies>
 

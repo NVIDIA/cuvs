@@ -8,8 +8,6 @@ set -e -u -o pipefail
 ARGS="$*"
 NUMARGS=$#
 
-VERSION="27.02.0" # Note: The version is updated automatically when ci/release/update-version.sh is invoked
-
 function hasArg {
     (( NUMARGS != 0 )) && (echo " ${ARGS} " | grep -q " $1 ")
 }
@@ -19,8 +17,11 @@ LUCENE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPODIR="$(cd "${LUCENE_DIR}"/../.. && pwd)"
 
 # cuvs-lucene compiles against the cuvs-java artifact built by this repo, which
-# './build.sh java' installs into the local Maven repository.
+# './build.sh java' installs into the local Maven repository. Both share a version, which Maven
+# resolves from ${revision}${changelist} in the poms and whatever MAVEN_ARGS passes
+# (-Dchangelist=-SNAPSHOT in CI).
 MAVEN_LOCAL_REPO="${MAVEN_LOCAL_REPO:-${HOME}/.m2/repository}"
+VERSION=$(mvn -q -N -f "${LUCENE_DIR}/pom.xml" help:evaluate -Dexpression=project.version -DforceStdout)
 if [ ! -f "${MAVEN_LOCAL_REPO}/com/nvidia/cuvs/cuvs-java/${VERSION}/cuvs-java-${VERSION}.jar" ]; then
     echo "com.nvidia.cuvs:cuvs-java:${VERSION} was not found in ${MAVEN_LOCAL_REPO}."
     echo "Please build it first (ex. '${REPODIR}/build.sh libcuvs java') if it is not already installed."

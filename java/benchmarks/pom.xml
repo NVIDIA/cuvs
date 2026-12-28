@@ -10,7 +10,7 @@
 
     <groupId>com.nvidia.cuvs</groupId>
     <artifactId>benchmarks</artifactId>
-    <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+    <version>${revision}${changelist}</version>
     <packaging>jar</packaging>
 
     <name>cuvs-java-benchmarks</name>
@@ -84,12 +84,18 @@
         <dependency>
             <groupId>com.nvidia.cuvs</groupId>
             <artifactId>cuvs-java</artifactId>
-            <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><version>27.02.0</version><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+            <version>${revision}${changelist}</version>
             <type>jar</type>
         </dependency>
     </dependencies>
 
     <properties>
+        <!--
+            The project version is revision followed by changelist. ci/release/update-version.sh maintains
+            revision; CI builds other than releases pass -Dchangelist=-SNAPSHOT (see java/ci/RELEASE.md).
+        -->
+        <!--CUVS_JAVA#VERSION_UPDATE_MARKER_START--><revision>27.02.0</revision><!--CUVS_JAVA#VERSION_UPDATE_MARKER_END-->
+        <changelist></changelist>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <jmh.version>1.37</jmh.version>
         <javac.target>22</javac.target>
