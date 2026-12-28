@@ -446,27 +446,12 @@ void initKMeansPlusPlus_distributed(
     auto const_centroids = raft::make_device_matrix_view<const DataT, IndexT>(
       potentialCentroids.data_handle(), potentialCentroids.extent(0), n_features);
 
-    cuvs::cluster::kmeans::init_plus_plus<DataT, IndexT>(
-      handle, params, const_centroids, centroidsRawData, workspace);
-
-    auto inertia_out = raft::make_host_scalar<DataT>(0);
-    auto n_iter_out  = raft::make_host_scalar<IndexT>(0);
-
-    cuvs::cluster::kmeans::params default_params;
-    cuvs::cluster::kmeans::params recluster_params = params;
-    recluster_params.rng_state                     = default_params.rng_state;
-    recluster_params.init   = cuvs::cluster::kmeans::params::InitMethod::Array;
-    recluster_params.n_init = 1;
-
-    auto weight_opt = std::make_optional(raft::make_const_mdspan(weight.view()));
-    cuvs::cluster::kmeans::fit(handle,
-                               recluster_params,
-                               raft::make_const_mdspan(potentialCentroids),
-                               weight_opt,
-                               centroidsRawData,
-                               inertia_out.view(),
-                               n_iter_out.view());
-
+    cuvs::cluster::kmeans::init_plus_plus<DataT, IndexT>(handle,
+                                                         params,
+                                                         const_centroids,
+                                                         centroidsRawData,
+                                                         workspace,
+                                                         raft::make_const_mdspan(weight.view()));
   } else if (static_cast<IndexT>(potentialCentroids.extent(0)) < n_clusters) {
     const IndexT n_random = n_clusters - static_cast<IndexT>(potentialCentroids.extent(0));
     RAFT_LOG_DEBUG(

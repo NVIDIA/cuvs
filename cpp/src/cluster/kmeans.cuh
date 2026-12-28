@@ -481,16 +481,20 @@ void count_samples_in_cluster(raft::resources const& handle,
  * @param[out] centroids             Centroids data
  *                                   [dim = n_cluster x n_features]
  * @param[in]  workspace             Temporary workspace buffer which can get resized
+ * @param[in]  sample_weight         Optional weights for each observation in X
+ *                                   [len = n_samples]
  */
 template <typename DataT, typename IndexT>
-void init_plus_plus(raft::resources const& handle,
-                    const kmeans::params& params,
-                    raft::device_matrix_view<const DataT, IndexT> X,
-                    raft::device_matrix_view<DataT, IndexT> centroids,
-                    rmm::device_uvector<char>& workspace)
+void init_plus_plus(
+  raft::resources const& handle,
+  const kmeans::params& params,
+  raft::device_matrix_view<const DataT, IndexT> X,
+  raft::device_matrix_view<DataT, IndexT> centroids,
+  rmm::device_uvector<char>& workspace,
+  std::optional<raft::device_vector_view<const DataT, IndexT>> sample_weight = std::nullopt)
 {
   cuvs::cluster::kmeans::detail::kmeansPlusPlus<DataT, IndexT>(
-    handle, params, X, centroids, workspace);
+    handle, params, X, centroids, workspace, sample_weight);
 }
 
 };  // end namespace  cuvs::cluster::kmeans
