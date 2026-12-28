@@ -45,6 +45,52 @@ def test_get_dataset_creates_expected_files(temp_datasets_dir: Path):
         )
 
 
+def test_data_export_with_empty_build_results(tmp_path):
+    """A search-only run can leave a build JSON with no benchmarks."""
+    from cuvs_bench.run.__main__ import main as run_main
+
+    results = tmp_path / "test-data" / "result"
+    build = results / "build"
+    search = results / "search"
+    build.mkdir(parents=True)
+    search.mkdir()
+    (build / "cuvs_cagra,base.json").write_text('{"benchmarks": []}')
+    stem = "cuvs_cagra,base,k10,bs100"
+    (search / f"{stem}.json").write_text(
+        '{"benchmarks": [{"name": "idx/1", "Recall": 0.94, '
+        '"Latency": 0.009, "items_per_second": 100}]}'
+    )
+
+    result = CliRunner().invoke(
+        run_main,
+        [
+            "--dataset",
+            "test-data",
+            "--dataset-path",
+            str(tmp_path),
+            "-k",
+            "10",
+            "--batch-size",
+            "100",
+            "--algorithms",
+            "cuvs_cagra",
+            "--groups",
+            "base",
+            "-m",
+            "latency",
+            "--data-export",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Error processing build file" not in result.output
+    assert not (build / "cuvs_cagra,base.csv").exists()
+    for metric in ("raw", "throughput", "latency"):
+        df = pd.read_csv(search / f"{stem},{metric}.csv")
+        assert df["index_name"].tolist() == ["idx"]
+        assert df["recall"].tolist() == [0.94]
+
+
 def test_run_command_creates_results(temp_datasets_dir: Path):
     """
     This test simulates running the command:

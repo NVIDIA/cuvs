@@ -316,6 +316,9 @@ def convert_json_to_csv_build(dataset, dataset_path):
         The base path where datasets are stored.
     """
     for file, algo_name, df in read_json_files(dataset, dataset_path, "build"):
+        # Search-only runs can leave a build file with no benchmark rows.
+        if df.index.empty:
+            continue
         try:
             algo_name = clean_algo_name(algo_name)
             write_csv(file, algo_name, df, skip_cols=skip_build_cols)
