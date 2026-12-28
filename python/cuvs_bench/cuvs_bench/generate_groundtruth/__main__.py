@@ -549,6 +549,10 @@ def main():
         scores = os.path.join(scores_dir, os.path.basename(distances_path))
         write_groundtruth_neighbors(ids, indices, n_base)
         write_bin(scores, distances.astype(xp.float32))
+        # Preserve existing access bits before either file becomes visible.
+        for staged, target in ((scores, distances_path), (ids, neighbors)):
+            if os.path.exists(target):
+                os.chmod(staged, os.stat(target).st_mode & 0o777)
         os.replace(scores, distances_path)
         os.replace(ids, neighbors)
 

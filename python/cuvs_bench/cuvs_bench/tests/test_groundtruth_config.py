@@ -249,3 +249,38 @@ def test_failed_distance_write(config, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         gt.main()
     assert path.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_preserve_output_permissions(config):
+    results = config.parent / "results"
+    results.mkdir()
+    paths = [results / "sample.ibin", results / "scores.fbin"]
+    for path in paths:
+        path.touch(mode=0o600)
+    gt.main()
+    for path in paths:
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("phase", ["build", "search"])
+def test_cpp_rejects_u64_neighbors(config, phase):
+    from cuvs_bench.backends import CppGoogleBenchmarkBackend
+    from cuvs_bench.orchestrator.config_loaders import IndexConfig
+    from cuvs_bench.orchestrator.orchestrator import BenchmarkOrchestrator
+
+    runner = BenchmarkOrchestrator()
+    entry = yaml.safe_load(config.read_text())[1]
+    entry["groundtruth_neighbors_file"] = "results/sample.u64bin"
+    dataset = runner._create_dataset(
+        runner.config_loader.build_dataset_config(entry, str(config.parent))
+    )
+    backend = CppGoogleBenchmarkBackend(
+        {"executable_path": sys.executable, "data_prefix": str(config.parent)}
+    )
+    index = IndexConfig("test", "test", {}, [{}], "idx")
+    with pytest.raises(ValueError, match="u64bin"):
+        if phase == "build":
+            backend.build(dataset, [index], dry_run=True)
+        else:
+            backend.search(dataset, [index], k=2, dry_run=True)
