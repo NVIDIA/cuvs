@@ -94,6 +94,9 @@ void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_ivf_flat<T, IdxT>::search_param& param)
 {
   param.ivf_flat_params.n_probes = conf.at("nprobe");
+  if (conf.contains("fast_top1") && conf.at("fast_top1").get<bool>()) {
+    param.ivf_flat_params.fast_top1 = cuvs::neighbors::ivf_flat::fast_top1_mode::ON;
+  }
 }
 #endif
 
