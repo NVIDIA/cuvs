@@ -133,7 +133,9 @@ The generator uses the configured base and query files, checks `dims`, and appli
 
 For custom YAML, the benchmark uses the same `subset_size` for build and search unless you specify `--subset-size`. Rebuild any index created with a different row count. Use `.ibin` for neighbor IDs through 2,147,483,647 base rows and `.u64bin` above that limit. Distances use `.fbin`. The default `cpp_gbench` backend omits neighbor IDs during build and rejects `.u64bin` during search. Use a Python backend that supports 64-bit IDs for larger bases.
 
-Overrides to rows, columns, queries, type or metric require a separate `--output` directory. Run the benchmark only after generation succeeds. The generator stages both files and publishes neighbors last. It updates existing files in place to preserve ownership and access controls. Use regular files without links and regenerate both files after an interrupted write.
+Overrides to rows, columns, queries, type or metric require a separate `--output` directory. In YAML mode, `--cols N` takes the first N features from each base vector. Supply queries of that width or generate them with `--queries random --n_queries 100`.
+
+Run one generator at a time per output pair, with permission to create staging directories beside both files. Run the benchmark only after generation succeeds. The generator stages both files and publishes neighbors last. It updates existing files in place to preserve ownership and access controls. Use regular files without links and regenerate both files after an interrupted write.
 
 Run the custom dataset with:
 

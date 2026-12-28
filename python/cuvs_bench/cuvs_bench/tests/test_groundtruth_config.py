@@ -323,3 +323,44 @@ def test_default_distance_file(config):
     gt.main()
     path = config.parent / "results/groundtruth.distances.fbin"
     np.testing.assert_array_equal(gt.memmap_bin_file(path, None), [[4, 1]])
+
+
+def test_column_subset_keeps_row_boundaries(config, monkeypatch):
+    query = config.parent / "one.fbin"
+    gt.write_bin(query, np.array([[1]], np.float32))
+    output = config.parent / "subset"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        sys.argv
+        + [
+            "--rows",
+            "3",
+            "--cols",
+            "1",
+            "--queries",
+            str(query),
+            "--output",
+            str(output),
+        ],
+    )
+    gt.main()
+    np.testing.assert_array_equal(
+        gt.memmap_bin_file(output / "groundtruth.neighbors.ibin", None),
+        [[2, 0]],
+    )
+    np.testing.assert_array_equal(
+        gt.memmap_bin_file(output / "groundtruth.distances.fbin", None),
+        [[4, 1]],
+    )
+
+
+@pytest.mark.parametrize("cols", [0, 1, 3])
+def test_column_bounds_and_query_width(config, monkeypatch, cols):
+    output = config.parent / "subset"
+    monkeypatch.setattr(
+        sys, "argv", sys.argv + ["--cols", str(cols), "--output", str(output)]
+    )
+    with pytest.raises(SystemExit, match="2"):
+        gt.main()
+    assert not (output / "groundtruth.neighbors.ibin").exists()

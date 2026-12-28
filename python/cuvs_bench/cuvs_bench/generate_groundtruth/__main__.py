@@ -441,13 +441,21 @@ def main():
 
     # Load input data
     dataset = memmap_bin_file(
-        args.dataset, args.dtype, shape=(args.rows, args.cols)
+        args.dataset,
+        args.dtype,
+        shape=(args.rows, None if args.dataset_configuration else args.cols),
     )
     n_features = dataset.shape[1]
     if dims is not None and dims != n_features:
         parser.error(
             f"Configured dims {dims} do not match {n_features} columns"
         )
+    if args.dataset_configuration and args.cols is not None:
+        if not 1 <= args.cols <= n_features:
+            parser.error(f"Expected --cols between 1 and {n_features}")
+        # Slice after mapping so each vector keeps its original row stride.
+        dataset = dataset[:, : args.cols]
+        n_features = args.cols
     dtype = dataset.dtype
 
     print(
