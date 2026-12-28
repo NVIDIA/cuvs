@@ -91,11 +91,12 @@ __global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
 // so the value must be selected per-architecture at compile time via __CUDA_ARCH__ -- a host-side
 // runtime check (e.g. raft::resource::get_device_properties) cannot help, since every requested
 // architecture still needs to compile successfully regardless of which branch would run at
-// runtime. On SMs that cap at 1024 threads/SM (SM 7.2 Xavier / SM 7.5 Turing), 12 * 128 = 1536
+// runtime. SM 7.2, 7.5, and 10.7 cap resident threads at 1024 per SM, so 12 * 128 = 1536
 // exceeds the limit and ptxas hard-errors ("value of threads per SM ... is out of range"). Use 8
 // (8 * 128 = 1024) on those architectures and keep the tuned value of 12 elsewhere (>=1536
 // threads/SM on every other currently supported architecture).
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 720 || __CUDA_ARCH__ == 750)
+#if defined(__CUDA_ARCH__) && \
+  (__CUDA_ARCH__ == 720 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1070)
 #define VAMANA_GREEDY_MIN_BLOCKS_PER_SM 8
 #else
 #define VAMANA_GREEDY_MIN_BLOCKS_PER_SM 12
