@@ -192,16 +192,16 @@ void run_kde_golden(const double* query_data,
       d_weights.data(), static_cast<std::int64_t>(n_train));
   }
 
-  cuvs::distance::kde<T>(handle,
-                         query_view,
-                         train_view,
-                         weights_opt,
-                         output_view,
-                         bandwidth,
-                         sum_weights,
-                         kernel,
-                         metric,
-                         metric_arg);
+  cuvs::distance::kde(handle,
+                      query_view,
+                      train_view,
+                      weights_opt,
+                      output_view,
+                      bandwidth,
+                      sum_weights,
+                      kernel,
+                      metric,
+                      metric_arg);
 
   ASSERT_TRUE(cuvs::devArrMatchHost(
     h_expected.data(), d_output.data(), n_query, cuvs::CompareApprox<T>(tolerance), stream.get()));
@@ -263,16 +263,16 @@ void run_kde_multipass(const double* expected, bool weighted, T tolerance)
       raft::make_device_vector_view<const T, std::int64_t>(d_weights.data(), std::int64_t(nt));
   }
 
-  cuvs::distance::kde<T>(handle,
-                         query_view,
-                         train_view,
-                         weights_opt,
-                         output_view,
-                         T(1.0),
-                         sum_weights,
-                         DensityKernelType::Gaussian,
-                         DistanceType::L2SqrtUnexpanded,
-                         T(2.0));
+  cuvs::distance::kde(handle,
+                      query_view,
+                      train_view,
+                      weights_opt,
+                      output_view,
+                      T(1.0),
+                      sum_weights,
+                      DensityKernelType::Gaussian,
+                      DistanceType::L2SqrtUnexpanded,
+                      T(2.0));
 
   ASSERT_TRUE(cuvs::devArrMatchHost(
     h_expected.data(), d_output.data(), nq, cuvs::CompareApprox<T>(tolerance), stream.get()));
@@ -319,16 +319,16 @@ void run_kde_highd(int nt, int dim, const double* expected, T tolerance)
 
   std::optional<raft::device_vector_view<const T, std::int64_t>> weights_opt;
 
-  cuvs::distance::kde<T>(handle,
-                         query_view,
-                         train_view,
-                         weights_opt,
-                         output_view,
-                         T(1.0),
-                         T(nt),
-                         DensityKernelType::Gaussian,
-                         DistanceType::L2SqrtUnexpanded,
-                         T(2.0));
+  cuvs::distance::kde(handle,
+                      query_view,
+                      train_view,
+                      weights_opt,
+                      output_view,
+                      T(1.0),
+                      T(nt),
+                      DensityKernelType::Gaussian,
+                      DistanceType::L2SqrtUnexpanded,
+                      T(2.0));
 
   ASSERT_TRUE(cuvs::devArrMatchHost(
     h_expected.data(), d_output.data(), nq, cuvs::CompareApprox<T>(tolerance), stream.get()));
