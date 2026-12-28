@@ -131,7 +131,9 @@ python -m cuvs_bench.generate_groundtruth --dataset mydata-1M --dataset-path=/pa
 
 The generator uses the configured base and query files, checks `dims`, and applies `subset_size` when present. It maps `euclidean` to squared Euclidean distance. Paths are relative to `--dataset-path`, which defaults to `RAPIDS_DATASET_ROOT_DIR` or the current directory. Distances go to `groundtruth_distances_file` or to `groundtruth.distances.fbin` beside `groundtruth_neighbors_file`.
 
-Explicit `--rows`, `--queries` and `--metric` take precedence. Use `--output` to write the standard ground-truth filenames in a separate directory when experimenting with overrides.
+For custom YAML, the benchmark uses the same `subset_size` for build and search unless you specify `--subset-size`. Rebuild any index created with a different row count. Use `.ibin` for neighbor IDs through 2,147,483,647 base rows and `.u64bin` above that limit. Distances use `.fbin`.
+
+Overrides to rows, columns, queries, type or metric require a separate `--output` directory. Run the benchmark only after generation succeeds. The generator stages both files and replaces them individually, with neighbors last. If interrupted during replacement, regenerate the pair before use.
 
 Run the custom dataset with:
 

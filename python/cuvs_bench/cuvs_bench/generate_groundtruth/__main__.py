@@ -7,6 +7,7 @@ import argparse
 import importlib
 import os
 import sys
+import tempfile
 import warnings
 
 import yaml
@@ -256,8 +257,20 @@ def apply_dataset_configuration(args, parser):
             )
         config = matches[0]
         args.dataset = os.path.join(root, config["base_file"])
+        args.config_query = os.path.join(root, config["query_file"])
+        if args.output is None and any(
+            value is not None
+            for value in (
+                args.queries,
+                args.rows,
+                args.cols,
+                args.metric,
+                args.dtype,
+            )
+        ):
+            parser.error("Use a separate --output directory for overrides")
         if args.queries is None:
-            args.queries = os.path.join(root, config["query_file"])
+            args.queries = args.config_query
         if args.rows is None:
             args.rows = config.get("subset_size")
         if args.metric is None:
@@ -265,7 +278,16 @@ def apply_dataset_configuration(args, parser):
             args.metric = (
                 "sqeuclidean" if distance == "euclidean" else distance
             )
-        if args.output is None:
+        if args.output is not None:
+            args.protected = [
+                os.path.join(root, config[key])
+                for key in (
+                    "groundtruth_neighbors_file",
+                    "groundtruth_distances_file",
+                )
+                if key in config
+            ]
+        else:
             args.neighbors = os.path.join(
                 root, config["groundtruth_neighbors_file"]
             )
@@ -334,7 +356,7 @@ def main():
         "--dataset-path",
         help="root for paths in the YAML file (default RAPIDS_DATASET_ROOT_DIR or current directory)",
     )
-    parser.set_defaults(neighbors=None, distances=None)
+    parser.set_defaults(neighbors=None, distances=None, protected=())
     parser.add_argument(
         "--queries",
         type=str,
@@ -439,6 +461,7 @@ def main():
     if len(args.output) > 0:
         os.makedirs(args.output, exist_ok=True)
 
+    queries_filename = None
     if args.queries in {"random", "random-choice", "random-jitter"}:
         if args.n_queries is None:
             raise RuntimeError(
@@ -458,8 +481,6 @@ def main():
         queries_filename = os.path.join(
             args.output, "queries" + suffix_from_dtype(queries.dtype)
         )
-        print("Writing queries file", queries_filename)
-        write_bin(queries_filename, queries)
     else:
         print("Reading queries from file", args.queries)
         queries = memmap_bin_file(args.queries, dtype)
@@ -474,28 +495,62 @@ def main():
         args.output, "groundtruth.distances.fbin"
     )
     if args.dataset_configuration:
-        outputs = {
-            os.path.realpath(path) for path in (neighbors, distances_path)
-        }
-        inputs = {
-            os.path.realpath(path)
-            for path in (
-                args.dataset,
-                args.queries,
-                args.dataset_configuration,
-            )
-        }
-        if len(outputs) != 2 or outputs & inputs:
-            parser.error(
-                "Ground truth outputs must be distinct from each other and inputs"
-            )
+        expected = os.path.splitext(groundtruth_neighbors_filename(n_base))[1]
+        if not neighbors.endswith(expected):
+            parser.error(f"Expected {expected} neighbors for {n_base} rows")
+        if not distances_path.endswith(".fbin"):
+            parser.error("Expected .fbin distances")
+
+        inputs = [
+            args.dataset,
+            args.dataset_configuration,
+            args.config_query,
+            *args.protected,
+        ]
+        outputs = [neighbors, distances_path]
+        if queries_filename is None:
+            inputs.append(args.queries)
+        else:
+            outputs.append(queries_filename)
+        for output in outputs:
+            for path in inputs:
+                if os.path.realpath(output) == os.path.realpath(path) or (
+                    os.path.exists(output)
+                    and os.path.exists(path)
+                    and os.path.samefile(output, path)
+                ):
+                    parser.error(f"Conflicting output path: {output}")
+            inputs.append(output)
+
+    if queries_filename is not None:
+        print("Writing queries file", queries_filename)
+        write_bin(queries_filename, queries)
 
     print("Calculating true nearest neighbors")
     distances, indices = calc_truth(dataset, queries, args.k, args.metric)
     if args.distances:
         os.makedirs(os.path.dirname(args.distances) or ".", exist_ok=True)
-    write_groundtruth_neighbors(neighbors, indices, n_base)
-    write_bin(distances_path, distances.astype(xp.float32))
+    if not args.dataset_configuration:
+        write_groundtruth_neighbors(neighbors, indices, n_base)
+        write_bin(distances_path, distances.astype(xp.float32))
+        return
+
+    # Finish both writes before replacing either file. Publish the IDs
+    # consumed by the C++ recall calculation last.
+    with (
+        tempfile.TemporaryDirectory(
+            dir=os.path.dirname(neighbors) or "."
+        ) as ids_dir,
+        tempfile.TemporaryDirectory(
+            dir=os.path.dirname(distances_path) or "."
+        ) as scores_dir,
+    ):
+        ids = os.path.join(ids_dir, os.path.basename(neighbors))
+        scores = os.path.join(scores_dir, os.path.basename(distances_path))
+        write_groundtruth_neighbors(ids, indices, n_base)
+        write_bin(scores, distances.astype(xp.float32))
+        os.replace(scores, distances_path)
+        os.replace(ids, neighbors)
 
 
 if __name__ == "__main__":

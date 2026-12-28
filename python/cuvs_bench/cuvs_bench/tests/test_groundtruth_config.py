@@ -123,3 +123,129 @@ def test_invalid_dataset(config, key, value):
         gt.main()
     assert not (config.parent / "results/sample.ibin").exists()
     assert (config.parent / "vectors/base.fbin").stat().st_size == 32
+
+
+@pytest.mark.parametrize(
+    "target", ["base_file", "query_file", "groundtruth_distances_file"]
+)
+def test_generated_queries_collision(config, monkeypatch, target):
+    entries = yaml.safe_load(config.read_text())
+    entries[1][target] = "results/queries.fbin"
+    config.write_text(yaml.safe_dump(entries))
+    path = config.parent / "results/queries.fbin"
+    path.parent.mkdir()
+    original = (config.parent / "vectors/base.fbin").read_bytes()
+    path.write_bytes(original)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        sys.argv
+        + [
+            "--queries",
+            "random",
+            "--n_queries",
+            "3",
+            "--output",
+            str(path.parent),
+        ],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        gt.main()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("groundtruth_neighbors_file", "results/sample.u64bin"),
+        ("groundtruth_distances_file", "results/scores.ibin"),
+    ],
+)
+def test_output_type_mismatch(config, key, value):
+    entries = yaml.safe_load(config.read_text())
+    entries[1][key] = value
+    config.write_text(yaml.safe_dump(entries))
+    with pytest.raises(SystemExit, match="2"):
+        gt.main()
+    assert not (config.parent / value).exists()
+
+
+def test_generated_queries(config, monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        sys.argv + ["--queries", "random-choice", "--n_queries", "1"],
+    )
+    monkeypatch.setattr(
+        sys, "argv", sys.argv + ["--output", str(config.parent / "results")]
+    )
+    gt.main()
+    results = config.parent / "results"
+    queries = gt.memmap_bin_file(results / "queries.fbin", None)
+    indices = gt.memmap_bin_file(results / "groundtruth.neighbors.ibin", None)
+    base = gt.memmap_bin_file(config.parent / "vectors/base.fbin", None)
+    np.testing.assert_array_equal(queries, base[indices[:, 0]])
+
+
+@pytest.mark.parametrize("override", [None, 3])
+def test_benchmark_subset(config, monkeypatch, override):
+    import json
+
+    from cuvs_bench.backends import CppGoogleBenchmarkBackend
+    from cuvs_bench.orchestrator.config_loaders import IndexConfig
+    from cuvs_bench.orchestrator.orchestrator import BenchmarkOrchestrator
+
+    runner = BenchmarkOrchestrator()
+    loader = runner.config_loader
+    monkeypatch.setattr(loader, "_discover_algo_groups", lambda *a, **kw: [])
+    resolved, _ = loader.load(
+        "sample",
+        str(config.parent),
+        dataset_configuration=str(config),
+        subset_size=override,
+    )
+    dataset = runner._create_dataset(resolved)
+    backend = CppGoogleBenchmarkBackend(
+        {"executable_path": sys.executable, "data_prefix": str(config.parent)}
+    )
+    indexes = [
+        IndexConfig(
+            name="test",
+            algo="test",
+            file="idx",
+            build_param={},
+            search_params=[{}],
+        )
+    ]
+    configs = []
+    dump = json.dump
+
+    def capture(obj, stream, **kwargs):
+        configs.append(obj["dataset"])
+        dump(obj, stream, **kwargs)
+
+    monkeypatch.setattr(json, "dump", capture)
+    backend.build(dataset, indexes, dry_run=True)
+    backend.search(dataset, indexes, k=2, dry_run=True)
+    assert [c.get("subset_size") for c in configs] == [override or 2] * 2
+
+
+def test_override_requires_output(config, monkeypatch):
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--rows", "3"])
+    with pytest.raises(SystemExit, match="2"):
+        gt.main()
+    assert not (config.parent / "results/sample.ibin").exists()
+
+
+def test_failed_distance_write(config, monkeypatch):
+    path = config.parent / "results/sample.ibin"
+    path.parent.mkdir()
+    path.write_bytes(b"original")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gt, "write_bin", fail)
+    with pytest.raises(OSError, match="disk full"):
+        gt.main()
+    assert path.read_bytes() == b"original"

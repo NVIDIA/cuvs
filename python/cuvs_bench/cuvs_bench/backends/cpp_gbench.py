@@ -161,6 +161,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 "query_file": dataset.query_file,
                 "distance": dataset.distance_metric,
             }
+            if dataset.metadata.get("subset_size") is not None:
+                dataset_config["subset_size"] = dataset.metadata["subset_size"]
             # groundtruth_neighbors_file is optional in C++
             if dataset.groundtruth_neighbors_file:
                 dataset_config["groundtruth_neighbors_file"] = (
@@ -409,6 +411,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 "query_file": dataset.query_file,
                 "distance": dataset.distance_metric,
             }
+            if dataset.metadata.get("subset_size") is not None:
+                dataset_config["subset_size"] = dataset.metadata["subset_size"]
             # groundtruth_neighbors_file is optional in C++, but needed for recall calculation
             if dataset.groundtruth_neighbors_file:
                 dataset_config["groundtruth_neighbors_file"] = (

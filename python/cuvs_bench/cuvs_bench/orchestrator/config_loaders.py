@@ -171,8 +171,16 @@ class ConfigLoader(ABC):
         )
         ds_conf_all = self.load_yaml_file(ds_yaml_path)
         ds_conf = self.get_dataset_configuration(dataset, ds_conf_all)
+        # Honor custom descriptors without changing built-in benchmark sizes.
+        subset_size = kwargs.get("subset_size")
+        if subset_size is None and kwargs.get("dataset_configuration"):
+            subset_size = ds_conf.get("subset_size")
+            if subset_size is not None and (
+                type(subset_size) is not int or subset_size <= 0
+            ):
+                raise ValueError("Expected a positive subset size")
         dataset_config = self.build_dataset_config(
-            ds_conf, dataset_path, kwargs.get("subset_size")
+            ds_conf, dataset_path, subset_size
         )
 
         algo_groups = self._discover_algo_groups(
