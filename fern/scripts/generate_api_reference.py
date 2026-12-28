@@ -17,11 +17,20 @@ import argparse
 import ast
 import re
 import shutil
+import sys
 import textwrap
 from pathlib import Path
 from typing import Callable, Iterable
 
-from java_source import JavaDeclaration, check_tree_sitter, parse_java_file
+# PYTHONSAFEPATH (set in the RAPIDS devcontainers) keeps Python from adding
+# the script's directory to sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from java_source import (  # noqa: E402
+    JavaDeclaration,
+    check_tree_sitter,
+    parse_java_file,
+)
 
 
 REPO_DIR = Path(__file__).resolve().parents[2]
@@ -97,6 +106,20 @@ API_INDEX_GROUP_ORDER = [
     "Utilities",
     "Other",
 ]
+# Leading slug words that a page's group section in the sidebar already states,
+# so the page's title there drops them ("Cluster > Kmeans", not
+# "Cluster > Cluster Kmeans").
+API_NAV_GROUP_SLUG_WORDS = {
+    "Cluster": ("cluster",),
+    "Common": ("core",),
+    "Distance": ("distance",),
+    "Multi-GPU Neighbors": ("neighbors", "mg"),
+    "Nearest Neighbors": ("neighbors",),
+    "Preprocessing": ("preprocessing",),
+    "Selection": ("selection",),
+    "Statistics": ("stats",),
+    "Utilities": ("util",),
+}
 API_REFERENCE_DIRS = [
     "c_api",
     "cpp_api",
@@ -5939,32 +5962,28 @@ def update_api_navigation() -> None:
                 "        contents:",
             ]
         )
-        for slug in read_api_index_slugs(FERN_PAGES / directory / "index.md"):
-            if directory == "cpp_api" and slug == "common-types":
+        for group, slugs in read_api_index_groups(
+            FERN_PAGES / directory / "index.md"
+        ):
+            indent = "          "
+            if group:
                 lines.extend(
                     [
-                        '          - section: "Common Types"',
-                        f'            path: "./pages/{directory}/{api_page_route(directory, slug)}.md"',
-                        "            contents:",
+                        f'{indent}- section: "{group}"',
+                        f"{indent}  contents:",
                     ]
                 )
-                for (
-                    section_title,
-                    section_slug,
-                ) in cpp_common_type_section_pages():
-                    child_slug = f"common-types-{section_slug}"
-                    lines.extend(
-                        [
-                            f'              - page: "{section_title}"',
-                            f'                path: "./pages/{directory}/{api_page_route(directory, child_slug)}.md"',
-                        ]
-                    )
-            else:
+                indent += "    "
+            pages = sorted(
+                (
+                    (api_nav_page_title(directory, slug, group), slug)
+                    for slug in slugs
+                ),
+                key=lambda page: page[0].lower(),
+            )
+            for page_title, slug in pages:
                 lines.extend(
-                    [
-                        f'          - page: "{api_nav_page_title(directory, slug)}"',
-                        f'            path: "./pages/{directory}/{api_page_route(directory, slug)}.md"',
-                    ]
+                    api_nav_page_lines(directory, slug, page_title, indent)
                 )
 
     replacement = "\n".join(lines) + "\n"
@@ -5975,17 +5994,50 @@ def update_api_navigation() -> None:
         print("Updated fern/docs.yml API Reference navigation")
 
 
-def read_api_index_slugs(index_path: Path) -> list[str]:
-    slugs: list[str] = []
+def api_nav_page_lines(
+    directory: str, slug: str, title: str, indent: str
+) -> list[str]:
+    path = f"./pages/{directory}/{api_page_route(directory, slug)}.md"
+    if directory == "cpp_api" and slug == "common-types":
+        lines = [
+            f'{indent}- section: "{title}"',
+            f'{indent}  path: "{path}"',
+            f"{indent}  contents:",
+        ]
+        for section_title, section_slug in cpp_common_type_section_pages():
+            lines.extend(
+                api_nav_page_lines(
+                    directory,
+                    f"common-types-{section_slug}",
+                    section_title,
+                    indent + "    ",
+                )
+            )
+        return lines
+    return [f'{indent}- page: "{title}"', f'{indent}  path: "{path}"']
+
+
+def read_api_index_groups(index_path: Path) -> list[tuple[str, list[str]]]:
+    """Return the page slugs an API index links to, under its ``##`` groups.
+
+    Links before the first group are returned under the empty group name.
+    """
+    groups: list[tuple[str, list[str]]] = []
     route_prefix = api_route_prefix(index_path.parent.name)
     for line in index_path.read_text(encoding="utf-8").splitlines():
+        heading = re.match(r"^##\s+(.+)", line)
+        if heading:
+            groups.append((heading.group(1).strip(), []))
+            continue
         match = re.search(
             rf"\]\((?:\./|/api-reference/{re.escape(route_prefix)}-)([^)#]+)",
             line,
         )
         if match:
-            slugs.append(match.group(1).removesuffix(".md"))
-    return slugs
+            if not groups:
+                groups.append(("", []))
+            groups[-1][1].append(match.group(1).removesuffix(".md"))
+    return [(group, slugs) for group, slugs in groups if slugs]
 
 
 def api_doc_url(directory: str, slug: str) -> str:
@@ -6000,11 +6052,15 @@ def api_frontmatter(route: str) -> list[str]:
     return ["---", f"slug: api-reference/{route}", "---", ""]
 
 
-def api_nav_page_title(directory: str, slug: str) -> str:
+def api_nav_page_title(directory: str, slug: str, group: str) -> str:
     override = API_NAV_TITLE_OVERRIDES.get((directory, slug))
     if override is not None:
         return override
-    return api_route_title(slug)
+    redundant = {"cuvs", *API_NAV_GROUP_SLUG_WORDS.get(group, ())}
+    words = slug.split("-")
+    while len(words) > 1 and words[0] in redundant:
+        words.pop(0)
+    return api_route_title("-".join(words))
 
 
 def api_section_route(directory: str) -> str:
