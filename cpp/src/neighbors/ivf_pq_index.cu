@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cuvs/neighbors/ivf_pq.hpp>
 
 #include "detail/ann_utils.cuh"
+#include "ivf_pq/ivf_pq_assignment.cuh"
 #include "ivf_pq_impl.hpp"
 
 #include <raft/core/operators.hpp>
@@ -414,6 +415,10 @@ index<IdxT>::index(raft::resources const& handle, const index_params& params, ui
           params.pq_dim,
           params.conservative_memory_allocation)
 {
+  if (params.assignment) {
+    detail::check_assignment_supported(dim, detail::coarse_clustering_metric(params.metric));
+  }
+  detail::assignment_access::set(*this, params.assignment);
 }
 
 // Delegation methods - forward to impl accessor methods

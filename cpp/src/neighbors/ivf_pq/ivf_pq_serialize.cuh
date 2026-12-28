@@ -10,6 +10,7 @@
 #include "../ivf_common.cuh"
 #include "../ivf_list.cuh"
 #include "../ivf_pq_impl.hpp"
+#include "ivf_pq_assignment.cuh"
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <raft/core/copy.cuh>
@@ -21,12 +22,20 @@
 
 #include <fstream>
 #include <memory>
+#include <optional>
+#include <variant>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
 // Serialization version
 // Version 4 adds codes_layout field
-constexpr int kSerializationVersion = 4;
+// Version 5 adds the approximate assignment setting (index_params::assignment)
+constexpr int kSerializationVersion = 5;
+
+// Kinds of approximate assignment in a serialized index. These numbers are part of the file format:
+// never renumber them, only add new ones.
+constexpr std::uint8_t kAssignmentKindNone = 0;
+constexpr std::uint8_t kAssignmentKindIvf  = 1;
 
 /**
  * Write the index to an output stream
@@ -58,6 +67,16 @@ void serialize(raft::resources const& handle_, Output& os, const index<IdxT>& in
   raft::serialize_scalar(handle_, os, index.codebook_kind());
   raft::serialize_scalar(handle_, os, index.codes_layout());
   raft::serialize_scalar(handle_, os, index.n_lists());
+  {
+    const auto& state = assignment_access::get(index);
+    // The kind is a stable number, not the position in the variant of index_params::assignment.
+    raft::serialize_scalar(handle_, os, state ? kAssignmentKindIvf : kAssignmentKindNone);
+    if (state) {
+      raft::serialize_scalar(handle_, os, state->params.n_lists);
+      raft::serialize_scalar(handle_, os, state->params.n_probes);
+      raft::serialize_scalar(handle_, os, state->params.kmeans_n_iters);
+    }
+  }
 
   cuvs::util::detail::serialize_mdspan(handle_, os, index.pq_centers());
   cuvs::util::detail::serialize_mdspan(handle_, os, index.centers());
@@ -126,7 +145,8 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   auto& is = cuvs::util::detail::input_stream(input);
 
   auto ver = raft::deserialize_scalar<int>(handle_, is);
-  if (ver != kSerializationVersion) {
+  // Version 4 has no assignment setting: the approximate assignment is off.
+  if (ver != 4 && ver != kSerializationVersion) {
     RAFT_FAIL("serialization version mismatch %d vs. %d", ver, kSerializationVersion);
   }
   auto n_rows  = raft::deserialize_scalar<IdxT>(handle_, is);
@@ -139,6 +159,20 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   auto codebook_kind = raft::deserialize_scalar<cuvs::neighbors::ivf_pq::codebook_gen>(handle_, is);
   auto codes_layout  = raft::deserialize_scalar<cuvs::neighbors::ivf_pq::list_layout>(handle_, is);
   auto n_lists       = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+  std::optional<std::variant<ivf_assignment_params>> assignment;
+  if (ver >= 5) {
+    auto kind = raft::deserialize_scalar<std::uint8_t>(handle_, is);
+    RAFT_EXPECTS(kind == kAssignmentKindNone || kind == kAssignmentKindIvf,
+                 "Unknown approximate assignment kind %u in the serialized index",
+                 static_cast<unsigned>(kind));
+    if (kind == kAssignmentKindIvf) {
+      ivf_assignment_params ivf;
+      ivf.n_lists        = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      ivf.n_probes       = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      ivf.kmeans_n_iters = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+      assignment         = ivf;
+    }
+  }
 
   RAFT_LOG_DEBUG("n_rows %zu, dim %d, pq_dim %d, pq_bits %d, n_lists %d",
                  static_cast<std::size_t>(n_rows),
@@ -156,6 +190,7 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   RAFT_EXPECTS(cuvs::util::is_valid_list_layout(codes_layout),
                "ivf_pq::deserialize: invalid list_layout value %d",
                static_cast<int>(codes_layout));
+  if (assignment) { check_assignment_supported(dim, coarse_clustering_metric(metric)); }
   RAFT_EXPECTS(n_lists <= cuvs::util::kMaxIvfNLists,
                "ivf_pq::deserialize: n_lists=%u exceeds maximum %u",
                n_lists,
@@ -204,6 +239,7 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   }
 
   index<IdxT> idx(std::move(impl));
+  assignment_access::set(idx, assignment);
 
   raft::resource::sync_stream(handle_);
 

@@ -8,6 +8,7 @@
 #include "../../core/nvtx.hpp"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
+#include "../ivf_flat/detail/ivf_flat_assign_dataset.cuh"
 #include "ivf_pq_build.cuh"
 #include "ivf_pq_process_and_fill_codes.cuh"
 
@@ -47,6 +48,7 @@ template <typename T, typename IdxT>
 void transform_batch(raft::resources const& res,
                      const index<IdxT>& index,
                      raft::device_matrix_view<const float, IdxT, raft::row_major> cluster_centers,
+                     const cuvs::neighbors::ivf_flat::index<float, int64_t>* centers_index,
                      raft::device_matrix_view<const T, IdxT, raft::row_major> dataset,
                      raft::device_vector_view<uint32_t, IdxT> output_labels,
                      raft::device_matrix_view<uint8_t, IdxT, raft::row_major> output_dataset)
@@ -55,11 +57,25 @@ void transform_batch(raft::resources const& res,
   cuda::mr::device_resource_ref mr = raft::resource::get_workspace_resource_ref(res);
 
   // Compute the labels for each vector
-  cuvs::cluster::kmeans::balanced_params kmeans_params;
-  kmeans_params.metric = coarse_clustering_metric(index.metric());
+  if (centers_index != nullptr) {
+    // Approximate assignment (index_params::assignment)
+    cuvs::neighbors::ivf_flat::detail::assign_params assign_params;
+    assign_params.n_probes = assignment_access::get(index)->params.n_probes;
+    cuvs::neighbors::ivf_flat::detail::assign_dataset(res,
+                                                      *centers_index,
+                                                      assign_params,
+                                                      dataset.data_handle(),
+                                                      n_rows,
+                                                      static_cast<IdxT>(index.dim()),
+                                                      output_labels.data_handle(),
+                                                      utils::mapping<float>{});
+  } else {
+    cuvs::cluster::kmeans::balanced_params kmeans_params;
+    kmeans_params.metric = coarse_clustering_metric(index.metric());
 
-  cuvs::cluster::kmeans_balanced::predict(
-    res, kmeans_params, dataset, cluster_centers, output_labels, utils::mapping<float>{});
+    cuvs::cluster::kmeans_balanced::predict(
+      res, kmeans_params, dataset, cluster_centers, output_labels, utils::mapping<float>{});
+  }
 
   // Compute the residuals for each vector in the dataset
   auto dataset_residuals =
@@ -127,6 +143,15 @@ void transform(raft::resources const& res,
     raft::make_device_mdarray<float>(res, mr, raft::make_extents<IdxT>(n_clusters, index.dim()));
   extract_centers(res, index, cluster_centers.view());
 
+  // The index over the cluster centers for the approximate assignment, if the index has one. It
+  // is built once, here, and not per batch.
+  const auto* centers_index =
+    get_centers_index(res,
+                      index,
+                      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+                        cluster_centers.data_handle(), n_clusters, index.dim()),
+                      coarse_clustering_metric(index.metric()));
+
   // Determine if a stream pool exist and make sure there is at least one stream in it so we
   // could use the stream for kernel/copy overlapping by enabling prefetch.
   auto copy_stream     = raft::resource::get_cuda_stream(res);  // Using the main stream by default
@@ -164,6 +189,7 @@ void transform(raft::resources const& res,
     transform_batch(res,
                     index,
                     raft::make_const_mdspan(cluster_centers.view()),
+                    centers_index,
                     batch_dataset,
                     batch_labels,
                     batch_output_dataset);
