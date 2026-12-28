@@ -13,6 +13,7 @@ import warnings
 
 import yaml
 
+from .._dataset_path import default_dataset_path
 from .utils import (
     add_jitter,
     groundtruth_neighbors_filename,
@@ -241,7 +242,7 @@ def calc_truth(dataset, queries, k, metric="sqeuclidean"):
 
 def apply_dataset_configuration(args, parser):
     """Resolve a named cuvs_bench dataset, keeping explicit CLI overrides."""
-    root = args.dataset_path or os.environ.get("RAPIDS_DATASET_ROOT_DIR", ".")
+    root = args.dataset_path or default_dataset_path()
     try:
         with open(args.dataset_configuration) as stream:
             entries = yaml.safe_load(stream)
@@ -354,7 +355,7 @@ def main():
     )
     parser.add_argument(
         "--dataset-path",
-        help="root for paths in the YAML file (default RAPIDS_DATASET_ROOT_DIR or current directory)",
+        help="root for paths in the YAML file (default RAPIDS_DATASET_ROOT_DIR or cuvs_bench/run/datasets)",
     )
     parser.set_defaults(neighbors=None, distances=None, protected=())
     parser.add_argument(

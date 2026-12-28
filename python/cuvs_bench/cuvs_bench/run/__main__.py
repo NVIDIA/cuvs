@@ -4,8 +4,6 @@
 #
 
 import json
-import os
-from pathlib import Path
 from typing import Optional
 
 import click
@@ -16,6 +14,7 @@ from .data_export import (
     convert_json_to_csv_search,
     write_results_to_csv,
 )
+from .._dataset_path import default_dataset_path
 from ..orchestrator import BenchmarkOrchestrator
 
 
@@ -65,15 +64,12 @@ from ..orchestrator import BenchmarkOrchestrator
 )
 @click.option(
     "--dataset-path",
-    default=lambda: os.environ.get(
-        "RAPIDS_DATASET_ROOT_DIR",
-        os.path.join(Path(__file__).parent, "datasets/"),
-    ),
+    default=default_dataset_path,
     show_default=True,
     prompt="Enter the path to dataset folder",
     help="Path to dataset folder, by default will look in "
     "RAPIDS_DATASET_ROOT_DIR if defined, otherwise a datasets "
-    "subdirectory from the calling directory.",
+    "subdirectory in cuvs_bench.run.",
 )
 @click.option(
     "--executable-dir",

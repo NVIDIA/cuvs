@@ -179,6 +179,21 @@ class ConfigLoader(ABC):
                 type(subset_size) is not int or subset_size <= 0
             ):
                 raise ValueError("Expected a positive subset size")
+        if (
+            subset_size is not None
+            and subset_size != ds_conf.get("subset_size")
+            and (
+                ds_conf.get("groundtruth_neighbors_file")
+                or ds_conf.get("groundtruth_distances_file")
+            )
+        ):
+            warnings.warn(
+                "Subset override differs from the dataset descriptor. "
+                "Skipping recall. Configure matching ground truth for this subset."
+            )
+            ds_conf = ds_conf.copy()
+            ds_conf.pop("groundtruth_neighbors_file", None)
+            ds_conf.pop("groundtruth_distances_file", None)
         dataset_config = self.build_dataset_config(
             ds_conf, dataset_path, subset_size
         )

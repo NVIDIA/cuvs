@@ -187,7 +187,7 @@ def test_generated_queries(config, monkeypatch):
     np.testing.assert_array_equal(queries, base[indices[:, 0]])
 
 
-@pytest.mark.parametrize("override", [None, 3])
+@pytest.mark.parametrize("override", [None, 2, 3])
 def test_benchmark_subset(config, monkeypatch, override):
     import json
 
@@ -228,7 +228,14 @@ def test_benchmark_subset(config, monkeypatch, override):
     backend.build(dataset, indexes, dry_run=True)
     backend.search(dataset, indexes, k=2, dry_run=True)
     assert "groundtruth_neighbors_file" not in configs[0]
-    assert configs[1]["groundtruth_neighbors_file"].endswith("sample.ibin")
+    if override == 3:
+        assert dataset.groundtruth_distances_file is None
+        assert dataset.groundtruth_neighbors_file is None
+        # The third vector wins for this query, so the old IDs are stale.
+        assert "groundtruth_neighbors_file" not in configs[1]
+    else:
+        assert dataset.groundtruth_distances_file.endswith("scores.fbin")
+        assert configs[1]["groundtruth_neighbors_file"].endswith("sample.ibin")
     assert [c.get("subset_size") for c in configs] == [override or 2] * 2
 
 
@@ -364,3 +371,31 @@ def test_column_bounds_and_query_width(config, monkeypatch, cols):
     with pytest.raises(SystemExit, match="2"):
         gt.main()
     assert not (output / "groundtruth.neighbors.ibin").exists()
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_shared_dataset_root(config, monkeypatch, use_env):
+    from argparse import ArgumentParser, Namespace
+    from pathlib import Path
+
+    from cuvs_bench.run.__main__ import main
+
+    monkeypatch.delenv("RAPIDS_DATASET_ROOT_DIR", raising=False)
+    if use_env:
+        monkeypatch.setenv("RAPIDS_DATASET_ROOT_DIR", str(config.parent))
+    option = next(p for p in main.params if p.name == "dataset_path")
+    root = Path(option.default())
+    args = Namespace(
+        dataset="sample",
+        dataset_configuration=config,
+        dataset_path=None,
+        queries=None,
+        output=None,
+        rows=None,
+        cols=None,
+        dtype=None,
+        metric=None,
+    )
+    gt.apply_dataset_configuration(args, ArgumentParser())
+    assert Path(args.dataset) == root / "vectors/base.fbin"
+    assert Path(args.neighbors) == root / "results/sample.ibin"
