@@ -534,10 +534,178 @@ cuvsError_t cuvsRMMMemoryResourceReset();
 
 [`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
+<a id="cuvspinnedmemorypool-t"></a>
+### cuvsPinnedMemoryPool_t
+
+An opaque handle for one pinned host memory pool.
+
+```c
+typedef uintptr_t cuvsPinnedMemoryPool_t;
+```
+
+<a id="cuvspinnedmemorypoolcreate"></a>
+### cuvsPinnedMemoryPoolCreate
+
+Creates a pinned host pool.
+
+```c
+cuvsError_t cuvsPinnedMemoryPoolCreate(cuvsPinnedMemoryPool_t* pool,
+size_t initial_pool_size_bytes,
+size_t max_pool_size_bytes);
+```
+
+initial_pool_size_bytes are reserved here. The pool grows on demand up to max_pool_size_bytes, which must be at least initial_pool_size_bytes. CUDA may round that maximum up to the pool's allocation chunk. An allocation that does not fit within the rounded maximum returns an error and does not fall back to cudaMallocHost. Destroy drops this handle. The pool is released when its last copy is gone; a cuvsResources_t that was given the pool holds its own copy.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `pool` | out | [`cuvsPinnedMemoryPool_t*`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | The new pool handle |
+| `initial_pool_size_bytes` | in | `size_t` | Bytes reserved at creation |
+| `max_pool_size_bytes` | in | `size_t` | Requested maximum size, in bytes. CUDA may round it up. |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvspinnedmemorypooldestroy"></a>
+### cuvsPinnedMemoryPoolDestroy
+
+Drops a pool handle from cuvsPinnedMemoryPoolCreate.
+
+```c
+cuvsError_t cuvsPinnedMemoryPoolDestroy(cuvsPinnedMemoryPool_t pool);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `pool` | in | [`cuvsPinnedMemoryPool_t`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | Pool handle |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvspinnedmemorypoolalloc"></a>
+### cuvsPinnedMemoryPoolAlloc
+
+Allocates pinned host memory from a pool.
+
+```c
+cuvsError_t cuvsPinnedMemoryPoolAlloc(cuvsPinnedMemoryPool_t pool,
+void** ptr,
+size_t bytes);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `pool` | in | [`cuvsPinnedMemoryPool_t`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | Pool handle |
+| `ptr` | out | `void**` | Pointer to the allocated memory |
+| `bytes` | in | `size_t` | Size in bytes to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvspinnedmemorypoolfree"></a>
+### cuvsPinnedMemoryPoolFree
+
+Returns memory to the pool it was allocated from.
+
+```c
+cuvsError_t cuvsPinnedMemoryPoolFree(cuvsPinnedMemoryPool_t pool,
+void* ptr,
+size_t bytes);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `pool` | in | [`cuvsPinnedMemoryPool_t`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | Pool handle that produced ptr |
+| `ptr` | in | `void*` | Pointer from cuvsPinnedMemoryPoolAlloc on this pool |
+| `bytes` | in | `size_t` | Size passed to cuvsPinnedMemoryPoolAlloc |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsresourcessetpinnedmemorypool"></a>
+### cuvsResourcesSetPinnedMemoryPool
+
+Makes pinned allocations on this cuvsResources_t use the pool.
+
+```c
+cuvsError_t cuvsResourcesSetPinnedMemoryPool(cuvsResources_t res,
+cuvsPinnedMemoryPool_t pool);
+```
+
+cuVS calls that take this resources, and cuvsResourcesPinnedAlloc, then draw from the pool and share its maximum. The caller's handle stays valid. cuvsRMMHostAlloc is unchanged. Not calling this leaves internal pinned allocations on one cudaMallocHost per call. Free outstanding cuvsResourcesPinnedAlloc pointers on this resources first. cuvsResourcesPinnedFree uses the allocator installed at free time, and cuVS internals do the same.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `pool` | in | [`cuvsPinnedMemoryPool_t`](/api-reference/c-api-core-c-api#cuvspinnedmemorypool-t) | Pool handle |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsresourcespinnedalloc"></a>
+### cuvsResourcesPinnedAlloc
+
+Allocates pinned host memory through a cuvsResources_t.
+
+```c
+cuvsError_t cuvsResourcesPinnedAlloc(cuvsResources_t res, void** ptr, size_t bytes);
+```
+
+Uses the pool set by cuvsResourcesSetPinnedMemoryPool, or one cudaMallocHost per call if none was set.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `ptr` | out | `void**` | Pointer to the allocated memory |
+| `bytes` | in | `size_t` | Size in bytes to allocate |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvsresourcespinnedfree"></a>
+### cuvsResourcesPinnedFree
+
+Frees pinned host memory allocated by cuvsResourcesPinnedAlloc on this resources.
+
+```c
+cuvsError_t cuvsResourcesPinnedFree(cuvsResources_t res, void* ptr, size_t bytes);
+```
+
+Uses the pinned allocator installed on this resources at free time.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `res` | in | [`cuvsResources_t`](/api-reference/c-api-core-c-api#cuvsresources-t) | cuvsResources_t opaque C handle |
+| `ptr` | in | `void*` | Pointer from cuvsResourcesPinnedAlloc |
+| `bytes` | in | `size_t` | Size passed to cuvsResourcesPinnedAlloc |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
 <a id="cuvsrmmhostalloc"></a>
 ### cuvsRMMHostAlloc
 
-Allocates pinned memory on the host using RMM
+Allocates pinned memory on the host using RMM, one cudaHostAlloc per call.
 
 ```c
 cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes);
@@ -557,7 +725,7 @@ cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes);
 <a id="cuvsrmmhostfree"></a>
 ### cuvsRMMHostFree
 
-Deallocates pinned memory on the host using RMM
+Deallocates pinned memory on the host using RMM.
 
 ```c
 cuvsError_t cuvsRMMHostFree(void* ptr, size_t bytes);

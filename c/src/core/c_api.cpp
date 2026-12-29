@@ -13,6 +13,7 @@
 #include <raft/core/resource/device_id.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
+#include <raft/core/resource/pinned_memory_resource.hpp>
 #include <raft/core/resource/resource_types.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
@@ -26,6 +27,7 @@
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
+#include <cuda/memory_pool>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 
@@ -355,7 +357,98 @@ rmm::mr::pinned_host_memory_resource& pinned_mr()
   static rmm::mr::pinned_host_memory_resource mr;
   return mr;
 }
+
+// Owns one cuda::shared_pinned_memory_pool. Copies share the underlying cudaMemPool_t.
+struct pinned_memory_pool_handle {
+  cuda::shared_pinned_memory_pool pool;
+};
+
+pinned_memory_pool_handle* pinned_pool_from_handle(cuvsPinnedMemoryPool_t pool)
+{
+  auto* handle = reinterpret_cast<pinned_memory_pool_handle*>(pool);
+  RAFT_EXPECTS(handle != nullptr, "pool must not be NULL");
+  return handle;
+}
+
+cuda::shared_pinned_memory_pool make_shared_pinned_pool(size_t initial_pool_size_bytes,
+                                                        size_t max_pool_size_bytes)
+{
+  RAFT_EXPECTS(max_pool_size_bytes > 0 && max_pool_size_bytes >= initial_pool_size_bytes,
+               "max_pool_size_bytes must be positive and at least initial_pool_size_bytes");
+  cuda::memory_pool_properties props{};
+  props.initial_pool_size = initial_pool_size_bytes;
+  props.max_pool_size     = max_pool_size_bytes;
+#if _CCCL_CTK_AT_LEAST(13, 0)
+  return cuda::shared_pinned_memory_pool{props};
+#else
+  // CTK 12.9 has no host-location constructor. CCCL's own default pool uses NUMA node 0.
+  return cuda::shared_pinned_memory_pool{0, props};
+#endif
+}
+
+raft::resources* resources_from_handle(cuvsResources_t res)
+{
+  auto* res_ptr = reinterpret_cast<raft::resources*>(res);
+  RAFT_EXPECTS(res_ptr != nullptr, "res must not be NULL");
+  return res_ptr;
+}
 }  // namespace
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolCreate(cuvsPinnedMemoryPool_t* pool,
+                                                  size_t initial_pool_size_bytes,
+                                                  size_t max_pool_size_bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(pool != nullptr, "pool must not be NULL");
+    auto* handle = new pinned_memory_pool_handle{
+      make_shared_pinned_pool(initial_pool_size_bytes, max_pool_size_bytes)};
+    *pool = reinterpret_cast<uintptr_t>(handle);
+  });
+}
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolDestroy(cuvsPinnedMemoryPool_t pool)
+{
+  return cuvs::core::translate_exceptions([=] { delete pinned_pool_from_handle(pool); });
+}
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolAlloc(cuvsPinnedMemoryPool_t pool, void** ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(ptr != nullptr, "ptr must not be NULL");
+    *ptr = pinned_pool_from_handle(pool)->pool.allocate_sync(bytes);
+  });
+}
+
+extern "C" cuvsError_t cuvsPinnedMemoryPoolFree(cuvsPinnedMemoryPool_t pool, void* ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions(
+    [=] { pinned_pool_from_handle(pool)->pool.deallocate_sync(ptr, bytes); });
+}
+
+extern "C" cuvsError_t cuvsResourcesSetPinnedMemoryPool(cuvsResources_t res, cuvsPinnedMemoryPool_t pool)
+{
+  return cuvs::core::translate_exceptions([=] {
+    raft::resource::set_pinned_memory_resource(*resources_from_handle(res),
+                                               pinned_pool_from_handle(pool)->pool);
+  });
+}
+
+extern "C" cuvsError_t cuvsResourcesPinnedAlloc(cuvsResources_t res, void** ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(ptr != nullptr, "ptr must not be NULL");
+    auto mr = raft::resource::get_pinned_memory_resource_ref(*resources_from_handle(res));
+    *ptr    = mr.allocate_sync(bytes, cuda::mr::default_cuda_malloc_alignment);
+  });
+}
+
+extern "C" cuvsError_t cuvsResourcesPinnedFree(cuvsResources_t res, void* ptr, size_t bytes)
+{
+  return cuvs::core::translate_exceptions([=] {
+    auto mr = raft::resource::get_pinned_memory_resource_ref(*resources_from_handle(res));
+    mr.deallocate_sync(ptr, bytes, cuda::mr::default_cuda_malloc_alignment);
+  });
+}
 
 extern "C" cuvsError_t cuvsRMMHostAlloc(void** ptr, size_t bytes)
 {
