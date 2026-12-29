@@ -128,5 +128,8 @@ max_allowed_size_compressed = '5Mi'
 [tool.pytest.ini_options]
 filterwarnings = [
     "error",
-    "ignore:.*cuda..* module is deprecated.*:DeprecationWarning"
+    "ignore:.*cuda..* module is deprecated.*:DeprecationWarning",
+    # Remove once cupy no longer imports the deprecated `numpy.typing.NBitBase`
+    # https://github.com/cupy/cupy/issues/10641
+    "ignore:`NBitBase` is deprecated:DeprecationWarning:cupy",
 ]
