@@ -84,8 +84,8 @@ def make_lucene_build(root, cuda, version, dependency):
     return build
 
 
-def test_native_classifiers_and_explicit_primary_selection(tmp_path):
-    """Preserve both CUDA classifiers while selecting one common artifact."""
+def test_only_the_highest_cuda_build_is_published(tmp_path):
+    """Leave out the native jars: they hold no libraries and cannot load."""
     builds = tmp_path / "builds"
     make_build(builds, "cuvs-java", "12.9.2")
     primary = make_build(builds, "cuvs-java", "13.3.0")
@@ -103,8 +103,6 @@ def test_native_classifiers_and_explicit_primary_selection(tmp_path):
         "cuvs-java-26.12.0.jar",
         "cuvs-java-26.12.0-sources.jar",
         "cuvs-java-26.12.0-javadoc.jar",
-        "cuvs-java-26.12.0-x86_64-cuda12.jar",
-        "cuvs-java-26.12.0-x86_64-cuda13.jar",
     }
 
 
@@ -182,16 +180,7 @@ def test_pom_tag_mismatch_is_rejected(tmp_path, module):
     assert not (tmp_path / "maven").exists()
 
 
-def test_native_classifier_collision_is_rejected(tmp_path):
-    """Reject byte-different jars targeting the same native coordinate."""
-    builds = tmp_path / "builds"
-    make_build(builds, "cuvs-java", "13.2.0")
-    make_build(builds, "cuvs-java", "13.3.0")
-    with pytest.raises(ValueError, match="Conflicting native classifier"):
-        assemble("cuvs-java", "v26.12.0", builds, tmp_path / "maven")
-
-
-@pytest.mark.parametrize("suffix", ["-javadoc.jar", "-x86_64-cuda13.jar"])
+@pytest.mark.parametrize("suffix", [".jar", "-sources.jar", "-javadoc.jar"])
 def test_missing_release_artifact_is_rejected(tmp_path, suffix):
     """Require the complete publication set before any upload."""
     builds = tmp_path / "builds"

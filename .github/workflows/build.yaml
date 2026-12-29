@@ -153,7 +153,7 @@ jobs:
       packages: read
       pull-requests: read
     uses: ./.github/workflows/matrix-job.yaml
-    # Keep CUDA builds separate; the release gather job retains their native classifiers.
+    # Keep CUDA builds separate; the release gather job publishes the highest CUDA version's jars.
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
       branch: ${{ inputs.branch }}

@@ -14,20 +14,20 @@ per coordinate:
 `assemble_maven_repo.py` takes the unclassified jar, sources, javadoc, and POM
 from the highest numeric CUDA version in the matrix. This preserves the existing
 higher-CUDA selection for common release artifacts and avoids merging
-same-named jars from separate builds. Java retains each native architecture/CUDA
-classifier. Lucene retains each versioned module's attached
-`jar-with-dependencies` assembly. Its uploaded build tree includes
-the reactor's `target/` and every child module's `target/`, preserving their
-separate directories. Flattened POMs supply standalone coordinates and resolved
+same-named jars from separate builds. Java publishes nothing else: the native
+`x86_64-cuda<major>` jars are left out, because CI builds them without native
+libraries and users install `libcuvs_c` separately. Lucene retains each
+versioned module's attached `jar-with-dependencies` assembly. Its uploaded build
+tree includes the reactor's `target/` and every child module's `target/`,
+preserving their separate directories. Flattened POMs supply standalone coordinates and resolved
 Java dependencies. POM-only artifacts require no JARs. Test jars and other Maven
 target directory contents are excluded.
 
 Every input POM must match the release tag after normalizing a zero-padded patch
-number. Lucene's POM must depend on the same Java version. Conflicting native
-classifiers, missing required artifacts, invalid JARs, and unexpected build
-directories fail gathering before publication. Every CUDA build must contain the
-complete Lucene reactor; the relocation must point to a coordinate in this
-release. The highest-CUDA build supplies the entire Lucene publication set.
+number. Lucene's POM must depend on the same Java version. Missing required
+artifacts, invalid JARs, and unexpected build directories fail gathering before
+publication. Every CUDA build must contain the complete Lucene reactor; the
+relocation must point to a coordinate in this release. The highest-CUDA build supplies the entire Lucene publication set.
 
 Both modules use the shared Maven publisher with automatic publication enabled.
 Lucene waits for the Java publisher's `PUBLISHED` output, so its dependency is

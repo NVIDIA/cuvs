@@ -5,7 +5,6 @@
 """Gather cuVS Java build outputs into one Maven coordinate per module."""
 
 import argparse
-import filecmp
 import re
 import shutil
 import xml.etree.ElementTree as ET
@@ -63,7 +62,7 @@ def copy_repository(files, output_dir):
 
 
 def assemble(module, tag, artifacts_dir, output_dir):
-    """Select common jars explicitly and preserve all native classifiers."""
+    """Publish one build's common jars and none of the native jars."""
     match = re.fullmatch(r"v([0-9]{2})\.([0-9]{2})\.([0-9]+)", tag)
     if not match or module not in GROUPS:
         raise ValueError("A registered module and release tag are required")
@@ -81,27 +80,14 @@ def assemble(module, tag, artifacts_dir, output_dir):
             raise ValueError(f"POM does not match {module}:{version}")
     # Keep the established higher-CUDA selection for the unclassified release
     # artifact, sources, javadoc, and POM. Never merge same-named jars blindly.
+    # Leave out the native jars (x86_64-cuda<major>). CI builds them without
+    # libraries, and users install libcuvs_c separately, e.g. from the tarball.
     primary = builds[-1][1]
     selected = {}
     for suffix in (".jar", "-sources.jar", "-javadoc.jar"):
         name = f"{module}-{version}{suffix}"
         selected[name] = primary / name
     selected[f"{module}-{version}.pom"] = primary / "pom.xml"
-    for cuda, path in builds:
-        natives = list(path.glob(f"{module}-{version}-*-cuda{cuda[0]}.jar"))
-        if len(natives) != 1:
-            raise ValueError(f"Expected one native classifier in {path}")
-        native = natives[0]
-        if not re.fullmatch(
-            rf"{module}-{re.escape(version)}-"
-            rf"(x86_64|aarch64)-cuda{cuda[0]}\.jar",
-            native.name,
-        ):
-            raise ValueError(f"Invalid native classifier: {native.name}")
-        previous = selected.get(native.name)
-        if previous and not filecmp.cmp(previous, native, shallow=False):
-            raise ValueError(f"Conflicting native classifier: {native.name}")
-        selected[native.name] = native
     for name, source in selected.items():
         if not source.is_file():
             raise ValueError(f"Missing release artifact: {source}")
