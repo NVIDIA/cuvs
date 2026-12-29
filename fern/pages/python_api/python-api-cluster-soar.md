@@ -71,7 +71,11 @@ The score matrix alone requires ``n_rows * n_clusters * 4`` bytes because
 scores against all centroids are materialized at once and are not tiled.
 Additional temporary buffers hold normalized residuals, dot products,
 transposed centroids, and centroid norms. Process the dataset in row
-batches to bound peak device memory usage.
+batches to bound peak device memory usage. A single call supports up to
+``2**31 - 1`` rows, features and centroids.
+
+Rows whose primary label is not in ``[0, n_clusters)`` get the largest
+uint32 value in ``soar_labels``, which reads as ``-1`` for int32 labels.
 
 **Parameters**
 
@@ -81,7 +85,7 @@ batches to bound peak device memory usage.
 | `dataset` | `CUDA array interface compliant matrix, row major, float32` | shape (n_rows, n_features) |
 | `centroids` | `CUDA array interface compliant matrix, row major, float32` | Cluster centroids, shape (n_clusters, n_features) |
 | `labels` | `CUDA array interface compliant vector, uint32 or int32` | Index of the primary cluster each row belongs to, as produced by k-means prediction. Every value must be in ``[0, n_clusters)``. shape (n_rows,) |
-| `soar_labels` | `Optional preallocated CUDA array interface vector to hold` | the output, shape (n_rows,). Must have the same dtype as ``labels``. When None, an array matching the dtype of ``labels`` is allocated. |
+| `soar_labels` | `CUDA array interface compliant vector, optional` | Preallocated output vector, shape (n_rows,). Must have the same dtype as ``labels`` and must not overlap with ``labels``. When None, an array matching the dtype of ``labels`` is allocated. |
 | `resources` | `cuvs.common.Resources, optional` |  |
 
 **Returns**

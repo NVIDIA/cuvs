@@ -9,6 +9,7 @@ from pylibraft.common import device_ndarray
 import rmm
 
 from cuvs.cluster.soar import Params, predict
+from cuvs.common.exceptions import CuvsException
 
 # Deliberately not the default of 1.0, so that the end-to-end test fails if
 # lambda is dropped anywhere between Params and the C++ implementation.
@@ -173,6 +174,36 @@ def test_predict_zero_residual_keeps_primary(nan_filled_pool):
     assert np.count_nonzero(spilled) > 0
 
 
+# Rows with an out-of-range primary label are flagged; other rows are
+# unaffected.
+@pytest.mark.parametrize("dtype", [np.uint32, np.int32])
+def test_predict_out_of_range_labels_are_flagged(dtype):
+    dataset, centroids, labels = make_inputs()
+    n_clusters = centroids.shape[0]
+    labels = labels.astype(dtype)
+    invalid = np.iinfo(np.uint32).max if dtype == np.uint32 else -1
+
+    def run(primary):
+        return predict(
+            Params(lambda_=LAMBDA),
+            device_ndarray(dataset),
+            device_ndarray(centroids),
+            device_ndarray(primary),
+        ).copy_to_host()
+
+    bad_labels = labels.copy()
+    bad_labels[0] = n_clusters
+    bad_labels[1] = invalid
+
+    expected = run(labels)
+    soar_labels = run(bad_labels)
+
+    np.testing.assert_array_equal(
+        soar_labels[:2], np.array([invalid, invalid], dtype=dtype)
+    )
+    np.testing.assert_array_equal(soar_labels[2:], expected[2:])
+
+
 def test_predict_input_validation():
     dataset, centroids, labels = make_inputs()
     labels = labels.astype(np.uint32)
@@ -237,3 +268,6 @@ def test_predict_input_validation():
             centroids_d,
             labels_d,
         )
+
+    with pytest.raises(CuvsException, match="must not overlap"):
+        predict(params, dataset_d, centroids_d, labels_d, soar_labels=labels_d)

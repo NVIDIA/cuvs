@@ -277,6 +277,70 @@ TEST(SoarC, Int32LabelsMatchUint32Labels)
   ASSERT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }
 
+TEST(SoarC, OutOfRangeLabelsAreFlagged)
+{
+  raft::device_resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  SoarFixture fixture(stream);
+
+  // int32, so a negative primary label is covered as well as one past the last centroid.
+  std::vector<int32_t> h_labels(fixture.h_labels.begin(), fixture.h_labels.end());
+  std::vector<int32_t> h_bad_labels = h_labels;
+  h_bad_labels[0]                   = -1;
+  h_bad_labels[1]                   = static_cast<int32_t>(kNClusters);
+
+  rmm::device_uvector<int32_t> labels(kNRows, stream);
+  rmm::device_uvector<int32_t> bad_labels(kNRows, stream);
+  rmm::device_uvector<int32_t> expected(kNRows, stream);
+  rmm::device_uvector<int32_t> soar_labels(kNRows, stream);
+  raft::update_device(labels.data(), h_labels.data(), h_labels.size(), stream);
+  raft::update_device(bad_labels.data(), h_bad_labels.data(), h_bad_labels.size(), stream);
+  handle.sync_stream();
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  cuvsSoarParams_t params;
+  ASSERT_EQ(cuvsSoarParamsCreate(&params), CUVS_SUCCESS);
+
+  auto dataset_t     = make_matrix_tensor(fixture.dataset.data(), kNRows, kDim);
+  auto centroids_t   = make_matrix_tensor(fixture.centroids.data(), kNClusters, kDim);
+  auto labels_t      = make_vector_tensor(labels.data(), kNRows);
+  auto expected_t    = make_vector_tensor(expected.data(), kNRows);
+  auto bad_labels_t  = make_vector_tensor(bad_labels.data(), kNRows);
+  auto soar_labels_t = make_vector_tensor(soar_labels.data(), kNRows);
+
+  ASSERT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, &expected_t),
+            CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  ASSERT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &bad_labels_t, &soar_labels_t),
+            CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  ASSERT_EQ(cuvsStreamSync(res), CUVS_SUCCESS);
+
+  std::vector<int32_t> h_expected(kNRows);
+  std::vector<int32_t> h_soar_labels(kNRows);
+  raft::update_host(h_expected.data(), expected.data(), kNRows, stream);
+  raft::update_host(h_soar_labels.data(), soar_labels.data(), kNRows, stream);
+  handle.sync_stream();
+
+  EXPECT_EQ(h_soar_labels[0], -1);
+  EXPECT_EQ(h_soar_labels[1], -1);
+  for (int64_t i = 2; i < kNRows; i++) {
+    ASSERT_EQ(h_soar_labels[i], h_expected[i])
+      << "row " << i << " changed although its primary label is valid";
+  }
+
+  free_tensor(dataset_t);
+  free_tensor(centroids_t);
+  free_tensor(labels_t);
+  free_tensor(expected_t);
+  free_tensor(bad_labels_t);
+  free_tensor(soar_labels_t);
+  ASSERT_EQ(cuvsSoarParamsDestroy(params), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
+}
+
 TEST(SoarC, RejectsInvalidInputs)
 {
   raft::device_resources handle;
@@ -319,6 +383,40 @@ TEST(SoarC, RejectsInvalidInputs)
     cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, &short_soar_labels_t),
     CUVS_ERROR);
 
+  // labels and soar_labels must not overlap.
+  auto aliasing_soar_labels_t = make_vector_tensor(fixture.labels.data(), kNRows);
+  EXPECT_EQ(
+    cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, &aliasing_soar_labels_t),
+    CUVS_ERROR);
+
+  // Tensors must have a zero byte_offset.
+  for (DLManagedTensor* tensor : {&dataset_t, &centroids_t, &labels_t, &soar_labels_t}) {
+    tensor->dl_tensor.byte_offset = sizeof(float);
+    EXPECT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, &soar_labels_t),
+              CUVS_ERROR);
+    tensor->dl_tensor.byte_offset = 0;
+  }
+
+  // Arguments must not be null.
+  EXPECT_EQ(cuvsSoarPredict(0, params, &dataset_t, &centroids_t, &labels_t, &soar_labels_t),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsSoarPredict(res, nullptr, &dataset_t, &centroids_t, &labels_t, &soar_labels_t),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsSoarPredict(res, params, nullptr, &centroids_t, &labels_t, &soar_labels_t),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsSoarPredict(res, params, &dataset_t, nullptr, &labels_t, &soar_labels_t),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, nullptr, &soar_labels_t),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, nullptr),
+            CUVS_ERROR);
+
+  // The same arguments succeed once valid, so each failure above came from its own check.
+  EXPECT_EQ(cuvsSoarPredict(res, params, &dataset_t, &centroids_t, &labels_t, &soar_labels_t),
+            CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  ASSERT_EQ(cuvsStreamSync(res), CUVS_SUCCESS);
+
   free_tensor(dataset_t);
   free_tensor(centroids_t);
   free_tensor(labels_t);
@@ -327,6 +425,7 @@ TEST(SoarC, RejectsInvalidInputs)
   free_tensor(labels_f64_t);
   free_tensor(narrow_centroids_t);
   free_tensor(short_soar_labels_t);
+  free_tensor(aliasing_soar_labels_t);
   ASSERT_EQ(cuvsSoarParamsDestroy(params), CUVS_SUCCESS);
   ASSERT_EQ(cuvsResourcesDestroy(res), CUVS_SUCCESS);
 }

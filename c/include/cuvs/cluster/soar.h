@@ -74,9 +74,14 @@ CUVS_EXPORT cuvsError_t cuvsSoarParamsDestroy(cuvsSoarParams_t params);
  * and `soar_labels[i]` is the centroid minimizing that score. Indexing a vector under both its
  * primary and its secondary centroid improves recall for queries near a partition boundary.
  *
- * All tensors must be on device memory. `dataset` and `centroids` must be row-major float32.
- * `labels` and `soar_labels` must have the same dtype, either uint32 or int32; int32 is accepted
- * so that the output of `cuvsKMeansPredict` can be passed through without a conversion.
+ * All tensors must be on device memory and have a zero `byte_offset`. `dataset` and `centroids`
+ * must be row-major float32. `labels` and `soar_labels` must not overlap and must have the same
+ * dtype, either uint32 or int32; int32 is accepted so that the output of `cuvsKMeansPredict` can
+ * be passed through without a conversion. A single call supports up to `2^31 - 1` rows, features
+ * and centroids.
+ *
+ * Rows whose primary label is not in `[0, n_clusters)` get `UINT32_MAX` in `soar_labels`, which
+ * reads as `-1` for int32 labels.
  *
  * The primary centroid is not excluded from the search, so `soar_labels[i] == labels[i]` is a
  * possible (and meaningful) result: it says that no other centroid is worth spilling to, which

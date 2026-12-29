@@ -72,6 +72,13 @@ extern "C" cuvsError_t cuvsSoarPredict(cuvsResources_t res,
                                        DLManagedTensor* soar_labels)
 {
   return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(res != 0 && params != nullptr && dataset != nullptr && centroids != nullptr &&
+                   labels != nullptr && soar_labels != nullptr,
+                 "Arguments passed to cuvsSoarPredict must not be null");
+    RAFT_EXPECTS(dataset->dl_tensor.byte_offset == 0 && centroids->dl_tensor.byte_offset == 0 &&
+                   labels->dl_tensor.byte_offset == 0 && soar_labels->dl_tensor.byte_offset == 0,
+                 "Tensors passed to cuvsSoarPredict must have a zero byte_offset");
+
     auto labels_dtype      = labels->dl_tensor.dtype;
     auto soar_labels_dtype = soar_labels->dl_tensor.dtype;
 

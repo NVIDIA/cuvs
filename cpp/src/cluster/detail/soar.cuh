@@ -24,6 +24,8 @@
 #include <raft/util/cuda_utils.cuh>
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace cuvs::cluster::soar::detail {
@@ -32,7 +34,8 @@ namespace cuvs::cluster::soar::detail {
  * @brief Subtract cluster center coordinates from each dataset vector.
  *
  * residual[i, k] = dataset[i ,k] - centers[l, k],
- * where l = labels[i], the cluster label corresponding to vector i.
+ * where l = labels[i], the cluster label corresponding to vector i. Rows whose label is not in
+ * [0, n_clusters) get a zero residual.
  *
  * Shared with ScaNN for SOAR assignments and PQ training and encoding.
  *
@@ -51,14 +54,17 @@ auto compute_residuals(raft::resources const& res,
                        raft::device_vector_view<const LabelT, int64_t> labels)
   -> raft::device_matrix<T, int64_t, raft::row_major>
 {
-  auto dim       = dataset.extent(1);
-  auto residuals = raft::make_device_matrix<T, int64_t>(res, labels.extent(0), dim);
+  auto dim        = dataset.extent(1);
+  auto n_clusters = centers.extent(0);
+  auto residuals  = raft::make_device_matrix<T, int64_t>(res, labels.extent(0), dim);
 
   raft::linalg::map_offset(
-    res, residuals.view(), [dataset, centers, labels, dim] __device__(size_t i) {
-      int row_idx = i / dim;
-      int el_idx  = i % dim;
-      return dataset(row_idx, el_idx) - centers(labels(row_idx), el_idx);
+    res, residuals.view(), [dataset, centers, labels, dim, n_clusters] __device__(size_t i) {
+      int64_t row_idx = i / dim;
+      int64_t el_idx  = i % dim;
+      auto label      = labels(row_idx);
+      if (static_cast<uint64_t>(label) >= static_cast<uint64_t>(n_clusters)) { return T{0}; }
+      return dataset(row_idx, el_idx) - centers(label, el_idx);
     });
 
   return residuals;
@@ -85,8 +91,8 @@ void normalize_residuals(raft::resources const& res, raft::device_matrix_view<T,
 /**
  * @brief Compute primary residuals and normalize the returned buffer in place.
  *
- * Rows with residual norm at most 1e-8 are written as zeros, matching the normalization
- * used by SOAR. Inputs must have matching shapes and valid primary labels.
+ * Rows with residual norm at most 1e-8, or whose primary label is not in [0, n_clusters), are
+ * written as zeros. Inputs must have matching shapes.
  */
 template <typename T, typename LabelT>
 auto compute_residuals_normalized(raft::resources const& res,
@@ -235,6 +241,13 @@ void predict(raft::resources const& handle,
   RAFT_EXPECTS(n_rows > 0, "The number of rows must be positive.");
   RAFT_EXPECTS(n_clusters > 0, "The number of centroids must be positive.");
   RAFT_EXPECTS(dim > 0, "The number of features must be positive.");
+  // The cuBLAS calls in compute_soar_labels take 32-bit sizes, and the C API passes int32 labels
+  // through as uint32, which is only lossless for ids up to 2^31-1.
+  constexpr int64_t kMaxSize = std::numeric_limits<int>::max();
+  RAFT_EXPECTS(n_rows <= kMaxSize,
+               "SOAR supports up to 2^31-1 rows per call; process larger datasets in row batches.");
+  RAFT_EXPECTS(dim <= kMaxSize && n_clusters <= kMaxSize,
+               "SOAR supports up to 2^31-1 features and centroids.");
   RAFT_EXPECTS(labels.extent(0) == n_rows,
                "The number of labels (%zd) must match the number of rows in the dataset (%zd).",
                labels.extent(0),
@@ -244,6 +257,12 @@ void predict(raft::resources const& handle,
     "The number of soar labels (%zd) must match the number of rows in the dataset (%zd).",
     soar_labels.extent(0),
     n_rows);
+  auto labels_begin      = reinterpret_cast<uintptr_t>(labels.data_handle());
+  auto soar_labels_begin = reinterpret_cast<uintptr_t>(soar_labels.data_handle());
+  auto labels_bytes      = static_cast<uintptr_t>(n_rows) * sizeof(LabelT);
+  RAFT_EXPECTS(labels_begin + labels_bytes <= soar_labels_begin ||
+                 soar_labels_begin + labels_bytes <= labels_begin,
+               "Primary labels and SOAR output labels must not overlap.");
 
   auto residuals = compute_residuals_normalized<T, LabelT>(handle, dataset, centroids, labels);
 
@@ -253,6 +272,17 @@ void predict(raft::resources const& handle,
                                  centroids,
                                  soar_labels,
                                  params.lambda);
+
+  raft::linalg::map(
+    handle,
+    soar_labels,
+    [n_clusters] __device__(LabelT primary, LabelT soar) {
+      return static_cast<uint64_t>(primary) < static_cast<uint64_t>(n_clusters)
+               ? soar
+               : static_cast<LabelT>(kInvalidLabel);
+    },
+    labels,
+    raft::make_const_mdspan(soar_labels));
 }
 
 }  // namespace cuvs::cluster::soar::detail

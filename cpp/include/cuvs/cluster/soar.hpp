@@ -10,6 +10,7 @@
 #include <raft/core/resources.hpp>
 
 #include <cstdint>
+#include <limits>
 
 namespace CUVS_EXPORT cuvs {
 namespace cluster {
@@ -43,6 +44,10 @@ struct params {
  * @{
  */
 
+// Value written to `soar_labels[i]` by `predict` when the primary label `labels[i]` is not in
+// `[0, n_clusters)`.
+inline constexpr uint32_t kInvalidLabel = std::numeric_limits<uint32_t>::max();
+
 /**
  * @brief Assign a secondary ("spilled") cluster to each row of the dataset.
  *
@@ -56,7 +61,11 @@ struct params {
  * and `soar_labels[i]` is the centroid minimizing that score. Indexing a vector under both its
  * primary and its secondary centroid improves recall for queries near a partition boundary.
  *
- * Only float32 data and uint32 labels are supported.
+ * Only float32 data and uint32 labels are supported. `labels` and `soar_labels` must not overlap.
+ * A single call supports up to `2^31 - 1` rows, features and centroids.
+ *
+ * Rows whose primary label is not in `[0, n_clusters)` get `kInvalidLabel` (the largest uint32
+ * value) in `soar_labels`.
  *
  * The primary centroid is not excluded from the search, so `soar_labels[i] == labels[i]` is a
  * possible (and meaningful) result: it says that no other centroid is worth spilling to, which

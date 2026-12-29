@@ -47,7 +47,9 @@ SOAR (Spilling with Orthogonality-Amplified Residuals) picks, for each vector, a
 
 and `soar_labels[i]` is the centroid minimizing that score. Indexing a vector under both its primary and its secondary centroid improves recall for queries near a partition boundary.
 
-Only float32 data and uint32 labels are supported.
+Only float32 data and uint32 labels are supported. `labels` and `soar_labels` must not overlap. A single call supports up to `2^31 - 1` rows, features and centroids.
+
+Rows whose primary label is not in `[0, n_clusters)` get `kInvalidLabel` (the largest uint32 value) in `soar_labels`.
 
 The primary centroid is not excluded from the search, so `soar_labels[i] == labels[i]` is a possible (and meaningful) result: it says that no other centroid is worth spilling to, which is the common case for vectors in the interior of a cluster. Callers that treat SOAR as a strictly second posting list should test for this case and skip those rows.
 
