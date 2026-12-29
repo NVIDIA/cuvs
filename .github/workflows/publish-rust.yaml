@@ -1,10 +1,17 @@
-name: publish
+name: publish-rust
 
+# Publishes the Rust crates of a release. The release tag is pushed after the conda packages are public, which this job
+# needs: cargo builds each crate against the released libcuvs before uploading it.
 on:
-  workflow_call:
-    secrets:
-      GPUTESTER_CRATES_TOKEN:
-        required: false
+  push:
+    tags:
+      - v[0-9][0-9].[0-9][0-9].[0-9][0-9]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
 
 defaults:
   run:
@@ -12,6 +19,8 @@ defaults:
 
 jobs:
   rust-publish:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -24,17 +33,8 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Check if release build
-        id: check_release
-        run: |
-          if rapids-is-release-build; then
-            echo "is_release=true" >> $GITHUB_OUTPUT
-          else
-            echo "is_release=false" >> $GITHUB_OUTPUT
-          fi
       - name: Setup and publish crates
-        if: steps.check_release.outputs.is_release == 'true'
-        run: | # zizmor: ignore[use-trusted-publishing]
+        run: |
           . /opt/conda/etc/profile.d/conda.sh
 
           rapids-dependency-file-generator \
@@ -49,17 +49,6 @@ jobs:
           conda activate rust
           set -eu
 
-          # Publish sys crate first
-          pushd ./rust/cuvs-sys
-          cargo publish --token ${CARGO_REGISTRY_TOKEN}
-          popd
-
-          # Wait for crates.io index update
-          sleep 30
-
-          # Publish main crate
-          pushd ./rust/cuvs
-          cargo publish --token ${CARGO_REGISTRY_TOKEN}
-          popd
+          ci/release/publish_crates.sh
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.GPUTESTER_CRATES_TOKEN }}

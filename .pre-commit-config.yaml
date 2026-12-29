@@ -63,6 +63,13 @@ repos:
         additional_dependencies: ["pytest>=8.4,<10"]
         pass_filenames: false
         files: ^java/(ci/.*[.]py|cuvs-lucene/pom[.]xml)$
+      - id: test-publish-crates
+        name: Test Rust crate publishing
+        entry: python -m pytest -q ci/release/test_publish_crates.py
+        language: python
+        additional_dependencies: ["pytest>=8.4,<10"]
+        pass_filenames: false
+        files: ^ci/release/(test_)?publish_crates[.](sh|py)$
       - id: fern-api-reference
         name: fern-api-reference
         description: 'Regenerate the Fern API reference pages from the sources'

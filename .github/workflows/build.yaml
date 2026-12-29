@@ -5,8 +5,6 @@ on:
     branches:
       - "main"
       - "release/*"
-    tags:
-      - v[0-9][0-9].[0-9][0-9].[0-9][0-9]
   workflow_dispatch:
     inputs:
       branch:
@@ -301,13 +299,6 @@ jobs:
       date: ${{ inputs.date }}
       sha: ${{ inputs.sha }}
       skip_upload_pkgs: libcuvs-template
-  rust-publish:
-    needs: [rust-build, upload-conda]
-    permissions:
-      contents: read
-    secrets:
-      GPUTESTER_CRATES_TOKEN: ${{ secrets.GPUTESTER_CRATES_TOKEN }}
-    uses: ./.github/workflows/publish-rust.yaml
   docs-build-matrix:
     permissions:
       contents: read
