@@ -9,20 +9,20 @@
 #include "ip_distance.cuh"
 
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/sparse/detail/utils.h>
 #include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
-#include <limits.h>
-
-#include <nvfunctional>
+#include <cstdint>
 
 namespace cuvs {
 namespace distance {
 namespace detail {
 namespace sparse {
+
+enum class binary_expansion_kind : uint8_t { jaccard, dice };
+
 // @TODO: Move this into sparse prims (coo_norm)
 template <typename value_idx, typename value_t>
 RAFT_KERNEL compute_binary_row_norm_kernel(value_t* out,
@@ -40,13 +40,13 @@ RAFT_KERNEL compute_binary_row_norm_kernel(value_t* out,
   }
 }
 
-template <typename value_idx, typename value_t, typename expansion_f>
+template <typename value_idx, typename value_t>
 RAFT_KERNEL compute_binary_warp_kernel(value_t* __restrict__ C,
                                        const value_t* __restrict__ Q_norms,
                                        const value_t* __restrict__ R_norms,
                                        value_idx n_rows,
                                        value_idx n_cols,
-                                       expansion_f expansion_func)
+                                       binary_expansion_kind kind)
 {
   std::size_t tid = blockDim.x * blockIdx.x + threadIdx.x;
   value_idx i     = tid / n_cols;
@@ -54,27 +54,24 @@ RAFT_KERNEL compute_binary_warp_kernel(value_t* __restrict__ C,
 
   if (i >= n_rows || j >= n_cols) return;
 
-  value_t q_norm            = Q_norms[i];
-  value_t r_norm            = R_norms[j];
-  value_t dot               = C[(size_t)i * n_cols + j];
-  C[(size_t)i * n_cols + j] = expansion_func(dot, q_norm, r_norm);
+  value_t q_norm  = Q_norms[i];
+  value_t r_norm  = R_norms[j];
+  value_t dot     = C[(size_t)i * n_cols + j];
+  value_t q_r_sum = q_norm + r_norm;
+  bool both_empty = q_r_sum == 0;
+  value_t out_val;
+  if (kind == binary_expansion_kind::jaccard) {
+    value_t denom = q_r_sum - dot;
+    value_t jacc  = ((denom != 0) * dot) / ((denom == 0) + denom);
+    out_val       = 1 - ((!both_empty * jacc) + both_empty);
+  } else {
+    value_t dice = (2 * dot) / q_r_sum;
+    out_val      = 1 - ((!both_empty * dice) + both_empty);
+  }
+  C[(size_t)i * n_cols + j] = out_val;
 }
 
-template <typename value_idx, typename value_t, typename expansion_f, int tpb = 1024>
-void compute_binary(value_t* C,
-                    const value_t* Q_norms,
-                    const value_t* R_norms,
-                    value_idx n_rows,
-                    value_idx n_cols,
-                    expansion_f expansion_func,
-                    cudaStream_t stream)
-{
-  int blocks = raft::ceildiv<size_t>((size_t)n_rows * n_cols, tpb);
-  compute_binary_warp_kernel<<<blocks, tpb, 0, stream>>>(
-    C, Q_norms, R_norms, n_rows, n_cols, expansion_func);
-}
-
-template <typename value_idx, typename value_t, typename expansion_f, int tpb = 1024>
+template <typename value_idx, typename value_t, int tpb = 1024>
 void compute_bin_distance(value_t* out,
                           const value_idx* Q_coo_rows,
                           const value_t* Q_data,
@@ -85,7 +82,7 @@ void compute_bin_distance(value_t* out,
                           value_idx m,
                           value_idx n,
                           cudaStream_t stream,
-                          expansion_f expansion_func)
+                          binary_expansion_kind kind)
 {
   rmm::device_uvector<value_t> Q_norms(m, stream);
   rmm::device_uvector<value_t> R_norms(n, stream);
@@ -97,7 +94,9 @@ void compute_bin_distance(value_t* out,
   compute_binary_row_norm_kernel<<<raft::ceildiv(R_nnz, tpb), tpb, 0, stream>>>(
     R_norms.data(), R_coo_rows, R_data, R_nnz);
 
-  compute_binary(out, Q_norms.data(), R_norms.data(), m, n, expansion_func, stream);
+  int blocks = raft::ceildiv<size_t>((size_t)m * n, tpb);
+  compute_binary_warp_kernel<<<blocks, tpb, 0, stream>>>(
+    out, Q_norms.data(), R_norms.data(), m, n, kind);
 }
 
 /**
@@ -139,16 +138,7 @@ class jaccard_expanded_distances_t : public distances_t<value_t> {
                          config_->a_nrows,
                          config_->b_nrows,
                          raft::resource::get_cuda_stream(config_->handle).get(),
-                         [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
-                           value_t q_r_union = q_norm + r_norm;
-                           value_t denom     = q_r_union - dot;
-
-                           value_t jacc = ((denom != 0) * dot) / ((denom == 0) + denom);
-
-                           // flip the similarity when both rows are 0
-                           bool both_empty = q_r_union == 0;
-                           return 1 - ((!both_empty * jacc) + both_empty);
-                         });
+                         binary_expansion_kind::jaccard);
   }
 
   ~jaccard_expanded_distances_t() = default;
@@ -198,12 +188,7 @@ class dice_expanded_distances_t : public distances_t<value_t> {
                          config_->a_nrows,
                          config_->b_nrows,
                          raft::resource::get_cuda_stream(config_->handle).get(),
-                         [] __device__ __host__(value_t dot, value_t q_norm, value_t r_norm) {
-                           value_t q_r_union = q_norm + r_norm;
-                           value_t dice      = (2 * dot) / q_r_union;
-                           bool both_empty   = q_r_union == 0;
-                           return 1 - ((!both_empty * dice) + both_empty);
-                         });
+                         binary_expansion_kind::dice);
   }
 
   ~dice_expanded_distances_t() = default;

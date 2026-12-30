@@ -1526,9 +1526,6 @@ if(NOT BUILD_CPU_ONLY)
     src/core/detail/shared_thrust_ops.cu
     src/core/detail/shared_raft_ops.cu
     src/neighbors/roaring_bitmap_filter.cu
-    src/distance/detail/kernels/gram_matrix.cu
-    src/distance/detail/kernels/kernel_factory.cu
-    src/distance/detail/kernels/kernel_matrices.cu
     src/distance/detail/pairwise_matrix/dispatch_inst.cpp
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
@@ -1538,11 +1535,9 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/distance_host.cpp
     src/distance/distance_small_kernels.cu
     src/distance/top_1_nn_host.cpp
-    src/distance/kde.cpp
-    src/distance/kde_float.cu
     src/distance/kde_double.cu
-    src/distance/rowwise_distance.cu
-    src/distance/sparse_distance.cu
+    src/distance/kde_float.cu
+    src/distance/sparse_distance_kernels.cu
     src/neighbors/all_neighbors/all_neighbors.cu
     src/neighbors/ball_cover.cu
     src/neighbors/epsilon_neighborhood.cu
@@ -1635,6 +1630,12 @@ if(NOT BUILD_CPU_ONLY)
     src/stats/silhouette_score_kernels.cu
     src/stats/trustworthiness_score_kernels.cu
     ${CUVS_MG_ALGOS}
+  )
+
+  # Preserve exported weak inline virtual destructors on GramMatrixBase / Kernel subclasses
+  # previously emitted by nvcc when compiled as .cu.
+  set_source_files_properties(
+    src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )
 
   set_target_properties(

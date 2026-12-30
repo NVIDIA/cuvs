@@ -460,3 +460,46 @@ cudaError_t launch_top_1_nn_float_cagra_epilog_kernel(const uint32_t* neighbors,
 }
 
 }  // namespace cuvs::distance::detail
+
+namespace cuvs::distance::kernels::detail {
+
+template <typename math_t>
+void csr_row_l2_norm(raft::resources const& handle,
+                     const int* indptr,
+                     const math_t* values,
+                     int nnz,
+                     int n_rows,
+                     math_t* out)
+{
+  if (n_rows <= 0) { return; }
+  raft::sparse::linalg::rowNormCsr(
+    handle, indptr, values, nnz, n_rows, out, raft::linalg::NormType::L2Norm);
+}
+
+template <typename math_t>
+void csr_dense_spmm(raft::resources const& handle,
+                    csr_input_matrix_view_t<math_t> x1,
+                    dense_input_matrix_view_t<math_t> x2,
+                    dense_output_matrix_view_t<math_t> out)
+{
+  if (out.extent(0) == 0 || out.extent(1) == 0) { return; }
+  math_t alpha = math_t(1.0);
+  math_t beta  = math_t(0.0);
+  raft::sparse::linalg::spmm(handle, false, true, &alpha, x1, x2, &beta, out);
+}
+
+template void csr_row_l2_norm<float>(
+  raft::resources const&, const int*, const float*, int, int, float*);
+template void csr_row_l2_norm<double>(
+  raft::resources const&, const int*, const double*, int, int, double*);
+
+template void csr_dense_spmm<float>(raft::resources const&,
+                                    csr_input_matrix_view_t<float>,
+                                    dense_input_matrix_view_t<float>,
+                                    dense_output_matrix_view_t<float>);
+template void csr_dense_spmm<double>(raft::resources const&,
+                                     csr_input_matrix_view_t<double>,
+                                     dense_input_matrix_view_t<double>,
+                                     dense_output_matrix_view_t<double>);
+
+}  // namespace cuvs::distance::kernels::detail

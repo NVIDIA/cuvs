@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "rowwise_distance_kernels.hpp"
 #include "top_1_nn_double_kernels.hpp"
 #include "top_1_nn_float_internal.hpp"
 
@@ -245,6 +246,245 @@ template void apply_rbf_kernel_expanded<double>(
   double*, int, int, int, const double*, const double*, double, bool, cudaStream_t);
 
 }  // namespace cuvs::distance::kernels::detail
+
+namespace cuvs::distance::detail {
+namespace {
+
+using index_type = std::int64_t;
+using mask_word  = std::uint32_t;
+
+constexpr int kWarpSize             = 32;
+constexpr int block_size            = 256;
+constexpr int warps_per_block       = block_size / kWarpSize;
+constexpr index_type mask_word_bits = 32;
+
+__device__ __forceinline__ bool mask_valid(rowwise_device_mask m, index_type i)
+{
+  auto const bit = m.offset + i;
+  return m.words == nullptr || ((m.words[bit / mask_word_bits] >> (bit % mask_word_bits)) & 1u);
+}
+
+template <typename T>
+struct cosine_sums {
+  T dot = 0;
+  T xx  = 0;
+  T yy  = 0;
+
+  __device__ void accumulate(T a, T b)
+  {
+    dot += a * b;
+    xx += a * a;
+    yy += b * b;
+  }
+};
+
+template <typename T>
+__device__ __forceinline__ T warp_reduce_sum(T val)
+{
+#pragma unroll
+  for (int i = kWarpSize / 2; i > 0; i >>= 1) {
+    val += __shfl_xor_sync(0xffffffffu, val, i, kWarpSize);
+  }
+  return val;
+}
+
+__device__ __forceinline__ cosine_sums<float> warp_reduce_cosine(cosine_sums<float> val)
+{
+#pragma unroll
+  for (int i = kWarpSize / 2; i > 0; i >>= 1) {
+    val.dot += __shfl_xor_sync(0xffffffffu, val.dot, i, kWarpSize);
+    val.xx += __shfl_xor_sync(0xffffffffu, val.xx, i, kWarpSize);
+    val.yy += __shfl_xor_sync(0xffffffffu, val.yy, i, kWarpSize);
+  }
+  return val;
+}
+
+template <DistanceType Metric>
+using accumulator =
+  std::conditional_t<Metric == DistanceType::CosineExpanded, cosine_sums<float>, float>;
+
+// Recompute exceptional rows in double so squaring any finite FP32 value
+// has enough exponent range, including the smallest subnormal.
+__device__ float wide_cosine_distance(const float* x, const float* y, index_type width, int lane)
+{
+  cosine_sums<double> partial{};
+  for (index_type feature = lane; feature < width; feature += kWarpSize) {
+    partial.accumulate(x[feature], y[feature]);
+  }
+  auto const dot = warp_reduce_sum(partial.dot);
+  auto const xx  = warp_reduce_sum(partial.xx);
+  auto const yy  = warp_reduce_sum(partial.yy);
+  return xx == 0 || yy == 0 ? CUDART_NAN_F : static_cast<float>(1.0 - dot / (sqrt(xx) * sqrt(yy)));
+}
+
+template <DistanceType Metric, bool Nullable>
+__device__ bool score_row(rowwise_device_input x,
+                          rowwise_device_input y,
+                          index_type row,
+                          index_type width,
+                          float* scores,
+                          int lane)
+{
+  auto const x_row = x.rows == 1 ? 0 : row;
+  auto const y_row = y.rows == 1 ? 0 : row;
+  if constexpr (Nullable) {
+    if (!mask_valid(x.row_mask, x_row) || !mask_valid(y.row_mask, y_row)) { return false; }
+  }
+
+  if (width == 0) {
+    if (lane == 0) { scores[row] = CUDART_NAN_F; }
+    return true;
+  }
+
+  auto const x_start = x_row * width;
+  auto const y_start = y_row * width;
+  accumulator<Metric> partial{};
+  bool valid = true;
+  for (index_type feature = lane; feature < width; feature += kWarpSize) {
+    if constexpr (Nullable) {
+      if (!mask_valid(x.element_mask, x_start + feature) ||
+          !mask_valid(y.element_mask, y_start + feature)) {
+        valid = false;
+        continue;
+      }
+    }
+    auto const a = x.values[x_start + feature];
+    auto const b = y.values[y_start + feature];
+    if constexpr (Metric == DistanceType::CosineExpanded) {
+      partial.accumulate(a, b);
+    } else if constexpr (Metric == DistanceType::L2Unexpanded) {
+      auto const difference = a - b;
+      partial += difference * difference;
+    } else {
+      partial += a * b;
+    }
+  }
+
+  if constexpr (Nullable) {
+    if (!__all_sync(0xffffffffu, valid)) { return false; }
+  }
+
+  if constexpr (Metric == DistanceType::CosineExpanded) {
+    auto const sums = warp_reduce_cosine(partial);
+    // Keep the common path in FP32. Leave room at both ends of the exponent
+    // range for the products and the normalization.
+    constexpr float min_sum = 0x1p-96f;
+    constexpr float max_sum = 0x1p96f;
+    bool const use_wide     = lane == 0 && !(sums.xx >= min_sum && sums.xx <= max_sum &&
+                                         sums.yy >= min_sum && sums.yy <= max_sum);
+    if (__shfl_sync(0xffffffffu, static_cast<int>(use_wide), 0)) {
+      auto const distance =
+        wide_cosine_distance(x.values + x_start, y.values + y_start, width, lane);
+      if (lane == 0) { scores[row] = distance; }
+    } else if (lane == 0) {
+      scores[row] = 1.0f - sums.dot / (sqrtf(sums.xx) * sqrtf(sums.yy));
+    }
+  } else {
+    auto const result = warp_reduce_sum(partial);
+    if (lane == 0) { scores[row] = result; }
+  }
+  return true;
+}
+
+template <bool Nullable>
+constexpr int rows_per_block = Nullable ? kWarpSize : warps_per_block;
+
+template <DistanceType Metric, bool Nullable>
+__global__ void rowwise_kernel(rowwise_device_input x,
+                               rowwise_device_input y,
+                               index_type rows,
+                               index_type width,
+                               index_type tiles,
+                               float* scores,
+                               mask_word* out_validity)
+{
+  __shared__ bool valid_rows[rows_per_block<Nullable>];
+  int const lane = threadIdx.x % kWarpSize;
+  int const warp = threadIdx.x / kWarpSize;
+
+  // Assign all 32 bits of an output word to one block. It writes the word once,
+  // including zero padding in the tail, without atomics or a mask-packing pass.
+  for (index_type tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    auto const base = tile * rows_per_block<Nullable>;
+    for (int i = warp; i < rows_per_block<Nullable>; i += warps_per_block) {
+      auto const row   = base + i;
+      bool const valid = row < rows && score_row<Metric, Nullable>(x, y, row, width, scores, lane);
+      if constexpr (Nullable) {
+        if (lane == 0) { valid_rows[i] = valid; }
+      }
+    }
+
+    if constexpr (Nullable) {
+      __syncthreads();
+      if (warp == 0) {
+        auto const bits = __ballot_sync(0xffffffffu, valid_rows[lane]);
+        if (lane == 0) { out_validity[tile] = bits; }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+template <DistanceType Metric, bool Nullable>
+cudaError_t launch_impl(rowwise_device_input x,
+                        rowwise_device_input y,
+                        index_type rows,
+                        index_type width,
+                        float* scores,
+                        mask_word* out_validity,
+                        cudaStream_t stream)
+{
+  constexpr index_type rpb = rows_per_block<Nullable>;
+  auto const tiles         = (rows + rpb - 1) / rpb;
+  auto const blocks        = static_cast<unsigned>(std::min(tiles, index_type{65536}));
+  rowwise_kernel<Metric, Nullable>
+    <<<blocks, block_size, 0, stream>>>(x, y, rows, width, tiles, scores, out_validity);
+  return cudaGetLastError();
+}
+
+template <bool Nullable>
+cudaError_t launch_metric(rowwise_device_input x,
+                          rowwise_device_input y,
+                          index_type rows,
+                          index_type width,
+                          float* scores,
+                          mask_word* out_validity,
+                          DistanceType metric,
+                          cudaStream_t stream)
+{
+  switch (metric) {
+    case DistanceType::InnerProduct:
+      return launch_impl<DistanceType::InnerProduct, Nullable>(
+        x, y, rows, width, scores, out_validity, stream);
+    case DistanceType::L2Unexpanded:
+      return launch_impl<DistanceType::L2Unexpanded, Nullable>(
+        x, y, rows, width, scores, out_validity, stream);
+    case DistanceType::CosineExpanded:
+      return launch_impl<DistanceType::CosineExpanded, Nullable>(
+        x, y, rows, width, scores, out_validity, stream);
+    default: return cudaErrorInvalidValue;
+  }
+}
+
+}  // namespace
+
+cudaError_t launch_rowwise_distance(rowwise_device_input x,
+                                    rowwise_device_input y,
+                                    std::int64_t rows,
+                                    std::int64_t width,
+                                    float* scores,
+                                    std::uint32_t* out_validity,
+                                    DistanceType metric,
+                                    bool nullable,
+                                    cudaStream_t stream)
+{
+  if (nullable) {
+    return launch_metric<true>(x, y, rows, width, scores, out_validity, metric, stream);
+  }
+  return launch_metric<false>(x, y, rows, width, scores, out_validity, metric, stream);
+}
+
+}  // namespace cuvs::distance::detail
 
 namespace cuvs::distance::detail {
 
