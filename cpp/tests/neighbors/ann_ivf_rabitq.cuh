@@ -8,8 +8,12 @@
 #include "ann_utils.cuh"
 #include "naive_knn.cuh"
 #include <cuda/stream>
+#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_rabitq.hpp>
+
+#include <memory>
+#include <optional>
 
 namespace cuvs::neighbors::ivf_rabitq {
 
@@ -72,98 +76,184 @@ inline auto operator<<(std::ostream& os, const ivf_rabitq_inputs& p) -> std::ost
 template <typename EvalT, typename DataT, typename IdxT>
 class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
  public:
+  enum class build_variant {
+    device,
+    host,
+    device_serialize,
+    host_serialize,
+    forced_streaming,
+  };
+
   ivf_rabitq_test()
     : stream_(raft::resource::get_cuda_stream(handle_)),
-      ps(::testing::TestWithParam<ivf_rabitq_inputs>::GetParam()),
-      database(0, stream_),
-      search_queries(0, stream_)
+      ps(::testing::TestWithParam<ivf_rabitq_inputs>::GetParam())
   {
   }
 
-  void gen_data()
+  void ensure_host_database()
   {
-    database.resize(size_t{ps.num_db_vecs} * size_t{ps.dim}, stream_);
-    search_queries.resize(size_t{ps.num_queries} * size_t{ps.dim}, stream_);
+    if (!data_->h_database.empty()) { return; }
+    const size_t n_elems = size_t{ps.num_db_vecs} * size_t{ps.dim};
+    data_->h_database.resize(n_elems);
+    auto data_stream = raft::resource::get_cuda_stream(data_->res);
+    raft::copy(data_->h_database.data(), data_->database.data(), n_elems, data_stream);
+    raft::resource::sync_stream(data_->res);
+  }
+
+  void load_or_create_data()
+  {
+    const data_key key{ps.num_db_vecs, ps.num_queries, ps.dim, ps.k, ps.index_params.metric};
+    auto it = std::find_if(
+      data_cache_.begin(), data_cache_.end(), [&key](const auto& e) { return e->key == key; });
+    if (it != data_cache_.end()) {
+      auto entry = *it;
+      data_cache_.erase(it);
+      data_cache_.push_back(entry);
+      data_ = std::move(entry);
+      return;
+    }
+
+    const size_t db_elems     = size_t{ps.num_db_vecs} * size_t{ps.dim};
+    const size_t q_elems      = size_t{ps.num_queries} * size_t{ps.dim};
+    const size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
+
+    auto entry       = std::make_shared<cached_data>(key);
+    auto data_stream = raft::resource::get_cuda_stream(entry->res);
+    entry->database.resize(db_elems, data_stream);
+    entry->search_queries.resize(q_elems, data_stream);
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
       raft::random::uniform(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
+        entry->res, r, entry->database.data(), db_elems, DataT(0.1), DataT(2.0));
       raft::random::uniform(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
+        entry->res, r, entry->search_queries.data(), q_elems, DataT(0.1), DataT(2.0));
     } else {
       raft::random::uniformInt(
-        handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
+        entry->res, r, entry->database.data(), db_elems, DataT(1), DataT(20));
       raft::random::uniformInt(
-        handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
+        entry->res, r, entry->search_queries.data(), q_elems, DataT(1), DataT(20));
     }
-    raft::resource::sync_stream(handle_);
+
+    rmm::device_uvector<EvalT> distances_naive_dev(queries_size, data_stream);
+    rmm::device_uvector<IdxT> indices_naive_dev(queries_size, data_stream);
+    const auto metric    = static_cast<cuvs::distance::DistanceType>((int)ps.index_params.metric);
+    const bool bf_metric = metric == cuvs::distance::DistanceType::L2Expanded ||
+                           metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                           metric == cuvs::distance::DistanceType::InnerProduct ||
+                           metric == cuvs::distance::DistanceType::CosineExpanded;
+    if constexpr (std::is_same_v<DataT, float> && std::is_same_v<EvalT, float> &&
+                  std::is_same_v<IdxT, int64_t>) {
+      if (bf_metric) {
+        cuvs::neighbors::brute_force::index_params bf_ip;
+        bf_ip.metric    = metric;
+        auto bf_db_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+          entry->database.data(),
+          static_cast<int64_t>(ps.num_db_vecs),
+          static_cast<int64_t>(ps.dim));
+        auto bf_index = cuvs::neighbors::brute_force::build(entry->res, bf_ip, bf_db_view);
+        cuvs::neighbors::brute_force::search_params bf_sp;
+        auto bf_q_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+          entry->search_queries.data(),
+          static_cast<int64_t>(ps.num_queries),
+          static_cast<int64_t>(ps.dim));
+        auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+          indices_naive_dev.data(),
+          static_cast<int64_t>(ps.num_queries),
+          static_cast<int64_t>(ps.k));
+        auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          distances_naive_dev.data(),
+          static_cast<int64_t>(ps.num_queries),
+          static_cast<int64_t>(ps.k));
+        cuvs::neighbors::brute_force::search(
+          entry->res, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+      } else {
+        cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(entry->res,
+                                                       distances_naive_dev.data(),
+                                                       indices_naive_dev.data(),
+                                                       entry->search_queries.data(),
+                                                       entry->database.data(),
+                                                       ps.num_queries,
+                                                       ps.num_db_vecs,
+                                                       ps.dim,
+                                                       ps.k,
+                                                       metric);
+      }
+    } else {
+      cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(entry->res,
+                                                     distances_naive_dev.data(),
+                                                     indices_naive_dev.data(),
+                                                     entry->search_queries.data(),
+                                                     entry->database.data(),
+                                                     ps.num_queries,
+                                                     ps.num_db_vecs,
+                                                     ps.dim,
+                                                     ps.k,
+                                                     metric);
+    }
+
+    entry->distances_ref.resize(queries_size);
+    raft::update_host(
+      entry->distances_ref.data(), distances_naive_dev.data(), queries_size, data_stream);
+    entry->indices_ref.resize(queries_size);
+    raft::update_host(
+      entry->indices_ref.data(), indices_naive_dev.data(), queries_size, data_stream);
+    raft::resource::sync_stream(entry->res);
+
+    entry->device_bytes = (db_elems + q_elems) * sizeof(DataT);
+    if (entry->device_bytes <= kDataCacheBytes) {
+      size_t cached_bytes = entry->device_bytes;
+      for (const auto& e : data_cache_) {
+        cached_bytes += e->device_bytes;
+      }
+      while (cached_bytes > kDataCacheBytes && !data_cache_.empty()) {
+        cached_bytes -= data_cache_.front()->device_bytes;
+        data_cache_.erase(data_cache_.begin());
+      }
+      data_cache_.push_back(entry);
+    }
+    data_ = std::move(entry);
   }
 
-  void calc_ref()
-  {
-    size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
-    rmm::device_uvector<EvalT> distances_naive_dev(queries_size, stream_);
-    rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-    cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(
-      handle_,
-      distances_naive_dev.data(),
-      indices_naive_dev.data(),
-      search_queries.data(),
-      database.data(),
-      ps.num_queries,
-      ps.num_db_vecs,
-      ps.dim,
-      ps.k,
-      static_cast<cuvs::distance::DistanceType>((int)ps.index_params.metric));
-    distances_ref.resize(queries_size);
-    raft::update_host(distances_ref.data(), distances_naive_dev.data(), queries_size, stream_);
-    indices_ref.resize(queries_size);
-    raft::update_host(indices_ref.data(), indices_naive_dev.data(), queries_size, stream_);
-    raft::resource::sync_stream(handle_);
-  }
-
-  auto build_only()
+  auto build_only(raft::resources const& res)
   {
     auto ipams = ps.index_params;
 
-    auto database_view =
-      raft::make_device_matrix_view<const DataT, IdxT>(database.data(), ps.num_db_vecs, ps.dim);
-    return cuvs::neighbors::ivf_rabitq::build(handle_, ipams, database_view);
+    auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
+      data_->database.data(), ps.num_db_vecs, ps.dim);
+    return cuvs::neighbors::ivf_rabitq::build(res, ipams, database_view);
   }
 
-  auto build_only_host_input()
+  auto build_only_host_input(raft::resources const& res)
   {
     auto ipams = ps.index_params;
-
-    auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
-    raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
+    ensure_host_database();
     auto database_view = raft::make_host_matrix_view<const DataT, IdxT>(
-      host_database.data_handle(), ps.num_db_vecs, ps.dim);
-    return cuvs::neighbors::ivf_rabitq::build(handle_, ipams, database_view);
+      data_->h_database.data(), ps.num_db_vecs, ps.dim);
+    return cuvs::neighbors::ivf_rabitq::build(res, ipams, database_view);
   }
 
-  auto build_serialize()
+  auto build_serialize(raft::resources const& res)
   {
     tmp_index_file index_file;
-    auto idx_to_serialize = build_only();
-    cuvs::neighbors::ivf_rabitq::serialize(handle_, index_file.filename, idx_to_serialize);
-    cuvs::neighbors::ivf_rabitq::index<IdxT> deserialized_index(handle_);
-    cuvs::neighbors::ivf_rabitq::deserialize(handle_, index_file.filename, &deserialized_index);
+    auto idx_to_serialize = build_only(res);
+    cuvs::neighbors::ivf_rabitq::serialize(res, index_file.filename, idx_to_serialize);
+    cuvs::neighbors::ivf_rabitq::index<IdxT> deserialized_index(res);
+    cuvs::neighbors::ivf_rabitq::deserialize(res, index_file.filename, &deserialized_index);
     return deserialized_index;
   }
 
-  auto build_host_input_serialize()
+  auto build_host_input_serialize(raft::resources const& res)
   {
     tmp_index_file index_file;
-    auto idx_to_serialize = build_only_host_input();
-    cuvs::neighbors::ivf_rabitq::serialize(handle_, index_file.filename, idx_to_serialize);
-    cuvs::neighbors::ivf_rabitq::index<IdxT> deserialized_index(handle_);
-    cuvs::neighbors::ivf_rabitq::deserialize(handle_, index_file.filename, &deserialized_index);
+    auto idx_to_serialize = build_only_host_input(res);
+    cuvs::neighbors::ivf_rabitq::serialize(res, index_file.filename, idx_to_serialize);
+    cuvs::neighbors::ivf_rabitq::index<IdxT> deserialized_index(res);
+    cuvs::neighbors::ivf_rabitq::deserialize(res, index_file.filename, &deserialized_index);
     return deserialized_index;
   }
 
-  auto build_with_forced_streaming()
+  auto build_with_forced_streaming(raft::resources const& res)
   {
     auto ipams = ps.index_params;
     // Force streaming construction even if dataset fits in GPU memory
@@ -172,36 +262,73 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
     // but scales reasonably for larger datasets
     ipams.streaming_batch_size = std::max(size_t{1000}, size_t{ps.num_db_vecs / 3});
 
-    auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
-    raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
+    ensure_host_database();
     auto database_view = raft::make_host_matrix_view<const DataT, IdxT>(
-      host_database.data_handle(), ps.num_db_vecs, ps.dim);
-    return cuvs::neighbors::ivf_rabitq::build(handle_, ipams, database_view);
+      data_->h_database.data(), ps.num_db_vecs, ps.dim);
+    return cuvs::neighbors::ivf_rabitq::build(res, ipams, database_view);
   }
 
   template <typename BuildIndex>
-  void run(BuildIndex build_index)
+  void run_cached(build_variant variant, BuildIndex build_index)
   {
-    index<IdxT> index = build_index();
+    const index_key key{variant,
+                        ps.num_db_vecs,
+                        ps.dim,
+                        ps.index_params.n_lists,
+                        ps.index_params.bits_per_dim,
+                        ps.index_params.kmeans_n_iters,
+                        ps.index_params.fast_quantize_flag,
+                        ps.index_params.metric};
+    std::shared_ptr<cached_index> entry;
+    auto it = std::find_if(
+      index_cache_.begin(), index_cache_.end(), [&key](const auto& e) { return e->key == key; });
+    if (it != index_cache_.end()) {
+      entry = *it;
+      index_cache_.erase(it);
+      index_cache_.push_back(entry);
+    } else {
+      entry = std::make_shared<cached_index>(key);
+      entry->idx.emplace(build_index(entry->res));
+      raft::resource::sync_stream(entry->res);
+      const size_t padded_dim = raft::round_up_safe<size_t>(ps.dim, size_t{64});
+      entry->device_bytes =
+        padded_dim * padded_dim * sizeof(float) +
+        size_t{ps.num_db_vecs} * (padded_dim * ps.index_params.bits_per_dim / 8 + sizeof(IdxT));
+      if (entry->device_bytes <= kIndexCacheBytes) {
+        size_t cached_bytes = entry->device_bytes;
+        for (const auto& e : index_cache_) {
+          cached_bytes += e->device_bytes;
+        }
+        while (cached_bytes > kIndexCacheBytes && !index_cache_.empty()) {
+          cached_bytes -= index_cache_.front()->device_bytes;
+          index_cache_.erase(index_cache_.begin());
+        }
+        index_cache_.push_back(entry);
+      }
+    }
+    search_and_eval(*entry->idx);
+  }
 
+  void search_and_eval(index<IdxT>& idx)
+  {
     double compression_ratio = sizeof(DataT) * 8 / ps.index_params.bits_per_dim;
 
-    size_t queries_size = ps.num_queries * ps.k;
+    size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
     std::vector<IdxT> indices_ivf_rabitq(queries_size);
     std::vector<EvalT> distances_ivf_rabitq(queries_size);
 
     rmm::device_uvector<EvalT> distances_ivf_rabitq_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_ivf_rabitq_dev(queries_size, stream_);
 
-    auto query_view =
-      raft::make_device_matrix_view<DataT, uint32_t>(search_queries.data(), ps.num_queries, ps.dim);
+    auto query_view = raft::make_device_matrix_view<DataT, uint32_t>(
+      data_->search_queries.data(), ps.num_queries, ps.dim);
     auto inds_view = raft::make_device_matrix_view<IdxT, uint32_t>(
       indices_ivf_rabitq_dev.data(), ps.num_queries, ps.k);
     auto dists_view = raft::make_device_matrix_view<EvalT, uint32_t>(
       distances_ivf_rabitq_dev.data(), ps.num_queries, ps.k);
 
     cuvs::neighbors::ivf_rabitq::search(
-      handle_, ps.search_params, index, query_view, inds_view, dists_view);
+      handle_, ps.search_params, idx, query_view, inds_view, dists_view);
 
     raft::update_host(
       distances_ivf_rabitq.data(), distances_ivf_rabitq_dev.data(), queries_size, stream_);
@@ -214,9 +341,9 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
     // Use explicit per-test min recall value if provided.
     min_recall = ps.min_recall.value_or(min_recall);
 
-    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(indices_ref,
+    ASSERT_TRUE(cuvs::neighbors::eval_neighbours(data_->indices_ref,
                                                  indices_ivf_rabitq,
-                                                 distances_ref,
+                                                 data_->distances_ref,
                                                  distances_ivf_rabitq,
                                                  ps.num_queries,
                                                  ps.k,
@@ -227,26 +354,83 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
 
   void SetUp() override  // NOLINT
   {
-    gen_data();
-    calc_ref();
+    load_or_create_data();
   }
 
   void TearDown() override  // NOLINT
   {
     cudaGetLastError();
     raft::resource::sync_stream(handle_);
-    database.resize(0, stream_);
-    search_queries.resize(0, stream_);
+    data_.reset();
+  }
+
+  static void TearDownTestSuite()
+  {
+    index_cache_.clear();
+    data_cache_.clear();
   }
 
  private:
+  struct data_key {
+    uint32_t num_db_vecs;
+    uint32_t num_queries;
+    uint32_t dim;
+    uint32_t k;
+    cuvs::distance::DistanceType metric;
+
+    bool operator==(const data_key&) const = default;
+  };
+
+  struct cached_data {
+    data_key key;
+    raft::resources res;
+    rmm::device_uvector<DataT> database;
+    rmm::device_uvector<DataT> search_queries;
+    std::vector<DataT> h_database;
+    std::vector<IdxT> indices_ref;
+    std::vector<EvalT> distances_ref;
+    size_t device_bytes = 0;
+
+    explicit cached_data(const data_key& k)
+      : key(k),
+        database(0, raft::resource::get_cuda_stream(res)),
+        search_queries(0, raft::resource::get_cuda_stream(res))
+    {
+    }
+  };
+
+  struct index_key {
+    build_variant variant;
+    uint32_t num_db_vecs;
+    uint32_t dim;
+    uint32_t n_lists;
+    uint32_t bits_per_dim;
+    uint32_t kmeans_n_iters;
+    bool fast_quantize_flag;
+    cuvs::distance::DistanceType metric;
+
+    bool operator==(const index_key&) const = default;
+  };
+
+  struct cached_index {
+    index_key key;
+    /** Must be declared before idx so IVFGPU::handle_ stays valid while cached. */
+    raft::resources res;
+    std::optional<cuvs::neighbors::ivf_rabitq::index<IdxT>> idx;
+    size_t device_bytes = 0;
+
+    explicit cached_index(const index_key& k) : key(k) {}
+  };
+
+  static constexpr size_t kDataCacheBytes  = size_t{128} << 20;
+  static constexpr size_t kIndexCacheBytes = size_t{64} << 20;
+  inline static std::vector<std::shared_ptr<cached_data>> data_cache_;
+  inline static std::vector<std::shared_ptr<cached_index>> index_cache_;
+
   raft::resources handle_;
   cuda::stream_ref stream_;
-  ivf_rabitq_inputs ps;                       // NOLINT
-  rmm::device_uvector<DataT> database;        // NOLINT
-  rmm::device_uvector<DataT> search_queries;  // NOLINT
-  std::vector<IdxT> indices_ref;              // NOLINT
-  std::vector<EvalT> distances_ref;           // NOLINT
+  ivf_rabitq_inputs ps;                // NOLINT
+  std::shared_ptr<cached_data> data_;  // NOLINT
 };
 
 /* Test cases */
@@ -363,34 +547,42 @@ inline auto var_search_mode_1_bit() -> test_cases_t
 
 /* Test instantiations */
 
-#define TEST_BUILD_SEARCH(type)                         \
-  TEST_P(type, build_search) /* NOLINT */               \
-  {                                                     \
-    this->run([this]() { return this->build_only(); }); \
+#define TEST_BUILD_SEARCH(type)                                                             \
+  TEST_P(type, build_search) /* NOLINT */                                                   \
+  {                                                                                         \
+    this->run_cached(type::build_variant::device,                                           \
+                     [this](raft::resources const& res) { return this->build_only(res); }); \
   }
 
-#define TEST_BUILD_HOST_INPUT_SEARCH(type)                         \
-  TEST_P(type, build_host_input_search) /* NOLINT */               \
-  {                                                                \
-    this->run([this]() { return this->build_only_host_input(); }); \
+#define TEST_BUILD_HOST_INPUT_SEARCH(type)                                           \
+  TEST_P(type, build_host_input_search) /* NOLINT */                                 \
+  {                                                                                  \
+    this->run_cached(type::build_variant::host, [this](raft::resources const& res) { \
+      return this->build_only_host_input(res);                                       \
+    });                                                                              \
   }
 
-#define TEST_BUILD_SERIALIZE_SEARCH(type)                    \
-  TEST_P(type, build_serialize_search) /* NOLINT */          \
-  {                                                          \
-    this->run([this]() { return this->build_serialize(); }); \
+#define TEST_BUILD_SERIALIZE_SEARCH(type)                                                        \
+  TEST_P(type, build_serialize_search) /* NOLINT */                                              \
+  {                                                                                              \
+    this->run_cached(type::build_variant::device_serialize,                                      \
+                     [this](raft::resources const& res) { return this->build_serialize(res); }); \
   }
 
-#define TEST_BUILD_HOST_INPUT_SERIALIZE_SEARCH(type)                    \
-  TEST_P(type, build_host_input_serialize_search) /* NOLINT */          \
-  {                                                                     \
-    this->run([this]() { return this->build_host_input_serialize(); }); \
+#define TEST_BUILD_HOST_INPUT_SERIALIZE_SEARCH(type)                                           \
+  TEST_P(type, build_host_input_serialize_search) /* NOLINT */                                 \
+  {                                                                                            \
+    this->run_cached(type::build_variant::host_serialize, [this](raft::resources const& res) { \
+      return this->build_host_input_serialize(res);                                            \
+    });                                                                                        \
   }
 
-#define TEST_BUILD_FORCED_STREAMING(type)                                \
-  TEST_P(type, build_forced_streaming) /* NOLINT */                      \
-  {                                                                      \
-    this->run([this]() { return this->build_with_forced_streaming(); }); \
+#define TEST_BUILD_FORCED_STREAMING(type)                                                        \
+  TEST_P(type, build_forced_streaming) /* NOLINT */                                              \
+  {                                                                                              \
+    this->run_cached(type::build_variant::forced_streaming, [this](raft::resources const& res) { \
+      return this->build_with_forced_streaming(res);                                             \
+    });                                                                                          \
   }
 
 #define INSTANTIATE(type, vals) \
