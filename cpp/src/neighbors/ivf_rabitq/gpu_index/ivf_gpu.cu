@@ -79,7 +79,6 @@ void IVFGPU::AllocateDeviceMemory()
 
   // Allocate memory for the per-cluster metadata and centroids.
   cluster_meta_ = raft::make_device_vector<GPUClusterMeta, int64_t>(handle_, num_centroids);
-  raft::resource::sync_stream(handle_);
 }
 
 void IVFGPU::AllocateHostMemory()
@@ -146,7 +145,7 @@ void IVFGPU::load(const char* filename)
   // Initialize quantizer and rotator (host objects that drive GPU routines).
   this->DQ = std::make_unique<DataQuantizerGPU>(handle_, num_dimensions, ex_bits);
   read_exact(this->DQ->get_query_scaling_factor(), sizeof(DataQuantizerGPU::FastQuantizeFactors));
-  this->Rota = std::make_unique<RotatorGPU>(handle_, num_dimensions);
+  this->Rota = std::make_unique<RotatorGPU>(handle_, num_dimensions, /*init_random=*/false);
   // Load cluster sizes.
   std::vector<size_t> cluster_sizes(num_centroids, 0);
   read_exact(cluster_sizes.data(), sizeof(size_t) * num_centroids);
@@ -162,21 +161,11 @@ void IVFGPU::load(const char* filename)
   // Load initializer data (e.g., centroids) from file.
   this->initializer->LoadCentroids(input, filename);
   compute_centroid_norms();
-  // Read raw arrays from file into device memory.
-  auto read_into_device = [&](void* d_ptr, size_t n_bytes) {
-    std::vector<std::uint8_t> h_buf(n_bytes);  // host staging buffer
-    input.read(reinterpret_cast<char*>(h_buf.data()), n_bytes);
-    if (input.gcount() != static_cast<std::streamsize>(n_bytes))
-      throw std::runtime_error("unexpected EOF");
 
-    raft::copy(static_cast<uint8_t*>(d_ptr), h_buf.data(), n_bytes, stream_);
-    raft::resource::sync_stream(handle_);
-  };
-
-  auto read_into_device_host = [&](void* d_ptr, void* h_ptr, size_t n_bytes) {
-    std::vector<std::uint8_t> h_buf(n_bytes);  // host staging buffer
+  // Read directly into host mirrors and queue async H2D copies behind a single sync.
+  auto read_into_host_and_device = [&](void* d_ptr, void* h_ptr, size_t n_bytes) {
     auto before = input.tellg();
-    input.read(reinterpret_cast<char*>(h_buf.data()), n_bytes);
+    input.read(reinterpret_cast<char*>(h_ptr), n_bytes);
     auto got = static_cast<size_t>(input.gcount());
     RAFT_EXPECTS(got == n_bytes,
                  "unexpected EOF: wanted %zu bytes at offset %ld, got %zu%s%s",
@@ -185,25 +174,32 @@ void IVFGPU::load(const char* filename)
                  got,
                  input.eof() ? " (hit EOF)" : "",
                  input.bad() ? " (I/O error)" : "");
-
-    raft::copy(static_cast<uint8_t*>(d_ptr), h_buf.data(), n_bytes, stream_);
-    raft::resource::sync_stream(handle_);
-    memcpy(h_ptr, h_buf.data(), n_bytes);
+    raft::copy(static_cast<uint8_t*>(d_ptr), static_cast<const uint8_t*>(h_ptr), n_bytes, stream_);
   };
 
   this->max_cluster_length = *std::max_element(cluster_sizes.begin(), cluster_sizes.end());
 
   // New change: host copy of ivf.
   AllocateHostMemory();
-  read_into_device_host(
+  read_into_host_and_device(
     short_data_.data_handle(), short_data_host_.data_handle(), GetShortDataBytesSimple());
-  read_into_device(short_factors_batch_.data_handle(),
-                   GetShortDataFactorBytesBatch());  // SoA layout - no copy on CPU
-  read_into_device_host(
+  std::vector<std::uint8_t> h_short_factors(GetShortDataFactorBytesBatch());
+  {
+    const size_t n_bytes = h_short_factors.size();
+    input.read(reinterpret_cast<char*>(h_short_factors.data()), n_bytes);
+    if (input.gcount() != static_cast<std::streamsize>(n_bytes))
+      throw std::runtime_error("unexpected EOF");
+    raft::copy(reinterpret_cast<uint8_t*>(short_factors_batch_.data_handle()),
+               h_short_factors.data(),
+               n_bytes,
+               stream_);
+  }
+  read_into_host_and_device(
     long_code_.data_handle(), long_code_host_.data_handle(), GetLongCodeBytes());
-  read_into_device_host(
+  read_into_host_and_device(
     ex_factor_.data_handle(), ex_factor_host_.data_handle(), GetExFactorBytes());
-  read_into_device_host(ids_.data_handle(), ids_host_.data_handle(), GetPIDsBytes());
+  read_into_host_and_device(ids_.data_handle(), ids_host_.data_handle(), GetPIDsBytes());
+  raft::resource::sync_stream(handle_);
 
   // Initialize cluster metadata (host side) based on the loaded cluster sizes.
   init_clusters(cluster_sizes);
@@ -392,9 +388,7 @@ void IVFGPU::construct_on_gpu(const float* device_data,
   // pre-compute rescaling factors for search
   DQ->compute_query_scaling_factors(this->num_padded_dim);
 
-  // compute rescaling factors for query if needed
-  if (DQ->fast_quantize_flag) { DQ->compute_quantize_scaling_factors(); }
-
+  // compute rescaling factors for quantization if needed
   if (DQ->fast_quantize_flag) {
     if (ex_bits == 3) {
       DQ->set_quantize_scaling_factors(DQ->get_query_scaling_factor()->const_scaling_factor_4bit);
@@ -553,9 +547,7 @@ void IVFGPU::construct_on_gpu_streaming(const float* host_data,
   // pre-compute rescaling factors for search
   DQ->compute_query_scaling_factors(this->num_padded_dim);
 
-  // compute rescaling factors for query if needed
-  if (DQ->fast_quantize_flag) { DQ->compute_quantize_scaling_factors(); }
-
+  // compute rescaling factors for quantization if needed
   if (DQ->fast_quantize_flag) {
     if (ex_bits == 3) {
       DQ->set_quantize_scaling_factors(DQ->get_query_scaling_factor()->const_scaling_factor_4bit);
@@ -698,15 +690,20 @@ void IVFGPU::construct_on_gpu_streaming(const float* host_data,
   // 10. Batch clusters and stream to GPU
   // -------------------------
   // Preallocate batch buffers (reused across all batch iterations)
-  auto batch_pids = raft::make_host_vector<PID, int64_t>(batch_size_vectors);
+  auto h_flat_pids = raft::make_host_vector<PID, int64_t>(num_vectors);
+  if (num_vectors > 0) {
+    raft::copy(h_flat_pids.data_handle(), d_flat_pids, num_vectors, stream_);
+    raft::resource::sync_stream(handle_);
+  }
   auto batch_data = raft::make_host_vector<float, int64_t>(batch_size_vectors * num_dimensions);
   auto d_batch_data =
     raft::make_device_vector<float, int64_t>(handle_, batch_size_vectors * num_dimensions);
 
-  size_t batch_count = 0;
+  size_t batch_count     = 0;
+  bool has_pending_batch = false;
 
-  // Calculate number of threads for host data gathering
-  const size_t num_threads = cuvs::core::omp::get_max_threads();
+  const size_t max_threads =
+    static_cast<size_t>(std::max(1, std::min<int>(cuvs::core::omp::get_max_threads(), 32)));
 
   size_t cluster_idx = 0;
 
@@ -733,33 +730,40 @@ void IVFGPU::construct_on_gpu_streaming(const float* host_data,
     // A batch that only contains empty clusters has no data to transfer, but the clusters still
     // need their rotated centroids below.
     if (batch_vectors > 0) {
-      // First, copy the reordered PIDs for this batch to host (reuse preallocated buffer)
-      raft::copy(
-        batch_pids.data_handle(), d_flat_pids + batch_start_offset, batch_vectors, stream_);
-      raft::resource::sync_stream(handle_);
+      // Wait for prior batch H2D copy to finish reading batch_data before refilling it.
+      if (has_pending_batch) { raft::resource::sync_stream(handle_); }
 
-      // Gather data on host using the reordered PIDs (reuse preallocated buffer)
-      // Use OpenMP parallel region to leverage persistent thread pool across batches
-#pragma omp parallel num_threads(num_threads)
+      constexpr size_t kMinBytesPerThread = size_t{1} << 20;
+      const size_t total_bytes            = batch_vectors * num_dimensions * sizeof(float);
+      size_t n_threads                    = 1;
+      if (max_threads > 1 && total_bytes >= kMinBytesPerThread) {
+        size_t desired = std::min(max_threads, total_bytes / kMinBytesPerThread);
+        while (n_threads * 2 <= desired) {
+          n_threads *= 2;
+        }
+      }
+
+      const PID* batch_pids_ptr = h_flat_pids.data_handle() + batch_start_offset;
+#pragma omp parallel if (n_threads > 1) num_threads(n_threads)
       {
-        size_t tid        = cuvs::core::omp::get_thread_num();
-        size_t chunk_size = batch_vectors / num_threads;
+        size_t tid = (n_threads > 1) ? static_cast<size_t>(cuvs::core::omp::get_thread_num()) : 0;
+        size_t chunk_size = batch_vectors / n_threads;
         size_t start      = tid * chunk_size;
-        size_t end        = (tid == num_threads - 1) ? batch_vectors : start + chunk_size;
+        size_t end        = (tid == n_threads - 1) ? batch_vectors : start + chunk_size;
 
         for (size_t i = start; i < end; ++i) {
           std::memcpy(&batch_data.data_handle()[i * num_dimensions],
-                      &host_data[batch_pids.data_handle()[i] * num_dimensions],
+                      &host_data[batch_pids_ptr[i] * num_dimensions],
                       num_dimensions * sizeof(float));
         }
       }
-      // OpenMP implicit barrier ensures all threads complete before continuing
 
       // Transfer batch to GPU (reuse preallocated buffer)
       raft::copy(d_batch_data.data_handle(),
                  batch_data.data_handle(),
                  batch_vectors * num_dimensions,
                  stream_);
+      has_pending_batch = true;
     }
 
     // -------------------------
@@ -1054,14 +1058,11 @@ void IVFGPU::PrepareClusterSearchInputs(
   sort_cluster_query_pairs(
     searcher_handle, d_raft_idx.data_handle(), d_sorted_pairs.data_handle(), batch_size, nprobe);
 
-  // Step 6: compute query factors
+  // Step 6: compute query factors (stream-ordered with SearcherGPU on the same stream)
   d_G_k1xSumq = raft::make_device_vector<float, int64_t>(searcher_handle, batch_size);
   d_G_kbxSumq = raft::make_device_vector<float, int64_t>(searcher_handle, batch_size);
   computeQueryFactors<float>(
     queries, d_G_k1xSumq.view(), d_G_kbxSumq.view(), ex_bits, searcher_stream.get());
-
-  // Sync here to ensure all outputs are visible before SearcherGPU reads them.
-  raft::resource::sync_stream(searcher_handle);
 }
 
 void IVFGPU::BatchClusterSearch(

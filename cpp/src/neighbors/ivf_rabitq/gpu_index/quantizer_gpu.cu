@@ -28,8 +28,11 @@
 #include <cub/device/device_reduce.cuh>
 
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <queue>
 #include <thread>
+#include <unordered_map>
 
 namespace cuvs::neighbors::ivf_rabitq::detail {
 
@@ -585,7 +588,6 @@ void rabitq_codes_and_factors_fused(const float* d_rotated_c,
                                        d_short_data_factors,
                                        d_short_data);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  raft::resource::sync_stream(handle);
 }
 
 //---------------------------------------------------------------------------
@@ -627,7 +629,6 @@ void exrabitq_codes_and_factors_fused(const int* d_bin_XP,
                                                            d_long_code,
                                                            d_ex_factor);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  raft::resource::sync_stream(handle);
 }
 
 }  // anonymous namespace
@@ -902,6 +903,14 @@ float DataQuantizerGPU::get_const_scaling_factors(raft::resources const& handle,
                                                   size_t dim,
                                                   size_t ex_bits)
 {
+  static std::mutex cache_mutex;
+  static std::unordered_map<uint64_t, float> cache;
+  const uint64_t key = (static_cast<uint64_t>(dim) << 8) | static_cast<uint64_t>(ex_bits);
+  {
+    std::lock_guard<std::mutex> guard(cache_mutex);
+    if (auto it = cache.find(key); it != cache.end()) { return it->second; }
+  }
+
   constexpr long kConstNum = 100;
 
   // random matrix with normal distribution
@@ -930,9 +939,12 @@ float DataQuantizerGPU::get_const_scaling_factors(raft::resources const& handle,
     sum += best_rescale_factor(&h_rand_row_normalized_abs(j, 0), dim, ex_bits);
   }
 
-  double t_const = sum / kConstNum;
-
-  return (float)t_const;
+  float result = static_cast<float>(sum / kConstNum);
+  {
+    std::lock_guard<std::mutex> guard(cache_mutex);
+    cache.emplace(key, result);
+  }
+  return result;
 }
 
 namespace {
@@ -1294,7 +1306,6 @@ void exrabitq_codes_and_factors_fused_ori(const int* d_bin_XP,
                                                            d_long_code,
                                                            d_ex_factor);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  raft::resource::sync_stream(handle);
 }
 
 template <unsigned int BlockSize>
@@ -1353,6 +1364,14 @@ __global__ void fully_fused_kernel(float* __restrict__ output_factors,
 
 float DataQuantizerGPU::get_const_scaling_factors_fully_gpu(size_t dim, size_t ex_bits)
 {
+  static std::mutex cache_mutex;
+  static std::unordered_map<uint64_t, float> cache;
+  const uint64_t key = (static_cast<uint64_t>(dim) << 8) | static_cast<uint64_t>(ex_bits);
+  {
+    std::lock_guard<std::mutex> guard(cache_mutex);
+    if (auto it = cache.find(key); it != cache.end()) { return it->second; }
+  }
+
   constexpr long kConstNum = 100;
 
   rmm::device_uvector<float> d_factors(kConstNum, stream_);
@@ -1402,7 +1421,12 @@ float DataQuantizerGPU::get_const_scaling_factors_fully_gpu(size_t dim, size_t e
   raft::copy(&sum, d_sum.data(), 1, stream_);
   raft::resource::sync_stream(handle_);
 
-  return sum / kConstNum;
+  float result = sum / kConstNum;
+  {
+    std::lock_guard<std::mutex> guard(cache_mutex);
+    cache.emplace(key, result);
+  }
+  return result;
 }
 
 void DataQuantizerGPU::alloc_buffers(size_t num_points)
