@@ -1342,6 +1342,55 @@ instantiate_cuvs_neighbors_detail_rbc_eps_pass(
   std::int64_t, float, cuvs::neighbors::ball_cover::detail::EuclideanSqFunc);
 #undef instantiate_cuvs_neighbors_detail_rbc_eps_pass
 
+#include <cuda_fp16.h>
+#include <cuvs/neighbors/refine.hpp>
+#include <neighbors/refine/refine_device.cuh>
+#include <neighbors/refine/refine_host.hpp>
+
+#define CUVS_INST_REFINE_DEVICE(DataT, IdxT, DistT, MatrixIdxT)                            \
+  void cuvs::neighbors::refine(                                                            \
+    raft::resources const& handle,                                                         \
+    raft::device_matrix_view<const DataT, MatrixIdxT, raft::row_major> dataset,            \
+    raft::device_matrix_view<const DataT, MatrixIdxT, raft::row_major> queries,            \
+    raft::device_matrix_view<const IdxT, MatrixIdxT, raft::row_major> neighbor_candidates, \
+    raft::device_matrix_view<IdxT, MatrixIdxT, raft::row_major> indices,                   \
+    raft::device_matrix_view<DistT, MatrixIdxT, raft::row_major> distances,                \
+    cuvs::distance::DistanceType metric)                                                   \
+  {                                                                                        \
+    refine_impl<IdxT, DataT, DistT, MatrixIdxT>(                                           \
+      handle, dataset, queries, neighbor_candidates, indices, distances, metric);          \
+  }
+
+CUVS_INST_REFINE_DEVICE(float, int64_t, float, int64_t);
+CUVS_INST_REFINE_DEVICE(half, int64_t, float, int64_t);
+CUVS_INST_REFINE_DEVICE(int8_t, int64_t, float, int64_t);
+CUVS_INST_REFINE_DEVICE(uint8_t, int64_t, float, int64_t);
+CUVS_INST_REFINE_DEVICE(float, uint32_t, float, int64_t);
+
+#undef CUVS_INST_REFINE_DEVICE
+
+#define CUVS_INST_REFINE_HOST(DataT, IdxT, DistT, MatrixIdxT)                            \
+  void cuvs::neighbors::refine(                                                          \
+    raft::resources const& handle,                                                       \
+    raft::host_matrix_view<const DataT, MatrixIdxT, raft::row_major> dataset,            \
+    raft::host_matrix_view<const DataT, MatrixIdxT, raft::row_major> queries,            \
+    raft::host_matrix_view<const IdxT, MatrixIdxT, raft::row_major> neighbor_candidates, \
+    raft::host_matrix_view<IdxT, MatrixIdxT, raft::row_major> indices,                   \
+    raft::host_matrix_view<DistT, MatrixIdxT, raft::row_major> distances,                \
+    cuvs::distance::DistanceType metric)                                                 \
+  {                                                                                      \
+    refine_impl<IdxT, DataT, DistT, MatrixIdxT>(                                         \
+      handle, dataset, queries, neighbor_candidates, indices, distances, metric);        \
+  }
+
+CUVS_INST_REFINE_HOST(float, int64_t, float, int64_t);
+CUVS_INST_REFINE_HOST(half, int64_t, float, int64_t);
+CUVS_INST_REFINE_HOST(int8_t, int64_t, float, int64_t);
+CUVS_INST_REFINE_HOST(uint8_t, int64_t, float, int64_t);
+CUVS_INST_REFINE_HOST(float, uint32_t, float, int64_t);
+
+#undef CUVS_INST_REFINE_HOST
+
 #include "detail/vamana/macros.cuh"
 #include "detail/vamana/vamana_build.cuh"
 #include "detail/vamana/vamana_codebooks.cuh"

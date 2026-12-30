@@ -299,30 +299,6 @@ if(NOT BUILD_CPU_ONLY)
                                         src/neighbors/detail/cagra/search_cta_jit_inst.cpp
   )
 
-  if(BUILD_MG_ALGOS)
-    generate_inst_matrix(
-      CUVS_MG_ALGOS
-      MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_flat_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_flat_inst.cu.in"
-      OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_flat_inst_data_@data_abbrev@.cu"
-    )
-    generate_inst_matrix(
-      CUVS_MG_ALGOS
-      MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_pq_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_pq_inst.cu.in"
-      OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_pq_inst_data_@data_abbrev@.cu"
-    )
-    generate_inst_matrix(
-      CUVS_MG_ALGOS
-      MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_cagra_matrix.json"
-      INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/mg/mg_cagra_inst.cu.in"
-      OUTPUT_FILE_FORMAT
-        "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/mg/mg_cagra_inst_data_@data_abbrev@.cu"
-    )
-  endif()
-
   set(JIT_LTO_TARGET_ARCHITECTURE "70-real")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     set(JIT_LTO_TARGET_ARCHITECTURE "75-real")
@@ -1303,43 +1279,6 @@ if(NOT BUILD_CPU_ONLY)
     )
   endif()
   generate_inst_matrix(
-    iface_cagra_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_cagra_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    iface_flat_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_flat_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_flat_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_flat_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    iface_pq_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_pq_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_pq_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_pq_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    refine_device_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_device_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_device_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/refine/detail/refine_device_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    refine_host_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_host_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_host_inst.cpp.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/refine/detail/refine_host_inst_data_@data_abbrev@_index_@index_abbrev@.cpp"
-  )
-  generate_inst_matrix(
     select_k_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_matrix.json"
     INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_inst.cu.in"
@@ -1377,47 +1316,55 @@ if(NOT BUILD_CPU_ONLY)
 
   add_library(
     cuvs_objs OBJECT
+    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
+    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg.cpp>
+    $<$<BOOL:${BUILD_MG_ALGOS}>:src/neighbors/mg/mg_inst.cpp>
+    $<$<BOOL:${BUILD_MG_ALGOS}>:src/neighbors/mg/snmg_helpers.cu>
+    $<$<BOOL:${CUVS_CUTILE_ENABLED}>:src/distance/detail/cutile_distance_dispatch.cpp>
+    ${cuvs_cagra_search_cuda_inst_files}
+    ${select_k_inst_files}
+    ${select_k_radix_inst_files}
+    ${select_k_warpsort_dist_inst_files}
+    ${select_k_warpsort_imm_inst_files}
+    ${select_k_warpsort_filt_inst_files}
+    src/selection/select_k_csr_radix_f_i64.cu
+    src/selection/select_k_csr_warpsort_dist_f_i64.cu
+    src/selection/select_k_csr_warpsort_imm_f_i64.cu
     src/cluster/cluster_host.cpp
     src/cluster/cluster_small_kernels.cu
     src/cluster/detail/gmm_kernels.cu
     src/cluster/detail/kmeans_balanced_kernels.cu
     src/cluster/detail/kmeans_balanced_radix_sort.cu
     src/cluster/detail/kmeans_common_kernels.cu
-    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg.cpp>
     src/cluster/kmeans_host.cpp
     src/cluster/kmeans_superkmeans_pruned.cu
     src/cluster/single_linkage_connect.cu
     src/cluster/single_linkage_mst.cpp
     src/core/core_host.cpp
     src/core/core_small_kernels.cu
-    src/core/detail/shared_primitives_kernels.cu
     src/core/detail/cub_histogram_scan_reduce.cu
     src/core/detail/cub_sort_select.cu
     src/core/detail/shared_thrust_ops.cu
     src/core/detail/shared_raft_ops.cu
+    src/core/detail/shared_primitives_kernels.cu
+    src/distance/detail/fused_distance_nn/cutlass_fused_distance_nn.cu
     src/distance/detail/pairwise_matrix/dispatch_inst.cpp
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_half_double.cu
-    src/distance/detail/fused_distance_nn/cutlass_fused_distance_nn.cu
-    $<$<BOOL:${CUVS_CUTILE_ENABLED}>:src/distance/detail/cutile_distance_dispatch.cpp>
     src/distance/distance_host.cpp
     src/distance/distance_small_kernels.cu
-    src/distance/top_1_nn_host.cpp
     src/distance/kde_double.cu
     src/distance/kde_float.cu
     src/distance/sparse_distance_kernels.cu
+    src/distance/top_1_nn_host.cpp
     src/neighbors/all_neighbors/all_neighbors_kernels.cu
     src/neighbors/ball_cover/registers_kernels.cu
-    src/neighbors/epsilon_neighborhood.cu
-    src/neighbors/brute_force_select_f32_unexp.cu
-    src/neighbors/brute_force_select_f32_exp.cu
-    src/neighbors/brute_force_select_f16_unexp.cu
     src/neighbors/brute_force_knn_merge_parts_i64.cu
     src/neighbors/brute_force_knn_merge_parts_u32.cu
-    src/neighbors/neighbors_ivf_small_kernels.cu
-    src/neighbors/neighbors_misc_host.cpp
-    src/neighbors/ivf_host_misc.cpp
+    src/neighbors/brute_force_select_f16_unexp.cu
+    src/neighbors/brute_force_select_f32_exp.cu
+    src/neighbors/brute_force_select_f32_unexp.cu
     src/neighbors/cagra_build_inst.cpp
     src/neighbors/cagra_merge_inst.cpp
     src/neighbors/cagra_serialize_inst.cpp
@@ -1430,18 +1377,20 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/detail/cagra/graph_shared_sort_int_kernels.cu
     src/neighbors/detail/cagra/graph_shared_sort_float_n32_kernels.cu
     src/neighbors/detail/cagra/graph_shared_sort_int_n32_kernels.cu
-    src/neighbors/graph_optimize_scann_host.cpp
-    src/neighbors/neighbors_small_kernels.cu
-    ${iface_cagra_inst_files}
-    ${iface_flat_inst_files}
-    ${iface_pq_inst_files}
     src/neighbors/detail/cagra/topk_for_cagra/topk.cu
-    ${cuvs_cagra_search_cuda_inst_files}
     src/neighbors/detail/dynamic_batching_kernels.cu
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
+    src/neighbors/detail/nn_descent_local_join_bbq.cu
+    src/neighbors/detail/nn_descent_local_join_f_h.cu
+    src/neighbors/detail/nn_descent_local_join_u8_i8.cu
+    src/neighbors/epsilon_neighborhood.cu
+    src/neighbors/gpipnn_build_kernels.cu
+    src/neighbors/graph_build_host.cpp
+    src/neighbors/graph_optimize_scann_host.cpp
+    src/neighbors/iface/iface_inst.cpp
     src/neighbors/ivf_binary/ivf_binary_kernels.cu
     src/neighbors/ivf_common_kernels.cu
     src/neighbors/ivf_flat/ivf_flat_inst.cpp
+    src/neighbors/ivf_host_misc.cpp
     src/neighbors/ivf_pq/ivf_pq_codepacker_kernels.cu
     src/neighbors/ivf_pq/ivf_pq_common_host.cpp
     src/neighbors/ivf_pq/ivf_pq_inst.cpp
@@ -1449,16 +1398,12 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_rabitq/gpu_index/ivf_rabitq_quantizer_kernels.cu
     src/neighbors/ivf_rabitq/ivf_rabitq_host.cpp
     src/neighbors/ivf_sq/ivf_sq_kernels.cu
-    src/neighbors/detail/nn_descent_local_join_bbq.cu
-    src/neighbors/detail/nn_descent_local_join_f_h.cu
-    src/neighbors/detail/nn_descent_local_join_u8_i8.cu
-    ${refine_device_inst_files}
-    ${refine_host_inst_files}
-    src/neighbors/scann/scann_build_kernels.cu
-    src/neighbors/graph_build_host.cpp
-    src/neighbors/vamana_build_kernels.cu
-    src/neighbors/gpipnn_build_kernels.cu
     src/neighbors/neighbors_index_host.cpp
+    src/neighbors/neighbors_ivf_small_kernels.cu
+    src/neighbors/neighbors_misc_host.cpp
+    src/neighbors/neighbors_small_kernels.cu
+    src/neighbors/scann/scann_build_kernels.cu
+    src/neighbors/vamana_build_kernels.cu
     src/preprocessing/preprocessing_misc.cpp
     src/preprocessing/preprocessing_small_kernels.cu
     src/preprocessing/quantize/bbq_kernels.cu
@@ -1467,21 +1412,11 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/quantize/pq_kernels.cu
     src/preprocessing/spectral/spectral_embedding_f32.cu
     src/preprocessing/spectral/spectral_embedding_f64.cu
-    ${select_k_inst_files}
-    ${select_k_radix_inst_files}
-    ${select_k_warpsort_dist_inst_files}
-    ${select_k_warpsort_imm_inst_files}
-    ${select_k_warpsort_filt_inst_files}
-    src/selection/select_k_csr_radix_f_i64.cu
-    src/selection/select_k_csr_warpsort_dist_f_i64.cu
-    src/selection/select_k_csr_warpsort_imm_f_i64.cu
     src/stats/silhouette_score_kernels.cu
     src/stats/trustworthiness_score_kernels.cu
-    ${CUVS_MG_ALGOS}
   )
 
-  # Preserve exported weak inline virtual destructors on GramMatrixBase / Kernel subclasses
-  # previously emitted by nvcc when compiled as .cu.
+  # Preserve the weak inline symbols previously emitted by NVCC for these host entry points.
   set_property(
     SOURCE src/neighbors/ivf_rabitq/ivf_rabitq_host.cpp
     APPEND
@@ -1492,9 +1427,23 @@ if(NOT BUILD_CPU_ONLY)
     APPEND
     PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
   )
+
+  # Preserve exported weak inline virtual destructors on GramMatrixBase / Kernel subclasses
+  # previously emitted by nvcc when compiled as .cu.
   set_source_files_properties(
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )
+
+  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
+  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
+  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
+  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
+
+  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
+                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
+  )
+
+  # Preserve the weak inline symbols previously emitted by NVCC for these host entry points.
   set_property(
     SOURCE src/neighbors/graph_optimize_scann_host.cpp
            src/neighbors/graph_build_host.cpp
@@ -1516,6 +1465,7 @@ if(NOT BUILD_CPU_ONLY)
                CUDA_VISIBILITY_PRESET hidden
                VISIBILITY_INLINES_HIDDEN ON
   )
+
   target_compile_options(
     cuvs_objs
     PRIVATE
@@ -1621,15 +1571,6 @@ if(NOT BUILD_CPU_ONLY)
     find_package(NCCL REQUIRED)
     target_link_libraries(cuvs_objs PUBLIC $<BUILD_LOCAL_INTERFACE:NCCL::NCCL>)
   endif()
-
-  set(CUVS_CUSOLVER_DEPENDENCY CUDA::cusolver${_ctk_static_suffix})
-  set(CUVS_CUBLAS_DEPENDENCY CUDA::cublas${_ctk_static_suffix})
-  set(CUVS_CURAND_DEPENDENCY CUDA::curand${_ctk_static_suffix})
-  set(CUVS_CUSPARSE_DEPENDENCY CUDA::cusparse${_ctk_static_suffix})
-
-  set(CUVS_CTK_MATH_DEPENDENCIES ${CUVS_CUBLAS_DEPENDENCY} ${CUVS_CUSOLVER_DEPENDENCY}
-                                 ${CUVS_CUSPARSE_DEPENDENCY} ${CUVS_CURAND_DEPENDENCY}
-  )
 
   if(NOT cuvs_compile_mode STREQUAL "static_only")
     add_library(cuvs SHARED ${_cuvs_target_objects})
