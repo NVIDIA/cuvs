@@ -1538,17 +1538,14 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/kmeans_transform_float.cu
     src/cluster/single_linkage_float.cu
     src/cluster/spectral.cu
-    src/core/bitset.cu
-    src/core/bloom_filter.cu
-    src/core/roaring_allowlist.cu
+    src/core/core_host.cpp
+    src/core/core_small_kernels.cu
+    src/core/detail/shared_primitives_kernels.cu
     src/core/detail/cub_histogram_scan_reduce.cu
     src/core/detail/cub_sort_select.cu
     src/core/detail/shared_thrust_ops.cu
+    src/core/detail/shared_raft_ops.cu
     src/neighbors/roaring_bitmap_filter.cu
-    src/core/omp_wrapper.cpp
-    src/util/file_io.cpp
-    src/util/host_memory.cpp
-    src/detail/jit_lto/TileAlgorithmPlanner.cpp
     src/distance/detail/kernels/gram_matrix.cu
     src/distance/detail/kernels/kernel_factory.cu
     src/distance/detail/kernels/kernel_matrices.cu

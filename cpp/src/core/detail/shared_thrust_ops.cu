@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
 
