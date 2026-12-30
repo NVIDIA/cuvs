@@ -202,8 +202,10 @@ void build_knn_graph(
   gpu_top_k              = std::min<IdxT>(std::max(gpu_top_k, top_k), dataset.extent(0));
   const auto num_queries = dataset.extent(0);
 
-  // Use the same maximum batch size as the ivf_pq::search to avoid allocating more than needed.
-  uint32_t max_queries = pq.search_params.max_internal_batch_size;
+  // Use the same maximum batch size as the ivf_pq::search, clamped to num_queries to avoid
+  // over-allocating huge host/device staging buffers for small datasets.
+  uint32_t max_queries = static_cast<uint32_t>(
+    std::max<int64_t>(1, std::min<int64_t>(pq.search_params.max_internal_batch_size, num_queries)));
 
   // Heuristic: the build_knn_graph code should use only a fraction of the workspace memory; the
   // rest should be used by the ivf_pq::search. Here we say that the workspace size should be a good
@@ -257,18 +259,27 @@ void build_knn_graph(
     max_queries,
     pq.search_params.n_probes);
 
+  bool async_host_processing     = raft::is_host_mdspan_v<decltype(dataset)> || top_k == gpu_top_k;
+  const int64_t refined_dev_rows = async_host_processing ? 0 : static_cast<int64_t>(max_queries);
+  const int64_t neighbors_host_rows = async_host_processing ? static_cast<int64_t>(max_queries) : 0;
+  const int64_t host_refine_rows =
+    (async_host_processing && top_k != gpu_top_k) ? static_cast<int64_t>(max_queries) : 0;
+  const int64_t refined_neighbors_host_rows =
+    (!async_host_processing || top_k != gpu_top_k) ? static_cast<int64_t>(max_queries) : 0;
+
   auto distances = raft::make_device_mdarray<float>(
     res, workspace_mr, raft::make_extents<int64_t>(max_queries, gpu_top_k));
   auto neighbors = raft::make_device_mdarray<int64_t>(
     res, workspace_mr, raft::make_extents<int64_t>(max_queries, gpu_top_k));
   auto refined_distances = raft::make_device_mdarray<float>(
-    res, workspace_mr, raft::make_extents<int64_t>(max_queries, top_k));
+    res, workspace_mr, raft::make_extents<int64_t>(refined_dev_rows, top_k));
   auto refined_neighbors = raft::make_device_mdarray<int64_t>(
-    res, workspace_mr, raft::make_extents<int64_t>(max_queries, top_k));
-  auto neighbors_host = raft::make_host_matrix<int64_t, int64_t>(max_queries, gpu_top_k);
-  auto queries_host   = raft::make_host_matrix<DataT, int64_t>(max_queries, dataset.extent(1));
-  auto refined_neighbors_host = raft::make_host_matrix<int64_t, int64_t>(max_queries, top_k);
-  auto refined_distances_host = raft::make_host_matrix<float, int64_t>(max_queries, top_k);
+    res, workspace_mr, raft::make_extents<int64_t>(refined_dev_rows, top_k));
+  auto neighbors_host = raft::make_host_matrix<int64_t, int64_t>(neighbors_host_rows, gpu_top_k);
+  auto queries_host   = raft::make_host_matrix<DataT, int64_t>(host_refine_rows, dataset.extent(1));
+  auto refined_neighbors_host =
+    raft::make_host_matrix<int64_t, int64_t>(refined_neighbors_host_rows, top_k);
+  auto refined_distances_host = raft::make_host_matrix<float, int64_t>(host_refine_rows, top_k);
 
   // TODO(tfeher): batched search with multiple GPUs
   std::size_t num_self_included = 0;
@@ -288,7 +299,6 @@ void build_knn_graph(
   size_t next_report_offset = 0;
   size_t d_report_offset    = dataset.extent(0) / 100;  // Report progress in 1% steps.
 
-  bool async_host_processing   = raft::is_host_mdspan_v<decltype(dataset)> || top_k == gpu_top_k;
   size_t previous_batch_size   = 0;
   size_t previous_batch_offset = 0;
 
@@ -769,7 +779,7 @@ auto iterative_build_graph(raft::resources const& res,
   auto large_mr         = raft::resource::get_large_workspace_resource_ref(res);
   auto const n_rows_i64 = static_cast<int64_t>(final_graph_size);
   auto const topk_i64   = static_cast<int64_t>(topk);
-  auto const chunk_i64  = static_cast<int64_t>(max_chunk_size);
+  auto const chunk_i64  = static_cast<int64_t>(std::min(max_chunk_size, final_graph_size));
 
   auto dev_neighbors = raft::make_device_matrix<IdxT, int64_t>(res, chunk_i64, topk_i64);
   auto dev_distances = raft::make_device_matrix<float, int64_t>(res, chunk_i64, topk_i64);

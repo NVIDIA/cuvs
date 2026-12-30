@@ -53,6 +53,20 @@ namespace cuvs::neighbors::cagra::detail {
 constexpr double to_mib(size_t bytes) { return static_cast<double>(bytes) / (1 << 20); }
 constexpr double to_gib(size_t bytes) { return static_cast<double>(bytes) / (1 << 30); }
 
+inline int ace_omp_threads_for_rows(size_t n_rows)
+{
+#if defined(_OPENMP)
+  const int max_t = std::max(1, omp_get_max_threads());
+#else
+  const int max_t = 1;
+#endif
+  if (n_rows < 1024) { return 1; }
+  if (n_rows < 2048) { return std::min(4, max_t); }
+  if (n_rows < 8192) { return std::min(8, max_t); }
+  if (n_rows < 16384) { return std::min(16, max_t); }
+  return max_t;
+}
+
 inline auto progress_step_10(size_t completed, size_t total) -> size_t
 {
   if (total == 0) { return 100; }
@@ -196,7 +210,8 @@ void ace_get_partition_labels(
   RAFT_LOG_DEBUG("ACE build: partition labeling uses %lu sampled vectors", n_samples);
 
   auto sample_db = raft::make_host_matrix<float, int64_t>(n_samples, dataset_dim);
-#pragma omp parallel for
+  const int nt_s = ace_omp_threads_for_rows(n_samples);
+#pragma omp parallel for if (nt_s > 1) num_threads(nt_s)
   for (size_t i = 0; i < n_samples; i++) {
     size_t j = i * dataset_size / n_samples;
     for (size_t k = 0; k < dataset_dim; k++) {
@@ -212,7 +227,7 @@ void ace_get_partition_labels(
 
   // Compute distances between dataset and centroid vectors
   // Uses float conversion on host instead of batch_load_iterator to minimize GPU memory usage.
-  const size_t chunk_size = 32 * 1024;
+  const size_t chunk_size = std::min<size_t>(32 * 1024, dataset_size);
   auto _sub_dataset       = raft::make_host_matrix<float, int64_t>(chunk_size, dataset_dim);
   auto _sub_distances     = raft::make_host_matrix<float, int64_t>(chunk_size, n_partitions);
   auto _sub_dataset_dev   = raft::make_device_matrix<float, int64_t>(res, chunk_size, dataset_dim);
@@ -221,10 +236,11 @@ void ace_get_partition_labels(
 
   for (size_t i_base = 0; i_base < dataset_size; i_base += chunk_size) {
     const size_t sub_dataset_size = std::min(chunk_size, dataset_size - i_base);
+    const int nt_sub              = ace_omp_threads_for_rows(sub_dataset_size);
 
     auto sub_dataset = raft::make_host_matrix_view<float, int64_t>(
       _sub_dataset.data_handle(), sub_dataset_size, dataset_dim);
-#pragma omp parallel for
+#pragma omp parallel for if (nt_sub > 1) num_threads(nt_sub)
     for (size_t i_sub = 0; i_sub < sub_dataset_size; i_sub++) {
       size_t i = i_base + i_sub;
       for (size_t k = 0; k < dataset_dim; k++) {
@@ -252,7 +268,7 @@ void ace_get_partition_labels(
     raft::resource::sync_stream(res, stream);
 
     // Find two closest partitions to each dataset vector
-#pragma omp parallel for
+#pragma omp parallel for if (nt_sub > 1) num_threads(nt_sub)
     for (size_t i_sub = 0; i_sub < sub_dataset_size; i_sub++) {
       size_t core_label      = 0;
       size_t augmented_label = 1;
@@ -400,7 +416,8 @@ void ace_create_forward_and_backward_lists(
                  "core_backward_mapping must be of size dataset_size");
     RAFT_EXPECTS(static_cast<size_t>(augmented_backward_mapping.extent(0)) == dataset_size,
                  "augmented_backward_mapping must be of size dataset_size");
-#pragma omp parallel for
+    const int nt = ace_omp_threads_for_rows(dataset_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
     for (size_t i = 0; i < dataset_size; i++) {
       size_t core_partition_id = partition_labels(i, 0);
       size_t core_id;
@@ -466,14 +483,16 @@ void ace_gather_partition_dataset(
   const size_t vector_size_bytes = dataset_dim * sizeof(T);
 
   // Copy core partition vectors
-#pragma omp parallel for
+  const int nt_core = ace_omp_threads_for_rows(core_sub_dataset_size);
+#pragma omp parallel for if (nt_core > 1) num_threads(nt_core)
   for (size_t j = 0; j < core_sub_dataset_size; j++) {
     size_t i = core_backward_mapping(j + core_partition_offsets(partition_id));
     memcpy(&sub_dataset(j, 0), &dataset(i, 0), vector_size_bytes);
   }
 
   // Copy augmented partition vectors (2nd closest partition)
-#pragma omp parallel for
+  const int nt_aug = ace_omp_threads_for_rows(augmented_sub_dataset_size);
+#pragma omp parallel for if (nt_aug > 1) num_threads(nt_aug)
   for (size_t j = 0; j < augmented_sub_dataset_size; j++) {
     size_t i = augmented_backward_mapping(j + augmented_partition_offsets(partition_id));
     memcpy(&sub_dataset(j + core_sub_dataset_size, 0), &dataset(i, 0), vector_size_bytes);
@@ -494,7 +513,8 @@ void ace_adjust_sub_graph_ids(
   raft::host_vector_view<IdxT, int64_t, raft::row_major> core_backward_mapping,
   raft::host_vector_view<IdxT, int64_t, raft::row_major> augmented_backward_mapping)
 {
-#pragma omp parallel for
+  const int nt = ace_omp_threads_for_rows(core_sub_dataset_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < core_sub_dataset_size; i++) {
     // Map row index from local → reordered → original
     size_t i_reordered = i + core_partition_offsets(partition_id);
@@ -577,7 +597,8 @@ void ace_adjust_sub_graph_ids_disk(
                "ACE: augmented partition exceeds the backward mapping");
 
   auto augmented_reordered_ids = raft::make_host_vector<IdxT, int64_t>(augmented_sub_dataset_size);
-#pragma omp parallel for
+  const int nt                 = ace_omp_threads_for_rows(augmented_sub_dataset_size);
+#pragma omp parallel for if (nt > 1) num_threads(nt)
   for (size_t i = 0; i < augmented_sub_dataset_size; i++) {
     const size_t original_id   = augmented_backward_mapping(augmented_offset + i);
     augmented_reordered_ids(i) = core_forward_mapping(original_id);
