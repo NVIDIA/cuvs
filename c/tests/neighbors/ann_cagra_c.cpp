@@ -33,11 +33,10 @@
 #include <raft/core/operators.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/matrix/argmin.cuh>
-#include <raft/matrix/linewise_op.cuh>
+#include "../c_test_helpers.hpp"
+#include <algorithm>
 #include <sys/types.h>
-
-#include <raft/random/make_blobs.cuh>
+#include <vector>
 
 namespace {
 
@@ -675,7 +674,7 @@ TEST(CagraC, BuildExtendSearch)
   rmm::device_uvector<int32_t> random_labels_d(
     (main_data_size + additional_data_size + num_queries) * dimensions, stream);
 
-  raft::random::make_blobs<float, int32_t>(
+  cuvs::c_test_helpers::make_blobs_f32_i32(
     random_data_d.data(),
     random_labels_d.data(),
     main_data_size + additional_data_size + num_queries,
@@ -683,8 +682,6 @@ TEST(CagraC, BuildExtendSearch)
     static_cast<int32_t>(10),
     stream,
     true,
-    nullptr,
-    nullptr,
     1.0f,
     true,
     -10.0f,
@@ -811,19 +808,20 @@ TEST(CagraC, BuildExtendSearch)
                                     pairwise_distances.view(),
                                     metric);
 
-  auto min_cols =
-    raft::make_device_vector<uint32_t, uint32_t>(handle, pairwise_distances.extent(0));
+  const uint32_t n_rows_pd = pairwise_distances.extent(0);
+  const uint32_t n_cols_pd = pairwise_distances.extent(1);
+  std::vector<float> h_pairwise_distances(static_cast<std::size_t>(n_rows_pd) * n_cols_pd);
+  raft::update_host(
+    h_pairwise_distances.data(), pairwise_distances.data_handle(), h_pairwise_distances.size(), stream);
+  raft::resource::sync_stream(handle);
 
-  auto distances_const_view = raft::make_device_matrix_view<const float, uint32_t>(
-    pairwise_distances.data_handle(), pairwise_distances.extent(0), pairwise_distances.extent(1));
-
-  raft::matrix::argmin(handle, distances_const_view, min_cols.view());
-
+  std::vector<uint32_t> h_min_cols(n_rows_pd);
   float min_cols_distances[num_queries];
-
-  for (uint32_t i = 0; i < min_cols.extent(0); i++) {
-    uint32_t mc           = min_cols(i);
-    min_cols_distances[i] = pairwise_distances(i, mc);
+  for (uint32_t i = 0; i < n_rows_pd; i++) {
+    auto row_begin = h_pairwise_distances.begin() + static_cast<std::ptrdiff_t>(i) * n_cols_pd;
+    auto it        = std::min_element(row_begin, row_begin + n_cols_pd);
+    h_min_cols[i]  = static_cast<uint32_t>(std::distance(row_begin, it));
+    min_cols_distances[i] = *it;
   }
 
   // create neighbors DLTensor
@@ -868,7 +866,7 @@ TEST(CagraC, BuildExtendSearch)
             CUVS_SUCCESS);
 
   ASSERT_TRUE(
-    cuvs::devArrMatch(min_cols.data_handle(), neighbors_d.data(), 4, cuvs::Compare<uint32_t>()));
+    cuvs::devArrMatchHost(h_min_cols.data(), neighbors_d.data(), 4, cuvs::Compare<uint32_t>()));
 
   // check distances
   ASSERT_TRUE(cuvs::devArrMatchHost(

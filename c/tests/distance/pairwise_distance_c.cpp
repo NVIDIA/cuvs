@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,7 @@
 #include <gtest/gtest.h>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
-#include <raft/random/rng.cuh>
+#include "../c_test_helpers.hpp"
 
 #include <cuvs/distance/distance.h>
 
@@ -25,7 +25,7 @@ void generate_random_data(T* devPtr, size_t size)
 {
   raft::handle_t handle;
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
+  cuvs::c_test_helpers::uniform(handle, r, devPtr, size, T(0.1), T(2.0));
 };
 
 TEST(PairwiseDistanceC, Distance)
