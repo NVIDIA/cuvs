@@ -1764,9 +1764,6 @@ if(NOT BUILD_CPU_ONLY)
 
     target_include_directories(cuvs_static INTERFACE "$<INSTALL_INTERFACE:include>")
 
-    # ensure CUDA symbols aren't relocated to the middle of the debug build binaries
-    target_link_options(cuvs_static PRIVATE $<HOST_LINK:${CMAKE_CURRENT_BINARY_DIR}/fatbin.ld>)
-
     target_link_libraries(
       cuvs_static
       PUBLIC rmm::rmm
@@ -1832,6 +1829,46 @@ target_compile_definitions(cuvs::cuvs INTERFACE $<$<BOOL:${CUVS_NVTX}>:NVTX_ENAB
       set(_cuvs_standalone_kvikio_target "${_cuvs_kvikio_aliased_target}")
     else()
       set(_cuvs_standalone_kvikio_target kvikio::kvikio)
+    endif()
+    if(TARGET cuvs_static)
+      set(_cuvs_dep_queue cuvs_static rmm::rmm raft::raft kvikio::kvikio rtcx::rtcx)
+      set(_cuvs_dep_visited "")
+      while(_cuvs_dep_queue)
+        list(POP_FRONT _cuvs_dep_queue _cuvs_raw_dep)
+        string(REGEX MATCHALL "[A-Za-z0-9_.+-]+(::[A-Za-z0-9_.+-]+)*" _cuvs_tokens
+                     "${_cuvs_raw_dep}"
+        )
+        foreach(_cuvs_tok IN LISTS _cuvs_tokens)
+          if(NOT TARGET "${_cuvs_tok}")
+            continue()
+          endif()
+          get_target_property(_cuvs_dep_alias "${_cuvs_tok}" ALIASED_TARGET)
+          if(_cuvs_dep_alias)
+            set(_cuvs_dep_target "${_cuvs_dep_alias}")
+          else()
+            set(_cuvs_dep_target "${_cuvs_tok}")
+          endif()
+          list(FIND _cuvs_dep_visited "${_cuvs_dep_target}" _cuvs_seen_idx)
+          if(NOT _cuvs_seen_idx EQUAL -1)
+            continue()
+          endif()
+          list(APPEND _cuvs_dep_visited "${_cuvs_dep_target}")
+          get_target_property(_cuvs_dep_imported "${_cuvs_dep_target}" IMPORTED)
+          get_target_property(_cuvs_dep_type "${_cuvs_dep_target}" TYPE)
+          if(NOT "${_cuvs_dep_target}" STREQUAL "cuvs_static"
+             AND NOT _cuvs_dep_imported
+             AND _cuvs_dep_type MATCHES "^(STATIC|SHARED)_LIBRARY$"
+          )
+            add_dependencies(cuvs_static "${_cuvs_dep_target}")
+          endif()
+          foreach(_cuvs_prop IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+            get_target_property(_cuvs_children "${_cuvs_dep_target}" "${_cuvs_prop}")
+            if(_cuvs_children)
+              list(APPEND _cuvs_dep_queue ${_cuvs_children})
+            endif()
+          endforeach()
+        endforeach()
+      endwhile()
     endif()
     install(
       FILES "$<TARGET_FILE:${_cuvs_standalone_kvikio_target}>"

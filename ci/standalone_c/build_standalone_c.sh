@@ -50,10 +50,11 @@ scl enable gcc-toolset-${TOOLSET_VERSION} -- \
             -DCMAKE_CUDA_ARCHITECTURES=RAPIDS \
             -DCUTLASS_ENABLE_TESTS=OFF \
             -DDISABLE_OPENMP=OFF \
+            -DBUILD_C_LIBRARY=OFF \
             -DBUILD_TESTS=OFF \
             -DBUILD_SHARED_LIBS=ON \
             -DCUVS_STATIC_RAPIDS_LIBRARIES=ON
-cmake --build cpp/build "-j${PARALLEL_LEVEL}"
+cmake --build cpp/build --target cuvs_static "-j${PARALLEL_LEVEL}"
 
 sccache --show-adv-stats
 sccache --stop-server >/dev/null 2>&1 || true

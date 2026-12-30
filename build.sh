@@ -637,13 +637,15 @@ if hasArg tarball; then
         BUILD_OUTPUT_DIR_ABS=$(realpath "${CUVS_TARBALL_BUILD_OUTPUT_DIR}")
 
         echo "Building Docker image ${CUVS_TARBALL_IMAGE_NAME} (CUDA ${CUVS_TARBALL_CUDA_VERSION}, Python ${CUVS_TARBALL_PYTHON_VERSION})..."
+        DOCKER_BUILD_CTX=$(mktemp -d)
         docker build \
             -f "${REPODIR}/Dockerfile.standalone" \
             --build-arg CUDA_VERSION="${CUVS_TARBALL_CUDA_VERSION}" \
             --build-arg PYTHON_VERSION="${CUVS_TARBALL_PYTHON_VERSION}" \
             --build-arg RAPIDS_VERSION="${RAPIDS_VERSION_MAJOR_MINOR}" \
             -t "${CUVS_TARBALL_IMAGE_NAME}" \
-            "${REPODIR}"
+            "${DOCKER_BUILD_CTX}"
+        rm -rf "${DOCKER_BUILD_CTX}"
 
         # optionally pass additional arguments through to the container's entrypoint
         DOCKER_ENTRYPOINT_ARGS=()
