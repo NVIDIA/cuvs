@@ -617,8 +617,14 @@ void cross_component_nn(
   raft::sparse::COO<value_t, value_idx, nnz_t> min_edges(stream.get());
   min_edges.allocate(size, n_rows, n_rows, true, stream.get());
 
-  min_components_by_color(
-    min_edges, out_index.data(), src_indices.data(), temp_inds_dists.data(), n_rows, stream.get());
+  // out_index[i + 1] is the group (color, nn_color pair) of entry i: the exclusive scan of the
+  // mask of group starts is one behind.
+  min_components_by_color(min_edges,
+                          out_index.data() + 1,
+                          src_indices.data(),
+                          temp_inds_dists.data(),
+                          n_rows,
+                          stream.get());
 
   /**
    * Symmetrize resulting edge list

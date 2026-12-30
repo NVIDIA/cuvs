@@ -141,6 +141,7 @@ ConfigureTest(
   PATH cluster/kmeans.cu
        cluster/cluster_cost.cu
        cluster/kmeans_balanced.cu
+       cluster/kmeans_superkmeans.cu
        cluster/kmeans_find_k.cu
        cluster/gmm.cu
        cluster/kmeans_predict_batching.cu
@@ -499,6 +500,7 @@ ConfigureTest(
        distance/gram.cu
        distance/kde.cu
        distance/masked_nn.cu
+       distance/rowwise_distance.cu
        distance/sparse_distance.cu
        sparse/gram.cu
        sparse/neighbors/cross_component_nn.cu
