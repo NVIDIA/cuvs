@@ -70,7 +70,7 @@ static const int DEGREE_SIZES[4] = {32, 64, 128, 256};
 
 // Object used to store id,distance combination graph construction operations
 template <typename IdxT, typename accT>
-struct __align__(16) DistPair {
+struct alignas(sizeof(accT) + sizeof(IdxT) <= 8 ? 8 : 16) DistPair {
   accT dist;
   IdxT idx;
 };
@@ -98,10 +98,20 @@ struct CmpDist {
   }
 };
 
-// Used to sort reverse edges by destination
-template <typename IdxT>
-struct CmpEdge {
-  __host__ __device__ bool operator()(const IdxT& lhs, const IdxT& rhs) { return lhs < rhs; }
+// Used to sort reverse edges by destination primary, distance ascending secondary
+template <typename IdxT, typename accT>
+struct CmpDestDist {
+  __host__ __device__ bool operator()(const DistPair<IdxT, accT>& lhs,
+                                      const DistPair<IdxT, accT>& rhs) const
+  {
+    return (lhs.idx < rhs.idx) || (lhs.idx == rhs.idx && lhs.dist < rhs.dist);
+  }
+};
+
+// Extract destination index from a DistPair for UniqueByKey
+template <typename IdxT, typename accT>
+struct GetDestIdxOp {
+  __host__ __device__ IdxT operator()(const DistPair<IdxT, accT>& p) const { return p.idx; }
 };
 
 /*********************************************************************
@@ -510,9 +520,128 @@ __forceinline__ __device__ SUMTYPE l2_warp(Point<T, SUMTYPE>* src_vec,
   }
 }
 
+/* Vectorized float4 warp L2 for aligned multiple-of-4 dims (4x fewer load instructions). */
+template <typename SUMTYPE>
+__device__ __forceinline__ SUMTYPE
+l2_warp_float4(const float* src, const float* dst, int dim, int lane)
+{
+  const float4* src4 = reinterpret_cast<const float4*>(src);
+  const float4* dst4 = reinterpret_cast<const float4*>(dst);
+  const int n4       = dim >> 2;
+  SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+  for (int i = lane; i < n4; i += raft::WarpSize) {
+    float4 a = src4[i];
+    float4 b = dst4[i];
+    float d0 = a.x - b.x;
+    float d1 = a.y - b.y;
+    float d2 = a.z - b.z;
+    float d3 = a.w - b.w;
+    p0       = fmaf(d0, d0, p0);
+    p1       = fmaf(d1, d1, p1);
+    p2       = fmaf(d2, d2, p2);
+    p3       = fmaf(d3, d3, p3);
+  }
+  SUMTYPE sum = (p0 + p1) + (p2 + p3);
+  for (int offset = 16; offset > 0; offset /= 2) {
+    sum += __shfl_down_sync(FULL_BITMASK, sum, offset);
+  }
+  return sum;
+}
+
+/* Vectorized byte-wide (int8_t / uint8_t) warp L2 using 32-bit or 128-bit loads + exact integer
+ * accumulation (valid without uint32_t overflow for dim <= 32768 since max (a-b)^2 <= 65025). */
+template <typename ByteT>
+__device__ __forceinline__ uint32_t l2_bytes4_sq(uint32_t a, uint32_t b)
+{
+  uint32_t acc = 0;
+#pragma unroll
+  for (int shift = 0; shift < 32; shift += 8) {
+    int va = static_cast<int>(static_cast<ByteT>((a >> shift) & 0xFFu));
+    int vb = static_cast<int>(static_cast<ByteT>((b >> shift) & 0xFFu));
+    int d  = va - vb;
+    acc += static_cast<uint32_t>(d * d);
+  }
+  return acc;
+}
+
+template <typename ByteT, typename SUMTYPE>
+__device__ __forceinline__ SUMTYPE
+l2_warp_bytes_vec(const ByteT* src, const ByteT* dst, int dim, int lane)
+{
+  const uint32_t* src4 = reinterpret_cast<const uint32_t*>(src);
+  const uint32_t* dst4 = reinterpret_cast<const uint32_t*>(dst);
+  const int n4         = dim >> 2;
+  uint32_t p0 = 0, p1 = 0;
+  for (int i = lane; i < n4; i += 2 * raft::WarpSize) {
+    p0 += l2_bytes4_sq<ByteT>(src4[i], dst4[i]);
+    if (i + raft::WarpSize < n4) {
+      p1 += l2_bytes4_sq<ByteT>(src4[i + raft::WarpSize], dst4[i + raft::WarpSize]);
+    }
+  }
+  uint32_t acc = p0 + p1;
+  for (int offset = 16; offset > 0; offset /= 2) {
+    acc += __shfl_down_sync(FULL_BITMASK, acc, offset);
+  }
+  return static_cast<SUMTYPE>(acc);
+}
+
+/* Exact integer L2 for byte types (int8_t / uint8_t) on unaligned/odd dims (dim <= 32768). */
+template <typename ByteT, typename SUMTYPE>
+__device__ __forceinline__ SUMTYPE
+l2_warp_bytes_scalar(const ByteT* src, const ByteT* dst, int dim, int lane)
+{
+  uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+  if (dim >= 128) {
+    for (int i = lane; i < dim; i += 4 * raft::WarpSize) {
+      int d0 = static_cast<int>(src[i]) - static_cast<int>(dst[i]);
+      p0 += static_cast<uint32_t>(d0 * d0);
+      if (i + raft::WarpSize < dim) {
+        int d1 =
+          static_cast<int>(src[i + raft::WarpSize]) - static_cast<int>(dst[i + raft::WarpSize]);
+        p1 += static_cast<uint32_t>(d1 * d1);
+      }
+      if (i + 2 * raft::WarpSize < dim) {
+        int d2 = static_cast<int>(src[i + 2 * raft::WarpSize]) -
+                 static_cast<int>(dst[i + 2 * raft::WarpSize]);
+        p2 += static_cast<uint32_t>(d2 * d2);
+      }
+      if (i + 3 * raft::WarpSize < dim) {
+        int d3 = static_cast<int>(src[i + 3 * raft::WarpSize]) -
+                 static_cast<int>(dst[i + 3 * raft::WarpSize]);
+        p3 += static_cast<uint32_t>(d3 * d3);
+      }
+    }
+  } else {
+    for (int i = lane; i < dim; i += raft::WarpSize) {
+      int d = static_cast<int>(src[i]) - static_cast<int>(dst[i]);
+      p0 += static_cast<uint32_t>(d * d);
+    }
+  }
+  uint32_t acc = (p0 + p1) + (p2 + p3);
+  for (int offset = 16; offset > 0; offset /= 2) {
+    acc += __shfl_down_sync(FULL_BITMASK, acc, offset);
+  }
+  return static_cast<SUMTYPE>(acc);
+}
+
 template <typename T, typename SUMTYPE>
 __forceinline__ __device__ SUMTYPE l2_warp(const T* src, const T* dest, int dim, int lane)
 {
+  if constexpr (std::is_same_v<std::remove_cv_t<T>, float>) {
+    if (dim >= 512 && ((dim & 3) == 0) &&
+        (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dest)) & 15u) == 0u)) {
+      return l2_warp_float4<SUMTYPE>(src, dest, dim, lane);
+    }
+  } else if constexpr (std::is_same_v<std::remove_cv_t<T>, int8_t> ||
+                       std::is_same_v<std::remove_cv_t<T>, uint8_t>) {
+    if (dim <= 32768) {
+      if (dim >= 16 && ((dim & 3) == 0) &&
+          (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dest)) & 3u) == 0u)) {
+        return l2_warp_bytes_vec<std::remove_cv_t<T>, SUMTYPE>(src, dest, dim, lane);
+      }
+      return l2_warp_bytes_scalar<std::remove_cv_t<T>, SUMTYPE>(src, dest, dim, lane);
+    }
+  }
   Point<T, SUMTYPE> src_p;
   src_p.coords = const_cast<T*>(src);
   src_p.Dim    = dim;
@@ -566,9 +695,45 @@ __device__ __forceinline__ SUMTYPE
 l2_warp_scalar_widen(const SrcT* src, const DstT* dst, int dim, int lane)
 {
   SUMTYPE partial_sum = 0;
-  for (int i = lane; i < dim; i += raft::WarpSize) {
-    float diff  = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
-    partial_sum = fmaf(diff, diff, partial_sum);
+  if (dim >= 128) {
+    SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    for (int i = lane; i < dim; i += 4 * raft::WarpSize) {
+      float d0 = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
+      p0       = fmaf(d0, d0, p0);
+      if (i + raft::WarpSize < dim) {
+        float d1 =
+          l2_widen_to_float(src[i + raft::WarpSize]) - l2_widen_to_float(dst[i + raft::WarpSize]);
+        p1 = fmaf(d1, d1, p1);
+      }
+      if (i + 2 * raft::WarpSize < dim) {
+        float d2 = l2_widen_to_float(src[i + 2 * raft::WarpSize]) -
+                   l2_widen_to_float(dst[i + 2 * raft::WarpSize]);
+        p2 = fmaf(d2, d2, p2);
+      }
+      if (i + 3 * raft::WarpSize < dim) {
+        float d3 = l2_widen_to_float(src[i + 3 * raft::WarpSize]) -
+                   l2_widen_to_float(dst[i + 3 * raft::WarpSize]);
+        p3 = fmaf(d3, d3, p3);
+      }
+    }
+    partial_sum = (p0 + p1) + (p2 + p3);
+  } else if (dim >= 64) {
+    SUMTYPE p0 = 0, p1 = 0;
+    for (int i = lane; i < dim; i += 2 * raft::WarpSize) {
+      float d0 = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
+      p0       = fmaf(d0, d0, p0);
+      if (i + raft::WarpSize < dim) {
+        float d1 =
+          l2_widen_to_float(src[i + raft::WarpSize]) - l2_widen_to_float(dst[i + raft::WarpSize]);
+        p1 = fmaf(d1, d1, p1);
+      }
+    }
+    partial_sum = p0 + p1;
+  } else {
+    for (int i = lane; i < dim; i += raft::WarpSize) {
+      float diff  = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
+      partial_sum = fmaf(diff, diff, partial_sum);
+    }
   }
   for (int offset = 16; offset > 0; offset /= 2) {
     partial_sum += __shfl_down_sync(FULL_BITMASK, partial_sum, offset);
@@ -648,10 +813,43 @@ __device__ SUMTYPE l2_ILP4_warp_float_half(const float* src, const __half* dst, 
 }
 
 template <typename SUMTYPE>
+__device__ __forceinline__ SUMTYPE
+l2_warp_float4_half4(const float* src, const __half* dst, int dim, int lane)
+{
+  const float4* src4 = reinterpret_cast<const float4*>(src);
+  const uint2* dst4  = reinterpret_cast<const uint2*>(dst);
+  const int n4       = dim >> 2;
+  SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+  for (int i = lane; i < n4; i += raft::WarpSize) {
+    float4 a  = src4[i];
+    uint2 raw = dst4[i];
+    float2 bl = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+    float2 bh = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+    float d0  = a.x - bl.x;
+    float d1  = a.y - bl.y;
+    float d2  = a.z - bh.x;
+    float d3  = a.w - bh.y;
+    p0        = fmaf(d0, d0, p0);
+    p1        = fmaf(d1, d1, p1);
+    p2        = fmaf(d2, d2, p2);
+    p3        = fmaf(d3, d3, p3);
+  }
+  SUMTYPE sum = (p0 + p1) + (p2 + p3);
+  for (int offset = 16; offset > 0; offset /= 2) {
+    sum += __shfl_down_sync(FULL_BITMASK, sum, offset);
+  }
+  return sum;
+}
+
+template <typename SUMTYPE>
 __forceinline__ __device__ SUMTYPE
 l2_warp_float_half(const float* src, const __half* dest, int dim, int lane)
 {
   if (dim & 1) { return l2_warp_scalar_widen<SUMTYPE>(src, dest, dim, lane); }
+  if (dim >= 256 && ((dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(dest) & 7u) == 0u)) {
+    return l2_warp_float4_half4<SUMTYPE>(src, dest, dim, lane);
+  }
   if (dim >= 128) {
     return l2_ILP4_warp_float_half<SUMTYPE>(src, dest, dim, lane);
   } else if (dim >= 64) {
@@ -884,28 +1082,25 @@ dist_warp(const T* src, const T* dest, int dim, cuvs::distance::DistanceType met
   return d;
 }
 
-// Warp-cooperative id lookup in a GreedySearch visited list (sorted by distance, not id).
+// Warp-cooperative id lookup in a shared-memory query candidate cache.
 // All lanes execute the same number of ballot rounds to avoid warp deadlock.
 template <typename IdxT, typename accT>
 __forceinline__ __device__ bool lookup_visited_dist_warp(
-  const IdxT* ids, const accT* dists, int size, IdxT target, accT& out_dist, int laneId)
+  const DistPair<IdxT, accT>* cache, int size, IdxT target, accT& out_dist, int laneId)
 {
-  bool found          = false;
-  accT found_dist     = static_cast<accT>(0);
   const int num_iters = (size + 31) >> 5;
   for (int k = 0; k < num_iters; ++k) {
     const int j         = (k << 5) + laneId;
-    const bool hit      = (j < size) && (ids[j] == target);
-    accT my_dist        = hit ? dists[j] : static_cast<accT>(0);
+    const bool hit      = (j < size) && (cache[j].idx == target);
     const unsigned hits = raft::ballot(hit);
-    if (hits != 0 && !found) {
+    if (hits != 0) {
       const int src_lane = __ffs(hits) - 1;
-      found_dist         = raft::shfl(my_dist, src_lane);
-      found              = true;
+      accT my_dist       = hit ? cache[j].dist : static_cast<accT>(0);
+      out_dist           = raft::shfl(my_dist, src_lane);
+      return true;
     }
   }
-  if (found) { out_dist = found_dist; }
-  return found;
+  return false;
 }
 
 /***************************************************************************************
@@ -1156,7 +1351,7 @@ __global__ void write_graph_edges_kernel(raft::device_matrix_view<IdxT, int64_t>
   }
 }
 
-// Create src and dest edge lists used to sort and create reverse edges
+// Create src and dest edge lists used to sort and create reverse edges (1 block per query)
 template <typename accT, typename IdxT = uint32_t>
 __global__ void create_reverse_edge_list(void* query_list_ptr,
                                          int num_queries,
@@ -1167,75 +1362,54 @@ __global__ void create_reverse_edge_list(void* query_list_ptr,
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
 
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < num_queries;
-       i += blockDim.x * gridDim.x) {
-    int cand_count = query_list[i + 1].size - query_list[i].size;
+  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
+    const int base       = query_list[i].size;
+    const int cand_count = query_list[i + 1].size - base;
+    const IdxT qid       = static_cast<IdxT>(query_list[i].queryId);
+    const IdxT* ids      = query_list[i].ids;
+    const accT* dists    = query_list[i].dists;
 
-    for (int j = 0; j < cand_count; j++) {
-      edge_src[query_list[i].size + j]       = query_list[i].queryId;
-      edge_dest[query_list[i].size + j].idx  = query_list[i].ids[j];
-      edge_dest[query_list[i].size + j].dist = query_list[i].dists[j];
+    for (int j = threadIdx.x; j < cand_count; j += blockDim.x) {
+      edge_src[base + j]       = qid;
+      edge_dest[base + j].idx  = ids[j];
+      edge_dest[base + j].dist = dists[j];
     }
   }
 }
 
-// Populate reverse edge QueryCandidates structure based on sorted edge list and unique indices
-// values
+// Populate reverse edge QueryCandidates structure based on sorted (dest, dist) edge list and
+// unique indices (1 block per reverse destination node)
 template <typename T, typename accT, typename IdxT = uint32_t>
 __global__ void populate_reverse_list_struct(QueryCandidates<IdxT, accT>* reverse_list,
-                                             IdxT* edge_src,
-                                             IdxT* edge_dest,
-                                             int* unique_indices,
+                                             const IdxT* edge_src,
+                                             const DistPair<IdxT, accT>* edge_dist_pair,
+                                             const int* unique_indices,
                                              int unique_dests,
                                              int total_edges,
-                                             int N,
                                              int rev_start,
                                              int reverse_batch)
 {
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < reverse_batch;
-       i += blockDim.x * gridDim.x) {
-    reverse_list[i].queryId = edge_dest[unique_indices[i + rev_start]];
-    if (rev_start + i == unique_dests - 1) {
-      reverse_list[i].size = total_edges - unique_indices[i + rev_start];
-    } else {
-      reverse_list[i].size = unique_indices[i + rev_start + 1] - unique_indices[i + rev_start];
-    }
-    if (reverse_list[i].size > reverse_list[i].maxSize) {
-      reverse_list[i].size = reverse_list[i].maxSize;
+  for (int i = blockIdx.x; i < reverse_batch; i += gridDim.x) {
+    const int start_idx = unique_indices[i + rev_start];
+    const int end_idx =
+      (rev_start + i == unique_dests - 1) ? total_edges : unique_indices[i + rev_start + 1];
+    const int max_sz = reverse_list[i].maxSize;
+    const int sz     = min(end_idx - start_idx, max_sz);
+    if (threadIdx.x == 0) {
+      reverse_list[i].queryId = static_cast<int>(edge_dist_pair[start_idx].idx);
+      reverse_list[i].size    = sz;
     }
 
-    for (int j = 0; j < reverse_list[i].size; j++) {
-      reverse_list[i].ids[j] = edge_src[unique_indices[i + rev_start] + j];
-    }
-    for (int j = reverse_list[i].size; j < reverse_list[i].maxSize; j++) {
-      reverse_list[i].ids[j]   = raft::upper_bound<IdxT>();
-      reverse_list[i].dists[j] = raft::upper_bound<accT>();
-    }
-  }
-}
-
-// Recompute distances of reverse list. Allows us to avoid keeping distances during sort
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
-__global__ void recompute_reverse_dists(
-  QueryCandidates<IdxT, accT>* reverse_list,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
-  int unique_dests,
-  cuvs::distance::DistanceType metric)
-{
-  int dim          = dataset.extent(1);
-  const T* vec_ptr = dataset.data_handle();
-
-  for (int i = blockIdx.x; i < unique_dests; i += gridDim.x) {
-    for (int j = 0; j < reverse_list[i].size; j++) {
-      reverse_list[i].dists[j] =
-        dist<T, accT>(&vec_ptr[(size_t)(reverse_list[i].queryId) * (size_t)dim],
-                      &vec_ptr[(size_t)(reverse_list[i].ids[j]) * (size_t)dim],
-                      dim,
-                      metric);
+    IdxT* out_ids   = reverse_list[i].ids;
+    accT* out_dists = reverse_list[i].dists;
+    for (int j = threadIdx.x; j < max_sz; j += blockDim.x) {
+      if (j < sz) {
+        out_ids[j]   = edge_src[start_idx + j];
+        out_dists[j] = edge_dist_pair[start_idx + j].dist;
+      } else {
+        out_ids[j]   = raft::upper_bound<IdxT>();
+        out_dists[j] = raft::upper_bound<accT>();
+      }
     }
   }
 }

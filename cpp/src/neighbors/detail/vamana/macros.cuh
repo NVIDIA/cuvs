@@ -23,6 +23,7 @@ template <typename T>
 __host__ __device__ inline int robust_prune_block_dim(int dim, int degree)
 {
   if (degree < 64 || dim < kRobustPruneCandCacheMinDim) { return 128; }
+  if (degree >= 128) { return 256; }
   if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>) { return 128; }
   if constexpr (std::is_same_v<T, half>) {
     if (dim < kRobustPruneMultiWarpMinDimHalf) { return 128; }
