@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define CUVS_CAGRA_JIT_LTO_STANDALONE
+#if @pq_bits@ == 0
+#define CUVS_CAGRA_SKIP_FP8
+#endif
 #include <neighbors/detail/cagra/jit_lto_kernels/compute_distance_impl.cuh>
+#include <neighbors/detail/cagra/jit_lto_kernels/setup_workspace_impl.cuh>
 
 namespace {
 
@@ -25,6 +30,26 @@ using codebook_t = @codebook_type@;
 namespace cuvs::neighbors::cagra::detail {
 
 using args_t = typename dataset_descriptor_base_t<data_t, index_t, distance_t>::args_t;
+
+template <>
+__device__ const dataset_descriptor_base_t<data_t, index_t, distance_t>*
+setup_workspace<data_t, index_t, distance_t>(
+  const dataset_descriptor_base_t<data_t, index_t, distance_t>* desc,
+  void* smem,
+  const data_t* queries,
+  uint32_t query_id)
+{
+  return setup_workspace_impl<k_team_size,
+                              k_dataset_block_dim,
+                              k_pq_bits,
+                              k_pq_len,
+                              codebook_t,
+                              data_t,
+                              index_t,
+                              distance_t,
+                              query_t,
+                              k_smem_dtype>(desc, smem, queries, query_id);
+}
 
 template <>
 __device__ distance_t compute_distance<data_t, index_t, distance_t>(const args_t args,

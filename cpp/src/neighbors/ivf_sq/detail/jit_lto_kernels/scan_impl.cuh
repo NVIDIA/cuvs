@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,18 +8,19 @@
 #include "device_functions.cuh"
 #include "kernel_def.hpp"
 #include <cuvs/detail/jit_lto/ivf_sq/scan_fragments.hpp>
-#include <cuvs/neighbors/ivf_sq.hpp>
-#include <neighbors/ivf_common.cuh>
+#include <neighbors/ivf_common_device.cuh>
 
-#include <raft/matrix/detail/select_warpsort.cuh>
-#include <raft/util/cuda_dev_essentials.cuh>
-#include <raft/util/integer_utils.hpp>
-#include <raft/util/vectorized.cuh>
+#include <neighbors/detail/jit_lto_kernels/device_primitives.cuh>
+#include <neighbors/detail/jit_lto_kernels/device_warpsort.cuh>
 
 #include <cstdint>
 #include <type_traits>
 
 namespace cuvs::neighbors::ivf_sq::detail {
+
+// Must match cuvs::neighbors::ivf_sq::kIndexGroupSize and list_spec::kVecLen.
+constexpr uint32_t kIndexGroupSize   = 32;
+constexpr uint32_t kIndexGroupVecLen = 16;
 
 // block_sort type selection: dispatch the dummy block sort when Capacity == 0
 // so the same impl body works for both the fused top-k path (Capacity > 0) and
@@ -30,8 +31,8 @@ namespace cuvs::neighbors::ivf_sq::detail {
 // ascending.
 template <int Capacity>
 struct sq_block_sort {
-  using type = raft::matrix::detail::select::warpsort::block_sort<
-    raft::matrix::detail::select::warpsort::warp_sort_filtered,
+  using type = cuvs::neighbors::detail::jit_device::block_sort<
+    cuvs::neighbors::detail::jit_device::warp_sort_filtered,
     Capacity,
     /*Ascending=*/true,
     float,
@@ -108,7 +109,7 @@ __device__ __forceinline__ void ivf_sq_scan_impl(const uint8_t* const* data_ptrs
                                                  int64_t bitset_len,
                                                  int64_t original_nbits)
 {
-  static_assert(kIndexGroupSize == raft::WarpSize,
+  static_assert(kIndexGroupSize == cuvs::neighbors::detail::jit_device::kWarpSize,
                 "Warp-coalesced scan requires kIndexGroupSize == WarpSize");
 
   constexpr int BlockDim          = kSqScanThreads;
@@ -147,11 +148,11 @@ __device__ __forceinline__ void ivf_sq_scan_impl(const uint8_t* const* data_ptrs
   const uint32_t* my_coarse = coarse_indices + query_ix * n_probes;
   const uint32_t* my_chunk  = chunk_indices + query_ix * n_probes;
 
-  constexpr uint32_t veclen         = list_spec<uint32_t, uint8_t, int64_t>::kVecLen;
-  using code_vec_t                  = raft::TxN_t<uint8_t, veclen>;
-  constexpr uint32_t kWarpsPerBlock = BlockDim / raft::WarpSize;
-  const uint32_t warp_id            = threadIdx.x / raft::WarpSize;
-  const uint32_t lane_id            = threadIdx.x % raft::WarpSize;
+  constexpr uint32_t veclen         = kIndexGroupVecLen;
+  using code_vec_t                  = cuvs::neighbors::detail::jit_device::vec_txn<uint8_t, veclen>;
+  constexpr uint32_t kWarpsPerBlock = BlockDim / cuvs::neighbors::detail::jit_device::kWarpSize;
+  const uint32_t warp_id            = threadIdx.x / cuvs::neighbors::detail::jit_device::kWarpSize;
+  const uint32_t lane_id            = threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize;
 
   // Phase 2: loop over probes.
   // Synchronization protocol:
@@ -182,7 +183,7 @@ __device__ __forceinline__ void ivf_sq_scan_impl(const uint8_t* const* data_ptrs
 
     const uint8_t* codes   = data_ptrs[cluster_id];
     uint32_t sample_offset = (probe_ix > 0) ? my_chunk[probe_ix - 1] : 0;
-    uint32_t padded_dim    = raft::Pow2<veclen>::roundUp(dim);
+    uint32_t padded_dim    = cuvs::neighbors::detail::jit_device::Pow2<veclen>::roundUp(dim);
     uint32_t n_dim_blocks  = padded_dim / veclen;
 
     for (uint32_t group = warp_id * kIndexGroupSize; group < cluster_sz;
@@ -249,9 +250,9 @@ __device__ __forceinline__ void ivf_sq_scan_impl(const uint8_t* const* data_ptrs
     // causing duplicates. Mark them with an invalid index so
     // postprocess_neighbors treats them as out-of-bounds.
     // store() is a warp-0-only operation, restrict the fixup to the same warp.
-    if (threadIdx.x < raft::WarpSize) {
+    if (threadIdx.x < cuvs::neighbors::detail::jit_device::kWarpSize) {
       constexpr auto kDummyVal = local_topk_t::queue_t::kDummy;
-      for (uint32_t i = threadIdx.x; i < k; i += raft::WarpSize) {
+      for (uint32_t i = threadIdx.x; i < k; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
         if (out_distances[i] == kDummyVal) { out_indices[i] = uint32_t(0xFFFFFFFF); }
       }
     }

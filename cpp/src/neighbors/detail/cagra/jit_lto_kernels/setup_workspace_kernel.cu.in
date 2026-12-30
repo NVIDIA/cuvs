@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#define CUVS_CAGRA_JIT_LTO_STANDALONE
+#if @pq_bits@ == 0
+#define CUVS_CAGRA_SKIP_FP8
+#endif
 #include <neighbors/detail/cagra/jit_lto_kernels/extern_device_functions.cuh>
 #include <neighbors/detail/cagra/jit_lto_kernels/setup_workspace_impl.cuh>
 

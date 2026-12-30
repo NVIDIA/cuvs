@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,29 +14,31 @@ using lut_t = @lut_type@;
 
 }  // namespace
 
-extern "C" __global__ void compute_similarity(uint32_t dim,
-                                              uint32_t n_probes,
-                                              uint32_t pq_dim,
-                                              uint32_t n_queries,
-                                              uint32_t queries_offset,
-                                              cuvs::neighbors::ivf_pq::codebook_gen codebook_kind,
-                                              uint32_t topk,
-                                              uint32_t max_samples,
-                                              const float* cluster_centers,
-                                              const float* pq_centers,
-                                              const uint8_t* const* pq_dataset,
-                                              const uint32_t* cluster_labels,
-                                              const uint32_t* _chunk_indices,
-                                              const float* queries,
-                                              const uint32_t* index_list,
-                                              float* query_kths,
-                                              const int64_t* const* inds_ptrs,
-                                              uint32_t* bitset_ptr,
-                                              int64_t bitset_len,
-                                              int64_t original_nbits,
-                                              lut_t* lut_scores,
-                                              out_t* _out_scores,
-                                              uint32_t* _out_indices)
+// clang-format off
+extern "C" __global__ void compute_similarity_@out_abbrev@_@lut_abbrev@(uint32_t dim,
+  // clang-format on
+  uint32_t n_probes,
+  uint32_t pq_dim,
+  uint32_t n_queries,
+  uint32_t queries_offset,
+  cuvs::neighbors::ivf_pq::codebook_gen codebook_kind,
+  uint32_t topk,
+  uint32_t max_samples,
+  const float* cluster_centers,
+  const float* pq_centers,
+  const uint8_t* const* pq_dataset,
+  const uint32_t* cluster_labels,
+  const uint32_t* _chunk_indices,
+  const float* queries,
+  const uint32_t* index_list,
+  float* query_kths,
+  const int64_t* const* inds_ptrs,
+  uint32_t* bitset_ptr,
+  int64_t bitset_len,
+  int64_t original_nbits,
+  lut_t* lut_scores,
+  out_t* _out_scores,
+  uint32_t* _out_indices)
 {
   cuvs::neighbors::ivf_pq::detail::compute_similarity_impl<out_t, lut_t>(dim,
                                                                          n_probes,
@@ -64,5 +66,7 @@ extern "C" __global__ void compute_similarity(uint32_t dim,
 }
 
 static_assert(
-  std::is_same_v<decltype(compute_similarity),
+  // clang-format off
+  std::is_same_v<decltype(compute_similarity_@out_abbrev@_@lut_abbrev@),
+                 // clang-format on
                  cuvs::neighbors::ivf_pq::detail::compute_similarity_func_t<out_t, lut_t>>);

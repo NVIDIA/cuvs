@@ -1,20 +1,32 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#ifdef __CUDACC__
 #ifdef CUVS_DISTANCE_PAIRWISE_USE_JIT
+#include "pairwise_matrix/jit_lto_kernels/contractions_device.cuh"
 #include "pairwise_matrix/jit_lto_kernels/device_functions.cuh"
+#else
+#include <raft/linalg/contractions.cuh>  // raft::linalg::Contractions_NT
 #endif
-#include <raft/linalg/contractions.cuh>       // raft::linalg::Contractions_NT
 #include <raft/util/cuda_dev_essentials.cuh>  // ceildiv
-#include <raft/util/cuda_rt_essentials.hpp>   // RAFT_CUDA_TRY
+#else
+#include <cuda_runtime_api.h>
+#include <vector_types.h>
+#endif
+#ifndef CUVS_DISTANCE_PAIRWISE_USE_JIT
+#include <raft/util/cuda_rt_essentials.hpp>  // RAFT_CUDA_TRY
+#include <raft/util/integer_utils.hpp>       // raft::div_rounding_up_safe
+#endif
 
 #include <cstddef>  // size_t
 
 namespace cuvs {
 namespace distance {
 namespace detail {
+
+#ifdef __CUDACC__
 
 /**
  * @brief Device class for L1, L2 and cosine distance metrics.
@@ -55,9 +67,13 @@ template <typename DataT,
           typename EpilogueLambda,
           typename FinalLambda,
           typename rowEpilogueLambda,
-          bool isRowMajor    = true,
-          bool writeOut      = true,
+          bool isRowMajor = true,
+          bool writeOut   = true,
+#ifdef CUVS_DISTANCE_PAIRWISE_USE_JIT
+          typename BaseClass = pairwise_contractions_nt<DataT, IdxT, Policy, isRowMajor>>
+#else
           typename BaseClass = raft::linalg::Contractions_NT<DataT, IdxT, Policy, isRowMajor>>
+#endif
 struct PairwiseDistances : public BaseClass {
   // Get accumulation type from distance_op
   using AccT = typename OpT::AccT;
@@ -298,7 +314,9 @@ struct PairwiseDistances : public BaseClass {
     }
   }
 };  // struct PairwiseDistances
+#endif
 
+#ifndef CUVS_DISTANCE_PAIRWISE_USE_JIT
 template <typename P, typename IdxT, typename T>
 dim3 launchConfigGenerator(IdxT m, IdxT n, std::size_t sMemSize, T func)
 {
@@ -313,8 +331,8 @@ dim3 launchConfigGenerator(IdxT m, IdxT n, std::size_t sMemSize, T func)
   RAFT_CUDA_TRY(
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocksPerSm, func, P::Nthreads, sMemSize));
   std::size_t minGridSize = numSMs * numBlocksPerSm;
-  std::size_t yChunks     = raft::ceildiv<int>(m, P::Mblk);
-  std::size_t xChunks     = raft::ceildiv<int>(n, P::Nblk);
+  std::size_t yChunks     = raft::div_rounding_up_safe<int>(m, P::Mblk);
+  std::size_t xChunks     = raft::div_rounding_up_safe<int>(n, P::Nblk);
   grid.y                  = yChunks > minGridSize ? minGridSize : yChunks;
   grid.x                  = (minGridSize - grid.y) <= 0 ? 1 : xChunks;
   if (grid.x != 1) {
@@ -327,6 +345,7 @@ dim3 launchConfigGenerator(IdxT m, IdxT n, std::size_t sMemSize, T func)
 
   return grid;
 }
+#endif
 
 };  // namespace detail
 };  // namespace distance

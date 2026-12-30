@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,14 +8,12 @@
 
 #include <cuda_fp16.h>
 
+#define CUVS_DISTANCE_PAIRWISE_USE_JIT
 #include <@header_file@>
 #include <distance/detail/kernels/rbf_fin_op.cuh>
-#define CUVS_DISTANCE_PAIRWISE_USE_JIT
 #include <distance/detail/pairwise_distance_base.cuh>
 #undef CUVS_DISTANCE_PAIRWISE_USE_JIT
 #include <distance/detail/pairwise_matrix/params.cuh>
-#include <raft/core/operators.hpp>
-#include <raft/linalg/contractions.cuh>
 
 namespace {
 
@@ -26,22 +24,26 @@ using index_t            = @index_type@;
 using fin_op_t           = cuvs::distance::kernels::rbf_fin_op<out_t>;
 using op_t               = @op_type@<data_t, acc_t, index_t>;
 constexpr int veclen     = @veclen@;
-using policies_t         = raft::linalg::Policy4x4<data_t, veclen>;
+using policies_t         = cuvs::distance::detail::pairwise_policy_4x4<data_t, veclen>;
 using policy_t           = typename policies_t::@policy_type@;
 constexpr bool row_major = std::is_same_v<policy_t, typename policies_t::Policy>;
-using base_t             = raft::linalg::Contractions_NT<data_t, index_t, policy_t, row_major>;
+using base_t =
+  cuvs::distance::detail::pairwise_contractions_nt<data_t, index_t, policy_t, row_major>;
 
 }  // namespace
 
 namespace cuvs::distance::detail {
 
-extern "C" __global__ __launch_bounds__(policy_t::Nthreads, 2) void pairwise_matrix_kernel(
+// clang-format off
+extern "C" __global__ __launch_bounds__(policy_t::Nthreads, 2) void
+pairwise_matrix_kernel_@distance_abbrev@_@data_abbrev@_@acc_abbrev@_@out_abbrev@_@index_abbrev@_@layout_abbrev@_@veclen@(
   op_t distance_op, pairwise_matrix_params<index_t, data_t, out_t, fin_op_t> params)
+// clang-format on
 {
   extern __shared__ char smem[];
 
-  auto epilog_op     = raft::void_op();
-  auto row_epilog_op = raft::void_op();
+  auto epilog_op     = pairwise_void_op();
+  auto row_epilog_op = pairwise_void_op();
 
   constexpr bool write_out = true;
   PairwiseDistances<data_t,

@@ -14,7 +14,9 @@ struct cagra_sample_filter {
   void* filter_data{nullptr};
   std::uint32_t query_id_offset{0};
 
+#ifdef __CUDACC__
   __device__ __forceinline__ void* sample_filter_data() { return filter_data; }
+#endif
 };
 
 }  // namespace cuvs::neighbors::cagra::detail

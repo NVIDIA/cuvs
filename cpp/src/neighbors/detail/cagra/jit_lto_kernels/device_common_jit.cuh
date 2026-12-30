@@ -6,13 +6,12 @@
 #pragma once
 
 #include "../../neighbors_device_intrinsics.cuh"
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 #include "extern_device_functions.cuh"
 
-#include <cuvs/distance/distance.hpp>
-#include <raft/core/operators.hpp>
-#include <raft/util/integer_utils.hpp>
+#include "../../jit_lto_kernels/device_primitives.cuh"
+#include <cuvs/distance/distance_type.hpp>
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail::device {
@@ -54,14 +53,15 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_nodes_jit(
   IndexT dataset_size     = smem_desc->size;
   const auto args_load    = smem_desc->args.load();
 
-  const auto max_i = raft::round_up_safe<uint32_t>(num_pickup, device::warp_size >> team_size_bits);
+  const auto max_i = cuvs::neighbors::detail::jit_device::round_up_safe<uint32_t>(
+    num_pickup, device::warp_size >> team_size_bits);
   const IndexT seed_index_limit = graph_size > 0 ? graph_size : dataset_size;
 
   for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += (blockDim.x >> team_size_bits)) {
     const bool valid_i = (i < num_pickup);
 
-    IndexT best_index_team_local    = raft::upper_bound<IndexT>();
-    DistanceT best_norm2_team_local = raft::upper_bound<DistanceT>();
+    IndexT best_index_team_local    = cuvs::neighbors::detail::jit_device::upper_bound<IndexT>();
+    DistanceT best_norm2_team_local = cuvs::neighbors::detail::jit_device::upper_bound<DistanceT>();
     for (uint32_t j = 0; j < num_distilation; j++) {
       IndexT seed_index = 0;
       if (valid_i) {
@@ -84,17 +84,17 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_nodes_jit(
 
     const unsigned lane_id = threadIdx.x & ((1u << team_size_bits) - 1u);
     if (valid_i && lane_id == 0) {
-      if (best_index_team_local != raft::upper_bound<IndexT>()) {
+      if (best_index_team_local != cuvs::neighbors::detail::jit_device::upper_bound<IndexT>()) {
         if (hashmap::insert(visited_hash_ptr, visited_hash_bitlen, best_index_team_local) == 0) {
           // Deactivate this entry as insertion into visited hash table has failed.
-          best_norm2_team_local = raft::upper_bound<DistanceT>();
-          best_index_team_local = raft::upper_bound<IndexT>();
+          best_norm2_team_local = cuvs::neighbors::detail::jit_device::upper_bound<DistanceT>();
+          best_index_team_local = cuvs::neighbors::detail::jit_device::upper_bound<IndexT>();
         } else if ((traversed_hash_ptr != nullptr) &&
                    hashmap::search<IndexT, 1>(
                      traversed_hash_ptr, traversed_hash_bitlen, best_index_team_local)) {
           // Deactivate this entry as it has been already used by others.
-          best_norm2_team_local = raft::upper_bound<DistanceT>();
-          best_index_team_local = raft::upper_bound<IndexT>();
+          best_norm2_team_local = cuvs::neighbors::detail::jit_device::upper_bound<DistanceT>();
+          best_index_team_local = cuvs::neighbors::detail::jit_device::upper_bound<IndexT>();
         }
       }
       result_distances_ptr[i] = best_norm2_team_local;
@@ -154,10 +154,11 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes_jit(
 
   const auto team_size_bits = smem_desc->team_size_bitshift_from_smem();
   const auto num_k          = knn_k * search_width;
-  const auto max_i          = raft::round_up_safe(num_k, device::warp_size >> team_size_bits);
-  const auto args           = smem_desc->args.load();
-  const bool lead_lane      = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
-  const uint32_t ofst       = STATIC_RESULT_POSITION ? 0 : result_position[0];
+  const auto max_i =
+    cuvs::neighbors::detail::jit_device::round_up_safe(num_k, device::warp_size >> team_size_bits);
+  const auto args      = smem_desc->args.load();
+  const bool lead_lane = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
+  const uint32_t ofst  = STATIC_RESULT_POSITION ? 0 : result_position[0];
 
   for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += blockDim.x >> team_size_bits) {
     const auto j        = i + ofst;
@@ -172,7 +173,8 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes_jit(
 
     // Store the distance
     if (valid_i && lead_lane) {
-      result_child_distances_ptr[j] = valid_child ? child_dist : raft::upper_bound<DistanceT>();
+      result_child_distances_ptr[j] =
+        valid_child ? child_dist : cuvs::neighbors::detail::jit_device::upper_bound<DistanceT>();
     }
   }
 }

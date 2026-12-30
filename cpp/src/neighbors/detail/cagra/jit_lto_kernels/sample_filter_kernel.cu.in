@@ -9,6 +9,9 @@
 
 #include <cstdint>
 
+// clang-format off
+#define CUVS_CAGRA_SAMPLE_FILTER_@filter_name@
+// clang-format on
 #include <neighbors/detail/cagra/jit_lto_kernels/sample_filter_impl.cuh>
 
 namespace {

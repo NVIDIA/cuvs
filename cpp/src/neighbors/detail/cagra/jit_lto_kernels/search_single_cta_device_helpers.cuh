@@ -1,98 +1,31 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#ifdef __CUDACC__
 // Device-only includes - no host-side headers
 #include "../../neighbors_device_intrinsics.cuh"
 #include "../bitonic.hpp"
 #include "../device_memory_ops.hpp"
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 
+#endif
+
+#include "../../jit_lto_kernels/device_primitives.cuh"
 #include <raft/core/detail/macros.hpp>
-#include <raft/util/warp_primitives.cuh>
-
-#include <raft/util/integer_utils.hpp>
 
 #include <cassert>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
-#include <cuda/atomic>
-#include <cuda_runtime.h>  // For uint4
-
 namespace cuvs::neighbors::cagra::detail::single_cta_search {
 
-// Type bundle for `job_desc_t` (DATA_T / INDEX_T / DISTANCE_T for persistent single-CTA kernels).
-template <typename DataT, typename IndexT, typename DistanceT>
-struct job_desc_traits {
-  using DATA_T     = DataT;
-  using INDEX_T    = IndexT;
-  using DISTANCE_T = DistanceT;
-};
-
-// Constants for persistent kernels (shared by JIT device code and host launcher)
-constexpr size_t kCacheLineBytes            = 64;
-constexpr uint32_t kMaxJobsNum              = 8192;
-constexpr uint32_t kMaxWorkersNum           = 4096;
-constexpr uint32_t kMaxWorkersPerThread     = 256;
-constexpr uint32_t kSoftMaxWorkersPerThread = 16;
-
-// Worker handle for persistent kernels
-struct alignas(kCacheLineBytes) worker_handle_t {
-  using handle_t = uint64_t;
-  struct value_t {
-    uint32_t desc_id;
-    uint32_t query_id;
-  };
-  union data_t {
-    handle_t handle;
-    value_t value;
-  };
-  cuda::atomic<data_t, cuda::thread_scope_system> data;
-};
-static_assert(sizeof(worker_handle_t::value_t) == sizeof(worker_handle_t::handle_t));
-static_assert(
-  cuda::atomic<worker_handle_t::data_t, cuda::thread_scope_system>::is_always_lock_free);
-
-constexpr worker_handle_t::handle_t kWaitForWork = std::numeric_limits<uint64_t>::max();
-constexpr worker_handle_t::handle_t kNoMoreWork  = kWaitForWork - 1;
-
-constexpr auto is_worker_busy(worker_handle_t::handle_t h) -> bool
-{
-  return (h != kWaitForWork) && (h != kNoMoreWork);
-}
-
-// Job descriptor for persistent kernels
-template <typename DATASET_DESCRIPTOR_T>
-struct alignas(kCacheLineBytes) job_desc_t {
-  using index_type    = typename DATASET_DESCRIPTOR_T::INDEX_T;
-  using distance_type = typename DATASET_DESCRIPTOR_T::DISTANCE_T;
-  using data_type     = typename DATASET_DESCRIPTOR_T::DATA_T;
-  // The algorithm input parameters
-  struct value_t {
-    uintptr_t result_indices_ptr;         // [num_queries, top_k]
-    distance_type* result_distances_ptr;  // [num_queries, top_k]
-    const data_type* queries_ptr;         // [num_queries, dataset_dim]
-    uint32_t top_k;
-    uint32_t n_queries;
-  };
-  using blob_elem_type = uint4;
-  constexpr static inline size_t kBlobSize =
-    raft::div_rounding_up_safe(sizeof(value_t), sizeof(blob_elem_type));
-  // Union facilitates loading the input by a warp in a single request
-  union input_t {
-    blob_elem_type blob[kBlobSize];  // NOLINT
-    value_t value;
-  } input;
-  // Last thread triggers this flag.
-  cuda::atomic<bool, cuda::thread_scope_system> completion_flag;
-};
-
+#ifdef __CUDACC__
 // Pick up next parent nodes from the internal topk list
 template <bool TOPK_BY_BITONIC_SORT, class INDEX_T>
 RAFT_DEVICE_INLINE_FUNCTION void pickup_next_parents(std::uint32_t* const terminate_flag,
@@ -143,17 +76,18 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
   const std::uint32_t num_candidates,
   const std::uint32_t num_itopk)
 {
-  const unsigned lane_id = threadIdx.x % raft::warp_size();
-  const unsigned warp_id = threadIdx.x / raft::warp_size();
+  const unsigned lane_id = threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize;
+  const unsigned warp_id = threadIdx.x / cuvs::neighbors::detail::jit_device::kWarpSize;
   static_assert(MAX_CANDIDATES <= 256);
   if constexpr (!MULTI_WARPS) {
     if (warp_id > 0) { return; }
-    constexpr unsigned N = (MAX_CANDIDATES + (raft::warp_size() - 1)) / raft::warp_size();
+    constexpr unsigned N = (MAX_CANDIDATES + (cuvs::neighbors::detail::jit_device::kWarpSize - 1)) /
+                           cuvs::neighbors::detail::jit_device::kWarpSize;
     float key[N];
     IdxT val[N];
     /* Candidates -> Reg */
     for (unsigned i = 0; i < N; i++) {
-      unsigned j = lane_id + (raft::warp_size() * i);
+      unsigned j = lane_id + (cuvs::neighbors::detail::jit_device::kWarpSize * i);
       if (j < num_candidates) {
         key[i] = candidate_distances[j];
         val[i] = candidate_indices[j];
@@ -177,13 +111,15 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
     // Use two warps (64 threads)
     constexpr unsigned max_candidates_per_warp = (MAX_CANDIDATES + 1) / 2;
     static_assert(max_candidates_per_warp <= 128);
-    constexpr unsigned N = (max_candidates_per_warp + (raft::warp_size() - 1)) / raft::warp_size();
+    constexpr unsigned N =
+      (max_candidates_per_warp + (cuvs::neighbors::detail::jit_device::kWarpSize - 1)) /
+      cuvs::neighbors::detail::jit_device::kWarpSize;
     float key[N];
     IdxT val[N];
     if (warp_id < 2) {
       /* Candidates -> Reg */
       for (unsigned i = 0; i < N; i++) {
-        unsigned jl = lane_id + (raft::warp_size() * i);
+        unsigned jl = lane_id + (cuvs::neighbors::detail::jit_device::kWarpSize * i);
         unsigned j  = jl + (max_candidates_per_warp * warp_id);
         if (j < num_candidates) {
           key[i] = candidate_distances[j];
@@ -227,7 +163,7 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_full(
     if (num_warps_used > 1) { __syncthreads(); }
     if (warp_id < num_warps_used) {
       /* Merge */
-      bitonic::warp_merge<float, IdxT, N>(key, val, raft::warp_size());
+      bitonic::warp_merge<float, IdxT, N>(key, val, cuvs::neighbors::detail::jit_device::kWarpSize);
       /* Reg -> Temp_itopk */
       for (unsigned i = 0; i < N; i++) {
         unsigned jl = (N * lane_id) + i;
@@ -285,20 +221,21 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
   std::uint32_t* work_buf,
   const bool first)
 {
-  const unsigned lane_id = threadIdx.x % raft::warp_size();
-  const unsigned warp_id = threadIdx.x / raft::warp_size();
+  const unsigned lane_id = threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize;
+  const unsigned warp_id = threadIdx.x / cuvs::neighbors::detail::jit_device::kWarpSize;
 
   static_assert(MAX_ITOPK <= 512);
   if constexpr (!MULTI_WARPS) {
     static_assert(MAX_ITOPK <= 256);
     if (warp_id > 0) { return; }
-    constexpr unsigned N = (MAX_ITOPK + (raft::warp_size() - 1)) / raft::warp_size();
+    constexpr unsigned N = (MAX_ITOPK + (cuvs::neighbors::detail::jit_device::kWarpSize - 1)) /
+                           cuvs::neighbors::detail::jit_device::kWarpSize;
     float key[N];
     IdxT val[N];
     if (first) {
       /* Load itopk results */
       for (unsigned i = 0; i < N; i++) {
-        unsigned j = lane_id + (raft::warp_size() * i);
+        unsigned j = lane_id + (cuvs::neighbors::detail::jit_device::kWarpSize * i);
         if (j < num_itopk) {
           key[i] = itopk_distances[j];
           val[i] = itopk_indices[j];
@@ -334,7 +271,7 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
       }
     }
     /* Warp Merge */
-    bitonic::warp_merge<float, IdxT, N>(key, val, raft::warp_size());
+    bitonic::warp_merge<float, IdxT, N>(key, val, cuvs::neighbors::detail::jit_device::kWarpSize);
     /* Store new itopk results */
     for (unsigned i = 0; i < N; i++) {
       unsigned j = (N * lane_id) + i;
@@ -348,14 +285,17 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
     assert(blockDim.x >= 64);
     // Use two warps (64 threads) or more
     constexpr unsigned max_itopk_per_warp = (MAX_ITOPK + 1) / 2;
-    constexpr unsigned N = (max_itopk_per_warp + (raft::warp_size() - 1)) / raft::warp_size();
+    constexpr unsigned N =
+      (max_itopk_per_warp + (cuvs::neighbors::detail::jit_device::kWarpSize - 1)) /
+      cuvs::neighbors::detail::jit_device::kWarpSize;
     float key[N];
     IdxT val[N];
     if (first) {
       /* Load itop results (not sorted) */
       if (warp_id < 2) {
         for (unsigned i = 0; i < N; i++) {
-          unsigned j = lane_id + (raft::warp_size() * i) + (max_itopk_per_warp * warp_id);
+          unsigned j = lane_id + (cuvs::neighbors::detail::jit_device::kWarpSize * i) +
+                       (max_itopk_per_warp * warp_id);
           if (j < num_itopk) {
             key[i] = itopk_distances[j];
             val[i] = itopk_indices[j];
@@ -389,7 +329,8 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
           }
         }
         /* Warp Merge */
-        bitonic::warp_merge<float, IdxT, N>(key, val, raft::warp_size());
+        bitonic::warp_merge<float, IdxT, N>(
+          key, val, cuvs::neighbors::detail::jit_device::kWarpSize);
       }
       __syncthreads();
       /* Store itopk results (sorted) */
@@ -468,7 +409,7 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
         }
       }
       /* Warp Merge */
-      bitonic::warp_merge<float, IdxT, N>(key, val, raft::warp_size());
+      bitonic::warp_merge<float, IdxT, N>(key, val, cuvs::neighbors::detail::jit_device::kWarpSize);
       /* Store new itopk results */
       for (unsigned i = 0; i < N; i++) {
         const unsigned j = (N * lane_id) + i;
@@ -645,7 +586,7 @@ RAFT_DEVICE_INLINE_FUNCTION void move_invalid_to_end_of_list(IdxT* const index_a
       } else {
         // Check if the index is invalid
         const auto I_found_invalid = (index == invalid_index);
-        const auto who_has_invalid = raft::ballot(I_found_invalid);
+        const auto who_has_invalid = cuvs::neighbors::detail::jit_device::ballot(I_found_invalid);
         // if a value that is loaded by a smaller lane id thread, shift the array
         if (who_has_invalid << (warp_size - lane_id)) {
           index_array[i - 1]    = index;
@@ -676,5 +617,7 @@ RAFT_DEVICE_INLINE_FUNCTION void hashmap_restore(INDEX_T* const hashmap_ptr,
     hashmap::insert(hashmap_ptr, hashmap_bitlen, key);
   }
 }
+
+#endif  // __CUDACC__
 
 }  // namespace cuvs::neighbors::cagra::detail::single_cta_search

@@ -55,13 +55,7 @@ struct fragment_tag_compute_distance {};
 template <typename QueryTag, typename DistanceTag, typename MetricTag>
 struct fragment_tag_dist_op {};
 
-template <typename DataTag,
-          typename IndexTag,
-          typename DistanceTag,
-          typename QueryTag,
-          uint32_t TeamSize,
-          uint32_t DatasetBlockDim,
-          typename NormTag>
+template <typename IndexTag, typename DistanceTag, typename NormTag>
 struct fragment_tag_apply_normalization_standard {};
 
 template <typename DataTag,

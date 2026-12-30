@@ -20,7 +20,9 @@ using cagra_sample_filter_t = cuvs::neighbors::cagra::detail::cagra_sample_filte
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
-extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta(
+// clang-format off
+extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta_@data_abbrev@(
+  // clang-format on
   index_t* const result_indices_ptr,
   distance_t* const result_distances_ptr,
   const dataset_desc_base* dataset_desc,
@@ -69,7 +71,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta(
 }
 
 static_assert(
-  std::is_same_v<decltype(search_multi_cta),
+  // clang-format off
+  std::is_same_v<decltype(search_multi_cta_@data_abbrev@),
+                 // clang-format on
                  search_multi_cta_kernel_func_t<data_t, index_t, distance_t, source_index_t>>);
 
 }  // namespace cuvs::neighbors::cagra::detail::multi_cta_search

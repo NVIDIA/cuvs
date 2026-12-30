@@ -1,19 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
-#include "../../../ivf_common.cuh"
+#include "../../../detail/jit_lto_kernels/device_primitives.cuh"
+#include "../../../detail/jit_lto_kernels/device_warpsort.cuh"
+#include "../../../ivf_common_device.cuh"
 #include "device_functions.cuh"
 
-#include <cuvs/neighbors/ivf_flat.hpp>
-
-#include <raft/matrix/detail/select_warpsort.cuh>
-#include <raft/util/device_loads_stores.cuh>
-#include <raft/util/integer_utils.hpp>
-#include <raft/util/vectorized.cuh>
+#include <cassert>
 
 // This header contains the kernel definition and should only be included
 // when compiling JIT-LTO kernel fragments (when BUILD_KERNEL is defined).
@@ -26,8 +23,8 @@ static constexpr int kThreadsPerBlock = 128;
 // to support access to warpsort constants like ::queue_t::kDummy
 template <int Capacity, bool Ascending, typename T, typename IdxT>
 struct flat_block_sort {
-  using type = raft::matrix::detail::select::warpsort::block_sort<
-    raft::matrix::detail::select::warpsort::warp_sort_filtered,
+  using type = cuvs::neighbors::detail::jit_device::block_sort<
+    cuvs::neighbors::detail::jit_device::warp_sort_filtered,
     Capacity,
     Ascending,
     T,
@@ -108,13 +105,15 @@ __device__ __forceinline__ void interleaved_scan_impl(const uint32_t query_smem_
   }
 
   // Copy a part of the query into shared memory for faster processing
-  copy_vectorized(query_shared, query, std::min(dim, query_smem_elems));
+  cuvs::neighbors::detail::jit_device::copy_vectorized(
+    query_shared, query, dim < query_smem_elems ? dim : query_smem_elems);
   __syncthreads();
 
   using local_topk_t = block_sort_t<Capacity, Ascending, float, uint32_t>;
   local_topk_t queue(k);
   {
-    using align_warp  = raft::Pow2<raft::WarpSize>;
+    using align_warp =
+      cuvs::neighbors::detail::jit_device::Pow2<cuvs::neighbors::detail::jit_device::kWarpSize>;
     const int lane_id = align_warp::mod(threadIdx.x);
 
     // How many full warps needed to compute the distance (without remainder)
@@ -142,7 +141,8 @@ __device__ __forceinline__ void interleaved_scan_impl(const uint32_t query_smem_
         assert(sample_offset + list_length <= max_samples);
       }
 
-      constexpr uint32_t kNumWarps = kThreadsPerBlock / raft::WarpSize;
+      constexpr uint32_t kNumWarps =
+        kThreadsPerBlock / cuvs::neighbors::detail::jit_device::kWarpSize;
       // Every warp reads WarpSize vectors and computes the distances to them.
       // Then, the distances and corresponding ids are distributed among the threads,
       // and each thread adds one (id, dist) pair to the filtering queue.
@@ -155,7 +155,7 @@ __device__ __forceinline__ void interleaved_scan_impl(const uint32_t query_smem_
         const T* data = list_data_ptrs[list_id] + (group_id * kIndexGroupSize) * dim;
 
         // This is the vector a given lane/thread handles
-        const uint32_t vec_id = group_id * raft::WarpSize + lane_id;
+        const uint32_t vec_id = group_id * cuvs::neighbors::detail::jit_device::kWarpSize + lane_id;
         const bool valid      = vec_id < list_length && sample_filter<IdxT>(inds_ptrs,
                                                                        queries_offset + blockIdx.y,
                                                                        list_id,

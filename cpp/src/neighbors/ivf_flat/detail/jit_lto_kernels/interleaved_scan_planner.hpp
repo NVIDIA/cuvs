@@ -11,8 +11,53 @@
 #include <rtcx/algorithm_planner.hpp>
 #include <rtcx/fragment_entry.hpp>
 #include <string>
+#include <type_traits>
 
 namespace cuvs::neighbors::ivf_flat::detail {
+
+namespace ivf_flat_jit_detail {
+
+template <typename DataTag>
+constexpr const char* data_tag_abbrev()
+{
+  if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_f>) {
+    return "f";
+  } else if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_h>) {
+    return "h";
+  } else if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_u8>) {
+    return "u8";
+  } else if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_i8>) {
+    return "i8";
+  }
+}
+
+template <typename AccTag>
+constexpr const char* acc_tag_abbrev()
+{
+  if constexpr (std::is_same_v<AccTag, tag_acc_f>) {
+    return "f";
+  } else if constexpr (std::is_same_v<AccTag, tag_acc_h>) {
+    return "h";
+  } else if constexpr (std::is_same_v<AccTag, tag_acc_u32>) {
+    return "u32";
+  } else if constexpr (std::is_same_v<AccTag, tag_acc_i32>) {
+    return "i32";
+  }
+}
+
+template <typename IdxTag>
+constexpr const char* index_tag_abbrev()
+{
+  if constexpr (std::is_same_v<IdxTag, cuvs::neighbors::detail::tag_index_i64>) {
+    return "i64";
+  } else if constexpr (std::is_same_v<IdxTag, cuvs::neighbors::detail::tag_index_i32>) {
+    return "i32";
+  } else if constexpr (std::is_same_v<IdxTag, cuvs::neighbors::detail::tag_index_u32>) {
+    return "u32";
+  }
+}
+
+}  // namespace ivf_flat_jit_detail
 
 struct InterleavedScanPlanner : rtcx::algorithm_planner {
   inline static rtcx::launcher_jit_cache launcher_jit_cache{};
@@ -22,6 +67,12 @@ struct InterleavedScanPlanner : rtcx::algorithm_planner {
   template <typename DataTag, typename AccTag, typename IdxTag, int Capacity, bool Ascending>
   void add_entrypoint()
   {
+    this->entrypoint = std::string("interleaved_scan_") +
+                       ivf_flat_jit_detail::data_tag_abbrev<DataTag>() + "_" +
+                       ivf_flat_jit_detail::acc_tag_abbrev<AccTag>() + "_" +
+                       ivf_flat_jit_detail::index_tag_abbrev<IdxTag>() + "_cap" +
+                       std::to_string(Capacity) + "_" + (Ascending ? "ascending" : "descending");
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
     this->add_static_fragment<
       fragment_tag_interleaved_scan<DataTag, AccTag, IdxTag, Capacity, Ascending>>();
   }

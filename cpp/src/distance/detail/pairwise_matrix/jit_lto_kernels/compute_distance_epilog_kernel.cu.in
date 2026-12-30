@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,9 +7,10 @@
 
 #include <cuda_fp16.h>
 
+#define CUVS_DISTANCE_PAIRWISE_USE_JIT
 #include <@header_file@>
+#include <distance/detail/pairwise_matrix/jit_lto_kernels/contractions_device.cuh>
 #include <distance/detail/pairwise_matrix/jit_lto_kernels/device_functions.cuh>
-#include <raft/linalg/contractions.cuh>
 
 namespace {
 
@@ -18,7 +19,7 @@ using acc_t          = @acc_type@;
 using index_t        = @index_type@;
 using op_t           = @op_type@<data_t, acc_t, index_t>;
 constexpr int veclen = @veclen@;
-using policy_t       = typename raft::linalg::Policy4x4<data_t, veclen>::@policy_type@;
+using policy_t = typename cuvs::distance::detail::pairwise_policy_4x4<data_t, veclen>::@policy_type@;
 
 }  // namespace
 

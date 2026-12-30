@@ -5,12 +5,92 @@
 
 #pragma once
 
+#include <cuvs/detail/jit_lto/common_fragments.hpp>
 #include <cuvs/detail/jit_lto/pairwise_matrix/pairwise_matrix_fragments.hpp>
 #include <rtcx/algorithm_planner.hpp>
 
+#include <string>
+#include <type_traits>
+
 namespace cuvs::distance::detail {
 
-inline constexpr char kPairwiseMatrixJitEntrypoint[] = "pairwise_matrix_kernel";
+namespace pairwise_matrix_jit_detail {
+
+template <typename DistanceTag>
+constexpr const char* distance_tag_abbrev()
+{
+  if constexpr (std::is_same_v<DistanceTag, tag_distance_bitwise_hamming>) {
+    return "bitwise_hamming";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_canberra>) {
+    return "canberra";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_correlation>) {
+    return "correlation";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_cosine>) {
+    return "cosine";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_hamming_unexpanded>) {
+    return "hamming_unexpanded";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_hellinger_expanded>) {
+    return "hellinger_expanded";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_jensen_shannon>) {
+    return "jensen_shannon";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_kl_divergence>) {
+    return "kl_divergence";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_l1>) {
+    return "l1";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_l2_expanded>) {
+    return "l2_expanded";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_l2_unexpanded>) {
+    return "l2_unexpanded";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_l_inf>) {
+    return "l_inf";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_lp_unexpanded>) {
+    return "lp_unexpanded";
+  } else if constexpr (std::is_same_v<DistanceTag, tag_distance_russel_rao>) {
+    return "russel_rao";
+  }
+}
+
+template <typename TypeTag>
+constexpr const char* type_tag_abbrev()
+{
+  if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_f>) {
+    return "f";
+  } else if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_d>) {
+    return "d";
+  } else if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_h>) {
+    return "h";
+  } else if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_u8>) {
+    return "u8";
+  } else if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_u32>) {
+    return "u32";
+  } else if constexpr (std::is_same_v<TypeTag, cuvs::neighbors::detail::tag_i8>) {
+    return "i8";
+  }
+}
+
+template <typename IndexTag>
+constexpr const char* index_tag_abbrev()
+{
+  if constexpr (std::is_same_v<IndexTag, cuvs::neighbors::detail::tag_index_i32>) {
+    return "i32";
+  } else if constexpr (std::is_same_v<IndexTag, cuvs::neighbors::detail::tag_index_i64>) {
+    return "i64";
+  } else if constexpr (std::is_same_v<IndexTag, cuvs::neighbors::detail::tag_index_u32>) {
+    return "u32";
+  }
+}
+
+template <typename LayoutTag>
+constexpr const char* layout_tag_abbrev()
+{
+  if constexpr (std::is_same_v<LayoutTag, tag_layout_row>) {
+    return "row";
+  } else if constexpr (std::is_same_v<LayoutTag, tag_layout_col>) {
+    return "col";
+  }
+}
+
+}  // namespace pairwise_matrix_jit_detail
 
 template <typename DistanceTag_,
           typename DataTag_,
@@ -33,9 +113,21 @@ struct PairwiseMatrixPlanner : rtcx::algorithm_planner {
 
   inline static rtcx::launcher_jit_cache launcher_jit_cache{};
 
-  PairwiseMatrixPlanner()
-    : rtcx::algorithm_planner(kPairwiseMatrixJitEntrypoint, launcher_jit_cache)
+  static std::string entrypoint_name()
   {
+    return std::string("pairwise_matrix_kernel_") +
+           pairwise_matrix_jit_detail::distance_tag_abbrev<DistanceTag>() + "_" +
+           pairwise_matrix_jit_detail::type_tag_abbrev<DataTag>() + "_" +
+           pairwise_matrix_jit_detail::type_tag_abbrev<AccTag>() + "_" +
+           pairwise_matrix_jit_detail::type_tag_abbrev<OutTag>() + "_" +
+           pairwise_matrix_jit_detail::index_tag_abbrev<IndexTag>() + "_" +
+           pairwise_matrix_jit_detail::layout_tag_abbrev<LayoutTag>() + "_" +
+           std::to_string(Veclen);
+  }
+
+  PairwiseMatrixPlanner() : rtcx::algorithm_planner(entrypoint_name(), launcher_jit_cache)
+  {
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
   }
 
   void add_entrypoint()

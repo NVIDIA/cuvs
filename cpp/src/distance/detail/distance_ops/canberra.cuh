@@ -1,12 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/core/operators.hpp>            // raft::abs
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include "device_math.cuh"
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 #include <cuda_fp16.h>
 
@@ -39,19 +44,20 @@ struct canberra_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     if constexpr ((std::is_same_v<AccT, float> && std::is_same_v<DataT, half>)) {
       AccT _x         = __half2float(x);
       AccT _y         = __half2float(y);
-      const auto diff = raft::abs(_x - _y);
-      const auto add  = raft::abs(_x) + raft::abs(_y);
+      const auto diff = math::abs(_x - _y);
+      const auto add  = math::abs(_x) + math::abs(_y);
       // deal with potential for 0 in denominator by
       // forcing 0/1 instead
       acc += ((add != 0) * diff / (add + (add == 0)));
     } else {
-      const auto diff = raft::abs(x - y);
-      const auto add  = raft::abs(x) + raft::abs(y);
+      const auto diff = math::abs(x - y);
+      const auto add  = math::abs(x) + math::abs(y);
       // deal with potential for 0 in denominator by
       // forcing 0/1 instead
       acc += ((add != 0) * diff / (add + (add == 0)));
@@ -67,6 +73,7 @@ struct canberra_distance_op {
   {
     return;
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

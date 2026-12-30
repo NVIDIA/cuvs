@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,7 @@
 
 #include <cstdint>
 
+#include "../../../detail/jit_lto_kernels/device_primitives.cuh"
 #include "block_sort.cuh"
 #include "device_functions.cuh"
 
@@ -46,8 +47,8 @@ __device__ void compute_distances_impl(const uint32_t* chunk_indices,
   // Then, such a chunk contains `chunk_size = 128 / pq_bits` record elements, and the record
   // consists of `ceildiv(pq_dim, chunk_size)` chunks. The chunks are interleaved in groups of 32,
   // so that the warp can achieve the best coalesced read throughput.
-  using group_align  = raft::Pow2<kIndexGroupSize>;
-  using vec_align    = raft::Pow2<kIndexGroupVecLen>;
+  using group_align  = cuvs::neighbors::detail::jit_device::Pow2<kIndexGroupSize>;
+  using vec_align    = cuvs::neighbors::detail::jit_device::Pow2<kIndexGroupVecLen>;
   using local_topk_t = block_sort_t<Capacity, OutT, uint32_t>;
 
   uint32_t sample_offset = 0;
@@ -59,7 +60,7 @@ __device__ void compute_distances_impl(const uint32_t* chunk_indices,
                         group_align::mod(threadIdx.x) * vec_align::Value;
   pq_line_width *= blockDim.x;
 
-  constexpr OutT kDummy = raft::upper_bound<OutT>();
+  constexpr OutT kDummy = cuvs::neighbors::detail::jit_device::upper_bound<OutT>();
   OutT query_kth        = kDummy;
   if constexpr (kManageLocalTopK) { query_kth = OutT(query_kths[query_ix]); }
   OutT early_stop_limit = get_early_stop_limit(query_kth);
@@ -93,7 +94,10 @@ __device__ void compute_distances_impl(const uint32_t* chunk_indices,
     __syncthreads();
     block_topk.done(smem_buf);
     block_topk.store(out_scores, out_indices);
-    if (threadIdx.x == 0) { atomicMin(query_kths + query_ix, float(out_scores[topk - 1])); }
+    if (threadIdx.x == 0) {
+      cuvs::neighbors::detail::jit_device::atomic_min_float(query_kths + query_ix,
+                                                            float(out_scores[topk - 1]));
+    }
   } else {
     // fill in the rest of the out_scores with dummy values
     if (probe_ix + 1 == n_probes) {

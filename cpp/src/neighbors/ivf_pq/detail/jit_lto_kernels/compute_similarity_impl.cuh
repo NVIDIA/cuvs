@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,8 +8,6 @@
 #include <cstdint>
 
 #include "device_functions.cuh"
-
-#include <raft/matrix/detail/select_warpsort.cuh>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

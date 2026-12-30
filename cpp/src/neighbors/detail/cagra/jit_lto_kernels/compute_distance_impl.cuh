@@ -7,15 +7,14 @@
 
 #include "extern_device_functions.cuh"
 
+#include "../../ann_mapping.cuh"
 #include "../../neighbors_device_intrinsics.cuh"
-#include "../compute_distance_standard-impl.cuh"
-#include "../compute_distance_standard.hpp"
-#include "../compute_distance_vpq-impl.cuh"
-#include "../compute_distance_vpq.hpp"
+#define CUVS_CAGRA_JIT_LTO_STANDALONE
+#include "../dataset_descriptor_device.cuh"
+#undef CUVS_CAGRA_JIT_LTO_STANDALONE
 #include "../device_memory_ops.hpp"
 
-#include <raft/util/integer_utils.hpp>
-#include <raft/util/warp_primitives.cuh>
+#include "../../jit_lto_kernels/device_primitives.cuh"
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail {
@@ -33,8 +32,8 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_standard_worker_impl(
   constexpr auto kTeamSize        = DescriptorT::kTeamSize;
   constexpr auto kDatasetBlockDim = DescriptorT::kDatasetBlockDim;
   constexpr auto vlen             = device::get_vlen<LOAD_T, DATA_T>();
-  constexpr auto reg_nelem =
-    raft::div_rounding_up_unsafe<uint32_t>(kDatasetBlockDim, kTeamSize * vlen);
+  constexpr auto reg_nelem = cuvs::neighbors::detail::jit_device::div_rounding_up_unsafe<uint32_t>(
+    kDatasetBlockDim, kTeamSize * vlen);
 
   DISTANCE_T r = 0;
   for (uint32_t elem_offset = (threadIdx.x % kTeamSize) * vlen; elem_offset < dim;
@@ -77,12 +76,8 @@ _RAFT_DEVICE __noinline__ auto compute_distance_standard_impl(
     args.smem_ws_ptr);
 
   distance =
-    apply_normalization_standard<DescriptorT::kTeamSize,
-                                 DescriptorT::kDatasetBlockDim,
-                                 typename DescriptorT::DATA_T,
-                                 typename DescriptorT::INDEX_T,
-                                 typename DescriptorT::DISTANCE_T,
-                                 typename DescriptorT::QUERY_T>(distance, args, dataset_index);
+    apply_normalization_standard<typename DescriptorT::INDEX_T, typename DescriptorT::DISTANCE_T>(
+      distance, DescriptorT::dataset_norms_ptr(args), dataset_index);
 
   return distance;
 }
@@ -99,8 +94,8 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_jaccard_worker_impl(
   constexpr auto kTeamSize        = DescriptorT::kTeamSize;
   constexpr auto kDatasetBlockDim = DescriptorT::kDatasetBlockDim;
   constexpr auto vlen             = device::get_vlen<LoadT, DataT>();
-  constexpr auto reg_nelem =
-    raft::div_rounding_up_unsafe<uint32_t>(kDatasetBlockDim, kTeamSize * vlen);
+  constexpr auto reg_nelem = cuvs::neighbors::detail::jit_device::div_rounding_up_unsafe<uint32_t>(
+    kDatasetBlockDim, kTeamSize * vlen);
 
   constexpr uint32_t bytes_per_word        = sizeof(uint32_t);
   constexpr uint32_t byte_offset_mask      = bytes_per_word - 1;
@@ -143,12 +138,14 @@ RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_jaccard_worker_impl(
 
   // Calls may be conditional on candidate validity. All lanes of this team participate,
   // while other teams in the warp may be inactive.
-  const auto team_lane = (threadIdx.x % raft::WarpSize) / kTeamSize * kTeamSize;
-  const auto mask      = (0xffffffffu >> (raft::WarpSize - kTeamSize)) << team_lane;
+  const auto team_lane =
+    (threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize) / kTeamSize * kTeamSize;
+  const auto mask = (0xffffffffu >> (cuvs::neighbors::detail::jit_device::kWarpSize - kTeamSize))
+                    << team_lane;
 #pragma unroll
   for (uint32_t offset = kTeamSize / 2; offset > 0; offset /= 2) {
-    differing += raft::shfl_xor(differing, offset, kTeamSize, mask);
-    set_union += raft::shfl_xor(set_union, offset, kTeamSize, mask);
+    differing += cuvs::neighbors::detail::jit_device::shfl_xor(differing, offset, kTeamSize, mask);
+    set_union += cuvs::neighbors::detail::jit_device::shfl_xor(set_union, offset, kTeamSize, mask);
   }
   return set_union > 0 ? DistanceT(differing) / DistanceT(set_union) : DistanceT(0);
 }
@@ -188,14 +185,14 @@ _RAFT_DEVICE RAFT_DEVICE_INLINE_FUNCTION auto compute_distance_vpq_worker_impl(
 
   const uint32_t query_ptr = pq_codebook_ptr + DescriptorT::kSMemCodeBookSizeInBytes;
   static_assert(PQ_BITS == 8, "Only pq_bits == 8 is supported at the moment.");
-  constexpr uint32_t vlen = utils::size_of<PQ_CODEBOOK_LOAD_T>() / utils::size_of<uint8_t>();
-  constexpr uint32_t nelem =
-    raft::div_rounding_up_unsafe<uint32_t>(DatasetBlockDim / PQ_LEN, TeamSize * vlen);
+  constexpr uint32_t vlen  = utils::size_of<PQ_CODEBOOK_LOAD_T>() / utils::size_of<uint8_t>();
+  constexpr uint32_t nelem = cuvs::neighbors::detail::jit_device::div_rounding_up_unsafe<uint32_t>(
+    DatasetBlockDim / PQ_LEN, TeamSize * vlen);
 
   constexpr auto kTeamMask = DescriptorT::kTeamSize - 1;
   constexpr auto kTeamVLen = TeamSize * vlen;
 
-  const auto n_subspace = raft::div_rounding_up_unsafe(dim, PQ_LEN);
+  const auto n_subspace = cuvs::neighbors::detail::jit_device::div_rounding_up_unsafe(dim, PQ_LEN);
   const auto laneId     = threadIdx.x & kTeamMask;
   DISTANCE_T norm       = 0;
   for (uint32_t elem_offset = 0; elem_offset * PQ_LEN < dim;

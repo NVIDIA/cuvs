@@ -14,7 +14,9 @@
 #include <distance/detail/pairwise_matrix/dispatch_layout.cuh>
 #include <distance/detail/pairwise_matrix/params.cuh>
 #include <raft/core/operators.hpp>
+#ifdef __CUDACC__
 #include <raft/linalg/contractions.cuh>
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
@@ -177,9 +179,31 @@ void pairwise_matrix_jit_dispatch(OpT distance_op,
     constexpr int vec_len_op = OpT::expensive_inner_loop ? 1 : vec_len_aligned();
     constexpr int veclen     = std::min(vec_len_op, static_cast<int>(16 / sizeof(DataT)));
 
+#ifdef __CUDACC__
     using RowPolicy = typename raft::linalg::Policy4x4<DataT, veclen>::Policy;
     using ColPolicy = typename raft::linalg::Policy4x4<DataT, veclen>::ColPolicy;
-    using Policy    = std::conditional_t<row_major(), RowPolicy, ColPolicy>;
+#else
+    constexpr int kBlk = std::is_same_v<DataT, float>    ? 32
+                         : std::is_same_v<DataT, double> ? 16
+                                                         : 64;
+    struct RowPolicy {
+      enum {
+        Nthreads = 256,
+        Mblk     = 64,
+        Nblk     = 64,
+        SmemSize = 2 * ((kBlk + veclen) * Mblk + (kBlk + veclen) * Nblk) * sizeof(DataT),
+      };
+    };
+    struct ColPolicy {
+      enum {
+        Nthreads = 256,
+        Mblk     = 64,
+        Nblk     = 64,
+        SmemSize = 2 * ((Mblk + veclen) * kBlk + (Nblk + veclen) * kBlk) * sizeof(DataT),
+      };
+    };
+#endif
+    using Policy = std::conditional_t<row_major(), RowPolicy, ColPolicy>;
 
     using DistanceTag = pairwise_distance_op_tag_t<OpT>;
     using DataTag     = decltype(get_pairwise_scalar_type_tag<DataT>());

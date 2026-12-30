@@ -306,23 +306,6 @@ if(NOT BUILD_CPU_ONLY)
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_matrix.json"
   )
 
-  generate_inst_matrix(
-    cagra_search_multi_cta_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_multi_cta_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_multi_cta_inst_data_@data_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    cagra_search_single_cta_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_single_cta_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/search_single_cta_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/search_single_cta_inst_data_@data_abbrev@.cu"
-  )
-
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance-ext.cuh.in"
     "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance-ext.cuh" @ONLY
@@ -337,8 +320,7 @@ if(NOT BUILD_CPU_ONLY)
       ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cu
       ${cagra_compute_distance_standard_inst_files}
       ${cagra_compute_distance_vpq_inst_files}
-      ${cagra_search_multi_cta_inst_files}
-      ${cagra_search_single_cta_inst_files}
+      src/neighbors/detail/cagra/search_cta_jit_inst.cu
   )
 
   if(BUILD_MG_ALGOS)
@@ -378,18 +360,24 @@ if(NOT BUILD_CPU_ONLY)
     INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src"
               "${CMAKE_CURRENT_SOURCE_DIR}/../c/include"
   )
+  # Single-arch JIT-LTO targets already receive -Xfatbin=--compress-all from rtcx and do not benefit
+  # from multi-arch -Xfatbin=--concat (which also changes nvcc cache keys).
+  set(_cuvs_jit_lto_cuda_flags ${CUVS_CUDA_FLAGS})
+  list(REMOVE_ITEM _cuvs_jit_lto_cuda_flags -Xfatbin=--concat -Xfatbin=-compress-all
+       -Xfatbin=--compress-all
+  )
   target_compile_options(
-    jit_lto_kernel_usage_requirements INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
-                                                "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+    jit_lto_kernel_usage_requirements
+    INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+              "$<$<COMPILE_LANGUAGE:CUDA>:${_cuvs_jit_lto_cuda_flags}>"
   )
   target_compile_features(jit_lto_kernel_usage_requirements INTERFACE cuda_std_20)
   target_link_libraries(
     jit_lto_kernel_usage_requirements INTERFACE rmm::rmm raft::raft CCCL::CCCL cuco::cuco
   )
 
-  block(PROPAGATE jit_lto_files)
-  set(jit_lto_files)
-  set(CMAKE_CUDA_ARCHITECTURES ${JIT_LTO_TARGET_ARCHITECTURE})
+  include(cmake/modules/generate_jit_lto_kernels.cmake)
+  block(PROPAGATE jit_lto_batched_files)
   set(neighbors_ns "cuvs::neighbors::detail")
   generate_jit_lto_kernels(
     jit_lto_files
@@ -405,6 +393,9 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
   set(ivf_flat_ns "cuvs::neighbors::ivf_flat::detail")
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS data_type acc_type index_type capacity ascending_descending MAX_SIZE 32
+  )
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -420,6 +411,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_flat/interleaved_scan"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS data_type acc_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -435,6 +427,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_flat/load_and_compute_dist"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS acc_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_flat_metric_@metric_name@_veclen_@veclen@_data_@data_abbrev@_acc_@acc_abbrev@"
@@ -477,6 +470,7 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
   set(ivf_sq_ns "cuvs::neighbors::ivf_sq::detail")
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS capacity)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_sq_scan_capacity_@capacity@"
@@ -557,6 +551,7 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
   set(ivf_pq_ns "cuvs::neighbors::ivf_pq::detail")
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type GROUP_BY lut_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_compute_similarity_out_@out_abbrev@_lut_@lut_abbrev@"
@@ -570,6 +565,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/compute_similarity"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS lut_type GROUP_BY enable_smem_lut pq_bits)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_prepare_lut_lut_@lut_abbrev@_@enable_smem_lut_str@_@pq_bits@pq"
@@ -583,6 +579,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/prepare_lut"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_store_calculated_distances_out_@out_abbrev@_@k_manage_local_topk_str@"
@@ -610,6 +607,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/precompute_base_diff"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS lut_type GROUP_BY metric pq_bits precomp_base_diff)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -624,6 +622,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/create_lut"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type lut_type GROUP_BY capacity)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_compute_distances_out_@out_abbrev@_lut_@lut_abbrev@_capacity_@capacity@"
@@ -637,6 +636,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/compute_distances"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_get_early_stop_limit_out_@out_abbrev@_metric_@metric@"
@@ -676,6 +676,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/get_line_width"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type lut_type GROUP_BY pq_bits)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_compute_score_out_@out_abbrev@_lut_@lut_abbrev@_@pq_bits@pq"
@@ -689,6 +690,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/ivf_pq/compute_score"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS out_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "ivf_pq_increment_score_out_@out_abbrev@_@increment_str@"
@@ -889,21 +891,9 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
   set(cagra_ns "cuvs::neighbors::cagra::detail")
-  generate_jit_lto_kernels(
-    jit_lto_files
-    NAME_FORMAT
-      "cagra_setup_workspace@pq_prefix@_team_size_@team_size@_dataset_block_dim_@dataset_block_dim@_@pq_bits@pq_@pq_len@subd_data_@data_abbrev@_query_@query_abbrev@_smem_@smem_abbrev@"
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/setup_workspace_matrix.json"
-    KERNEL_INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/setup_workspace_kernel.cu.in"
-    FRAGMENT_TAG_FORMAT
-      "${cagra_ns}::fragment_tag_setup_workspace<${neighbors_ns}::tag_@data_abbrev@, ${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${neighbors_ns}::tag_@query_abbrev@, ${cagra_ns}::tag_codebook_@codebook_abbrev@, @team_size@, @dataset_block_dim@, @pq_bits@, @pq_len@, ${cagra_ns}::tag_smem_@smem_abbrev@>"
-    FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>"
-                              "<cuvs/detail/jit_lto/common_fragments.hpp>"
-    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/setup_workspace"
-    KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
-    KERNEL_EXTRA_COMPILE_OPTIONS --maxrregcount=64
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS data_type index_type distance_type GROUP_BY pq_bits pq_len team_size
+    dataset_block_dim smem_dtype query_type codebook_type is_jaccard
   )
   generate_jit_lto_kernels(
     jit_lto_files
@@ -921,6 +911,7 @@ if(NOT BUILD_CPU_ONLY)
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
     KERNEL_EXTRA_COMPILE_OPTIONS --maxrregcount=64
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS query_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "cagra_dist_op_@metric_tag@"
@@ -937,19 +928,21 @@ if(NOT BUILD_CPU_ONLY)
   )
   generate_jit_lto_kernels(
     jit_lto_files
-    NAME_FORMAT
-      "cagra_apply_normalization_standard_@norm_kind@_team_size_@team_size@_dataset_block_dim_@dataset_block_dim@_data_@data_abbrev@_query_@query_abbrev@"
+    NAME_FORMAT "cagra_apply_normalization_standard_@norm_kind@"
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/apply_normalization_standard_matrix.json"
     KERNEL_INPUT_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/jit_lto_kernels/apply_normalization_standard_kernel.cu.in"
     FRAGMENT_TAG_FORMAT
-      "${cagra_ns}::fragment_tag_apply_normalization_standard<${neighbors_ns}::tag_@data_abbrev@, ${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${neighbors_ns}::tag_@query_abbrev@, @team_size@, @dataset_block_dim@, ${cagra_ns}::tag_norm_@norm_kind@>"
+      "${cagra_ns}::fragment_tag_apply_normalization_standard<${neighbors_ns}::tag_index_@index_abbrev@, ${cagra_ns}::tag_dist_@distance_abbrev@, ${cagra_ns}::tag_norm_@norm_kind@>"
     FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>"
                               "<cuvs/detail/jit_lto/common_fragments.hpp>"
     OUTPUT_DIRECTORY
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/apply_normalization_standard"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
+  )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS data_type GROUP_BY topk_by_bitonic_sort bitonic_sort_and_merge_multi_warps
   )
   generate_jit_lto_kernels(
     jit_lto_files
@@ -966,6 +959,9 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/search_single_cta"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS data_type GROUP_BY topk_by_bitonic_sort bitonic_sort_and_merge_multi_warps
+  )
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -981,6 +977,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/search_single_cta_p"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS data_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "cagra_search_multi_cta_data_@data_abbrev@"
@@ -994,6 +991,9 @@ if(NOT BUILD_CPU_ONLY)
                               "<cuvs/detail/jit_lto/common_fragments.hpp>"
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/search_multi_cta"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
+  )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS data_type GROUP_BY topk_by_bitonic_sort bitonic_sort_and_merge_multi_warps
   )
   generate_jit_lto_kernels(
     jit_lto_files
@@ -1010,6 +1010,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/search_single_cta_mp"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS data_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "cagra_search_multi_cta_mp_data_@data_abbrev@"
@@ -1024,6 +1025,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/search_multi_cta_mp"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS data_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "cagra_random_pickup_data_@data_abbrev@"
@@ -1038,6 +1040,7 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/cagra/random_pickup"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS data_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT "cagra_compute_distance_to_child_nodes_data_@data_abbrev@"
@@ -1085,6 +1088,9 @@ if(NOT BUILD_CPU_ONLY)
   set(pairwise_matrix_jit_dir
       "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/jit_lto_kernels"
   )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS op_type data_type acc_type out_type index_type policy_type veclen MAX_SIZE 32
+  )
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -1097,6 +1103,9 @@ if(NOT BUILD_CPU_ONLY)
                               "<cuvs/detail/jit_lto/common_fragments.hpp>"
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/kernel"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
+  )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS op_type data_type acc_type out_type index_type policy_type veclen
   )
   generate_jit_lto_kernels(
     jit_lto_files
@@ -1112,6 +1121,7 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/kernel_rbf"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS op_type data_type acc_type index_type MAX_SIZE 48)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -1126,6 +1136,7 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/compute_distance"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(SYMBOL_KEYS op_type data_type acc_type index_type)
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -1139,6 +1150,9 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/compute_distance_rbf"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
+  )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS op_type data_type acc_type index_type policy_type veclen MAX_SIZE 48
   )
   generate_jit_lto_kernels(
     jit_lto_files
@@ -1154,6 +1168,9 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/compute_distance_epilog"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
   )
+  cuvs_set_next_jit_lto_batch(
+    SYMBOL_KEYS op_type data_type acc_type index_type policy_type veclen GROUP_BY header_file
+  )
   generate_jit_lto_kernels(
     jit_lto_files
     NAME_FORMAT
@@ -1167,6 +1184,23 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_DIRECTORY
       "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/distance/pairwise_matrix/compute_distance_epilog_rbf"
     KERNEL_LINK_LIBRARIES jit_lto_kernel_usage_requirements
+  )
+  cuvs_finalize_jit_lto_kernels(
+    jit_lto_batched_files
+    TARGET_ARCHITECTURE
+    "${JIT_LTO_TARGET_ARCHITECTURE}"
+    OUTPUT_DIRECTORY
+    "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels"
+    LINK_LIBRARIES
+    jit_lto_kernel_usage_requirements
+    CUDA_FLAGS
+    ${_cuvs_jit_lto_cuda_flags}
+    INCLUDE_SCAN_DIRS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../c/include"
+    BATCH_REG_SIZE
+    64
   )
   endblock()
 
@@ -1607,7 +1641,6 @@ if(NOT BUILD_CPU_ONLY)
     src/stats/silhouette_score.cu
     src/stats/trustworthiness_score.cu
     ${CUVS_MG_ALGOS}
-    ${jit_lto_files}
   )
 
   if(CUVS_CUTILE_ENABLED)
@@ -1675,6 +1708,26 @@ if(NOT BUILD_CPU_ONLY)
             "${cutile_pruned_1nn_generated_dir}"
   )
 
+  # Keep JIT-LTO fragment registration in a separate OBJECT library so its generated fatbin headers
+  # do not become order-only dependencies blocking AOT compilation in cuvs_objs.
+  enable_language(ASM)
+  add_library(cuvs_jit_lto_objs OBJECT ${jit_lto_batched_files})
+  set_target_properties(
+    cuvs_jit_lto_objs
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_compile_options(cuvs_jit_lto_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+  target_link_libraries(cuvs_jit_lto_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+  target_include_directories(
+    cuvs_jit_lto_objs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+  )
+
+  set(_cuvs_target_objects $<TARGET_OBJECTS:cuvs_objs> $<TARGET_OBJECTS:cuvs_jit_lto_objs>)
+
   # Endian detection
   include(TestBigEndian)
   test_big_endian(BIG_ENDIAN)
@@ -1704,7 +1757,7 @@ if(NOT BUILD_CPU_ONLY)
   )
 
   if(NOT cuvs_compile_mode STREQUAL "static_only")
-    add_library(cuvs SHARED $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs SHARED ${_cuvs_target_objects})
     add_library(cuvs::cuvs ALIAS cuvs)
     set_target_properties(
       cuvs
@@ -1749,7 +1802,7 @@ if(NOT BUILD_CPU_ONLY)
   endif()
 
   if(NOT cuvs_compile_mode STREQUAL "shared_only")
-    add_library(cuvs_static STATIC $<TARGET_OBJECTS:cuvs_objs>)
+    add_library(cuvs_static STATIC ${_cuvs_target_objects})
     add_library(cuvs::cuvs_static ALIAS cuvs_static)
 
     set_target_properties(

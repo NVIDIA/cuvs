@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
-#include <raft/core/operators.hpp>            // raft::log
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include "device_math.cuh"
+#include <cstddef>
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -39,17 +44,18 @@ struct jensen_shannon_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     AccT x_           = raft::to_float(x);
     AccT y_           = raft::to_float(y);
     const AccT m      = 0.5f * (x_ + y_);
     const bool m_zero = (m == 0);
-    const auto logM   = (!m_zero) * raft::log(m + m_zero);
+    const auto logM   = (!m_zero) * math::log(m + m_zero);
 
     const bool x_zero = (x_ == 0);
     const bool y_zero = (y_ == 0);
-    acc += (-x_ * (logM - raft::log(x_ + x_zero))) + (-y_ * (logM - raft::log(y_ + y_zero)));
+    acc += (-x_ * (logM - math::log(x_ + x_zero))) + (-y_ * (logM - math::log(y_ + y_zero)));
   };
 
   template <typename Policy>
@@ -63,10 +69,11 @@ struct jensen_shannon_distance_op {
     for (int i = 0; i < Policy::AccRowsPerTh; ++i) {
 #pragma unroll
       for (int j = 0; j < Policy::AccColsPerTh; ++j) {
-        acc[i][j] = raft::sqrt(0.5 * acc[i][j]);
+        acc[i][j] = math::sqrt(0.5 * acc[i][j]);
       }
     }
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

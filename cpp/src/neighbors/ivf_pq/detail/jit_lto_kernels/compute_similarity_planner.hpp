@@ -9,6 +9,8 @@
 #include <cuvs/detail/jit_lto/ivf_pq/compute_similarity_fragments.hpp>
 #include <rtcx/algorithm_planner.hpp>
 #include <rtcx/fragment_entry.hpp>
+#include <string>
+#include <type_traits>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
@@ -17,9 +19,36 @@ struct ComputeSimilarityPlanner : rtcx::algorithm_planner {
 
   ComputeSimilarityPlanner() : rtcx::algorithm_planner("compute_similarity", launcher_jit_cache) {}
 
+  template <typename OutTag>
+  static constexpr const char* out_tag_abbrev()
+  {
+    if constexpr (std::is_same_v<OutTag, tag_out_f>) {
+      return "f";
+    } else if constexpr (std::is_same_v<OutTag, tag_out_h>) {
+      return "h";
+    }
+  }
+
+  template <typename LutTag>
+  static constexpr const char* lut_tag_abbrev()
+  {
+    if constexpr (std::is_same_v<LutTag, tag_lut_f>) {
+      return "f";
+    } else if constexpr (std::is_same_v<LutTag, tag_lut_h>) {
+      return "h";
+    } else if constexpr (std::is_same_v<LutTag, tag_lut_fp8_signed>) {
+      return "fp8_signed";
+    } else if constexpr (std::is_same_v<LutTag, tag_lut_fp8_unsigned>) {
+      return "fp8_unsigned";
+    }
+  }
+
   template <typename OutTag, typename LutTag>
   void add_entrypoint()
   {
+    this->entrypoint = std::string("compute_similarity_") + out_tag_abbrev<OutTag>() + "_" +
+                       lut_tag_abbrev<LutTag>();
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
     this->add_static_fragment<fragment_tag_compute_similarity<OutTag, LutTag>>();
   }
 
