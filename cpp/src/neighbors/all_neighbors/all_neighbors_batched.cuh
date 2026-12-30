@@ -4,9 +4,10 @@
  */
 
 #pragma once
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/omp_wrapper.hpp"
-#include "../detail/reachability.cuh"
 #include "all_neighbors_builder.cuh"
+#include "all_neighbors_kernels.hpp"
 #include "raft/core/logger_macros.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -17,7 +18,7 @@
 #include <exception>
 #include <mutex>
 #include <optional>
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdarray.hpp>
@@ -25,9 +26,6 @@
 #include <raft/core/managed_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
-#include <raft/matrix/init.cuh>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/util/cudart_utils.hpp>
 #include <thread>
 #include <type_traits>
 #include <variant>
@@ -90,14 +88,10 @@ void reset_global_matrices(raft::resources const& res,
               global_distances_fill_value);
   } else {
     // device or managed memory: fill on the GPU (managed is device-accessible)
-    raft::matrix::fill(
-      res,
-      raft::make_device_matrix_view<IdxT, IdxT>(global_neighbors.data_handle(), num_rows, k),
-      global_neighbors_fill_value);
-    raft::matrix::fill(
-      res,
-      raft::make_device_matrix_view<T, IdxT>(global_distances.data_handle(), num_rows, k),
-      global_distances_fill_value);
+    launch_fill_device(
+      res, global_neighbors.data_handle(), num_rows * k, global_neighbors_fill_value);
+    launch_fill_device(
+      res, global_distances.data_handle(), num_rows * k, global_distances_fill_value);
   }
 }
 
@@ -126,7 +120,7 @@ void get_centroids_on_data_subsample(raft::resources const& res,
   }
   auto dataset_subsample_d = raft::make_device_matrix<T, IdxT>(res, num_subsamples, num_cols);
 
-  raft::matrix::sample_rows<T, IdxT>(
+  cuvs::core::detail::sample_rows(
     res, raft::random::RngState{0}, dataset, dataset_subsample_d.view());
   cuvs::cluster::kmeans::balanced_params kmeans_params;
   kmeans_params.metric = metric;
@@ -338,7 +332,6 @@ void single_gpu_batch_build(const raft::resources& handle,
                             raft::host_vector_view<IdxT, IdxT, row_major> cluster_offsets,
                             raft::host_vector_view<IdxT, IdxT, row_major> inverted_indices)
 {
-  size_t num_rows = dataset.extent(0);
   size_t num_cols = dataset.extent(1);
 
   auto cluster_data =
@@ -405,7 +398,7 @@ void multi_gpu_batch_build(const raft::resources& handle,
 
   reset_global_matrices<T, IdxT>(handle, params.metric, global_neighbors, global_distances);
 
-  using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+  using ReachabilityPP         = reachability_epilogue_params<IdxT, T>;
   const bool mutual_reach_dist = std::is_same_v<DistEpilogueT, ReachabilityPP>;
 
   // Mutual-reachability core distances are staged on host to redistribute to each rank's device.

@@ -11,9 +11,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
@@ -23,11 +21,6 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/util_type.cuh>
-#include <thrust/binary_search.h>
-#include <thrust/count.h>
-#include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/sequence.h>
 
 #include <algorithm>
 #include <numeric>
@@ -250,12 +243,7 @@ inline void group_pairs_into_runs(raft::resources const& res,
   // Where each slot's run starts. A binary search rather than a run-length encode because slots
   // that received no member still need a bound, and an RLE would silently omit them.
   rmm::device_uvector<int64_t> slot_begin(n_slots + 1, stream);
-  thrust::lower_bound(raft::resource::get_thrust_policy(res),
-                      keys.data(),
-                      keys.data() + n_valid,
-                      thrust::counting_iterator<id_t>(0),
-                      thrust::counting_iterator<id_t>(static_cast<id_t>(n_slots + 1)),
-                      slot_begin.data());
+  lower_bound_shifted_device<id_t>(stream, keys.data(), n_valid, n_slots + 1, 0, slot_begin.data());
 
   std::vector<int64_t> h_slot_begin(n_slots + 1);
   raft::update_host(h_slot_begin.data(), slot_begin.data(), n_slots + 1, stream);
@@ -439,8 +427,7 @@ inline void assign_then_sort_round(
                         vals.data());
   }
 
-  const int64_t n_invalid = thrust::count(
-    raft::resource::get_thrust_policy(res), keys.data(), keys.data() + n_total, kInvalidId);
+  const int64_t n_invalid = count_equal(res, keys.data(), n_total, kInvalidId);
   group_pairs_into_runs(res, keys, vals, n_total, n_total - n_invalid, slot_bucket, out);
 }
 
@@ -541,9 +528,7 @@ inline auto ball_carve(raft::resources const& res,
   // Seed with a single run holding every point in id order.
   runs cur(stream);
   cur.members.resize(n_rows, stream);
-  raft::linalg::map_offset(res,
-                           raft::make_device_vector_view<id_t, int64_t>(cur.members.data(), n_rows),
-                           raft::cast_op<id_t>{});
+  iota_u32_device(stream, cur.members.data(), n_rows);
   set_layout(res, cur, std::vector<int64_t>{0, n_rows}, std::vector<int64_t>{0});
 
   // A dataset that already fits in one leaf needs no carving.

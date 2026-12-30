@@ -22,6 +22,8 @@
 #include "../selection/select_k_detail.hpp"
 #include "../util/kvikio_serialize.hpp"
 #include "../util/serialize_validation.hpp"
+#include "all_neighbors/all_neighbors_kernels.hpp"
+#include "all_neighbors/all_neighbors_launch.hpp"
 #include "detail/brute_force_kernels.hpp"
 #include "detail/brute_force_sparse_select_k.cuh"
 #include "detail/faiss_distance_utils.h"
@@ -371,6 +373,257 @@ void search(raft::resources const& handle,
     .run();
 }
 }  // namespace cuvs::neighbors::brute_force
+
+namespace cuvs::neighbors::detail::reachability {
+using std::max;
+//  Functor to post-process distances into reachability space
+template <typename value_idx, typename value_t>
+struct ReachabilityPostProcess {
+  __device__ __forceinline__ value_t operator()(value_t value, value_idx row, value_idx col) const
+  {
+    return max(core_dists[col], max(core_dists[row], alpha * value));
+  }
+
+  const value_t* core_dists;
+  value_t alpha;
+  size_t n;  // size of core_dists array
+};
+
+}  // namespace cuvs::neighbors::detail::reachability
+
+namespace cuvs::neighbors::all_neighbors::detail {
+
+void launch_merge_subgraphs(raft::resources const& res,
+                            size_t k,
+                            size_t num_data_in_cluster,
+                            int64_t* inverted_indices_d,
+                            float* global_distances,
+                            float* batch_distances_d,
+                            int64_t* global_neighbors,
+                            int64_t* batch_neighbors_d,
+                            bool select_min,
+                            bool sweep_all)
+{
+  RAFT_EXPECTS(k <= 1024, "The degree of knn is too large (%lu). It must be smaller than 1024", k);
+  auto stream = raft::resource::get_cuda_stream(res).get();
+
+#pragma omp critical  // for omp-using multi-gpu purposes
+  {
+    launch_merge_subgraphs(stream,
+                           k,
+                           num_data_in_cluster,
+                           inverted_indices_d,
+                           global_distances,
+                           batch_distances_d,
+                           global_neighbors,
+                           batch_neighbors_d,
+                           select_min,
+                           sweep_all);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    raft::resource::sync_stream(res);
+  }
+}
+
+void launch_shift_right_one_indices(
+  raft::resources const& res, raft::device_matrix_view<int64_t, int64_t, raft::row_major> indices)
+{
+  const int64_t n_rows = indices.extent(0);
+  const int64_t n_cols = indices.extent(1);
+  if (n_rows <= 0 || n_cols <= 0) { return; }
+  shift_indices(res, indices.data_handle(), n_rows, n_cols);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void launch_shift_right_one_distances(
+  raft::resources const& res,
+  raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+  const float* col0_ptr,
+  float fill_val)
+{
+  const int64_t n_rows = distances.extent(0);
+  const int64_t n_cols = distances.extent(1);
+  if (n_rows <= 0 || n_cols <= 0) { return; }
+  shift_distances(res, distances.data_handle(), n_rows, n_cols, col0_ptr, fill_val);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void launch_fill_device(raft::resources const& res, int64_t* dst, size_t n, int64_t val)
+{
+  if (n == 0) { return; }
+  fill(dst, n, val, raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void launch_fill_device(raft::resources const& res, float* dst, size_t n, float val)
+{
+  if (n == 0) { return; }
+  fill(dst, n, val, raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void launch_core_distances(
+  raft::resources const& res, float* distances, size_t k, size_t num_rows, float* core_dists)
+{
+  core_distances(distances, k, num_rows, core_dists, raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+void launch_brute_force_reachability(
+  raft::resources const& handle,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+  size_t k,
+  float* distances,
+  int64_t* indices,
+  cuvs::distance::DistanceType metric,
+  const float* core_dists,
+  float alpha,
+  size_t n_core)
+{
+  using namespace cuvs::neighbors::detail;
+  size_t n = dataset.extent(0), d = dataset.extent(1);
+  size_t tile_rows = 0, tile_cols = 0;
+  auto stream = raft::resource::get_cuda_stream(handle);
+  faiss_select::chooseTileSize(n, std::max(n, k), d, sizeof(float), true, tile_rows, tile_cols);
+  if (tile_rows < n) {
+    size_t alignment = 256 / std::gcd<size_t>(256, d * sizeof(float));
+    tile_rows        = tile_rows / alignment * alignment;
+  }
+  tile_cols = std::max(tile_cols, k);
+  rmm::device_uvector<float> temp_distances(tile_rows * tile_cols, stream);
+  rmm::device_uvector<float> norms(n, stream);
+  const bool cosine    = metric == cuvs::distance::DistanceType::CosineExpanded;
+  const bool take_sqrt = metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+  cuvs::core::detail::row_l2_norm(handle, dataset.data_handle(), norms.data(), n, d, cosine);
+  // distances/indices
+  size_t num_col_tiles = raft::div_rounding_up_safe(n, tile_cols);
+  size_t temp_out_cols = k * num_col_tiles;
+
+  // the final column tile could have less than 'k' items in it
+  // in which case the number of columns here is too high in the temp output.
+  // adjust if necessary
+  auto last_col_tile_size = n % tile_cols;
+  if (last_col_tile_size && (last_col_tile_size < k)) { temp_out_cols -= k - last_col_tile_size; }
+
+  // Only used when the index is split into column tiles, to merge each tile's top-k.
+  size_t temp_out_size = tile_cols != n ? tile_rows * temp_out_cols : 0;
+  rmm::device_uvector<float> temp_out_distances(temp_out_size, stream);
+  rmm::device_uvector<int64_t> temp_out_indices(temp_out_size, stream);
+
+  bool select_min = cuvs::distance::is_min_close(metric);
+
+  for (size_t i = 0; i < n; i += tile_rows) {
+    size_t current_query_size = std::min(tile_rows, n - i);
+
+    for (size_t j = 0; j < n; j += tile_cols) {
+      size_t current_centroid_size = std::min(tile_cols, n - j);
+      size_t current_k             = std::min(current_centroid_size, k);
+
+      cuvs::distance::pairwise_distance(
+        handle,
+        raft::make_device_matrix_view<const float, int64_t>(
+          dataset.data_handle() + i * d, current_query_size, d),
+        raft::make_device_matrix_view<const float, int64_t>(
+          dataset.data_handle() + j * d, current_centroid_size, d),
+        raft::make_device_matrix_view<float, int64_t>(
+          temp_distances.data(), current_query_size, current_centroid_size),
+        cuvs::distance::DistanceType::InnerProduct);
+      // Reachability changes which neighbors win, so apply it before each tile's selection.
+      apply_reachability(temp_distances.data(),
+                         norms.data(),
+                         core_dists,
+                         i,
+                         j,
+                         current_query_size,
+                         current_centroid_size,
+                         alpha,
+                         cosine,
+                         take_sqrt,
+                         stream.get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      std::optional<raft::device_matrix_view<const int64_t, int64_t, raft::row_major>>
+        null_optional = std::nullopt;
+      cuvs::selection::select_k(
+        handle,
+        raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+          temp_distances.data(), current_query_size, current_centroid_size),
+        null_optional,
+        raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          distances + i * k, current_query_size, current_k),
+        raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+          indices + i * k, current_query_size, current_k),
+        select_min,
+        true);
+      if (tile_cols != n) {
+        RAFT_CUDA_TRY(bf_scatter_tile_topk(distances + i * k,
+                                           indices + i * k,
+                                           temp_out_distances.data(),
+                                           temp_out_indices.data(),
+                                           static_cast<int64_t>(current_query_size),
+                                           static_cast<int64_t>(current_k),
+                                           static_cast<int64_t>(temp_out_cols),
+                                           static_cast<int64_t>(j * k / tile_cols),
+                                           static_cast<int64_t>(j),
+                                           stream.get()));
+      }
+    }
+
+    if (n < k) {
+      // if we have less than k items in the index, the single column tile already holds all n
+      // neighbors in sorted order. Copy them to the front of each k-wide output row and fill out
+      // the rest to indicate that we are missing items
+      const float* in_distances = temp_out_distances.data();
+      const int64_t* in_indices = temp_out_indices.data();
+      float missing_distance =
+        select_min ? std::numeric_limits<float>::max() : std::numeric_limits<float>::lowest();
+
+      RAFT_CUDA_TRY(bf_fill_missing_neighbors(in_distances,
+                                              in_indices,
+                                              distances + i * k,
+                                              indices + i * k,
+                                              static_cast<int64_t>(current_query_size),
+                                              static_cast<int64_t>(n),
+                                              static_cast<int64_t>(k),
+                                              missing_distance,
+                                              stream.get()));
+    } else if (tile_cols != n) {
+      // select the actual top-k items here from the temporary output
+      cuvs::selection::select_k(
+        handle,
+        raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+          temp_out_distances.data(), current_query_size, temp_out_cols),
+        raft::make_device_matrix_view<const int64_t, int64_t, raft::row_major>(
+          temp_out_indices.data(), current_query_size, temp_out_cols),
+        raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          distances + i * k, current_query_size, k),
+        raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+          indices + i * k, current_query_size, k),
+        select_min,
+        true);
+    }
+  }
+}
+void launch_nn_descent_reachability(nn_descent::detail::GNND<const float, int>& nnd_builder,
+                                    const float* data,
+                                    int nrow,
+                                    int* output_graph,
+                                    bool return_distances,
+                                    float* output_distances,
+                                    const float* core_dists,
+                                    float alpha,
+                                    size_t n_core)
+{
+  using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<int, float>;
+  nnd_builder.build(data,
+                    nrow,
+                    output_graph,
+                    return_distances,
+                    output_distances,
+                    ReachabilityPP{core_dists, alpha, n_core});
+}
+
+}  // namespace cuvs::neighbors::all_neighbors::detail
+
+#include <cuvs/core/cuda_fp16.hpp>
 
 #include "detail/brute_force_inst.cuh"
 

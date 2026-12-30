@@ -1408,7 +1408,7 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/kde_double.cu
     src/distance/kde_float.cu
     src/distance/sparse_distance_kernels.cu
-    src/neighbors/all_neighbors/all_neighbors.cu
+    src/neighbors/all_neighbors/all_neighbors_kernels.cu
     src/neighbors/ball_cover/registers_kernels.cu
     src/neighbors/epsilon_neighborhood.cu
     src/neighbors/brute_force_select_f32_unexp.cu
@@ -1456,13 +1456,13 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/detail/nn_descent_local_join_u8_i8.cu
     ${refine_device_inst_files}
     ${refine_host_inst_files}
-    src/neighbors/scann/scann_build_float.cu
-    src/neighbors/scann/scann_serialize_float.cu
+    src/neighbors/scann/scann_build_kernels.cu
     src/neighbors/sample_filter.cu
     src/neighbors/tiered_index.cu
     src/neighbors/graph_build_host.cpp
     src/neighbors/vamana_build_kernels.cu
-    src/neighbors/gpipnn_build.cu
+    src/neighbors/gpipnn_build_kernels.cu
+    src/neighbors/neighbors_index_host.cpp
     src/preprocessing/preprocessing_misc.cpp
     src/preprocessing/preprocessing_small_kernels.cu
     src/preprocessing/quantize/bbq_kernels.cu

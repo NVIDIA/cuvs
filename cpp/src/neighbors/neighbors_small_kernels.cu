@@ -55,6 +55,41 @@ cudaError_t launch_csr_row_slice_indptr_shift(const int* indptr,
 
 }  // namespace cuvs::neighbors::detail
 
+namespace cuvs::neighbors::experimental::scann::detail {
+namespace {
+
+__global__ void interleave_scann_labels_kernel(const uint32_t* labels,
+                                               const uint32_t* soar_labels,
+                                               int* combined_labels,
+                                               int64_t n_labels)
+{
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_labels) { return; }
+  const int label = static_cast<int>(labels[idx]);
+  int soar_label  = static_cast<int>(soar_labels[idx]);
+  if (label == soar_label) { soar_label = -1; }
+  combined_labels[2 * idx]     = label;
+  combined_labels[2 * idx + 1] = soar_label;
+}
+
+}  // namespace
+
+CUVS_EXPORT cudaError_t launch_interleave_scann_labels(const uint32_t* labels,
+                                                       const uint32_t* soar_labels,
+                                                       int* combined_labels,
+                                                       int64_t n_labels,
+                                                       cudaStream_t stream)
+{
+  if (n_labels <= 0) { return cudaSuccess; }
+  constexpr int64_t kBlock = 256;
+  const unsigned int grid  = static_cast<unsigned int>((n_labels + kBlock - 1) / kBlock);
+  interleave_scann_labels_kernel<<<grid, static_cast<unsigned int>(kBlock), 0, stream>>>(
+    labels, soar_labels, combined_labels, n_labels);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::experimental::scann::detail
+
 namespace cuvs::neighbors::ball_cover::detail {
 
 namespace {

@@ -10,6 +10,7 @@
 #include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
 #include "../../neighbors/detail/vamana/macros.cuh"
 #include "../../neighbors/detail/vamana/vamana_structs.cuh"
+#include "../../neighbors/gpipnn_build_kernels.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/device/device_merge_sort.cuh>
@@ -385,3 +386,18 @@ cudaError_t sort_memberships(void* workspace,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail::merge_scaffold
+
+namespace cuvs::neighbors::experimental::gpipnn::build_detail {
+
+cudaError_t sort_pairs_large(void* temp,
+                             size_t& bytes,
+                             cub::DoubleBuffer<uint64_t>& keys,
+                             cub::DoubleBuffer<uint32_t>& vals,
+                             int64_t n,
+                             int bits,
+                             cudaStream_t stream)
+{
+  return cub::DeviceRadixSort::SortPairs(temp, bytes, keys, vals, n, 0, bits, stream);
+}
+
+}  // namespace cuvs::neighbors::experimental::gpipnn::build_detail

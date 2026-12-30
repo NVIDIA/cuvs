@@ -1123,6 +1123,7 @@ CUVS_INST_IVF_PQ_SEARCH_DETAIL(uint8_t);
 #include "ivf_common.cuh"
 #include "ivf_common_kernels.hpp"
 #include "ivf_sq/ivf_sq_serialize.cuh"
+#include "scann/detail/scann_serialize.cuh"
 #include <cstring>
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -1133,6 +1134,7 @@ CUVS_INST_IVF_PQ_SEARCH_DETAIL(uint8_t);
 #include <cuvs/neighbors/ivf_flat.hpp>
 #include <cuvs/neighbors/ivf_sq.hpp>
 #include <cuvs/neighbors/knn_merge_parts.hpp>
+#include <cuvs/neighbors/scann.hpp>
 #include <limits>
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -1763,6 +1765,30 @@ CUVS_INST_IVF_SQ_SERIALIZE(uint8_t);
 #undef CUVS_INST_IVF_SQ_SERIALIZE
 
 }  // namespace cuvs::neighbors::ivf_sq
+
+namespace cuvs::neighbors::experimental::scann {
+
+/**
+ * @defgroup ScaNN graph serialize/derserialize
+ * @{
+ */
+
+#define CUVS_INST_SCANN_SERIALIZE(DTYPE, IdxT)                                           \
+  void serialize(raft::resources const& handle,                                          \
+                 const std::string& file_prefix,                                         \
+                 const cuvs::neighbors::experimental::scann::index<DTYPE, IdxT>& index_) \
+  {                                                                                      \
+    cuvs::neighbors::experimental::scann::detail::serialize<DTYPE, IdxT>(                \
+      handle, file_prefix, index_);                                                      \
+  };
+
+CUVS_INST_SCANN_SERIALIZE(float, int64_t);
+
+/** @} */  // end group scann
+
+}  // namespace cuvs::neighbors::experimental::scann
+
+#undef CUVS_INST_SCANN_SERIALIZE
 
 namespace cuvs::neighbors {
 namespace {

@@ -11,16 +11,11 @@
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/kernel_launch.hpp>
 
 #include <rmm/device_uvector.hpp>
-
-#include <thrust/count.h>
-#include <thrust/fill.h>
 
 #include <algorithm>
 #include <vector>
@@ -130,10 +125,8 @@ inline auto leaf_pick_range(raft::resources const& res,
 
   rmm::device_uvector<id_t> sel_ids(n_members * k, stream);
   rmm::device_uvector<float> sel_dists(n_members * k, stream);
-  raft::matrix::fill(res,
-                     raft::make_device_vector_view<id_t, int64_t>(
-                       sel_ids.data(), static_cast<int64_t>(sel_ids.size())),
-                     kInvalidId);
+  static_assert(kInvalidId == ~id_t{0});
+  RAFT_CUDA_TRY(cudaMemsetAsync(sel_ids.data(), 0xff, sel_ids.size() * sizeof(id_t), stream));
 
   const id_t* members = leaves.members.data() + base;
   auto members_view   = raft::make_device_vector_view<const id_t, int64_t>(members, n_members);
@@ -165,10 +158,7 @@ inline auto leaf_pick_range(raft::resources const& res,
                       out.keys.data(),
                       out.targets.data());
 
-  const int64_t n_invalid = thrust::count(raft::resource::get_thrust_policy(res),
-                                          out.keys.data(),
-                                          out.keys.data() + n_slots,
-                                          kInvalidKey);
+  const int64_t n_invalid = count_equal(res, out.keys.data(), n_slots, kInvalidKey);
   out.n_valid             = n_slots - n_invalid;
   return out;
 }

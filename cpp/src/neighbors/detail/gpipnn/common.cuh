@@ -7,25 +7,24 @@
 
 #include <cuvs/neighbors/gpipnn.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
 #include <raft/core/detail/macros.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
-#include <cub/device/device_reduce.cuh>
 #include <cub/util_type.cuh>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
@@ -177,31 +176,76 @@ __device__ inline void emit_rank(uint64_t key,
  * maximum and forcing a scale that crushes everything else to zero. The sanitizing step is
  * idempotent, so it is safe to apply on partial results as the reduction combines them.
  */
-struct finite_max_abs_op {
-  __host__ __device__ auto operator()(float a, float b) const -> float
-  {
-    const float x = isfinite(a) ? fabsf(a) : 0.0f;
-    const float y = isfinite(b) ? fabsf(b) : 0.0f;
-    return fmaxf(x, y);
+RAFT_KERNEL finite_max_abs_kernel(const float* data, int64_t n, uint32_t* out_bits)
+{
+  float local_max      = 0.0f;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const float v = data[i];
+    if (isfinite(v)) { local_max = fmaxf(local_max, fabsf(v)); }
   }
-};
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, offset));
+  }
+  if ((threadIdx.x & 31) == 0 && local_max > 0.0f) {
+    atomicMax(out_bits, __float_as_uint(local_max));
+  }
+}
 
 /** Largest finite magnitude in `[data, data + n)`, or 0 when there is none. */
 inline auto finite_max_abs(raft::resources const& res, const float* data, int64_t n) -> float
 {
+  if (n <= 0) { return 0.0f; }
   auto stream = raft::resource::get_cuda_stream(res).get();
-  rmm::device_uvector<float> out(1, stream);
-  size_t bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
-    nullptr, bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
-  rmm::device_uvector<char> workspace(bytes, stream);
-  RAFT_CUDA_TRY(cub::DeviceReduce::Reduce(
-    workspace.data(), bytes, data, out.data(), n, finite_max_abs_op{}, 0.0f, stream));
+  rmm::device_uvector<uint32_t> out(1, stream);
+  RAFT_CUDA_TRY(cudaMemsetAsync(out.data(), 0, sizeof(uint32_t), stream));
+  constexpr int kThreads = 256;
+  const int blocks =
+    static_cast<int>(std::min<int64_t>((n + kThreads - 1) / kThreads, int64_t{1024}));
+  finite_max_abs_kernel<<<blocks, kThreads, 0, stream>>>(data, n, out.data());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-  float max_abs = 0.0f;
-  raft::copy(&max_abs, out.data(), 1, stream);
+  uint32_t max_bits = 0;
+  raft::copy(&max_bits, out.data(), 1, stream);
   raft::resource::sync_stream(res);
+  float max_abs = 0.0f;
+  std::memcpy(&max_abs, &max_bits, sizeof(float));
   return max_abs;
+}
+
+template <typename T>
+RAFT_KERNEL count_equal_kernel(const T* data, int64_t n, T target, unsigned long long* out)
+{
+  unsigned long long local_cnt = 0;
+  const int64_t stride         = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    local_cnt += static_cast<unsigned long long>(data[i] == target);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, offset);
+  }
+  if ((threadIdx.x & 31) == 0 && local_cnt > 0) { atomicAdd(out, local_cnt); }
+}
+
+template <typename T>
+inline auto count_equal(raft::resources const& res, const T* data, int64_t n, T target) -> int64_t
+{
+  if (n <= 0) { return 0; }
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  rmm::device_uvector<unsigned long long> out(1, stream);
+  RAFT_CUDA_TRY(cudaMemsetAsync(out.data(), 0, sizeof(unsigned long long), stream));
+  constexpr int kThreads = 256;
+  const int blocks =
+    static_cast<int>(std::min<int64_t>((n + kThreads - 1) / kThreads, int64_t{1024}));
+  count_equal_kernel<<<blocks, kThreads, 0, stream>>>(data, n, target, out.data());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+  unsigned long long count = 0;
+  raft::copy(&count, out.data(), 1, stream);
+  raft::resource::sync_stream(res);
+  return static_cast<int64_t>(count);
 }
 
 /**
@@ -244,20 +288,18 @@ inline auto half_cast_scale(float max_abs) -> float
  * caller's to begin with and the conversion is not what lost them.
  */
 template <typename T>
-struct half_cast_op {
-  float scale     = 1.0f;
-  int* overflowed = nullptr;
-
-  __device__ auto operator()(T x) const -> half
-  {
-    const float v = static_cast<float>(x) * scale;
-    const half h  = __float2half(v);
-    if (overflowed != nullptr && isfinite(v) && !isfinite(__half2float(h))) {
-      atomicOr(overflowed, 1);
-    }
-    return h;
+RAFT_KERNEL cast_to_half_kernel(
+  const T* __restrict__ src, half* __restrict__ dst, int64_t n, float scale, int* overflowed)
+{
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) { return; }
+  const float v = static_cast<float>(src[idx]) * scale;
+  const half h  = __float2half(v);
+  if (overflowed != nullptr && isfinite(v) && !isfinite(__half2float(h))) {
+    atomicOr(overflowed, 1);
   }
-};
+  dst[idx] = h;
+}
 
 template <typename T>
 void cast_to_half(raft::resources const& res,
@@ -267,10 +309,87 @@ void cast_to_half(raft::resources const& res,
                   float scale     = 1.0f,
                   int* overflowed = nullptr)
 {
-  raft::linalg::map(res,
-                    raft::make_device_vector_view<half, int64_t>(dst, n),
-                    half_cast_op<T>{scale, overflowed},
-                    raft::make_device_vector_view<const T, int64_t>(src, n));
+  if (n <= 0) { return; }
+  auto stream = raft::resource::get_cuda_stream(res).get();
+  if constexpr (std::is_same_v<T, half>) {
+    if (scale == 1.0f && overflowed == nullptr) {
+      RAFT_CUDA_TRY(cudaMemcpyAsync(
+        dst, src, static_cast<size_t>(n) * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+      return;
+    }
+  }
+  constexpr int kThreads = 256;
+  const int64_t blocks   = (n + kThreads - 1) / kThreads;
+  cast_to_half_kernel<T><<<blocks, kThreads, 0, stream>>>(src, dst, n, scale, overflowed);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template <typename T>
+RAFT_KERNEL fill_value_kernel(T* __restrict__ dst, int64_t n, T val)
+{
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) { dst[idx] = val; }
+}
+
+template <typename T>
+inline void fill_device_value(cudaStream_t stream, T* dst, int64_t n, T val)
+{
+  if (n <= 0) { return; }
+  constexpr int kThreads = 256;
+  fill_value_kernel<T><<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(dst, n, val);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+RAFT_KERNEL iota_u32_kernel(id_t* __restrict__ dst, int64_t n)
+{
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) { dst[idx] = static_cast<id_t>(idx); }
+}
+
+inline void iota_u32_device(cudaStream_t stream, id_t* dst, int64_t n)
+{
+  if (n <= 0) { return; }
+  constexpr int kThreads = 256;
+  iota_u32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(dst, n);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template <typename KeyT>
+RAFT_KERNEL lower_bound_shifted_kernel(const KeyT* __restrict__ sorted_keys,
+                                       int64_t n_valid,
+                                       int64_t n_queries,
+                                       int shift,
+                                       int64_t* __restrict__ out_pos)
+{
+  const int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q >= n_queries) { return; }
+  const KeyT target = static_cast<KeyT>(q) << shift;
+  int64_t lo        = 0;
+  int64_t hi        = n_valid;
+  while (lo < hi) {
+    const int64_t mid = lo + ((hi - lo) >> 1);
+    if (sorted_keys[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  out_pos[q] = lo;
+}
+
+template <typename KeyT>
+inline void lower_bound_shifted_device(cudaStream_t stream,
+                                       const KeyT* sorted_keys,
+                                       int64_t n_valid,
+                                       int64_t n_queries,
+                                       int shift,
+                                       int64_t* out_pos)
+{
+  if (n_queries <= 0) { return; }
+  constexpr int kThreads = 256;
+  lower_bound_shifted_kernel<KeyT><<<(n_queries + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+    sorted_keys, n_valid, n_queries, shift, out_pos);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 /**
@@ -344,7 +463,7 @@ RAFT_KERNEL normalize_rows_to_half_kernel(const T* __restrict__ src,
  */
 inline void row_norms(const half* data, int64_t n_rows, int64_t dim, float* norms, cudaStream_t s)
 {
-  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(norms, data, dim, n_rows, s);
+  cuvs::core::detail::row_l2_norm(s, data, norms, n_rows, dim, false);
 }
 
 /**
