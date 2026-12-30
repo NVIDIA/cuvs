@@ -1541,6 +1541,9 @@ if(NOT BUILD_CPU_ONLY)
     src/core/bitset.cu
     src/core/bloom_filter.cu
     src/core/roaring_allowlist.cu
+    src/core/detail/cub_histogram_scan_reduce.cu
+    src/core/detail/cub_sort_select.cu
+    src/core/detail/shared_thrust_ops.cu
     src/neighbors/roaring_bitmap_filter.cu
     src/core/omp_wrapper.cpp
     src/util/file_io.cpp

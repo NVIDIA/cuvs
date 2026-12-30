@@ -1,0 +1,395 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "shared_thrust_ops.hpp"
+#include <cuvs/core/export.hpp>
+
+#include <raft/core/error.hpp>
+#include <raft/core/kvp.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/reduction.cuh>
+
+#include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
+#include <rmm/exec_policy.hpp>
+
+#include <cub/device/device_merge_sort.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
+#include <cub/device/device_segmented_sort.cuh>
+#include <cub/warp/warp_reduce.cuh>
+#include <cuda/functional>
+#include <cuda/iterator>
+#include <cuda/stream>
+#include <curand_philox4x32_x.h>
+#include <thrust/binary_search.h>
+#include <thrust/copy.h>
+#include <thrust/fill.h>
+#include <thrust/for_each.h>
+#include <thrust/gather.h>
+#include <thrust/scatter.h>
+#include <thrust/sequence.h>
+#include <thrust/tabulate.h>
+#include <thrust/transform.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+namespace cuvs::core::detail::shared_ops {
+namespace {
+
+template <typename IdxT, typename DataT>
+using KvpT = raft::KeyValuePair<IdxT, DataT>;
+
+template <typename IntT>
+struct int_to_scaled_float_op {
+  float scale;
+  __device__ __forceinline__ float operator()(IntT v) const
+  {
+    return static_cast<float>(v) * scale;
+  }
+};
+
+template <typename ScoreInT>
+struct postprocess_distances_op {
+  bool take_sqrt;
+  float scale;
+  __device__ __forceinline__ float operator()(ScoreInT x) const
+  {
+    float v = static_cast<float>(x);
+    if (take_sqrt) { v = sqrtf(v); }
+    if (scale != 1.0f) { v *= scale; }
+    return v;
+  }
+};
+
+struct sorted_transition_op {
+  const int64_t* sorted;
+  __device__ __forceinline__ int64_t operator()(size_t i) const
+  {
+    return (i > 0 && sorted[i] != sorted[i - 1]) ? int64_t{1} : int64_t{0};
+  }
+};
+
+struct is_non_finite_u32_op {
+  __device__ __forceinline__ uint32_t operator()(float v) const
+  {
+    return (isnan(v) || isinf(v)) ? 1u : 0u;
+  }
+};
+
+}  // namespace
+
+void fill_f32(float* dst, size_t n, float val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, n, val);
+}
+
+void fill_f64(double* dst, size_t n, double val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, n, val);
+}
+
+void fill_i32(int* dst, size_t n, int val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, n, val);
+}
+
+void fill_u32(uint32_t* dst, size_t n, uint32_t val, cudaStream_t stream)
+{
+  fill_i32(reinterpret_cast<int*>(dst), n, static_cast<int>(val), stream);
+}
+
+void fill_i64(int64_t* dst, size_t n, int64_t val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, n, val);
+}
+
+void fill_kvp_f32_i32(void* dst, size_t n, int key, float val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                 static_cast<KvpT<int, float>*>(dst),
+                 n,
+                 KvpT<int, float>{key, val});
+}
+
+void fill_kvp_f32_i64(void* dst, size_t n, int64_t key, float val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                 static_cast<KvpT<int64_t, float>*>(dst),
+                 n,
+                 KvpT<int64_t, float>{key, val});
+}
+
+void fill_kvp_f64_i32(void* dst, size_t n, int key, double val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                 static_cast<KvpT<int, double>*>(dst),
+                 n,
+                 KvpT<int, double>{key, val});
+}
+
+void fill_kvp_f64_i64(void* dst, size_t n, int64_t key, double val, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::fill_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                 static_cast<KvpT<int64_t, double>*>(dst),
+                 n,
+                 KvpT<int64_t, double>{key, val});
+}
+
+void sequence_i64(int64_t* dst, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::sequence(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, dst + n, int64_t{0});
+}
+
+void sequence_u32(uint32_t* dst, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::sequence(rmm::exec_policy_nosync(cuda::stream_ref{stream}), dst, dst + n, uint32_t{0});
+}
+
+void cast_i32_to_i64(int64_t* dst, const int* src, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::copy(rmm::exec_policy_nosync(cuda::stream_ref{stream}), src, src + n, dst);
+}
+
+void cast_f16_to_f32(float* dst, const half* src, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    src,
+                    src + n,
+                    dst,
+                    [] __device__(half x) -> float { return __half2float(x); });
+}
+
+void cast_f32_to_f16(half* dst, const float* src, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    src,
+                    src + n,
+                    dst,
+                    [] __device__(float x) -> half { return __float2half(x); });
+}
+
+void cast_i8_to_f32(float* dst, const int8_t* src, size_t n, float scale, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    src,
+                    src + n,
+                    dst,
+                    int_to_scaled_float_op<int8_t>{scale});
+}
+
+void cast_u8_to_f32(float* dst, const uint8_t* src, size_t n, float scale, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    src,
+                    src + n,
+                    dst,
+                    int_to_scaled_float_op<uint8_t>{scale});
+}
+
+void add_arrays_f32(float* out, const float* a, const float* b, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}), a, a + n, b, out, cuda::std::plus<float>{});
+}
+
+void add_arrays_f64(double* out, const double* a, const double* b, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}), a, a + n, b, out, cuda::std::plus<double>{});
+}
+
+void add_arrays_u32(
+  uint32_t* out, const uint32_t* a, const uint32_t* b, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    a,
+                    a + n,
+                    b,
+                    out,
+                    cuda::std::plus<uint32_t>{});
+}
+
+void add_arrays_u64(unsigned long long* out,
+                    const unsigned long long* a,
+                    const unsigned long long* b,
+                    size_t n,
+                    cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    a,
+                    a + n,
+                    b,
+                    out,
+                    cuda::std::plus<unsigned long long>{});
+}
+
+void gather_f32_i64(float* out, const float* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::gather(rmm::exec_policy_nosync(cuda::stream_ref{stream}), map, map + n, in, out);
+}
+
+void gather_i64_i64(
+  int64_t* out, const int64_t* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::gather(rmm::exec_policy_nosync(cuda::stream_ref{stream}), map, map + n, in, out);
+}
+
+void scatter_f32_i64(float* out, const float* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::scatter(rmm::exec_policy_nosync(cuda::stream_ref{stream}), in, in + n, map, out);
+}
+
+void scatter_i64_i64(
+  int64_t* out, const int64_t* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::scatter(rmm::exec_policy_nosync(cuda::stream_ref{stream}), in, in + n, map, out);
+}
+
+void fill_modulo_u32(uint32_t* out, size_t n, size_t mod, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::tabulate(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+    out,
+    out + n,
+    [mod] __device__(size_t tid) -> uint32_t { return static_cast<uint32_t>(tid % mod); });
+}
+
+void fill_modulo_i64(int64_t* out, size_t n, size_t mod, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::tabulate(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+    out,
+    out + n,
+    [mod] __device__(size_t tid) -> int64_t { return static_cast<int64_t>(tid % mod); });
+}
+
+void fill_div_i64(int64_t* out, size_t n, size_t denom, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::tabulate(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+    out,
+    out + n,
+    [denom] __device__(size_t tid) -> int64_t { return static_cast<int64_t>(tid / denom); });
+}
+
+void postprocess_distances_f32(
+  float* out, const float* in, size_t n, bool take_sqrt, float scale, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    in,
+                    in + n,
+                    out,
+                    postprocess_distances_op<float>{take_sqrt, scale});
+}
+
+void postprocess_distances_f16_to_f32(
+  float* out, const half* in, size_t n, bool take_sqrt, float scale, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    in,
+                    in + n,
+                    out,
+                    postprocess_distances_op<half>{take_sqrt, scale});
+}
+
+void reduce_max_i32(const int* data, size_t n, int* out_max, cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  size_t ws_bytes = 0;
+  RAFT_CUDA_TRY(
+    cub::DeviceReduce::Max(nullptr, ws_bytes, data, out_max, static_cast<int64_t>(n), stream));
+  rmm::device_uvector<char> ws(ws_bytes, stream);
+  RAFT_CUDA_TRY(
+    cub::DeviceReduce::Max(ws.data(), ws_bytes, data, out_max, static_cast<int64_t>(n), stream));
+}
+
+void count_unique_sorted_i64(const int64_t* sorted,
+                             size_t n,
+                             int64_t* d_transitions,
+                             cudaStream_t stream)
+{
+  if (n == 0) {
+    RAFT_CUDA_TRY(cudaMemsetAsync(d_transitions, 0, sizeof(int64_t), stream));
+    return;
+  }
+  auto iter =
+    cuda::transform_iterator(cuda::counting_iterator<size_t>(0), sorted_transition_op{sorted});
+  size_t ws_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceReduce::Sum(
+    nullptr, ws_bytes, iter, d_transitions, static_cast<int64_t>(n), stream));
+  rmm::device_uvector<char> ws(ws_bytes, stream);
+  RAFT_CUDA_TRY(cub::DeviceReduce::Sum(
+    ws.data(), ws_bytes, iter, d_transitions, static_cast<int64_t>(n), stream));
+}
+
+cudaError_t any_non_finite_f32(cudaStream_t stream,
+                               const float* data,
+                               int64_t count,
+                               uint32_t* d_found)
+{
+  if (count <= 0) { return cudaSuccess; }
+  auto it      = cuda::transform_iterator(data, is_non_finite_u32_op{});
+  size_t bytes = 0;
+  auto err     = cub::DeviceReduce::Reduce(
+    nullptr, bytes, it, d_found, count, cuda::maximum<uint32_t>{}, 0u, stream);
+  if (err != cudaSuccess) { return err; }
+  rmm::device_buffer temp(bytes, cuda::stream_ref{stream});
+  return cub::DeviceReduce::Reduce(
+    temp.data(), bytes, it, d_found, count, cuda::maximum<uint32_t>{}, 0u, stream);
+}
+
+}  // namespace cuvs::core::detail::shared_ops
+
+namespace cuvs::core::detail::shared_ops {
+
+void landmark_lower_bound_i64(
+  const uint64_t* keys, int64_t m, int64_t landmarks, int64_t* indptr, cudaStream_t stream)
+{
+  auto exec = rmm::exec_policy_nosync(cuda::stream_ref{stream});
+  if (landmarks > 0) {
+    auto q_begin = cuda::transform_iterator(
+      cuda::counting_iterator<int64_t>{0}, [] __host__ __device__(int64_t l) -> uint64_t {
+        return static_cast<uint64_t>(static_cast<uint32_t>(l)) << 32;
+      });
+    thrust::lower_bound(exec, keys, keys + m, q_begin, q_begin + landmarks, indptr);
+  }
+  thrust::fill_n(exec, indptr + landmarks, 1, m);
+}
+
+}  // namespace cuvs::core::detail::shared_ops
