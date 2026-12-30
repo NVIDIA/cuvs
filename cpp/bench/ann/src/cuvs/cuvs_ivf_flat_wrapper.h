@@ -13,7 +13,6 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <algorithm>
@@ -173,15 +172,9 @@ void cuvs_ivf_flat<T, IdxT>::search(
 {
   static_assert(std::is_integral_v<algo_base::index_type>);
   static_assert(std::is_integral_v<IdxT>);
+  static_assert(sizeof(IdxT) == sizeof(algo_base::index_type));
 
-  IdxT* neighbors_idx_t;
-  std::optional<rmm::device_uvector<IdxT>> neighbors_storage{std::nullopt};
-  if constexpr (sizeof(IdxT) == sizeof(algo_base::index_type)) {
-    neighbors_idx_t = reinterpret_cast<IdxT*>(neighbors);
-  } else {
-    neighbors_storage.emplace(batch_size * k, raft::resource::get_cuda_stream(handle_));
-    neighbors_idx_t = neighbors_storage->data();
-  }
+  auto* neighbors_idx_t = reinterpret_cast<IdxT*>(neighbors);
   cuvs::neighbors::ivf_flat::search(
     handle_,
     search_params_,
@@ -190,12 +183,5 @@ void cuvs_ivf_flat<T, IdxT>::search(
     raft::make_device_matrix_view<IdxT, int64_t>(neighbors_idx_t, batch_size, k),
     raft::make_device_matrix_view<float, int64_t>(distances, batch_size, k),
     *filter_);
-  if constexpr (sizeof(IdxT) != sizeof(algo_base::index_type)) {
-    raft::linalg::unaryOp(neighbors,
-                          neighbors_idx_t,
-                          batch_size * k,
-                          raft::cast_op<algo_base::index_type>(),
-                          raft::resource::get_cuda_stream(handle_));
-  }
 }
 }  // namespace cuvs::bench

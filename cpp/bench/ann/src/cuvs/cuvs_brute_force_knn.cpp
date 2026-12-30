@@ -5,17 +5,21 @@
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/brute_force.hpp>
 
+#include <raft/core/copy.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/transpose.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/random/rng.cuh>
-#include <raft/random/rng_state.hpp>
+#include <raft/util/cudart_utils.hpp>
 #include <raft/util/itertools.hpp>
 
-#include <chrono>
 #include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
+#include <random>
+#include <type_traits>
+#include <vector>
 
 namespace cuvs::neighbors::brute_force {
 
@@ -80,18 +84,11 @@ class BruteForceKNNBenchmark {
       cuvs_indices_(params_.num_queries * params_.k, stream_),
       cuvs_distances_(params_.num_queries * params_.k, stream_)
   {
-    raft::matrix::fill(
-      handle_,
-      raft::make_device_matrix_view(database.data(), params_.num_db_vecs, params_.dim),
-      T{0.0});
-    raft::matrix::fill(
-      handle_,
-      raft::make_device_matrix_view(search_queries.data(), params_.num_queries, params_.dim),
-      T{0.0});
-    raft::matrix::fill(
-      handle_,
-      raft::make_device_matrix_view(cuvs_distances_.data(), params_.num_queries, params_.k),
-      DistT{0.0});
+    RAFT_CUDA_TRY(cudaMemsetAsync(database.data(), 0, database.size() * sizeof(T), stream_));
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(search_queries.data(), 0, search_queries.size() * sizeof(T), stream_));
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(cuvs_distances_.data(), 0, cuvs_distances_.size() * sizeof(DistT), stream_));
   }
 
   void runBenchmark()
@@ -205,13 +202,28 @@ class BruteForceKNNBenchmark {
 
   void setUp()
   {
-    unsigned long long int seed = 1234ULL;
-    raft::random::RngState r(seed);
-
+    std::mt19937_64 gen(1234ULL);
     // JensenShannon distance requires positive values
-    T min_val = params_.metric == cuvs::distance::DistanceType::JensenShannon ? T(0.0) : T(-1.0);
-    uniform(handle_, r, database.data(), params_.num_db_vecs * params_.dim, min_val, T(1.0));
-    uniform(handle_, r, search_queries.data(), params_.num_queries * params_.dim, min_val, T(1.0));
+    float min_val = params_.metric == cuvs::distance::DistanceType::JensenShannon ? 0.0f : -1.0f;
+    std::uniform_real_distribution<float> dist(min_val, 1.0f);
+    auto fill_uniform = [&](T* dst, size_t n) {
+      constexpr size_t kChunk = 1 << 20;
+      std::vector<T> host_buf(std::min(n, kChunk));
+      for (size_t offset = 0; offset < n; offset += host_buf.size()) {
+        size_t chunk = std::min(host_buf.size(), n - offset);
+        for (size_t i = 0; i < chunk; ++i) {
+          if constexpr (std::is_same_v<T, half>) {
+            host_buf[i] = __float2half(dist(gen));
+          } else {
+            host_buf[i] = static_cast<T>(dist(gen));
+          }
+        }
+        raft::update_device(dst + offset, host_buf.data(), chunk, stream_);
+        raft::resource::sync_stream(handle_, stream_);
+      }
+    };
+    fill_uniform(database.data(), static_cast<size_t>(params_.num_db_vecs) * params_.dim);
+    fill_uniform(search_queries.data(), static_cast<size_t>(params_.num_queries) * params_.dim);
   }
 
  private:

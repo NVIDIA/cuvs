@@ -16,7 +16,6 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <type_traits>
@@ -133,15 +132,9 @@ void cuvs_ivf_rabitq<T, IdxT>::search(
 {
   static_assert(std::is_integral_v<algo_base::index_type>);
   static_assert(std::is_integral_v<IdxT>);
+  static_assert(sizeof(IdxT) == sizeof(algo_base::index_type));
 
-  IdxT* neighbors_idx;
-  std::optional<rmm::device_uvector<IdxT>> neighbors_storage{std::nullopt};
-  if constexpr (sizeof(IdxT) == sizeof(algo_base::index_type)) {
-    neighbors_idx = reinterpret_cast<IdxT*>(neighbors);
-  } else {
-    neighbors_storage.emplace(batch_size * k, raft::resource::get_cuda_stream(handle_));
-    neighbors_idx = neighbors_storage->data();
-  }
+  auto* neighbors_idx = reinterpret_cast<IdxT*>(neighbors);
 
   auto queries_view =
     raft::make_device_matrix_view<const T, int64_t>(queries, batch_size, dimension_);
@@ -150,13 +143,5 @@ void cuvs_ivf_rabitq<T, IdxT>::search(
 
   cuvs::neighbors::ivf_rabitq::search(
     handle_, search_params_, *index_, queries_view, neighbors_view, distances_view);
-
-  if constexpr (sizeof(IdxT) != sizeof(algo_base::index_type)) {
-    raft::linalg::unaryOp(neighbors,
-                          neighbors_idx,
-                          batch_size * k,
-                          raft::cast_op<algo_base::index_type>(),
-                          raft::resource::get_cuda_stream(handle_));
-  }
 }
 }  // namespace cuvs::bench

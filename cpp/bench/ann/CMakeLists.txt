@@ -82,7 +82,7 @@ endif()
 # ----------------------------------
 
 set(CUVS_FAISS_ENABLE_GPU ON)
-set(CUVS_USE_FAISS_STATIC ON)
+option(CUVS_USE_FAISS_STATIC "Build and statically link the FAISS library for benchmarks" OFF)
 
 if(BUILD_CPU_ONLY)
   set(CUVS_FAISS_ENABLE_GPU OFF)
@@ -141,6 +141,22 @@ endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS)
   include(cmake/thirdparty/get_faiss)
+  # Faiss unconditionally adds both generic `faiss` and `faiss_avx2` to `all`. Exclude its
+  # subdirectory from `all` so only `${CUVS_FAISS_TARGET}` linked by benchmark targets is built.
+  if(DEFINED faiss_SOURCE_DIR AND EXISTS "${faiss_SOURCE_DIR}")
+    set_property(DIRECTORY "${faiss_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+  endif()
+  if(NOT CUVS_USE_FAISS_STATIC AND TARGET ${CUVS_FAISS_TARGET})
+    set_target_properties(
+      ${CUVS_FAISS_TARGET} PROPERTIES INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../../lib"
+    )
+    install(
+      TARGETS ${CUVS_FAISS_TARGET}
+      COMPONENT ann_bench
+      LIBRARY DESTINATION bin/ann
+      RUNTIME DESTINATION bin/ann
+    )
+  endif()
 endif()
 
 # ##################################################################################################
@@ -181,10 +197,19 @@ function(ConfigureAnnBench)
             sqlite3
             Threads::Threads
             $<$<BOOL:${GPU_BUILD}>:CUDA::cudart_static>
+            $<$<BOOL:${GPU_BUILD}>:${CMAKE_DL_LIBS}>
             $<$<BOOL:${GPU_BUILD}>:rmm::rmm>
             $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
             $<TARGET_NAME_IF_EXISTS:conda_env>
   )
+
+  set(_ann_bench_build_rpath "\$ORIGIN")
+  if(CUVS_ANN_BENCH_USE_FAISS
+     AND NOT CUVS_USE_FAISS_STATIC
+     AND TARGET ${CUVS_FAISS_TARGET}
+  )
+    list(APPEND _ann_bench_build_rpath "$<TARGET_FILE_DIR:${CUVS_FAISS_TARGET}>")
+  endif()
 
   set_target_properties(
     ${BENCH_NAME}
@@ -195,8 +220,8 @@ function(ConfigureAnnBench)
                CUDA_STANDARD_REQUIRED ON
                POSITION_INDEPENDENT_CODE ON
                INTERFACE_POSITION_INDEPENDENT_CODE ON
-               BUILD_RPATH "\$ORIGIN"
-               INSTALL_RPATH "\$ORIGIN"
+               BUILD_RPATH "${_ann_bench_build_rpath}"
+               INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../../lib"
   )
 
   set(${ConfigureAnnBench_CXXFLAGS} ${CUVS_CXX_FLAGS} ${ConfigureAnnBench_CXXFLAGS})
@@ -246,36 +271,36 @@ endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_IVF_PQ)
   ConfigureAnnBench(
-    NAME CUVS_IVF_PQ PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_pq.cu LINKS cuvs
+    NAME CUVS_IVF_PQ PATH src/cuvs/cuvs_benchmark.cpp src/cuvs/cuvs_ivf_pq.cpp LINKS cuvs
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_IVF_FLAT)
   ConfigureAnnBench(
-    NAME CUVS_IVF_FLAT PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_flat.cu LINKS cuvs
+    NAME CUVS_IVF_FLAT PATH src/cuvs/cuvs_benchmark.cpp src/cuvs/cuvs_ivf_flat.cpp LINKS cuvs
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_IVF_RABITQ)
   ConfigureAnnBench(
-    NAME CUVS_IVF_RABITQ PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_rabitq.cu LINKS cuvs
+    NAME CUVS_IVF_RABITQ PATH src/cuvs/cuvs_benchmark.cpp src/cuvs/cuvs_ivf_rabitq.cpp LINKS cuvs
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_IVF_SQ)
   ConfigureAnnBench(
-    NAME CUVS_IVF_SQ PATH src/cuvs/cuvs_benchmark.cu src/cuvs/cuvs_ivf_sq.cu LINKS cuvs
+    NAME CUVS_IVF_SQ PATH src/cuvs/cuvs_benchmark.cpp src/cuvs/cuvs_ivf_sq.cpp LINKS cuvs
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE)
-  ConfigureAnnBench(NAME CUVS_BRUTE_FORCE PATH src/cuvs/cuvs_benchmark.cu LINKS cuvs)
+  ConfigureAnnBench(NAME CUVS_BRUTE_FORCE PATH src/cuvs/cuvs_benchmark.cpp LINKS cuvs)
 endif()
 
 if(CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE)
   ConfigureAnnBench(
     NAME CUVS_KNN_BRUTE_FORCE PATH
-    $<$<BOOL:${CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE}>:src/cuvs/cuvs_brute_force_knn.cu> LINKS cuvs
+    $<$<BOOL:${CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE}>:src/cuvs/cuvs_brute_force_knn.cpp> LINKS cuvs
   )
 endif()
 
@@ -284,18 +309,18 @@ if(CUVS_ANN_BENCH_USE_CUVS_CAGRA)
     NAME
     CUVS_CAGRA
     PATH
-    src/cuvs/cuvs_benchmark.cu
-    src/cuvs/cuvs_cagra_float.cu
-    src/cuvs/cuvs_cagra_half.cu
-    src/cuvs/cuvs_cagra_int8_t.cu
-    src/cuvs/cuvs_cagra_uint8_t.cu
+    src/cuvs/cuvs_benchmark.cpp
+    src/cuvs/cuvs_cagra_float.cpp
+    src/cuvs/cuvs_cagra_half.cpp
+    src/cuvs/cuvs_cagra_int8_t.cpp
+    src/cuvs/cuvs_cagra_uint8_t.cpp
     LINKS
     cuvs
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_CAGRA_HNSWLIB)
-  ConfigureAnnBench(NAME CUVS_CAGRA_HNSWLIB PATH src/cuvs/cuvs_cagra_hnswlib.cu LINKS cuvs)
+  ConfigureAnnBench(NAME CUVS_CAGRA_HNSWLIB PATH src/cuvs/cuvs_cagra_hnswlib.cpp LINKS cuvs)
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_MG)
@@ -303,10 +328,10 @@ if(CUVS_ANN_BENCH_USE_CUVS_MG)
     NAME
     CUVS_MG
     PATH
-    src/cuvs/cuvs_benchmark.cu
-    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_ivf_flat.cu>
-    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_ivf_pq.cu>
-    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_cagra.cu>
+    src/cuvs/cuvs_benchmark.cpp
+    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_ivf_flat.cpp>
+    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_ivf_pq.cpp>
+    $<$<BOOL:${CUVS_ANN_BENCH_USE_CUVS_MG}>:src/cuvs/cuvs_mg_cagra.cpp>
     LINKS
     cuvs
     nccl
@@ -317,79 +342,80 @@ message("CUVS_FAISS_TARGETS: ${CUVS_FAISS_TARGETS}")
 message("CUDAToolkit_LIBRARY_DIR: ${CUDAToolkit_LIBRARY_DIR}")
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_FLAT)
   ConfigureAnnBench(
-    NAME FAISS_CPU_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_IVF_FLAT)
   ConfigureAnnBench(
-    NAME FAISS_CPU_IVF_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_IVF_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_IVF_PQ)
   ConfigureAnnBench(
-    NAME FAISS_CPU_IVF_PQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_IVF_PQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_IVF_RABITQ)
   ConfigureAnnBench(
-    NAME FAISS_CPU_IVF_RABITQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_IVF_RABITQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS
+    ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_IVF_SQ)
   ConfigureAnnBench(
-    NAME FAISS_CPU_IVF_SQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_IVF_SQ PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_CPU_HNSW_FLAT)
   ConfigureAnnBench(
-    NAME FAISS_CPU_HNSW_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_CPU_HNSW_FLAT PATH src/faiss/faiss_cpu_benchmark.cpp LINKS ${CUVS_FAISS_CPU_TARGETS}
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_FLAT AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_IVF_FLAT PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
-    raft::raft
+    NAME FAISS_GPU_IVF_FLAT PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_PQ AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_IVF_PQ PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
-    raft::raft
+    NAME FAISS_GPU_IVF_PQ PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_IVF_SQ AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_IVF_SQ PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
-    raft::raft
+    NAME FAISS_GPU_IVF_SQ PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_FLAT AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_FLAT PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
+    NAME FAISS_GPU_FLAT PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS} cuvs
     raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_CAGRA AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_CAGRA PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
-    raft::raft
+    NAME FAISS_GPU_CAGRA PATH src/faiss/faiss_gpu_benchmark.cpp LINKS ${CUVS_FAISS_GPU_TARGETS}
+    cuvs raft::raft
   )
 endif()
 
 if(CUVS_ANN_BENCH_USE_FAISS_GPU_CAGRA_HNSW AND CUVS_FAISS_ENABLE_GPU)
   ConfigureAnnBench(
-    NAME FAISS_GPU_CAGRA_HNSW PATH src/faiss/faiss_gpu_benchmark.cu LINKS ${CUVS_FAISS_TARGETS}
-    raft::raft
+    NAME FAISS_GPU_CAGRA_HNSW PATH src/faiss/faiss_gpu_benchmark.cpp LINKS
+    ${CUVS_FAISS_GPU_TARGETS} cuvs raft::raft
   )
 endif()
 
@@ -410,12 +436,12 @@ if(CUVS_ANN_BENCH_USE_DISKANN)
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_VAMANA)
-  ConfigureAnnBench(NAME CUVS_VAMANA PATH src/cuvs/cuvs_vamana.cu LINKS cuvs diskann::diskann aio)
+  ConfigureAnnBench(NAME CUVS_VAMANA PATH src/cuvs/cuvs_vamana.cpp LINKS cuvs diskann::diskann aio)
 endif()
 
 if(CUVS_ANN_BENCH_USE_CUVS_CAGRA_DISKANN)
   ConfigureAnnBench(
-    NAME CUVS_CAGRA_DISKANN PATH src/cuvs/cuvs_cagra_diskann.cu LINKS cuvs diskann::diskann aio
+    NAME CUVS_CAGRA_DISKANN PATH src/cuvs/cuvs_cagra_diskann.cpp LINKS cuvs diskann::diskann aio
   )
 endif()
 
@@ -440,7 +466,7 @@ if(CUVS_ANN_BENCH_SINGLE_EXE)
                POSITION_INDEPENDENT_CODE ON
                INTERFACE_POSITION_INDEPENDENT_CODE ON
                BUILD_RPATH "\$ORIGIN"
-               INSTALL_RPATH "\$ORIGIN"
+               INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../../lib"
   )
   target_compile_definitions(
     ANN_BENCH
