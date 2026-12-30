@@ -18,11 +18,26 @@ conda install -c rapidsai -c conda-forge libcuvs cuda-version=12.9
 
 If you use locally built native libraries, make sure the directory containing `libcuvs.so` and `libcuvs_c.so` is on `LD_LIBRARY_PATH`.
 
-Java development also requires:
+Building the Java API from source also requires:
 
 1. Maven 3.10 or newer.
-2. JDK 22.
+2. JDK 22. Applications that only use the published artifacts can be compiled with an older JDK; see [JDK Compatibility](#jdk-compatibility).
 3. jextract for JDK 22. If it is not already installed, the build script downloads it.
+
+## JDK Compatibility
+
+The JDK needed to compile an application is older than the one needed to use the GPU:
+
+| | `cuvs-java` | `cuvs-lucene` |
+| --- | --- | --- |
+| Build the artifact from source | JDK 22 | JDK 21 or newer, with `cuvs-java` already installed in the local Maven repository |
+| Compile an application against it | JDK 21 or newer | JDK 21 or newer |
+| Run with GPU acceleration | JDK 22 or newer | JDK 22 or newer |
+| Run on JDK 21 | Loads, but cuVS operations throw `UnsupportedOperationException` | Accelerated HNSW codecs build graphs on the CPU; the GPU search codec is unavailable |
+
+`cuvs-java` is a multi-release JAR. Its public API is compiled for Java 21, so an application that also has to run on JDK 21 can depend on it. The implementation calls the native libraries through the Panama FFI APIs, which need JDK 22, and is supported only on Linux (`amd64` or `aarch64`).
+
+CI builds and tests both artifacts on JDK 22, and also runs the `cuvs-lucene` tests on JDK 21 without a GPU. Newer JDKs are allowed at runtime but are not tested in CI.
 
 ## Build From Source
 
@@ -69,7 +84,7 @@ java/panama-bindings/generate-bindings.sh
 
 `cuvs-lucene` provides Apache Lucene codecs that offload vector index build, and optionally search, to the GPU. It is published as a separate artifact that builds on the Java API described above. For usage guidance, see the [Lucene Integration](/user-guide/lucene) guide.
 
-`cuvs-lucene` supports Lucene 10.2 through 10.6, and requires Maven 3.10 or newer. It compiles and runs on JDK 21, the minimum of Lucene 10, but uses the GPU only on a JDK 22 or newer runtime: on JDK 21 the accelerated HNSW codecs build graphs on the CPU and the GPU search codec is unavailable. It inherits the NVIDIA cuVS [CUDA GPU requirements](/installation#cuda-gpu-requirements).
+`cuvs-lucene` supports Lucene 10.2 through 10.6, and requires Maven 3.10 or newer. It runs on JDK 21, the minimum of Lucene 10, but uses the GPU only on JDK 22 or newer; see [JDK Compatibility](#jdk-compatibility). It inherits the NVIDIA cuVS [CUDA GPU requirements](/installation#cuda-gpu-requirements).
 
 The three accelerated HNSW codecs (plain, scalar-quantized and binary-quantized) fall back to CPU index construction when no GPU or native library is available, so an application using them works on GPU and non-GPU hosts alike. The GPU search codec requires a working cuVS installation. See [Lucene Integration](/user-guide/lucene) for details.
 
