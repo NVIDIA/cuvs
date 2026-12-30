@@ -5,6 +5,8 @@
 
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
+#include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
+#include "../../neighbors/ball_cover/registers_eps_kernels.hpp"
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
 #include "shared_primitives_kernels.hpp"
@@ -458,6 +460,42 @@ cudaError_t launch_iota_fill_block(int* indices, int nrows, int ncols, cudaStrea
 }
 
 }  // namespace cuvs::neighbors::detail
+
+namespace cuvs::neighbors::ball_cover::detail {
+namespace {
+
+struct clamp_max_i64_op {
+  int64_t max_val;
+  __device__ __forceinline__ int64_t operator()(int64_t v) const
+  {
+    return v > max_val ? max_val : v;
+  }
+};
+
+}  // namespace
+
+template <typename T>
+void launch_fill(T* dst, int64_t n, T val, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  if constexpr (std::is_same_v<T, int64_t>) {
+    cuvs::core::detail::shared_ops::fill_i64(dst, static_cast<size_t>(n), val, stream);
+  } else {
+    cuvs::core::detail::shared_ops::fill_f32(dst, static_cast<size_t>(n), val, stream);
+  }
+}
+
+template void launch_fill(int64_t*, int64_t, int64_t, cudaStream_t);
+template void launch_fill(float*, int64_t, float, cudaStream_t);
+
+void launch_clamp(int64_t* vd, int64_t rows, int64_t max_k, cudaStream_t stream)
+{
+  if (rows <= 0) { return; }
+  thrust::transform(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}), vd, vd + rows, vd, clamp_max_i64_op{max_k});
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail
 
 namespace cuvs::core::detail::shared_ops {
 

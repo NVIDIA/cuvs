@@ -5,6 +5,7 @@
 
 #include "shared_primitives_subsample_kernels.hpp"
 
+#include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
 #include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
@@ -113,3 +114,32 @@ cudaError_t sort_memberships(void* workspace,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail::merge_scaffold
+
+namespace cuvs::neighbors::ball_cover::detail {
+
+cudaError_t sort_landmark_keys(void* temp,
+                               size_t& bytes,
+                               uint64_t* keys,
+                               uint64_t* keys_out,
+                               int64_t* cols,
+                               int64_t* cols_out,
+                               int m,
+                               int end_bit,
+                               uint64_t*& sorted_keys,
+                               cudaStream_t stream)
+{
+  cub::DoubleBuffer<uint64_t> d_keys(keys, keys_out);
+  cub::DoubleBuffer<int64_t> d_vals(cols, cols_out);
+  auto status = cub::DeviceRadixSort::SortPairs(
+    temp, bytes, d_keys, d_vals, static_cast<int64_t>(m), 0, end_bit, stream);
+  if (status != cudaSuccess || temp == nullptr) { return status; }
+  sorted_keys = d_keys.Current();
+  if (d_vals.Current() == cols_out) { return cudaSuccess; }
+  return cudaMemcpyAsync(cols_out,
+                         d_vals.Current(),
+                         static_cast<size_t>(m) * sizeof(int64_t),
+                         cudaMemcpyDeviceToDevice,
+                         stream);
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail

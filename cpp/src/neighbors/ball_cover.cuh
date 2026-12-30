@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -8,8 +8,6 @@
 #include "ball_cover/registers_types.cuh"
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/ball_cover.hpp>
-
-#include <thrust/transform.h>
 
 #include <cstdint>
 

@@ -1529,11 +1529,8 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/kde_float.cu
     src/distance/sparse_distance_kernels.cu
     src/neighbors/all_neighbors/all_neighbors.cu
-    src/neighbors/ball_cover.cu
+    src/neighbors/ball_cover/registers_kernels.cu
     src/neighbors/epsilon_neighborhood.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
-    src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
     src/neighbors/brute_force_select_f32_unexp.cu
     src/neighbors/brute_force_select_f32_exp.cu
     src/neighbors/brute_force_select_f16_unexp.cu

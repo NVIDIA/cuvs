@@ -4,6 +4,9 @@
  */
 
 #include "../core/detail/shared_thrust_ops.hpp"
+#include "ball_cover/ball_cover_kernels.hpp"
+#include "ball_cover/registers_eps_kernels.hpp"
+#include "ball_cover/registers_types.cuh"
 
 #include <cuvs/core/export.hpp>
 
@@ -51,6 +54,756 @@ cudaError_t launch_csr_row_slice_indptr_shift(const int* indptr,
 }
 
 }  // namespace cuvs::neighbors::detail
+
+namespace cuvs::neighbors::ball_cover::detail {
+
+namespace {
+
+__device__ __forceinline__ auto float_to_ordered_u32(float x) -> uint32_t
+{
+  uint32_t bits = __float_as_uint(x);
+  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+__device__ __forceinline__ auto ordered_u32_to_float(uint32_t key) -> float
+{
+  uint32_t bits = (key & 0x80000000u) ? (key & 0x7fffffffu) : ~key;
+  return __uint_as_float(bits);
+}
+
+template <typename value_idx>
+__global__ void pack_landmark_keys_kernel(const value_idx* R_knn_inds,
+                                          const float* R_knn_dists,
+                                          int64_t m,
+                                          int64_t k,
+                                          uint64_t* keys,
+                                          value_idx* cols)
+{
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < m) {
+    const uint64_t landmark = static_cast<uint64_t>(static_cast<uint32_t>(R_knn_inds[i * k]));
+    const uint64_t dist_key = static_cast<uint64_t>(float_to_ordered_u32(R_knn_dists[i * k]));
+    keys[i]                 = (landmark << 32) | dist_key;
+    cols[i]                 = static_cast<value_idx>(i);
+  }
+}
+
+__global__ void unpack_landmark_dists_kernel(const uint64_t* sorted_keys,
+                                             int64_t m,
+                                             float* R_1nn_dists)
+{
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < m) { R_1nn_dists[i] = ordered_u32_to_float(static_cast<uint32_t>(sorted_keys[i])); }
+}
+
+template <typename value_idx, typename value_t>
+__global__ void compute_landmark_radii_kernel(const value_idx* R_indptr,
+                                              const value_t* R_1nn_dists,
+                                              int64_t n_landmarks,
+                                              value_t* R_radius)
+{
+  const int64_t l = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (l < n_landmarks) {
+    value_idx last_row_idx = R_indptr[l + 1] - 1;
+    R_radius[l]            = R_1nn_dists[last_row_idx];
+  }
+}
+
+}  // namespace
+
+void pack_landmark_keys(const int64_t* inds,
+                        const float* dists,
+                        int64_t m,
+                        int64_t k,
+                        uint64_t* keys,
+                        int64_t* cols,
+                        cudaStream_t stream)
+{
+  if (m <= 0) { return; }
+  pack_landmark_keys_kernel<<<(m + 255) / 256, 256, 0, stream>>>(inds, dists, m, k, keys, cols);
+}
+
+void unpack_landmarks(const uint64_t* keys,
+                      int64_t m,
+                      float* dists,
+                      int64_t landmarks,
+                      int64_t* indptr,
+                      cudaStream_t stream)
+{
+  if (m > 0) { unpack_landmark_dists_kernel<<<(m + 255) / 256, 256, 0, stream>>>(keys, m, dists); }
+  cuvs::core::detail::shared_ops::landmark_lower_bound_i64(keys, m, landmarks, indptr, stream);
+}
+
+void landmark_radii(
+  const int64_t* indptr, const float* dists, int64_t landmarks, float* radii, cudaStream_t stream)
+{
+  compute_landmark_radii_kernel<<<(landmarks + 255) / 256, 256, 0, stream>>>(
+    indptr, dists, landmarks, radii);
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail
+
+namespace cuvs::neighbors::ball_cover::detail {
+
+namespace {
+template <typename T>
+__device__ T warp_sum(T v)
+{
+  auto warp = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
+  return cooperative_groups::reduce(warp, v, cooperative_groups::plus<T>());
+}
+constexpr int MAX_COL_Q = 3;
+
+template <typename value_t>
+__device__ value_t squared(const value_t& a)
+{
+  return a * a;
+}
+
+template <typename value_idx = std::int64_t,
+          typename value_t,
+          int tpb = 128,
+          typename distance_func>
+__global__ void block_rbc_kernel_eps_dense(const value_t* X_reordered,
+                                           const value_t* X,
+                                           const int64_t n_queries,
+                                           const int64_t n_cols,
+                                           const value_t* R,
+                                           const int64_t m,
+                                           const value_t eps,
+                                           const int64_t n_landmarks,
+                                           const value_idx* R_indptr,
+                                           const value_idx* R_1nn_cols,
+                                           const value_t* R_1nn_dists,
+                                           const value_t* R_radius,
+                                           distance_func dfunc,
+                                           bool* adj,
+                                           value_idx* vd)
+{
+  constexpr int num_warps = tpb / 32;
+
+  // process 1 query per warp
+  const uint32_t lid = (threadIdx.x % 32);
+
+  // this should help the compiler to prevent branches
+  const int query_id = __shfl_sync(0xffffffffu, blockIdx.x * num_warps + (threadIdx.x / 32), 0);
+
+  // this is an early out for a full warp
+  if (query_id >= n_queries) return;
+
+  value_idx column_count = 0;
+
+  const value_t* x_ptr = X + (n_cols * query_id);
+  adj += query_id * m;
+
+  // we omit the sqrt() in the inner distance compute
+  const value_t eps2 = eps * eps;
+
+#pragma nounroll
+  for (uint32_t cur_k0 = 0; cur_k0 < n_landmarks; cur_k0 += 32) {
+    // Pre-compute landmark_dist & triangularization checks for 32 iterations
+    const uint32_t lane_k        = cur_k0 + lid;
+    const value_t lane_R_dist_sq = lane_k < n_landmarks ? dfunc(x_ptr, R + lane_k * n_cols, n_cols)
+                                                        : std::numeric_limits<value_idx>::max();
+    const int lane_check         = lane_k < n_landmarks
+                                     ? static_cast<int>(lane_R_dist_sq <= squared(eps + R_radius[lane_k]))
+                                     : 0;
+
+    int lane_mask = __ballot_sync(0xffffffffu, lane_check);
+    if (lane_mask == 0) continue;
+
+    // reverse to use __clz instead of __ffs
+    lane_mask = __brev(lane_mask);
+    do {
+      // look for next k_offset
+      const uint32_t k_offset = __clz(lane_mask);
+
+      const uint32_t cur_k = cur_k0 + k_offset;
+
+      // The whole warp should iterate through the elements in the current R
+      const value_idx R_start_offset = R_indptr[cur_k];
+
+      // update lane_mask for next iteration - erase bits up to k_offset
+      lane_mask &= (0x7fffffff >> k_offset);
+
+      const uint32_t R_size = R_indptr[cur_k + 1] - R_start_offset;
+
+      // we have precomputed the query<->landmark distance
+      const value_t cur_R_dist = sqrtf(__shfl_sync(0xffffffffu, lane_R_dist_sq, k_offset));
+
+      const uint32_t limit = (R_size / 32) * 32;
+      uint32_t i           = limit + lid;
+
+      // R_1nn_dists are sorted ascendingly for each landmark
+      // Iterating backwards, after pruning the first point w.r.t. triangle
+      // inequality all subsequent points can be pruned as well
+      const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
+      {
+        const value_t min_warp_dist =
+          limit < R_size ? R_1nn_dists[R_start_offset + limit] : cur_R_dist;
+        const value_t dist =
+          (i < R_size) ? dfunc(x_ptr, y_ptr, n_cols) : std::numeric_limits<value_idx>::max();
+        const bool in_range = (dist <= eps2);
+        if (in_range) {
+          auto index = R_1nn_cols[R_start_offset + i];
+          column_count++;
+          adj[index] = true;
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i *= (cur_R_dist - min_warp_dist <= eps);
+      }
+
+      uint32_t i0 = __shfl_sync(0xffffffffu, i, 0);
+
+      while (i0 >= 32) {
+        y_ptr -= 32 * n_cols;
+        i0 -= 32;
+        const value_t min_warp_dist = R_1nn_dists[R_start_offset + i0];
+        const value_t dist          = dfunc(x_ptr, y_ptr, n_cols);
+        const bool in_range         = (dist <= eps2);
+        if (in_range) {
+          auto index = R_1nn_cols[R_start_offset + i0 + lid];
+          column_count++;
+          adj[index] = true;
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i0 *= (cur_R_dist - min_warp_dist <= eps);
+      }
+    } while (lane_mask);
+  }
+
+  if (vd != nullptr) {
+    value_idx row_sum = warp_sum(column_count);
+    if (lid == 0) vd[query_id] = row_sum;
+  }
+}
+
+template <typename value_idx = std::int64_t,
+          typename value_t,
+          int tpb = 128,
+          typename distance_func>
+__global__ void block_rbc_kernel_eps_csr_pass(const value_t* X_reordered,
+                                              const value_t* X,
+                                              const int64_t n_queries,
+                                              const int64_t n_cols,
+                                              const value_t* R,
+                                              const int64_t m,
+                                              const value_t eps,
+                                              const int64_t n_landmarks,
+                                              const value_idx* R_indptr,
+                                              const value_idx* R_1nn_cols,
+                                              const value_t* R_1nn_dists,
+                                              const value_t* R_radius,
+                                              distance_func dfunc,
+                                              value_idx* adj_ia,
+                                              value_idx* adj_ja,
+                                              bool write_pass)
+{
+  constexpr int num_warps = tpb / 32;
+
+  // process 1 query per warp
+  const uint32_t lid      = (threadIdx.x % 32);
+  const uint32_t lid_mask = (1 << lid) - 1;
+
+  // this should help the compiler to prevent branches
+  const int query_id = __shfl_sync(0xffffffffu, blockIdx.x * num_warps + (threadIdx.x / 32), 0);
+
+  // this is an early out for a full warp
+  if (query_id >= n_queries) return;
+
+  uint32_t column_index_offset = 0;
+
+  if (write_pass) {
+    value_idx offset = adj_ia[query_id];
+    // we have no neighbors to fill for this query
+    if (offset == adj_ia[query_id + 1]) return;
+    adj_ja += offset;
+  }
+
+  const value_t* x_ptr = X + (n_cols * query_id);
+
+  // we omit the sqrt() in the inner distance compute
+  const value_t eps2 = eps * eps;
+
+#pragma nounroll
+  for (uint32_t cur_k0 = 0; cur_k0 < n_landmarks; cur_k0 += 32) {
+    // Pre-compute landmark_dist & triangularization checks for 32 iterations
+    const uint32_t lane_k        = cur_k0 + lid;
+    const value_t lane_R_dist_sq = lane_k < n_landmarks ? dfunc(x_ptr, R + lane_k * n_cols, n_cols)
+                                                        : std::numeric_limits<value_idx>::max();
+    const int lane_check         = lane_k < n_landmarks
+                                     ? static_cast<int>(lane_R_dist_sq <= squared(eps + R_radius[lane_k]))
+                                     : 0;
+
+    int lane_mask = __ballot_sync(0xffffffffu, lane_check);
+    if (lane_mask == 0) continue;
+
+    // reverse to use __clz instead of __ffs
+    lane_mask = __brev(lane_mask);
+    do {
+      // look for next k_offset
+      const uint32_t k_offset = __clz(lane_mask);
+
+      const uint32_t cur_k = cur_k0 + k_offset;
+
+      // The whole warp should iterate through the elements in the current R
+      const value_idx R_start_offset = R_indptr[cur_k];
+
+      // update lane_mask for next iteration - erase bits up to k_offset
+      lane_mask &= (0x7fffffff >> k_offset);
+
+      const uint32_t R_size = R_indptr[cur_k + 1] - R_start_offset;
+
+      // we have precomputed the query<->landmark distance
+      const value_t cur_R_dist = sqrtf(__shfl_sync(0xffffffffu, lane_R_dist_sq, k_offset));
+
+      const uint32_t limit = (R_size / 32) * 32;
+      uint32_t i           = limit + lid;
+
+      // R_1nn_dists are sorted ascendingly for each landmark
+      // Iterating backwards, after pruning the first point w.r.t. triangle
+      // inequality all subsequent points can be pruned as well
+      const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
+      {
+        const value_t min_warp_dist =
+          limit < R_size ? R_1nn_dists[R_start_offset + limit] : cur_R_dist;
+        const value_t dist =
+          (i < R_size) ? dfunc(x_ptr, y_ptr, n_cols) : std::numeric_limits<value_idx>::max();
+        const bool in_range = (dist <= eps2);
+        if (write_pass) {
+          const int mask = __ballot_sync(0xffffffffu, in_range);
+          if (in_range) {
+            const uint32_t index   = R_1nn_cols[R_start_offset + i];
+            const uint32_t row_pos = __popc(mask & lid_mask);
+            adj_ja[row_pos]        = index;
+          }
+          adj_ja += __popc(mask);
+        } else {
+          column_index_offset += (in_range);
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i *= (cur_R_dist - min_warp_dist <= eps);
+      }
+
+      uint32_t i0 = __shfl_sync(0xffffffffu, i, 0);
+
+      while (i0 >= 32) {
+        y_ptr -= 32 * n_cols;
+        i0 -= 32;
+        const value_t min_warp_dist = R_1nn_dists[R_start_offset + i0];
+        const value_t dist          = dfunc(x_ptr, y_ptr, n_cols);
+        const bool in_range         = (dist <= eps2);
+        if (write_pass) {
+          const int mask = __ballot_sync(0xffffffffu, in_range);
+          if (in_range) {
+            const uint32_t index   = R_1nn_cols[R_start_offset + i0 + lid];
+            const uint32_t row_pos = __popc(mask & lid_mask);
+            adj_ja[row_pos]        = index;
+          }
+          adj_ja += __popc(mask);
+        } else {
+          column_index_offset += (in_range);
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i0 *= (cur_R_dist - min_warp_dist <= eps);
+      }
+    } while (lane_mask);
+  }
+
+  if (!write_pass) {
+    value_idx row_sum = warp_sum(column_index_offset);
+    if (lid == 0) adj_ia[query_id] = row_sum;
+  }
+}
+
+template <typename value_idx = std::int64_t,
+          typename value_t,
+          int tpb = 128,
+          typename distance_func>
+__global__ void __launch_bounds__(tpb)
+  block_rbc_kernel_eps_csr_pass_xd(const value_t* __restrict__ X_reordered,
+                                   const value_t* __restrict__ X,
+                                   const int64_t n_queries,
+                                   const int64_t n_cols,
+                                   const value_t* __restrict__ R,
+                                   const int64_t m,
+                                   const value_t eps,
+                                   const int64_t n_landmarks,
+                                   const value_idx* __restrict__ R_indptr,
+                                   const value_idx* __restrict__ R_1nn_cols,
+                                   const value_t* __restrict__ R_1nn_dists,
+                                   const value_t* __restrict__ R_radius,
+                                   distance_func dfunc,
+                                   value_idx* __restrict__ adj_ia,
+                                   value_idx* __restrict__ adj_ja,
+                                   bool write_pass,
+                                   int dim)
+{
+  constexpr int num_warps = tpb / 32;
+
+  // process 1 query per warp
+  const uint32_t lid      = (threadIdx.x % 32);
+  const uint32_t lid_mask = (1 << lid) - 1;
+
+  // this should help the compiler to prevent branches
+  const int query_id = __shfl_sync(0xffffffffu, blockIdx.x * num_warps + (threadIdx.x / 32), 0);
+
+  // this is an early out for a full warp
+  if (query_id >= n_queries) return;
+
+  uint32_t column_index_offset = 0;
+
+  if (write_pass) {
+    value_idx offset = adj_ia[query_id];
+    // we have no neighbors to fill for this query
+    if (offset == adj_ia[query_id + 1]) return;
+    adj_ja += offset;
+  }
+
+  const value_t* x_ptr = X + (dim * query_id);
+  value_t local_x_ptr[MAX_COL_Q];
+#pragma unroll
+  for (uint32_t i = 0; i < dim; ++i) {
+    local_x_ptr[i] = x_ptr[i];
+  }
+
+  // we omit the sqrt() in the inner distance compute
+  const value_t eps2 = eps * eps;
+
+#pragma nounroll
+  for (uint32_t cur_k0 = 0; cur_k0 < n_landmarks; cur_k0 += 32) {
+    // Pre-compute landmark_dist & triangularization checks for 32 iterations
+    const uint32_t lane_k        = cur_k0 + lid;
+    const value_t lane_R_dist_sq = lane_k < n_landmarks ? dfunc(local_x_ptr, R + lane_k * dim, dim)
+                                                        : std::numeric_limits<value_idx>::max();
+    const int lane_check         = lane_k < n_landmarks
+                                     ? static_cast<int>(lane_R_dist_sq <= squared(eps + R_radius[lane_k]))
+                                     : 0;
+
+    int lane_mask = __ballot_sync(0xffffffffu, lane_check);
+    if (lane_mask == 0) continue;
+
+    // reverse to use __clz instead of __ffs
+    lane_mask = __brev(lane_mask);
+    do {
+      // look for next k_offset
+      const uint32_t k_offset = __clz(lane_mask);
+
+      const uint32_t cur_k = cur_k0 + k_offset;
+
+      // The whole warp should iterate through the elements in the current R
+      const value_idx R_start_offset = R_indptr[cur_k];
+
+      // update lane_mask for next iteration - erase bits up to k_offset
+      lane_mask &= (0x7fffffff >> k_offset);
+
+      const uint32_t R_size = R_indptr[cur_k + 1] - R_start_offset;
+
+      // we have precomputed the query<->landmark distance
+      const value_t cur_R_dist = sqrtf(__shfl_sync(0xffffffffu, lane_R_dist_sq, k_offset));
+
+      const uint32_t limit = (R_size / 32) * 32;
+      uint32_t i           = limit + lid;
+
+      // R_1nn_dists are sorted ascendingly for each landmark
+      // Iterating backwards, after pruning the first point w.r.t. triangle
+      // inequality all subsequent points can be pruned as well
+      const value_t* y_ptr = X_reordered + (dim * (R_start_offset + i));
+      {
+        const value_t min_warp_dist =
+          limit < R_size ? R_1nn_dists[R_start_offset + limit] : cur_R_dist;
+        const value_t dist =
+          (i < R_size) ? dfunc(local_x_ptr, y_ptr, dim) : std::numeric_limits<value_idx>::max();
+        const bool in_range = (dist <= eps2);
+        if (write_pass) {
+          const int mask = __ballot_sync(0xffffffffu, in_range);
+          if (in_range) {
+            const uint32_t index   = R_1nn_cols[R_start_offset + i];
+            const uint32_t row_pos = __popc(mask & lid_mask);
+            adj_ja[row_pos]        = index;
+          }
+          adj_ja += __popc(mask);
+        } else {
+          column_index_offset += (in_range);
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i *= (cur_R_dist - min_warp_dist <= eps);
+      }
+
+      uint32_t i0 = __shfl_sync(0xffffffffu, i, 0);
+
+      while (i0 >= 32) {
+        y_ptr -= 32 * dim;
+        i0 -= 32;
+        const value_t min_warp_dist = R_1nn_dists[R_start_offset + i0];
+        const value_t dist          = dfunc(local_x_ptr, y_ptr, dim);
+        const bool in_range         = (dist <= eps2);
+        if (write_pass) {
+          const int mask = __ballot_sync(0xffffffffu, in_range);
+          if (in_range) {
+            const uint32_t index   = R_1nn_cols[R_start_offset + i0 + lid];
+            const uint32_t row_pos = __popc(mask & lid_mask);
+            adj_ja[row_pos]        = index;
+          }
+          adj_ja += __popc(mask);
+        } else {
+          column_index_offset += (in_range);
+        }
+        // abort in case subsequent points cannot possibly be in reach
+        i0 *= (cur_R_dist - min_warp_dist <= eps);
+      }
+    } while (lane_mask);
+  }
+
+  if (!write_pass) {
+    value_idx row_sum = warp_sum(column_index_offset);
+    if (lid == 0) adj_ia[query_id] = row_sum;
+  }
+}
+
+template <typename value_idx = std::int64_t,
+          typename value_t,
+          int tpb = 128,
+          typename distance_func>
+__global__ void block_rbc_kernel_eps_max_k(const value_t* X_reordered,
+                                           const value_t* X,
+                                           const int64_t n_queries,
+                                           const int64_t n_cols,
+                                           const value_t* R,
+                                           const int64_t m,
+                                           const value_t eps,
+                                           const int64_t n_landmarks,
+                                           const value_idx* R_indptr,
+                                           const value_idx* R_1nn_cols,
+                                           const value_t* R_1nn_dists,
+                                           const value_t* R_radius,
+                                           distance_func dfunc,
+                                           value_idx* vd,
+                                           int64_t max_k,
+                                           value_idx* tmp)
+{
+  constexpr int num_warps = tpb / 32;
+
+  // process 1 query per warp
+  const uint32_t lid      = (threadIdx.x % 32);
+  const uint32_t lid_mask = (1 << lid) - 1;
+
+  // this should help the compiler to prevent branches
+  const int query_id = __shfl_sync(0xffffffffu, blockIdx.x * num_warps + (threadIdx.x / 32), 0);
+
+  // this is an early out for a full warp
+  if (query_id >= n_queries) return;
+
+  value_idx column_count = 0;
+
+  const value_t* x_ptr = X + (n_cols * query_id);
+  tmp += query_id * max_k;
+
+  // we omit the sqrt() in the inner distance compute
+  const value_t eps2 = eps * eps;
+
+#pragma nounroll
+  for (uint32_t cur_k0 = 0; cur_k0 < n_landmarks; cur_k0 += 32) {
+    // Pre-compute landmark_dist & triangularization checks for 32 iterations
+    const uint32_t lane_k        = cur_k0 + lid;
+    const value_t lane_R_dist_sq = lane_k < n_landmarks ? dfunc(x_ptr, R + lane_k * n_cols, n_cols)
+                                                        : std::numeric_limits<value_idx>::max();
+    const int lane_check         = lane_k < n_landmarks
+                                     ? static_cast<int>(lane_R_dist_sq <= squared(eps + R_radius[lane_k]))
+                                     : 0;
+
+    int lane_mask = __ballot_sync(0xffffffffu, lane_check);
+    if (lane_mask == 0) continue;
+
+    // reverse to use __clz instead of __ffs
+    lane_mask = __brev(lane_mask);
+    do {
+      // look for next k_offset
+      const uint32_t k_offset = __clz(lane_mask);
+
+      const uint32_t cur_k = cur_k0 + k_offset;
+
+      // The whole warp should iterate through the elements in the current R
+      const value_idx R_start_offset = R_indptr[cur_k];
+
+      // update lane_mask for next iteration - erase bits up to k_offset
+      lane_mask &= (0x7fffffff >> k_offset);
+
+      const uint32_t R_size = R_indptr[cur_k + 1] - R_start_offset;
+
+      // we have precomputed the query<->landmark distance
+      const value_t cur_R_dist = sqrtf(__shfl_sync(0xffffffffu, lane_R_dist_sq, k_offset));
+
+      const uint32_t limit = (R_size / 32) * 32;
+      uint32_t i           = limit + lid;
+
+      // R_1nn_dists are sorted ascendingly for each landmark
+      // Iterating backwards, after pruning the first point w.r.t. triangle
+      // inequality all subsequent points can be pruned as well
+      const value_t* y_ptr = X_reordered + (n_cols * (R_start_offset + i));
+      {
+        const value_t min_warp_dist =
+          limit < R_size ? R_1nn_dists[R_start_offset + limit] : cur_R_dist;
+        const value_t dist =
+          (i < R_size) ? dfunc(x_ptr, y_ptr, n_cols) : std::numeric_limits<value_idx>::max();
+        const bool in_range = (dist <= eps2);
+        const int mask      = __ballot_sync(0xffffffffu, in_range);
+        if (in_range) {
+          auto row_pos = column_count + __popc(mask & lid_mask);
+          // we still continue to look for more hits to return valid vd
+          if (row_pos < max_k) {
+            auto index   = R_1nn_cols[R_start_offset + i];
+            tmp[row_pos] = index;
+          }
+        }
+        column_count += __popc(mask);
+        // abort in case subsequent points cannot possibly be in reach
+        i *= (cur_R_dist - min_warp_dist <= eps);
+      }
+
+      uint32_t i0 = __shfl_sync(0xffffffffu, i, 0);
+
+      while (i0 >= 32) {
+        y_ptr -= 32 * n_cols;
+        i0 -= 32;
+        const value_t min_warp_dist = R_1nn_dists[R_start_offset + i0];
+        const value_t dist          = dfunc(x_ptr, y_ptr, n_cols);
+        const bool in_range         = (dist <= eps2);
+        const int mask              = __ballot_sync(0xffffffffu, in_range);
+        if (in_range) {
+          auto row_pos = column_count + __popc(mask & lid_mask);
+          // we still continue to look for more hits to return valid vd
+          if (row_pos < max_k) {
+            auto index   = R_1nn_cols[R_start_offset + i0 + lid];
+            tmp[row_pos] = index;
+          }
+        }
+        column_count += __popc(mask);
+        // abort in case subsequent points cannot possibly be in reach
+        i0 *= (cur_R_dist - min_warp_dist <= eps);
+      }
+    } while (lane_mask);
+  }
+
+  if (lid == 0) vd[query_id] = column_count;
+}
+
+template <typename value_idx = std::int64_t, int tpb = 128>
+__global__ void block_rbc_kernel_eps_max_k_copy(const int64_t max_k,
+                                                const value_idx* adj_ia,
+                                                const value_idx* tmp,
+                                                value_idx* adj_ja)
+{
+  int64_t offset = blockIdx.x * max_k;
+
+  int64_t row_idx       = blockIdx.x;
+  int64_t col_start_idx = adj_ia[row_idx];
+  int64_t num_cols      = adj_ia[row_idx + 1] - col_start_idx;
+
+  int64_t limit = (num_cols / 32) * 32;
+  int64_t i     = threadIdx.x;
+  for (; i < limit; i += tpb) {
+    adj_ja[col_start_idx + i] = tmp[offset + i];
+  }
+  if (i < num_cols) { adj_ja[col_start_idx + i] = tmp[offset + i]; }
+}
+
+}  // namespace
+void launch_dense(eps_inputs x, bool* adj, int64_t* vd, cudaStream_t stream)
+{
+  block_rbc_kernel_eps_dense<int64_t, float, 64>
+    <<<x.rows, 64, 0, stream>>>(x.reordered,
+                                x.query,
+                                x.rows,
+                                x.cols,
+                                x.landmarks,
+                                x.m,
+                                x.eps,
+                                x.n_landmarks,
+                                x.indptr,
+                                x.indices,
+                                x.distances,
+                                x.radii,
+                                EuclideanSqFunc<float, int64_t>{},
+                                adj,
+                                vd);
+}
+
+void launch_csr(eps_inputs x, int64_t* offsets, int64_t* indices, cudaStream_t stream)
+{
+  if (x.cols == 2 || x.cols == 3) {
+    block_rbc_kernel_eps_csr_pass_xd<int64_t, float, 64>
+      <<<(x.rows + 1) / 2, 64, 0, stream>>>(x.reordered,
+                                            x.query,
+                                            x.rows,
+                                            x.cols,
+                                            x.landmarks,
+                                            x.m,
+                                            x.eps,
+                                            x.n_landmarks,
+                                            x.indptr,
+                                            x.indices,
+                                            x.distances,
+                                            x.radii,
+                                            EuclideanSqFunc<float, int64_t>{},
+                                            offsets,
+                                            indices,
+                                            indices != nullptr,
+                                            x.cols);
+  } else {
+    block_rbc_kernel_eps_csr_pass<int64_t, float, 64>
+      <<<(x.rows + 1) / 2, 64, 0, stream>>>(x.reordered,
+                                            x.query,
+                                            x.rows,
+                                            x.cols,
+                                            x.landmarks,
+                                            x.m,
+                                            x.eps,
+                                            x.n_landmarks,
+                                            x.indptr,
+                                            x.indices,
+                                            x.distances,
+                                            x.radii,
+                                            EuclideanSqFunc<float, int64_t>{},
+                                            offsets,
+                                            indices,
+                                            indices != nullptr);
+  }
+}
+
+void launch_max_k(eps_inputs x, int64_t* vd, int64_t max_k, int64_t* temp, cudaStream_t stream)
+{
+  block_rbc_kernel_eps_max_k<int64_t, float, 64>
+    <<<(x.rows + 1) / 2, 64, 0, stream>>>(x.reordered,
+                                          x.query,
+                                          x.rows,
+                                          x.cols,
+                                          x.landmarks,
+                                          x.m,
+                                          x.eps,
+                                          x.n_landmarks,
+                                          x.indptr,
+                                          x.indices,
+                                          x.distances,
+                                          x.radii,
+                                          EuclideanSqFunc<float, int64_t>{},
+                                          vd,
+                                          max_k,
+                                          temp);
+}
+
+void launch_max_k_copy(int64_t rows,
+                       int64_t max_k,
+                       int64_t* offsets,
+                       int64_t* temp,
+                       int64_t* indices,
+                       cudaStream_t stream)
+{
+  block_rbc_kernel_eps_max_k_copy<int64_t, 32>
+    <<<rows, 32, 0, stream>>>(max_k, offsets, temp, indices);
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail
 
 namespace cuvs::neighbors::cagra::detail {
 

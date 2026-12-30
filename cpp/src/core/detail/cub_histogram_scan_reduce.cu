@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../neighbors/ball_cover/registers_eps_kernels.hpp"
 #include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
 
 #ifndef __CUDA_ARCH__
@@ -365,3 +366,30 @@ cudaError_t count_memberships(void* workspace,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail::merge_scaffold
+
+namespace cuvs::neighbors::ball_cover::detail {
+
+cudaError_t reduce_degrees(void* workspace,
+                           size_t& bytes,
+                           const int64_t* in,
+                           int64_t* out,
+                           int items,
+                           bool maximum,
+                           cudaStream_t stream)
+{
+  if (maximum) {
+    return cub::DeviceReduce::Reduce(
+      workspace, bytes, in, out, items, cuda::maximum<int64_t>{}, int64_t{0}, stream);
+  }
+  return cub::DeviceReduce::Reduce(
+    workspace, bytes, in, out, items, cuda::std::plus<int64_t>{}, int64_t{0}, stream);
+}
+
+cudaError_t scan_degrees(
+  void* workspace, size_t& bytes, const int64_t* in, int64_t* out, int items, cudaStream_t stream)
+{
+  return cuvs::cluster::agglomerative::detail::cub_exclusive_sum_i64(
+    workspace, bytes, in, out, static_cast<size_t>(items), stream);
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail
