@@ -144,8 +144,9 @@ public final class MultiPartitionCagraSearchImpl {
         // cheap delegate wrapper when the matrix is already on device, so device callers pay
         // nothing; for host matrices it builds an owned device copy that this block closes.
         try (var arena = Arena.ofConfined();
-            var deviceQueryVectors = (CuVSMatrixInternal) queryVectors.toDevice(resources)) {
-          MemorySegment sp = CuVSParamsHelper.buildCagraSearchParams(arena, searchParameters);
+            var deviceQueryVectors = (CuVSMatrixInternal) queryVectors.toDevice(resources);
+            var searchParams = CuVSParamsHelper.createCagraSearchParams(searchParameters)) {
+          MemorySegment sp = searchParams.handle();
 
           MemorySegment indexArray = arena.allocate(ValueLayout.ADDRESS, numPartitions);
           for (int i = 0; i < numPartitions; i++) {

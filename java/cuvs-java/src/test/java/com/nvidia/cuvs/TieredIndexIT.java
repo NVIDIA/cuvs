@@ -10,6 +10,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import com.carrotsearch.randomizedtesting.RandomizedRunner;
+import com.nvidia.cuvs.CagraIndexParams.CagraGraphBuildAlgo;
 import com.nvidia.cuvs.spi.CuVSProvider;
 import java.lang.invoke.MethodHandles;
 import java.util.Arrays;
@@ -239,6 +240,31 @@ public class TieredIndexIT extends CuVSTestCase {
       assertFalse("Index 0 should be filtered out", result.containsKey(0));
       assertFalse("Index 3 should be filtered out", result.containsKey(3));
       assertTrue("Index 1 or 2 should be present", result.containsKey(1) || result.containsKey(2));
+    }
+  }
+
+  /**
+   * libcuvs_c must pick the IVF-PQ parameters from the size of the dataset: the default number of
+   * lists in {@link CuVSIvfPqIndexParams} is larger than this dataset, which IVF-PQ rejects.
+   */
+  @Test
+  public void testIvfPqGraphBuildOnSmallDataset() throws Throwable {
+    float[][] dataset = generateData(random, 500, 8);
+    CagraIndexParams cagraParams =
+        new CagraIndexParams.Builder()
+            .withCagraGraphBuildAlgo(CagraGraphBuildAlgo.IVF_PQ)
+            .withGraphDegree(8)
+            .withIntermediateGraphDegree(16)
+            .build();
+    TieredIndexParams indexParams =
+        new TieredIndexParams.Builder().minAnnRows(100).withCagraParams(cagraParams).build();
+    try (CuVSResources resources = CheckedCuVSResources.create()) {
+      TieredIndex index =
+          TieredIndex.newBuilder(resources)
+              .withDataset(dataset)
+              .withIndexParams(indexParams)
+              .build();
+      index.close();
     }
   }
 
