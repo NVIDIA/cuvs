@@ -23,7 +23,7 @@ struct base_params {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Metric to use for distance computation. The supported metrics can vary per algorithm. |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Metric to use for distance computation. The supported metrics can vary per algorithm. |
 
 ## k-means hyperparameters
 

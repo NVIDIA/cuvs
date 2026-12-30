@@ -146,7 +146,7 @@ struct index_params {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Distance type. |
+| `metric` | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Distance type. |
 | `metric_arg` | `float` | The argument used by some distance metrics. |
 
 <a id="neighbors-mergestrategy"></a>

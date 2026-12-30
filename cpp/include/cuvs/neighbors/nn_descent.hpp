@@ -15,7 +15,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
 
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 
 #include <cuvs/core/cuda_fp16.hpp>
 #include <cuvs/core/export.hpp>
