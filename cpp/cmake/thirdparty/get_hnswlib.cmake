@@ -6,6 +6,9 @@
 #=============================================================================
 
 function(find_and_configure_hnswlib)
+  if(TARGET hnswlib::hnswlib)
+    return()
+  endif()
   message(STATUS "Finding or building hnswlib")
   set(oneValueArgs)
 

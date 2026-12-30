@@ -8,15 +8,23 @@
 include_guard(GLOBAL)
 
 function(cuvs_find_build_python output_var)
-  # cuTile is a build dependency. In conda builds, it is installed in BUILD_PREFIX while CMake's
-  # default search can resolve the host interpreter from PREFIX instead. Use the build prefix so
-  # configure-time matrix expansion and build-time kernel exports see the cuTile package.
-  if(DEFINED ENV{BUILD_PREFIX})
-    set(Python_ROOT "$ENV{BUILD_PREFIX}")
+  if(NOT DEFINED _CUVS_BUILD_PYTHON_EXECUTABLE OR NOT _CUVS_BUILD_PYTHON_EXECUTABLE)
+    # cuTile is a build dependency. In conda builds, it is installed in BUILD_PREFIX while CMake's
+    # default search can resolve the host interpreter from PREFIX instead. Use the build prefix so
+    # configure-time matrix expansion and build-time kernel exports see the cuTile package.
+    if(DEFINED ENV{BUILD_PREFIX})
+      set(Python_ROOT "$ENV{BUILD_PREFIX}")
+      find_package(Python REQUIRED COMPONENTS Interpreter)
+    elseif(NOT Python_EXECUTABLE)
+      find_package(Python REQUIRED COMPONENTS Interpreter)
+    endif()
+    set(_CUVS_BUILD_PYTHON_EXECUTABLE
+        "${Python_EXECUTABLE}"
+        CACHE INTERNAL "Cached build Python interpreter for cuVS configure helpers"
+    )
   endif()
-  find_package(Python REQUIRED COMPONENTS Interpreter)
   set(${output_var}
-      "${Python_EXECUTABLE}"
+      "${_CUVS_BUILD_PYTHON_EXECUTABLE}"
       PARENT_SCOPE
   )
 endfunction()
