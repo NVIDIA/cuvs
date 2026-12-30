@@ -5,18 +5,18 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <type_traits>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/types.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
 
+#include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
@@ -26,6 +26,8 @@
 #include <raft/util/integer_utils.hpp>
 
 namespace cuvs::neighbors::tiered_index::detail {
+
+CUVS_EXPORT cudaError_t launch_negate_floats(cudaStream_t stream, float* data, int64_t n);
 
 /**
   Storage for brute force based incremental indices
@@ -79,12 +81,17 @@ struct brute_force_storage {
     if (include_norms) {
       auto norms_view =
         raft::make_device_vector_view<T>(norms->data() + num_rows_used, new_vectors.extent(0));
-      if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-        raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
-          res, new_vectors, norms_view, raft::sqrt_op{});
+      const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+      if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, T>) {
+        cuvs::core::detail::row_l2_norm(res,
+                                        new_vectors.data_handle(),
+                                        norms_view.data_handle(),
+                                        new_vectors.extent(0),
+                                        new_vectors.extent(1),
+                                        take_sqrt);
       } else {
-        raft::linalg::norm<raft::linalg::NormType::L2Norm, raft::Apply::ALONG_ROWS>(
-          res, new_vectors, norms_view);
+        static_assert(cuvs::core::detail::is_precompiled_row_l2_norm_v<T, T>,
+                      "Non-precompiled tiered_index norm requires CUDA TU");
       }
     }
     num_rows_used += new_vectors.extent(0);
@@ -254,10 +261,14 @@ struct index_state {
     if (!distance::is_min_close(build_params.metric)) {
       // knn_merge_parts doesn't currently support InnerProduct distances etc
       // instead negate here and then undo after
-      raft::linalg::map(res,
-                        temp_distances.view(),
-                        raft::mul_const_op<value_type>(-1),
-                        raft::make_const_mdspan(temp_distances.view()));
+      if constexpr (std::is_same_v<value_type, float>) {
+        RAFT_CUDA_TRY(launch_negate_floats(raft::resource::get_cuda_stream(res).get(),
+                                           temp_distances.data_handle(),
+                                           static_cast<int64_t>(temp_distances.size())));
+      } else {
+        static_assert(std::is_same_v<value_type, float>,
+                      "Non-float tiered_index distance negation requires CUDA TU");
+      }
     }
 
     // merge results from ann_index/bfknn together, translating the bfknn ids
@@ -276,8 +287,14 @@ struct index_state {
                     device_translations.view());
 
     if (!distance::is_min_close(build_params.metric)) {
-      raft::linalg::map(
-        res, distances, raft::mul_const_op<value_type>(-1), raft::make_const_mdspan(distances));
+      if constexpr (std::is_same_v<value_type, float>) {
+        RAFT_CUDA_TRY(launch_negate_floats(raft::resource::get_cuda_stream(res).get(),
+                                           distances.data_handle(),
+                                           static_cast<int64_t>(distances.size())));
+      } else {
+        static_assert(std::is_same_v<value_type, float>,
+                      "Non-float tiered_index distance negation requires CUDA TU");
+      }
     }
   }
 

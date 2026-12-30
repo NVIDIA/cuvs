@@ -1395,7 +1395,6 @@ if(NOT BUILD_CPU_ONLY)
     src/core/detail/cub_sort_select.cu
     src/core/detail/shared_thrust_ops.cu
     src/core/detail/shared_raft_ops.cu
-    src/neighbors/roaring_bitmap_filter.cu
     src/distance/detail/pairwise_matrix/dispatch_inst.cpp
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
@@ -1438,8 +1437,7 @@ if(NOT BUILD_CPU_ONLY)
     ${iface_pq_inst_files}
     src/neighbors/detail/cagra/topk_for_cagra/topk.cu
     ${cuvs_cagra_search_cuda_inst_files}
-    src/neighbors/dynamic_batching.cu
-    src/neighbors/composite/index.cu
+    src/neighbors/detail/dynamic_batching_kernels.cu
     $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
     src/neighbors/ivf_binary/ivf_binary_kernels.cu
     src/neighbors/ivf_common_kernels.cu
@@ -1457,8 +1455,6 @@ if(NOT BUILD_CPU_ONLY)
     ${refine_device_inst_files}
     ${refine_host_inst_files}
     src/neighbors/scann/scann_build_kernels.cu
-    src/neighbors/sample_filter.cu
-    src/neighbors/tiered_index.cu
     src/neighbors/graph_build_host.cpp
     src/neighbors/vamana_build_kernels.cu
     src/neighbors/gpipnn_build_kernels.cu

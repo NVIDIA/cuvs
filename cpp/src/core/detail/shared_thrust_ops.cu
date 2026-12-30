@@ -3,12 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "shared_primitives_kernels.hpp"
+#include "shared_thrust_ops.hpp"
+
 #include "../../cluster/detail/kmeans_balanced_kernels.hpp"
 #include "../../cluster/detail/single_linkage_ops.hpp"
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
 #include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
 #include "../../neighbors/ball_cover/registers_eps_kernels.hpp"
+#include "../../neighbors/composite/index_kernels.hpp"
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
 #include "../../neighbors/ivf_flat/ivf_flat_helpers_kernels.hpp"
@@ -16,8 +20,7 @@
 #include "../../preprocessing/quantize/detail/rabitq/reductions.cuh"
 #include "../../preprocessing/quantize/detail/rabitq/tight_start_constants.cuh"
 #include "../../preprocessing/quantize/detail/scalar_kernels.hpp"
-#include "shared_primitives_kernels.hpp"
-#include "shared_thrust_ops.hpp"
+
 #include <cuvs/core/export.hpp>
 
 #include <raft/core/error.hpp>
@@ -1704,6 +1707,53 @@ cudaError_t launch_iota_fill_block(int* indices, int nrows, int ncols, cudaStrea
 }
 
 }  // namespace cuvs::neighbors::detail
+
+namespace cuvs::neighbors::composite::detail {
+namespace {
+
+template <typename T>
+struct add_scalar_op {
+  T offset;
+  __device__ __forceinline__ T operator()(T v) const { return v + offset; }
+};
+
+template <typename T>
+cudaError_t launch_add_scalar_inplace(T* data, T offset, size_t n, cudaStream_t stream)
+{
+  if (n == 0) { return cudaSuccess; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    data,
+                    data + n,
+                    data,
+                    add_scalar_op<T>{offset});
+  return cudaPeekAtLastError();
+}
+
+}  // namespace
+
+cudaError_t add_scalar_inplace(uint32_t* data, uint32_t offset, size_t n, cudaStream_t stream)
+{
+  return launch_add_scalar_inplace(data, offset, n, stream);
+}
+
+cudaError_t add_scalar_inplace(int64_t* data, int64_t offset, size_t n, cudaStream_t stream)
+{
+  return launch_add_scalar_inplace(data, offset, n, stream);
+}
+
+}  // namespace cuvs::neighbors::composite::detail
+
+namespace cuvs::neighbors::tiered_index::detail {
+
+CUVS_EXPORT cudaError_t launch_negate_floats(cudaStream_t stream, float* data, int64_t n)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::postprocess_distances_f32(
+    data, data, static_cast<size_t>(n), false, -1.0f, stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::tiered_index::detail
 
 namespace cuvs::neighbors::ball_cover::detail {
 namespace {
