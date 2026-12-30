@@ -1462,8 +1462,7 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/dynamic_batching.cu
     src/neighbors/composite/index.cu
     $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
-    src/neighbors/ivf_binary_index.cpp
-    src/neighbors/ivf_binary/ivf_binary.cu
+    src/neighbors/ivf_binary/ivf_binary_kernels.cu
     src/neighbors/ivf_common_kernels.cu
     src/neighbors/ivf_flat/ivf_flat_inst.cpp
     src/neighbors/ivf_pq/ivf_pq_codepacker_kernels.cu
@@ -1478,11 +1477,7 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_shared_mem_opt.cu
     src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
     src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
-    src/neighbors/ivf_sq_index.cpp
-    src/neighbors/ivf_sq/ivf_sq_build_extend_float_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_build_extend_half_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_search_uint8_t_int64_t.cu
-    src/neighbors/ivf_sq/ivf_sq_serialize_uint8_t.cu
+    src/neighbors/ivf_sq/ivf_sq_kernels.cu
     src/neighbors/nn_descent.cu
     ${nn_descent_inst_files}
     src/neighbors/nn_descent_gnnd_inst.cu

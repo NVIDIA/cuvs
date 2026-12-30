@@ -95,11 +95,11 @@ auto deserialize_impl(raft::resources const& handle, Input& input) -> index<Code
   if (ver != serialization_version) {
     RAFT_FAIL("serialization version mismatch, expected %d, got %d ", serialization_version, ver);
   }
-  auto n_rows  = raft::deserialize_scalar<int64_t>(handle, is);
-  auto dim     = raft::deserialize_scalar<uint32_t>(handle, is);
-  auto n_lists = raft::deserialize_scalar<uint32_t>(handle, is);
-  auto metric  = raft::deserialize_scalar<cuvs::distance::DistanceType>(handle, is);
-  bool cma     = raft::deserialize_scalar<bool>(handle, is);
+  [[maybe_unused]] auto n_rows = raft::deserialize_scalar<int64_t>(handle, is);
+  auto dim                     = raft::deserialize_scalar<uint32_t>(handle, is);
+  auto n_lists                 = raft::deserialize_scalar<uint32_t>(handle, is);
+  auto metric                  = raft::deserialize_scalar<cuvs::distance::DistanceType>(handle, is);
+  bool cma                     = raft::deserialize_scalar<bool>(handle, is);
 
   RAFT_EXPECTS(cuvs::util::is_valid_distance_type(metric),
                "ivf_sq::deserialize: invalid metric value %d",

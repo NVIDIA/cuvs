@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/nvtx.hpp"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
@@ -26,16 +27,10 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/linalg/gemm.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/matrix/detail/select_warpsort.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/integer_utils.hpp>
 
 #include <cuda/memory_resource>
-
-#include <rmm/exec_policy.hpp>
-#include <thrust/fill.h>
 
 #include <atomic>
 #include <cstdint>
@@ -49,8 +44,42 @@ using namespace cuvs::spatial::knn::detail;  // NOLINT
 
 // Maximum fused top-k capacity we instantiate for the scan kernel.
 // Must match the highest Capacity case in ivf_sq_scan's switch.
+cudaError_t launch_convert_half_to_float_raw(const half* src,
+                                             float* dst,
+                                             size_t n,
+                                             cudaStream_t stream);
+cudaError_t launch_outer_add_f32_raw(
+  const float* a, int64_t len_a, const float* b, int64_t len_b, float* c, cudaStream_t stream);
+cudaError_t launch_cosine_normalize_dists_raw(float* dists,
+                                              const float* q_norm_ptr,
+                                              const float* center_norm_ptr,
+                                              int64_t total,
+                                              uint32_t n_lists,
+                                              cudaStream_t stream);
+cudaError_t launch_fill_f32_raw(float* dst, size_t n, float val, cudaStream_t stream);
+cudaError_t launch_fill_u32_raw(uint32_t* dst, size_t n, uint32_t val, cudaStream_t stream);
+cudaError_t launch_postprocess_distances_f32_raw(
+  float* out, const float* in, size_t n, float scale, bool do_sqrt, cudaStream_t stream);
+cudaError_t launch_postprocess_neighbors_i64_raw(int64_t* neighbors_out,
+                                                 const uint32_t* neighbors_in,
+                                                 const int64_t* const* db_indices,
+                                                 const uint32_t* clusters_to_probe,
+                                                 const uint32_t* chunk_indices,
+                                                 uint32_t n_queries,
+                                                 uint32_t n_probes,
+                                                 uint32_t topk,
+                                                 cudaStream_t stream);
+
+template <typename T, typename IdxT>
+constexpr int calc_warpsort_block_smem(int num_warps, int k)
+{
+  const size_t half_warps = static_cast<size_t>((num_warps + 1) / 2);
+  const size_t val_bytes  = ((half_warps * sizeof(T) * k + 255u) & ~size_t{255u});
+  return static_cast<int>(val_bytes + half_warps * sizeof(IdxT) * k);
+}
+
 static constexpr int kMaxSqScanCapacity = 256;
-static_assert(kMaxSqScanCapacity <= raft::matrix::detail::select::warpsort::kMaxCapacity,
+static_assert(kMaxSqScanCapacity <= 256,
               "kMaxSqScanCapacity must not exceed the warpsort library's maximum supported "
               "capacity; reduce kMaxSqScanCapacity or update the warpsort dependency.");
 
@@ -69,11 +98,9 @@ size_t sq_scan_total_smem(uint32_t dim, uint32_t k)
 {
   size_t scan_smem = sq_scan_smem_size(dim);
   if constexpr (Capacity > 0) {
-    constexpr int kSubwarpSize = std::min<int>(Capacity, raft::WarpSize);
+    constexpr int kSubwarpSize = std::min<int>(Capacity, 32);
     int num_subwarps           = kSqScanThreads / kSubwarpSize;
-    size_t merge_smem =
-      raft::matrix::detail::select::warpsort::calc_smem_size_for_block_wide<float, uint32_t>(
-        num_subwarps, k);
+    size_t merge_smem          = calc_warpsort_block_smem<float, uint32_t>(num_subwarps, k);
     return std::max(scan_smem, merge_smem);
   }
   return scan_smem;
@@ -168,7 +195,7 @@ inline uint32_t configure_grid_dim_x(uint32_t n_queries,
     &num_blocks_per_sm, kernel, block_size, smem_size));
 
   size_t min_grid_size = size_t(num_sms) * num_blocks_per_sm;
-  size_t min_grid_x    = raft::ceildiv<size_t>(min_grid_size, n_queries);
+  size_t min_grid_x    = raft::div_rounding_up_safe<size_t>(min_grid_size, n_queries);
   return std::min<uint32_t>(n_probes, static_cast<uint32_t>(min_grid_x));
 }
 
@@ -440,8 +467,8 @@ void search_impl(raft::resources const& handle,
   if constexpr (std::is_same_v<T, float>) {
     converted_queries_ptr = const_cast<float*>(queries);
   } else {
-    raft::linalg::unaryOp(
-      converted_queries_ptr, queries, n_queries * dim, utils::mapping<float>{}, stream.get());
+    RAFT_CUDA_TRY(launch_convert_half_to_float_raw(
+      queries, converted_queries_ptr, static_cast<size_t>(n_queries) * dim, stream.get()));
   }
 
   auto distance_buffer_dev_view = raft::make_device_matrix_view<float, int64_t>(
@@ -459,26 +486,27 @@ void search_impl(raft::resources const& handle,
     case cuvs::distance::DistanceType::L2SqrtExpanded: {
       alpha = -2.0f;
       beta  = 1.0f;
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(query_norm_dev->data_handle(),
-                                                        converted_queries_ptr,
-                                                        static_cast<int64_t>(dim),
-                                                        static_cast<int64_t>(n_queries),
-                                                        stream.get());
-      utils::outer_add(query_norm_dev->data_handle(),
-                       (int64_t)n_queries,
-                       index.center_norms()->data_handle(),
-                       (int64_t)index.n_lists(),
-                       distance_buffer_dev.data(),
-                       stream);
+      cuvs::core::detail::row_l2_norm(stream.get(),
+                                      converted_queries_ptr,
+                                      query_norm_dev->data_handle(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(dim),
+                                      false);
+      RAFT_CUDA_TRY(launch_outer_add_f32_raw(query_norm_dev->data_handle(),
+                                             static_cast<int64_t>(n_queries),
+                                             index.center_norms()->data_handle(),
+                                             static_cast<int64_t>(index.n_lists()),
+                                             distance_buffer_dev.data(),
+                                             stream.get()));
       break;
     }
     case cuvs::distance::DistanceType::CosineExpanded: {
-      raft::linalg::rowNorm<raft::linalg::L2Norm, true>(query_norm_dev->data_handle(),
-                                                        converted_queries_ptr,
-                                                        static_cast<int64_t>(dim),
-                                                        static_cast<int64_t>(n_queries),
-                                                        stream.get(),
-                                                        raft::sqrt_op{});
+      cuvs::core::detail::row_l2_norm(stream.get(),
+                                      converted_queries_ptr,
+                                      query_norm_dev->data_handle(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(dim),
+                                      true);
       alpha = -1.0f;
       beta  = 0.0f;
       break;
@@ -511,16 +539,13 @@ void search_impl(raft::resources const& handle,
     auto n_lists_local          = index.n_lists();
     const auto* q_norm_ptr      = query_norm_dev->data_handle();
     const auto* center_norm_ptr = index.center_norms()->data_handle();
-    raft::linalg::map_offset(
-      handle,
-      distance_buffer_dev_view,
-      [=] __device__(const int64_t idx, const float dist) {
-        const auto query   = idx / n_lists_local;
-        const auto cluster = idx % n_lists_local;
-        float denom        = q_norm_ptr[query] * center_norm_ptr[cluster];
-        return (denom > 0.0f) ? dist / denom : 0.0f;
-      },
-      raft::make_const_mdspan(distance_buffer_dev_view));
+    RAFT_CUDA_TRY(launch_cosine_normalize_dists_raw(
+      distance_buffer_dev.data(),
+      q_norm_ptr,
+      center_norm_ptr,
+      static_cast<int64_t>(n_queries) * static_cast<int64_t>(n_lists_local),
+      n_lists_local,
+      stream.get()));
   }
 
   cuvs::selection::select_k(
@@ -635,10 +660,10 @@ void search_impl(raft::resources const& handle,
     rmm::device_uvector<uint32_t> all_indices(
       std::size_t(n_queries) * max_samples, stream, search_mr);
 
-    thrust::fill_n(rmm::exec_policy_nosync(stream),
-                   all_distances.data(),
-                   std::size_t(n_queries) * max_samples,
-                   std::numeric_limits<float>::max());
+    RAFT_CUDA_TRY(launch_fill_f32_raw(all_distances.data(),
+                                      std::size_t(n_queries) * max_samples,
+                                      std::numeric_limits<float>::max(),
+                                      stream.get()));
     RAFT_CUDA_TRY(cudaMemsetAsync(all_indices.data(),
                                   0xFF,
                                   std::size_t(n_queries) * max_samples * sizeof(uint32_t),
@@ -685,18 +710,41 @@ void search_impl(raft::resources const& handle,
   // contract (positive inner products). Cosine distance is already min-close
   // so it must not be flipped (account_for_max_close = false for cosine).
   const bool account_for_max_close = index.metric() != cuvs::distance::DistanceType::CosineExpanded;
-  ivf::detail::postprocess_distances(
-    handle, distances, distances, index.metric(), n_queries, k, 1.0, account_for_max_close);
+  {
+    const size_t total = static_cast<size_t>(n_queries) * k;
+    float scale        = 1.0f;
+    bool do_sqrt       = false;
+    bool run_pp        = true;
+    switch (index.metric()) {
+      case cuvs::distance::DistanceType::L2Unexpanded:
+      case cuvs::distance::DistanceType::L2Expanded: run_pp = false; break;
+      case cuvs::distance::DistanceType::L2SqrtUnexpanded:
+      case cuvs::distance::DistanceType::L2SqrtExpanded: do_sqrt = true; break;
+      case cuvs::distance::DistanceType::CosineExpanded:
+      case cuvs::distance::DistanceType::InnerProduct:
+        scale  = account_for_max_close ? -1.0f : 1.0f;
+        run_pp = (scale != 1.0f);
+        break;
+      case cuvs::distance::DistanceType::BitwiseJaccard:
+      case cuvs::distance::DistanceType::BitwiseHamming:
+      case cuvs::distance::DistanceType::L1: run_pp = false; break;
+      default: RAFT_FAIL("Unexpected metric.");
+    }
+    if (run_pp) {
+      RAFT_CUDA_TRY(launch_postprocess_distances_f32_raw(
+        distances, distances, total, scale, do_sqrt, stream.get()));
+    }
+  }
 
-  ivf::detail::postprocess_neighbors(neighbors,
-                                     neighbors_uint32_ptr,
-                                     index.inds_ptrs().data_handle(),
-                                     coarse_indices_dev.data(),
-                                     chunk_index.data(),
-                                     n_queries,
-                                     n_probes,
-                                     k,
-                                     stream);
+  RAFT_CUDA_TRY(launch_postprocess_neighbors_i64_raw(neighbors,
+                                                     neighbors_uint32_ptr,
+                                                     index.inds_ptrs().data_handle(),
+                                                     coarse_indices_dev.data(),
+                                                     chunk_index.data(),
+                                                     n_queries,
+                                                     n_probes,
+                                                     k,
+                                                     stream.get()));
 }
 
 template <typename T,
