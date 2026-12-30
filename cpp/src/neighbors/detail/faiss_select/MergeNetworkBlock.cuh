@@ -13,6 +13,7 @@
 #pragma once
 
 #include "MergeNetworkUtils.cuh"
+#include "MergeNetworkWarp.cuh"
 #include "StaticUtils.h"
 
 #include <cuda.h>
@@ -82,35 +83,91 @@ inline __device__ void blockMergeSmall(K* listK, V* listV)
   __syncthreads();
 
 #pragma unroll
-  for (int stride = L / 2; stride > 0; stride /= 2) {
+  for (int stride = L / 2; stride > WarpSize; stride /= 2) {
     int pos = 2 * tid - (tid & (stride - 1));
 
     if (AllThreads || (threadIdx.x < N * L)) {
       K ka = listK[pos];
       K kb = listK[pos + stride];
 
-      bool swap           = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      listK[pos]          = swap ? kb : ka;
-      listK[pos + stride] = swap ? ka : kb;
+      bool s              = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+      listK[pos]          = s ? kb : ka;
+      listK[pos + stride] = s ? ka : kb;
 
       V va                = listV[pos];
       V vb                = listV[pos + stride];
-      listV[pos]          = swap ? vb : va;
-      listV[pos + stride] = swap ? va : vb;
-
-      // FIXME: is this a CUDA 9 compiler bug?
-      // K& ka = listK[pos];
-      // K& kb = listK[pos + stride];
-
-      // bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      // swap(s, ka, kb);
-
-      // V& va = listV[pos];
-      // V& vb = listV[pos + stride];
-      // swap(s, va, vb);
+      listV[pos]          = s ? vb : va;
+      listV[pos + stride] = s ? va : vb;
     }
 
     __syncthreads();
+  }
+
+  // Strides WarpSize down to 1 are warp-local on contiguous 2 * WarpSize
+  // segments: load coalesced (0 bank conflicts), compare-swap stride WarpSize
+  // in registers, finish strides WarpSize/2..1 via warp shuffles, and store
+  // coalesced with a single trailing __syncthreads().
+  if constexpr (L >= 2 * WarpSize) {
+    if (AllThreads || (threadIdx.x < N * L)) {
+      int laneId    = raft::laneId();
+      int localWarp = tid / WarpSize;
+      int base      = localWarp * (2 * WarpSize);
+      K ka          = listK[base + laneId];
+      K kb          = listK[base + WarpSize + laneId];
+      V va          = listV[base + laneId];
+      V vb          = listV[base + WarpSize + laneId];
+
+      bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+      swap(s, ka, kb);
+      swap(s, va, vb);
+
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(ka, va);
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(kb, vb);
+
+      listK[base + laneId]            = ka;
+      listK[base + WarpSize + laneId] = kb;
+      listV[base + laneId]            = va;
+      listV[base + WarpSize + laneId] = vb;
+    }
+    __syncthreads();
+  } else if constexpr (L == WarpSize) {
+    if (AllThreads || (threadIdx.x < N * L)) {
+      int laneId = raft::laneId();
+      K ka       = listK[laneId];
+      V va       = listV[laneId];
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(ka, va);
+      listK[laneId] = ka;
+      listV[laneId] = va;
+      if constexpr (FullMerge) {
+        K kb = listK[WarpSize + laneId];
+        V vb = listV[WarpSize + laneId];
+        warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(kb, vb);
+        listK[WarpSize + laneId] = kb;
+        listV[WarpSize + laneId] = vb;
+      }
+    }
+    __syncthreads();
+  } else {
+#pragma unroll
+    for (int stride = L / 2; stride > 0; stride /= 2) {
+      int pos = 2 * tid - (tid & (stride - 1));
+
+      if (AllThreads || (threadIdx.x < N * L)) {
+        K ka = listK[pos];
+        K kb = listK[pos + stride];
+
+        bool s              = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+        listK[pos]          = s ? kb : ka;
+        listK[pos + stride] = s ? ka : kb;
+
+        V va                = listV[pos];
+        V vb                = listV[pos + stride];
+        listV[pos]          = s ? vb : va;
+        listV[pos + stride] = s ? va : vb;
+      }
+
+      __syncthreads();
+    }
   }
 }
 
@@ -164,7 +221,7 @@ inline __device__ void blockMergeLarge(K* listK, V* listV)
   constexpr int kSecondLoopPerThread = FullMerge ? kLoopPerThread : kLoopPerThread / 2;
 
 #pragma unroll
-  for (int stride = L / 2; stride > 0; stride /= 2) {
+  for (int stride = L / 2; stride > WarpSize; stride /= 2) {
 #pragma unroll
     for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {
       int tid = loop * NumThreads + threadIdx.x;
@@ -173,27 +230,65 @@ inline __device__ void blockMergeLarge(K* listK, V* listV)
       K ka = listK[pos];
       K kb = listK[pos + stride];
 
-      bool swap           = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      listK[pos]          = swap ? kb : ka;
-      listK[pos + stride] = swap ? ka : kb;
+      bool s              = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+      listK[pos]          = s ? kb : ka;
+      listK[pos + stride] = s ? ka : kb;
 
       V va                = listV[pos];
       V vb                = listV[pos + stride];
-      listV[pos]          = swap ? vb : va;
-      listV[pos + stride] = swap ? va : vb;
-
-      // FIXME: is this a CUDA 9 compiler bug?
-      // K& ka = listK[pos];
-      // K& kb = listK[pos + stride];
-
-      // bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      // swap(s, ka, kb);
-
-      // V& va = listV[pos];
-      // V& vb = listV[pos + stride];
-      // swap(s, va, vb);
+      listV[pos]          = s ? vb : va;
+      listV[pos + stride] = s ? va : vb;
     }
 
+    __syncthreads();
+  }
+
+  // Strides WarpSize down to 1 are warp-local on contiguous 2 * WarpSize
+  // segments: load coalesced (0 bank conflicts), compare-swap stride WarpSize
+  // in registers, finish strides WarpSize/2..1 via warp shuffles, and store
+  // coalesced with a single trailing __syncthreads().
+  if constexpr (L >= 2 * WarpSize) {
+    int laneId              = raft::laneId();
+    int warpId              = threadIdx.x / WarpSize;
+    constexpr int kNumWarps = NumThreads / WarpSize;
+#pragma unroll
+    for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {
+      int base = (loop * kNumWarps + warpId) * (2 * WarpSize);
+      K ka     = listK[base + laneId];
+      K kb     = listK[base + WarpSize + laneId];
+      V va     = listV[base + laneId];
+      V vb     = listV[base + WarpSize + laneId];
+
+      bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+      swap(s, ka, kb);
+      swap(s, va, vb);
+
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(ka, va);
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(kb, vb);
+
+      listK[base + laneId]            = ka;
+      listK[base + WarpSize + laneId] = kb;
+      listV[base + laneId]            = va;
+      listV[base + WarpSize + laneId] = vb;
+    }
+
+    __syncthreads();
+  } else {
+    int laneId = raft::laneId();
+    if (kSecondLoopPerThread > 0) {
+      K ka = listK[laneId];
+      V va = listV[laneId];
+      warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(ka, va);
+      listK[laneId] = ka;
+      listV[laneId] = va;
+      if constexpr (FullMerge) {
+        K kb = listK[WarpSize + laneId];
+        V vb = listV[WarpSize + laneId];
+        warpBitonicMergeLE16<K, V, WarpSize / 2, Dir, Comp, true>(kb, vb);
+        listK[WarpSize + laneId] = kb;
+        listV[WarpSize + laneId] = vb;
+      }
+    }
     __syncthreads();
   }
 }
