@@ -7,13 +7,15 @@
 #include <chrono>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 #include <cuvs/stats/trustworthiness_score.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/matrix/gather.cuh>
 #include <raft/matrix/init.cuh>
 #include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
-#include <rmm/mr/managed_memory_resource.hpp>
+
+#include <vector>
 
 namespace cuvs::preprocessing::quantize::pq {
 
@@ -51,9 +53,7 @@ void compare_vectors_l2(const raft::resources& res,
 {
   auto n_rows = a.extent(0);
   auto dim    = a.extent(1);
-  rmm::mr::managed_memory_resource managed_memory;
-  auto dist =
-    raft::make_device_mdarray<double>(res, managed_memory, raft::make_extents<uint32_t>(n_rows));
+  auto dist   = raft::make_device_vector<double, uint32_t>(res, static_cast<uint32_t>(n_rows));
   raft::linalg::map_offset(res, dist.view(), [a, b, dim] __device__(uint32_t i) {
     double d = 0.0f;
     for (uint32_t j = 0; j < dim; j++) {
@@ -62,10 +62,14 @@ void compare_vectors_l2(const raft::resources& res,
     }
     return sqrt(d / double(dim));
   });
+  // Copy all distances at once: reading a device mdarray element by element on the host copies
+  // and synchronizes for each element.
+  std::vector<double> dist_host(n_rows);
+  raft::copy(dist_host.data(), dist.data_handle(), n_rows, raft::resource::get_cuda_stream(res));
   raft::resource::sync_stream(res);
   double mean_dist = 0.0;
   for (uint32_t i = 0; i < n_rows; i++) {
-    double d = dist(i);
+    double d = dist_host[i];
     if ((print_data && i < 5) || (dim > 5 && (d > 1.2 * eps * std::pow(2.0, compression_ratio)))) {
       auto dim_print = std::min<uint32_t>(dim, 10);
       raft::print_vector("original", a.data_handle() + i * dim, dim_print, std::cout);

@@ -270,17 +270,14 @@ class BbqQuantizationTest : public ::testing::TestWithParam<BbqQuantizationInput
                                         compare_rows,
                                         kMinMatchFraction,
                                         stream));
-    const auto row_length = static_cast<size_t>(actual.codes.extent(1));
-    int64_t matching_rows = 0;
+    const auto row_length   = static_cast<size_t>(actual.codes.extent(1));
+    const auto actual_codes = to_host(handle, actual.codes.data_handle(), actual.codes.size());
+    int64_t matching_rows   = 0;
     for (int64_t i = 0; i < rows_; ++i) {
-      const auto offset = static_cast<size_t>(i) * row_length;
-      if (devArrMatchHost(expected.codes.data_handle() + offset,
-                          actual.codes.data_handle() + offset,
-                          row_length,
-                          cuvs::Compare<uint8_t>(),
-                          stream)) {
-        ++matching_rows;
-      }
+      const auto offset   = static_cast<size_t>(i) * row_length;
+      const auto* exp_row = expected.codes.data_handle() + offset;
+      const auto* act_row = actual_codes.data() + offset;
+      if (std::equal(exp_row, exp_row + row_length, act_row)) { ++matching_rows; }
     }
     ASSERT_GE(static_cast<float>(matching_rows), kMinMatchFraction * static_cast<float>(rows_))
       << matching_rows << " of " << rows_ << " rows of codes match";
