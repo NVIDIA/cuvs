@@ -9,6 +9,7 @@
 #include "../../util/serialize_validation.hpp"
 #include "../ivf_common.cuh"
 #include "../ivf_list.cuh"
+#include "ivf_flat_helpers.cuh"
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
 
@@ -116,12 +117,12 @@ auto deserialize_impl(raft::resources const& handle, Input& input) -> index<T, I
   if (ver != serialization_version) {
     RAFT_FAIL("serialization version mismatch, expected %d, got %d ", serialization_version, ver);
   }
-  auto n_rows           = raft::deserialize_scalar<IdxT>(handle, is);
-  auto dim              = raft::deserialize_scalar<std::uint32_t>(handle, is);
-  auto n_lists          = raft::deserialize_scalar<std::uint32_t>(handle, is);
-  auto metric           = raft::deserialize_scalar<cuvs::distance::DistanceType>(handle, is);
-  bool adaptive_centers = raft::deserialize_scalar<bool>(handle, is);
-  bool cma              = raft::deserialize_scalar<bool>(handle, is);
+  [[maybe_unused]] auto n_rows = raft::deserialize_scalar<IdxT>(handle, is);
+  auto dim                     = raft::deserialize_scalar<std::uint32_t>(handle, is);
+  auto n_lists                 = raft::deserialize_scalar<std::uint32_t>(handle, is);
+  auto metric                  = raft::deserialize_scalar<cuvs::distance::DistanceType>(handle, is);
+  bool adaptive_centers        = raft::deserialize_scalar<bool>(handle, is);
+  bool cma                     = raft::deserialize_scalar<bool>(handle, is);
 
   RAFT_EXPECTS(cuvs::util::is_valid_distance_type(metric),
                "ivf_flat::deserialize: invalid metric value %d",
@@ -165,7 +166,11 @@ auto deserialize_impl(raft::resources const& handle, Input& input) -> index<T, I
     });
   raft::resource::sync_stream(handle);
 
-  ivf::detail::recompute_internal_state(handle, index_);
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    cuvs::neighbors::ivf_flat::helpers::recompute_internal_state(handle, &index_);
+  } else {
+    RAFT_FAIL("Unsupported index type for ivf_flat::deserialize in host-only TU");
+  }
 
   return index_;
 }

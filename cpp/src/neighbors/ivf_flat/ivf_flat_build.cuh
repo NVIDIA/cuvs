@@ -5,42 +5,153 @@
 
 #pragma once
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/nvtx.hpp"
-#include "../ivf_common.cuh"
-#include "../ivf_list.cuh"
+#include "ivf_flat_helpers.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
+#include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
 
-#include "../../cluster/kmeans_balanced.cuh"
-#include "../detail/ann_utils.cuh"
-#include <cuvs/cluster/kmeans.hpp>
-#include <cuvs/distance/distance.hpp>
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/mdarray.hpp>
-#include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/cudart_utils.hpp>
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
+#include <rmm/device_uvector.hpp>
+
+#include <algorithm>
 
 #include <cstdint>
 
 namespace cuvs::neighbors::ivf_flat {
-using namespace cuvs::spatial::knn::detail;  // NOLINT
 
 namespace detail {
+
+template <typename T>
+class host_device_batch_loader {
+ public:
+  struct batch_view {
+    const T* ptr_;
+    int64_t size_;
+    int64_t offset_;
+    const T* data() const { return ptr_; }
+    int64_t size() const { return size_; }
+    int64_t offset() const { return offset_; }
+  };
+
+  host_device_batch_loader(raft::resources const& handle,
+                           const T* src,
+                           int64_t n_rows,
+                           int64_t row_width,
+                           size_t max_batch_size,
+                           cuda::stream_ref copy_stream,
+                           cuda::mr::device_resource_ref mr,
+                           bool enable_prefetch = false)
+    : src_(src),
+      n_rows_(n_rows),
+      row_width_(row_width),
+      batch_size_(static_cast<int64_t>(
+        std::max<size_t>(1, std::min<size_t>(max_batch_size, std::max<int64_t>(n_rows, 1))))),
+      copy_stream_(copy_stream),
+      prefetch_(enable_prefetch),
+      buf_0_(0, copy_stream, mr),
+      buf_1_(0, copy_stream, mr)
+  {
+    if (src_ != nullptr) {
+      cudaPointerAttributes attr{};
+      RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, src_));
+      is_device_ = (attr.devicePointer != nullptr);
+    } else {
+      is_device_ = true;
+    }
+    if (!is_device_ && n_rows_ > 0) {
+      const size_t elems = static_cast<size_t>(batch_size_) * static_cast<size_t>(row_width_);
+      buf_0_.resize(elems, copy_stream_);
+      if (prefetch_) { buf_1_.resize(elems, copy_stream_); }
+    }
+    (void)handle;
+    reset();
+  }
+
+  ~host_device_batch_loader() { copy_stream_.sync(); }
+
+  void reset()
+  {
+    offset_          = 0;
+    cur_slot_        = 0;
+    prefetched_next_ = false;
+    cur_loaded_      = false;
+  }
+
+  bool does_copy() const { return !is_device_; }
+  bool done() const { return offset_ >= n_rows_; }
+
+  batch_view current()
+  {
+    const int64_t sz = std::min<int64_t>(batch_size_, n_rows_ - offset_);
+    if (src_ == nullptr) { return {nullptr, sz, offset_}; }
+    if (is_device_) { return {src_ + offset_ * row_width_, sz, offset_}; }
+    if (!cur_loaded_) {
+      T* dst = (cur_slot_ == 0) ? buf_0_.data() : buf_1_.data();
+      raft::copy(
+        dst, src_ + offset_ * row_width_, static_cast<size_t>(sz * row_width_), copy_stream_);
+      cur_loaded_ = true;
+    }
+    copy_stream_.sync();
+    const T* ptr = (cur_slot_ == 0) ? buf_0_.data() : buf_1_.data();
+    return {ptr, sz, offset_};
+  }
+
+  void prefetch_next_batch()
+  {
+    if (is_device_ || !prefetch_ || prefetched_next_) { return; }
+    const int64_t next_offset = offset_ + batch_size_;
+    if (next_offset >= n_rows_) { return; }
+    const int64_t next_sz = std::min<int64_t>(batch_size_, n_rows_ - next_offset);
+    const int next_slot   = 1 - cur_slot_;
+    T* dst                = (next_slot == 0) ? buf_0_.data() : buf_1_.data();
+    raft::copy(dst,
+               src_ + next_offset * row_width_,
+               static_cast<size_t>(next_sz * row_width_),
+               copy_stream_);
+    prefetched_next_ = true;
+  }
+
+  void advance()
+  {
+    offset_ += batch_size_;
+    if (!is_device_ && prefetch_ && prefetched_next_) {
+      cur_slot_        = 1 - cur_slot_;
+      cur_loaded_      = true;
+      prefetched_next_ = false;
+    } else {
+      cur_loaded_ = false;
+    }
+  }
+
+ private:
+  const T* src_;
+  int64_t n_rows_;
+  int64_t row_width_;
+  int64_t batch_size_;
+  cuda::stream_ref copy_stream_;
+  bool prefetch_;
+  bool is_device_       = true;
+  int64_t offset_       = 0;
+  int cur_slot_         = 0;
+  bool prefetched_next_ = false;
+  bool cur_loaded_      = false;
+  rmm::device_uvector<T> buf_0_;
+  rmm::device_uvector<T> buf_1_;
+};
 
 template <typename T, typename IdxT>
 auto clone(const raft::resources& res, const index<T, IdxT>& source) -> index<T, IdxT>
@@ -64,7 +175,11 @@ auto clone(const raft::resources& res, const index<T, IdxT>& source) -> index<T,
   target.lists() = source.lists();
 
   // Make sure the device pointers point to the new lists
-  ivf::detail::recompute_internal_state(res, target);
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    cuvs::neighbors::ivf_flat::helpers::recompute_internal_state(res, &target);
+  } else {
+    RAFT_FAIL("Unsupported index type for ivf_flat::clone in host-only TU");
+  }
 
   return target;
 }
@@ -101,116 +216,6 @@ auto clone(const raft::resources& res, const index<T, IdxT>& source) -> index<T,
  * @param veclen size of vectorized loads/stores; must satisfy `dim % veclen == 0`.
  *
  */
-template <typename T, typename IdxT, typename LabelT, typename SourceIdxT, bool gather_src = false>
-RAFT_KERNEL build_index_kernel(const LabelT* labels,
-                               const T* source_vecs,
-                               const SourceIdxT* source_ixs,
-                               T** list_data_ptrs,
-                               IdxT** list_index_ptrs,
-                               uint32_t* list_sizes_ptr,
-                               IdxT n_rows,
-                               uint32_t dim,
-                               uint32_t veclen,
-                               IdxT batch_offset = 0)
-{
-  const IdxT i = IdxT(blockDim.x) * IdxT(blockIdx.x) + threadIdx.x;
-  if (i >= n_rows) { return; }
-  auto source_ix = source_ixs == nullptr ? i + batch_offset : source_ixs[i];
-  // In the context of refinement, some indices may be invalid (the generating NN algorithm does
-  // not return enough valid items). Do not add the item to the index in this case.
-  if (source_ix == ivf::kInvalidRecord<SourceIdxT> ||
-      source_ix == raft::upper_bound<SourceIdxT>()) {
-    return;
-  }
-
-  auto list_id     = labels[i];
-  auto inlist_id   = atomicAdd(list_sizes_ptr + list_id, 1);
-  auto* list_index = list_index_ptrs[list_id];
-  auto* list_data  = list_data_ptrs[list_id];
-
-  // Record the source vector id in the index
-  list_index[inlist_id] = source_ix;
-
-  // The data is written in interleaved groups of `index::kGroupSize` vectors
-  using interleaved_group = raft::Pow2<kIndexGroupSize>;
-  auto group_offset       = interleaved_group::roundDown(inlist_id);
-  auto ingroup_id         = interleaved_group::mod(inlist_id) * veclen;
-
-  // Point to the location of the interleaved group of vectors
-  list_data += group_offset * dim;
-
-  // Point to the source vector
-  if constexpr (gather_src) {
-    source_vecs += source_ix * dim;
-  } else {
-    source_vecs += i * dim;
-  }
-  // Interleave dimensions of the source vector while recording it.
-  // NB: such `veclen` is selected, that `dim % veclen == 0`
-  for (uint32_t l = 0; l < dim; l += veclen) {
-    for (uint32_t j = 0; j < veclen; j++) {
-      list_data[size_t(l) * kIndexGroupSize + ingroup_id + j] = source_vecs[l + j];
-    }
-  }
-}
-
-template <int BlockSize,
-          typename T,
-          typename IdxT,
-          typename LabelT,
-          typename SourceIdxT,
-          bool gather_src = false>
-__launch_bounds__(BlockSize) RAFT_KERNEL build_index_warp_kernel(const LabelT* labels,
-                                                                 const T* source_vecs,
-                                                                 const SourceIdxT* source_ixs,
-                                                                 T** list_data_ptrs,
-                                                                 IdxT** list_index_ptrs,
-                                                                 uint32_t* list_sizes_ptr,
-                                                                 IdxT n_rows,
-                                                                 uint32_t dim,
-                                                                 uint32_t veclen,
-                                                                 IdxT batch_offset = 0)
-{
-  constexpr uint32_t kWarpSize      = kIndexGroupSize;
-  constexpr uint32_t kWarpsPerBlock = BlockSize / kWarpSize;
-  const uint32_t lane_id            = threadIdx.x % kWarpSize;
-  const IdxT i = IdxT(blockIdx.x) * IdxT(kWarpsPerBlock) + IdxT(threadIdx.x / kWarpSize);
-  if (i >= n_rows) { return; }
-
-  auto source_ix =
-    source_ixs == nullptr ? static_cast<SourceIdxT>(i + batch_offset) : source_ixs[i];
-  if (source_ix == ivf::kInvalidRecord<SourceIdxT> ||
-      source_ix == raft::upper_bound<SourceIdxT>()) {
-    return;
-  }
-
-  LabelT list_id     = 0;
-  uint32_t inlist_id = 0;
-  if (lane_id == 0) {
-    list_id                             = labels[i];
-    inlist_id                           = atomicAdd(list_sizes_ptr + list_id, 1);
-    list_index_ptrs[list_id][inlist_id] = source_ix;
-  }
-  list_id   = __shfl_sync(0xFFFFFFFFu, list_id, 0);
-  inlist_id = __shfl_sync(0xFFFFFFFFu, inlist_id, 0);
-
-  using interleaved_group = raft::Pow2<kIndexGroupSize>;
-  auto group_offset       = interleaved_group::roundDown(inlist_id);
-  auto ingroup_id         = interleaved_group::mod(inlist_id) * veclen;
-
-  auto* list_data = list_data_ptrs[list_id] + size_t(group_offset) * dim;
-  if constexpr (gather_src) {
-    source_vecs += size_t(source_ix) * dim;
-  } else {
-    source_vecs += size_t(i) * dim;
-  }
-
-  for (uint32_t l = lane_id * veclen; l < dim; l += kWarpSize * veclen) {
-    for (uint32_t j = 0; j < veclen; j++) {
-      list_data[size_t(l) * kIndexGroupSize + ingroup_id + j] = source_vecs[l + j];
-    }
-  }
-}
 
 /** See cuvs::neighbors::ivf_flat::extend docs */
 template <typename T, typename IdxT>
@@ -257,20 +262,19 @@ void extend(raft::resources const& handle,
     }
   }
   // Predict the cluster labels for the new data, in batches if necessary
-  auto vec_batches =
-    utils::make_batch_load_iterator<T>(handle,
-                                       new_vectors,
-                                       n_rows,
-                                       IdxT{index->dim()},
-                                       max_batch_size,
-                                       copy_stream,
-                                       raft::resource::get_workspace_resource_ref(handle),
-                                       enable_prefetch);
-  vec_batches.prefetch_next_batch();
+  host_device_batch_loader<T> vec_batches(handle,
+                                          new_vectors,
+                                          static_cast<int64_t>(n_rows),
+                                          static_cast<int64_t>(index->dim()),
+                                          max_batch_size,
+                                          copy_stream,
+                                          raft::resource::get_workspace_resource_ref(handle),
+                                          enable_prefetch);
 
   const bool needs_prefetch_sync = enable_prefetch && vec_batches.does_copy();
 
-  for (const auto& batch : vec_batches) {
+  for (; !vec_batches.done(); vec_batches.advance()) {
+    auto batch = vec_batches.current();
     auto batch_data_view =
       raft::make_device_matrix_view<const T, IdxT>(batch.data(), batch.size(), index->dim());
     auto batch_labels_view = raft::make_device_vector_view<LabelT, IdxT>(
@@ -292,42 +296,32 @@ void extend(raft::resources const& handle,
 
   // Calculate the centers and sizes on the new data, starting from the original values
   if (index->adaptive_centers()) {
-    auto centroids_view = raft::make_device_matrix_view<float, IdxT>(
+    auto centroids_view = raft::make_device_matrix_view<float, int64_t>(
       index->centers().data_handle(), index->centers().extent(0), index->centers().extent(1));
     auto list_sizes_view =
-      raft::make_device_vector_view<std::remove_pointer_t<decltype(list_sizes_ptr)>, IdxT>(
-        list_sizes_ptr, n_lists);
+      raft::make_device_vector_view<uint32_t, int64_t>(list_sizes_ptr, n_lists);
     vec_batches.reset();
-    vec_batches.prefetch_next_batch();
-    for (const auto& batch : vec_batches) {
+    for (; !vec_batches.done(); vec_batches.advance()) {
+      auto batch = vec_batches.current();
       auto batch_data_view =
-        raft::make_device_matrix_view<const T, IdxT>(batch.data(), batch.size(), index->dim());
-      auto batch_labels_view = raft::make_device_vector_view<const LabelT, IdxT>(
+        raft::make_device_matrix_view<const T, int64_t>(batch.data(), batch.size(), index->dim());
+      auto batch_labels_view = raft::make_device_vector_view<const LabelT, int64_t>(
         new_labels.data_handle() + batch.offset(), batch.size());
-      cuvs::cluster::kmeans_balanced::helpers::calc_centers_and_sizes(handle,
-                                                                      batch_data_view,
-                                                                      batch_labels_view,
-                                                                      centroids_view,
-                                                                      list_sizes_view,
-                                                                      false,
-                                                                      utils::mapping<float>{});
+      calc_adaptive_centers_and_sizes<T>(
+        handle, batch_data_view, batch_labels_view, centroids_view, list_sizes_view);
       vec_batches.prefetch_next_batch();
       // The copy stream must not overwrite a batch while the main stream still reads it.
       if (needs_prefetch_sync) { raft::resource::sync_stream(handle); }
     }
   } else {
-    raft::stats::histogram<uint32_t, IdxT>(raft::stats::HistTypeAuto,
+    cuvs::core::detail::histogram_auto_u32(stream.get(),
                                            reinterpret_cast<int32_t*>(list_sizes_ptr),
-                                           IdxT(n_lists),
+                                           static_cast<int64_t>(n_lists),
                                            new_labels.data_handle(),
-                                           n_rows,
-                                           1,
-                                           stream.get());
-    raft::linalg::add(handle,
-                      raft::make_device_vector_view<const uint32_t, IdxT>(list_sizes_ptr, n_lists),
-                      raft::make_device_vector_view<const uint32_t, IdxT>(
-                        old_list_sizes_dev.data_handle(), n_lists),
-                      raft::make_device_vector_view<uint32_t, IdxT>(list_sizes_ptr, n_lists));
+                                           static_cast<int64_t>(n_rows),
+                                           1);
+    add_u32_inplace(
+      handle, list_sizes_ptr, old_list_sizes_dev.data_handle(), static_cast<int64_t>(n_lists));
   }
 
   // Calculate and allocate new list data
@@ -343,12 +337,20 @@ void extend(raft::resources const& handle,
     raft::resource::sync_stream(handle);
     auto& lists = index->lists();
     for (uint32_t label = 0; label < n_lists; label++) {
-      ivf::resize_list(
-        handle, lists[label], list_device_spec, new_list_sizes[label], old_list_sizes[label]);
+      if constexpr (std::is_same_v<IdxT, int64_t>) {
+        resize_ivf_flat_list<T>(
+          handle, lists[label], list_device_spec, new_list_sizes[label], old_list_sizes[label]);
+      } else {
+        RAFT_FAIL("Unsupported index type for ivf_flat::extend in host-only TU");
+      }
     }
   }
   // Update the pointers and the sizes
-  ivf::detail::recompute_internal_state(handle, *index);
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    cuvs::neighbors::ivf_flat::helpers::recompute_internal_state(handle, index);
+  } else {
+    RAFT_FAIL("Unsupported index type for ivf_flat::extend in host-only TU");
+  }
   // Copy the old sizes, so we can start from the current state of the index;
   // we'll rebuild the `list_sizes_ptr` in the following kernel, using it as an atomic counter.
   raft::copy(
@@ -356,98 +358,64 @@ void extend(raft::resources const& handle,
     raft::make_device_vector_view(list_sizes_ptr, n_lists),
     raft::make_device_vector_view<const uint32_t>(old_list_sizes_dev.data_handle(), n_lists));
 
-  auto vec_indices =
-    utils::make_batch_load_iterator<IdxT>(handle,
-                                          new_indices,
-                                          n_rows,
-                                          IdxT{1},
-                                          max_batch_size,
-                                          stream,
-                                          raft::resource::get_workspace_resource_ref(handle));
+  host_device_batch_loader<IdxT> vec_indices(handle,
+                                             new_indices,
+                                             static_cast<int64_t>(n_rows),
+                                             int64_t{1},
+                                             max_batch_size,
+                                             stream,
+                                             raft::resource::get_workspace_resource_ref(handle));
   vec_batches.reset();
-  vec_batches.prefetch_next_batch();
-  auto idx_batch            = vec_indices.begin();
   size_t next_report_offset = 0;
   size_t d_report_offset    = n_rows * 5 / 100;
-  for (const auto& batch : vec_batches) {
-    auto batch_data_view =
-      raft::make_device_matrix_view<const T, IdxT>(batch.data(), batch.size(), index->dim());
-    // Kernel to insert the new vectors
-    constexpr int kBuildBlockSize = 256;
-    if (dim >= kIndexGroupSize * index->veclen()) {
-      constexpr int kWarpsPerBlock = kBuildBlockSize / kIndexGroupSize;
-      const dim3 block_dim(kBuildBlockSize);
-      const dim3 grid_dim(raft::ceildiv<IdxT>(batch.size(), IdxT(kWarpsPerBlock)));
-      build_index_warp_kernel<kBuildBlockSize, T, IdxT, LabelT>
-        <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data_handle() + batch.offset(),
-                                                   batch_data_view.data_handle(),
-                                                   idx_batch->data(),
-                                                   index->data_ptrs().data_handle(),
-                                                   index->inds_ptrs().data_handle(),
-                                                   list_sizes_ptr,
-                                                   batch.size(),
-                                                   dim,
-                                                   index->veclen(),
-                                                   batch.offset());
-    } else {
-      const dim3 block_dim(kBuildBlockSize);
-      const dim3 grid_dim(raft::ceildiv<IdxT>(batch.size(), block_dim.x));
-      build_index_kernel<T, IdxT, LabelT>
-        <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data_handle() + batch.offset(),
-                                                   batch_data_view.data_handle(),
-                                                   idx_batch->data(),
-                                                   index->data_ptrs().data_handle(),
-                                                   index->inds_ptrs().data_handle(),
-                                                   list_sizes_ptr,
-                                                   batch.size(),
-                                                   dim,
-                                                   index->veclen(),
-                                                   batch.offset());
-    }
+  for (; !vec_batches.done(); vec_batches.advance(), vec_indices.advance()) {
+    auto batch     = vec_batches.current();
+    auto idx_batch = vec_indices.current();
+    launch_build_index<T, IdxT, IdxT, false>(handle,
+                                             new_labels.data_handle() + batch.offset(),
+                                             batch.data(),
+                                             idx_batch.data(),
+                                             index->data_ptrs().data_handle(),
+                                             index->inds_ptrs().data_handle(),
+                                             list_sizes_ptr,
+                                             static_cast<IdxT>(batch.size()),
+                                             dim,
+                                             index->veclen(),
+                                             static_cast<IdxT>(batch.offset()));
     vec_batches.prefetch_next_batch();
     // User needs to make sure kernel finishes its work before we overwrite batch in the next
     // iteration if different streams are used for kernel and copy.
     if (needs_prefetch_sync) { raft::resource::sync_stream(handle); }
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-    if (batch.offset() > next_report_offset) {
-      float progress = batch.offset() * 100.0f / n_rows;
+    if (static_cast<size_t>(batch.offset()) > next_report_offset) {
+      [[maybe_unused]] float progress = batch.offset() * 100.0f / n_rows;
       RAFT_LOG_DEBUG("ivf_flat::extend added vectors %zu, %6.1f%% complete",
                      static_cast<size_t>(batch.offset()),
                      progress);
       next_report_offset += d_report_offset;
     }
-    ++idx_batch;
   }
   // Precompute the centers vector norms for L2Expanded distance
   if (!index->center_norms().has_value()) {
     index->allocate_center_norms(handle);
     if (index->center_norms().has_value()) {
-      auto centers_view = raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(
-        index->centers().data_handle(), n_lists, dim);
-      auto norms_view = raft::make_device_vector_view<float, uint32_t>(
-        index->center_norms()->data_handle(), n_lists);
-      if (index->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centers_view, norms_view, raft::sqrt_op{});
-      } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle, centers_view, norms_view);
-      }
+      cuvs::core::detail::row_l2_norm(
+        handle,
+        index->centers().data_handle(),
+        index->center_norms()->data_handle(),
+        static_cast<int64_t>(n_lists),
+        static_cast<int64_t>(dim),
+        index->metric() == cuvs::distance::DistanceType::CosineExpanded);
       RAFT_LOG_TRACE_VEC(index->center_norms()->data_handle(), std::min<uint32_t>(dim, 20));
     }
   } else if (index->center_norms().has_value() && index->adaptive_centers()) {
-    auto centers_view = raft::make_device_matrix_view<const float, uint32_t, raft::row_major>(
-      index->centers().data_handle(), n_lists, dim);
-    auto norms_view =
-      raft::make_device_vector_view<float, uint32_t>(index->center_norms()->data_handle(), n_lists);
-    if (index->metric() == cuvs::distance::DistanceType::CosineExpanded) {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle, centers_view, norms_view, raft::sqrt_op{});
-    } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle, centers_view, norms_view);
-    }
+    cuvs::core::detail::row_l2_norm(
+      handle,
+      index->centers().data_handle(),
+      index->center_norms()->data_handle(),
+      static_cast<int64_t>(n_lists),
+      static_cast<int64_t>(dim),
+      index->metric() == cuvs::distance::DistanceType::CosineExpanded);
     RAFT_LOG_TRACE_VEC(index->center_norms()->data_handle(), std::min<uint32_t>(dim, 20));
   }
 }
@@ -484,11 +452,21 @@ inline auto build(raft::resources const& handle,
   RAFT_EXPECTS(params.metric != cuvs::distance::DistanceType::CosineExpanded || dim > 1,
                "Cosine metric requires more than one dim");
   index<T, IdxT> index(handle, params, dim);
-  utils::memzero(
-    index.accum_sorted_sizes().data_handle(), index.accum_sorted_sizes().size(), stream);
-  utils::memzero(index.list_sizes().data_handle(), index.list_sizes().size(), stream);
-  utils::memzero(index.data_ptrs().data_handle(), index.data_ptrs().size(), stream);
-  utils::memzero(index.inds_ptrs().data_handle(), index.inds_ptrs().size(), stream);
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    cuvs::neighbors::ivf_flat::helpers::reset_index(handle, &index);
+  } else {
+    RAFT_CUDA_TRY(cudaMemsetAsync(index.list_sizes().data_handle(),
+                                  0,
+                                  index.list_sizes().size() * sizeof(uint32_t),
+                                  stream.get()));
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      index.data_ptrs().data_handle(), 0, index.data_ptrs().size() * sizeof(T*), stream.get()));
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      index.inds_ptrs().data_handle(), 0, index.inds_ptrs().size() * sizeof(IdxT*), stream.get()));
+    std::memset(index.accum_sorted_sizes().data_handle(),
+                0,
+                index.accum_sorted_sizes().size() * sizeof(IdxT));
+  }
 
   // Train the kmeans clustering
   {
@@ -556,12 +534,7 @@ inline void fill_refinement_index(raft::resources const& handle,
 
   rmm::device_uvector<LabelT> new_labels(
     n_queries * n_candidates, stream, raft::resource::get_workspace_resource_ref(handle));
-  auto new_labels_view =
-    raft::make_device_vector_view<LabelT, IdxT>(new_labels.data(), n_queries * n_candidates);
-  raft::linalg::map_offset(
-    handle,
-    new_labels_view,
-    raft::compose_op(raft::cast_op<LabelT>(), raft::div_const_op<IdxT>(n_candidates)));
+  fill_refinement_labels(handle, new_labels.data(), static_cast<int64_t>(n_queries), n_candidates);
 
   auto list_sizes_ptr = refinement_index->list_sizes().data_handle();
   // We do not fill centers and center norms, since we will not run coarse search.
@@ -570,43 +543,32 @@ inline void fill_refinement_index(raft::resources const& handle,
   auto& lists = refinement_index->lists();
   list_spec<uint32_t, T, IdxT> list_device_spec{refinement_index->dim(), false};
   for (uint32_t label = 0; label < n_lists; label++) {
-    ivf::resize_list(handle, lists[label], list_device_spec, n_candidates, uint32_t(0));
+    if constexpr (std::is_same_v<IdxT, int64_t>) {
+      resize_ivf_flat_list<T>(handle, lists[label], list_device_spec, n_candidates, uint32_t(0));
+    } else {
+      RAFT_FAIL("Unsupported index type for fill_refinement_index in host-only TU");
+    }
   }
   // Update the pointers and the sizes
-  ivf::detail::recompute_internal_state(handle, *refinement_index);
-
-  raft::matrix::fill(handle, raft::make_device_vector_view(list_sizes_ptr, n_lists), uint32_t(0));
-
-  constexpr int kBuildBlockSize = 256;
-  if (refinement_index->dim() >= kIndexGroupSize * refinement_index->veclen()) {
-    constexpr int kWarpsPerBlock = kBuildBlockSize / kIndexGroupSize;
-    const dim3 block_dim(kBuildBlockSize);
-    const dim3 grid_dim(raft::ceildiv<IdxT>(n_queries * n_candidates, IdxT(kWarpsPerBlock)));
-    build_index_warp_kernel<kBuildBlockSize, T, IdxT, LabelT, CandidateIdxT, true>
-      <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data(),
-                                                 dataset,
-                                                 candidate_idx,
-                                                 refinement_index->data_ptrs().data_handle(),
-                                                 refinement_index->inds_ptrs().data_handle(),
-                                                 list_sizes_ptr,
-                                                 n_queries * n_candidates,
-                                                 refinement_index->dim(),
-                                                 refinement_index->veclen());
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    cuvs::neighbors::ivf_flat::helpers::recompute_internal_state(handle, refinement_index);
   } else {
-    const dim3 block_dim(kBuildBlockSize);
-    const dim3 grid_dim(raft::ceildiv<IdxT>(n_queries * n_candidates, block_dim.x));
-    build_index_kernel<T, IdxT, LabelT, CandidateIdxT, true>
-      <<<grid_dim, block_dim, 0, stream.get()>>>(new_labels.data(),
-                                                 dataset,
-                                                 candidate_idx,
-                                                 refinement_index->data_ptrs().data_handle(),
-                                                 refinement_index->inds_ptrs().data_handle(),
-                                                 list_sizes_ptr,
-                                                 n_queries * n_candidates,
-                                                 refinement_index->dim(),
-                                                 refinement_index->veclen());
+    RAFT_FAIL("Unsupported index type for fill_refinement_index in host-only TU");
   }
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    list_sizes_ptr, 0, static_cast<size_t>(n_lists) * sizeof(uint32_t), stream.get()));
+
+  launch_build_index<T, IdxT, CandidateIdxT, true>(handle,
+                                                   new_labels.data(),
+                                                   dataset,
+                                                   candidate_idx,
+                                                   refinement_index->data_ptrs().data_handle(),
+                                                   refinement_index->inds_ptrs().data_handle(),
+                                                   list_sizes_ptr,
+                                                   n_queries * n_candidates,
+                                                   refinement_index->dim(),
+                                                   refinement_index->veclen());
 }
 
 template <typename T, typename IdxT>

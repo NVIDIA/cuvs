@@ -10,7 +10,7 @@
 #include <optional>
 #include <string>
 
-#include "../detail/ann_utils.cuh"
+#include "../detail/ann_mapping.cuh"
 #include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/common.hpp>

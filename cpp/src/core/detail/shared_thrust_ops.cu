@@ -11,6 +11,7 @@
 #include "../../neighbors/ball_cover/registers_eps_kernels.hpp"
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
+#include "../../neighbors/ivf_flat/ivf_flat_helpers_kernels.hpp"
 #include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
@@ -1468,6 +1469,144 @@ CUVS_EXPORT cudaError_t launch_any_non_finite_float(cudaStream_t stream,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail
+
+// ---------------------------------------------------------------------------
+// Neighbors IVF / Brute-Force Thrust entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::neighbors::ivf_flat::detail {
+namespace {
+
+struct outer_add_float_op {
+  const float* a;
+  const float* b;
+  int64_t len_b;
+  __device__ __forceinline__ float operator()(int64_t gid) const
+  {
+    const int64_t i = gid / len_b;
+    const int64_t j = gid % len_b;
+    return (a == nullptr ? 0.0f : a[i]) + (b == nullptr ? 0.0f : b[j]);
+  }
+};
+
+struct normalize_cosine_coarse_op {
+  float* distance_buffer;
+  const float* query_norms;
+  const float* center_norms;
+  uint32_t n_lists;
+  __device__ __forceinline__ float operator()(int64_t idx) const
+  {
+    const uint32_t query   = static_cast<uint32_t>(idx / n_lists);
+    const uint32_t cluster = static_cast<uint32_t>(idx % n_lists);
+    const float denom      = query_norms[query] * center_norms[cluster];
+    return denom > 0.0f ? distance_buffer[idx] / denom : 0.0f;
+  }
+};
+
+struct cosine_sim_to_dist_op {
+  __device__ __forceinline__ float operator()(float d) const { return 1.0f + (-1.0f * d); }
+};
+
+}  // namespace
+
+cudaError_t launch_add_u32_inplace(uint32_t* dst,
+                                   const uint32_t* src,
+                                   int64_t n,
+                                   cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::add_arrays_u32(dst, dst, src, static_cast<size_t>(n), stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_iota_u32(uint32_t* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::sequence_u32(out, static_cast<size_t>(n), stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_u32(uint32_t* out, int64_t n, uint32_t val, cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::fill_u32(out, static_cast<size_t>(n), val, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_convert_queries_to_float_half(float* dst,
+                                                 const half* src,
+                                                 size_t count,
+                                                 cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_f16_to_f32(dst, src, count, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_convert_queries_to_float_i8(float* dst,
+                                               const int8_t* src,
+                                               size_t count,
+                                               cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_i8_to_f32(dst, src, count, 1.0f / 128.0f, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_convert_queries_to_float_u8(float* dst,
+                                               const uint8_t* src,
+                                               size_t count,
+                                               cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_u8_to_f32(dst, src, count, 1.0f / 256.0f, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_outer_add_float(
+  const float* a, int64_t len_a, const float* b, int64_t len_b, float* c, cudaStream_t stream)
+{
+  const int64_t total = len_a * len_b;
+  if (total <= 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   c,
+                   c + total,
+                   outer_add_float_op{a, b, len_b});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_normalize_cosine_coarse_distances(float* distance_buffer,
+                                                     const float* query_norms,
+                                                     const float* center_norms,
+                                                     uint32_t n_queries,
+                                                     uint32_t n_lists,
+                                                     cudaStream_t stream)
+{
+  const int64_t total = static_cast<int64_t>(n_queries) * static_cast<int64_t>(n_lists);
+  if (total <= 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   distance_buffer,
+                   distance_buffer + total,
+                   normalize_cosine_coarse_op{distance_buffer, query_norms, center_norms, n_lists});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_convert_cosine_sim_to_dist(float* distances, size_t count, cudaStream_t stream)
+{
+  if (count == 0) { return cudaSuccess; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    distances,
+                    distances + count,
+                    distances,
+                    cosine_sim_to_dist_op{});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_postprocess_distances_float(
+  float* out, const float* in, size_t len, bool take_sqrt, float scale, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::postprocess_distances_f32(out, in, len, take_sqrt, scale, stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::ivf_flat::detail
 
 namespace cuvs::neighbors::detail {
 namespace {

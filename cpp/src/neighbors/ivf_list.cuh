@@ -20,7 +20,6 @@
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -71,7 +70,16 @@ list<SpecT, SizeT, SpecExtraArgs...>::list(raft::resources const& res,
       e.what());
   }
   // Fill the index buffer with a pre-defined marker for easier debugging
-  raft::matrix::fill(res, indices.view(), ivf::kInvalidRecord<index_type>);
+  if constexpr (std::is_signed_v<index_type>) {
+    static_assert(ivf::kInvalidRecord<index_type> == index_type{-1});
+    RAFT_CUDA_TRY(cudaMemsetAsync(indices.data_handle(),
+                                  0xff,
+                                  indices.size() * sizeof(index_type),
+                                  raft::resource::get_cuda_stream(res).get()));
+  } else {
+    ivf::detail::fill_invalid_record_unsigned(
+      raft::resource::get_cuda_stream(res), indices.data_handle(), indices.size());
+  }
 }
 
 template <typename ListT>
