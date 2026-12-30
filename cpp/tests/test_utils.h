@@ -5,12 +5,19 @@
 
 #pragma once
 
+#include <cuda_runtime_api.h>
+
 #include <cmath>
 #include <iostream>
 
 #include <gtest/gtest.h>
 
 #include <raft/core/kvp.hpp>
+
+#include <cuda_runtime_api.h>
+#if CUDART_VERSION < 12040
+#include <cuda_fp16.h>
+#endif
 
 namespace cuvs {
 

@@ -19,6 +19,70 @@ target_link_libraries(
 )
 set_target_properties(cuvs_test_main PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 
+# Shared CUDA device ops linked into every C++ test (including test_utils.cuh GPU match)
+add_library(cuvs_test_device_ops OBJECT cuvs_test_device_ops.cu)
+target_link_libraries(
+  cuvs_test_device_ops PRIVATE raft::raft rmm::rmm Threads::Threads
+                               $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  cuvs_test_device_ops
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  cuvs_test_device_ops
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(cuvs_test_device_ops PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
+# Shared CUDA test helpers (RNG + naive_knn) so host-only C++ tests compile with g++
+add_library(cuvs_test_helpers OBJECT cuvs_test_helpers.cu)
+
+add_library(cuvs_reachability_test_helper OBJECT neighbors/reachability_test_helper.cu)
+target_link_libraries(
+  cuvs_reachability_test_helper
+  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  cuvs_reachability_test_helper
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  cuvs_reachability_test_helper
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(cuvs_reachability_test_helper PRIVATE "${CUVS_SOURCE_DIR}/tests")
+target_link_libraries(
+  cuvs_test_helpers
+  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  cuvs_test_helpers
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  cuvs_test_helpers
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(cuvs_test_helpers PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
 function(ConfigureTest)
 
   set(options NOCUDA FETCH_CODEBOOKS RUN_SERIAL)
@@ -52,7 +116,9 @@ function(ConfigureTest)
             rtcx::rtcx
             GTest::gtest
             cuvs_test_main
+            $<$<NOT:$<BOOL:${_CUVS_TEST_NOCUDA}>>:cuvs_test_device_ops>
             Threads::Threads
+            ${CMAKE_DL_LIBS}
             ${CUVS_CTK_MATH_DEPENDENCIES}
             $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
             $<TARGET_NAME_IF_EXISTS:conda_env>
@@ -77,6 +143,8 @@ function(ConfigureTest)
 
   if(_CUVS_TEST_NOCUDA)
     target_compile_definitions(${TEST_NAME} PRIVATE "CUVS_DISABLE_CUDA")
+  else()
+    target_compile_definitions(${TEST_NAME} PRIVATE "CUVS_TEST_HAS_DEVICE_OPS")
   endif()
 
   if(_CUVS_TEST_FETCH_CODEBOOKS)
@@ -85,14 +153,14 @@ function(ConfigureTest)
     )
 
     foreach(CODEBOOK ${CODEBOOKS})
-      set(_CODEBOOK_DEST
-          "${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}"
+      set(CODEBOOK_PATH
+          ${CUVS_BINARY_DIR}/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
       )
-      if(NOT EXISTS "${_CODEBOOK_DEST}")
+      if(NOT EXISTS ${CODEBOOK_PATH})
         file(
           DOWNLOAD
           https://data.rapids.ai/cuvs/tests/data/neighbors/ann_vamana/randomized_codebooks/${CODEBOOK}
-          "${_CODEBOOK_DEST}"
+          ${CODEBOOK_PATH}
         )
       endif()
     endforeach()
@@ -180,16 +248,6 @@ if(CUVS_CUTILE_ENABLED)
   )
   target_include_directories(CUTILE_SMOKE_TEST PRIVATE "${cutile_smoke_generated_dir}")
   add_dependencies(CUTILE_SMOKE_TEST cutile_smoke_gen)
-endif()
-if(CUVS_CUTILE_ENABLED)
-  # These are intentionally library-private implementation symbols. Build the smoke executable with
-  # the generated fragment registrations and planner implementation so it can exercise them without
-  # exporting the cuTile internals from libcuvs.
-  target_sources(
-    CUTILE_SMOKE_TEST PRIVATE ${cutile_smoke_files}
-                              "${CUVS_SOURCE_DIR}/src/detail/jit_lto/TileAlgorithmPlanner.cpp"
-  )
-  target_include_directories(CUTILE_SMOKE_TEST PRIVATE "${cutile_smoke_generated_dir}")
 endif()
 
 ConfigureTest(
@@ -527,27 +585,29 @@ endif()
 
 ConfigureTest(
   NAME DISTANCE_TEST
-  PATH distance/dist_canberra.cu
-       distance/dist_correlation.cu
-       distance/dist_cos.cu
-       distance/dist_hamming.cu
-       distance/dist_hellinger.cu
-       distance/dist_inner_product.cu
-       distance/dist_jensen_shannon.cu
-       distance/dist_kl_divergence.cu
-       distance/dist_l1.cu
-       distance/dist_l2_exp.cu
-       distance/dist_l2_sqrt_exp.cu
-       distance/dist_l_inf.cu
-       distance/dist_lp_unexp.cu
-       distance/dist_russell_rao.cu
-       distance/gram.cu
-       distance/kde.cu
+  PATH distance/distance_base.cu
+       distance/dist_canberra.cpp
+       distance/dist_correlation.cpp
+       distance/dist_cos.cpp
+       distance/dist_hamming.cpp
+       distance/dist_hellinger.cpp
+       distance/dist_inner_product.cpp
+       distance/dist_jensen_shannon.cpp
+       distance/dist_kl_divergence.cpp
+       distance/dist_l1.cpp
+       distance/dist_l2_exp.cpp
+       distance/dist_l2_sqrt_exp.cpp
+       distance/dist_l_inf.cpp
+       distance/dist_lp_unexp.cpp
+       distance/dist_russell_rao.cpp
+       distance/gram.cpp
+       distance/kde.cpp
        distance/masked_nn.cu
-       distance/rowwise_distance.cu
-       distance/sparse_distance.cu
-       sparse/gram.cu
+       distance/rowwise_distance.cpp
+       distance/sparse_distance.cpp
+       sparse/gram.cpp
        sparse/neighbors/cross_component_nn.cu
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 60
 )

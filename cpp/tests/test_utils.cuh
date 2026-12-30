@@ -7,7 +7,7 @@
 
 #include "test_utils.h"
 
-#include <cuda/iterator>
+#include <cuda_fp16.h>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
@@ -15,12 +15,20 @@
 #include <raft/core/memory_stats_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+#if defined(CUVS_TEST_HAS_DEVICE_OPS)
+#include "cuvs_test_device_ops.hpp"
+#include <rmm/device_scalar.hpp>
+#elif defined(__CUDACC__)
+#include <rmm/device_scalar.hpp>
+#endif
+#ifdef __CUDACC__
+#include <cuda/iterator>
 #include <raft/random/rng.cuh>
 #include <raft/util/cuda_utils.cuh>
-#include <raft/util/cudart_utils.hpp>
-#include <rmm/device_scalar.hpp>
 #include <rmm/exec_policy.hpp>
 #include <thrust/for_each.h>
+#endif
 
 #include <algorithm>
 #include <fstream>
@@ -35,6 +43,7 @@ namespace cuvs {
 
 namespace detail {
 
+#if !defined(CUVS_TEST_HAS_DEVICE_OPS) && defined(__CUDACC__)
 template <typename T>
 RAFT_KERNEL find_first_mismatch_approx_kernel(
   const T* expected, const T* actual, size_t size, T eps, unsigned long long* first_mismatch)
@@ -53,6 +62,7 @@ RAFT_KERNEL find_first_mismatch_approx_kernel(
     if (!(ratio <= eps)) { atomicMin(first_mismatch, static_cast<unsigned long long>(idx)); }
   }
 }
+#endif
 
 inline bool is_device_accessible_ptr(const void* ptr)
 {
@@ -75,6 +85,7 @@ bool try_find_first_mismatch_approx_gpu(const T* expected,
                                         T& exp_val,
                                         T& act_val)
 {
+#if defined(CUVS_TEST_HAS_DEVICE_OPS) || defined(__CUDACC__)
   constexpr size_t kMinGpuElements = size_t{1} << 20;
   if (size < kMinGpuElements || !is_device_accessible_ptr(expected) ||
       !is_device_accessible_ptr(actual)) {
@@ -84,12 +95,17 @@ bool try_find_first_mismatch_approx_gpu(const T* expected,
   static_assert(sizeof(unsigned long long) >= sizeof(size_t));
   const unsigned long long init_first = static_cast<unsigned long long>(size);
   rmm::device_scalar<unsigned long long> d_first(init_first, stream);
+#if defined(CUVS_TEST_HAS_DEVICE_OPS)
+  cuvs::test_helpers::find_first_mismatch_approx<T>(
+    expected, actual, size, eps, d_first.data(), stream);
+#else
   constexpr unsigned int kThreads = 256;
   const unsigned int blocks =
     static_cast<unsigned int>(std::min<size_t>(raft::ceildiv<size_t>(size, kThreads), 65535));
   find_first_mismatch_approx_kernel<T>
     <<<blocks, kThreads, 0, stream>>>(expected, actual, size, eps, d_first.data());
   RAFT_CUDA_TRY(cudaPeekAtLastError());
+#endif
 
   unsigned long long h_first = 0;
   raft::update_host(&h_first, d_first.data(), 1, stream);
@@ -102,6 +118,17 @@ bool try_find_first_mismatch_approx_gpu(const T* expected,
     RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
   }
   return true;
+#else
+  (void)expected;
+  (void)actual;
+  (void)size;
+  (void)eps;
+  (void)stream;
+  (void)mismatch_idx;
+  (void)exp_val;
+  (void)act_val;
+  return false;
+#endif
 }
 
 }  // namespace detail
@@ -121,7 +148,8 @@ template <typename T, typename L>
 testing::AssertionResult devArrMatch(
   const T* expected, const T* actual, size_t size, L eq_compare, cudaStream_t stream = 0)
 {
-  if constexpr (std::is_floating_point_v<T> && std::is_same_v<L, CompareApprox<T>>) {
+  if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, double>) &&
+                std::is_same_v<L, CompareApprox<T>>) {
     size_t mismatch_idx = size;
     T exp{};
     T act{};
@@ -179,7 +207,8 @@ testing::AssertionResult devArrMatch(const T* expected,
                                      cudaStream_t stream = 0)
 {
   size_t size = rows * cols;
-  if constexpr (std::is_floating_point_v<T> && std::is_same_v<L, CompareApprox<T>>) {
+  if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, double>) &&
+                std::is_same_v<L, CompareApprox<T>>) {
     size_t mismatch_idx = size;
     T exp{};
     T act{};
@@ -349,6 +378,7 @@ testing::AssertionResult diagonalMatch(
   return testing::AssertionSuccess();
 }
 
+#ifdef __CUDACC__
 template <typename T, typename IdxT>
 typename std::enable_if_t<std::is_floating_point_v<T>> gen_uniform(const raft::resources& handle,
                                                                    T* out,
@@ -395,6 +425,7 @@ void gen_uniform(const raft::resources& handle,
                      out[idx].value = d_values[idx];
                    });
 }
+#endif
 
 /** @} */
 

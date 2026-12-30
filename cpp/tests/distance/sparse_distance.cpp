@@ -7,7 +7,6 @@
 
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/sparse/detail/cusparse_wrappers.h>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cuvs/distance/distance.hpp>
@@ -19,7 +18,6 @@ namespace cuvs {
 namespace distance {
 
 using namespace raft;
-using namespace raft::sparse;
 
 template <typename value_idx, typename value_t>
 struct SparseDistanceInputs {

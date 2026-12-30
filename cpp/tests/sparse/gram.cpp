@@ -11,9 +11,7 @@
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/distance/grammian.hpp>
 
-#include <raft/random/rng.cuh>
-#include <raft/sparse/convert/dense.cuh>
-#include <raft/util/cuda_utils.cuh>
+#include "../cuvs_test_helpers.hpp"
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/itertools.hpp>
 
@@ -144,8 +142,8 @@ class GramMatrixTest : public ::testing::TestWithParam<GramMatrixInputs> {
     std::fill(gram_host.begin(), gram_host.end(), 0);
 
     raft::random::RngState r(42137ULL);
-    raft::random::uniform(handle, r, x1.data(), x1.size(), math_t(0), math_t(1));
-    raft::random::uniform(handle, r, x2.data(), x2.size(), math_t(0), math_t(1));
+    cuvs::test_helpers::uniform(handle, r, x1.data(), x1.size(), math_t(0), math_t(1));
+    cuvs::test_helpers::uniform(handle, r, x2.data(), x2.size(), math_t(0), math_t(1));
 
     RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
   }

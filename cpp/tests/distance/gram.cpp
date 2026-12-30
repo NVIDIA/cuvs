@@ -6,10 +6,9 @@
 #include "../test_utils.cuh"
 #include "gram_base.cuh"
 
+#include "../cuvs_test_helpers.hpp"
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/distance/grammian.hpp>
-#include <raft/random/rng.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -98,8 +97,8 @@ class GramMatrixTest : public ::testing::TestWithParam<GramMatrixInputs> {
     std::fill(gram_host.begin(), gram_host.end(), 0);
 
     raft::random::RngState rng(42137ULL);
-    raft::random::uniform(handle, rng, x1.data(), x1.size(), math_t(0), math_t(1));
-    raft::random::uniform(handle, rng, x2.data(), x2.size(), math_t(0), math_t(1));
+    cuvs::test_helpers::uniform(handle, rng, x1.data(), x1.size(), math_t(0), math_t(1));
+    cuvs::test_helpers::uniform(handle, rng, x2.data(), x2.size(), math_t(0), math_t(1));
   }
 
   ~GramMatrixTest() override {}
