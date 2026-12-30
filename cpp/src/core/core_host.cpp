@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../stats/detail/batched/silhouette_score.cuh"
+#include "../stats/detail/silhouette_score.cuh"
+#include "../stats/trustworthiness_score_kernels.hpp"
 #include "../util/host_memory.hpp"
 #include "../util/kvikio_io.hpp"
 #include "detail/shared_primitives.hpp"
@@ -198,6 +201,222 @@ void gather_rows_device_bytes(raft::resources const& handle,
 }
 
 }  // namespace cuvs::core::detail
+
+namespace cuvs {
+namespace stats {
+namespace {
+template <typename value_t, typename label_t, typename idx_t>
+value_t _silhouette_score(
+  raft::resources const& handle,
+  raft::device_matrix_view<const value_t, idx_t, raft::row_major> X_in,
+  raft::device_vector_view<const label_t, idx_t> labels,
+  std::optional<raft::device_vector_view<value_t, idx_t>> silhouette_score_per_sample,
+  idx_t n_unique_labels,
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded)
+{
+  RAFT_EXPECTS(labels.extent(0) == X_in.extent(0), "Size mismatch between labels and data");
+
+  value_t* silhouette_score_per_sample_ptr = nullptr;
+  if (silhouette_score_per_sample.has_value()) {
+    silhouette_score_per_sample_ptr = silhouette_score_per_sample.value().data_handle();
+    RAFT_EXPECTS(silhouette_score_per_sample.value().extent(0) == X_in.extent(0),
+                 "Size mismatch between silhouette_score_per_sample and data");
+  }
+  return detail::silhouette_score(handle,
+                                  X_in.data_handle(),
+                                  X_in.extent(0),
+                                  X_in.extent(1),
+                                  labels.data_handle(),
+                                  n_unique_labels,
+                                  silhouette_score_per_sample_ptr,
+                                  raft::resource::get_cuda_stream(handle).get(),
+                                  metric);
+}
+
+template <typename value_t, typename label_t, typename idx_t>
+value_t _silhouette_score_batched(
+  raft::resources const& handle,
+  raft::device_matrix_view<const value_t, idx_t, raft::row_major> X,
+  raft::device_vector_view<const label_t, idx_t> labels,
+  std::optional<raft::device_vector_view<value_t, idx_t>> silhouette_score_per_sample,
+  idx_t n_unique_labels,
+  idx_t batch_size,
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded)
+{
+  static_assert(std::is_integral_v<idx_t>,
+                "silhouette_score_batched: The index type "
+                "of each mdspan argument must be an integral type.");
+  static_assert(std::is_integral_v<label_t>,
+                "silhouette_score_batched: The label type must be an integral type.");
+  RAFT_EXPECTS(labels.extent(0) == X.extent(0), "Size mismatch between labels and data");
+
+  value_t* scores_ptr = nullptr;
+  if (silhouette_score_per_sample.has_value()) {
+    scores_ptr = silhouette_score_per_sample.value().data_handle();
+    RAFT_EXPECTS(silhouette_score_per_sample.value().extent(0) == X.extent(0),
+                 "Size mismatch between silhouette_score_per_sample and data");
+  }
+  return cuvs::stats::batched::detail::silhouette_score<value_t, int, label_t>(handle,
+                                                                               X.data_handle(),
+                                                                               X.extent(0),
+                                                                               X.extent(1),
+                                                                               labels.data_handle(),
+                                                                               n_unique_labels,
+                                                                               scores_ptr,
+                                                                               batch_size,
+                                                                               metric);
+}
+}  // namespace
+
+float silhouette_score(
+  raft::resources const& handle,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> X_in,
+  raft::device_vector_view<const int, int64_t> labels,
+  std::optional<raft::device_vector_view<float, int64_t>> silhouette_score_per_sample,
+  int64_t n_unique_labels,
+  cuvs::distance::DistanceType metric)
+{
+  return _silhouette_score(
+    handle, X_in, labels, silhouette_score_per_sample, n_unique_labels, metric);
+}
+
+double silhouette_score(
+  raft::resources const& handle,
+  raft::device_matrix_view<const double, int64_t, raft::row_major> X_in,
+  raft::device_vector_view<const int, int64_t> labels,
+  std::optional<raft::device_vector_view<double, int64_t>> silhouette_score_per_sample,
+  int64_t n_unique_labels,
+  cuvs::distance::DistanceType metric)
+{
+  return _silhouette_score(
+    handle, X_in, labels, silhouette_score_per_sample, n_unique_labels, metric);
+}
+
+float silhouette_score_batched(
+  raft::resources const& handle,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> X,
+  raft::device_vector_view<const int, int64_t> labels,
+  std::optional<raft::device_vector_view<float, int64_t>> silhouette_score_per_sample,
+  int64_t n_unique_labels,
+  int64_t batch_size,
+  cuvs::distance::DistanceType metric)
+{
+  return _silhouette_score_batched(
+    handle, X, labels, silhouette_score_per_sample, n_unique_labels, batch_size, metric);
+}
+
+double silhouette_score_batched(
+  raft::resources const& handle,
+  raft::device_matrix_view<const double, int64_t, raft::row_major> X,
+  raft::device_vector_view<const int, int64_t> labels,
+  std::optional<raft::device_vector_view<double, int64_t>> silhouette_score_per_sample,
+  int64_t n_unique_labels,
+  int64_t batch_size,
+  cuvs::distance::DistanceType metric)
+{
+  return _silhouette_score_batched(
+    handle, X, labels, silhouette_score_per_sample, n_unique_labels, batch_size, metric);
+}
+};  // namespace stats
+};  // namespace cuvs
+
+namespace cuvs::stats {
+
+double trustworthiness_score(
+  raft::resources const& handle,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> X,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> X_embedded,
+  int n_neighbors,
+  cuvs::distance::DistanceType metric,
+  int batch_size)
+{
+  RAFT_EXPECTS(X.extent(0) == X_embedded.extent(0), "Size mismatch between X and X_embedded");
+  RAFT_EXPECTS(X.extent(0) <= std::numeric_limits<int>::max(), "Index type not supported");
+
+  const int n         = static_cast<int>(X.extent(0));
+  const int m         = static_cast<int>(X.extent(1));
+  const int d         = static_cast<int>(X_embedded.extent(1));
+  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
+
+  const int knn_alloc = n * (n_neighbors + 1);
+  rmm::device_uvector<int64_t> emb_ind(knn_alloc, stream);
+  rmm::device_uvector<float> emb_dist(knn_alloc, stream);
+
+  {
+    auto input_view =
+      raft::make_device_matrix_view<const float, int64_t>(X_embedded.data_handle(), n, d);
+    auto index = cuvs::neighbors::brute_force::build(handle, input_view, metric);
+    cuvs::neighbors::brute_force::search(
+      handle,
+      index,
+      input_view,
+      raft::make_device_matrix_view<int64_t, int64_t>(emb_ind.data(), n, n_neighbors + 1),
+      raft::make_device_matrix_view<float, int64_t>(emb_dist.data(), n, n_neighbors + 1),
+      cuvs::neighbors::filtering::none_sample_filter{});
+  }
+
+  const int pairwise_alloc = batch_size * n;
+  rmm::device_uvector<int> X_ind(pairwise_alloc, stream);
+  rmm::device_uvector<float> X_dist(pairwise_alloc, stream);
+  rmm::device_uvector<int> lookup_table(pairwise_alloc, stream);
+
+  double t = 0.0;
+  rmm::device_scalar<double> t_dbuf(stream);
+
+  int to_do = n;
+  while (to_do > 0) {
+    const int cur_batch_size = std::min(to_do, batch_size);
+
+    cuvs::distance::pairwise_distance(
+      handle,
+      raft::make_device_matrix_view<const float, std::int64_t>(
+        X.data_handle() + static_cast<size_t>(n - to_do) * m, cur_batch_size, m),
+      raft::make_device_matrix_view<const float, std::int64_t>(X.data_handle(), n, m),
+      raft::make_device_matrix_view<float, std::int64_t>(X_dist.data(), cur_batch_size, n),
+      metric);
+
+    size_t col_sort_ws_size = 0;
+    bool alloc_workspace    = false;
+    detail::sort_cols_per_row_f32(X_dist.data(),
+                                  X_ind.data(),
+                                  cur_batch_size,
+                                  n,
+                                  alloc_workspace,
+                                  nullptr,
+                                  col_sort_ws_size,
+                                  stream);
+    if (alloc_workspace) {
+      rmm::device_uvector<char> sort_ws(col_sort_ws_size, stream);
+      detail::sort_cols_per_row_f32(X_dist.data(),
+                                    X_ind.data(),
+                                    cur_batch_size,
+                                    n,
+                                    alloc_workspace,
+                                    sort_ws.data(),
+                                    col_sort_ws_size,
+                                    stream);
+    }
+
+    const int lookup_work = cur_batch_size * n;
+    detail::launch_build_lookup_table(lookup_table.data(), X_ind.data(), n, lookup_work, stream);
+
+    RAFT_CUDA_TRY(cudaMemsetAsync(t_dbuf.data(), 0, sizeof(double), stream));
+
+    const int k           = n_neighbors + 1;
+    const auto* neighbors = emb_ind.data() + static_cast<size_t>(n - to_do) * k;
+    detail::launch_compute_rank_i64(
+      t_dbuf.data(), lookup_table.data(), neighbors, n, k, cur_batch_size * k, stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+    t += t_dbuf.value(stream);
+    to_do -= cur_batch_size;
+  }
+
+  t = 1.0 - ((2.0 / ((n * n_neighbors) * ((2.0 * n) - (3.0 * n_neighbors) - 1.0))) * t);
+  return t;
+}
+
+}  // namespace cuvs::stats
 
 namespace cuvs::util {
 namespace {

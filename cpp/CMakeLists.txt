@@ -1647,8 +1647,8 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
     ${select_k_inst_files}
-    src/stats/silhouette_score.cu
-    src/stats/trustworthiness_score.cu
+    src/stats/silhouette_score_kernels.cu
+    src/stats/trustworthiness_score_kernels.cu
     ${CUVS_MG_ALGOS}
   )
 
