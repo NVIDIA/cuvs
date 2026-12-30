@@ -1493,8 +1493,8 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/preprocessing_misc.cpp
     src/preprocessing/quantize/detail/rabitq/quantize.cu
     src/preprocessing/quantize/detail/rabitq/rotator.cu
-    src/preprocessing/spectral/spectral_embedding.cu
-    src/preprocessing/pca/pca.cu
+    src/preprocessing/spectral/spectral_embedding_f32.cu
+    src/preprocessing/spectral/spectral_embedding_f64.cu
     ${select_k_inst_files}
     ${select_k_radix_inst_files}
     ${select_k_warpsort_dist_inst_files}

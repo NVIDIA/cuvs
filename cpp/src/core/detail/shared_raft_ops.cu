@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "shared_primitives.hpp"
+#include "shared_primitives_kernels.hpp"
+
 #include "../../cluster/detail/kmeans_balanced_kernels.hpp"
 #include "../../cluster/detail/kmeans_small_kernels.hpp"
 #include "../../cluster/detail/single_linkage_ops.hpp"
@@ -14,8 +17,7 @@
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "../../neighbors/detail/brute_force_kernels.hpp"
 #include "../../preprocessing/detail/rotation_matrix.cuh"
-#include "shared_primitives.hpp"
-#include "shared_primitives_kernels.hpp"
+#include "../../preprocessing/pca/detail/pca_kernels.hpp"
 
 #include <raft/core/bitmap.hpp>
 #include <raft/core/bitset.hpp>
@@ -1060,3 +1062,145 @@ void launch_make_rotation_matrix_raw(raft::resources const& res,
 }
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail
+
+namespace cuvs::preprocessing::pca::detail {
+namespace {
+
+inline auto to_raft_params(const params& config) -> raft::linalg::paramsPCA
+{
+  raft::linalg::paramsPCA prms;
+  prms.algorithm    = config.algorithm;
+  prms.tol          = config.tol;
+  prms.n_iterations = config.n_iterations;
+  prms.copy         = config.copy;
+  prms.whiten       = config.whiten;
+  return prms;
+}
+
+}  // namespace
+
+template <typename LayoutT>
+void pca_fit_dispatch(raft::resources const& handle,
+                      const params& config,
+                      raft::device_matrix_view<float, int64_t, LayoutT> input,
+                      raft::device_matrix_view<float, int64_t, LayoutT> components,
+                      raft::device_vector_view<float, int64_t> explained_var,
+                      raft::device_vector_view<float, int64_t> explained_var_ratio,
+                      raft::device_vector_view<float, int64_t> singular_vals,
+                      raft::device_vector_view<float, int64_t> mu,
+                      raft::device_scalar_view<float, int64_t> noise_vars,
+                      bool flip_signs_based_on_U)
+{
+  auto raft_prms = to_raft_params(config);
+  raft::linalg::pca_fit(handle,
+                        raft_prms,
+                        input,
+                        components,
+                        explained_var,
+                        explained_var_ratio,
+                        singular_vals,
+                        mu,
+                        noise_vars,
+                        flip_signs_based_on_U);
+}
+
+template <typename LayoutT>
+void pca_fit_transform_dispatch(raft::resources const& handle,
+                                const params& config,
+                                raft::device_matrix_view<float, int64_t, LayoutT> input,
+                                raft::device_matrix_view<float, int64_t, LayoutT> trans_input,
+                                raft::device_matrix_view<float, int64_t, LayoutT> components,
+                                raft::device_vector_view<float, int64_t> explained_var,
+                                raft::device_vector_view<float, int64_t> explained_var_ratio,
+                                raft::device_vector_view<float, int64_t> singular_vals,
+                                raft::device_vector_view<float, int64_t> mu,
+                                raft::device_scalar_view<float, int64_t> noise_vars,
+                                bool flip_signs_based_on_U)
+{
+  auto raft_prms = to_raft_params(config);
+  raft::linalg::pca_fit_transform(handle,
+                                  raft_prms,
+                                  input,
+                                  trans_input,
+                                  components,
+                                  explained_var,
+                                  explained_var_ratio,
+                                  singular_vals,
+                                  mu,
+                                  noise_vars,
+                                  flip_signs_based_on_U);
+}
+
+template <typename LayoutT>
+void pca_transform_dispatch(raft::resources const& handle,
+                            const params& config,
+                            raft::device_matrix_view<float, int64_t, LayoutT> input,
+                            raft::device_matrix_view<float, int64_t, LayoutT> components,
+                            raft::device_vector_view<float, int64_t> singular_vals,
+                            raft::device_vector_view<float, int64_t> mu,
+                            raft::device_matrix_view<float, int64_t, LayoutT> trans_input)
+{
+  auto raft_prms = to_raft_params(config);
+  raft::linalg::pca_transform(handle, raft_prms, input, components, singular_vals, mu, trans_input);
+}
+
+template <typename LayoutT>
+void pca_inverse_transform_dispatch(raft::resources const& handle,
+                                    const params& config,
+                                    raft::device_matrix_view<float, int64_t, LayoutT> trans_input,
+                                    raft::device_matrix_view<float, int64_t, LayoutT> components,
+                                    raft::device_vector_view<float, int64_t> singular_vals,
+                                    raft::device_vector_view<float, int64_t> mu,
+                                    raft::device_matrix_view<float, int64_t, LayoutT> output)
+{
+  auto raft_prms = to_raft_params(config);
+  raft::linalg::pca_inverse_transform(
+    handle, raft_prms, trans_input, components, singular_vals, mu, output);
+}
+
+#define CUVS_INST_PCA_DISPATCH(LayoutT)                                                      \
+  template void pca_fit_dispatch<LayoutT>(raft::resources const&,                            \
+                                          const params&,                                     \
+                                          raft::device_matrix_view<float, int64_t, LayoutT>, \
+                                          raft::device_matrix_view<float, int64_t, LayoutT>, \
+                                          raft::device_vector_view<float, int64_t>,          \
+                                          raft::device_vector_view<float, int64_t>,          \
+                                          raft::device_vector_view<float, int64_t>,          \
+                                          raft::device_vector_view<float, int64_t>,          \
+                                          raft::device_scalar_view<float, int64_t>,          \
+                                          bool);                                             \
+  template void pca_fit_transform_dispatch<LayoutT>(                                         \
+    raft::resources const&,                                                                  \
+    const params&,                                                                           \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_scalar_view<float, int64_t>,                                                \
+    bool);                                                                                   \
+  template void pca_transform_dispatch<LayoutT>(                                             \
+    raft::resources const&,                                                                  \
+    const params&,                                                                           \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_matrix_view<float, int64_t, LayoutT>);                                      \
+  template void pca_inverse_transform_dispatch<LayoutT>(                                     \
+    raft::resources const&,                                                                  \
+    const params&,                                                                           \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_matrix_view<float, int64_t, LayoutT>,                                       \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_vector_view<float, int64_t>,                                                \
+    raft::device_matrix_view<float, int64_t, LayoutT>);
+
+CUVS_INST_PCA_DISPATCH(raft::col_major)
+CUVS_INST_PCA_DISPATCH(raft::row_major)
+
+#undef CUVS_INST_PCA_DISPATCH
+
+}  // namespace cuvs::preprocessing::pca::detail

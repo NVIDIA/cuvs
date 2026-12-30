@@ -5,10 +5,12 @@
 
 #include "../core/detail/shared_primitives.hpp"
 #include "../neighbors/detail/ann_utils.cuh"
+#include "pca/detail/pca_kernels.hpp"
 #include "quantize/detail/rabitq/pipeline.cuh"
 #include "quantize/detail/rabitq/quantize.cuh"
 #include "quantize/detail/rabitq/rescale_search.cuh"
 #include "quantize/detail/rabitq/rotator.cuh"
+#include "spectral/detail/spectral_embedding_kernels.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -53,6 +55,182 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace cuvs::preprocessing::pca {
+
+#define CUVS_INST_PCA(LayoutT)                                                          \
+  void fit(raft::resources const& handle,                                               \
+           const params& config,                                                        \
+           raft::device_matrix_view<float, int64_t, LayoutT> input,                     \
+           raft::device_matrix_view<float, int64_t, LayoutT> components,                \
+           raft::device_vector_view<float, int64_t> explained_var,                      \
+           raft::device_vector_view<float, int64_t> explained_var_ratio,                \
+           raft::device_vector_view<float, int64_t> singular_vals,                      \
+           raft::device_vector_view<float, int64_t> mu,                                 \
+           raft::device_scalar_view<float, int64_t> noise_vars,                         \
+           bool flip_signs_based_on_U)                                                  \
+  {                                                                                     \
+    detail::pca_fit_dispatch<LayoutT>(handle,                                           \
+                                      config,                                           \
+                                      input,                                            \
+                                      components,                                       \
+                                      explained_var,                                    \
+                                      explained_var_ratio,                              \
+                                      singular_vals,                                    \
+                                      mu,                                               \
+                                      noise_vars,                                       \
+                                      flip_signs_based_on_U);                           \
+  }                                                                                     \
+  void fit_transform(raft::resources const& handle,                                     \
+                     const params& config,                                              \
+                     raft::device_matrix_view<float, int64_t, LayoutT> input,           \
+                     raft::device_matrix_view<float, int64_t, LayoutT> trans_input,     \
+                     raft::device_matrix_view<float, int64_t, LayoutT> components,      \
+                     raft::device_vector_view<float, int64_t> explained_var,            \
+                     raft::device_vector_view<float, int64_t> explained_var_ratio,      \
+                     raft::device_vector_view<float, int64_t> singular_vals,            \
+                     raft::device_vector_view<float, int64_t> mu,                       \
+                     raft::device_scalar_view<float, int64_t> noise_vars,               \
+                     bool flip_signs_based_on_U)                                        \
+  {                                                                                     \
+    detail::pca_fit_transform_dispatch<LayoutT>(handle,                                 \
+                                                config,                                 \
+                                                input,                                  \
+                                                trans_input,                            \
+                                                components,                             \
+                                                explained_var,                          \
+                                                explained_var_ratio,                    \
+                                                singular_vals,                          \
+                                                mu,                                     \
+                                                noise_vars,                             \
+                                                flip_signs_based_on_U);                 \
+  }                                                                                     \
+  void transform(raft::resources const& handle,                                         \
+                 const params& config,                                                  \
+                 raft::device_matrix_view<float, int64_t, LayoutT> input,               \
+                 raft::device_matrix_view<float, int64_t, LayoutT> components,          \
+                 raft::device_vector_view<float, int64_t> singular_vals,                \
+                 raft::device_vector_view<float, int64_t> mu,                           \
+                 raft::device_matrix_view<float, int64_t, LayoutT> trans_input)         \
+  {                                                                                     \
+    detail::pca_transform_dispatch<LayoutT>(                                            \
+      handle, config, input, components, singular_vals, mu, trans_input);               \
+  }                                                                                     \
+  void inverse_transform(raft::resources const& handle,                                 \
+                         const params& config,                                          \
+                         raft::device_matrix_view<float, int64_t, LayoutT> trans_input, \
+                         raft::device_matrix_view<float, int64_t, LayoutT> components,  \
+                         raft::device_vector_view<float, int64_t> singular_vals,        \
+                         raft::device_vector_view<float, int64_t> mu,                   \
+                         raft::device_matrix_view<float, int64_t, LayoutT> output)      \
+  {                                                                                     \
+    detail::pca_inverse_transform_dispatch<LayoutT>(                                    \
+      handle, config, trans_input, components, singular_vals, mu, output);              \
+  }
+
+CUVS_INST_PCA(raft::col_major)
+CUVS_INST_PCA(raft::row_major)
+
+#undef CUVS_INST_PCA
+
+}  // namespace cuvs::preprocessing::pca
+
+namespace cuvs::preprocessing::spectral_embedding {
+namespace detail {
+namespace {
+
+template <typename NNZType>
+void create_connectivity_graph_impl(
+  raft::resources const& handle,
+  params spectral_embedding_config,
+  raft::device_matrix_view<float, int, raft::row_major> dataset,
+  raft::device_coo_matrix<float, int, int, NNZType>& connectivity_graph)
+{
+  const int n_samples = dataset.extent(0);
+  const int k_search  = spectral_embedding_config.n_neighbors;
+
+  auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(handle, n_samples, k_search);
+  auto d_distances = raft::make_device_matrix<float, int64_t>(handle, n_samples, k_search);
+
+  cuvs::neighbors::all_neighbors::all_neighbors_params all_neighbors_params{
+    .graph_build_params =
+      cuvs::neighbors::graph_build_params::brute_force_params{
+        .build_params = {{.metric = cuvs::distance::DistanceType::L2SqrtExpanded}}},
+    .metric = cuvs::distance::DistanceType::L2SqrtExpanded};
+  cuvs::neighbors::all_neighbors::build(handle,
+                                        all_neighbors_params,
+                                        raft::make_const_mdspan(dataset),
+                                        d_indices.view(),
+                                        d_distances.view());
+
+  symmetrize_knn_to_coo<NNZType>(handle,
+                                 raft::make_const_mdspan(d_indices.view()),
+                                 d_distances.view(),
+                                 n_samples,
+                                 k_search,
+                                 connectivity_graph);
+}
+
+}  // namespace
+}  // namespace detail
+
+void transform(raft::resources const& handle,
+               params config,
+               raft::device_matrix_view<float, int, raft::row_major> dataset,
+               raft::device_matrix_view<float, int, raft::col_major> embedding)
+{
+  const int n_samples = dataset.extent(0);
+  auto sym_coo_matrix =
+    raft::make_device_coo_matrix<float, int, int, int64_t>(handle, n_samples, n_samples);
+  detail::create_connectivity_graph_impl<int64_t>(handle, config, dataset, sym_coo_matrix);
+  detail::transform_coo_raft<float, int64_t>(handle, config, sym_coo_matrix.view(), embedding);
+}
+
+void transform(raft::resources const& handle,
+               params config,
+               raft::device_coo_matrix_view<float, int, int, int64_t> connectivity_graph,
+               raft::device_matrix_view<float, int, raft::col_major> embedding)
+{
+  detail::transform_coo_raft<float, int64_t>(handle, config, connectivity_graph, embedding);
+}
+
+void transform(raft::resources const& handle,
+               params config,
+               raft::device_coo_matrix_view<float, int, int, int> connectivity_graph,
+               raft::device_matrix_view<float, int, raft::col_major> embedding)
+{
+  detail::transform_coo_raft<float, int>(handle, config, connectivity_graph, embedding);
+}
+
+void transform(raft::resources const& handle,
+               params config,
+               raft::device_coo_matrix_view<double, int, int, int64_t> connectivity_graph,
+               raft::device_matrix_view<double, int, raft::col_major> embedding)
+{
+  detail::transform_coo_raft<double, int64_t>(handle, config, connectivity_graph, embedding);
+}
+
+void transform(raft::resources const& handle,
+               params config,
+               raft::device_coo_matrix_view<double, int, int, int> connectivity_graph,
+               raft::device_matrix_view<double, int, raft::col_major> embedding)
+{
+  detail::transform_coo_raft<double, int>(handle, config, connectivity_graph, embedding);
+}
+
+namespace helpers {
+
+void create_connectivity_graph(raft::resources const& handle,
+                               params spectral_embedding_config,
+                               raft::device_matrix_view<float, int, raft::row_major> dataset,
+                               raft::device_coo_matrix<float, int, int, int>& connectivity_graph)
+{
+  detail::create_connectivity_graph_impl<int>(
+    handle, spectral_embedding_config, dataset, connectivity_graph);
+}
+
+}  // namespace helpers
+}  // namespace cuvs::preprocessing::spectral_embedding
 
 namespace cuvs::preprocessing::quantize::rabitq {
 
