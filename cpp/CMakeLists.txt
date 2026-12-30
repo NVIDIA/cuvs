@@ -1210,6 +1210,23 @@ if(NOT BUILD_CPU_ONLY)
   set(CUVS_CUTILE_SM103_ENABLED 0)
   set(CUVS_CUTILE_SM107_ENABLED 0)
   set(CUVS_CUTILE_EXCLUDED_GPU_CODES "")
+  # Filter cuTile SM cubins when building for a specific single numeric architecture (mapping sm_89
+  # to its binary-compatible sm_86 cubin), while keeping all supported cuTile archs for RAPIDS,
+  # all/all-major, or multi-arch builds.
+  set(CUVS_CUTILE_TARGET_GPU_CODES "")
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+    list(LENGTH CMAKE_CUDA_ARCHITECTURES _cuvs_cutile_num_archs)
+    if(_cuvs_cutile_num_archs EQUAL 1 AND CMAKE_CUDA_ARCHITECTURES MATCHES
+                                          "^([0-9]+)(-real|-virtual)?$"
+    )
+      set(_cuvs_cutile_single_sm "${CMAKE_MATCH_1}")
+      if(_cuvs_cutile_single_sm STREQUAL "89")
+        set(CUVS_CUTILE_TARGET_GPU_CODES "sm_86")
+      else()
+        set(CUVS_CUTILE_TARGET_GPU_CODES "sm_${_cuvs_cutile_single_sm}")
+      endif()
+    endif()
+  endif()
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.1)
     set(CUVS_CUTILE_SM103_ENABLED 1)
   else()
@@ -1222,24 +1239,28 @@ if(NOT BUILD_CPU_ONLY)
   endif()
   cuvs_cutile_setup(CUVS_CUTILE_ENABLED cutile_python cutile_bin2c)
   if(CUVS_CUTILE_ENABLED)
-    set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
-    set(cutile_smoke_generated_dir
-        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
-    )
-    generate_cutile_kernels(
-      cutile_smoke_files
-      KERNEL_DIR "${cutile_smoke_dir}"
-      KERNEL_BASENAME "cutile_smoke"
-      KERNEL_PYTHON "smoke_kernel.py"
-      EXPORT_SCRIPT "export_smoke.py"
-      OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
-      MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
-                                                                      BIN2C "${cutile_bin2c}"
-      FRAGMENT_TAG_FORMAT_CUBIN
-        "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
-      FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
-                                "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
-    )
+    enable_language(ASM)
+    if(BUILD_TESTS)
+      set(cutile_smoke_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/detail/jit_lto/cutile_smoke")
+      set(cutile_smoke_generated_dir
+          "${CMAKE_CURRENT_BINARY_DIR}/generated_kernels/detail/jit_lto/cutile_smoke"
+      )
+      generate_cutile_kernels(
+        cutile_smoke_files
+        KERNEL_DIR "${cutile_smoke_dir}"
+        KERNEL_BASENAME "cutile_smoke"
+        KERNEL_PYTHON "smoke_kernel.py"
+        EXPORT_SCRIPT "export_smoke.py"
+        OUTPUT_DIRECTORY "${cutile_smoke_generated_dir}"
+        MATRIX_JSON_FILE "${cutile_smoke_dir}/cutile_smoke_matrix.json" PYTHON "${cutile_python}"
+                                                                        BIN2C "${cutile_bin2c}"
+        FRAGMENT_TAG_FORMAT_CUBIN
+          "cuvs::detail::jit_lto::fragment_tag_cutile_smoke_add_cubin<cuvs::detail::jit_lto::@arch_tag@>"
+        FRAGMENT_TAG_HEADER_FILES "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>"
+                                  "<cuvs/detail/jit_lto/cutile_smoke_fragments.hpp>"
+      )
+      add_custom_target(cutile_smoke_gen DEPENDS ${cutile_smoke_files})
+    endif()
 
     set(fused_1nn_cutile_dir
         "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/fused_distance_nn/cutile"
@@ -1645,12 +1666,8 @@ if(NOT BUILD_CPU_ONLY)
 
   if(CUVS_CUTILE_ENABLED)
     target_sources(
-      cuvs_objs
-      PRIVATE ${cutile_fused_1nn_files}
-              src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
-              ${cutile_smoke_files}
-              ${cutile_pruned_1nn_files}
-              src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
+      cuvs_objs PRIVATE src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
+                        src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
     )
   endif()
 
@@ -1701,15 +1718,13 @@ if(NOT BUILD_CPU_ONLY)
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../c/include>"
     INTERFACE "$<INSTALL_INTERFACE:include>"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-            "${CMAKE_CURRENT_BINARY_DIR}/src"
-            "${cutile_fused_1nn_generated_dir}"
-            "${cutile_smoke_generated_dir}"
-            "${cutile_pruned_1nn_generated_dir}"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+            "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
   )
 
-  # Keep JIT-LTO fragment registration in a separate OBJECT library so its generated fatbin headers
-  # do not become order-only dependencies blocking AOT compilation in cuvs_objs.
+  # Keep JIT-LTO and cuTile fragment registration in separate OBJECT libraries so their generated
+  # fatbin/cubin headers do not become order-only dependencies blocking AOT compilation in
+  # cuvs_objs.
   enable_language(ASM)
   add_library(cuvs_jit_lto_objs OBJECT ${jit_lto_batched_files})
   set_target_properties(
@@ -1727,6 +1742,32 @@ if(NOT BUILD_CPU_ONLY)
   )
 
   set(_cuvs_target_objects $<TARGET_OBJECTS:cuvs_objs> $<TARGET_OBJECTS:cuvs_jit_lto_objs>)
+
+  if(CUVS_CUTILE_ENABLED)
+    add_library(cuvs_cutile_objs OBJECT ${cutile_fused_1nn_files} ${cutile_pruned_1nn_files})
+    set_target_properties(
+      cuvs_cutile_objs
+      PROPERTIES CXX_STANDARD 20
+                 CXX_STANDARD_REQUIRED ON
+                 POSITION_INDEPENDENT_CODE ON
+                 CXX_VISIBILITY_PRESET hidden
+                 VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_compile_options(cuvs_cutile_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>")
+    target_compile_definitions(
+      cuvs_cutile_objs
+      PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUTILE_ENABLED}
+              CUVS_CUTILE_SM103_ENABLED=${CUVS_CUTILE_SM103_ENABLED}
+              CUVS_CUTILE_SM107_ENABLED=${CUVS_CUTILE_SM107_ENABLED}
+    )
+    target_link_libraries(cuvs_cutile_objs PRIVATE cuvs::cuvs_cpp_headers rtcx::rtcx)
+    target_include_directories(
+      cuvs_cutile_objs
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/src"
+              "${cutile_fused_1nn_generated_dir}" "${cutile_pruned_1nn_generated_dir}"
+    )
+    list(APPEND _cuvs_target_objects $<TARGET_OBJECTS:cuvs_cutile_objs>)
+  endif()
 
   # Endian detection
   include(TestBigEndian)

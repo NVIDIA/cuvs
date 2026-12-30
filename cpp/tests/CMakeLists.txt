@@ -155,7 +155,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME CUTILE_SMOKE_TEST
-  PATH detail/jit_lto/cutile_smoke.cu
+  PATH detail/jit_lto/cutile_smoke.cpp
   GPUS 1
   PERCENT 100
 )
@@ -165,6 +165,17 @@ target_compile_definitions(
           CUVS_CUTILE_SM103_ENABLED=${CUVS_CUTILE_SM103_ENABLED}
           CUVS_CUTILE_SM107_ENABLED=${CUVS_CUTILE_SM107_ENABLED}
 )
+if(CUVS_CUTILE_ENABLED)
+  # These are intentionally library-private implementation symbols. Build the smoke executable with
+  # the generated fragment registrations and planner implementation so it can exercise them without
+  # exporting the cuTile internals from libcuvs.
+  target_sources(
+    CUTILE_SMOKE_TEST PRIVATE ${cutile_smoke_files}
+                              "${CUVS_SOURCE_DIR}/src/detail/jit_lto/TileAlgorithmPlanner.cpp"
+  )
+  target_include_directories(CUTILE_SMOKE_TEST PRIVATE "${cutile_smoke_generated_dir}")
+  add_dependencies(CUTILE_SMOKE_TEST cutile_smoke_gen)
+endif()
 if(CUVS_CUTILE_ENABLED)
   # These are intentionally library-private implementation symbols. Build the smoke executable with
   # the generated fragment registrations and planner implementation so it can exercise them without

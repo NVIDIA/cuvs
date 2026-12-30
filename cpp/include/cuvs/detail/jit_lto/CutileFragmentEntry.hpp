@@ -26,6 +26,14 @@ struct CubinFragmentEntry {
 
   virtual size_t get_length() const = 0;
 
+  virtual size_t get_compressed_length() const { return get_length(); }
+
+  virtual size_t get_bundle_offset() const { return 0; }
+
+  virtual size_t get_bundle_uncompressed_size() const { return get_length(); }
+
+  virtual const char* get_compression() const { return "none"; }
+
   virtual const char* get_key() const = 0;
 
   virtual int get_cc_major() const = 0;
@@ -44,6 +52,26 @@ struct StaticCubinFragmentEntry final : CubinFragmentEntry {
   const uint8_t* get_data() const override { return StaticCubinFragmentEntry<FragmentTag>::data; }
 
   size_t get_length() const override { return StaticCubinFragmentEntry<FragmentTag>::length; }
+
+  size_t get_compressed_length() const override
+  {
+    return StaticCubinFragmentEntry<FragmentTag>::compressed_length;
+  }
+
+  size_t get_bundle_offset() const override
+  {
+    return StaticCubinFragmentEntry<FragmentTag>::bundle_offset;
+  }
+
+  size_t get_bundle_uncompressed_size() const override
+  {
+    return StaticCubinFragmentEntry<FragmentTag>::bundle_uncompressed_size;
+  }
+
+  const char* get_compression() const override
+  {
+    return StaticCubinFragmentEntry<FragmentTag>::compression;
+  }
 
   const char* get_key() const override
   {
@@ -66,6 +94,10 @@ struct StaticCubinFragmentEntry final : CubinFragmentEntry {
 
   static const uint8_t* const data;
   static const size_t length;
+  static const size_t compressed_length;
+  static const size_t bundle_offset;
+  static const size_t bundle_uncompressed_size;
+  static const char* const compression;
 };
 
 }  // namespace cuvs::detail::jit_lto
