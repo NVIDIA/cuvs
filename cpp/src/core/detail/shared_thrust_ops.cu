@@ -5,6 +5,8 @@
 
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
+#include "../../neighbors/detail/ann_mapping.cuh"
+#include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
 #include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
@@ -46,6 +48,8 @@
 
 namespace cuvs::core::detail::shared_ops {
 namespace {
+
+namespace utils = cuvs::spatial::knn::detail::utils;
 
 template <typename IdxT, typename DataT>
 using KvpT = raft::KeyValuePair<IdxT, DataT>;
@@ -455,3 +459,194 @@ void landmark_lower_bound_i64(
 }
 
 }  // namespace cuvs::core::detail::shared_ops
+
+namespace cuvs::neighbors::cagra::detail {
+namespace {
+
+template <typename OutputIdxT>
+struct gather_source_indices_op {
+  const uint32_t* source_indices;
+  const uint32_t* src_indices;
+  std::size_t ld_src;
+  uint32_t topk;
+
+  __device__ __forceinline__ OutputIdxT operator()(std::size_t idx) const
+  {
+    const std::size_t q = idx / topk;
+    const std::size_t j = idx % topk;
+    return static_cast<OutputIdxT>(source_indices[src_indices[q * ld_src + j]]);
+  }
+};
+
+template <typename OutputIdxT>
+struct decode_partition_op {
+  const uint32_t* intermediate;
+  const uint32_t* positions;
+  uint32_t* partitions;
+  OutputIdxT* neighbors;
+  int64_t stride;
+  uint32_t per_partition;
+  int64_t topk;
+
+  __device__ __forceinline__ void operator()(int64_t i) const
+  {
+    auto pos      = positions[i];
+    auto p        = pos / per_partition;
+    partitions[i] = p;
+    neighbors[i]  = static_cast<OutputIdxT>(
+      intermediate[p * stride + i / topk * per_partition + pos % per_partition]);
+  }
+};
+
+struct transpose_partitions_op {
+  const float* src;
+  int64_t row_stride;
+  int64_t per_partition_topk;
+  int64_t partition_stride;
+
+  __device__ __forceinline__ float operator()(int64_t idx) const
+  {
+    const int64_t q   = idx / row_stride;
+    const int64_t rem = idx % row_stride;
+    const int64_t p   = rem / per_partition_topk;
+    const int64_t j   = rem % per_partition_topk;
+    return src[p * partition_stride + q * per_partition_topk + j];
+  }
+};
+
+struct transform_distances_op {
+  const float* src;
+  float scale;
+  bool take_sqrt;
+  const float* norms;
+  int64_t k;
+
+  __device__ __forceinline__ float operator()(int64_t i) const
+  {
+    float d = src[i];
+    if (norms) {
+      float norm = norms[i / k];
+      return 1.f + (norm == 0.f ? 0.f : d / norm);
+    }
+    return scale * (take_sqrt ? sqrtf(d) : d);
+  }
+};
+
+}  // namespace
+
+void launch_transform(const float* src,
+                      float* dst,
+                      int64_t n,
+                      float scale,
+                      bool take_sqrt,
+                      const float* norms,
+                      int64_t k,
+                      cudaStream_t stream)
+{
+  if (n > 0) {
+    thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                     dst,
+                     dst + n,
+                     transform_distances_op{src, scale, take_sqrt, norms, k});
+  }
+}
+
+void launch_transpose(const float* src,
+                      float* dst,
+                      int64_t n,
+                      int64_t row_stride,
+                      int64_t per_partition,
+                      int64_t partition_stride,
+                      cudaStream_t stream)
+{
+  if (n > 0) {
+    thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                     dst,
+                     dst + n,
+                     transpose_partitions_op{src, row_stride, per_partition, partition_stride});
+  }
+}
+
+void launch_decode(const uint32_t* intermediate,
+                   const uint32_t* positions,
+                   uint32_t* partitions,
+                   uint32_t* neighbors,
+                   int64_t n,
+                   int64_t stride,
+                   uint32_t per_partition,
+                   int64_t topk,
+                   cudaStream_t stream)
+{
+  if (n > 0) {
+    thrust::for_each_n(
+      rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+      cuda::counting_iterator<int64_t>{0},
+      n,
+      decode_partition_op<uint32_t>{
+        intermediate, positions, partitions, neighbors, stride, per_partition, topk});
+  }
+}
+
+void launch_gather(uint32_t* dst,
+                   const uint32_t* source,
+                   const uint32_t* src,
+                   size_t ld_src,
+                   uint32_t rows,
+                   uint32_t topk,
+                   cudaStream_t stream)
+{
+  size_t n = static_cast<size_t>(rows) * topk;
+  if (n) {
+    thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                     dst,
+                     dst + n,
+                     gather_source_indices_op<uint32_t>{source, src, ld_src, topk});
+  }
+}
+
+void launch_decode(const uint32_t* intermediate,
+                   const uint32_t* positions,
+                   uint32_t* partitions,
+                   int64_t* neighbors,
+                   int64_t n,
+                   int64_t stride,
+                   uint32_t per_partition,
+                   int64_t topk,
+                   cudaStream_t stream)
+{
+  if (n > 0) {
+    thrust::for_each_n(
+      rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+      cuda::counting_iterator<int64_t>{0},
+      n,
+      decode_partition_op<int64_t>{
+        intermediate, positions, partitions, neighbors, stride, per_partition, topk});
+  }
+}
+
+void launch_gather(int64_t* dst,
+                   const uint32_t* source,
+                   const uint32_t* src,
+                   size_t ld_src,
+                   uint32_t rows,
+                   uint32_t topk,
+                   cudaStream_t stream)
+{
+  size_t n = static_cast<size_t>(rows) * topk;
+  if (n) {
+    thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                     dst,
+                     dst + n,
+                     gather_source_indices_op<int64_t>{source, src, ld_src, topk});
+  }
+}
+
+CUVS_EXPORT cudaError_t launch_any_non_finite_float(cudaStream_t stream,
+                                                    const float* data,
+                                                    int64_t count,
+                                                    uint32_t* d_found)
+{
+  return cuvs::core::detail::shared_ops::any_non_finite_f32(stream, data, count, d_found);
+}
+
+}  // namespace cuvs::neighbors::cagra::detail

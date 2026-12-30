@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
+
 #ifndef __CUDA_ARCH__
 #include "histogram_helpers.hpp"
 
@@ -346,3 +348,20 @@ void histogram_even_strided_i64(cudaStream_t stream,
 #endif  // !__CUDA_ARCH__
 
 }  // namespace cuvs::core::detail
+
+namespace cuvs::neighbors::cagra::detail::merge_scaffold {
+
+cudaError_t count_memberships(void* workspace,
+                              size_t& bytes,
+                              const uint32_t* keys,
+                              int64_t count,
+                              uint32_t* unique_keys,
+                              uint32_t* counts,
+                              int64_t* groups,
+                              cudaStream_t stream)
+{
+  return cub::DeviceRunLengthEncode::Encode(
+    workspace, bytes, keys, unique_keys, counts, groups, count, stream);
+}
+
+}  // namespace cuvs::neighbors::cagra::detail::merge_scaffold

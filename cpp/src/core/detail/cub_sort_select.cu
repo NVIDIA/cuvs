@@ -5,6 +5,8 @@
 
 #include "shared_primitives_subsample_kernels.hpp"
 
+#include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
+
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_radix_sort.cuh>
@@ -74,3 +76,40 @@ void launch_radix_sort_keys_u32(void* workspace,
 }
 
 }  // namespace cuvs::core::detail
+
+namespace cuvs::neighbors::cagra::detail::merge_scaffold {
+
+// Mirror of cagra_merge_scaffold.cuh / cagra_merge_scaffold_shared_kernels.cu POD.
+struct partition_membership {
+  uint32_t id         = 0;
+  uint16_t occurrence = 0;
+  uint16_t padding    = 0;
+};
+
+static_assert(sizeof(partition_membership) == 8);
+
+cudaError_t sort_memberships(void* workspace,
+                             size_t& bytes,
+                             uint32_t* keys,
+                             uint32_t* keys_tmp,
+                             partition_membership* memberships,
+                             partition_membership* memberships_tmp,
+                             int64_t count,
+                             cudaStream_t stream)
+{
+  cub::DoubleBuffer<uint32_t> key_pair(keys, keys_tmp);
+  cub::DoubleBuffer<partition_membership> value_pair(memberships, memberships_tmp);
+  auto status =
+    cub::DeviceRadixSort::SortPairs(workspace, bytes, key_pair, value_pair, count, 0, 32, stream);
+  if (status != cudaSuccess || workspace == nullptr || key_pair.selector == 0) { return status; }
+  status = cudaMemcpyAsync(
+    keys, key_pair.Current(), count * sizeof(*keys), cudaMemcpyDeviceToDevice, stream);
+  if (status != cudaSuccess) { return status; }
+  return cudaMemcpyAsync(memberships,
+                         value_pair.Current(),
+                         count * sizeof(*memberships),
+                         cudaMemcpyDeviceToDevice,
+                         stream);
+}
+
+}  // namespace cuvs::neighbors::cagra::detail::merge_scaffold

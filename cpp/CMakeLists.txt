@@ -1546,12 +1546,18 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
     src/neighbors/brute_force.cu
     src/neighbors/brute_force_serialize.cu
-    src/neighbors/cagra.cpp
     ${cagra_build_inst_files}
     ${cagra_extend_inst_files}
-    src/neighbors/cagra_optimize.cu
-    src/neighbors/detail/cagra/graph_shared.cu
-    src/neighbors/detail/cagra/cagra_merge_scaffold_shared.cu
+    src/neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.cu
+    src/neighbors/detail/cagra/cagra_misc_host.cpp
+    src/neighbors/detail/cagra/graph_shared_bbq_kernels.cu
+    src/neighbors/detail/cagra/graph_shared_optimize.cu
+    src/neighbors/detail/cagra/graph_shared_sort_float_kernels.cu
+    src/neighbors/detail/cagra/graph_shared_sort_int_kernels.cu
+    src/neighbors/detail/cagra/graph_shared_sort_float_n32_kernels.cu
+    src/neighbors/detail/cagra/graph_shared_sort_int_n32_kernels.cu
+    src/neighbors/graph_optimize_scann_host.cpp
+    src/neighbors/neighbors_small_kernels.cu
     ${cagra_serialize_inst_files}
     ${cagra_merge_inst_files}
     ${iface_cagra_inst_files}
@@ -1559,10 +1565,8 @@ if(NOT BUILD_CPU_ONLY)
     ${iface_pq_inst_files}
     src/neighbors/detail/cagra/topk_for_cagra/topk.cu
     ${cuvs_cagra_search_cuda_inst_files}
-    src/neighbors/detail/cagra/cagra_helpers.cpp
     src/neighbors/dynamic_batching.cu
     src/neighbors/composite/index.cu
-    $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/cagra.cpp>
     $<$<BOOL:${BUILD_CAGRA_HNSWLIB}>:src/neighbors/hnsw.cpp>
     src/neighbors/ivf_binary_index.cpp
     src/neighbors/ivf_binary/ivf_binary.cu
@@ -1636,6 +1640,11 @@ if(NOT BUILD_CPU_ONLY)
   # previously emitted by nvcc when compiled as .cu.
   set_source_files_properties(
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
+  )
+  set_property(
+    SOURCE src/neighbors/graph_optimize_scann_host.cpp
+    APPEND
+    PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
   )
 
   set_target_properties(
