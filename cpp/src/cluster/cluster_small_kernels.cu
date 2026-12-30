@@ -3,12 +3,63 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "detail/single_linkage_ops.hpp"
+
 #include <cuda_runtime.h>
 #include <mma.h>
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+
+namespace cuvs::cluster::agglomerative::detail {
+namespace {
+
+constexpr size_t kBlock = 256;
+
+inline uint32_t grid_1d(size_t n) { return static_cast<uint32_t>((n + kBlock - 1) / kBlock); }
+
+// Genuine cuVS dendrogram label-inheritance kernel (from agglomerative.cuh).
+__global__ void inherit_labels_i32_kernel(const int* children,
+                                          const int* levels,
+                                          size_t n_leaves,
+                                          int* labels,
+                                          int cut_level,
+                                          int n_vertices)
+{
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  if (tid < n_vertices) {
+    int node      = children[tid];
+    int cur_level = tid / 2;
+    if (cur_level > cut_level) return;
+
+    int cur_parent = node;
+    int label      = labels[cur_parent];
+    while (label == -1) {
+      cur_parent = cur_level + static_cast<int>(n_leaves);
+      cur_level  = levels[cur_parent];
+      label      = labels[cur_parent];
+    }
+    labels[node] = label;
+  }
+}
+
+}  // namespace
+
+void inherit_labels_i32(const int* children,
+                        const int* levels,
+                        size_t n_leaves,
+                        int* labels,
+                        int cut_level,
+                        int n_vertices,
+                        cudaStream_t stream)
+{
+  if (n_vertices <= 0) return;
+  inherit_labels_i32_kernel<<<grid_1d(static_cast<size_t>(n_vertices)), kBlock, 0, stream>>>(
+    children, levels, n_leaves, labels, cut_level, n_vertices);
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail
 
 namespace cuvs::cluster::kmeans::detail {
 namespace {

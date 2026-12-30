@@ -5,6 +5,7 @@
 
 #include "shared_primitives_subsample_kernels.hpp"
 
+#include "../../cluster/detail/single_linkage_ops.hpp"
 #include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
 #include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
 
@@ -143,3 +144,68 @@ cudaError_t sort_landmark_keys(void* temp,
 }
 
 }  // namespace cuvs::neighbors::ball_cover::detail
+
+namespace cuvs::cluster::agglomerative::detail {
+
+namespace {
+
+struct SingleLinkageEdgeCmp {
+  int mode;
+
+  __host__ __device__ bool operator()(SingleLinkageEdge const& lhs,
+                                      SingleLinkageEdge const& rhs) const
+  {
+    if (mode == 1) {
+      if (lhs.w < rhs.w) return true;
+      if (lhs.w > rhs.w) return false;
+      const int64_t lhs_lo = lhs.a < lhs.b ? lhs.a : lhs.b;
+      const int64_t lhs_hi = lhs.a < lhs.b ? lhs.b : lhs.a;
+      const int64_t rhs_lo = rhs.a < rhs.b ? rhs.a : rhs.b;
+      const int64_t rhs_hi = rhs.a < rhs.b ? rhs.b : rhs.a;
+      if (lhs_lo != rhs_lo) return lhs_lo < rhs_lo;
+      if (lhs_hi != rhs_hi) return lhs_hi < rhs_hi;
+      if (lhs.a != rhs.a) return lhs.a < rhs.a;
+      return lhs.b < rhs.b;
+    }
+    if (lhs.a != rhs.a) return lhs.a < rhs.a;
+    if (lhs.b != rhs.b) return lhs.b < rhs.b;
+    if (mode == 0) { return lhs.w > rhs.w; }
+    return lhs.w < rhs.w;
+  }
+};
+
+}  // namespace
+
+cudaError_t cub_radix_sort_pairs_i64(void* temp_storage,
+                                     size_t& temp_bytes,
+                                     const int64_t* d_keys_in,
+                                     int64_t* d_keys_out,
+                                     const int64_t* d_vals_in,
+                                     int64_t* d_vals_out,
+                                     size_t n,
+                                     cudaStream_t s)
+{
+  return cub::DeviceRadixSort::SortPairs(temp_storage,
+                                         temp_bytes,
+                                         d_keys_in,
+                                         d_keys_out,
+                                         d_vals_in,
+                                         d_vals_out,
+                                         static_cast<int64_t>(n),
+                                         0,
+                                         64,
+                                         s);
+}
+
+cudaError_t cub_merge_sort_edges_i64(void* temp_storage,
+                                     size_t& temp_bytes,
+                                     SingleLinkageEdge* d_edges,
+                                     size_t n,
+                                     int mode,
+                                     cudaStream_t s)
+{
+  return cub::DeviceMergeSort::SortKeys(
+    temp_storage, temp_bytes, d_edges, static_cast<int64_t>(n), SingleLinkageEdgeCmp{mode}, s);
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail

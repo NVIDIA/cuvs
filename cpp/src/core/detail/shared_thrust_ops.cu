@@ -4,6 +4,7 @@
  */
 
 #include "../../cluster/detail/kmeans_balanced_kernels.hpp"
+#include "../../cluster/detail/single_linkage_ops.hpp"
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
 #include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
@@ -448,6 +449,412 @@ cudaError_t launch_top_1_nn_float_init(void* output,
 // ---------------------------------------------------------------------------
 // Cluster Thrust/CUB entry points
 // ---------------------------------------------------------------------------
+
+namespace cuvs::cluster::agglomerative::detail {
+
+void fill_pairwise_indices_i32(int* indices, size_t m, size_t nnz, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_modulo_u32(
+    reinterpret_cast<uint32_t*>(indices), nnz, m, stream);
+}
+
+void fill_pairwise_indices_i64(int64_t* indices, size_t m, size_t nnz, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_modulo_i64(indices, nnz, m, stream);
+}
+
+void set_pairwise_indptr_and_diag_i32(int* indptr, float* data, int m, cudaStream_t stream)
+{
+  const size_t um = static_cast<size_t>(m);
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(um + 1),
+                   [indptr, data, um] __device__(size_t i) {
+                     indptr[i] = static_cast<int>(i * um);
+                     if (i < um) { data[i * um + i] = std::numeric_limits<float>::max(); }
+                   });
+}
+
+void set_pairwise_indptr_and_diag_i64(int64_t* indptr, float* data, int64_t m, cudaStream_t stream)
+{
+  const size_t um = static_cast<size_t>(m);
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(um + 1),
+                   [indptr, data, um] __device__(size_t i) {
+                     indptr[i] = static_cast<int64_t>(i * um);
+                     if (i < um) { data[i * um + i] = std::numeric_limits<float>::max(); }
+                   });
+}
+
+void self_loop_max_i64(
+  const int64_t* rows, const int64_t* cols, float* vals, size_t nnz, cudaStream_t stream)
+{
+  if (nnz == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(nnz),
+                   [rows, cols, vals] __device__(size_t tid) {
+                     if (rows[tid] == cols[tid]) { vals[tid] = std::numeric_limits<float>::max(); }
+                   });
+}
+
+void fill_coo_rows_div_k_i64(int64_t* rows, size_t nnz, size_t k, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_div_i64(rows, nnz, k, stream);
+}
+
+void cast_i64_to_i32(int* dst, const int64_t* src, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::launch_cast_i64_to_i32(stream, src, dst, static_cast<int64_t>(n));
+}
+
+void cast_i32_to_i64(int64_t* dst, const int* src, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_i32_to_i64(dst, src, n, stream);
+}
+
+void extract_diagonal_and_apply_mr_i64(float* out,
+                                       const float* mat,
+                                       size_t n,
+                                       const float* core_dists,
+                                       const int64_t* u_idx,
+                                       const int64_t* v_idx,
+                                       cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   out,
+                   out + n,
+                   [mat, n, core_dists, u_idx, v_idx] __device__(size_t tid) -> float {
+                     float d = mat[tid * n + tid];
+                     if (core_dists != nullptr) {
+                       d = fmaxf(d, fmaxf(core_dists[u_idx[tid]], core_dists[v_idx[tid]]));
+                     }
+                     return d;
+                   });
+}
+
+void max_element_i32(const int* data, size_t n, int* out_max, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::reduce_max_i32(data, n, out_max, stream);
+}
+
+void write_levels_i32(const int* children, int* parents, int n_vertices, cudaStream_t stream)
+{
+  if (n_vertices <= 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<int>(0),
+                   cuda::counting_iterator<int>(n_vertices),
+                   [children, parents] __device__(int tid) { parents[children[tid]] = tid / 2; });
+}
+
+void write_root_labels_i32(const int* label_roots,
+                           int* labels,
+                           size_t n_clusters,
+                           cudaStream_t stream)
+{
+  if (n_clusters == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(n_clusters),
+                   [label_roots, labels] __device__(size_t tid) {
+                     labels[label_roots[tid]] = static_cast<int>(tid);
+                   });
+}
+
+void gather_col_batch_f32_i64(float* tmp,
+                              const float* X,
+                              const int64_t* map,
+                              size_t n_rows,
+                              size_t n_cols,
+                              size_t col_offset,
+                              size_t cb,
+                              cudaStream_t stream)
+{
+  const size_t total = n_rows * cb;
+  if (total == 0) { return; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   tmp,
+                   tmp + total,
+                   [X, map, n_cols, col_offset, cb] __device__(size_t tid) -> float {
+                     const size_t r = tid / cb;
+                     const size_t c = tid - r * cb;
+                     return X[static_cast<size_t>(map[r]) * n_cols + (col_offset + c)];
+                   });
+}
+
+void scatter_col_batch_f32_i64(float* tmp,
+                               const float* X,
+                               const int64_t* map,
+                               size_t n_rows,
+                               size_t n_cols,
+                               size_t col_offset,
+                               size_t cb,
+                               cudaStream_t stream)
+{
+  const size_t total = n_rows * cb;
+  if (total == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(total),
+                   [tmp, X, map, n_cols, col_offset, cb] __device__(size_t tid) {
+                     const size_t r                            = tid / cb;
+                     const size_t c                            = tid - r * cb;
+                     tmp[static_cast<size_t>(map[r]) * cb + c] = X[r * n_cols + (col_offset + c)];
+                   });
+}
+
+void copy_col_batch_back_f32_i64(float* X,
+                                 const float* tmp,
+                                 size_t n_rows,
+                                 size_t n_cols,
+                                 size_t col_offset,
+                                 size_t cb,
+                                 cudaStream_t stream)
+{
+  const size_t total = n_rows * cb;
+  if (total == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(total),
+                   [X, tmp, n_cols, col_offset, cb] __device__(size_t tid) {
+                     const size_t r                   = tid / cb;
+                     const size_t c                   = tid - r * cb;
+                     X[r * n_cols + (col_offset + c)] = tmp[tid];
+                   });
+}
+
+void iota_i64(int64_t* out, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::sequence_i64(out, n, stream);
+}
+
+void gather_f32_i64(float* out, const float* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::gather_f32_i64(out, in, map, n, stream);
+}
+
+void scatter_f32_i64(float* out, const float* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::scatter_f32_i64(out, in, map, n, stream);
+}
+
+void scatter_i64_i64(
+  int64_t* out, const int64_t* in, const int64_t* map, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::scatter_i64_i64(out, in, map, n, stream);
+}
+
+void scatter_kvp_i64(SingleLinkageKvp* out,
+                     const SingleLinkageKvp* in,
+                     const int64_t* map,
+                     size_t n,
+                     cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::scatter(rmm::exec_policy_nosync(stream), in, in + n, map, out);
+}
+
+void remap_kvp_keys_i64(SingleLinkageKvp* kvp,
+                        const int64_t* sort_plan,
+                        size_t n,
+                        cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::for_each(
+    rmm::exec_policy_nosync(stream), kvp, kvp + n, [sort_plan] __device__(SingleLinkageKvp & e) {
+      e.key = sort_plan[e.key];
+    });
+}
+
+void lookup_color_i64(int64_t* nn_colors,
+                      const SingleLinkageKvp* kvp,
+                      const int64_t* colors,
+                      size_t n,
+                      cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::transform(
+    rmm::exec_policy_nosync(stream),
+    kvp,
+    kvp + n,
+    nn_colors,
+    [colors] __device__(const SingleLinkageKvp& e) -> int64_t { return colors[e.key]; });
+}
+
+void build_component_mask_i64(bool* adj,
+                              const int64_t* colors,
+                              int64_t n_components,
+                              size_t batch_offset,
+                              size_t total,
+                              cudaStream_t stream)
+{
+  if (total == 0) { return; }
+  const size_t nc = static_cast<size_t>(n_components);
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   adj,
+                   adj + total,
+                   [colors, nc, batch_offset] __device__(size_t tid) -> bool {
+                     const size_t row = tid / nc;
+                     const size_t col = tid - row * nc;
+                     return colors[batch_offset + row] != static_cast<int64_t>(col);
+                   });
+}
+
+void count_unique_sorted_i64(const int64_t* sorted,
+                             size_t n,
+                             int64_t* d_transitions,
+                             cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::count_unique_sorted_i64(sorted, n, d_transitions, stream);
+}
+
+void sorted_diff_mask_i64(const int64_t* sorted, int64_t* diff, size_t n, cudaStream_t stream)
+{
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   diff,
+                   diff + n + 1,
+                   [sorted, n] __device__(size_t tid) -> int64_t {
+                     return (tid > 0 && tid < n && sorted[tid] != sorted[tid - 1]) ? int64_t{1}
+                                                                                   : int64_t{0};
+                   });
+}
+
+void pack_sym_edges_i64(const int64_t* rows,
+                        const int64_t* cols,
+                        const float* vals,
+                        size_t nnz,
+                        SingleLinkageEdge* edges,
+                        cudaStream_t stream)
+{
+  if (nnz == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(nnz),
+                   [rows, cols, vals, nnz, edges] __device__(size_t tid) {
+                     const int64_t r  = rows[tid];
+                     const int64_t c  = cols[tid];
+                     const float w    = vals[tid];
+                     edges[tid]       = {r, c, 0, w};
+                     edges[tid + nnz] = {c, r, 0, w};
+                   });
+}
+
+void pack_mst_edges_i64(const int64_t* src,
+                        const int64_t* dst,
+                        const float* weights,
+                        size_t n_edges,
+                        SingleLinkageEdge* edges,
+                        cudaStream_t stream)
+{
+  if (n_edges == 0) { return; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   edges,
+                   edges + n_edges,
+                   [src, dst, weights] __device__(size_t tid) -> SingleLinkageEdge {
+                     return {src[tid], dst[tid], 0, weights[tid]};
+                   });
+}
+
+void unpack_mst_edges_i64(const SingleLinkageEdge* edges,
+                          int64_t* src,
+                          int64_t* dst,
+                          float* weights,
+                          size_t n_edges,
+                          cudaStream_t stream)
+{
+  if (n_edges == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(n_edges),
+                   [edges, src, dst, weights] __device__(size_t tid) {
+                     const SingleLinkageEdge e = edges[tid];
+                     src[tid]                  = e.a;
+                     dst[tid]                  = e.b;
+                     weights[tid]              = e.w;
+                   });
+}
+
+void pack_color_edges_i64(const int64_t* colors,
+                          const int64_t* nn_colors,
+                          const SingleLinkageKvp* kvp,
+                          size_t n_rows,
+                          SingleLinkageEdge* edges,
+                          cudaStream_t stream)
+{
+  if (n_rows == 0) { return; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   edges,
+                   edges + n_rows,
+                   [colors, nn_colors, kvp] __device__(size_t tid) -> SingleLinkageEdge {
+                     return {
+                       colors[tid], nn_colors[tid], static_cast<int64_t>(tid), kvp[tid].value};
+                   });
+}
+
+void edge_dup_mask_i64(const SingleLinkageEdge* edges, int64_t* diff, size_t n, cudaStream_t stream)
+{
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   diff,
+                   diff + n + 1,
+                   [edges, n] __device__(size_t tid) -> int64_t {
+                     if (tid == 0 || tid >= n) { return int64_t{0}; }
+                     return (edges[tid - 1].a == edges[tid].a && edges[tid - 1].b == edges[tid].b)
+                              ? int64_t{0}
+                              : int64_t{1};
+                   });
+}
+
+void extract_unique_edges_i64(const SingleLinkageEdge* edges,
+                              const int64_t* group_idx,
+                              int64_t* out_rows,
+                              int64_t* out_cols,
+                              float* out_vals,
+                              size_t n,
+                              cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(n),
+                   [edges, group_idx, out_rows, out_cols, out_vals] __device__(size_t tid) {
+                     const int64_t idx = group_idx[tid];
+                     if (tid == 0 || group_idx[tid - 1] != idx) {
+                       const SingleLinkageEdge e = edges[tid];
+                       out_rows[idx]             = e.a;
+                       out_cols[idx]             = e.b;
+                       out_vals[idx]             = e.w;
+                     }
+                   });
+}
+
+void extract_min_color_edges_i64(const SingleLinkageEdge* edges,
+                                 const SingleLinkageKvp* orig_kvp,
+                                 const int64_t* group_idx,
+                                 int64_t* out_rows,
+                                 int64_t* out_cols,
+                                 float* out_vals,
+                                 size_t n,
+                                 cudaStream_t stream)
+{
+  if (n == 0) { return; }
+  thrust::for_each(
+    rmm::exec_policy_nosync(stream),
+    cuda::counting_iterator<size_t>(0),
+    cuda::counting_iterator<size_t>(n),
+    [edges, orig_kvp, group_idx, out_rows, out_cols, out_vals] __device__(size_t tid) {
+      const int64_t idx = group_idx[tid];
+      if (tid == 0 || group_idx[tid - 1] != idx) {
+        const SingleLinkageEdge e = edges[tid];
+        out_rows[idx]             = e.idx;
+        out_cols[idx]             = orig_kvp[e.idx].key;
+        out_vals[idx]             = e.w;
+      }
+    });
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail
 
 namespace cuvs::cluster::kmeans::detail {
 namespace {

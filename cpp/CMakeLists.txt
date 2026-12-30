@@ -1474,18 +1474,17 @@ if(NOT BUILD_CPU_ONLY)
 
   add_library(
     cuvs_objs OBJECT
-    src/cluster/agglomerative.cu
-    src/cluster/detail/gmm_kernels.cu
     src/cluster/cluster_host.cpp
     src/cluster/cluster_small_kernels.cu
+    src/cluster/detail/gmm_kernels.cu
     src/cluster/detail/kmeans_balanced_kernels.cu
     src/cluster/detail/kmeans_balanced_radix_sort.cu
     src/cluster/detail/kmeans_common_kernels.cu
     $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg.cpp>
     src/cluster/kmeans_host.cpp
     src/cluster/kmeans_superkmeans_pruned.cu
-    src/cluster/single_linkage_float.cu
-    src/cluster/spectral.cu
+    src/cluster/single_linkage_connect.cu
+    src/cluster/single_linkage_mst.cpp
     src/core/core_host.cpp
     src/core/core_small_kernels.cu
     src/core/detail/shared_primitives_kernels.cu
@@ -1614,6 +1613,11 @@ if(NOT BUILD_CPU_ONLY)
 
   # Preserve exported weak inline virtual destructors on GramMatrixBase / Kernel subclasses
   # previously emitted by nvcc when compiled as .cu.
+  set_property(
+    SOURCE src/cluster/single_linkage_mst.cpp
+    APPEND
+    PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
+  )
   set_source_files_properties(
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )

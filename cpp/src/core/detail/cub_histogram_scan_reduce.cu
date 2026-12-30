@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../cluster/detail/kmeans_balanced_kernels.hpp"
+#include "../../cluster/detail/single_linkage_ops.hpp"
 #include "../../neighbors/ball_cover/registers_eps_kernels.hpp"
 #include "../../neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.hpp"
 
@@ -393,3 +395,18 @@ cudaError_t scan_degrees(
 }
 
 }  // namespace cuvs::neighbors::ball_cover::detail
+
+namespace cuvs::cluster::agglomerative::detail {
+
+cudaError_t cub_exclusive_sum_i64(void* temp_storage,
+                                  size_t& temp_bytes,
+                                  const int64_t* d_in,
+                                  int64_t* d_out,
+                                  size_t n,
+                                  cudaStream_t s)
+{
+  return cub::DeviceScan::ExclusiveSum(
+    temp_storage, temp_bytes, d_in, d_out, static_cast<int64_t>(n), s);
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail

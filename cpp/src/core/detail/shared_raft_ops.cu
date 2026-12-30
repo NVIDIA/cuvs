@@ -5,6 +5,7 @@
 
 #include "../../cluster/detail/kmeans_balanced_kernels.hpp"
 #include "../../cluster/detail/kmeans_small_kernels.hpp"
+#include "../../cluster/detail/single_linkage_ops.hpp"
 #include "../../distance/detail/kernels/distance_misc_kernels.hpp"
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
@@ -512,6 +513,24 @@ template void csr_dense_spmm<double>(raft::resources const&,
 // ---------------------------------------------------------------------------
 // 3. Cluster RAFT entry points
 // ---------------------------------------------------------------------------
+
+namespace cuvs::cluster::agglomerative::detail {
+
+void sorted_coo_to_csr_raft_i32(
+  const int* rows, size_t nnz, int* indptr, size_t n_rows_plus_1, cudaStream_t stream)
+{
+  raft::sparse::convert::sorted_coo_to_csr(
+    rows, static_cast<int>(nnz), indptr, static_cast<int>(n_rows_plus_1), stream);
+}
+
+void sorted_coo_to_csr_raft_i64(
+  const int64_t* rows, size_t nnz, int64_t* indptr, size_t n_rows_plus_1, cudaStream_t stream)
+{
+  raft::sparse::convert::sorted_coo_to_csr(
+    rows, static_cast<int64_t>(nnz), indptr, static_cast<int64_t>(n_rows_plus_1), stream);
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail
 
 namespace cuvs::cluster::kmeans::detail {
 namespace {
