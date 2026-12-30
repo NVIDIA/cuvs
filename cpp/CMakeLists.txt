@@ -1331,20 +1331,6 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/nn_descent_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
   generate_inst_matrix(
-    vamana_build_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_build_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/vamana_build_inst_data_@data_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    vamana_serialize_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/vamana_serialize_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/vamana_serialize_inst_data_@data_abbrev@.cu"
-  )
-  generate_inst_matrix(
     refine_device_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_device_matrix.json"
@@ -1482,9 +1468,8 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/scann/scann_serialize_float.cu
     src/neighbors/sample_filter.cu
     src/neighbors/tiered_index.cu
-    ${vamana_build_inst_files}
-    src/neighbors/vamana_codebooks.cu
-    ${vamana_serialize_inst_files}
+    src/neighbors/graph_build_host.cpp
+    src/neighbors/vamana_build_kernels.cu
     src/neighbors/gpipnn_build.cu
     src/preprocessing/preprocessing_misc.cpp
     src/preprocessing/preprocessing_small_kernels.cu
@@ -1523,8 +1508,11 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )
   set_property(
-    SOURCE src/neighbors/graph_optimize_scann_host.cpp src/preprocessing/preprocessing_misc.cpp
-           src/neighbors/ivf_pq/ivf_pq_common_host.cpp src/neighbors/ivf_pq/ivf_pq_inst.cpp
+    SOURCE src/neighbors/graph_optimize_scann_host.cpp
+           src/neighbors/graph_build_host.cpp
+           src/preprocessing/preprocessing_misc.cpp
+           src/neighbors/ivf_pq/ivf_pq_common_host.cpp
+           src/neighbors/ivf_pq/ivf_pq_inst.cpp
     APPEND
     PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
   )

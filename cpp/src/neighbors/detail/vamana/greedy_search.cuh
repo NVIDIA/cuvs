@@ -5,54 +5,13 @@
 
 #pragma once
 
-#include <cub/block/block_merge_sort.cuh>
-
 #include "macros.cuh"
 #include "priority_queue.cuh"
 #include "vamana_structs.cuh"
-#include <cuvs/neighbors/vamana.hpp>
 
-#include <cuda/memory_resource>
-#include <cuvs/distance/distance.hpp>
-#include <raft/util/warp_primitives.cuh>
-
-#include <chrono>
-#include <cstdio>
 #include <type_traits>
-#include <vector>
 
 namespace cuvs::neighbors::vamana::detail {
-
-/* @defgroup greedy_search_detail greedy search
- * @{
- */
-
-/* Combines edge and candidate lists, removes duplicates, and sorts by distance
- * Uses CUB primitives, so needs to be templated. Called with Macros for supported sizes above */
-template <typename accT, typename IdxT, int CANDS>
-__forceinline__ __device__ void sort_visited(
-  QueryCandidates<IdxT, accT>* query,
-  typename cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, (CANDS / raft::WarpSize)>::
-    TempStorage* sort_mem)
-{
-  const int ELTS   = CANDS / raft::WarpSize;
-  using BlockSortT = cub::BlockMergeSort<DistPair<IdxT, accT>, raft::WarpSize, ELTS>;
-  DistPair<IdxT, accT> tmp[ELTS];
-  for (int i = 0; i < ELTS; i++) {
-    tmp[i].idx  = query->ids[ELTS * threadIdx.x + i];
-    tmp[i].dist = query->dists[ELTS * threadIdx.x + i];
-  }
-
-  __syncthreads();
-  BlockSortT(*sort_mem).Sort(tmp, CmpDist<IdxT, accT>());
-  __syncthreads();
-
-  for (int i = 0; i < ELTS; i++) {
-    query->ids[ELTS * threadIdx.x + i]   = tmp[i].idx;
-    query->dists[ELTS * threadIdx.x + i] = tmp[i].dist;
-  }
-  __syncthreads();
-}
 
 // Exact shared-memory bitset threshold shared between vamana_build.cuh and greedy_search.cuh.
 // Used by GreedySearchBlockKernel when N <= kGreedyBlockBitsetMaxN (zero collisions, zero SMEM
@@ -65,22 +24,13 @@ __host__ __device__ inline int greedy_block_seen_words(int n_rows)
   return (n_rows <= kGreedyBlockBitsetMaxN) ? ((n_rows + 31) / 32) : 0;
 }
 
+#ifdef __CUDACC__
+
+/* @defgroup greedy_search_detail greedy search
+ * @{
+ */
+
 namespace {
-
-template <typename T, typename accT, typename IdxT = uint32_t>
-__global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
-{
-  extern __shared__ __align__(16) char smem[];
-
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
-    __syncthreads();
-    SEARCH_SELECT_SORT(topk);
-  }
-}
-
 /********************************************************************************************
   GPU kernel to perform a batched GreedySearch on a graph. Since this is used for
   Vamana construction, the entire visited list is kept and stored within the query_list.
@@ -108,34 +58,29 @@ __global__ void SortPairsKernel(void* query_list_ptr, int num_queries, int topk)
 #else
 #define VAMANA_GREEDY_MIN_BLOCKS_PER_SM 12
 #endif
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
+template <typename T, typename accT, typename IdxT = uint32_t>
 __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySearchKernel(
-  raft::device_matrix_view<IdxT, int64_t> graph,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
+  IdxT* graph_ptr,
+  int degree,
+  const T* dataset_ptr,
+  int dim,
   void* query_list_ptr,
   int num_queries,
   int medoid_id,
   int topk,
-  cuvs::distance::DistanceType metric,
+  bool is_l2_sqrt,
   int max_queue_size,
   Node<accT>* topk_pq_mem)
 {
-  const int warpIdx = threadIdx.x / raft::WarpSize;
-  const int laneId  = threadIdx.x % raft::WarpSize;
-
-  int dim    = dataset.extent(1);
-  int degree = graph.extent(1);
+  const int warpIdx = threadIdx.x / cuvs::neighbors::detail::jit_device::kWarpSize;
+  const int laneId  = threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize;
 
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
 
   using QueryCoordT = typename greedy_search_query_coord<T>::type;
 
-  int align_padding = raft::alignTo(dim, 16) - dim;
+  int align_padding = ((dim + 15) / 16) * 16 - dim;
 
   // Only use fp16 coords in shared memory if type is fp16 and dim >= 512
   const bool fp16_query_smem = greedy_search_use_fp16_query_smem<T>(dim);
@@ -179,7 +124,7 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
   }
 
   Node<accT>* topk_pq = &topk_pq_mem[static_cast<size_t>(blockIdx.x * 4 + warpIdx) * topk];
-  const T* vec_ptr    = &dataset(0, 0);
+  const T* vec_ptr    = dataset_ptr;
 
   for (int i = blockIdx.x * 4 + warpIdx; i < num_queries; i += gridDim.x * 4) {
     query_list[i].reset_warp(laneId);
@@ -216,14 +161,14 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
 
     accT medoid_dist;
     if constexpr (is_cuda_fp16_v<T>) {
-      medoid_dist =
-        dist_warp<accT>(s_coords, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, metric, laneId);
+      medoid_dist = dist_warp<accT>(
+        s_coords, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, is_l2_sqrt, laneId);
     } else if (fp16_query_smem) {
       medoid_dist = dist_warp_half_query<accT, T>(
-        s_coords_half, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, metric, laneId);
+        s_coords_half, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, is_l2_sqrt, laneId);
     } else {
       medoid_dist = dist_warp<T, accT>(
-        s_coords, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, metric, laneId);
+        s_coords, &vec_ptr[(size_t)medoid_id * (size_t)dim], dim, is_l2_sqrt, laneId);
     }
 
     if (laneId == 0) { heap_queue.insert_back(medoid_dist, medoid_id); }
@@ -236,8 +181,8 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
         cand_num                           = test_cand_out.idx;
         cur_distance                       = test_cand_out.dist;
       }
-      cand_num     = raft::shfl(cand_num, 0);
-      cur_distance = raft::shfl(cur_distance, 0);
+      cand_num     = cuvs::neighbors::detail::jit_device::shfl(cand_num, 0);
+      cur_distance = cuvs::neighbors::detail::jit_device::shfl(cur_distance, 0);
 
       if (query_list[i].check_visited_warp(cand_num, cur_distance, laneId)) { continue; }
 
@@ -248,7 +193,7 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
         if (laneId == 0) {
           if (cur_k_max[warpIdx] <= cur_distance) { done = true; }
         }
-        done = raft::shfl(done, 0);
+        done = cuvs::neighbors::detail::jit_device::shfl(done, 0);
         if (done) {
           if (query_list[i].size < topk) {
             pass_flag = true;
@@ -278,9 +223,9 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
 
       num_neighbors[warpIdx] = degree;
 
-      for (size_t j = laneId; j < degree; j += raft::WarpSize) {
-        neighbor_array[j] = graph(cand_num, j);
-        if (neighbor_array[j] == raft::upper_bound<IdxT>())
+      for (size_t j = laneId; j < degree; j += cuvs::neighbors::detail::jit_device::kWarpSize) {
+        neighbor_array[j] = graph_ptr[static_cast<size_t>(cand_num) * degree + (j)];
+        if (neighbor_array[j] == cuvs::neighbors::detail::jit_device::upper_bound<IdxT>())
           atomicMin(&num_neighbors[warpIdx],
                     (int)j);  // warp-wide min to find the number of neighbors
       }
@@ -295,25 +240,27 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
                                  neighbor_array,
                                  heap_queue,
                                  dim,
-                                 metric,
+                                 is_l2_sqrt,
                                  can_prune,
                                  cur_k_max[warpIdx],
                                  laneId);
     }
 
     bool self_found = false;
-    for (int j = laneId; j < query_list[i].size; j += raft::WarpSize) {
+    for (int j = laneId; j < query_list[i].size;
+         j += cuvs::neighbors::detail::jit_device::kWarpSize) {
       if (query_list[i].ids[j] == cur_query_id) {
-        query_list[i].dists[j] = raft::upper_bound<accT>();
-        query_list[i].ids[j]   = raft::upper_bound<IdxT>();
+        query_list[i].dists[j] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
+        query_list[i].ids[j]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
         self_found             = true;  // Flag to reduce size by 1
       }
     }
-    self_found = (raft::ballot(self_found) != 0);
+    self_found = (cuvs::neighbors::detail::jit_device::ballot(self_found) != 0);
 
-    for (int j = query_list[i].size + laneId; j < query_list[i].maxSize; j += raft::WarpSize) {
-      query_list[i].ids[j]   = raft::upper_bound<IdxT>();
-      query_list[i].dists[j] = raft::upper_bound<accT>();
+    for (int j = query_list[i].size + laneId; j < query_list[i].maxSize;
+         j += cuvs::neighbors::detail::jit_device::kWarpSize) {
+      query_list[i].ids[j]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
+      query_list[i].dists[j] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
     }
 
     if (self_found && laneId == 0) { query_list[i].size--; }
@@ -326,36 +273,30 @@ __global__ __launch_bounds__(128, VAMANA_GREEDY_MIN_BLOCKS_PER_SM) void GreedySe
 // Cooperative multi-warp GreedySearch kernel: 1 query per threadblock (4 or 8 warps).
 // Used for small batches (improves SM occupancy) and when visited_size > queue_size (shares one
 // larger candidate heap, query vector, and seen-set across the block).
-template <typename T,
-          typename accT,
-          typename IdxT = uint32_t,
-          typename Accessor =
-            raft::host_device_accessor<cuda::std::default_accessor<T>, raft::memory_type::host>>
-__global__ __launch_bounds__(256) void GreedySearchBlockKernel(
-  raft::device_matrix_view<IdxT, int64_t> graph,
-  raft::mdspan<const T, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
-  void* query_list_ptr,
-  int num_queries,
-  int medoid_id,
-  int topk,
-  cuvs::distance::DistanceType metric,
-  int max_queue_size,
-  Node<accT>* topk_pq_mem)
+template <typename T, typename accT, typename IdxT = uint32_t>
+__global__ __launch_bounds__(256) void GreedySearchBlockKernel(IdxT* graph_ptr,
+                                                               int degree,
+                                                               const T* dataset_ptr,
+                                                               int n_rows,
+                                                               int dim,
+                                                               void* query_list_ptr,
+                                                               int num_queries,
+                                                               int medoid_id,
+                                                               int topk,
+                                                               bool is_l2_sqrt,
+                                                               int max_queue_size,
+                                                               Node<accT>* topk_pq_mem)
 {
   const int warpId    = threadIdx.x >> 5;
   const int laneId    = threadIdx.x & 31;
   const int num_warps = blockDim.x >> 5;
-
-  const int n_rows = static_cast<int>(dataset.extent(0));
-  const int dim    = static_cast<int>(dataset.extent(1));
-  const int degree = static_cast<int>(graph.extent(1));
 
   QueryCandidates<IdxT, accT>* query_list =
     static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
 
   using QueryCoordT = typename greedy_search_query_coord<T>::type;
 
-  const int align_padding    = raft::alignTo(dim, 16) - dim;
+  const int align_padding    = ((dim + 15) & ~15) - dim;
   const bool fp16_query_smem = greedy_search_use_fp16_query_smem<T>(dim);
 
   extern __shared__ __align__(16) char smem[];
@@ -391,7 +332,7 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
   heap_queue.init_ptrs(candidate_queue_smem, max_queue_size, &s_cand_q_size);
 
   Node<accT>* topk_pq = &topk_pq_mem[static_cast<size_t>(blockIdx.x) * topk];
-  const T* vec_ptr    = &dataset(0, 0);
+  const T* vec_ptr    = dataset_ptr;
 
   for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
     query_list[i].reset();
@@ -438,11 +379,12 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
       accT medoid_dist;
       const T* med_ptr = &vec_ptr[static_cast<size_t>(medoid_id) * static_cast<size_t>(dim)];
       if constexpr (is_cuda_fp16_v<T>) {
-        medoid_dist = dist_warp<accT>(s_coords, med_ptr, dim, metric, laneId);
+        medoid_dist = dist_warp<accT>(s_coords, med_ptr, dim, is_l2_sqrt, laneId);
       } else if (fp16_query_smem) {
-        medoid_dist = dist_warp_half_query<accT, T>(s_coords_half, med_ptr, dim, metric, laneId);
+        medoid_dist =
+          dist_warp_half_query<accT, T>(s_coords_half, med_ptr, dim, is_l2_sqrt, laneId);
       } else {
-        medoid_dist = dist_warp<T, accT>(s_coords, med_ptr, dim, metric, laneId);
+        medoid_dist = dist_warp<T, accT>(s_coords, med_ptr, dim, is_l2_sqrt, laneId);
       }
       if (laneId == 0) {
         seen.test_and_set(static_cast<IdxT>(medoid_id));
@@ -465,8 +407,8 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
             s_cand_num                         = cand_num;
             s_action                           = 0;
           }
-          cand_num     = raft::shfl(cand_num, 0);
-          cur_distance = raft::shfl(cur_distance, 0);
+          cand_num     = cuvs::neighbors::detail::jit_device::shfl(cand_num, 0);
+          cur_distance = cuvs::neighbors::detail::jit_device::shfl(cur_distance, 0);
 
           bool skip         = false;
           bool was_appended = false;
@@ -530,11 +472,13 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
       int num_new        = 0;
       for (int base = 0; base < degree; base += blockDim.x) {
         const int j = base + threadIdx.x;
-        IdxT nbr    = raft::upper_bound<IdxT>();
+        IdxT nbr    = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
         bool take   = false;
         if (j < degree) {
-          nbr = graph(cand_num, j);
-          if (nbr != raft::upper_bound<IdxT>()) { take = seen.test_and_set(nbr); }
+          nbr = graph_ptr[static_cast<size_t>(cand_num) * degree + j];
+          if (nbr != cuvs::neighbors::detail::jit_device::upper_bound<IdxT>()) {
+            take = seen.test_and_set(nbr);
+          }
         }
         const unsigned warp_mask = __ballot_sync(FULL_BITMASK, take);
         const int lane_rank      = __popc(warp_mask & ((1u << laneId) - 1u));
@@ -557,11 +501,11 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
             &vec_ptr[static_cast<size_t>(neighbor_array[j]) * static_cast<size_t>(dim)];
           accT d;
           if constexpr (is_cuda_fp16_v<T>) {
-            d = dist_warp<accT>(s_coords, nbr_ptr, dim, metric, laneId);
+            d = dist_warp<accT>(s_coords, nbr_ptr, dim, is_l2_sqrt, laneId);
           } else if (fp16_query_smem) {
-            d = dist_warp_half_query<accT, T>(s_coords_half, nbr_ptr, dim, metric, laneId);
+            d = dist_warp_half_query<accT, T>(s_coords_half, nbr_ptr, dim, is_l2_sqrt, laneId);
           } else {
-            d = dist_warp<T, accT>(s_coords, nbr_ptr, dim, metric, laneId);
+            d = dist_warp<T, accT>(s_coords, nbr_ptr, dim, is_l2_sqrt, laneId);
           }
           if (laneId == 0) { neighbor_dists[j] = d; }
         }
@@ -582,14 +526,14 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
     const int final_size = query_list[i].size;
     for (int j = threadIdx.x; j < final_size; j += blockDim.x) {
       if (query_list[i].ids[j] == static_cast<IdxT>(cur_query_id)) {
-        query_list[i].dists[j] = raft::upper_bound<accT>();
-        query_list[i].ids[j]   = raft::upper_bound<IdxT>();
+        query_list[i].dists[j] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
+        query_list[i].ids[j]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
         s_self_found           = 1;
       }
     }
     for (int j = final_size + threadIdx.x; j < query_list[i].maxSize; j += blockDim.x) {
-      query_list[i].ids[j]   = raft::upper_bound<IdxT>();
-      query_list[i].dists[j] = raft::upper_bound<accT>();
+      query_list[i].ids[j]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
+      query_list[i].dists[j] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
     }
     __syncthreads();
     if (s_self_found && threadIdx.x == 0) { query_list[i].size--; }
@@ -603,4 +547,5 @@ __global__ __launch_bounds__(256) void GreedySearchBlockKernel(
  * @}
  */
 
+#endif  // __CUDACC__
 }  // namespace cuvs::neighbors::vamana::detail

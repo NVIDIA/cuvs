@@ -6,8 +6,6 @@
 #pragma once
 
 #include "vamana_structs.cuh"
-#include <raft/util/warp_primitives.cuh>
-#include <stdio.h>
 
 namespace cuvs::neighbors::vamana::detail {
 
@@ -38,6 +36,7 @@ namespace cuvs::neighbors::vamana::detail {
  * @tparam accT type of distances between vectors (accumuator type)
  *
  */
+#ifdef __CUDACC__
 template <typename IdxT, typename accT>
 class PriorityQueue {
  public:
@@ -107,8 +106,8 @@ class PriorityQueue {
     *q_size        = 0;
     insert_pointer = KVAL / 2;
     for (int i = 0; i < KVAL; i++) {
-      vals[i].dist = raft::upper_bound<accT>();
-      vals[i].idx  = raft::upper_bound<IdxT>();
+      vals[i].dist = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
+      vals[i].idx  = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
     }
   }
 
@@ -119,8 +118,8 @@ class PriorityQueue {
       insert_pointer = KVAL / 2;
     }
     for (int i = tid; i < KVAL; i += stride) {
-      vals[i].dist = raft::upper_bound<accT>();
-      vals[i].idx  = raft::upper_bound<IdxT>();
+      vals[i].dist = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
+      vals[i].idx  = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
     }
   }
 
@@ -145,8 +144,8 @@ class PriorityQueue {
   __device__ void initialize()
   {
     for (int i = 0; i < KVAL; i++) {
-      vals[i].idx  = raft::upper_bound<IdxT>();
-      vals[i].dist = raft::upper_bound<accT>();
+      vals[i].idx  = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
+      vals[i].dist = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
     }
   }
 
@@ -183,7 +182,8 @@ class PriorityQueue {
   __device__ void insert_back(accT newDist, IdxT newIdx)
   {
     if (newDist < vals[insert_pointer].dist) {
-      if (vals[insert_pointer].idx == raft::upper_bound<IdxT>()) *q_size += 1;
+      if (vals[insert_pointer].idx == cuvs::neighbors::detail::jit_device::upper_bound<IdxT>())
+        *q_size += 1;
       vals[insert_pointer].dist = newDist;
       vals[insert_pointer].idx  = newIdx;
       heapifyReverseAt(insert_pointer);
@@ -199,8 +199,8 @@ class PriorityQueue {
     DistPair<IdxT, accT> result;
     result.dist  = vals[0].dist;
     result.idx   = vals[0].idx;
-    vals[0].dist = raft::upper_bound<accT>();
-    vals[0].idx  = raft::upper_bound<IdxT>();
+    vals[0].dist = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
+    vals[0].idx  = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
     heapify();
     *q_size -= 1;
     return result;
@@ -211,6 +211,8 @@ class PriorityQueue {
  * Node structure used for simplified lists during GreedySearch.
  * Used for other operations like checking for duplicates, etc.
  ****************************************************************************************/
+#endif  // __CUDACC__
+
 template <typename SUMTYPE>
 class alignas(sizeof(SUMTYPE) + sizeof(int) <= 8 ? 8 : 16) Node {
  public:
@@ -218,6 +220,23 @@ class alignas(sizeof(SUMTYPE) + sizeof(int) <= 8 ? 8 : 16) Node {
   int nodeid;
 };
 
+// Less-than operator between two Nodes.
+template <typename SUMTYPE>
+__host__ __device__ bool operator<(const Node<SUMTYPE>& first, const Node<SUMTYPE>& other)
+{
+  return first.distance < other.distance;
+}
+
+// Less-than operator between two Nodes.
+template <typename SUMTYPE>
+__host__ __device__ bool operator>(const Node<SUMTYPE>& first, const Node<SUMTYPE>& other)
+{
+  return first.distance > other.distance;
+}
+
+// each warp scans its own pq with laneId and stride
+// 32(cuvs::neighbors::detail::jit_device::kWarpSize) to find duplicates
+#ifdef __CUDACC__
 // Exact shared-memory bitset duplicate filter for GreedySearch (active when N <= max_n).
 template <typename IdxT>
 struct GreedySeenSet {
@@ -245,21 +264,6 @@ struct GreedySeenSet {
   }
 };
 
-// Less-than operator between two Nodes.
-template <typename SUMTYPE>
-__host__ __device__ bool operator<(const Node<SUMTYPE>& first, const Node<SUMTYPE>& other)
-{
-  return first.distance < other.distance;
-}
-
-// Less-than operator between two Nodes.
-template <typename SUMTYPE>
-__host__ __device__ bool operator>(const Node<SUMTYPE>& first, const Node<SUMTYPE>& other)
-{
-  return first.distance > other.distance;
-}
-
-// each warp scans its own pq with laneId and stride 32(raft::WarpSize) to find duplicates
 template <typename accT>
 __device__ bool check_duplicate_warp(const Node<accT>* pq,
                                      const int size,
@@ -267,13 +271,13 @@ __device__ bool check_duplicate_warp(const Node<accT>* pq,
                                      int laneId)
 {
   bool found = false;
-  for (int i = laneId; i < size; i += raft::WarpSize) {
+  for (int i = laneId; i < size; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     if (pq[i].nodeid == new_node.nodeid) {
       found = true;
       break;
     }
   }
-  unsigned mask = raft::ballot(found);
+  unsigned mask = cuvs::neighbors::detail::jit_device::ballot(found);
   return (mask != 0);
 }
 
@@ -307,7 +311,7 @@ __inline__ __device__ void parallel_pq_max_enqueue_warp(Node<SUMTYPE>* pq,
     int idx         = 0;
     SUMTYPE max_val = pq[0].distance;
 
-    for (int i = laneId; i < pq_size; i += raft::WarpSize) {
+    for (int i = laneId; i < pq_size; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
       if (pq[i].distance > max_val) {
         max_val = pq[i].distance;
         idx     = i;
@@ -315,15 +319,15 @@ __inline__ __device__ void parallel_pq_max_enqueue_warp(Node<SUMTYPE>* pq,
     }
 
     for (int offset = 16; offset > 0; offset /= 2) {
-      SUMTYPE new_max_val = raft::shfl_up(max_val, offset);
-      int new_idx         = raft::shfl_up(idx, offset);
+      SUMTYPE new_max_val = __shfl_up_sync(0xFFFFFFFFu, max_val, offset);
+      int new_idx         = __shfl_up_sync(0xFFFFFFFFu, idx, offset);
       if (new_max_val > max_val) {
         max_val = new_max_val;
         idx     = new_idx;
       }
     }
 
-    if (laneId == raft::WarpSize - 1) {
+    if (laneId == cuvs::neighbors::detail::jit_device::kWarpSize - 1) {
       *max_idx     = idx;
       *cur_max_val = max_val;
     }
@@ -338,7 +342,7 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(int num_neighbors,
                                                            IdxT* neighbor_array,
                                                            PriorityQueue<IdxT, accT>& heap_queue,
                                                            int dim,
-                                                           cuvs::distance::DistanceType metric,
+                                                           bool is_l2_sqrt,
                                                            bool can_prune,
                                                            accT cutoff,
                                                            int laneId)
@@ -348,12 +352,12 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(int num_neighbors,
     accT dist_out;
     if constexpr (std::is_same_v<QueryT, __half>) {
       dist_out =
-        dist_warp_half_query<accT, DataT>(query_vec->coords, neighbor_vec, dim, metric, laneId);
+        dist_warp_half_query<accT, DataT>(query_vec->coords, neighbor_vec, dim, is_l2_sqrt, laneId);
     } else if constexpr (std::is_same_v<QueryT, float> && is_cuda_fp16_v<DataT>) {
-      dist_out = dist_warp<accT>(query_vec->coords, neighbor_vec, dim, metric, laneId);
+      dist_out = dist_warp<accT>(query_vec->coords, neighbor_vec, dim, is_l2_sqrt, laneId);
     } else {
       static_assert(std::is_same_v<QueryT, DataT>);
-      dist_out = dist_warp<QueryT, accT>(query_vec->coords, neighbor_vec, dim, metric, laneId);
+      dist_out = dist_warp<QueryT, accT>(query_vec->coords, neighbor_vec, dim, is_l2_sqrt, laneId);
     }
     if (laneId == 0 && (!can_prune || dist_out < cutoff)) {
       heap_queue.insert_back(dist_out, neighbor_array[i]);
@@ -372,7 +376,7 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
   IdxT* neighbor_array,
   PriorityQueue<IdxT, accT>& heap_queue,
   int dim,
-  cuvs::distance::DistanceType metric,
+  bool is_l2_sqrt,
   bool can_prune,
   accT cutoff,
   int laneId)
@@ -390,7 +394,7 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
                                                      neighbor_array,
                                                      heap_queue,
                                                      dim,
-                                                     metric,
+                                                     is_l2_sqrt,
                                                      can_prune,
                                                      cutoff,
                                                      laneId);
@@ -404,7 +408,7 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
                                                       neighbor_array,
                                                       heap_queue,
                                                       dim,
-                                                      metric,
+                                                      is_l2_sqrt,
                                                       can_prune,
                                                       cutoff,
                                                       laneId);
@@ -418,11 +422,13 @@ __forceinline__ __device__ void enqueue_all_neighbors_warp(
                                                  neighbor_array,
                                                  heap_queue,
                                                  dim,
-                                                 metric,
+                                                 is_l2_sqrt,
                                                  can_prune,
                                                  cutoff,
                                                  laneId);
   }
 }
+
+#endif  // __CUDACC__
 
 }  // namespace cuvs::neighbors::vamana::detail

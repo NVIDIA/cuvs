@@ -5,26 +5,13 @@
 
 #pragma once
 
-#include <climits>
-#include <cstdint>
-#include <cstdio>
+#include "../jit_lto_kernels/device_primitives.cuh"
+
 #include <cuda_fp16.h>
-#include <float.h>
+
+#include <cmath>
+#include <cstdint>
 #include <type_traits>
-#include <unordered_set>
-#include <vector>
-
-#include <raft/core/device_mdarray.hpp>
-#include <raft/core/device_mdspan.hpp>
-#include <raft/core/error.hpp>
-#include <raft/core/host_device_accessor.hpp>
-#include <raft/core/host_mdarray.hpp>
-#include <raft/core/host_mdspan.hpp>
-#include <raft/core/logger.hpp>
-#include <raft/core/resource/cuda_stream.hpp>
-#include <raft/util/warp_primitives.cuh>
-
-#include <cuvs/distance/distance.hpp>
 
 namespace cuvs::neighbors::vamana::detail {
 
@@ -35,7 +22,8 @@ namespace cuvs::neighbors::vamana::detail {
 #define FULL_BITMASK 0xFFFFFFFF
 
 // Warp stride for per-warp distance reduction (GreedySearch uses multiple warps per block).
-// static constexpr int raft::WarpSize = raft::WarpSize;
+// static constexpr int cuvs::neighbors::detail::jit_device::kWarpSize =
+// cuvs::neighbors::detail::jit_device::kWarpSize;
 
 // vamana fp16 instantiations use CUDA's half type (alias of __half on device).
 template <typename T>
@@ -98,6 +86,12 @@ struct CmpDist {
   }
 };
 
+// Used to sort reverse edges by destination
+template <typename IdxT>
+struct CmpEdge {
+  __host__ __device__ bool operator()(const IdxT& lhs, const IdxT& rhs) const { return lhs < rhs; }
+};
+
 // Used to sort reverse edges by destination primary, distance ascending secondary
 template <typename IdxT, typename accT>
 struct CmpDestDist {
@@ -136,6 +130,8 @@ class Point {
   }
 };
 
+#ifdef __CUDACC__
+
 /* L2 fallback for low dimension when ILP is not possible */
 template <typename T, typename SUMTYPE>
 __device__ SUMTYPE l2_SEQ(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* dst_vec)
@@ -162,14 +158,16 @@ __device__ SUMTYPE l2_ILP2(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* dst_ve
   SUMTYPE partial_sum[2] = {0, 0};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 2 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
 
     partial_sum[0] = fmaf(
       (src_vec[0].coords[i] - temp_dst[0]), (src_vec[0].coords[i] - temp_dst[0]), partial_sum[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      partial_sum[1] = fmaf((src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            (src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            partial_sum[1]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[1] =
+        fmaf((src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             (src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             partial_sum[1]);
   }
   partial_sum[0] += partial_sum[1];
 
@@ -187,30 +185,34 @@ __device__ SUMTYPE l2_ILP4(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* dst_ve
   SUMTYPE partial_sum[4] = {0, 0, 0, 0};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 4 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
-    if (i + (2 * raft::WarpSize) < src_vec->Dim)
-      temp_dst[2] = dst_vec->coords[i + (2 * raft::WarpSize)];
-    if (i + (3 * raft::WarpSize) < src_vec->Dim)
-      temp_dst[3] = dst_vec->coords[i + (3 * raft::WarpSize)];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + (2 * cuvs::neighbors::detail::jit_device::kWarpSize) < src_vec->Dim)
+      temp_dst[2] = dst_vec->coords[i + (2 * cuvs::neighbors::detail::jit_device::kWarpSize)];
+    if (i + (3 * cuvs::neighbors::detail::jit_device::kWarpSize) < src_vec->Dim)
+      temp_dst[3] = dst_vec->coords[i + (3 * cuvs::neighbors::detail::jit_device::kWarpSize)];
 
     partial_sum[0] = fmaf(
       (src_vec[0].coords[i] - temp_dst[0]), (src_vec[0].coords[i] - temp_dst[0]), partial_sum[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      partial_sum[1] = fmaf((src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            (src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            partial_sum[1]);
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      partial_sum[2] = fmaf((src_vec[0].coords[i + 2 * raft::WarpSize] - temp_dst[2]),
-                            (src_vec[0].coords[i + 2 * raft::WarpSize] - temp_dst[2]),
-                            partial_sum[2]);
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      partial_sum[3] = fmaf((src_vec[0].coords[i + 3 * raft::WarpSize] - temp_dst[3]),
-                            (src_vec[0].coords[i + 3 * raft::WarpSize] - temp_dst[3]),
-                            partial_sum[3]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[1] =
+        fmaf((src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             (src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             partial_sum[1]);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[2] = fmaf(
+        (src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[2]),
+        (src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[2]),
+        partial_sum[2]);
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[3] = fmaf(
+        (src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[3]),
+        (src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[3]),
+        partial_sum[3]);
   }
   partial_sum[0] += partial_sum[1] + partial_sum[2] + partial_sum[3];
 
-  for (int offset = raft::WarpSize / 2; offset > 0; offset /= 2) {
+  for (int offset = cuvs::neighbors::detail::jit_device::kWarpSize / 2; offset > 0; offset /= 2) {
     partial_sum[0] += __shfl_down_sync(FULL_BITMASK, partial_sum[0], offset);
   }
 
@@ -269,11 +271,14 @@ __device__ SUMTYPE l2_ILP2_half(Point<__half, SUMTYPE>* src_vec, Point<__half, S
   __half partial_sum[2] = {__float2half(0.0f), __float2half(0.0f)};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 2 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
 
     l2_half_fma_sq(partial_sum[0], src_vec[0].coords[i], temp_dst[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[1],
+                     src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[1]);
   }
   partial_sum[0] = __hadd(partial_sum[0], partial_sum[1]);
 
@@ -289,19 +294,26 @@ __device__ SUMTYPE l2_ILP4_half(Point<__half, SUMTYPE>* src_vec, Point<__half, S
     __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
   for (int i = threadIdx.x; i < src_vec->Dim; i += 4 * blockDim.x) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      temp_dst[2] = dst_vec->coords[i + 2 * raft::WarpSize];
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      temp_dst[3] = dst_vec->coords[i + 3 * raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[2] = dst_vec->coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[3] = dst_vec->coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize];
 
     l2_half_fma_sq(partial_sum[0], src_vec[0].coords[i], temp_dst[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[2], src_vec[0].coords[i + 2 * raft::WarpSize], temp_dst[2]);
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[3], src_vec[0].coords[i + 3 * raft::WarpSize], temp_dst[3]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[1],
+                     src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[1]);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[2],
+                     src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[2]);
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[3],
+                     src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[3]);
   }
   partial_sum[0] =
     __hadd(partial_sum[0], __hadd(partial_sum[1], __hadd(partial_sum[2], partial_sum[3])));
@@ -334,7 +346,7 @@ __forceinline__ __device__ SUMTYPE l2(Point<T, SUMTYPE>* src_vec, Point<T, SUMTY
 
 /* Convert vectors to point structure to performance distance comparison */
 template <typename T, typename SUMTYPE>
-__host__ __device__ SUMTYPE l2(const T* src, const T* dest, int dim)
+__device__ SUMTYPE l2(const T* src, const T* dest, int dim)
 {
   Point<T, SUMTYPE> src_p;
   src_p.coords = const_cast<T*>(src);
@@ -347,13 +359,10 @@ __host__ __device__ SUMTYPE l2(const T* src, const T* dest, int dim)
 }
 
 template <typename T, typename SUMTYPE>
-__host__ __device__ SUMTYPE
-dist(const T* src, const T* dest, int dim, cuvs::distance::DistanceType metric)
+__device__ SUMTYPE dist(const T* src, const T* dest, int dim, bool is_l2_sqrt)
 {
   SUMTYPE d = l2<T, SUMTYPE>(src, dest, dim);
-  if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-    return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d)));
-  }
+  if (is_l2_sqrt) { return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d))); }
   return d;
 }
 
@@ -366,7 +375,7 @@ template <typename T, typename SUMTYPE>
 __device__ SUMTYPE l2_SEQ_warp(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* dst_vec, int lane)
 {
   SUMTYPE partial_sum = 0;
-  for (int i = lane; i < src_vec->Dim; i += raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     partial_sum = fmaf((src_vec[0].coords[i] - dst_vec[0].coords[i]),
                        (src_vec[0].coords[i] - dst_vec[0].coords[i]),
                        partial_sum);
@@ -382,16 +391,18 @@ __device__ SUMTYPE l2_ILP2_warp(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* d
 {
   T temp_dst[2]          = {0, 0};
   SUMTYPE partial_sum[2] = {0, 0};
-  for (int i = lane; i < src_vec->Dim; i += 2 * raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
 
     partial_sum[0] = fmaf(
       (src_vec[0].coords[i] - temp_dst[0]), (src_vec[0].coords[i] - temp_dst[0]), partial_sum[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      partial_sum[1] = fmaf((src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            (src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            partial_sum[1]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[1] =
+        fmaf((src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             (src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             partial_sum[1]);
   }
   partial_sum[0] += partial_sum[1];
   for (int offset = 16; offset > 0; offset /= 2) {
@@ -405,28 +416,32 @@ __device__ SUMTYPE l2_ILP4_warp(Point<T, SUMTYPE>* src_vec, Point<T, SUMTYPE>* d
 {
   T temp_dst[4]          = {0, 0, 0, 0};
   SUMTYPE partial_sum[4] = {0, 0, 0, 0};
-  for (int i = lane; i < src_vec->Dim; i += 4 * raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      temp_dst[2] = dst_vec->coords[i + 2 * raft::WarpSize];
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      temp_dst[3] = dst_vec->coords[i + 3 * raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[2] = dst_vec->coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[3] = dst_vec->coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize];
 
     partial_sum[0] = fmaf(
       (src_vec[0].coords[i] - temp_dst[0]), (src_vec[0].coords[i] - temp_dst[0]), partial_sum[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      partial_sum[1] = fmaf((src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            (src_vec[0].coords[i + raft::WarpSize] - temp_dst[1]),
-                            partial_sum[1]);
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      partial_sum[2] = fmaf((src_vec[0].coords[i + 2 * raft::WarpSize] - temp_dst[2]),
-                            (src_vec[0].coords[i + 2 * raft::WarpSize] - temp_dst[2]),
-                            partial_sum[2]);
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      partial_sum[3] = fmaf((src_vec[0].coords[i + 3 * raft::WarpSize] - temp_dst[3]),
-                            (src_vec[0].coords[i + 3 * raft::WarpSize] - temp_dst[3]),
-                            partial_sum[3]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[1] =
+        fmaf((src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             (src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[1]),
+             partial_sum[1]);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[2] = fmaf(
+        (src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[2]),
+        (src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[2]),
+        partial_sum[2]);
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      partial_sum[3] = fmaf(
+        (src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[3]),
+        (src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize] - temp_dst[3]),
+        partial_sum[3]);
   }
   partial_sum[0] += partial_sum[1] + partial_sum[2] + partial_sum[3];
   for (int offset = 16; offset > 0; offset /= 2) {
@@ -441,7 +456,7 @@ __device__ SUMTYPE l2_SEQ_half_warp(Point<__half, SUMTYPE>* src_vec,
                                     int lane)
 {
   __half lane_sum = __float2half(0.0f);
-  for (int i = lane; i < src_vec->Dim; i += raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     l2_half_fma_sq(lane_sum, src_vec[0].coords[i], dst_vec[0].coords[i]);
   }
   return l2_half_warp_reduce<SUMTYPE>(lane_sum);
@@ -454,13 +469,16 @@ __device__ SUMTYPE l2_ILP2_half_warp(Point<__half, SUMTYPE>* src_vec,
 {
   __half temp_dst[2]    = {__float2half(0.0f), __float2half(0.0f)};
   __half partial_sum[2] = {__float2half(0.0f), __float2half(0.0f)};
-  for (int i = lane; i < src_vec->Dim; i += 2 * raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
 
     l2_half_fma_sq(partial_sum[0], src_vec[0].coords[i], temp_dst[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[1],
+                     src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[1]);
   }
   partial_sum[0] = __hadd(partial_sum[0], partial_sum[1]);
   return l2_half_warp_reduce<SUMTYPE>(partial_sum[0]);
@@ -475,21 +493,28 @@ __device__ SUMTYPE l2_ILP4_half_warp(Point<__half, SUMTYPE>* src_vec,
     __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
   __half partial_sum[4] = {
     __float2half(0.0f), __float2half(0.0f), __float2half(0.0f), __float2half(0.0f)};
-  for (int i = lane; i < src_vec->Dim; i += 4 * raft::WarpSize) {
+  for (int i = lane; i < src_vec->Dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     temp_dst[0] = dst_vec->coords[i];
-    if (i + raft::WarpSize < src_vec->Dim) temp_dst[1] = dst_vec->coords[i + raft::WarpSize];
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      temp_dst[2] = dst_vec->coords[i + 2 * raft::WarpSize];
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      temp_dst[3] = dst_vec->coords[i + 3 * raft::WarpSize];
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[1] = dst_vec->coords[i + cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[2] = dst_vec->coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize];
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      temp_dst[3] = dst_vec->coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize];
 
     l2_half_fma_sq(partial_sum[0], src_vec[0].coords[i], temp_dst[0]);
-    if (i + raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[1], src_vec[0].coords[i + raft::WarpSize], temp_dst[1]);
-    if (i + 2 * raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[2], src_vec[0].coords[i + 2 * raft::WarpSize], temp_dst[2]);
-    if (i + 3 * raft::WarpSize < src_vec->Dim)
-      l2_half_fma_sq(partial_sum[3], src_vec[0].coords[i + 3 * raft::WarpSize], temp_dst[3]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[1],
+                     src_vec[0].coords[i + cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[1]);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[2],
+                     src_vec[0].coords[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[2]);
+    if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < src_vec->Dim)
+      l2_half_fma_sq(partial_sum[3],
+                     src_vec[0].coords[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize],
+                     temp_dst[3]);
   }
   partial_sum[0] =
     __hadd(partial_sum[0], __hadd(partial_sum[1], __hadd(partial_sum[2], partial_sum[3])));
@@ -529,7 +554,7 @@ l2_warp_float4(const float* src, const float* dst, int dim, int lane)
   const float4* dst4 = reinterpret_cast<const float4*>(dst);
   const int n4       = dim >> 2;
   SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-  for (int i = lane; i < n4; i += raft::WarpSize) {
+  for (int i = lane; i < n4; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     float4 a = src4[i];
     float4 b = dst4[i];
     float d0 = a.x - b.x;
@@ -572,10 +597,11 @@ l2_warp_bytes_vec(const ByteT* src, const ByteT* dst, int dim, int lane)
   const uint32_t* dst4 = reinterpret_cast<const uint32_t*>(dst);
   const int n4         = dim >> 2;
   uint32_t p0 = 0, p1 = 0;
-  for (int i = lane; i < n4; i += 2 * raft::WarpSize) {
+  for (int i = lane; i < n4; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     p0 += l2_bytes4_sq<ByteT>(src4[i], dst4[i]);
-    if (i + raft::WarpSize < n4) {
-      p1 += l2_bytes4_sq<ByteT>(src4[i + raft::WarpSize], dst4[i + raft::WarpSize]);
+    if (i + cuvs::neighbors::detail::jit_device::kWarpSize < n4) {
+      p1 += l2_bytes4_sq<ByteT>(src4[i + cuvs::neighbors::detail::jit_device::kWarpSize],
+                                dst4[i + cuvs::neighbors::detail::jit_device::kWarpSize]);
     }
   }
   uint32_t acc = p0 + p1;
@@ -592,27 +618,27 @@ l2_warp_bytes_scalar(const ByteT* src, const ByteT* dst, int dim, int lane)
 {
   uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
   if (dim >= 128) {
-    for (int i = lane; i < dim; i += 4 * raft::WarpSize) {
+    for (int i = lane; i < dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize) {
       int d0 = static_cast<int>(src[i]) - static_cast<int>(dst[i]);
       p0 += static_cast<uint32_t>(d0 * d0);
-      if (i + raft::WarpSize < dim) {
-        int d1 =
-          static_cast<int>(src[i + raft::WarpSize]) - static_cast<int>(dst[i + raft::WarpSize]);
+      if (i + cuvs::neighbors::detail::jit_device::kWarpSize < dim) {
+        int d1 = static_cast<int>(src[i + cuvs::neighbors::detail::jit_device::kWarpSize]) -
+                 static_cast<int>(dst[i + cuvs::neighbors::detail::jit_device::kWarpSize]);
         p1 += static_cast<uint32_t>(d1 * d1);
       }
-      if (i + 2 * raft::WarpSize < dim) {
-        int d2 = static_cast<int>(src[i + 2 * raft::WarpSize]) -
-                 static_cast<int>(dst[i + 2 * raft::WarpSize]);
+      if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < dim) {
+        int d2 = static_cast<int>(src[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize]) -
+                 static_cast<int>(dst[i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize]);
         p2 += static_cast<uint32_t>(d2 * d2);
       }
-      if (i + 3 * raft::WarpSize < dim) {
-        int d3 = static_cast<int>(src[i + 3 * raft::WarpSize]) -
-                 static_cast<int>(dst[i + 3 * raft::WarpSize]);
+      if (i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize < dim) {
+        int d3 = static_cast<int>(src[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize]) -
+                 static_cast<int>(dst[i + 3 * cuvs::neighbors::detail::jit_device::kWarpSize]);
         p3 += static_cast<uint32_t>(d3 * d3);
       }
     }
   } else {
-    for (int i = lane; i < dim; i += raft::WarpSize) {
+    for (int i = lane; i < dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
       int d = static_cast<int>(src[i]) - static_cast<int>(dst[i]);
       p0 += static_cast<uint32_t>(d * d);
     }
@@ -695,42 +721,39 @@ __device__ __forceinline__ SUMTYPE
 l2_warp_scalar_widen(const SrcT* src, const DstT* dst, int dim, int lane)
 {
   SUMTYPE partial_sum = 0;
+  constexpr int kWarp = cuvs::neighbors::detail::jit_device::kWarpSize;
   if (dim >= 128) {
     SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-    for (int i = lane; i < dim; i += 4 * raft::WarpSize) {
+    for (int i = lane; i < dim; i += 4 * kWarp) {
       float d0 = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
       p0       = fmaf(d0, d0, p0);
-      if (i + raft::WarpSize < dim) {
-        float d1 =
-          l2_widen_to_float(src[i + raft::WarpSize]) - l2_widen_to_float(dst[i + raft::WarpSize]);
-        p1 = fmaf(d1, d1, p1);
+      if (i + kWarp < dim) {
+        float d1 = l2_widen_to_float(src[i + kWarp]) - l2_widen_to_float(dst[i + kWarp]);
+        p1       = fmaf(d1, d1, p1);
       }
-      if (i + 2 * raft::WarpSize < dim) {
-        float d2 = l2_widen_to_float(src[i + 2 * raft::WarpSize]) -
-                   l2_widen_to_float(dst[i + 2 * raft::WarpSize]);
-        p2 = fmaf(d2, d2, p2);
+      if (i + 2 * kWarp < dim) {
+        float d2 = l2_widen_to_float(src[i + 2 * kWarp]) - l2_widen_to_float(dst[i + 2 * kWarp]);
+        p2       = fmaf(d2, d2, p2);
       }
-      if (i + 3 * raft::WarpSize < dim) {
-        float d3 = l2_widen_to_float(src[i + 3 * raft::WarpSize]) -
-                   l2_widen_to_float(dst[i + 3 * raft::WarpSize]);
-        p3 = fmaf(d3, d3, p3);
+      if (i + 3 * kWarp < dim) {
+        float d3 = l2_widen_to_float(src[i + 3 * kWarp]) - l2_widen_to_float(dst[i + 3 * kWarp]);
+        p3       = fmaf(d3, d3, p3);
       }
     }
     partial_sum = (p0 + p1) + (p2 + p3);
   } else if (dim >= 64) {
     SUMTYPE p0 = 0, p1 = 0;
-    for (int i = lane; i < dim; i += 2 * raft::WarpSize) {
+    for (int i = lane; i < dim; i += 2 * kWarp) {
       float d0 = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
       p0       = fmaf(d0, d0, p0);
-      if (i + raft::WarpSize < dim) {
-        float d1 =
-          l2_widen_to_float(src[i + raft::WarpSize]) - l2_widen_to_float(dst[i + raft::WarpSize]);
-        p1 = fmaf(d1, d1, p1);
+      if (i + kWarp < dim) {
+        float d1 = l2_widen_to_float(src[i + kWarp]) - l2_widen_to_float(dst[i + kWarp]);
+        p1       = fmaf(d1, d1, p1);
       }
     }
     partial_sum = p0 + p1;
   } else {
-    for (int i = lane; i < dim; i += raft::WarpSize) {
+    for (int i = lane; i < dim; i += kWarp) {
       float diff  = l2_widen_to_float(src[i]) - l2_widen_to_float(dst[i]);
       partial_sum = fmaf(diff, diff, partial_sum);
     }
@@ -745,7 +768,7 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_SEQ_warp_float_half(const float* src, const __half* dst, int dim, int lane)
 {
   SUMTYPE partial_sum = 0;
-  for (int i = lane * 2; i < dim; i += raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 dst2 = l2_load_dst2_half(dst, i);
     float2 src2 = l2_load_src2(src, i);
     l2_fma_sq2(partial_sum, src2.x, src2.y, dst2);
@@ -760,15 +783,16 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_ILP2_warp_float_half(const float* src, const __half* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[2] = {0, 0};
-  for (int i = lane * 2; i < dim; i += 2 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 temp_dst[2] = {{0, 0}, {0, 0}};
     temp_dst[0]        = l2_load_dst2_half(dst, i);
-    if (i + 2 * raft::WarpSize < dim) temp_dst[1] = l2_load_dst2_half(dst, i + 2 * raft::WarpSize);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < dim)
+      temp_dst[1] = l2_load_dst2_half(dst, i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize);
 
     float2 src0 = l2_load_src2(src, i);
     l2_fma_sq2(partial_sum[0], src0.x, src0.y, temp_dst[0]);
-    if (i + 2 * raft::WarpSize < dim) {
-      float2 src1 = l2_load_src2(src, i + 2 * raft::WarpSize);
+    if (i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize < dim) {
+      float2 src1 = l2_load_src2(src, i + 2 * cuvs::neighbors::detail::jit_device::kWarpSize);
       l2_fma_sq2(partial_sum[1], src1.x, src1.y, temp_dst[1]);
     }
   }
@@ -783,7 +807,7 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_ILP4_warp_float_half(const float* src, const __half* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[4] = {0, 0, 0, 0};
-  for (int i = lane * 2; i < dim; i += 4 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 temp_dst[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
     temp_dst[0]        = l2_load_dst2_half(dst, i);
     if (i + 64 < dim) temp_dst[1] = l2_load_dst2_half(dst, i + 64);
@@ -820,7 +844,7 @@ l2_warp_float4_half4(const float* src, const __half* dst, int dim, int lane)
   const uint2* dst4  = reinterpret_cast<const uint2*>(dst);
   const int n4       = dim >> 2;
   SUMTYPE p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-  for (int i = lane; i < n4; i += raft::WarpSize) {
+  for (int i = lane; i < n4; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     float4 a  = src4[i];
     uint2 raw = dst4[i];
     float2 bl = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
@@ -869,7 +893,7 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_SEQ_warp_half_float(const __half* src, const float* dst, int dim, int lane)
 {
   SUMTYPE partial_sum = 0;
-  for (int i = lane * 2; i < dim; i += raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 src2 = l2_load_src2_half(src, i);
     float2 dst2 = l2_load_src2(dst, i);
     l2_fma_sq2(partial_sum, src2.x, src2.y, dst2);
@@ -884,7 +908,7 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_ILP2_warp_half_float(const __half* src, const float* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[2] = {0, 0};
-  for (int i = lane * 2; i < dim; i += 2 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 temp_dst[2] = {{0, 0}, {0, 0}};
     temp_dst[0]        = l2_load_src2(dst, i);
     if (i + 64 < dim) temp_dst[1] = l2_load_src2(dst, i + 64);
@@ -907,7 +931,7 @@ template <typename SUMTYPE>
 __device__ SUMTYPE l2_ILP4_warp_half_float(const __half* src, const float* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[4] = {0, 0, 0, 0};
-  for (int i = lane * 2; i < dim; i += 4 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 temp_dst[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
     temp_dst[0]        = l2_load_src2(dst, i);
     if (i + 64 < dim) temp_dst[1] = l2_load_src2(dst, i + 64);
@@ -969,7 +993,7 @@ __device__ SUMTYPE
 l2_SEQ_warp_half_smem_native(const __half* src, const DataT* dst, int dim, int lane)
 {
   SUMTYPE partial_sum = 0;
-  for (int i = lane * 2; i < dim; i += raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 src2 = l2_load_src2_half(src, i);
     l2_fma_sq2_half_native(partial_sum, src2, dst, i);
   }
@@ -984,7 +1008,7 @@ __device__ SUMTYPE
 l2_ILP2_warp_half_smem_native(const __half* src, const DataT* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[2] = {0, 0};
-  for (int i = lane * 2; i < dim; i += 2 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 src0 = l2_load_src2_half(src, i);
     l2_fma_sq2_half_native(partial_sum[0], src0, dst, i);
     if (i + 64 < dim) {
@@ -1004,7 +1028,7 @@ __device__ SUMTYPE
 l2_ILP4_warp_half_smem_native(const __half* src, const DataT* dst, int dim, int lane)
 {
   SUMTYPE partial_sum[4] = {0, 0, 0, 0};
-  for (int i = lane * 2; i < dim; i += 4 * raft::WarpSize * 2) {
+  for (int i = lane * 2; i < dim; i += 4 * cuvs::neighbors::detail::jit_device::kWarpSize * 2) {
     float2 src0 = l2_load_src2_half(src, i);
     l2_fma_sq2_half_native(partial_sum[0], src0, dst, i);
     if (i + 64 < dim) {
@@ -1042,8 +1066,8 @@ l2_warp_half_smem_native(const __half* src, const DataT* dest, int dim, int lane
 }
 
 template <typename SUMTYPE, typename DataT>
-__forceinline__ __device__ SUMTYPE dist_warp_half_query(
-  const __half* src, const DataT* dest, int dim, cuvs::distance::DistanceType metric, int lane)
+__forceinline__ __device__ SUMTYPE
+dist_warp_half_query(const __half* src, const DataT* dest, int dim, bool is_l2_sqrt, int lane)
 {
   // fp16-query-in-smem is gated on a non-half dataset, so DataT is never half here.
   static_assert(!is_cuda_fp16_v<DataT>,
@@ -1054,31 +1078,25 @@ __forceinline__ __device__ SUMTYPE dist_warp_half_query(
   } else {
     d = l2_warp_half_smem_native<SUMTYPE, DataT>(src, dest, dim, lane);
   }
-  if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-    return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d)));
-  }
+  if (is_l2_sqrt) { return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d))); }
   return d;
 }
 
 template <typename SUMTYPE>
-__forceinline__ __device__ SUMTYPE dist_warp(
-  const float* src, const half* dest, int dim, cuvs::distance::DistanceType metric, int lane)
+__forceinline__ __device__ SUMTYPE
+dist_warp(const float* src, const half* dest, int dim, bool is_l2_sqrt, int lane)
 {
   SUMTYPE d = l2_warp_float_half<SUMTYPE>(src, reinterpret_cast<const __half*>(dest), dim, lane);
-  if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-    return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d)));
-  }
+  if (is_l2_sqrt) { return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d))); }
   return d;
 }
 
 template <typename T, typename SUMTYPE>
 __forceinline__ __device__ SUMTYPE
-dist_warp(const T* src, const T* dest, int dim, cuvs::distance::DistanceType metric, int lane)
+dist_warp(const T* src, const T* dest, int dim, bool is_l2_sqrt, int lane)
 {
   SUMTYPE d = l2_warp<T, SUMTYPE>(src, dest, dim, lane);
-  if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-    return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d)));
-  }
+  if (is_l2_sqrt) { return static_cast<SUMTYPE>(sqrtf(static_cast<float>(d))); }
   return d;
 }
 
@@ -1092,16 +1110,18 @@ __forceinline__ __device__ bool lookup_visited_dist_warp(
   for (int k = 0; k < num_iters; ++k) {
     const int j         = (k << 5) + laneId;
     const bool hit      = (j < size) && (cache[j].idx == target);
-    const unsigned hits = raft::ballot(hit);
+    const unsigned hits = cuvs::neighbors::detail::jit_device::ballot(hit);
     if (hits != 0) {
       const int src_lane = __ffs(hits) - 1;
       accT my_dist       = hit ? cache[j].dist : static_cast<accT>(0);
-      out_dist           = raft::shfl(my_dist, src_lane);
+      out_dist           = cuvs::neighbors::detail::jit_device::shfl(my_dist, src_lane);
       return true;
     }
   }
   return false;
 }
+
+#endif  // __CUDACC__
 
 /***************************************************************************************
  * Structure that holds information about and results of a query. Use by both
@@ -1115,11 +1135,12 @@ struct QueryCandidates {
   int size;
   int maxSize;
 
+#ifdef __CUDACC__
   __device__ void reset()
   {
     for (int i = threadIdx.x; i < maxSize; i += blockDim.x) {
-      ids[i]   = raft::upper_bound<IdxT>();
-      dists[i] = raft::upper_bound<accT>();
+      ids[i]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
+      dists[i] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
     }
     size = 0;
   }
@@ -1127,9 +1148,9 @@ struct QueryCandidates {
   // Warp-level reset: uses laneId and stride 32, no block sync
   __device__ void reset_warp(int laneId)
   {
-    for (int i = laneId; i < maxSize; i += raft::WarpSize) {
-      ids[i]   = raft::upper_bound<IdxT>();
-      dists[i] = raft::upper_bound<accT>();
+    for (int i = laneId; i < maxSize; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
+      ids[i]   = cuvs::neighbors::detail::jit_device::upper_bound<IdxT>();
+      dists[i] = cuvs::neighbors::detail::jit_device::upper_bound<accT>();
     }
     if (laneId == 0) { size = 0; }
   }
@@ -1138,13 +1159,13 @@ struct QueryCandidates {
   __inline__ __device__ bool check_visited_warp(IdxT target, accT dist_val, int laneId)
   {
     bool my_found = false;
-    for (int i = laneId; i < size; i += raft::WarpSize) {
+    for (int i = laneId; i < size; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
       if (ids[i] == target) {
         my_found = true;
         break;
       }
     }
-    unsigned mask = raft::ballot(my_found);
+    unsigned mask = cuvs::neighbors::detail::jit_device::ballot(my_found);
     bool found    = (mask != 0);
     if (!found && size < maxSize && laneId == 0) {
       ids[size]   = target;
@@ -1153,65 +1174,15 @@ struct QueryCandidates {
     }
     return found;
   }
+#endif  // __CUDACC__
 };
 
+#ifdef __CUDACC__
 namespace {
 
 /********************************************************************************************
  * Kernels that work on QueryCandidates objects *
  *******************************************************************************************/
-// For debugging
-template <typename accT, typename IdxT = uint32_t>
-__global__ void print_query_results(void* query_list_ptr, int count)
-{
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = 0; i < count; i++) {
-    query_list[i].print_visited();
-  }
-}
-
-// Initialize a list of QueryCandidates objects: assign memory to mpointers and initialize values
-template <typename IdxT, typename accT>
-__global__ void init_query_candidate_list(QueryCandidates<IdxT, accT>* query_list,
-                                          IdxT* visited_id_ptr,
-                                          accT* visited_dist_ptr,
-                                          int num_queries,
-                                          int maxSize,
-                                          int extra_queries_in_list = 0)
-{
-  IdxT* ids_ptr  = static_cast<IdxT*>(visited_id_ptr);
-  accT* dist_ptr = static_cast<accT*>(visited_dist_ptr);
-
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < num_queries * maxSize;
-       i += blockDim.x * gridDim.x) {
-    ids_ptr[i]  = raft::upper_bound<IdxT>();
-    dist_ptr[i] = raft::upper_bound<accT>();
-  }
-
-  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < num_queries + extra_queries_in_list;
-       i += blockDim.x * gridDim.x) {
-    query_list[i].maxSize = maxSize;
-    query_list[i].size    = 0;
-    query_list[i].ids     = &ids_ptr[i * (size_t)(maxSize)];
-    query_list[i].dists   = &dist_ptr[i * (size_t)(maxSize)];
-  }
-}
-
-// Copy query ID values from input array
-template <typename IdxT, typename accT>
-__global__ void set_query_ids(void* query_list_ptr, IdxT* d_query_ids, int step_size)
-{
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < step_size; i += blockDim.x * gridDim.x) {
-    query_list[i].queryId = d_query_ids[i];
-    query_list[i].size    = 0;
-  }
-}
-
 // Device fcn to have a threadblock copy coordinates into shared memory
 template <typename T, typename accT>
 __device__ void update_shared_point(
@@ -1245,7 +1216,7 @@ __device__ void update_shared_point_warp(
 {
   shared_point->id  = id;
   shared_point->Dim = dim;
-  for (size_t i = laneId; i < dim; i += raft::WarpSize) {
+  for (size_t i = laneId; i < dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     shared_point->coords[i] = data_ptr[(size_t)(id) * (size_t)(dim) + i];
   }
 }
@@ -1286,12 +1257,13 @@ __device__ void update_shared_point_warp_half_to_float(
   const size_t base      = (size_t)id * (size_t)dim;
   // Odd dim => odd rows are under-aligned for half2 loads; promote scalar.
   if ((dim & 1) != 0) {
-    for (size_t i = laneId; i < (size_t)dim; i += raft::WarpSize) {
+    for (size_t i = laneId; i < (size_t)dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
       shared_point->coords[i] = __half2float(half_ptr[base + i]);
     }
     return;
   }
-  for (size_t i = laneId * 2; i + 1 < (size_t)dim; i += 2 * raft::WarpSize) {
+  for (size_t i = laneId * 2; i + 1 < (size_t)dim;
+       i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     float2 promoted    = __half22float2(*reinterpret_cast<const half2*>(&half_ptr[base + i]));
     float2* coord_pair = reinterpret_cast<float2*>(&shared_point->coords[i]);
     *coord_pair        = promoted;
@@ -1310,12 +1282,13 @@ __device__ void update_shared_point_warp_fp16_query_smem(
   const size_t base = (size_t)id * (size_t)dim;
   // Odd dim => odd rows are under-aligned for float2 loads; convert scalar.
   if ((dim & 1) != 0) {
-    for (size_t i = laneId; i < (size_t)dim; i += raft::WarpSize) {
+    for (size_t i = laneId; i < (size_t)dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
       shared_point->coords[i] = __float2half(data_ptr[base + i]);
     }
     return;
   }
-  for (size_t i = laneId * 2; i + 1 < (size_t)dim; i += 2 * raft::WarpSize) {
+  for (size_t i = laneId * 2; i + 1 < (size_t)dim;
+       i += 2 * cuvs::neighbors::detail::jit_device::kWarpSize) {
     float2 v = *reinterpret_cast<const float2*>(&data_ptr[base + i]);
     *reinterpret_cast<half2*>(&shared_point->coords[i]) = __float22half2_rn(v);
   }
@@ -1329,92 +1302,32 @@ update_shared_point_warp_fp16_query_smem(
   shared_point->id  = id;
   shared_point->Dim = dim;
   const size_t base = (size_t)id * (size_t)dim;
-  for (size_t i = laneId; i < (size_t)dim; i += raft::WarpSize) {
+  for (size_t i = laneId; i < (size_t)dim; i += cuvs::neighbors::detail::jit_device::kWarpSize) {
     shared_point->coords[i] = __float2half(static_cast<float>(data_ptr[base + i]));
   }
 }
 
-// Update the graph from the results of the query list (or reverse edge list)
-template <typename accT, typename IdxT = uint32_t>
-__global__ void write_graph_edges_kernel(raft::device_matrix_view<IdxT, int64_t> graph,
-                                         void* query_list_ptr,
-                                         int degree,
-                                         int num_queries)
-{
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
-    for (int j = threadIdx.x; j < query_list[i].size; j += blockDim.x) {
-      graph(query_list[i].queryId, j) = query_list[i].ids[j];
-    }
-  }
-}
-
-// Create src and dest edge lists used to sort and create reverse edges (1 block per query)
-template <typename accT, typename IdxT = uint32_t>
-__global__ void create_reverse_edge_list(void* query_list_ptr,
-                                         int num_queries,
-                                         int degree,
-                                         IdxT* edge_src,
-                                         DistPair<IdxT, accT>* edge_dest)
-{
-  QueryCandidates<IdxT, accT>* query_list =
-    static_cast<QueryCandidates<IdxT, accT>*>(query_list_ptr);
-
-  for (int i = blockIdx.x; i < num_queries; i += gridDim.x) {
-    const int base       = query_list[i].size;
-    const int cand_count = query_list[i + 1].size - base;
-    const IdxT qid       = static_cast<IdxT>(query_list[i].queryId);
-    const IdxT* ids      = query_list[i].ids;
-    const accT* dists    = query_list[i].dists;
-
-    for (int j = threadIdx.x; j < cand_count; j += blockDim.x) {
-      edge_src[base + j]       = qid;
-      edge_dest[base + j].idx  = ids[j];
-      edge_dest[base + j].dist = dists[j];
-    }
-  }
-}
-
-// Populate reverse edge QueryCandidates structure based on sorted (dest, dist) edge list and
-// unique indices (1 block per reverse destination node)
+// Recompute distances of reverse list. Allows us to avoid keeping distances during sort
 template <typename T, typename accT, typename IdxT = uint32_t>
-__global__ void populate_reverse_list_struct(QueryCandidates<IdxT, accT>* reverse_list,
-                                             const IdxT* edge_src,
-                                             const DistPair<IdxT, accT>* edge_dist_pair,
-                                             const int* unique_indices,
-                                             int unique_dests,
-                                             int total_edges,
-                                             int rev_start,
-                                             int reverse_batch)
+__global__ void recompute_reverse_dists(QueryCandidates<IdxT, accT>* reverse_list,
+                                        const T* vec_ptr,
+                                        int dim,
+                                        int unique_dests,
+                                        bool is_l2_sqrt)
 {
-  for (int i = blockIdx.x; i < reverse_batch; i += gridDim.x) {
-    const int start_idx = unique_indices[i + rev_start];
-    const int end_idx =
-      (rev_start + i == unique_dests - 1) ? total_edges : unique_indices[i + rev_start + 1];
-    const int max_sz = reverse_list[i].maxSize;
-    const int sz     = min(end_idx - start_idx, max_sz);
-    if (threadIdx.x == 0) {
-      reverse_list[i].queryId = static_cast<int>(edge_dist_pair[start_idx].idx);
-      reverse_list[i].size    = sz;
-    }
-
-    IdxT* out_ids   = reverse_list[i].ids;
-    accT* out_dists = reverse_list[i].dists;
-    for (int j = threadIdx.x; j < max_sz; j += blockDim.x) {
-      if (j < sz) {
-        out_ids[j]   = edge_src[start_idx + j];
-        out_dists[j] = edge_dist_pair[start_idx + j].dist;
-      } else {
-        out_ids[j]   = raft::upper_bound<IdxT>();
-        out_dists[j] = raft::upper_bound<accT>();
-      }
+  for (int i = blockIdx.x; i < unique_dests; i += gridDim.x) {
+    for (int j = 0; j < reverse_list[i].size; j++) {
+      reverse_list[i].dists[j] =
+        dist<T, accT>(&vec_ptr[(size_t)(reverse_list[i].queryId) * (size_t)dim],
+                      &vec_ptr[(size_t)(reverse_list[i].ids[j]) * (size_t)dim],
+                      dim,
+                      is_l2_sqrt);
     }
   }
 }
 
 }  // namespace
+#endif  // __CUDACC__
 
 /**
  * @}

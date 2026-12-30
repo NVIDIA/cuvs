@@ -810,3 +810,428 @@ instantiate_cuvs_neighbors_detail_rbc_low_dim_passes(std::int64_t, float);
 instantiate_cuvs_neighbors_detail_rbc_eps_pass(
   std::int64_t, float, cuvs::neighbors::ball_cover::detail::EuclideanSqFunc);
 #undef instantiate_cuvs_neighbors_detail_rbc_eps_pass
+
+#include "detail/vamana/macros.cuh"
+#include "detail/vamana/vamana_build.cuh"
+#include "detail/vamana/vamana_codebooks.cuh"
+#include "detail/vamana/vamana_structs.cuh"
+#include <cstdint>
+#include <cuvs/core/cuda_fp16.hpp>
+#include <cuvs/neighbors/vamana.hpp>
+#include <limits>
+#include <neighbors/detail/vamana/vamana_serialize.cuh>
+#include <raft/core/copy.cuh>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
+#include <utility>
+
+namespace cuvs::neighbors::vamana::detail {
+
+// Internal zero-RAFT kernel/CUB launchers defined in vamana_build_kernels.cu and
+// vamana_build_cub.cu.
+cudaError_t launch_fill_upper_bound_u32_raw(uint32_t* ptr, size_t n, cudaStream_t stream);
+cudaError_t launch_init_query_candidate_list_raw(QueryCandidates<uint32_t, float>* query_list,
+                                                 uint32_t* visited_ids,
+                                                 float* visited_dists,
+                                                 int num_queries,
+                                                 int max_size,
+                                                 int extra_queries_in_list,
+                                                 cudaStream_t stream);
+cudaError_t launch_set_query_ids_raw(void* query_list_ptr,
+                                     const uint32_t* d_query_ids,
+                                     int num_blocks,
+                                     int step_size,
+                                     cudaStream_t stream);
+cudaError_t launch_write_graph_edges_raw(uint32_t* graph_ptr,
+                                         int64_t degree,
+                                         void* query_list_ptr,
+                                         int num_blocks,
+                                         int num_queries,
+                                         cudaStream_t stream);
+cudaError_t launch_extract_edge_counts_raw(const QueryCandidates<uint32_t, float>* query_list,
+                                           int* edge_counts,
+                                           int count,
+                                           cudaStream_t stream);
+cudaError_t launch_scatter_prefix_offsets_raw(QueryCandidates<uint32_t, float>* query_list,
+                                              const int* edge_offsets,
+                                              int count,
+                                              int num_blocks,
+                                              cudaStream_t stream);
+cudaError_t launch_create_reverse_edge_list_raw(void* query_list_ptr,
+                                                int step_size,
+                                                int num_blocks,
+                                                uint32_t* edge_src,
+                                                DistPair<uint32_t, float>* edge_dist_pair,
+                                                cudaStream_t stream);
+cudaError_t launch_extract_edge_dests_raw(const DistPair<uint32_t, float>* edge_dist_pair,
+                                          uint32_t* edge_dest,
+                                          int total_edges,
+                                          cudaStream_t stream);
+cudaError_t launch_populate_reverse_list_raw(QueryCandidates<uint32_t, float>* reverse_list,
+                                             const uint32_t* edge_src,
+                                             const uint32_t* edge_dest,
+                                             const int* unique_indices,
+                                             int unique_dests,
+                                             int total_edges,
+                                             int rev_start,
+                                             int reverse_batch,
+                                             int num_blocks,
+                                             cudaStream_t stream);
+cudaError_t launch_transpose_pq_encoding_table_raw(const float* in,
+                                                   float* out,
+                                                   int pq_dim,
+                                                   int pq_codebook_size,
+                                                   int dim_per_subspace,
+                                                   size_t total,
+                                                   cudaStream_t stream);
+
+int get_sort_smem_size_raw(int degree, int visited_size);
+cudaError_t launch_sort_pairs_raw(void* query_list_ptr,
+                                  int num_blocks,
+                                  int sort_smem_size,
+                                  int num_queries,
+                                  int topk,
+                                  cudaStream_t stream);
+cudaError_t cub_reverse_edge_temp_storage_bytes_raw(DistPair<uint32_t, float>* edge_dist_pair,
+                                                    uint32_t* edge_dest,
+                                                    uint32_t* edge_src,
+                                                    int* edge_counts,
+                                                    int* edge_offsets,
+                                                    int max_edges_i32,
+                                                    int max_batchsize,
+                                                    size_t& temp_storage_bytes,
+                                                    size_t& scan_temp_bytes,
+                                                    cudaStream_t stream);
+cudaError_t cub_exclusive_sum_i32_raw(void* temp_storage,
+                                      size_t& temp_storage_bytes,
+                                      const int* d_in,
+                                      int* d_out,
+                                      int num_items,
+                                      cudaStream_t stream);
+cudaError_t cub_merge_sort_dist_pairs_raw(void* temp_storage,
+                                          size_t& temp_storage_bytes,
+                                          DistPair<uint32_t, float>* d_keys,
+                                          uint32_t* d_values,
+                                          int num_items,
+                                          cudaStream_t stream);
+cudaError_t cub_merge_sort_edge_pairs_raw(void* temp_storage,
+                                          size_t& temp_storage_bytes,
+                                          uint32_t* d_keys,
+                                          uint32_t* d_values,
+                                          int num_items,
+                                          cudaStream_t stream);
+cudaError_t cub_unique_by_key_dests_raw(void* temp_storage,
+                                        size_t& temp_storage_bytes,
+                                        const uint32_t* d_keys_in,
+                                        uint32_t* d_keys_out,
+                                        int* d_values_out,
+                                        int* d_num_selected_out,
+                                        int num_items,
+                                        cudaStream_t stream);
+
+template <typename IdxT>
+CUVS_EXPORT void init_graph_upper_bound(raft::resources const& res,
+                                        raft::device_matrix_view<IdxT, int64_t> d_graph)
+{
+  RAFT_CUDA_TRY(launch_fill_upper_bound_u32_raw(
+    d_graph.data_handle(), d_graph.size(), raft::resource::get_cuda_stream(res).get()));
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT int get_sort_smem_size(int degree, int visited_size)
+{
+  return get_sort_smem_size_raw(degree, visited_size);
+}
+
+template <typename IdxT, typename accT>
+CUVS_EXPORT void launch_init_query_candidate_list(QueryCandidates<IdxT, accT>* query_list,
+                                                  IdxT* visited_ids,
+                                                  accT* visited_dists,
+                                                  int num_queries,
+                                                  int max_size,
+                                                  int extra_queries_in_list,
+                                                  cudaStream_t stream)
+{
+  RAFT_CUDA_TRY(launch_init_query_candidate_list_raw(
+    query_list, visited_ids, visited_dists, num_queries, max_size, extra_queries_in_list, stream));
+}
+
+template <typename IdxT, typename accT>
+CUVS_EXPORT void launch_set_query_ids(
+  void* query_list_ptr, IdxT* d_query_ids, int num_blocks, int step_size, cudaStream_t stream)
+{
+  RAFT_CUDA_TRY(
+    launch_set_query_ids_raw(query_list_ptr, d_query_ids, num_blocks, step_size, stream));
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_sort_pairs(void* query_list_ptr,
+                                   int num_blocks,
+                                   int sort_smem_size,
+                                   int num_queries,
+                                   int topk,
+                                   cudaStream_t stream)
+{
+  RAFT_CUDA_TRY(
+    launch_sort_pairs_raw(query_list_ptr, num_blocks, sort_smem_size, num_queries, topk, stream));
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_write_graph_edges(raft::device_matrix_view<IdxT, int64_t> d_graph,
+                                          void* query_list_ptr,
+                                          int num_blocks,
+                                          int degree,
+                                          int num_queries,
+                                          cudaStream_t stream)
+{
+  (void)degree;
+  RAFT_CUDA_TRY(launch_write_graph_edges_raw(
+    d_graph.data_handle(), d_graph.extent(1), query_list_ptr, num_blocks, num_queries, stream));
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT std::pair<size_t, size_t> get_reverse_edge_temp_storage_bytes(
+  DistPair<IdxT, accT>* edge_dist_pair,
+  IdxT* edge_dest,
+  IdxT* edge_src,
+  int* edge_counts,
+  int* edge_offsets,
+  int64_t max_total_edges,
+  int max_batchsize,
+  cudaStream_t stream)
+{
+  RAFT_EXPECTS(max_total_edges <= std::numeric_limits<int>::max(),
+               "max_total_edges (%ld) exceeds INT_MAX",
+               static_cast<long>(max_total_edges));
+  size_t temp_storage_bytes = 0;
+  size_t scan_temp_bytes    = 0;
+  RAFT_CUDA_TRY(cub_reverse_edge_temp_storage_bytes_raw(edge_dist_pair,
+                                                        edge_dest,
+                                                        edge_src,
+                                                        edge_counts,
+                                                        edge_offsets,
+                                                        static_cast<int>(max_total_edges),
+                                                        max_batchsize,
+                                                        temp_storage_bytes,
+                                                        scan_temp_bytes,
+                                                        stream));
+  return {temp_storage_bytes, scan_temp_bytes};
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT ReverseEdgesResult<IdxT> prepare_reverse_edges(raft::resources const& res,
+                                                           QueryCandidates<IdxT, accT>* query_list,
+                                                           int step_size,
+                                                           int degree,
+                                                           int num_blocks,
+                                                           int* edge_counts,
+                                                           int* edge_offsets,
+                                                           uint8_t* scan_temp_storage,
+                                                           size_t scan_temp_bytes,
+                                                           IdxT* edge_src,
+                                                           DistPair<IdxT, accT>* edge_dist_pair,
+                                                           IdxT* edge_dest,
+                                                           IdxT* edge_dest_vec,
+                                                           uint8_t* temp_sort_storage,
+                                                           size_t temp_storage_bytes)
+{
+  (void)degree;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  cudaStream_t cs = stream.get();
+  auto large_ws   = raft::resource::get_large_workspace_resource_ref(res);
+
+  const int prefix_count = step_size + 1;
+  RAFT_CUDA_TRY(launch_extract_edge_counts_raw(query_list, edge_counts, prefix_count, cs));
+  RAFT_CUDA_TRY(cub_exclusive_sum_i32_raw(
+    scan_temp_storage, scan_temp_bytes, edge_counts, edge_offsets, prefix_count, cs));
+  RAFT_CUDA_TRY(
+    launch_scatter_prefix_offsets_raw(query_list, edge_offsets, prefix_count, num_blocks, cs));
+
+  int total_edges = 0;
+  raft::copy(&total_edges, edge_offsets + step_size, 1, stream);
+  raft::resource::sync_stream(res);
+
+  RAFT_CUDA_TRY(launch_create_reverse_edge_list_raw(
+    query_list, step_size, num_blocks, edge_src, edge_dist_pair, cs));
+  RAFT_CUDA_TRY(cub_merge_sort_dist_pairs_raw(
+    temp_sort_storage, temp_storage_bytes, edge_dist_pair, edge_src, total_edges, cs));
+  RAFT_CUDA_TRY(launch_extract_edge_dests_raw(edge_dist_pair, edge_dest, total_edges, cs));
+  RAFT_CUDA_TRY(cub_merge_sort_edge_pairs_raw(
+    temp_sort_storage, temp_storage_bytes, edge_dest, edge_src, total_edges, cs));
+
+  auto unique_indices = raft::make_device_vector<int>(res, total_edges);
+  rmm::device_scalar<int> d_num_unique(stream, large_ws);
+  size_t unique_temp_bytes = 0;
+  RAFT_CUDA_TRY(cub_unique_by_key_dests_raw(nullptr,
+                                            unique_temp_bytes,
+                                            edge_dest,
+                                            edge_dest_vec,
+                                            unique_indices.data_handle(),
+                                            d_num_unique.data(),
+                                            total_edges,
+                                            cs));
+  rmm::device_uvector<uint8_t> unique_temp(unique_temp_bytes, stream, large_ws);
+  RAFT_CUDA_TRY(cub_unique_by_key_dests_raw(unique_temp.data(),
+                                            unique_temp_bytes,
+                                            edge_dest,
+                                            edge_dest_vec,
+                                            unique_indices.data_handle(),
+                                            d_num_unique.data(),
+                                            total_edges,
+                                            cs));
+  uint32_t unique_dests = static_cast<uint32_t>(d_num_unique.value(stream));
+
+  return ReverseEdgesResult<uint32_t>{total_edges, unique_dests, std::move(unique_indices)};
+}
+
+template <typename accT, typename IdxT>
+CUVS_EXPORT void launch_populate_reverse_list(QueryCandidates<IdxT, accT>* reverse_list,
+                                              IdxT* edge_src,
+                                              IdxT* edge_dest,
+                                              int* unique_indices,
+                                              int unique_dests,
+                                              int total_edges,
+                                              int N,
+                                              int rev_start,
+                                              int reverse_batch,
+                                              int num_blocks,
+                                              cudaStream_t stream)
+{
+  (void)N;
+  RAFT_CUDA_TRY(launch_populate_reverse_list_raw(reverse_list,
+                                                 edge_src,
+                                                 edge_dest,
+                                                 unique_indices,
+                                                 unique_dests,
+                                                 total_edges,
+                                                 rev_start,
+                                                 reverse_batch,
+                                                 num_blocks,
+                                                 stream));
+}
+
+CUVS_EXPORT void transpose_pq_encoding_table(
+  raft::resources const& res,
+  raft::device_vector_view<float, uint32_t> pq_encoding_table_device_vec_view,
+  raft::device_matrix_view<float, uint32_t> pq_codebook_view,
+  int pq_dim,
+  int pq_codebook_size,
+  int dim_per_subspace)
+{
+  RAFT_CUDA_TRY(
+    launch_transpose_pq_encoding_table_raw(pq_encoding_table_device_vec_view.data_handle(),
+                                           pq_codebook_view.data_handle(),
+                                           pq_dim,
+                                           pq_codebook_size,
+                                           dim_per_subspace,
+                                           pq_codebook_view.size(),
+                                           raft::resource::get_cuda_stream(res).get()));
+}
+
+template CUVS_EXPORT void init_graph_upper_bound<uint32_t>(
+  raft::resources const& res, raft::device_matrix_view<uint32_t, int64_t> d_graph);
+template CUVS_EXPORT int get_sort_smem_size<float, uint32_t>(int degree, int visited_size);
+template CUVS_EXPORT void launch_init_query_candidate_list<uint32_t, float>(
+  QueryCandidates<uint32_t, float>* query_list,
+  uint32_t* visited_ids,
+  float* visited_dists,
+  int num_queries,
+  int max_size,
+  int extra_queries_in_list,
+  cudaStream_t stream);
+template CUVS_EXPORT void launch_set_query_ids<uint32_t, float>(
+  void* query_list_ptr, uint32_t* d_query_ids, int num_blocks, int step_size, cudaStream_t stream);
+template CUVS_EXPORT void launch_sort_pairs<float, uint32_t>(void* query_list_ptr,
+                                                             int num_blocks,
+                                                             int sort_smem_size,
+                                                             int num_queries,
+                                                             int topk,
+                                                             cudaStream_t stream);
+template CUVS_EXPORT void launch_write_graph_edges<float, uint32_t>(
+  raft::device_matrix_view<uint32_t, int64_t> d_graph,
+  void* query_list_ptr,
+  int num_blocks,
+  int degree,
+  int num_queries,
+  cudaStream_t stream);
+template CUVS_EXPORT std::pair<size_t, size_t> get_reverse_edge_temp_storage_bytes<float, uint32_t>(
+  DistPair<uint32_t, float>* edge_dist_pair,
+  uint32_t* edge_dest,
+  uint32_t* edge_src,
+  int* edge_counts,
+  int* edge_offsets,
+  int64_t max_total_edges,
+  int max_batchsize,
+  cudaStream_t stream);
+template CUVS_EXPORT ReverseEdgesResult<uint32_t> prepare_reverse_edges<float, uint32_t>(
+  raft::resources const& res,
+  QueryCandidates<uint32_t, float>* query_list,
+  int step_size,
+  int degree,
+  int num_blocks,
+  int* edge_counts,
+  int* edge_offsets,
+  uint8_t* scan_temp_storage,
+  size_t scan_temp_bytes,
+  uint32_t* edge_src,
+  DistPair<uint32_t, float>* edge_dist_pair,
+  uint32_t* edge_dest,
+  uint32_t* edge_dest_vec,
+  uint8_t* temp_sort_storage,
+  size_t temp_storage_bytes);
+template CUVS_EXPORT void launch_populate_reverse_list<float, uint32_t>(
+  QueryCandidates<uint32_t, float>* reverse_list,
+  uint32_t* edge_src,
+  uint32_t* edge_dest,
+  int* unique_indices,
+  int unique_dests,
+  int total_edges,
+  int N,
+  int rev_start,
+  int reverse_batch,
+  int num_blocks,
+  cudaStream_t stream);
+
+}  // namespace cuvs::neighbors::vamana::detail
+
+namespace cuvs::neighbors::vamana {
+
+#define CUVS_INST_VAMANA_SERIALIZE(DataT, IdxT)                      \
+  void serialize(raft::resources const& handle,                      \
+                 const std::string& file_prefix,                     \
+                 const index<DataT, IdxT>& index_,                   \
+                 bool include_dataset,                               \
+                 bool sector_aligned)                                \
+  {                                                                  \
+    cuvs::neighbors::vamana::detail::serialize<DataT, IdxT>(         \
+      handle, file_prefix, index_, include_dataset, sector_aligned); \
+  }
+
+CUVS_INST_VAMANA_SERIALIZE(float, uint32_t);
+CUVS_INST_VAMANA_SERIALIZE(half, uint32_t);
+CUVS_INST_VAMANA_SERIALIZE(int8_t, uint32_t);
+CUVS_INST_VAMANA_SERIALIZE(uint8_t, uint32_t);
+
+#undef CUVS_INST_VAMANA_SERIALIZE
+
+}  // namespace cuvs::neighbors::vamana
+
+namespace cuvs::neighbors::vamana {
+
+#define CUVS_INST_VAMANA_CODEBOOKS(T)                                                       \
+  auto deserialize_codebooks(const std::string& codebook_prefix, const int dim)             \
+    -> cuvs::neighbors::vamana::codebook_params<T>                                          \
+  {                                                                                         \
+    return cuvs::neighbors::vamana::detail::deserialize_codebooks<T>(codebook_prefix, dim); \
+  }
+
+CUVS_INST_VAMANA_CODEBOOKS(float);
+
+#undef CUVS_INST_VAMANA_CODEBOOKS
+
+}  // namespace cuvs::neighbors::vamana
