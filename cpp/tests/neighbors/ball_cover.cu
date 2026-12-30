@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -381,5 +382,81 @@ INSTANTIATE_TEST_CASE_P(BallCoverKNNQueryTest,
 
 TEST_P(BallCoverAllKNNTestF, Fit) { basicTest(); }
 TEST_P(BallCoverKNNQueryTestF, Fit) { basicTest(); }
+
+// Antipodal points (lat, 0) / (-lat, pi) must be pi apart. Without clamping, sin/cos rounding
+// pushed the haversine term above 1 for these latitudes and asin returned NaN (issue #3286).
+TEST(HaversineAntipodal, BruteForceNoNaN)
+{
+  raft::resources handle;
+  auto stream = raft::resource::get_cuda_stream(handle);
+
+  const std::vector<float> lats = {0.68047595f,
+                                   0.100000106f,
+                                   0.190002352f,
+                                   0.280000001f,
+                                   0.370000124f,
+                                   0.460000366f,
+                                   0.550000072f,
+                                   0.640000045f,
+                                   0.730000198f,
+                                   0.820000052f,
+                                   0.910000145f,
+                                   1.00000095f,
+                                   1.09000003f,
+                                   1.1800009f,
+                                   1.27000487f,
+                                   1.36000252f,
+                                   1.45001841f};
+  const uint32_t n              = lats.size();
+  const uint32_t k              = n;
+  const float pi                = CUDART_PI_F;
+
+  std::vector<float> h_index(2 * n), h_query(2 * n);
+  for (uint32_t i = 0; i < n; i++) {
+    h_index[2 * i]     = lats[i];
+    h_index[2 * i + 1] = 0.0f;
+    h_query[2 * i]     = -lats[i];
+    h_query[2 * i + 1] = pi;
+  }
+
+  rmm::device_uvector<float> d_index(2 * n, stream);
+  rmm::device_uvector<float> d_query(2 * n, stream);
+  rmm::device_uvector<float> d_dists(n * k, stream);
+  rmm::device_uvector<int64_t> d_inds(n * k, stream);
+  raft::copy(d_index.data(), h_index.data(), 2 * n, stream);
+  raft::copy(d_query.data(), h_query.data(), 2 * n, stream);
+
+  compute_bfknn(handle,
+                d_index.data(),
+                d_query.data(),
+                n,
+                n,
+                2,
+                k,
+                cuvs::distance::DistanceType::Haversine,
+                d_dists.data(),
+                d_inds.data());
+
+  std::vector<float> h_dists(n * k);
+  std::vector<int64_t> h_inds(n * k);
+  raft::copy(h_dists.data(), d_dists.data(), n * k, stream);
+  raft::copy(h_inds.data(), d_inds.data(), n * k, stream);
+  raft::resource::sync_stream(handle);
+
+  for (uint32_t row = 0; row < n; row++) {
+    bool found_antipode = false;
+    for (uint32_t j = 0; j < k; j++) {
+      float d = h_dists[row * k + j];
+      ASSERT_TRUE(std::isfinite(d)) << "query " << row << " neighbor " << j;
+      ASSERT_GE(d, 0.0f);
+      ASSERT_LE(d, pi + 1e-5f);
+      if (h_inds[row * k + j] == row) {
+        found_antipode = true;
+        ASSERT_NEAR(d, pi, 1e-3f) << "query " << row;
+      }
+    }
+    ASSERT_TRUE(found_antipode) << "query " << row;
+  }
+}
 
 }  // namespace cuvs::neighbors::ball_cover

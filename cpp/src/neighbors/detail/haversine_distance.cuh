@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -26,12 +26,15 @@ DI distance_t compute_haversine(value_t x1, value_t y1, value_t x2, value_t y2)
     distance_t sin_0 = raft::sin(distance_t(0.5) * (_x1 - _y1));
     distance_t sin_1 = raft::sin(distance_t(0.5) * (_x2 - _y2));
     distance_t rdist = sin_0 * sin_0 + raft::cos(_x1) * raft::cos(_y1) * sin_1 * sin_1;
+    // Rounding can push rdist slightly past 1 for (near-)antipodal points; asin would return NaN.
+    rdist = raft::min(raft::max(rdist, distance_t(0)), distance_t(1));
 
     return static_cast<distance_t>(2) * raft::asin(raft::sqrt(rdist));
   } else {
     distance_t sin_0 = raft::sin(distance_t(0.5) * (x1 - y1));
     distance_t sin_1 = raft::sin(distance_t(0.5) * (x2 - y2));
     distance_t rdist = sin_0 * sin_0 + raft::cos(x1) * raft::cos(y1) * sin_1 * sin_1;
+    rdist            = raft::min(raft::max(rdist, distance_t(0)), distance_t(1));
 
     return static_cast<distance_t>(2) * raft::asin(raft::sqrt(rdist));
   }
