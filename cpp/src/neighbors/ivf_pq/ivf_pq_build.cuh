@@ -61,6 +61,8 @@
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <variant>
 #include <vector>
@@ -156,7 +158,8 @@ void flat_compute_residuals(
   auto stream  = raft::resource::get_cuda_stream(handle);
   auto dim     = rotation_matrix.extent(1);
   auto rot_dim = rotation_matrix.extent(0);
-  rmm::device_uvector<float> tmp(n_rows * dim, stream, device_memory);
+  rmm::device_uvector<float> tmp(
+    static_cast<size_t>(n_rows) * static_cast<size_t>(dim), stream, device_memory);
   auto tmp_view = raft::make_device_vector_view<float, size_t>(tmp.data(), tmp.size());
 
   if (metric == cuvs::distance::DistanceType::CosineExpanded) {
@@ -164,30 +167,36 @@ void flat_compute_residuals(
       handle,
       tmp_view,
       raft::cast_op<float>{},
-      raft::make_const_mdspan(raft::make_device_vector_view<const T, IdxT>(dataset, n_rows * dim)));
+      raft::make_const_mdspan(raft::make_device_vector_view<const T, size_t>(dataset, tmp.size())));
     auto tmp_matrix_view = raft::make_device_matrix_view<float, size_t>(tmp.data(), n_rows, dim);
     raft::linalg::row_normalize<raft::linalg::L2Norm>(
       handle, raft::make_const_mdspan(tmp_matrix_view), tmp_matrix_view);
+    raft::linalg::map_offset(
+      handle,
+      tmp_view,
+      [centers, labels, dim] __device__(size_t i, float val) {
+        auto row_ix = i / dim;
+        auto el_ix  = i % dim;
+        auto label  = std::holds_alternative<uint32_t>(labels)
+                        ? std::get<uint32_t>(labels)
+                        : std::get<const uint32_t*>(labels)[row_ix];
+        return val - centers(label, el_ix);
+      },
+      raft::make_const_mdspan(tmp_view));
   } else {
     raft::linalg::map_offset(
       handle,
       tmp_view,
-      [dim] __device__(size_t i, T val) { return utils::mapping<float>{}(val); },
-      raft::make_const_mdspan(raft::make_device_vector_view<const T, IdxT>(dataset, n_rows * dim)));
+      [centers, labels, dim] __device__(size_t i, T val) {
+        auto row_ix = i / dim;
+        auto el_ix  = i % dim;
+        auto label  = std::holds_alternative<uint32_t>(labels)
+                        ? std::get<uint32_t>(labels)
+                        : std::get<const uint32_t*>(labels)[row_ix];
+        return utils::mapping<float>{}(val)-centers(label, el_ix);
+      },
+      raft::make_const_mdspan(raft::make_device_vector_view<const T, size_t>(dataset, tmp.size())));
   }
-
-  raft::linalg::map_offset(
-    handle,
-    tmp_view,
-    [centers, labels, dim] __device__(size_t i, float val) {
-      auto row_ix = i / dim;
-      auto el_ix  = i % dim;
-      auto label  = std::holds_alternative<uint32_t>(labels)
-                      ? std::get<uint32_t>(labels)
-                      : std::get<const uint32_t*>(labels)[row_ix];
-      return val - centers(label, el_ix);
-    },
-    raft::make_const_mdspan(tmp_view));
 
   float alpha = 1.0f;
   float beta  = 0.0f;
@@ -229,7 +238,7 @@ auto calculate_offsets_and_indices(IdxT n_rows,
                                    IdxT* data_indices,
                                    cuda::stream_ref stream) -> uint32_t
 {
-  auto exec_policy = rmm::exec_policy(stream);
+  auto exec_policy = rmm::exec_policy_nosync(stream);
   // Calculate the offsets
   IdxT cumsum = 0;
   raft::update_device(cluster_offsets, &cumsum, 1, stream);
@@ -317,6 +326,80 @@ void transpose_pq_centers(const raft::resources& handle,
   });
 }
 
+inline constexpr uint32_t kBatchedPqKmeansMaxDim     = 16;
+inline constexpr size_t kBatchedPqKmeansMaxSmemBytes = 36864;
+
+inline auto can_use_batched_pq_kmeans(uint32_t n_problems,
+                                      uint32_t max_n_rows,
+                                      uint32_t pq_book_size,
+                                      uint32_t pq_len) noexcept -> bool
+{
+  if (n_problems == 0 || pq_book_size == 0 || pq_book_size > 256 || pq_len == 0 ||
+      pq_len > kBatchedPqKmeansMaxDim) {
+    return false;
+  }
+  const size_t smem_bytes =
+    (2 * static_cast<size_t>(pq_book_size) * static_cast<size_t>(pq_len) + pq_book_size) *
+    sizeof(float);
+  if (smem_bytes > kBatchedPqKmeansMaxSmemBytes) { return false; }
+  return n_problems >= 16 || max_n_rows <= 16384;
+}
+
+void launch_extract_subspace_residuals(raft::resources const& handle,
+                                       const float* rot_src,
+                                       const float* centers_rot,
+                                       const uint32_t* labels,
+                                       float* sub_trainsets,
+                                       uint32_t n_subspaces,
+                                       uint32_t pq_n_rows,
+                                       uint32_t pq_len,
+                                       uint32_t src_stride,
+                                       uint32_t src_col_offset,
+                                       uint32_t rot_dim,
+                                       uint32_t j0);
+
+void launch_batched_pq_kmeans(raft::resources const& handle,
+                              const float* X,
+                              uint32_t* labels,
+                              float* pq_centers_out,
+                              uint32_t n_problems,
+                              uint32_t uniform_n_rows,
+                              const size_t* row_offsets,
+                              const uint32_t* row_counts,
+                              const uint32_t* codebook_ids,
+                              uint32_t pq_book_size,
+                              uint32_t pq_len,
+                              uint32_t kmeans_n_iters);
+
+template <uint32_t BlockSize, typename IdxT>
+__launch_bounds__(BlockSize) static __global__
+  void gather_cluster_residuals_kernel(const float* __restrict__ trainset,
+                                       const float* __restrict__ centers,
+                                       const IdxT* __restrict__ indices,
+                                       const IdxT* __restrict__ src_offsets,
+                                       const uint32_t* __restrict__ dst_offsets,
+                                       const uint32_t* __restrict__ vec_counts,
+                                       const uint32_t* __restrict__ cluster_ids,
+                                       float* __restrict__ out,
+                                       uint32_t dim,
+                                       uint32_t dim_ext)
+{
+  const uint32_t b       = blockIdx.x;
+  const uint32_t n_vecs  = vec_counts[b];
+  const uint32_t l       = cluster_ids[b];
+  const IdxT src_off     = src_offsets[b];
+  const uint32_t dst_off = dst_offsets[b];
+  const float* center    = centers + static_cast<size_t>(l) * dim_ext;
+  const size_t total     = static_cast<size_t>(n_vecs) * dim;
+  for (size_t idx = threadIdx.x; idx < total; idx += BlockSize) {
+    const uint32_t v   = static_cast<uint32_t>(idx / dim);
+    const uint32_t d   = static_cast<uint32_t>(idx % dim);
+    const IdxT src_row = indices[src_off + v];
+    out[static_cast<size_t>(dst_off + v) * dim + d] =
+      trainset[static_cast<size_t>(src_row) * dim + d] - center[d];
+  }
+}
+
 template <typename IdxT>
 void train_per_subset(raft::resources const& handle,
                       owning_impl<IdxT>* impl,
@@ -324,88 +407,142 @@ void train_per_subset(raft::resources const& handle,
                       const float* trainset,   // [n_rows, dim]
                       const uint32_t* labels,  // [n_rows]
                       uint32_t kmeans_n_iters,
-                      uint32_t max_train_points_per_pq_code)
+                      uint32_t max_train_points_per_pq_code,
+                      bool is_identity_rotation = false)
 {
   auto stream        = raft::resource::get_cuda_stream(handle);
   auto device_memory = raft::resource::get_workspace_resource_ref(handle);
 
-  rmm::device_uvector<float> pq_centers_tmp(impl->pq_centers().size(), stream, device_memory);
   // Subsampling the train set for codebook generation based on max_train_points_per_pq_code.
   size_t big_enough = max_train_points_per_pq_code * size_t(impl->pq_book_size());
   auto pq_n_rows    = uint32_t(std::min(big_enough, n_rows));
-  rmm::device_uvector<float> sub_trainset(
-    pq_n_rows * size_t(impl->pq_len()), stream, device_memory);
-  rmm::device_uvector<uint32_t> sub_labels(pq_n_rows, stream, device_memory);
 
-  rmm::device_uvector<uint32_t> pq_cluster_sizes(impl->pq_book_size(), stream, device_memory);
+  const bool use_batched =
+    pq_n_rows >= impl->pq_book_size() &&
+    can_use_batched_pq_kmeans(impl->pq_dim(), pq_n_rows, impl->pq_book_size(), impl->pq_len());
 
-  for (uint32_t j = 0; j < impl->pq_dim(); j++) {
+  constexpr size_t kTargetSubspaceBatchBytes = size_t{32} << 20;
+  const size_t free_ws                       = raft::resource::get_workspace_free_bytes(handle);
+  const size_t budget = std::min(kTargetSubspaceBatchBytes, std::max<size_t>(free_ws / 4, 1));
+  const size_t bytes_per_subspace =
+    static_cast<size_t>(pq_n_rows) *
+    ((is_identity_rotation ? size_t{1} : size_t{2}) * impl->pq_len() * sizeof(float) +
+     (use_batched ? sizeof(uint32_t) : size_t{0}));
+  const uint32_t max_batch_subspaces = std::clamp<uint32_t>(
+    static_cast<uint32_t>(budget / std::max<size_t>(bytes_per_subspace, 1)), 1u, impl->pq_dim());
+
+  rmm::device_uvector<float> sub_trainsets(
+    static_cast<size_t>(max_batch_subspaces) * pq_n_rows * impl->pq_len(), stream, device_memory);
+  rmm::device_uvector<float> rot_chunk(
+    is_identity_rotation ? size_t{0}
+                         : static_cast<size_t>(pq_n_rows) * max_batch_subspaces * impl->pq_len(),
+    stream,
+    device_memory);
+  rmm::device_uvector<uint32_t> sub_labels(use_batched
+                                             ? static_cast<size_t>(max_batch_subspaces) * pq_n_rows
+                                             : static_cast<size_t>(pq_n_rows),
+                                           stream,
+                                           device_memory);
+  rmm::device_uvector<float> pq_centers_tmp(
+    use_batched ? size_t{0} : impl->pq_centers().size(), stream, device_memory);
+  rmm::device_uvector<uint32_t> pq_cluster_sizes(
+    use_batched ? size_t{0} : static_cast<size_t>(impl->pq_book_size()), stream, device_memory);
+
+  cuvs::cluster::kmeans::balanced_params kmeans_params;
+  kmeans_params.n_iters = kmeans_n_iters;
+  kmeans_params.metric  = cuvs::distance::DistanceType::L2Expanded;
+  // Preserve the historical donor selection behavior for IVF-PQ recall stability.
+  kmeans_params.donor_selection         = cuvs::cluster::kmeans::balanced_donor_selection::Random;
+  kmeans_params.balance_lower_tolerance = 0.25f;
+  kmeans_params.balance_upper_tolerance = 4.0f;
+  kmeans_params.centroid_offset         = 0.05f;
+
+  for (uint32_t j0 = 0; j0 < impl->pq_dim(); j0 += max_batch_subspaces) {
+    const uint32_t n_subspaces = std::min(max_batch_subspaces, impl->pq_dim() - j0);
+    const uint32_t chunk_cols  = n_subspaces * impl->pq_len();
     raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pq_per_subspace_scope(
-      "ivf_pq::build::per_subspace[%u]", j);
+      "ivf_pq::build::per_subspace[%u..%u)", j0, j0 + n_subspaces);
 
-    // Get the rotated cluster centers for each training vector.
-    // This will be subtracted from the input vectors afterwards.
-    utils::copy_selected<float, float, size_t, uint32_t>(
-      pq_n_rows,
-      impl->pq_len(),
-      impl->centers_rot().data_handle() + impl->pq_len() * j,
-      labels,
-      impl->rot_dim(),
-      sub_trainset.data(),
-      impl->pq_len(),
-      stream);
+    const float* rot_src = trainset;
+    uint32_t src_stride  = impl->dim();
+    uint32_t src_col_off = j0 * impl->pq_len();
+    if (!is_identity_rotation) {
+      float alpha = 1.0f;
+      float beta  = 0.0f;
+      raft::linalg::gemm(handle,
+                         true,
+                         false,
+                         chunk_cols,
+                         pq_n_rows,
+                         impl->dim(),
+                         &alpha,
+                         impl->rotation_matrix().data_handle() +
+                           static_cast<size_t>(impl->dim()) * impl->pq_len() * j0,
+                         impl->dim(),
+                         trainset,
+                         impl->dim(),
+                         &beta,
+                         rot_chunk.data(),
+                         chunk_cols,
+                         stream.get());
+      rot_src     = rot_chunk.data();
+      src_stride  = chunk_cols;
+      src_col_off = 0;
+    }
 
-    // sub_trainset is the slice of: rotate(trainset) - centers_rot
-    float alpha = 1.0;
-    float beta  = -1.0;
-    raft::linalg::gemm(handle,
-                       true,
-                       false,
-                       impl->pq_len(),
-                       pq_n_rows,
-                       impl->dim(),
-                       &alpha,
-                       impl->rotation_matrix().data_handle() + impl->dim() * impl->pq_len() * j,
-                       impl->dim(),
-                       trainset,
-                       impl->dim(),
-                       &beta,
-                       sub_trainset.data(),
-                       impl->pq_len(),
-                       stream.get());
+    launch_extract_subspace_residuals(handle,
+                                      rot_src,
+                                      impl->centers_rot().data_handle(),
+                                      labels,
+                                      sub_trainsets.data(),
+                                      n_subspaces,
+                                      pq_n_rows,
+                                      impl->pq_len(),
+                                      src_stride,
+                                      src_col_off,
+                                      impl->rot_dim(),
+                                      j0);
 
-    // train PQ codebook for this subspace
-    auto sub_trainset_view = raft::make_device_matrix_view<const float, internal_extents_t>(
-      sub_trainset.data(), pq_n_rows, impl->pq_len());
-    auto centers_tmp_view = raft::make_device_matrix_view<float, internal_extents_t>(
-      pq_centers_tmp.data() + impl->pq_book_size() * impl->pq_len() * j,
-      impl->pq_book_size(),
-      impl->pq_len());
-    auto sub_labels_view =
-      raft::make_device_vector_view<uint32_t, internal_extents_t>(sub_labels.data(), pq_n_rows);
-    auto cluster_sizes_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
-      pq_cluster_sizes.data(), impl->pq_book_size());
-    cuvs::cluster::kmeans::balanced_params kmeans_params;
-    kmeans_params.n_iters = kmeans_n_iters;
-    kmeans_params.metric  = cuvs::distance::DistanceType::L2Expanded;
-    // Preserve the historical donor selection behavior for IVF-PQ recall stability.
-    kmeans_params.donor_selection         = cuvs::cluster::kmeans::balanced_donor_selection::Random;
-    kmeans_params.balance_lower_tolerance = 0.25f;
-    kmeans_params.balance_upper_tolerance = 4.0f;
-    kmeans_params.centroid_offset         = 0.05f;
-    RAFT_LOG_DEBUG("tolerance: %f, %f, centroid_offset: %f",
-                   kmeans_params.balance_lower_tolerance,
-                   kmeans_params.balance_upper_tolerance,
-                   kmeans_params.centroid_offset);
-    cuvs::cluster::kmeans_balanced::helpers::build_clusters(handle,
-                                                            kmeans_params,
-                                                            sub_trainset_view,
-                                                            centers_tmp_view,
-                                                            sub_labels_view,
-                                                            cluster_sizes_view,
-                                                            utils::mapping<float>{});
+    if (use_batched) {
+      launch_batched_pq_kmeans(handle,
+                               sub_trainsets.data(),
+                               sub_labels.data(),
+                               impl->pq_centers().data_handle() +
+                                 static_cast<size_t>(j0) * impl->pq_len() * impl->pq_book_size(),
+                               n_subspaces,
+                               pq_n_rows,
+                               nullptr,
+                               nullptr,
+                               nullptr,
+                               impl->pq_book_size(),
+                               impl->pq_len(),
+                               kmeans_n_iters);
+    } else {
+      for (uint32_t b = 0; b < n_subspaces; ++b) {
+        const uint32_t j       = j0 + b;
+        auto sub_trainset_view = raft::make_device_matrix_view<const float, internal_extents_t>(
+          sub_trainsets.data() + static_cast<size_t>(b) * pq_n_rows * impl->pq_len(),
+          pq_n_rows,
+          impl->pq_len());
+        auto centers_tmp_view = raft::make_device_matrix_view<float, internal_extents_t>(
+          pq_centers_tmp.data() + static_cast<size_t>(impl->pq_book_size()) * impl->pq_len() * j,
+          impl->pq_book_size(),
+          impl->pq_len());
+        auto sub_labels_view =
+          raft::make_device_vector_view<uint32_t, internal_extents_t>(sub_labels.data(), pq_n_rows);
+        auto cluster_sizes_view = raft::make_device_vector_view<uint32_t, internal_extents_t>(
+          pq_cluster_sizes.data(), impl->pq_book_size());
+        cuvs::cluster::kmeans_balanced::helpers::build_clusters(handle,
+                                                                kmeans_params,
+                                                                sub_trainset_view,
+                                                                centers_tmp_view,
+                                                                sub_labels_view,
+                                                                cluster_sizes_view,
+                                                                utils::mapping<float>{});
+      }
+    }
   }
-  transpose_pq_centers(handle, impl, pq_centers_tmp.data());
+  if (!use_batched) { transpose_pq_centers(handle, impl, pq_centers_tmp.data()); }
 }
 
 template <typename IdxT>
@@ -415,11 +552,11 @@ void train_per_cluster(raft::resources const& handle,
                        const float* trainset,   // [n_rows, dim]
                        const uint32_t* labels,  // [n_rows]
                        uint32_t kmeans_n_iters,
-                       uint32_t max_train_points_per_pq_code)
+                       uint32_t max_train_points_per_pq_code,
+                       bool is_identity_rotation = false)
 {
   auto stream        = raft::resource::get_cuda_stream(handle);
   auto device_memory = raft::resource::get_workspace_resource_ref(handle);
-  rmm::device_uvector<float> pq_centers_tmp(impl->pq_centers().size(), stream, device_memory);
   rmm::device_uvector<uint32_t> cluster_sizes(impl->n_lists(), stream, device_memory);
   rmm::device_uvector<IdxT> indices_buf(n_rows, stream, device_memory);
   rmm::device_uvector<IdxT> offsets_buf(impl->n_lists() + 1, stream, device_memory);
@@ -437,18 +574,182 @@ void train_per_cluster(raft::resources const& handle,
   uint32_t max_cluster_size = calculate_offsets_and_indices(
     IdxT(n_rows), impl->n_lists(), labels, cluster_sizes.data(), cluster_offsets, indices, stream);
 
-  rmm::device_uvector<uint32_t> pq_labels(
-    size_t(max_cluster_size) * size_t(impl->pq_dim()), stream, device_memory);
-  rmm::device_uvector<uint32_t> pq_cluster_sizes(impl->pq_book_size(), stream, device_memory);
-  rmm::device_uvector<float> rot_vectors(
-    size_t(max_cluster_size) * size_t(impl->rot_dim()), stream, device_memory);
-
   // The loop below reads the per-cluster sizes and offsets on the host
   std::vector<uint32_t> cluster_sizes_host(impl->n_lists());
   std::vector<IdxT> cluster_offsets_host(impl->n_lists());
   raft::update_host(cluster_sizes_host.data(), cluster_sizes.data(), impl->n_lists(), stream);
   raft::update_host(cluster_offsets_host.data(), cluster_offsets, impl->n_lists(), stream);
   raft::resource::sync_stream(handle);
+
+  const size_t big_enough =
+    max_train_points_per_pq_code * std::max<size_t>(impl->pq_book_size(), impl->pq_dim());
+  uint32_t n_nonempty      = 0;
+  uint32_t min_pq_n_rows   = std::numeric_limits<uint32_t>::max();
+  uint32_t max_pq_n_rows   = 0;
+  uint32_t max_vecs_needed = 0;
+  for (uint32_t l = 0; l < impl->n_lists(); l++) {
+    const uint32_t cs = cluster_sizes_host[l];
+    if (cs == 0) { continue; }
+    const uint32_t pq_n_rows =
+      static_cast<uint32_t>(std::min(big_enough, static_cast<size_t>(cs) * impl->pq_dim()));
+    const uint32_t vecs_needed = raft::div_rounding_up_safe<uint32_t>(pq_n_rows, impl->pq_dim());
+    ++n_nonempty;
+    min_pq_n_rows   = std::min(min_pq_n_rows, pq_n_rows);
+    max_pq_n_rows   = std::max(max_pq_n_rows, pq_n_rows);
+    max_vecs_needed = std::max(max_vecs_needed, vecs_needed);
+  }
+
+  const bool use_batched =
+    n_nonempty > 0 && min_pq_n_rows >= impl->pq_book_size() &&
+    can_use_batched_pq_kmeans(n_nonempty, max_pq_n_rows, impl->pq_book_size(), impl->pq_len());
+
+  if (use_batched) {
+    constexpr size_t kTargetClusterBatchBytes = size_t{32} << 20;
+    const size_t free_ws                      = raft::resource::get_workspace_free_bytes(handle);
+    const size_t budget = std::min(kTargetClusterBatchBytes, std::max<size_t>(free_ws / 4, 1));
+    const size_t bytes_per_vec =
+      (static_cast<size_t>(impl->dim()) + (is_identity_rotation ? size_t{0} : impl->rot_dim())) *
+        sizeof(float) +
+      static_cast<size_t>(impl->pq_dim()) * sizeof(uint32_t);
+    const uint32_t max_batch_vecs = std::max<uint32_t>(
+      max_vecs_needed, static_cast<uint32_t>(budget / std::max<size_t>(bytes_per_vec, 1)));
+
+    std::vector<IdxT> h_src_offsets;
+    std::vector<uint32_t> h_dst_offsets;
+    std::vector<uint32_t> h_vec_counts;
+    std::vector<uint32_t> h_cluster_ids;
+    std::vector<size_t> h_row_offsets;
+    std::vector<uint32_t> h_row_counts;
+    h_src_offsets.reserve(n_nonempty);
+    h_dst_offsets.reserve(n_nonempty);
+    h_vec_counts.reserve(n_nonempty);
+    h_cluster_ids.reserve(n_nonempty);
+    h_row_offsets.reserve(n_nonempty);
+    h_row_counts.reserve(n_nonempty);
+
+    struct cluster_batch {
+      uint32_t start;
+      uint32_t count;
+      uint32_t total_vecs;
+    };
+    std::vector<cluster_batch> batches;
+    uint32_t cur_start       = 0;
+    uint32_t cur_vecs        = 0;
+    uint32_t peak_batch_vecs = 0;
+
+    for (uint32_t l = 0; l < impl->n_lists(); l++) {
+      const uint32_t cs = cluster_sizes_host[l];
+      if (cs == 0) { continue; }
+      const uint32_t pq_n_rows =
+        static_cast<uint32_t>(std::min(big_enough, static_cast<size_t>(cs) * impl->pq_dim()));
+      const uint32_t vecs_needed = raft::div_rounding_up_safe<uint32_t>(pq_n_rows, impl->pq_dim());
+      const uint32_t cur_idx     = static_cast<uint32_t>(h_cluster_ids.size());
+      if (cur_idx > cur_start && cur_vecs + vecs_needed > max_batch_vecs) {
+        batches.push_back({cur_start, cur_idx - cur_start, cur_vecs});
+        peak_batch_vecs = std::max(peak_batch_vecs, cur_vecs);
+        cur_start       = cur_idx;
+        cur_vecs        = 0;
+      }
+      h_src_offsets.push_back(cluster_offsets_host[l]);
+      h_dst_offsets.push_back(cur_vecs);
+      h_vec_counts.push_back(vecs_needed);
+      h_cluster_ids.push_back(l);
+      h_row_offsets.push_back(static_cast<size_t>(cur_vecs) * impl->pq_dim());
+      h_row_counts.push_back(pq_n_rows);
+      cur_vecs += vecs_needed;
+    }
+    if (h_cluster_ids.size() > cur_start) {
+      batches.push_back(
+        {cur_start, static_cast<uint32_t>(h_cluster_ids.size()) - cur_start, cur_vecs});
+      peak_batch_vecs = std::max(peak_batch_vecs, cur_vecs);
+    }
+
+    rmm::device_uvector<IdxT> d_src_offsets(n_nonempty, stream, device_memory);
+    rmm::device_uvector<uint32_t> d_dst_offsets(n_nonempty, stream, device_memory);
+    rmm::device_uvector<uint32_t> d_vec_counts(n_nonempty, stream, device_memory);
+    rmm::device_uvector<uint32_t> d_cluster_ids(n_nonempty, stream, device_memory);
+    rmm::device_uvector<size_t> d_row_offsets(n_nonempty, stream, device_memory);
+    rmm::device_uvector<uint32_t> d_row_counts(n_nonempty, stream, device_memory);
+    raft::update_device(d_src_offsets.data(), h_src_offsets.data(), n_nonempty, stream);
+    raft::update_device(d_dst_offsets.data(), h_dst_offsets.data(), n_nonempty, stream);
+    raft::update_device(d_vec_counts.data(), h_vec_counts.data(), n_nonempty, stream);
+    raft::update_device(d_cluster_ids.data(), h_cluster_ids.data(), n_nonempty, stream);
+    raft::update_device(d_row_offsets.data(), h_row_offsets.data(), n_nonempty, stream);
+    raft::update_device(d_row_counts.data(), h_row_counts.data(), n_nonempty, stream);
+    // Sync before host metadata vectors go out of scope (stream is already idle after host read).
+    raft::resource::sync_stream(handle);
+
+    rmm::device_uvector<float> tmp_batch(
+      static_cast<size_t>(peak_batch_vecs) * impl->dim(), stream, device_memory);
+    rmm::device_uvector<float> rot_batch(
+      is_identity_rotation ? size_t{0} : static_cast<size_t>(peak_batch_vecs) * impl->rot_dim(),
+      stream,
+      device_memory);
+    rmm::device_uvector<uint32_t> pq_labels(
+      static_cast<size_t>(peak_batch_vecs) * impl->pq_dim(), stream, device_memory);
+
+    for (const auto& batch : batches) {
+      raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> pq_per_cluster_scope(
+        "ivf_pq::build::per_cluster_batch(count = %u, vecs = %u)", batch.count, batch.total_vecs);
+      constexpr uint32_t kGatherBlockSize = 256;
+      gather_cluster_residuals_kernel<kGatherBlockSize, IdxT>
+        <<<batch.count, kGatherBlockSize, 0, stream.get()>>>(trainset,
+                                                             impl->centers().data_handle(),
+                                                             indices,
+                                                             d_src_offsets.data() + batch.start,
+                                                             d_dst_offsets.data() + batch.start,
+                                                             d_vec_counts.data() + batch.start,
+                                                             d_cluster_ids.data() + batch.start,
+                                                             tmp_batch.data(),
+                                                             impl->dim(),
+                                                             impl->dim_ext());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+
+      const float* rot_ptr = tmp_batch.data();
+      if (!is_identity_rotation) {
+        float alpha = 1.0f;
+        float beta  = 0.0f;
+        raft::linalg::gemm(handle,
+                           true,
+                           false,
+                           impl->rot_dim(),
+                           batch.total_vecs,
+                           impl->dim(),
+                           &alpha,
+                           impl->rotation_matrix().data_handle(),
+                           impl->dim(),
+                           tmp_batch.data(),
+                           impl->dim(),
+                           &beta,
+                           rot_batch.data(),
+                           impl->rot_dim(),
+                           stream.get());
+        rot_ptr = rot_batch.data();
+      }
+
+      launch_batched_pq_kmeans(handle,
+                               rot_ptr,
+                               pq_labels.data(),
+                               impl->pq_centers().data_handle(),
+                               batch.count,
+                               0u,
+                               d_row_offsets.data() + batch.start,
+                               d_row_counts.data() + batch.start,
+                               d_cluster_ids.data() + batch.start,
+                               impl->pq_book_size(),
+                               impl->pq_len(),
+                               kmeans_n_iters);
+    }
+    return;
+  }
+
+  rmm::device_uvector<float> pq_centers_tmp(impl->pq_centers().size(), stream, device_memory);
+  rmm::device_uvector<uint32_t> pq_labels(
+    size_t(max_cluster_size) * size_t(impl->pq_dim()), stream, device_memory);
+  rmm::device_uvector<uint32_t> pq_cluster_sizes(impl->pq_book_size(), stream, device_memory);
+  rmm::device_uvector<float> rot_vectors(
+    size_t(max_cluster_size) * size_t(impl->rot_dim()), stream, device_memory);
+
   for (uint32_t l = 0; l < impl->n_lists(); l++) {
     auto cluster_size = cluster_sizes_host[l];
     if (cluster_size == 0) continue;
@@ -469,8 +770,6 @@ void train_per_cluster(raft::resources const& handle,
     // limit the cluster size to bound the training time based on max_train_points_per_pq_code
     // If pq_book_size is less than pq_dim, use max_train_points_per_pq_code per pq_dim instead
     // [sic] we interpret the data as pq_len-dimensional
-    size_t big_enough =
-      max_train_points_per_pq_code * std::max<size_t>(impl->pq_book_size(), impl->pq_dim());
     size_t available_rows = size_t(cluster_size) * size_t(impl->pq_dim());
     auto pq_n_rows        = uint32_t(std::min(big_enough, available_rows));
     // train PQ codebook for this cluster
@@ -1364,6 +1663,8 @@ auto build(raft::resources const& handle,
 
     // Make rotation matrix
     helpers::make_rotation_matrix(handle, impl->rotation_matrix(), params.force_random_rotation);
+    const bool is_identity_rotation =
+      !params.force_random_rotation && (impl->rot_dim() == impl->dim());
 
     set_centers(handle, impl.get(), cluster_centers);
 
@@ -1376,7 +1677,8 @@ auto build(raft::resources const& handle,
                          trainset.data_handle(),
                          labels.data(),
                          params.kmeans_n_iters,
-                         params.max_train_points_per_pq_code);
+                         params.max_train_points_per_pq_code,
+                         is_identity_rotation);
         break;
       case codebook_gen::PER_CLUSTER:
         train_per_cluster(handle,
@@ -1385,7 +1687,8 @@ auto build(raft::resources const& handle,
                           trainset.data_handle(),
                           labels.data(),
                           params.kmeans_n_iters,
-                          params.max_train_points_per_pq_code);
+                          params.max_train_points_per_pq_code,
+                          is_identity_rotation);
         break;
       default: RAFT_FAIL("Unreachable code");
     }
