@@ -628,6 +628,60 @@ void knn_merge_parts_check_cuda(cudaError_t err) { RAFT_CUDA_TRY(err); }
 
 }  // namespace cuvs::neighbors::detail
 
+#include "epsilon_neighborhood_kernels.hpp"
+
+#include <cuvs/neighbors/epsilon_neighborhood.hpp>
+
+#include <raft/core/error.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace cuvs::neighbors::epsilon_neighborhood {
+
+#define CUVS_INST_EPSILON_NEIGHBORHOOD(ValueT, IdxT)                                         \
+  void compute(raft::resources const& handle,                                                \
+               raft::device_matrix_view<const ValueT, int64_t, raft::row_major> x,           \
+               raft::device_matrix_view<const ValueT, int64_t, raft::row_major> y,           \
+               raft::device_matrix_view<bool, int64_t, raft::row_major> adj,                 \
+               raft::device_vector_view<IdxT, int64_t> vd,                                   \
+               ValueT eps,                                                                   \
+               cuvs::distance::DistanceType metric)                                          \
+  {                                                                                          \
+    RAFT_EXPECTS(metric == cuvs::distance::DistanceType::L2Unexpanded,                       \
+                 "Currently only L2Unexpanded distance metric is supported. "                \
+                 "Other metrics will be supported in future versions.");                     \
+    auto const stream = raft::resource::get_cuda_stream(handle).get();                       \
+    auto* vd_ptr      = vd.data_handle();                                                    \
+    auto const m      = x.extent(0);                                                         \
+    if (vd_ptr != nullptr) {                                                                 \
+      RAFT_CUDA_TRY(                                                                         \
+        cudaMemsetAsync(vd_ptr, 0, static_cast<std::size_t>(m + 1) * sizeof(IdxT), stream)); \
+    }                                                                                        \
+    RAFT_CUDA_TRY(detail::launch_eps_unexp_l2_sq_neighborhood<ValueT>(adj.data_handle(),     \
+                                                                      vd_ptr,                \
+                                                                      sizeof(IdxT) == 8,     \
+                                                                      x.data_handle(),       \
+                                                                      y.data_handle(),       \
+                                                                      m,                     \
+                                                                      y.extent(0),           \
+                                                                      x.extent(1),           \
+                                                                      eps,                   \
+                                                                      stream));              \
+  }
+
+CUVS_INST_EPSILON_NEIGHBORHOOD(float, int)
+CUVS_INST_EPSILON_NEIGHBORHOOD(float, int64_t)
+CUVS_INST_EPSILON_NEIGHBORHOOD(double, int)
+CUVS_INST_EPSILON_NEIGHBORHOOD(double, int64_t)
+
+#undef CUVS_INST_EPSILON_NEIGHBORHOOD
+
+}  // namespace cuvs::neighbors::epsilon_neighborhood
+
 #include "ball_cover.cuh"
 #include "ball_cover/registers.cuh"
 #include <cstdint>  // int64_t
