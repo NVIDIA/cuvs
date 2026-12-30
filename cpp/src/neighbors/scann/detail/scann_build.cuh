@@ -112,7 +112,6 @@ void train_kmeans(
                                inertia.view(),
                                n_iter.view());
   }
-  raft::resource::sync_stream(res);
 }
 
 /**
@@ -158,6 +157,8 @@ void predict_kmeans(
   dataset_vec_batches.reset();
   dataset_vec_batches.prefetch_next_batch();
 
+  const bool needs_prefetch_sync = enable_prefetch && dataset_vec_batches.does_copy();
+
   RAFT_LOG_DEBUG("Batched kmeans prediction.\n");
   for (const auto& batch : dataset_vec_batches) {
     auto batch_view = raft::make_device_matrix_view<const T, int64_t>(
@@ -171,7 +172,7 @@ void predict_kmeans(
     dataset_vec_batches.prefetch_next_batch();
 
     // Make sure work on device is finished before swapping buffers
-    raft::resource::sync_stream(res);
+    if (needs_prefetch_sync) { raft::resource::sync_stream(res); }
   }
 }
 
@@ -327,6 +328,8 @@ index<T, IdxT> build(
   dataset_vec_batches.reset();
   dataset_vec_batches.prefetch_next_batch();
 
+  const bool needs_prefetch_sync = enable_prefetch && dataset_vec_batches.does_copy();
+
   // Quantize residuals for both normal and SOAR assignments
   RAFT_LOG_DEBUG("Quantize residuals");
   for (const auto& batch : dataset_vec_batches) {
@@ -432,7 +435,7 @@ index<T, IdxT> build(
     }
 
     // Make sure work on device is finished before swapping buffers
-    raft::resource::sync_stream(res);
+    if (needs_prefetch_sync) { raft::resource::sync_stream(res); }
   }
 
   // Codebooks from VPQ have the shape [subspace idx, subspace dim, code]
