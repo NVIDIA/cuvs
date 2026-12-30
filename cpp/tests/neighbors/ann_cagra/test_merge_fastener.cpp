@@ -20,7 +20,8 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <gtest/gtest.h>
 
@@ -397,9 +398,7 @@ TEST(CagraMergeFastener, SplitManywayCarriesSmallParentsAndSupportsRepeatedLevel
   raft::copy(dataset.data_handle(), host_dataset.data_handle(), dataset.size(), stream);
 
   split_context context(res, rows, dim);
-  manyway_l2_norms_kernel<<<static_cast<int>((rows + 3) / 4), 128, 0, stream.get()>>>(
-    dataset.data_handle(), rows, dim, dim, context.norms.data_handle());
-  RAFT_CUDA_TRY(cudaGetLastError());
+  launch_manyway_l2_norms(res, dataset.data_handle(), rows, dim, dim, context.norms.data_handle());
 
   auto root   = make_root_partition(res, rows);
   auto first  = split_manyway(res,
@@ -639,9 +638,7 @@ TEST(CagraMergeFastener, MembershipsRemainAscendingWithinEachPartition)
   raft::copy(dataset.data_handle(), host_dataset.data_handle(), dataset.size(), stream);
 
   split_context context(res, rows, dim);
-  manyway_l2_norms_kernel<<<static_cast<int>((rows + 3) / 4), 128, 0, stream.get()>>>(
-    dataset.data_handle(), rows, dim, dim, context.norms.data_handle());
-  RAFT_CUDA_TRY(cudaGetLastError());
+  launch_manyway_l2_norms(res, dataset.data_handle(), rows, dim, dim, context.norms.data_handle());
 
   auto partitions            = make_root_partition(res, rows);
   uint32_t occurrence_stride = 1;
@@ -1177,7 +1174,7 @@ void run_fastener_merge_recall(size_t n_inputs, double min_recall)
   part_storage.reserve(n_inputs);
   std::vector<cagra::device_padded_index<DataT, uint32_t>> parts;
   parts.reserve(n_inputs);
-  int64_t rows_per_part = raft::ceildiv<int64_t>(rows, static_cast<int64_t>(n_inputs));
+  int64_t rows_per_part = raft::div_rounding_up_safe<int64_t>(rows, static_cast<int64_t>(n_inputs));
   for (size_t part = 0; part < n_inputs; ++part) {
     int64_t start = static_cast<int64_t>(part) * rows_per_part;
     int64_t count = std::min<int64_t>(rows_per_part, rows - start);
@@ -1218,16 +1215,16 @@ void run_fastener_merge_recall(size_t n_inputs, double min_recall)
 
   auto exact_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, n_query, k);
   auto exact_distances = raft::make_device_matrix<float, int64_t>(res, n_query, k);
-  cuvs::neighbors::naive_knn<float, DataT, uint32_t>(res,
-                                                     exact_distances.data_handle(),
-                                                     exact_indices.data_handle(),
-                                                     queries.data_handle(),
-                                                     data.data_handle(),
-                                                     n_query,
-                                                     rows,
-                                                     dim,
-                                                     k,
-                                                     metric);
+  cuvs::test_helpers::naive_knn<float, DataT, uint32_t>(res,
+                                                        exact_distances.data_handle(),
+                                                        exact_indices.data_handle(),
+                                                        queries.data_handle(),
+                                                        data.data_handle(),
+                                                        n_query,
+                                                        rows,
+                                                        dim,
+                                                        k,
+                                                        metric);
 
   size_t total = static_cast<size_t>(n_query) * k;
   std::vector<uint32_t> found_idx(total), exact_idx(total);

@@ -6,8 +6,10 @@
 
 #include <cuvs/neighbors/cagra.hpp>
 
+#include "../../../core/detail/shared_primitives.hpp"
+#include "../../../core/nvtx.hpp"
 #include "cagra_merge_scaffold.cuh"
-#include "graph_core.cuh"
+#include "graph_shared.cuh"
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -18,7 +20,6 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/matrix/copy.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cuvs/distance/distance.hpp>
@@ -207,7 +208,8 @@ auto concatenate_datasets(raft::resources const& handle,
     auto dst_view = raft::make_device_matrix_view<T, int64_t>(
       out_array.data_handle() + static_cast<std::size_t>(offsets[i]) * stride, n_i, stride);
 
-    raft::matrix::copy_rows(handle, src_view, dst_view, raft::make_const_mdspan(local_ids.view()));
+    cuvs::core::detail::gather_rows_device(
+      handle, src_view, raft::make_const_mdspan(local_ids.view()), dst_view);
   }
 
   return std::make_unique<OutputDatasetT>(std::move(out_array));
@@ -572,3 +574,16 @@ auto merge(raft::resources const& handle,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail
+
+namespace cuvs::neighbors {
+
+template <typename T, typename OutputDatasetT, cuvs::neighbors::ann_dataset_view DatasetViewT>
+auto concatenate_datasets(raft::resources const& handle,
+                          std::vector<DatasetViewT> const& datasets,
+                          cuvs::neighbors::filtering::base_filter const& row_filter)
+  -> std::unique_ptr<OutputDatasetT>
+{
+  return cagra::detail::concatenate_datasets<T, OutputDatasetT>(handle, datasets, row_filter);
+}
+
+}  // namespace cuvs::neighbors

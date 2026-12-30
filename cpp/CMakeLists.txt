@@ -242,14 +242,6 @@ if(NOT BUILD_CPU_ONLY)
   )
   target_link_libraries(cuvs_cpp_headers INTERFACE raft::raft rmm::rmm)
 
-  generate_inst_matrix(
-    cagra_search_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_search_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_search_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_search_inst_data_@data_abbrev@.cu"
-  )
-
   generate_string_matrix(
     cagra_compute_distance_standard_selector_template_params
     ITEM_FORMAT
@@ -268,10 +260,10 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_matrix.json"
   )
-
   string(REPLACE "extern template" "template" cagra_compute_distance_standard_explicit_inst
                  "${cagra_compute_distance_standard_template_inst}"
   )
+
   generate_string_matrix(
     cagra_compute_distance_vpq_selector_template_params
     ITEM_FORMAT
@@ -300,13 +292,11 @@ if(NOT BUILD_CPU_ONLY)
   )
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance.cpp.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp" @ONLY
+    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance_inst.inl" @ONLY
   )
 
-  set(cuvs_cagra_search_cuda_inst_files
-      ${cagra_search_inst_files}
-      ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp
-      src/neighbors/detail/cagra/search_cta_jit_inst.cu
+  set(cuvs_cagra_search_cuda_inst_files src/neighbors/cagra_search_inst.cpp
+                                        src/neighbors/detail/cagra/search_cta_jit_inst.cpp
   )
 
   if(BUILD_MG_ALGOS)
@@ -1313,34 +1303,6 @@ if(NOT BUILD_CPU_ONLY)
     )
   endif()
   generate_inst_matrix(
-    cagra_build_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_build_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_build_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_build_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    cagra_extend_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_extend_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_extend_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_extend_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    cagra_serialize_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_serialize_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_serialize_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_serialized_inst_data_@data_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    cagra_merge_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_merge_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_merge_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_merge_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
     iface_cagra_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_matrix.json"
     INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/iface/iface_cagra_inst.cu.in"
@@ -1546,8 +1508,10 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
     src/neighbors/brute_force.cu
     src/neighbors/brute_force_serialize.cu
-    ${cagra_build_inst_files}
-    ${cagra_extend_inst_files}
+    src/neighbors/cagra_build_inst.cpp
+    src/neighbors/cagra_merge_inst.cpp
+    src/neighbors/cagra_serialize_inst.cpp
+    src/neighbors/detail/cagra/cagra_ace.cpp
     src/neighbors/detail/cagra/cagra_merge_scaffold_shared_kernels.cu
     src/neighbors/detail/cagra/cagra_misc_host.cpp
     src/neighbors/detail/cagra/graph_shared_bbq_kernels.cu
@@ -1558,8 +1522,6 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/detail/cagra/graph_shared_sort_int_n32_kernels.cu
     src/neighbors/graph_optimize_scann_host.cpp
     src/neighbors/neighbors_small_kernels.cu
-    ${cagra_serialize_inst_files}
-    ${cagra_merge_inst_files}
     ${iface_cagra_inst_files}
     ${iface_flat_inst_files}
     ${iface_pq_inst_files}

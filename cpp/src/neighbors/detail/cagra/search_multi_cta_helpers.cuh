@@ -1,14 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <neighbors/detail/cagra/bitonic.hpp>
+#include <neighbors/detail/cagra/device_utils.hpp>
 #include <neighbors/detail/cagra/hashmap.hpp>
-#include <neighbors/detail/cagra/utils.hpp>
-#include <raft/core/operators.hpp>
+#include <neighbors/detail/jit_lto_kernels/device_primitives.cuh>
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
@@ -83,14 +83,15 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort(float* distances,  // [num
                                                       INDEX_T* indices,  // [num_elements]
                                                       const uint32_t num_elements)
 {
-  const unsigned warp_id = threadIdx.x / raft::warp_size();
+  const unsigned warp_id = threadIdx.x / cuvs::neighbors::detail::jit_device::kWarpSize;
   if (warp_id > 0) { return; }
-  const unsigned lane_id = threadIdx.x % raft::warp_size();
-  constexpr unsigned N   = (MAX_ELEMENTS + (raft::warp_size() - 1)) / raft::warp_size();
+  const unsigned lane_id = threadIdx.x % cuvs::neighbors::detail::jit_device::kWarpSize;
+  constexpr unsigned N   = (MAX_ELEMENTS + (cuvs::neighbors::detail::jit_device::kWarpSize - 1)) /
+                         cuvs::neighbors::detail::jit_device::kWarpSize;
   float key[N];
   INDEX_T val[N];
   for (unsigned i = 0; i < N; i++) {
-    unsigned j = lane_id + (raft::warp_size() * i);
+    unsigned j = lane_id + (cuvs::neighbors::detail::jit_device::kWarpSize * i);
     if (j < num_elements) {
       key[i] = distances[j];
       val[i] = indices[j];

@@ -970,3 +970,36 @@ CUVS_INST_MANYWAY_DATA(uint8_t);
 #undef CUVS_INST_MANYWAY_DATA
 
 }  // namespace cuvs::neighbors::cagra::detail::merge_scaffold
+
+#include <cuvs/core/cuda_fp16.hpp>
+#include <cuvs/neighbors/cagra.hpp>
+#include <neighbors/detail/cagra/add_nodes.cuh>
+
+namespace cuvs::neighbors::cagra {
+
+#define CUVS_INST_CAGRA_EXTEND(T, IdxT)                                                            \
+  extern template void                                                                             \
+  index<T, IdxT, cuvs::neighbors::device_padded_dataset_view<T, int64_t>>::compute_dataset_norms_( \
+    raft::resources const&);                                                                       \
+                                                                                                   \
+  void extend(raft::resources const& handle,                                                       \
+              const cuvs::neighbors::cagra::extend_params& params,                                 \
+              cuvs::neighbors::device_padded_dataset_view<T, int64_t> extended_dataset,            \
+              int64_t new_start_row,                                                               \
+              cuvs::neighbors::cagra::                                                             \
+                index<T, IdxT, cuvs::neighbors::device_padded_dataset_view<T, int64_t>>& index)    \
+  {                                                                                                \
+    extend_core<T, IdxT, cuvs::neighbors::device_padded_dataset_view<T, int64_t>>(                 \
+      handle, index, params, extended_dataset, new_start_row);                                     \
+  }
+
+CUVS_INST_CAGRA_EXTEND(float, uint32_t);
+CUVS_INST_CAGRA_EXTEND(half, uint32_t);
+CUVS_INST_CAGRA_EXTEND(int8_t, uint32_t);
+CUVS_INST_CAGRA_EXTEND(uint8_t, uint32_t);
+
+#undef CUVS_INST_CAGRA_EXTEND
+
+}  // namespace cuvs::neighbors::cagra
+
+#include <neighbors/detail/cagra/compute_distance_inst.inl>

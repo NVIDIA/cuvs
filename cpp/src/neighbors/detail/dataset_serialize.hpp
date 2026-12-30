@@ -11,7 +11,6 @@
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/matrix/copy.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <raft/core/logger.hpp>
@@ -29,6 +28,16 @@
 #include "../../util/kvikio_serialize.hpp"
 
 namespace cuvs::neighbors::detail {
+
+template <typename T>
+inline raft::numpy_serializer::dtype_t get_numpy_dtype_compat()
+{
+  if constexpr (std::is_same_v<std::remove_cv_t<T>, half>) {
+    return {RAFT_NUMPY_HOST_ENDIAN_CHAR, 'e', sizeof(T)};
+  } else {
+    return raft::numpy_serializer::get_numpy_dtype<T>();
+  }
+}
 
 using dataset_instance_tag                              = uint32_t;
 constexpr dataset_instance_tag kSerializeEmptyDataset   = 1;
@@ -94,7 +103,7 @@ void serialize(const raft::resources& res, std::ostream& os, ViewT const& datase
   raft::serialize_scalar(res, os, stride);
   auto const elements = dense_matrix_elements<DataT>(n_rows, dim, "serialize_dense_dataset");
   raft::numpy_serializer::write_header(os,
-                                       {raft::numpy_serializer::get_numpy_dtype<DataT>(),
+                                       {get_numpy_dtype_compat<DataT>(),
                                         false,
                                         {static_cast<raft::numpy_serializer::ndarray_len_t>(n_rows),
                                          static_cast<raft::numpy_serializer::ndarray_len_t>(dim)}});
@@ -225,7 +234,7 @@ auto deserialize_dense_payload_metadata(raft::resources const& res, std::istream
   static_cast<void>(dense_matrix_elements<DataT>(n_rows, stride, "deserialize_dense_storage"));
 
   auto const header         = raft::numpy_serializer::read_header(is);
-  auto const expected_dtype = raft::numpy_serializer::get_numpy_dtype<DataT>();
+  auto const expected_dtype = get_numpy_dtype_compat<DataT>();
   RAFT_EXPECTS(header.dtype == expected_dtype,
                "deserialize_dense_payload: expected dtype %s but got %s",
                expected_dtype.to_string().c_str(),

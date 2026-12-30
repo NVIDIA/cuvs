@@ -4,14 +4,10 @@
  */
 #pragma once
 
-#include "../neighbors_device_intrinsics.cuh"
-#include "bitonic.hpp"
-#include "device_memory_ops.hpp"
 #include "hashmap.hpp"
 #include "search_plan.cuh"
 #include "search_single_cta_kernel.cuh"
 #include "topk_by_radix.cuh"
-#include "topk_for_cagra/topk.h"  // TODO replace with raft topk
 #include "utils.hpp"
 #include <neighbors/detail/cagra/compute_distance-ext.cuh>
 
@@ -21,14 +17,12 @@
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
 
-// TODO: This shouldn't be invoking anything from spatial/knn
-#include "../ann_utils.cuh"
-
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/cudart_utils.hpp>  // RAFT_CUDA_TRY_NOT_THROW is used TODO(tfeher): consider moving this to cuda_rt_essentials.hpp
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <iostream>
 #include <memory>
@@ -39,16 +33,9 @@
 namespace cuvs::neighbors::cagra::detail {
 namespace single_cta_search {
 
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          typename SAMPLE_FILTER_T,
-          typename SourceIndexT = IndexT,
-          typename OutputIndexT = SourceIndexT>
-struct search
-  : search_plan_impl<DataT, IndexT, DistanceT, SAMPLE_FILTER_T, SourceIndexT, OutputIndexT> {
-  using base_type =
-    search_plan_impl<DataT, IndexT, DistanceT, SAMPLE_FILTER_T, SourceIndexT, OutputIndexT>;
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT = IndexT>
+struct search : search_plan_impl<DataT, IndexT, DistanceT, SourceIndexT> {
+  using base_type  = search_plan_impl<DataT, IndexT, DistanceT, SourceIndexT>;
   using DATA_T     = typename base_type::DATA_T;
   using INDEX_T    = typename base_type::INDEX_T;
   using DISTANCE_T = typename base_type::DISTANCE_T;
@@ -102,8 +89,9 @@ struct search
          int64_t dim,
          int64_t dataset_size,
          int64_t graph_degree,
-         uint32_t topk)
-    : base_type(res, params, dataset_desc, dim, dataset_size, graph_degree, topk)
+         uint32_t topk,
+         bool has_filter_arg = false)
+    : base_type(res, params, dataset_desc, dim, dataset_size, graph_degree, topk, has_filter_arg)
   {
     set_params(res);
   }
@@ -115,8 +103,7 @@ struct search
     num_itopk_candidates = search_width * graph_degree;
     result_buffer_size   = itopk_size + num_itopk_candidates;
 
-    typedef raft::Pow2<32> AlignBytes;
-    unsigned result_buffer_size_32 = AlignBytes::roundUp(result_buffer_size);
+    unsigned result_buffer_size_32 = raft::round_up_safe<unsigned>(result_buffer_size, 32u);
 
     constexpr unsigned max_itopk = 512;
     RAFT_EXPECTS(itopk_size <= max_itopk, "itopk_size cannot be larger than %u", max_itopk);
@@ -152,11 +139,11 @@ struct search
       }
     }
 
-    if (!std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>) {
-      // For filtering postprocess
-      using scan_op_t = cub::WarpScan<unsigned>;
+    if (this->has_filter) {
+      // cub::WarpScan<unsigned>::TempStorage is WarpScanShfl::TempStorage (cub::NullType, 1 byte)
+      constexpr std::uint32_t kFilterWarpScanSmemBytes = 1;
       additional_smem_size =
-        std::max<std::uint32_t>(additional_smem_size, sizeof(scan_op_t::TempStorage));
+        std::max<std::uint32_t>(additional_smem_size, kFilterWarpScanSmemBytes);
     }
 
     smem_size = base_smem_size + additional_smem_size;
@@ -280,48 +267,43 @@ struct search
     raft::resources const& res,
     raft::device_matrix_view<const INDEX_T, int64_t, raft::row_major> graph,
     std::optional<raft::device_vector_view<const SourceIndexT, int64_t>> source_indices,
-    OutputIndexT* const result_indices_ptr,  // [num_queries, topk]
-    DISTANCE_T* const result_distances_ptr,  // [num_queries, topk]
-    const DATA_T* const queries_ptr,         // [num_queries, dataset_dim]
+    output_indices_ptr_t result_indices_ptr,  // [num_queries, topk]
+    DISTANCE_T* const result_distances_ptr,   // [num_queries, topk]
+    const DATA_T* const queries_ptr,          // [num_queries, dataset_dim]
     const std::uint32_t num_queries,
     const INDEX_T* dev_seed_ptr,                   // [num_queries, num_seeds]
     std::uint32_t* const num_executed_iterations,  // [num_queries]
     uint32_t topk,
-    SAMPLE_FILTER_T sample_filter)
+    cagra_filter_ref sample_filter) override
   {
-    cudaStream_t stream                 = raft::resource::get_cuda_stream(res).get();
-    constexpr uintptr_t kOutputIndexTag = raft::Pow2<sizeof(OutputIndexT)>::Log2;
-    const auto result_indices_uintptr   = reinterpret_cast<uintptr_t>(result_indices_ptr);
-    static_assert(kOutputIndexTag <= 3, "OutputIndexT can't be more than 8 bytes");
-    if constexpr (kOutputIndexTag <= 1) {
-      // NB: there's no need for runtime check here for larger OutputIndexT naturally aligned
-      RAFT_EXPECTS((result_indices_uintptr & 0x3) == 0,
-                   "result_indices_ptr must be at least 4-byte aligned");
-    }
-    select_and_run(dataset_desc,
-                   graph,
-                   source_indices,
-                   // NB: tag the indices pointer with its element size.
-                   //     This allows us to avoid multiplying kernel instantiations
-                   //     and any costs for extra registers in the kernel signature.
-                   result_indices_uintptr | kOutputIndexTag,
-                   result_distances_ptr,
-                   queries_ptr,
-                   num_queries,
-                   dev_seed_ptr,
-                   num_executed_iterations,
-                   *this,
-                   topk,
-                   num_itopk_candidates,
-                   static_cast<uint32_t>(thread_block_size),
-                   smem_size,
-                   hash_bitlen,
-                   hashmap.data(),
-                   small_hash_bitlen,
-                   small_hash_reset_interval,
-                   num_seeds,
-                   sample_filter,
-                   stream);
+    cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
+    const uintptr_t output_index_tag =
+      result_indices_ptr.is_i64() ? static_cast<uintptr_t>(std::countr_zero(sizeof(int64_t)))
+                                  : static_cast<uintptr_t>(std::countr_zero(sizeof(uint32_t)));
+    const auto tagged_ptr = result_indices_ptr.raw_uintptr() | output_index_tag;
+    sample_filter.visit([&](auto sf) {
+      select_and_run(dataset_desc,
+                     graph,
+                     source_indices,
+                     tagged_ptr,
+                     result_distances_ptr,
+                     queries_ptr,
+                     num_queries,
+                     dev_seed_ptr,
+                     num_executed_iterations,
+                     *this,
+                     topk,
+                     num_itopk_candidates,
+                     static_cast<uint32_t>(thread_block_size),
+                     smem_size,
+                     hash_bitlen,
+                     hashmap.data(),
+                     small_hash_bitlen,
+                     small_hash_reset_interval,
+                     num_seeds,
+                     sf,
+                     stream);
+    });
   }
 };
 

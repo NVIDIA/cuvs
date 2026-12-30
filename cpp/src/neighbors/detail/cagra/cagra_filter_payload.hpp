@@ -4,7 +4,10 @@
  */
 #pragma once
 
-#include "../../sample_filter.cuh"  // public filter types
+#include <cuvs/neighbors/common.hpp>  // public filter types
+#ifdef __CUDACC__
+#include "../../sample_filter.cuh"
+#endif
 #include "../sample_filter_data.cuh"
 #include "jit_lto_kernels/cagra_filter_payload.cuh"
 
@@ -171,13 +174,11 @@ template <typename SourceIndexT, typename FilterT>
 }
 
 template <typename FilterT>
-::cuvs::neighbors::detail::bloom_filter_data_t<std::uint32_t> make_cagra_bloom_filter_storage(
-  const FilterT& filter)
+const ::cuvs::core::bloom_filter& get_cagra_bloom_filter_obj(const FilterT& filter)
 {
   RAFT_EXPECTS(filter.filter_data != nullptr,
                "bloom_filter requires a cuvs::core::bloom_filter object.");
-  auto const* bloom_filter_obj = static_cast<const ::cuvs::core::bloom_filter*>(filter.filter_data);
-  return ::cuvs::neighbors::detail::bloom_filter_factory::make(*bloom_filter_obj);
+  return *static_cast<const ::cuvs::core::bloom_filter*>(filter.filter_data);
 }
 
 template <typename PayloadT>
@@ -202,7 +203,8 @@ void fill_cagra_sample_filter(cagra_sample_filter<SourceIndexT>& out,
   if constexpr (is_bitset_filter<DecayedFilter>::value) {
     out.filter_data = make_cagra_bitset_filter_payload<SourceIndexT>(filter, stream);
   } else if constexpr (is_bloom_filter<DecayedFilter>::value) {
-    out.filter_data = get_cagra_device_payload(make_cagra_bloom_filter_storage(filter), stream);
+    out.filter_data = ::cuvs::neighbors::detail::bloom_filter_factory::get_cagra_device_payload(
+      get_cagra_bloom_filter_obj(filter), stream);
   } else if constexpr (is_udf_filter<DecayedFilter>::value) {
     out.filter_data = filter.filter_data;
   } else if constexpr (is_roaring_bitmap_filter<DecayedFilter>::value) {
@@ -217,7 +219,8 @@ std::uint64_t cagra_filter_payload_hash(const FilterT& filter)
   if constexpr (is_bitset_filter<DecayedFilter>::value) {
     return cagra_payload_hash(make_cagra_bitset_filter_storage<SourceIndexT>(filter));
   } else if constexpr (is_bloom_filter<DecayedFilter>::value) {
-    return cagra_payload_hash(make_cagra_bloom_filter_storage(filter));
+    return ::cuvs::neighbors::detail::bloom_filter_factory::get_cagra_payload_hash(
+      get_cagra_bloom_filter_obj(filter));
   } else if constexpr (requires { filter.filter; }) {
     return cagra_filter_payload_hash<SourceIndexT>(filter.filter);
   } else if constexpr (is_roaring_bitmap_filter<DecayedFilter>::value) {

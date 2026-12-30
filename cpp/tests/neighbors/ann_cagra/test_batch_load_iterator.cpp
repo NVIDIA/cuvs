@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,10 +15,10 @@
 #include <raft/core/managed_mdarray.hpp>
 #include <raft/core/pinned_mdarray.hpp>
 
-#include <raft/core/copy.cuh>
+#include "../../cuvs_test_helpers.hpp"
+#include <raft/core/copy.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include "../../../src/neighbors/detail/ann_utils.cuh"
@@ -116,10 +116,10 @@ class BatchLoadIteratorTest : public ::testing::Test {
           // Re-wrap as a plain device_matrix_view since the slice is always exhaustive
           // (a contiguous row range of a row-major input). This re-wrap should eventually be
           // removed once raft::matrix::fill grows a more generic mdspan overload.
-          raft::matrix::fill(res,
-                             raft::make_device_matrix_view<IdxT, int64_t>(
-                               dev_view.data_handle(), dev_view.extent(0), dev_view.extent(1)),
-                             IdxT(17));
+          cuvs::test_helpers::fill_value<IdxT>(dev_view.data_handle(),
+                                               dev_view.size(),
+                                               IdxT(17),
+                                               raft::resource::get_cuda_stream(res).get());
         }
         total_processed += dev_view.extent(0);
 
@@ -264,7 +264,10 @@ TEST_P(BatchLoadIteratorParameterizedTest, DeviceMemory)
   auto device_matrix = raft::make_device_matrix<IdxT, int64_t>(res, n_rows, n_cols);
   auto device_view   = device_matrix.view();
 
-  raft::matrix::fill(res, device_view, IdxT(13));
+  cuvs::test_helpers::fill_value<IdxT>(device_view.data_handle(),
+                                       device_view.size(),
+                                       IdxT(13),
+                                       raft::resource::get_cuda_stream(res).get());
 
   run_and_verify_batched(device_view, batch_size, host_writeback, initialize);
 }
@@ -320,7 +323,10 @@ TEST_F(BatchLoadIteratorTest, MakeBatchLoadIteratorDevicePtr)
   const size_t batch_size_rows = 64;
 
   auto device_matrix = raft::make_device_matrix<IdxT, int64_t>(res, n_rows, n_cols);
-  raft::matrix::fill(res, device_matrix.view(), IdxT(13));
+  cuvs::test_helpers::fill_value<IdxT>(device_matrix.data_handle(),
+                                       device_matrix.size(),
+                                       IdxT(13),
+                                       raft::resource::get_cuda_stream(res).get());
 
   auto [copy_stream, enable_prefetch] = bli::get_prefetch_stream(res);
   auto iter                           = bli::make_batch_load_iterator<IdxT>(res,

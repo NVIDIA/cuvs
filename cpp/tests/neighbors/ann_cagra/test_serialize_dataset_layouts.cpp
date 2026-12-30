@@ -9,11 +9,11 @@
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/rng.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cstdint>
@@ -43,7 +43,7 @@ class cagra_serialize_dataset_layouts_test : public ::testing::Test {
     dataset_ = std::make_unique<raft::device_matrix<data_type, int64_t>>(
       raft::make_device_matrix<data_type, int64_t>(res_, n_rows, n_dim));
     raft::random::RngState rng(42ULL);
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       res_, rng, dataset_->data_handle(), n_rows * n_dim, data_type(-1), data_type(1));
     host_rows_.resize(n_rows * n_dim);
     raft::copy(host_rows_.data(),

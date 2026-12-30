@@ -186,13 +186,6 @@ inline bool uses_u8_query_layout(cagra_jit_desc_t const& desc)
 }
 
 // setup_workspace is co-compiled into the matching compute_distance fragment.
-struct noop_dispatch {
-  template <uint32_t...>
-  void operator()() const
-  {
-  }
-};
-
 void validate_setup_workspace_desc(cagra_jit_desc_t const& desc)
 {
   if (desc.is_vpq) {
@@ -200,11 +193,14 @@ void validate_setup_workspace_desc(cagra_jit_desc_t const& desc)
       RAFT_FAIL("CAGRA JIT VPQ setup_workspace expects pq_len in {2,4,8} (matrix uses pq_bits=8)");
     }
     dispatch_smem_dtype(desc.smem_dtype, [&]<typename>() {
-      dispatch_vpq_team_dim(desc.team_size, desc.dataset_block_dim, desc.pq_len, noop_dispatch{});
+      dispatch_vpq_team_dim(desc.team_size,
+                            desc.dataset_block_dim,
+                            desc.pq_len,
+                            []<uint32_t, uint32_t, uint32_t, uint32_t>() {});
     });
     return;
   }
-  dispatch_standard_team_dim(desc.team_size, desc.dataset_block_dim, noop_dispatch{});
+  dispatch_standard_team_dim(desc.team_size, desc.dataset_block_dim, []<uint32_t, uint32_t>() {});
 }
 
 void add_dist_op_fragment(rtcx::algorithm_planner& planner,

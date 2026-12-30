@@ -237,7 +237,7 @@ ConfigureTest(
   NAME CLUSTER_TEST
   PATH cluster/kmeans.cpp
        cluster/cluster_cost.cpp
-       cluster/kmeans_balanced.cu
+       cluster/kmeans_balanced.cpp
        cluster/kmeans_superkmeans.cpp
        cluster/kmeans_find_k.cpp
        cluster/gmm.cpp
@@ -393,8 +393,9 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_HELPERS_TEST
-  PATH neighbors/ann_cagra/test_optimize_uint32_t.cu neighbors/ann_cagra/test_batch_load_iterator.cu
-       neighbors/ann_cagra/test_serialize_dataset_layouts.cu
+  PATH neighbors/ann_cagra/test_optimize_uint32_t.cu
+       neighbors/ann_cagra/test_batch_load_iterator.cpp
+       neighbors/ann_cagra/test_serialize_dataset_layouts.cpp
   ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
@@ -402,7 +403,7 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_MERGE_TEST
-  PATH neighbors/ann_cagra/test_merge_fastener.cu
+  PATH neighbors/ann_cagra/test_merge_fastener.cpp
   ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5

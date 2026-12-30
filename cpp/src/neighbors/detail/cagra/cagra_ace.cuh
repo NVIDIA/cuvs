@@ -20,6 +20,7 @@
 #include <raft/util/integer_utils.hpp>
 
 #include <cuvs/cluster/kmeans.hpp>
+#include <cuvs/core/export.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/util/file_io.hpp>
@@ -545,29 +546,14 @@ void ace_adjust_sub_graph_ids(
   }
 }
 
-// Adjust IDs into global reordered IDs on the device for the disk version.
-template <typename GraphIdxT, typename IdxT>
-__global__ void ace_adjust_sub_graph_ids_disk_kernel(const GraphIdxT* sub_search_graph,
-                                                     IdxT* adjusted_search_graph,
-                                                     size_t graph_edges,
-                                                     size_t core_sub_dataset_size,
-                                                     IdxT core_partition_offset,
-                                                     const IdxT* augmented_reordered_ids)
-{
-  const size_t edge_id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (edge_id >= graph_edges) { return; }
-
-  const GraphIdxT neighbor = sub_search_graph[edge_id];
-  if (neighbor == kInvalidNeighbor<GraphIdxT>) {
-    // Variable-degree padding / invalid-neighbor sentinel: propagate as-is.
-    adjusted_search_graph[edge_id] = kInvalidNeighbor<IdxT>;
-  } else if (static_cast<size_t>(neighbor) < core_sub_dataset_size) {
-    adjusted_search_graph[edge_id] = static_cast<IdxT>(neighbor) + core_partition_offset;
-  } else {
-    adjusted_search_graph[edge_id] =
-      augmented_reordered_ids[static_cast<size_t>(neighbor) - core_sub_dataset_size];
-  }
-}
+CUVS_EXPORT cudaError_t
+launch_ace_adjust_sub_graph_ids_disk(cudaStream_t stream,
+                                     const uint32_t* sub_search_graph,
+                                     uint32_t* adjusted_search_graph,
+                                     size_t graph_edges,
+                                     size_t core_sub_dataset_size,
+                                     uint32_t core_partition_offset,
+                                     const uint32_t* augmented_reordered_ids);
 
 template <typename IdxT, typename GraphIdxT>
 void ace_adjust_sub_graph_ids_disk(
@@ -611,19 +597,15 @@ void ace_adjust_sub_graph_ids_disk(
   const size_t graph_edges = core_sub_dataset_size * graph_degree;
   if (graph_edges == 0) { return; }
 
-  constexpr uint32_t block_size = 256;
-  const dim3 grid_size(raft::ceildiv(graph_edges, static_cast<size_t>(block_size)));
-  ace_adjust_sub_graph_ids_disk_kernel<<<grid_size,
-                                         block_size,
-                                         0,
-                                         raft::resource::get_cuda_stream(res).get()>>>(
-    sub_search_graph.data_handle(),
-    adjusted_search_graph.data_handle(),
-    graph_edges,
-    core_sub_dataset_size,
-    core_partition_offsets(partition_id),
-    augmented_reordered_ids_dev.data_handle());
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  static_assert(std::is_same_v<GraphIdxT, uint32_t> && std::is_same_v<IdxT, uint32_t>,
+                "ACE disk graph ID adjustment requires uint32_t graph indices");
+  RAFT_CUDA_TRY(launch_ace_adjust_sub_graph_ids_disk(raft::resource::get_cuda_stream(res).get(),
+                                                     sub_search_graph.data_handle(),
+                                                     adjusted_search_graph.data_handle(),
+                                                     graph_edges,
+                                                     core_sub_dataset_size,
+                                                     core_partition_offsets(partition_id),
+                                                     augmented_reordered_ids_dev.data_handle()));
   raft::resource::sync_stream(res);
 }
 

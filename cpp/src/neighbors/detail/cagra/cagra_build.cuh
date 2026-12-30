@@ -6,12 +6,10 @@
 
 #include "../../../core/nvtx.hpp"
 #include "../../../util/kvikio_io.hpp"
-#include "../../ivf_pq/ivf_pq_fp16_overflow.cuh"
-#include "cagra_ace.cuh"
 #include "cagra_build_brute_force.cuh"
 #include "cagra_helpers.hpp"
 #include "cagra_search.cuh"
-#include "graph_core.cuh"
+#include "graph_shared.cuh"
 #include <cuvs/preprocessing/quantize/pq.hpp>
 
 #include <raft/core/copy.cuh>
@@ -25,7 +23,6 @@
 #include <raft/core/mdspan.hpp>
 #include <raft/core/numpy_serializer.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/init.cuh>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -42,7 +39,6 @@
 #include <kvikio/file_handle.hpp>
 
 // TODO: This shouldn't be calling spatial/knn APIs
-#include "../ann_utils.cuh"
 
 #include <cuda/memory_resource>
 
@@ -65,6 +61,108 @@
 #include <sys/stat.h>
 
 namespace cuvs::neighbors::cagra::detail {
+
+CUVS_EXPORT cudaError_t launch_any_non_finite_float(cudaStream_t stream,
+                                                    const float* data,
+                                                    int64_t count,
+                                                    uint32_t* d_found);
+
+inline bool any_non_finite_float(raft::resources const& res, const float* data, int64_t count)
+{
+  if (count <= 0) { return false; }
+  auto stream  = raft::resource::get_cuda_stream(res);
+  auto d_found = raft::make_device_scalar<uint32_t>(res, 0u);
+  RAFT_CUDA_TRY(launch_any_non_finite_float(stream.get(), data, count, d_found.data_handle()));
+  uint32_t h_found = 0;
+  raft::copy(&h_found, d_found.data_handle(), 1, stream);
+  raft::resource::sync_stream(res);
+  return h_found != 0;
+}
+
+template <typename T, typename MathT>
+CUVS_EXPORT cudaError_t launch_reconstruct_vpq_queries_kernel(cudaStream_t stream,
+                                                              const uint8_t* encoded_data,
+                                                              uint32_t encoded_row_len,
+                                                              const MathT* vq_codebook,
+                                                              const MathT* pq_codebook,
+                                                              uint32_t dim,
+                                                              uint32_t pq_len,
+                                                              uint64_t offset,
+                                                              uint32_t batch_size,
+                                                              uint32_t output_ld,
+                                                              T* output);
+
+template <typename T, typename MathT>
+inline void launch_reconstruct_vpq_queries(raft::resources const& res,
+                                           const uint8_t* encoded_data,
+                                           uint32_t encoded_row_len,
+                                           const MathT* vq_codebook,
+                                           const MathT* pq_codebook,
+                                           uint32_t dim,
+                                           uint32_t pq_len,
+                                           uint64_t offset,
+                                           uint32_t batch_size,
+                                           uint32_t output_ld,
+                                           T* output)
+{
+  RAFT_CUDA_TRY(
+    (launch_reconstruct_vpq_queries_kernel<T, MathT>(raft::resource::get_cuda_stream(res).get(),
+                                                     encoded_data,
+                                                     encoded_row_len,
+                                                     vq_codebook,
+                                                     pq_codebook,
+                                                     dim,
+                                                     pq_len,
+                                                     offset,
+                                                     batch_size,
+                                                     output_ld,
+                                                     output)));
+}
+
+template <typename T, typename IdxT, typename DatasetViewT>
+  requires cuvs::neighbors::is_host_dataset_view_v<DatasetViewT>
+auto build_ace(raft::resources const& res, const index_params& params, DatasetViewT const& dataset)
+  -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>;
+
+template <typename DataT, typename Accessor>
+bool detect_ivf_pq_fp16_overflow(
+  raft::resources const& handle,
+  const cuvs::neighbors::ivf_pq::index<int64_t>& index,
+  cuvs::neighbors::ivf_pq::search_params search_params,
+  raft::mdspan<const DataT, raft::matrix_extent<int64_t>, raft::row_major, Accessor> dataset,
+  uint32_t k)
+{
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("fp16_ovfl_detect");
+  const int64_t n_rows = dataset.extent(0);
+  if (n_rows == 0) { return false; }
+
+  auto stream       = raft::resource::get_cuda_stream(handle);
+  const int64_t dim = dataset.extent(1);
+
+  constexpr int64_t kMaxSampleQueries = 128;
+  const int64_t n_sample              = std::min<int64_t>(n_rows, kMaxSampleQueries);
+  const uint32_t top_k                = std::min<uint32_t>(static_cast<uint32_t>(n_rows), k);
+
+  auto mr = raft::resource::get_workspace_resource_ref(handle);
+  auto queries =
+    raft::make_device_mdarray<DataT>(handle, mr, raft::make_extents<int64_t>(n_sample, dim));
+  raft::copy(queries.data_handle(), dataset.data_handle(), n_sample * dim, stream);
+
+  auto neighbors =
+    raft::make_device_mdarray<int64_t>(handle, mr, raft::make_extents<int64_t>(n_sample, top_k));
+  auto distances =
+    raft::make_device_mdarray<float>(handle, mr, raft::make_extents<int64_t>(n_sample, top_k));
+
+  cuvs::neighbors::ivf_pq::search(handle,
+                                  search_params,
+                                  index,
+                                  raft::make_const_mdspan(queries.view()),
+                                  neighbors.view(),
+                                  distances.view());
+
+  const int64_t count = n_sample * static_cast<int64_t>(top_k);
+  return any_non_finite_float(handle, distances.data_handle(), count);
+}
 
 template <typename T, typename IdxT>
 void check_graph_degree(size_t& intermediate_degree, size_t& graph_degree, size_t dataset_size)
@@ -181,8 +279,8 @@ void build_knn_graph(
   if (pq.search_params.internal_distance_dtype == CUDA_R_16F ||
       pq.search_params.coarse_search_dtype == CUDA_R_16F) {
     {
-      const bool fp16_overflow = cuvs::neighbors::ivf_pq::helpers::detect_fp16_overflow(
-        res, index, pq.search_params, dataset, node_degree + 1);
+      const bool fp16_overflow =
+        detect_ivf_pq_fp16_overflow(res, index, pq.search_params, dataset, node_degree + 1);
       if (fp16_overflow) {
         RAFT_LOG_WARN(
           "IVF-PQ FP16 distance produced non-finite results on a probe search for this dataset -> "
@@ -287,14 +385,12 @@ void build_knn_graph(
   const auto start_clock        = std::chrono::system_clock::now();
   auto last_tick                = start_clock;
 
-  auto vec_batches = cuvs::spatial::knn::detail::utils::make_batch_load_iterator<DataT>(
-    res,
-    dataset.data_handle(),
-    static_cast<int64_t>(dataset.extent(0)),
-    static_cast<int64_t>(dataset.extent(1)),
-    static_cast<size_t>(max_queries),
-    raft::resource::get_cuda_stream(res),
-    workspace_mr);
+  const int64_t total_rows   = dataset.extent(0);
+  const int64_t row_width    = dataset.extent(1);
+  const bool dataset_is_host = raft::is_host_mdspan_v<decltype(dataset)>;
+  const int64_t staging_rows = dataset_is_host ? std::min<int64_t>(total_rows, max_queries) : 0;
+  auto queries_staging       = raft::make_device_mdarray<DataT>(
+    res, workspace_mr, raft::make_extents<int64_t>(staging_rows, row_width));
 
   size_t next_report_offset = 0;
   size_t d_report_offset    = dataset.extent(0) / 100;  // Report progress in 1% steps.
@@ -302,7 +398,27 @@ void build_knn_graph(
   size_t previous_batch_size   = 0;
   size_t previous_batch_offset = 0;
 
-  for (const auto& batch : vec_batches) {
+  for (int64_t batch_offset = 0; batch_offset < total_rows; batch_offset += max_queries) {
+    const int64_t batch_size = std::min<int64_t>(max_queries, total_rows - batch_offset);
+    const DataT* batch_ptr   = dataset.data_handle() + batch_offset * row_width;
+    if (dataset_is_host) {
+      raft::copy(queries_staging.data_handle(),
+                 batch_ptr,
+                 static_cast<size_t>(batch_size) * static_cast<size_t>(row_width),
+                 raft::resource::get_cuda_stream(res));
+      batch_ptr = queries_staging.data_handle();
+    }
+    struct batch_view_t {
+      const DataT* ptr_;
+      int64_t size_;
+      int64_t offset_;
+      int64_t width_;
+      auto data() const { return ptr_; }
+      auto size() const { return size_; }
+      auto offset() const { return static_cast<size_t>(offset_); }
+      auto row_width() const { return width_; }
+    };
+    const batch_view_t batch{batch_ptr, batch_size, batch_offset, row_width};
     auto queries_view = raft::make_device_matrix_view<const DataT, int64_t>(
       batch.data(), batch.size(), batch.row_width());
     auto neighbors_view = raft::make_device_matrix_view<int64_t, int64_t>(
@@ -404,8 +520,8 @@ void build_knn_graph(
       const auto time =
         std::chrono::duration_cast<std::chrono::microseconds>(end_clock - start_clock).count() *
         1e-6;
-      const auto throughput = num_queries_done / time;
-      last_tick             = end_clock;
+      [[maybe_unused]] const auto throughput = num_queries_done / time;
+      last_tick                              = end_clock;
 
       RAFT_LOG_DEBUG(
         "# Search %12lu / %12lu (%3.2f %%), %e queries/sec, %.2f minutes ETA, self included = "
@@ -529,40 +645,19 @@ void optimize(
       knn_graph.extent(0),
       knn_graph.extent(1));
 
-  cagra::detail::graph::optimize(res,
-                                 knn_graph_internal,
-                                 new_graph_internal,
-                                 guarantee_connectivity,
-                                 true,
-                                 variable_graph_degree_fraction);
-}
-
-template <typename T, typename MathT>
-__global__ void kern_reconstruct_vpq_queries(const uint8_t* encoded_data,
-                                             uint32_t encoded_row_len,
-                                             const MathT* vq_codebook,
-                                             const MathT* pq_codebook,
-                                             uint32_t dim,
-                                             uint32_t pq_len,
-                                             uint64_t offset,
-                                             uint32_t batch_size,
-                                             uint32_t output_ld,
-                                             T* output)
-{
-  const uint64_t batch_idx = blockIdx.x;
-  if (batch_idx >= batch_size) return;
-  const uint64_t vec_idx       = offset + batch_idx;
-  const uint8_t* vec_data      = encoded_data + vec_idx * encoded_row_len;
-  const uint32_t vq_code       = *reinterpret_cast<const uint32_t*>(vec_data);
-  const uint8_t* pq_codes      = vec_data + sizeof(uint32_t);
-  const MathT* vq_centroid_ptr = vq_codebook + static_cast<uint64_t>(vq_code) * dim;
-
-  for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
-    uint32_t j = d / pq_len;
-    uint32_t k = d % pq_len;
-    float val  = static_cast<float>(vq_centroid_ptr[d]) +
-                static_cast<float>(pq_codebook[static_cast<uint32_t>(pq_codes[j]) * pq_len + k]);
-    output[batch_idx * output_ld + d] = static_cast<T>(val);
+  if constexpr (std::is_same_v<internal_IdxT, uint32_t> &&
+                (g_accessor::mem_type == raft::memory_type::host ||
+                 g_accessor::mem_type == raft::memory_type::device) &&
+                (n_accessor::mem_type == raft::memory_type::host ||
+                 n_accessor::mem_type == raft::memory_type::device)) {
+    cagra::detail::graph::optimize_graph(res,
+                                         knn_graph_internal,
+                                         new_graph_internal,
+                                         guarantee_connectivity,
+                                         true,
+                                         variable_graph_degree_fraction);
+  } else {
+    RAFT_FAIL("Unsupported index type or accessor for cagra::detail::optimize in host-only TU");
   }
 }
 
@@ -578,24 +673,22 @@ void reconstruct_vpq_queries(raft::resources const& res,
   const uint32_t dim       = vpq_view.dim();
   const uint32_t pq_len    = books.pq_len();
   const uint32_t output_ld = static_cast<uint32_t>(output.extent(1));
-  const uint32_t threads   = std::min(dim, 256u);
   RAFT_EXPECTS(output_ld >= dim,
                "VPQ query reconstruct output row width (%u) must be >= logical dim (%u)",
                output_ld,
                dim);
 
-  kern_reconstruct_vpq_queries<T, MathT>
-    <<<batch_size, threads, 0, raft::resource::get_cuda_stream(res).get()>>>(
-      codes.data_handle(),
-      codes.extent(1),
-      books.vq_code_book.data_handle(),
-      books.pq_code_book.data_handle(),
-      dim,
-      pq_len,
-      offset,
-      batch_size,
-      output_ld,
-      output.data_handle());
+  launch_reconstruct_vpq_queries<T, MathT>(res,
+                                           codes.data_handle(),
+                                           codes.extent(1),
+                                           books.vq_code_book.data_handle(),
+                                           books.pq_code_book.data_handle(),
+                                           dim,
+                                           pq_len,
+                                           offset,
+                                           batch_size,
+                                           output_ld,
+                                           output.data_handle());
 }
 
 // Runs CAGRA search for `knn_graph.extent(0)` queries against `idx` in chunks of `max_chunk_size`,
@@ -686,19 +779,12 @@ auto search_and_optimize(
     }
   } else {
     const int64_t source_row_width = dev_query_view.extent(1);
-    auto query_batch               = cuvs::spatial::knn::detail::utils::make_batch_load_iterator<T>(
-      res,
-      dev_query_view.data_handle(),
-      curr_query_size,
-      source_row_width,
-      max_chunk_size,
-      stream,
-      raft::resource::get_workspace_resource_ref(res));
-    for (const auto& batch : query_batch) {
-      auto batch_query_view = raft::make_device_matrix_view<const T, int64_t>(
-        batch.data(), static_cast<int64_t>(batch.size()), source_row_width);
-      run_batch(
-        static_cast<int64_t>(batch.offset()), static_cast<int64_t>(batch.size()), batch_query_view);
+    const int64_t chunk_step       = static_cast<int64_t>(max_chunk_size);
+    for (int64_t offset = 0; offset < curr_query_size; offset += chunk_step) {
+      const int64_t batch_size = std::min<int64_t>(chunk_step, curr_query_size - offset);
+      auto batch_query_view    = raft::make_device_matrix_view<const T, int64_t>(
+        dev_query_view.data_handle() + offset * source_row_width, batch_size, source_row_width);
+      run_batch(offset, batch_size, batch_query_view);
     }
   }
 
@@ -707,12 +793,16 @@ auto search_and_optimize(
   prev_graph        = raft::make_device_matrix<IdxT, int64_t>(res, 0, 0);
   auto output_graph = raft::make_device_matrix<IdxT, int64_t>(
     res, curr_query_size, static_cast<int64_t>(next_graph_degree));
-  graph::optimize<IdxT>(res,
-                        knn_graph,
-                        output_graph.view(),
-                        guarantee_connectivity,
-                        true,
-                        variable_graph_degree_fraction);
+  if constexpr (std::is_same_v<IdxT, uint32_t>) {
+    graph::optimize_graph(res,
+                          knn_graph,
+                          output_graph.view(),
+                          guarantee_connectivity,
+                          true,
+                          variable_graph_degree_fraction);
+  } else {
+    RAFT_FAIL("Unsupported index type for cagra::detail::search_and_optimize in host-only TU");
+  }
   return output_graph;
 }
 
@@ -794,7 +884,10 @@ auto iterative_build_graph(raft::resources const& res,
       raft::make_device_matrix<T, int64_t>(res, chunk_i64, query_stride_i64));
     // Padding columns must be zero: search_main cosine post-process reduces over the full row
     // width, and reconstruct only writes the logical dim.
-    raft::matrix::fill(res, reconstructed_batch_queries->view(), T(0));
+    RAFT_CUDA_TRY(cudaMemsetAsync(reconstructed_batch_queries->data_handle(),
+                                  0,
+                                  reconstructed_batch_queries->size() * sizeof(T),
+                                  raft::resource::get_cuda_stream(res).get()));
   }
 
   // Determine graph degree and number of search results while increasing
