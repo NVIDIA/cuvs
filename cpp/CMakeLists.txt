@@ -250,15 +250,6 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/cagra_search_inst_data_@data_abbrev@.cu"
   )
 
-  generate_inst_matrix(
-    cagra_compute_distance_standard_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance_standard_inst_data_@data_abbrev@_index_@index_abbrev@_distance_@distance_abbrev@_metric_@metric@_team_@team_size@_dim_@dim@.cu"
-  )
   generate_string_matrix(
     cagra_compute_distance_standard_selector_template_params
     ITEM_FORMAT
@@ -278,14 +269,8 @@ if(NOT BUILD_CPU_ONLY)
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_standard_matrix.json"
   )
 
-  generate_inst_matrix(
-    cagra_compute_distance_vpq_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_inst_data_@data_abbrev@_index_@index_abbrev@_distance_@distance_abbrev@_codebook_@codebook_abbrev@_metric_@metric@_team_@team_size@_dim_@dim@_pq_bits_@pq_bits@_pq_len_@pq_len@_smem_@smem_abbrev@.cu"
+  string(REPLACE "extern template" "template" cagra_compute_distance_standard_explicit_inst
+                 "${cagra_compute_distance_standard_template_inst}"
   )
   generate_string_matrix(
     cagra_compute_distance_vpq_selector_template_params
@@ -305,21 +290,22 @@ if(NOT BUILD_CPU_ONLY)
     MATRIX_JSON_FILE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance_vpq_matrix.json"
   )
+  string(REPLACE "extern template" "template" cagra_compute_distance_vpq_explicit_inst
+                 "${cagra_compute_distance_vpq_template_inst}"
+  )
 
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance-ext.cuh.in"
     "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance-ext.cuh" @ONLY
   )
   configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance.cu.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cu" @ONLY
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/detail/cagra/compute_distance.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp" @ONLY
   )
 
   set(cuvs_cagra_search_cuda_inst_files
       ${cagra_search_inst_files}
-      ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cu
-      ${cagra_compute_distance_standard_inst_files}
-      ${cagra_compute_distance_vpq_inst_files}
+      ${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/detail/cagra/compute_distance.cpp
       src/neighbors/detail/cagra/search_cta_jit_inst.cu
   )
 
