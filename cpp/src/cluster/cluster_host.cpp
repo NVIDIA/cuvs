@@ -888,3 +888,78 @@ INSTANTIATE_MIN_CLUSTER_DISTANCE(double, int)
 #undef INSTANTIATE_MIN_CLUSTER_DISTANCE
 
 }  // namespace cuvs::cluster::kmeans::detail
+
+#include <cluster/gmm.cuh>
+#include <cuvs/cluster/gmm.hpp>
+
+namespace cuvs::cluster::gmm {
+
+#define DEFINE_GMM_API(data_t)                                                                \
+  void fit(raft::resources const& handle,                                                     \
+           const params& params,                                                              \
+           raft::device_matrix_view<const data_t, int64_t> X,                                 \
+           raft::device_vector_view<data_t, int64_t> weights,                                 \
+           raft::device_matrix_view<data_t, int64_t> means,                                   \
+           raft::device_vector_view<data_t, int64_t> covariances,                             \
+           raft::device_vector_view<data_t, int64_t> precisions_chol,                         \
+           raft::device_vector_view<data_t, int64_t> precisions,                              \
+           raft::device_vector_view<int, int64_t> labels,                                     \
+           raft::host_scalar_view<data_t> lower_bound,                                        \
+           raft::host_scalar_view<int> n_iter,                                                \
+           raft::host_scalar_view<bool> converged,                                            \
+           bool warm_start)                                                                   \
+  {                                                                                           \
+    fit<data_t>(handle,                                                                       \
+                params,                                                                       \
+                X,                                                                            \
+                weights,                                                                      \
+                means,                                                                        \
+                covariances,                                                                  \
+                precisions_chol,                                                              \
+                precisions,                                                                   \
+                labels,                                                                       \
+                lower_bound,                                                                  \
+                n_iter,                                                                       \
+                converged,                                                                    \
+                warm_start);                                                                  \
+  }                                                                                           \
+                                                                                              \
+  void predict(raft::resources const& handle,                                                 \
+               const params& params,                                                          \
+               raft::device_matrix_view<const data_t, int64_t> X,                             \
+               raft::device_vector_view<const data_t, int64_t> weights,                       \
+               raft::device_matrix_view<const data_t, int64_t> means,                         \
+               raft::device_vector_view<const data_t, int64_t> precisions_chol,               \
+               raft::device_vector_view<int, int64_t> labels)                                 \
+  {                                                                                           \
+    predict<data_t>(handle, params, X, weights, means, precisions_chol, labels);              \
+  }                                                                                           \
+                                                                                              \
+  void predict_proba(raft::resources const& handle,                                           \
+                     const params& params,                                                    \
+                     raft::device_matrix_view<const data_t, int64_t> X,                       \
+                     raft::device_vector_view<const data_t, int64_t> weights,                 \
+                     raft::device_matrix_view<const data_t, int64_t> means,                   \
+                     raft::device_vector_view<const data_t, int64_t> precisions_chol,         \
+                     raft::device_matrix_view<data_t, int64_t> resp)                          \
+  {                                                                                           \
+    predict_proba<data_t>(handle, params, X, weights, means, precisions_chol, resp);          \
+  }                                                                                           \
+                                                                                              \
+  void score_samples(raft::resources const& handle,                                           \
+                     const params& params,                                                    \
+                     raft::device_matrix_view<const data_t, int64_t> X,                       \
+                     raft::device_vector_view<const data_t, int64_t> weights,                 \
+                     raft::device_matrix_view<const data_t, int64_t> means,                   \
+                     raft::device_vector_view<const data_t, int64_t> precisions_chol,         \
+                     raft::device_vector_view<data_t, int64_t> log_prob_norm)                 \
+  {                                                                                           \
+    score_samples<data_t>(handle, params, X, weights, means, precisions_chol, log_prob_norm); \
+  }
+
+DEFINE_GMM_API(float)
+DEFINE_GMM_API(double)
+
+#undef DEFINE_GMM_API
+
+}  // namespace cuvs::cluster::gmm

@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <cstdint>
+
 namespace cuvs::cluster::gmm::detail {
 
 constexpr float LOG_2PI_F  = 1.8378770664093453f;
@@ -83,37 +85,33 @@ __global__ void e_step_log_prob_small_kernel(const T* __restrict__ X,
 
   if (n_idx >= n) return;
 
-  T centered_vals[fixed_d ? D : 64];
-  if constexpr (fixed_d) {
-#pragma unroll
-    for (int dd = 0; dd < D; ++dd)
-      centered_vals[dd] = X[(size_t)n_idx * D + dd] - sh_mean[dd];
-  } else {
-    for (int dd = 0; dd < dim; ++dd)
-      centered_vals[dd] = X[(size_t)n_idx * dim + dd] - sh_mean[dd];
+  // Store each thread's centered row in transposed shared memory: sh_centered[dd * blockDim.x +
+  // tid]. Reading sh_centered[dd * blockDim.x + tid] across a warp is stride-1 (0 bank conflicts
+  // for float), reads X only once from global memory, executes exact D*(D+1)/2 triangular FMAs, and
+  // uses ~35 regs!
+  const int d_eff = fixed_d ? D : dim;
+  T* sh_centered  = sh_pc + upper_tri_col_offset(d_eff);
+#pragma unroll 4
+  for (int dd = 0; dd < d_eff; ++dd) {
+    sh_centered[dd * blockDim.x + threadIdx.x] = X[(size_t)n_idx * d_eff + dd] - sh_mean[dd];
   }
 
   T mahal = T(0);
-  if constexpr (fixed_d) {
-#pragma unroll
-    for (int j = 0; j < D; ++j) {
-      T y        = T(0);
-      int pc_col = upper_tri_col_offset(j);
-#pragma unroll
-      for (int dd = 0; dd <= j; ++dd) {
-        y += centered_vals[dd] * sh_pc[pc_col + dd];
-      }
-      mahal += y * y;
+#pragma unroll 1
+  for (int j = 0; j < d_eff; ++j) {
+    T y            = T(0);
+    const int base = upper_tri_col_offset(j);
+    int dd         = 0;
+    for (; dd + 3 <= j; dd += 4) {
+      y += sh_centered[(dd + 0) * blockDim.x + threadIdx.x] * sh_pc[base + dd + 0];
+      y += sh_centered[(dd + 1) * blockDim.x + threadIdx.x] * sh_pc[base + dd + 1];
+      y += sh_centered[(dd + 2) * blockDim.x + threadIdx.x] * sh_pc[base + dd + 2];
+      y += sh_centered[(dd + 3) * blockDim.x + threadIdx.x] * sh_pc[base + dd + 3];
     }
-  } else {
-    for (int j = 0; j < dim; ++j) {
-      T y        = T(0);
-      int pc_col = upper_tri_col_offset(j);
-      for (int dd = 0; dd <= j; ++dd) {
-        y += centered_vals[dd] * sh_pc[pc_col + dd];
-      }
-      mahal += y * y;
+    for (; dd <= j; ++dd) {
+      y += sh_centered[dd * blockDim.x + threadIdx.x] * sh_pc[base + dd];
     }
+    mahal += y * y;
   }
   log_prob[(size_t)n_idx * K + k] = sh_const - T(0.5) * mahal;
 }
@@ -181,7 +179,7 @@ __global__ void e_step_log_prob_large_d_thread64_kernel(const T* __restrict__ X,
       __syncthreads();
 
       if (row < n) {
-#pragma unroll
+#pragma unroll 1
         for (int feat = 0; feat < TILE_D; ++feat) {
           if (feat >= feats_in_tile) break;
           T diff = X[(size_t)row * d + dd_base + feat] - sh_mean[feat];
@@ -789,7 +787,31 @@ __global__ void fused_lse_finalize_kernel(const T* __restrict__ rmax,
 // N×K. WRITE_FULL=true: also write the full per-component log_prob[n,k] (for the
 // materialized fit / predict_proba path, replacing the slow per-mode kernels);
 // log_prob_norm/labels are then left to the normalize kernel.
-template <typename T, int CELL, int FEAT, bool DIAG, bool WRITE_FULL>
+template <typename T>
+struct estep_lse_state {
+  T rmax;
+  T rsum;
+  T best_lp;
+  int best;
+};
+
+template <typename T>
+__device__ __noinline__ estep_lse_state<T> fold_estep_lse(estep_lse_state<T> st,
+                                                          T lp,
+                                                          int k,
+                                                          bool track_label)
+{
+  if (track_label && lp > st.best_lp) {
+    st.best_lp = lp;
+    st.best    = k;
+  }
+  T nm    = fmax(st.rmax, lp);
+  st.rsum = st.rsum * exp(st.rmax - nm) + exp(lp - nm);
+  st.rmax = nm;
+  return st;
+}
+
+template <typename T, int CELL, int FEAT, bool DIAG>
 __global__ void estep_tiled_kernel(const T* __restrict__ X,
                                    const T* __restrict__ means,
                                    const T* __restrict__ prec_chol,
@@ -853,21 +875,20 @@ __global__ void estep_tiled_kernel(const T* __restrict__ X,
           mahal = (pc * pc) * acc[c];
         }
         T lp = const_k[k] - T(0.5) * mahal;
-        if constexpr (WRITE_FULL) {
+        if (log_prob != nullptr) {
           log_prob[(size_t)i * K + k] = lp;
         } else {
-          if (labels && lp > best_lp) {
-            best_lp = lp;
-            best    = k;
-          }
-          T nm = fmax(rmax, lp);
-          rsum = rsum * exp(rmax - nm) + exp(lp - nm);
-          rmax = nm;
+          auto st =
+            fold_estep_lse(estep_lse_state<T>{rmax, rsum, best_lp, best}, lp, k, labels != nullptr);
+          rmax    = st.rmax;
+          rsum    = st.rsum;
+          best_lp = st.best_lp;
+          best    = st.best;
         }
       }
     }
   }
-  if (valid && !WRITE_FULL) {
+  if (valid && log_prob == nullptr) {
     log_prob_norm[i] = rmax + log(rsum);
     if (labels) labels[i] = best;
   }
