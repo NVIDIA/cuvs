@@ -6,6 +6,7 @@
 #include "../core/detail/shared_primitives.hpp"
 #include "../neighbors/detail/ann_utils.cuh"
 #include "pca/detail/pca_kernels.hpp"
+#include "quantize/bbq_kernels.hpp"
 #include "quantize/detail/rabitq/pipeline.cuh"
 #include "quantize/detail/rabitq/quantize.cuh"
 #include "quantize/detail/rabitq/rescale_search.cuh"
@@ -231,6 +232,227 @@ void create_connectivity_graph(raft::resources const& handle,
 
 }  // namespace helpers
 }  // namespace cuvs::preprocessing::spectral_embedding
+
+namespace cuvs::preprocessing::quantize::bbq::detail {
+/** Lucene stores ||x - c||^2 as the correction for euclidean metrics and x.c for the rest. */
+constexpr bool is_euclidean(cuvs::distance::DistanceType metric)
+{
+  return metric == cuvs::distance::DistanceType::L2Expanded ||
+         metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+}
+
+inline void quantize_rows(raft::resources const& res,
+                          const cuvs::preprocessing::quantize::bbq::params& params,
+                          bbq_code_layout layout,
+                          raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+                          const float* centroid,
+                          quantizer_output out)
+{
+  const bool stage_centroid = dataset.extent(1) * sizeof(float) <=
+                              raft::resource::get_device_properties(res).sharedMemPerBlock;
+  auto launch = [&]<uint32_t bits, bool packed = false>() {
+    launch_quantize_kernel<bits, packed>(dataset.data_handle(),
+                                         dataset.extent(0),
+                                         dataset.extent(1),
+                                         centroid,
+                                         stage_centroid,
+                                         is_euclidean(params.metric),
+                                         params.lambda,
+                                         params.iters,
+                                         out,
+                                         raft::resource::get_cuda_stream(res).get());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  };
+  switch (layout) {
+    case bbq_code_layout::packed_1b: return launch.operator()<1>();
+    case bbq_code_layout::transposed_2b: return launch.operator()<2>();
+    case bbq_code_layout::transposed_4b: return launch.operator()<4>();
+    case bbq_code_layout::packed_4b: return launch.operator()<4, true>();
+    case bbq_code_layout::packed_7b: return launch.operator()<7>();
+    case bbq_code_layout::packed_8b: return launch.operator()<8>();
+  }
+  RAFT_FAIL("Unknown BBQ code layout %d", static_cast<int>(layout));
+}
+/**
+ * Computes into @p quant the single centroid shared by every row, as Lucene and Elasticsearch do.
+ */
+inline void build(raft::resources const& res,
+                  raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+                  quantizer_view<float> quant)
+{
+  const auto n_rows = dataset.extent(0);
+  const auto dim    = dataset.extent(1);
+  RAFT_EXPECTS(n_rows > 0 && dim > 0, "BBQ build needs a non-empty dataset");
+  RAFT_EXPECTS(dim == static_cast<int64_t>(quant.dim()),
+               "BBQ build: the dataset has %lld dimensions, the quantizer has room for %u",
+               static_cast<long long>(dim),
+               quant.dim());
+
+  cuvs::core::detail::column_mean(res, dataset, quant.centroid.data_handle());
+  cuvs::core::detail::row_l2_norm(
+    res, quant.centroid.data_handle(), quant.centroid_norm_sq.data_handle(), 1, dim, false);
+}
+
+/**
+ * Allocates an uninitialized BBQ dataset of @p n_rows rows of @p dim components, encoded in
+ * the layout of @p params for its metric.
+ */
+inline auto make_dataset(raft::resources const& res,
+                         const cuvs::preprocessing::quantize::bbq::params& params,
+                         int64_t n_rows,
+                         uint32_t dim) -> cuvs::device_bbq_dataset<float, int64_t>
+{
+  RAFT_EXPECTS(n_rows >= 0 && dim > 0, "a BBQ dataset needs a non-negative row count and a dim");
+  using data_type = typename cuvs::device_bbq_dataset<float, int64_t>::data_type;
+  data_type data{raft::make_device_matrix<uint8_t, int64_t>(
+                   res, n_rows, get_encoded_row_length(dim, params.layout)),
+                 raft::make_device_vector<float, int64_t>(res, n_rows),
+                 raft::make_device_vector<float, int64_t>(res, n_rows),
+                 raft::make_device_vector<float, int64_t>(res, n_rows),
+                 raft::make_device_vector<int32_t, int64_t>(res, n_rows),
+                 raft::make_device_vector<float, int64_t>(res, n_rows),
+                 raft::make_device_vector<float, int64_t>(res, n_rows),
+                 raft::make_device_vector<float, int64_t>(res, n_rows)};
+  return cuvs::device_bbq_dataset<float, int64_t>{
+    std::move(data), quantizer<float>{res, dim, params.layout, params.metric}};
+}
+
+/** Checks that @p encoding holds @p n_rows rows of @p dim components encoded in @p layout. */
+template <typename EncodingT>
+void check_encoding_shape(const EncodingT& encoding,
+                          bbq_code_layout layout,
+                          int64_t n_rows,
+                          uint32_t dim)
+{
+  RAFT_EXPECTS(encoding.codes.extent(0) == n_rows &&
+                 encoding.codes.extent(1) == get_encoded_row_length(dim, layout),
+               "BBQ transform: the codes of the output are not [%lld, %u]",
+               static_cast<long long>(n_rows),
+               get_encoded_row_length(dim, layout));
+  RAFT_EXPECTS(
+    encoding.lower_intervals.extent(0) == n_rows && encoding.upper_intervals.extent(0) == n_rows &&
+      encoding.additional_corrections.extent(0) == n_rows &&
+      encoding.quantized_component_sums.extent(0) == n_rows &&
+      encoding.dequant_delta.extent(0) == n_rows &&
+      encoding.dequant_sum_delta.extent(0) == n_rows && encoding.row_norm.extent(0) == n_rows,
+    "BBQ transform: the per-row vectors of the output do not have %lld rows",
+    static_cast<long long>(n_rows));
+}
+
+/**
+ * Quantizes @p dataset into @p out, against the centroid and in the layout of the quantizer in
+ * the manifest of @p out. Writes the codes together with the per-row corrections search needs.
+ */
+inline void transform(raft::resources const& res,
+                      const cuvs::preprocessing::quantize::bbq::params& params,
+                      raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+                      cuvs::device_bbq_dataset<float, int64_t>::view_type out)
+{
+  constexpr int64_t kMaxQuantizeRows =
+    kQuantizeRowsPerBlock * int64_t{std::numeric_limits<int32_t>::max()};
+  const auto n_rows = dataset.extent(0);
+  const auto dim    = dataset.extent(1);
+  RAFT_EXPECTS(n_rows > 0 && dim > 0, "BBQ transform needs a non-empty dataset");
+  RAFT_EXPECTS(n_rows <= kMaxQuantizeRows,
+               "BBQ transform: at most %lld rows are supported, got %lld",
+               static_cast<long long>(kMaxQuantizeRows),
+               static_cast<long long>(n_rows));
+  const auto* rows = dataset.data_handle();
+  const bool is_aligned =
+    dim % 4 == 0 ? reinterpret_cast<uintptr_t>(rows) % alignof(float4) == 0
+                 : (dim % 2 == 0 ? reinterpret_cast<uintptr_t>(rows) % alignof(float2) == 0 : true);
+  RAFT_EXPECTS(is_aligned, "BBQ transform: the dataset is not aligned");
+
+  const auto data     = out.data_view();
+  const auto manifest = out.manifest_view();
+  RAFT_EXPECTS(dim == static_cast<int64_t>(manifest.dim()),
+               "BBQ transform: the dataset has %lld dimensions, the quantizer of the output %u",
+               static_cast<long long>(dim),
+               manifest.dim());
+  RAFT_EXPECTS(manifest.metric == params.metric,
+               "BBQ transform: the output was made for a different metric than params ask for");
+  RAFT_EXPECTS(manifest.layout == params.layout,
+               "BBQ transform: the output has layout %d, params ask for %d",
+               static_cast<int>(manifest.layout),
+               static_cast<int>(params.layout));
+  check_encoding_shape(data, manifest.layout, n_rows, manifest.dim());
+
+  RAFT_CUDA_TRY(cudaMemsetAsync(
+    data.codes.data_handle(), 0, data.codes.size(), raft::resource::get_cuda_stream(res).get()));
+  quantize_rows(res,
+                params,
+                manifest.layout,
+                dataset,
+                manifest.centroid.data_handle(),
+                quantizer_output{data.codes.data_handle(),
+                                 static_cast<uint32_t>(data.codes.extent(1)),
+                                 data.lower_intervals.data_handle(),
+                                 data.upper_intervals.data_handle(),
+                                 data.additional_corrections.data_handle(),
+                                 data.quantized_component_sums.data_handle(),
+                                 data.row_norm.data_handle()});
+  helpers::resolve_dequant_factors(res,
+                                   data.dequant_delta,
+                                   data.dequant_sum_delta,
+                                   raft::make_const_mdspan(data.lower_intervals),
+                                   raft::make_const_mdspan(data.upper_intervals),
+                                   raft::make_const_mdspan(data.quantized_component_sums),
+                                   manifest.layout);
+}
+}  // namespace cuvs::preprocessing::quantize::bbq::detail
+namespace cuvs::preprocessing::quantize::bbq {
+namespace helpers {
+void resolve_dequant_factors(
+  raft::resources const& res,
+  raft::device_vector_view<float, int64_t> dequant_delta,
+  raft::device_vector_view<float, int64_t> dequant_sum_delta,
+  raft::device_vector_view<const float, int64_t> lower_intervals,
+  raft::device_vector_view<const float, int64_t> upper_intervals,
+  raft::device_vector_view<const int32_t, int64_t> quantized_component_sums,
+  bbq_code_layout layout)
+{
+  const auto n_rows = dequant_delta.extent(0);
+  RAFT_EXPECTS(dequant_sum_delta.extent(0) == n_rows && lower_intervals.extent(0) == n_rows &&
+                 upper_intervals.extent(0) == n_rows &&
+                 quantized_component_sums.extent(0) == n_rows,
+               "resolve_dequant_factors: all vectors must have the same length");
+  const float scale = 1.0f / static_cast<float>((uint32_t{1} << get_bit_width(layout)) - 1);
+  auto* sum_delta   = dequant_sum_delta.data_handle();
+  detail::launch_dequant_factors(dequant_delta.data_handle(),
+                                 sum_delta,
+                                 lower_intervals.data_handle(),
+                                 upper_intervals.data_handle(),
+                                 quantized_component_sums.data_handle(),
+                                 n_rows,
+                                 scale,
+                                 raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+}  // namespace helpers
+
+void build(raft::resources const& res,
+           raft::device_matrix_view<const float, int64_t> dense_dataset,
+           quantizer_view<float> quantizer)
+{
+  detail::build(res, dense_dataset, quantizer);
+}
+
+cuvs::device_bbq_dataset<float, int64_t> make_device_bbq_dataset(raft::resources const& res,
+                                                                 const params params,
+                                                                 int64_t n_rows,
+                                                                 uint32_t dim)
+{
+  return detail::make_dataset(res, params, n_rows, dim);
+}
+
+void transform(raft::resources const& res,
+               const params params,
+               raft::device_matrix_view<const float, int64_t> dense_dataset,
+               cuvs::device_bbq_dataset<float, int64_t>::view_type out)
+{
+  detail::transform(res, params, dense_dataset, out);
+}
+}  // namespace cuvs::preprocessing::quantize::bbq
 
 namespace cuvs::preprocessing::quantize::rabitq {
 

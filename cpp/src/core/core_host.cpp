@@ -1323,4 +1323,1358 @@ void select_k(raft::resources const& handle,
 
 }  // namespace cuvs::selection
 
+#include "../preprocessing/quantize/detail/binary_kernels.hpp"
+#include "../preprocessing/quantize/detail/pq_kernels.hpp"
+#include "../preprocessing/quantize/detail/scalar.cuh"
+#include "detail/shared_primitives.hpp"
+#include "nvtx.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
+#include <cuvs/cluster/kmeans.hpp>
+#include <cuvs/neighbors/common.hpp>
+#include <cuvs/preprocessing/quantize/binary.hpp>
+#include <cuvs/preprocessing/quantize/pq.hpp>
+#include <cuvs/preprocessing/quantize/scalar.hpp>
+#include <limits>
+#include <optional>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/error.hpp>
+#include <raft/core/host_mdarray.hpp>
+#include <raft/core/host_mdspan.hpp>
+#include <raft/core/memory_type.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/cuda_stream_pool.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/random/rng_state.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
+#include <rmm/device_uvector.hpp>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace cuvs::spatial::knn::detail::utils {
+template <typename T>
+struct mapping {};
+}  // namespace cuvs::spatial::knn::detail::utils
+
+namespace cuvs::cluster::kmeans_balanced::helpers {
+template <typename DataT,
+          typename MathT,
+          typename IndexT,
+          typename LabelT,
+          typename CounterT,
+          typename MappingOpT>
+void build_clusters(const raft::resources& handle,
+                    const cuvs::cluster::kmeans::balanced_params& params,
+                    raft::device_matrix_view<const DataT, IndexT> X,
+                    raft::device_matrix_view<MathT, IndexT> centroids,
+                    raft::device_vector_view<LabelT, IndexT> labels,
+                    raft::device_vector_view<CounterT, IndexT> cluster_sizes,
+                    MappingOpT mapping_op                                       = MappingOpT{},
+                    std::optional<raft::device_vector_view<const MathT>> X_norm = std::nullopt);
+
+extern template void build_clusters<float,
+                                    float,
+                                    int64_t,
+                                    uint32_t,
+                                    uint32_t,
+                                    cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const cuvs::cluster::kmeans::balanced_params&,
+  raft::device_matrix_view<const float, int64_t>,
+  raft::device_matrix_view<float, int64_t>,
+  raft::device_vector_view<uint32_t, int64_t>,
+  raft::device_vector_view<uint32_t, int64_t>,
+  cuvs::spatial::knn::detail::utils::mapping<float>,
+  std::optional<raft::device_vector_view<const float>>);
+}  // namespace cuvs::cluster::kmeans_balanced::helpers
+
+namespace cuvs::preprocessing::quantize::pq {
+namespace detail {
+namespace {
+
+inline bool is_balanced_kmeans(const params& p)
+{
+  return std::holds_alternative<cuvs::cluster::kmeans::balanced_params>(p.kmeans_params);
+}
+
+inline uint32_t get_kmeans_n_iters(const params& p)
+{
+  return std::visit(
+    [](const auto& kp) -> uint32_t {
+      using KP = std::decay_t<decltype(kp)>;
+      if constexpr (std::is_same_v<KP, cuvs::cluster::kmeans::balanced_params>) {
+        return kp.n_iters;
+      } else {
+        return static_cast<uint32_t>(kp.max_iter);
+      }
+    },
+    p.kmeans_params);
+}
+
+inline cuvs::distance::DistanceType get_kmeans_metric(const params& p)
+{
+  return std::visit([](const auto& kp) -> cuvs::distance::DistanceType { return kp.metric; },
+                    p.kmeans_params);
+}
+
+inline void fill_missing_params_heuristics(params& p, size_t n_rows, size_t dim)
+{
+  if (p.pq_dim == 0) { p.pq_dim = raft::div_rounding_up_safe(dim, size_t{4}); }
+  if (p.vq_n_centers == 0) { p.vq_n_centers = raft::round_up_safe<uint32_t>(std::sqrt(n_rows), 8); }
+}
+
+inline auto fill_missing_vpq_params(const cuvs::neighbors::vpq_params& in,
+                                    int64_t n_rows,
+                                    int64_t dim) -> cuvs::neighbors::vpq_params
+{
+  auto r = in;
+  if (r.pq_dim == 0) { r.pq_dim = raft::div_rounding_up_safe(static_cast<size_t>(dim), size_t{4}); }
+  if (r.pq_bits == 0) { r.pq_bits = 8; }
+  if (r.vq_n_centers == 0) {
+    r.vq_n_centers = raft::round_up_safe<uint32_t>(std::sqrt(static_cast<double>(n_rows)), 8);
+  }
+  if (r.vq_kmeans_trainset_fraction == 0) {
+    const double vq_sz            = 100.0 * r.vq_n_centers;
+    r.vq_kmeans_trainset_fraction = std::min(1.0, vq_sz / static_cast<double>(n_rows));
+  }
+  if (r.pq_kmeans_trainset_fraction == 0) {
+    const double pq_sz            = 1000.0 * (1u << r.pq_bits);
+    r.pq_kmeans_trainset_fraction = std::min(1.0, pq_sz / static_cast<double>(n_rows));
+  }
+  r.max_train_points_per_pq_code = in.max_train_points_per_pq_code;
+  return r;
+}
+
+inline auto to_vpq_params(const params& p) -> cuvs::neighbors::vpq_params
+{
+  auto kt = is_balanced_kmeans(p) ? cuvs::cluster::kmeans::kmeans_type::KMeansBalanced
+                                  : cuvs::cluster::kmeans::kmeans_type::KMeans;
+  return cuvs::neighbors::vpq_params{
+    .pq_bits                         = p.pq_bits,
+    .pq_dim                          = p.pq_dim,
+    .vq_n_centers                    = p.vq_n_centers,
+    .kmeans_n_iters                  = get_kmeans_n_iters(p),
+    .vq_kmeans_trainset_fraction     = 1.0,
+    .pq_kmeans_trainset_fraction     = 1.0,
+    .pq_kmeans_type                  = kt,
+    .max_train_points_per_pq_code    = p.max_train_points_per_pq_code,
+    .max_train_points_per_vq_cluster = p.max_train_points_per_vq_cluster};
+}
+
+inline auto make_pq_params_from_vpq(const cuvs::neighbors::vpq_params& in_params, uint64_t n_rows)
+  -> params
+{
+  const uint32_t pq_n_centers              = 1u << in_params.pq_bits;
+  uint32_t max_train_points_per_vq_cluster = in_params.max_train_points_per_vq_cluster;
+  if (in_params.vq_n_centers > 0) {
+    max_train_points_per_vq_cluster =
+      std::min<uint32_t>(max_train_points_per_vq_cluster,
+                         n_rows * in_params.vq_kmeans_trainset_fraction / in_params.vq_n_centers);
+  }
+  return params{in_params.pq_bits,
+                in_params.pq_dim,
+                true,
+                true,
+                in_params.vq_n_centers,
+                in_params.kmeans_n_iters,
+                in_params.pq_kmeans_type,
+                std::min<uint32_t>(in_params.max_train_points_per_pq_code,
+                                   n_rows * in_params.pq_kmeans_trainset_fraction / pq_n_centers),
+                max_train_points_per_vq_cluster};
+}
+
+inline bool is_host_only(const void* ptr)
+{
+  return raft::get_pointer_memory_info(ptr).device_pointer == nullptr;
+}
+
+template <typename DataT>
+void copy_strided_rows_to_device(DataT* dst,
+                                 int64_t dst_stride,
+                                 const DataT* src,
+                                 int64_t src_stride,
+                                 int64_t width_elems,
+                                 int64_t height_rows,
+                                 cudaStream_t stream)
+{
+  if (height_rows <= 0 || width_elems <= 0) { return; }
+  RAFT_CUDA_TRY(cudaMemcpy2DAsync(dst,
+                                  static_cast<size_t>(dst_stride) * sizeof(DataT),
+                                  src,
+                                  static_cast<size_t>(src_stride) * sizeof(DataT),
+                                  static_cast<size_t>(width_elems) * sizeof(DataT),
+                                  static_cast<size_t>(height_rows),
+                                  cudaMemcpyDefault,
+                                  stream));
+}
+
+template <typename DataT>
+auto subsample_rows(raft::resources const& res,
+                    const DataT* dataset_ptr,
+                    int64_t n_rows,
+                    int64_t dim,
+                    int64_t n_samples) -> raft::device_matrix<DataT, int64_t>
+{
+  RAFT_EXPECTS(n_samples <= n_rows,
+               "The number of samples must be smaller than the number of input rows in the current "
+               "implementation.");
+  const int64_t ratio = n_rows / n_samples;
+  auto result         = raft::make_device_matrix<DataT, int64_t>(res, n_samples, dim);
+  copy_strided_rows_to_device(result.data_handle(),
+                              dim,
+                              dataset_ptr,
+                              dim * ratio,
+                              dim,
+                              n_samples,
+                              raft::resource::get_cuda_stream(res).get());
+  return result;
+}
+
+void train_pq_centers_float(
+  const raft::resources& res,
+  const kmeans_params_variant& kmeans_params,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> pq_trainset_view,
+  raft::device_matrix_view<float, uint32_t, raft::row_major> pq_centers_view,
+  raft::device_vector_view<uint32_t, int64_t> sub_labels_view,
+  raft::device_vector_view<uint32_t, int64_t> pq_cluster_sizes_view)
+{
+  std::visit(
+    [&](auto const& base_kmeans_params) {
+      using KP = std::decay_t<decltype(base_kmeans_params)>;
+      if constexpr (std::is_same_v<KP, cuvs::cluster::kmeans::balanced_params>) {
+        auto bal_params   = base_kmeans_params;
+        bal_params.metric = cuvs::distance::DistanceType::L2Expanded;
+        auto centers_i64  = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          pq_centers_view.data_handle(),
+          static_cast<int64_t>(pq_centers_view.extent(0)),
+          static_cast<int64_t>(pq_centers_view.extent(1)));
+        cuvs::cluster::kmeans_balanced::helpers::build_clusters<
+          float,
+          float,
+          int64_t,
+          uint32_t,
+          uint32_t,
+          cuvs::spatial::knn::detail::utils::mapping<float>>(
+          res,
+          bal_params,
+          pq_trainset_view,
+          centers_i64,
+          sub_labels_view,
+          pq_cluster_sizes_view,
+          cuvs::spatial::knn::detail::utils::mapping<float>{});
+      } else {
+        auto classic_params       = base_kmeans_params;
+        classic_params.n_clusters = pq_centers_view.extent(0);
+        classic_params.metric     = cuvs::distance::DistanceType::L2Expanded;
+        std::optional<raft::device_vector_view<const float, int64_t>> sample_weight = std::nullopt;
+        float inertia                                                               = 0.0f;
+        int64_t n_iter                                                              = 0;
+        auto centers_i64 = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+          pq_centers_view.data_handle(),
+          static_cast<int64_t>(pq_centers_view.extent(0)),
+          static_cast<int64_t>(pq_centers_view.extent(1)));
+        cuvs::cluster::kmeans::fit(res,
+                                   classic_params,
+                                   pq_trainset_view,
+                                   sample_weight,
+                                   centers_i64,
+                                   raft::make_host_scalar_view<float>(&inertia),
+                                   raft::make_host_scalar_view<int64_t>(&n_iter));
+      }
+    },
+    kmeans_params);
+}
+
+template <typename DataT>
+void predict_vq_labels(const raft::resources& res,
+                       const DataT* dataset_dev,
+                       int64_t n_rows,
+                       int64_t dim,
+                       raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers,
+                       raft::device_vector_view<uint32_t, int64_t> vq_labels)
+{
+  cuvs::cluster::kmeans::balanced_params kp;
+  kp.metric = cuvs::distance::DistanceType::L2Expanded;
+  auto vq_centers_view =
+    raft::make_device_matrix_view<const float, int64_t>(vq_centers.data_handle(),
+                                                        static_cast<int64_t>(vq_centers.extent(0)),
+                                                        static_cast<int64_t>(vq_centers.extent(1)));
+  auto vq_dataset_view =
+    raft::make_device_matrix_view<const DataT, int64_t>(dataset_dev, n_rows, dim);
+  cuvs::cluster::kmeans::predict(res, kp, vq_dataset_view, vq_centers_view, vq_labels);
+}
+
+template <typename DataT>
+auto train_vq_float(const raft::resources& res,
+                    const cuvs::neighbors::vpq_params& vp,
+                    const DataT* dataset_ptr,
+                    int64_t n_rows,
+                    int64_t dim) -> raft::device_matrix<float, uint32_t, raft::row_major>
+{
+  const int64_t vq_n_centers = vp.vq_n_centers;
+  const int64_t n_rows_train =
+    std::min<int64_t>(static_cast<int64_t>(n_rows * vp.vq_kmeans_trainset_fraction),
+                      static_cast<int64_t>(vp.max_train_points_per_vq_cluster) * vq_n_centers);
+
+  auto vq_trainset = subsample_rows<DataT>(res, dataset_ptr, n_rows, dim, n_rows_train);
+  auto vq_centers =
+    raft::make_device_matrix<float, uint32_t, raft::row_major>(res, vq_n_centers, dim);
+
+  if (vq_n_centers == 1) {
+    RAFT_CUDA_TRY(launch_col_mean_to_float<DataT>(vq_trainset.data_handle(),
+                                                  n_rows_train,
+                                                  dim,
+                                                  vq_centers.data_handle(),
+                                                  raft::resource::get_cuda_stream(res).get()));
+  } else {
+    auto vq_trainset_view = raft::make_device_matrix_view<const DataT, int64_t>(
+      vq_trainset.data_handle(), n_rows_train, dim);
+    auto vq_centers_view =
+      raft::make_device_matrix_view<float, int64_t>(vq_centers.data_handle(), vq_n_centers, dim);
+    cuvs::cluster::kmeans::balanced_params kp;
+    kp.n_iters = vp.kmeans_n_iters;
+    kp.metric  = cuvs::distance::DistanceType::L2Expanded;
+    cuvs::cluster::kmeans::fit(res, kp, vq_trainset_view, vq_centers_view);
+  }
+  return vq_centers;
+}
+
+// Shared DataT-independent PQ codebook training on an already-subsampled float device matrix.
+auto train_pq_from_float_trainset(
+  const raft::resources& res,
+  const params& p,
+  raft::device_matrix<float, int64_t, raft::row_major>& pq_trainset,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers)
+  -> raft::device_matrix<float, uint32_t, raft::row_major>
+{
+  const int64_t n_rows_train = pq_trainset.extent(0);
+  const int64_t dim          = pq_trainset.extent(1);
+  const int64_t pq_dim       = p.pq_dim;
+  const int64_t pq_n_centers = int64_t{1} << p.pq_bits;
+  const int64_t pq_len       = raft::div_rounding_up_safe(dim, pq_dim);
+
+  if (!vq_centers.empty()) {
+    auto vq_labels = raft::make_device_vector<uint32_t, int64_t>(res, n_rows_train);
+    predict_vq_labels<float>(
+      res, pq_trainset.data_handle(), n_rows_train, dim, vq_centers, vq_labels.view());
+    RAFT_CUDA_TRY(launch_subtract_vq_centers(pq_trainset.data_handle(),
+                                             vq_labels.data_handle(),
+                                             vq_centers.data_handle(),
+                                             n_rows_train,
+                                             dim,
+                                             raft::resource::get_cuda_stream(res).get()));
+  }
+
+  auto pq_centers =
+    raft::make_device_matrix<float, uint32_t, raft::row_major>(res, pq_n_centers, pq_len);
+  auto pq_trainset_view = raft::make_device_matrix_view<const float, int64_t>(
+    pq_trainset.data_handle(), n_rows_train * pq_dim, pq_len);
+  auto sub_labels = raft::make_device_vector<uint32_t, int64_t>(res, pq_trainset_view.extent(0));
+  auto pq_cluster_sizes = raft::make_device_vector<uint32_t, int64_t>(res, pq_centers.extent(0));
+  train_pq_centers_float(res,
+                         p.kmeans_params,
+                         pq_trainset_view,
+                         pq_centers.view(),
+                         sub_labels.view(),
+                         pq_cluster_sizes.view());
+  return pq_centers;
+}
+
+template <typename DataT>
+auto train_pq_float(const raft::resources& res,
+                    const params& p,
+                    const DataT* dataset_ptr,
+                    int64_t n_rows,
+                    int64_t dim,
+                    raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers)
+  -> raft::device_matrix<float, uint32_t, raft::row_major>
+{
+  const int64_t pq_n_centers = int64_t{1} << p.pq_bits;
+  const int64_t n_rows_train =
+    std::min<int64_t>(n_rows, static_cast<int64_t>(p.max_train_points_per_pq_code) * pq_n_centers);
+  RAFT_EXPECTS(
+    n_rows_train >= pq_n_centers,
+    "The number of training samples must be greater than or equal to the number of PQ centers");
+
+  auto sub = subsample_rows<DataT>(res, dataset_ptr, n_rows, dim, n_rows_train);
+  if constexpr (std::is_same_v<DataT, float>) {
+    return train_pq_from_float_trainset(res, p, sub, vq_centers);
+  } else {
+    auto pq_trainset =
+      raft::make_device_matrix<float, int64_t, raft::row_major>(res, n_rows_train, dim);
+    RAFT_CUDA_TRY(launch_map_to_float<DataT>(sub.data_handle(),
+                                             n_rows_train * dim,
+                                             pq_trainset.data_handle(),
+                                             raft::resource::get_cuda_stream(res).get()));
+    return train_pq_from_float_trainset(res, p, pq_trainset, vq_centers);
+  }
+}
+
+auto train_pq_subspaces_float(
+  const raft::resources& res,
+  const params& p,
+  const float* dataset_ptr,
+  int64_t n_rows,
+  int64_t dim,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers)
+  -> raft::device_matrix<float, uint32_t, raft::row_major>
+{
+  const int64_t pq_dim       = p.pq_dim;
+  const int64_t pq_n_centers = int64_t{1} << p.pq_bits;
+  const int64_t pq_len       = raft::div_rounding_up_safe(dim, pq_dim);
+  RAFT_EXPECTS((dim % pq_dim) == 0, "Dimension must be divisible by pq_dim");
+  const int64_t n_rows_train =
+    std::min<int64_t>(n_rows, static_cast<int64_t>(p.max_train_points_per_pq_code) * pq_n_centers);
+  RAFT_EXPECTS(
+    n_rows_train >= pq_n_centers,
+    "The number of training samples must be equal to or greater than the number of PQ centers");
+
+  auto stream      = raft::resource::get_cuda_stream(res).get();
+  auto pq_trainset = raft::make_device_matrix<float, int64_t, raft::row_major>(res, 0, 0);
+  if (!vq_centers.empty()) {
+    pq_trainset    = subsample_rows<float>(res, dataset_ptr, n_rows, dim, n_rows_train);
+    auto vq_labels = raft::make_device_vector<uint32_t, int64_t>(res, n_rows_train);
+    predict_vq_labels<float>(
+      res, pq_trainset.data_handle(), n_rows_train, dim, vq_centers, vq_labels.view());
+    RAFT_CUDA_TRY(launch_subtract_vq_centers(pq_trainset.data_handle(),
+                                             vq_labels.data_handle(),
+                                             vq_centers.data_handle(),
+                                             n_rows_train,
+                                             dim,
+                                             stream));
+  }
+
+  auto sub_dataset = raft::make_device_matrix<float, int64_t>(res, n_rows_train, pq_len);
+  auto pq_centers =
+    raft::make_device_matrix<float, uint32_t, raft::row_major>(res, pq_dim * pq_n_centers, pq_len);
+  const float* trainset_ptr = !vq_centers.empty() ? pq_trainset.data_handle() : dataset_ptr;
+  auto sub_labels           = raft::make_device_vector<uint32_t, int64_t>(res, 0);
+  auto pq_cluster_sizes     = raft::make_device_vector<uint32_t, int64_t>(res, 0);
+  auto device_memory        = raft::resource::get_workspace_resource_ref(res);
+  if (is_balanced_kmeans(p)) {
+    sub_labels = raft::make_device_mdarray<uint32_t>(
+      res, device_memory, raft::make_extents<int64_t>(n_rows_train));
+    pq_cluster_sizes = raft::make_device_mdarray<uint32_t>(
+      res, device_memory, raft::make_extents<int64_t>(pq_n_centers));
+  }
+
+  for (int64_t m = 0; m < pq_dim; ++m) {
+    copy_strided_rows_to_device(sub_dataset.data_handle(),
+                                pq_len,
+                                trainset_ptr + m * pq_len,
+                                dim,
+                                pq_len,
+                                n_rows_train,
+                                stream);
+    auto pq_centers_subspace_view = raft::make_device_matrix_view<float, uint32_t, raft::row_major>(
+      pq_centers.data_handle() + m * pq_n_centers * pq_len, pq_n_centers, pq_len);
+    train_pq_centers_float(res,
+                           p.kmeans_params,
+                           raft::make_const_mdspan(sub_dataset.view()),
+                           pq_centers_subspace_view,
+                           sub_labels.view(),
+                           pq_cluster_sizes.view());
+  }
+  return pq_centers;
+}
+
+template <typename DataT>
+void process_and_fill_codes_host(
+  const raft::resources& res,
+  const cuvs::neighbors::vpq_params& vp,
+  const DataT* dataset_ptr,
+  int64_t n_rows,
+  int64_t dim,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> pq_centers,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers,
+  raft::device_vector_view<uint32_t, int64_t> vq_labels,
+  raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
+  bool inline_vq_labels)
+{
+  const int64_t pq_dim   = vp.pq_dim;
+  const uint32_t pq_bits = vp.pq_bits;
+  RAFT_EXPECTS(pq_bits >= 4 && pq_bits <= 16,
+               "Invalid pq_bits (%u), the value must be within [4, 16]",
+               pq_bits);
+
+  int64_t codes_rowlen = 0;
+  if (!vq_centers.empty() && inline_vq_labels) {
+    codes_rowlen = static_cast<int64_t>(sizeof(uint32_t)) *
+                   (1 + raft::div_rounding_up_safe<int64_t>(
+                          pq_dim * pq_bits, static_cast<int64_t>(8 * sizeof(uint32_t))));
+  } else {
+    codes_rowlen = raft::div_rounding_up_safe<int64_t>(pq_dim * pq_bits, 8);
+  }
+  RAFT_EXPECTS(codes.extent(0) == n_rows,
+               "Codes matrix must have the same number of rows as the input dataset");
+  RAFT_EXPECTS(codes.extent(1) == codes_rowlen,
+               "Codes matrix must have the same number of columns as the input dataset");
+
+  auto stream                          = raft::resource::get_cuda_stream(res);
+  constexpr int64_t kMaxBatchSize      = 65536;
+  constexpr int64_t kMaxSharedMemBytes = 16384;
+  const uint32_t pq_book_size          = pq_centers.extent(0);
+  const uint32_t pq_len                = pq_centers.extent(1);
+  const uint32_t rows_in_smem          = static_cast<uint32_t>(std::min<int64_t>(
+    pq_book_size, kMaxSharedMemBytes / (static_cast<int64_t>(sizeof(float)) * pq_len)));
+  const float* vq_centers_ptr          = vq_centers.empty() ? nullptr : vq_centers.data_handle();
+  const bool need_copy                 = is_host_only(dataset_ptr);
+  const bool need_batch                = n_rows > kMaxBatchSize;
+
+  auto launch_batch = [&](const DataT* batch_data,
+                          int64_t batch_rows,
+                          uint32_t* batch_labels_ptr,
+                          uint8_t* batch_codes_ptr) {
+    if (batch_labels_ptr != nullptr && !vq_centers.empty()) {
+      predict_vq_labels<DataT>(
+        res,
+        batch_data,
+        batch_rows,
+        dim,
+        vq_centers,
+        raft::make_device_vector_view<uint32_t, int64_t>(batch_labels_ptr, batch_rows));
+    }
+    RAFT_CUDA_TRY(launch_process_and_fill_codes<DataT>(batch_codes_ptr,
+                                                       batch_rows,
+                                                       codes_rowlen,
+                                                       batch_data,
+                                                       dim,
+                                                       pq_centers.data_handle(),
+                                                       pq_book_size,
+                                                       pq_len,
+                                                       vq_centers_ptr,
+                                                       batch_labels_ptr,
+                                                       rows_in_smem,
+                                                       pq_bits,
+                                                       inline_vq_labels,
+                                                       stream.get()));
+  };
+
+  if (!need_copy && !need_batch) {
+    rmm::device_uvector<uint32_t> tmp_labels(inline_vq_labels ? static_cast<size_t>(n_rows) : 0,
+                                             stream);
+    uint32_t* labels_ptr = nullptr;
+    if (inline_vq_labels) {
+      labels_ptr = tmp_labels.data();
+    } else if (!vq_labels.empty() && !vq_centers.empty()) {
+      labels_ptr = vq_labels.data_handle();
+    }
+    launch_batch(dataset_ptr, n_rows, labels_ptr, codes.data_handle());
+    return;
+  }
+
+  const int64_t max_batch = std::min<int64_t>(n_rows, kMaxBatchSize);
+  rmm::device_uvector<DataT> d_batch(need_copy ? static_cast<size_t>(max_batch * dim) : 0, stream);
+  rmm::device_uvector<uint32_t> tmp_labels(inline_vq_labels ? static_cast<size_t>(max_batch) : 0,
+                                           stream);
+
+  for (int64_t offset = 0; offset < n_rows; offset += max_batch) {
+    const int64_t batch_rows = std::min<int64_t>(max_batch, n_rows - offset);
+    const DataT* batch_data  = dataset_ptr + offset * dim;
+    if (need_copy) {
+      RAFT_CUDA_TRY(cudaMemcpyAsync(d_batch.data(),
+                                    batch_data,
+                                    static_cast<size_t>(batch_rows * dim) * sizeof(DataT),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      batch_data = d_batch.data();
+    }
+    uint32_t* labels_ptr = nullptr;
+    if (inline_vq_labels) {
+      labels_ptr = tmp_labels.data();
+    } else if (!vq_labels.empty() && !vq_centers.empty()) {
+      labels_ptr = vq_labels.data_handle() + offset;
+    }
+    launch_batch(batch_data, batch_rows, labels_ptr, codes.data_handle() + offset * codes_rowlen);
+  }
+}
+
+void process_and_fill_codes_subspaces_host(
+  const raft::resources& res,
+  const cuvs::neighbors::vpq_params& vp,
+  const float* dataset_ptr,
+  int64_t n_rows,
+  int64_t dim,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> pq_centers,
+  raft::device_matrix_view<const float, uint32_t, raft::row_major> vq_centers,
+  raft::device_vector_view<uint32_t, int64_t> vq_labels,
+  raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes)
+{
+  const int64_t pq_dim   = vp.pq_dim;
+  const uint32_t pq_bits = vp.pq_bits;
+  RAFT_EXPECTS(pq_bits >= 4 && pq_bits <= 16,
+               "Invalid pq_bits (%u), the value must be within [4, 16]",
+               pq_bits);
+  const int64_t codes_rowlen = raft::div_rounding_up_safe<int64_t>(pq_dim * pq_bits, 8);
+  RAFT_EXPECTS(codes.extent(0) == n_rows,
+               "Codes matrix must have the same number of rows as the input dataset");
+  RAFT_EXPECTS(codes.extent(1) == codes_rowlen,
+               "Codes matrix must have the same number of columns as the input dataset");
+
+  auto stream                           = raft::resource::get_cuda_stream(res);
+  constexpr uint32_t kBlockSize         = 512u;
+  constexpr int64_t kMaxBatchSize       = 131072;
+  constexpr uint32_t kMaxSharedMemBytes = 16384u;
+  const uint32_t threads_per_vec        = (pq_bits == 4u) ? 16u : 32u;
+  const uint32_t num_subwarps           = kBlockSize / threads_per_vec;
+  const uint32_t pq_len                 = pq_centers.extent(1);
+  uint32_t smem_bytes = (pq_len <= threads_per_vec) ? 0u : (num_subwarps * pq_len * sizeof(float));
+  if (smem_bytes > kMaxSharedMemBytes) { smem_bytes = 0u; }
+
+  const float* vq_centers_ptr = vq_centers.empty() ? nullptr : vq_centers.data_handle();
+  const bool need_copy        = is_host_only(dataset_ptr);
+  const bool need_batch       = n_rows > kMaxBatchSize;
+
+  auto launch_batch = [&](const float* batch_data,
+                          int64_t batch_rows,
+                          uint32_t* batch_labels_ptr,
+                          uint8_t* batch_codes_ptr) {
+    if (batch_labels_ptr != nullptr && !vq_centers.empty()) {
+      predict_vq_labels<float>(
+        res,
+        batch_data,
+        batch_rows,
+        dim,
+        vq_centers,
+        raft::make_device_vector_view<uint32_t, int64_t>(batch_labels_ptr, batch_rows));
+    }
+    RAFT_CUDA_TRY(launch_process_and_fill_codes_subspaces(batch_codes_ptr,
+                                                          batch_rows,
+                                                          codes_rowlen,
+                                                          batch_data,
+                                                          dim,
+                                                          pq_centers.data_handle(),
+                                                          pq_len,
+                                                          vq_centers_ptr,
+                                                          batch_labels_ptr,
+                                                          pq_bits,
+                                                          smem_bytes,
+                                                          stream.get()));
+  };
+
+  if (!need_copy && !need_batch) {
+    uint32_t* labels_ptr =
+      (!vq_labels.empty() && !vq_centers.empty()) ? vq_labels.data_handle() : nullptr;
+    launch_batch(dataset_ptr, n_rows, labels_ptr, codes.data_handle());
+    return;
+  }
+
+  const int64_t max_batch = std::min<int64_t>(n_rows, kMaxBatchSize);
+  auto ws_mr              = raft::resource::get_workspace_resource_ref(res);
+  rmm::device_uvector<float> d_batch(
+    need_copy ? static_cast<size_t>(max_batch * dim) : 0, stream, ws_mr);
+
+  for (int64_t offset = 0; offset < n_rows; offset += max_batch) {
+    const int64_t batch_rows = std::min<int64_t>(max_batch, n_rows - offset);
+    const float* batch_data  = dataset_ptr + offset * dim;
+    if (need_copy) {
+      RAFT_CUDA_TRY(cudaMemcpyAsync(d_batch.data(),
+                                    batch_data,
+                                    static_cast<size_t>(batch_rows * dim) * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      batch_data = d_batch.data();
+    }
+    uint32_t* labels_ptr =
+      (!vq_labels.empty() && !vq_centers.empty()) ? (vq_labels.data_handle() + offset) : nullptr;
+    launch_batch(batch_data, batch_rows, labels_ptr, codes.data_handle() + offset * codes_rowlen);
+  }
+}
+
+quantizer<float> build_float(
+  raft::resources const& res, const params p, const float* dataset_ptr, int64_t n_rows, int64_t dim)
+{
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "preprocessing::quantize::pq::build(%zu, %u, %u, %u)",
+    static_cast<size_t>(n_rows),
+    static_cast<uint32_t>(dim),
+    p.pq_bits,
+    p.pq_dim);
+  RAFT_EXPECTS(
+    p.pq_bits >= 4 && p.pq_bits <= 16, "PQ bits must be within [4, 16], got %u", p.pq_bits);
+  RAFT_EXPECTS(get_kmeans_metric(p) == cuvs::distance::DistanceType::L2Expanded,
+               "KMeans metric must be L2Expanded");
+  std::visit(
+    [&](auto const& kp) {
+      using KP = std::decay_t<decltype(kp)>;
+      if constexpr (std::is_same_v<KP, cuvs::cluster::kmeans::params>) {
+        RAFT_EXPECTS(kp.init != cuvs::cluster::kmeans::params::InitMethod::Array,
+                     "Array initialization is not supported for PQ training");
+      }
+    },
+    p.kmeans_params);
+
+  auto filled = p;
+  fill_missing_params_heuristics(filled, static_cast<size_t>(n_rows), static_cast<size_t>(dim));
+  auto vp           = to_vpq_params(filled);
+  auto vq_code_book = raft::make_device_matrix<float, uint32_t, raft::row_major>(res, 0, 0);
+  if (filled.use_vq) { vq_code_book = train_vq_float<float>(res, vp, dataset_ptr, n_rows, dim); }
+  auto empty_codes  = raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, 0, 0);
+  auto pq_code_book = raft::make_device_matrix<float, uint32_t, raft::row_major>(res, 0, 0);
+  if (filled.use_subspaces) {
+    pq_code_book = train_pq_subspaces_float(
+      res, filled, dataset_ptr, n_rows, dim, raft::make_const_mdspan(vq_code_book.view()));
+  } else {
+    pq_code_book = train_pq_float<float>(
+      res, filled, dataset_ptr, n_rows, dim, raft::make_const_mdspan(vq_code_book.view()));
+  }
+  return {filled,
+          cuvs::neighbors::device_vpq_dataset<float, int64_t>{
+            std::move(empty_codes), {std::move(vq_code_book), std::move(pq_code_book)}}};
+}
+
+void transform_float(raft::resources const& res,
+                     const quantizer<float>& quant,
+                     const float* dataset_ptr,
+                     int64_t n_rows,
+                     int64_t dim,
+                     raft::device_matrix_view<uint8_t, int64_t> codes_out,
+                     std::optional<raft::device_vector_view<uint32_t, int64_t>> vq_labels)
+{
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "preprocessing::quantize::pq::transform(%zu, %zu, %zu)",
+    static_cast<size_t>(n_rows),
+    static_cast<size_t>(dim),
+    static_cast<size_t>(codes_out.extent(1)));
+  RAFT_EXPECTS(codes_out.extent(0) == n_rows,
+               "Output matrix must have the same number of rows as the input dataset");
+  RAFT_EXPECTS(codes_out.extent(1) == get_quantized_dim(quant.params_quantizer),
+               "Output matrix doesn't have the correct number of columns");
+  RAFT_EXPECTS(quant.params_quantizer.pq_bits >= 4 && quant.params_quantizer.pq_bits <= 16,
+               "PQ bits must be within [4, 16]");
+
+  auto vq_centers = quant.vpq_codebooks.const_manifest_view().vq_code_book;
+  auto pq_centers = quant.vpq_codebooks.const_manifest_view().pq_code_book;
+  auto vq_labels_view =
+    vq_labels.value_or(raft::make_device_vector_view<uint32_t, int64_t>(nullptr, 0));
+
+  if (quant.params_quantizer.use_subspaces) {
+    process_and_fill_codes_subspaces_host(res,
+                                          to_vpq_params(quant.params_quantizer),
+                                          dataset_ptr,
+                                          n_rows,
+                                          dim,
+                                          pq_centers,
+                                          vq_centers,
+                                          vq_labels_view,
+                                          codes_out);
+  } else {
+    process_and_fill_codes_host<float>(res,
+                                       to_vpq_params(quant.params_quantizer),
+                                       dataset_ptr,
+                                       n_rows,
+                                       dim,
+                                       pq_centers,
+                                       vq_centers,
+                                       vq_labels_view,
+                                       codes_out,
+                                       false);
+  }
+}
+
+template <typename DataT>
+auto vpq_build_half_impl(const raft::resources& res,
+                         const cuvs::neighbors::vpq_params& in_params,
+                         const DataT* dataset_ptr,
+                         int64_t n_rows,
+                         int64_t dim) -> cuvs::neighbors::device_vpq_dataset<half, int64_t>
+{
+  auto ps        = fill_missing_vpq_params(in_params, n_rows, dim);
+  auto pq_params = make_pq_params_from_vpq(ps, static_cast<uint64_t>(n_rows));
+
+  auto vq_code_book = train_vq_float<DataT>(res, ps, dataset_ptr, n_rows, dim);
+  auto pq_code_book = train_pq_float<DataT>(
+    res, pq_params, dataset_ptr, n_rows, dim, raft::make_const_mdspan(vq_code_book.view()));
+
+  const int64_t codes_rowlen =
+    static_cast<int64_t>(sizeof(uint32_t)) *
+    (1 + raft::div_rounding_up_safe<int64_t>(static_cast<int64_t>(ps.pq_dim) * ps.pq_bits,
+                                             static_cast<int64_t>(8 * sizeof(uint32_t))));
+  auto codes =
+    raft::make_device_matrix<uint8_t, int64_t, raft::row_major>(res, n_rows, codes_rowlen);
+
+  process_and_fill_codes_host<DataT>(res,
+                                     ps,
+                                     dataset_ptr,
+                                     n_rows,
+                                     dim,
+                                     raft::make_const_mdspan(pq_code_book.view()),
+                                     raft::make_const_mdspan(vq_code_book.view()),
+                                     raft::make_device_vector_view<uint32_t, int64_t>(nullptr, 0),
+                                     codes.view(),
+                                     true);
+
+  auto stream       = raft::resource::get_cuda_stream(res).get();
+  auto to_half_book = [&](const raft::device_matrix<float, uint32_t, raft::row_major>& book) {
+    auto stored = raft::make_device_matrix<half, uint32_t>(res, book.extent(0), book.extent(1));
+    RAFT_CUDA_TRY(launch_float_to_half(
+      book.data_handle(), static_cast<int64_t>(book.size()), stored.data_handle(), stream));
+    return stored;
+  };
+  return cuvs::neighbors::device_vpq_dataset<half, int64_t>{
+    std::move(codes), {to_half_book(vq_code_book), to_half_book(pq_code_book)}};
+}
+
+template <typename T>
+auto train_from_rows(raft::resources const& res,
+                     cuvs::neighbors::vpq_params const& params,
+                     T const* src_ptr,
+                     int64_t n_rows,
+                     int64_t dim,
+                     int64_t stride) -> cuvs::neighbors::device_vpq_dataset<half, int64_t>
+{
+  auto const* device_ptr = raft::get_pointer_memory_info(src_ptr).device_pointer;
+  if (device_ptr == nullptr) {
+    RAFT_EXPECTS(stride == dim, "make_vpq_dataset: host input must be tightly packed");
+    return vpq_build_half_impl<T>(res, params, src_ptr, n_rows, dim);
+  }
+  if (stride != dim) {
+    auto dense = raft::make_device_matrix<T, int64_t>(res, n_rows, dim);
+    copy_strided_rows_to_device(dense.data_handle(),
+                                dim,
+                                device_ptr,
+                                stride,
+                                dim,
+                                n_rows,
+                                raft::resource::get_cuda_stream(res).get());
+    return vpq_build_half_impl<T>(res, params, dense.data_handle(), n_rows, dim);
+  }
+  return vpq_build_half_impl<T>(res, params, device_ptr, n_rows, dim);
+}
+
+}  // namespace
+
+auto vpq_train_from_rows(raft::resources const& res,
+                         cuvs::neighbors::vpq_params const& params,
+                         void const* src_ptr,
+                         cudaDataType_t dtype,
+                         int64_t n_rows,
+                         int64_t dim,
+                         int64_t stride) -> cuvs::neighbors::device_vpq_dataset<half, int64_t>
+{
+  switch (dtype) {
+    case CUDA_R_32F:
+      return train_from_rows(res, params, static_cast<float const*>(src_ptr), n_rows, dim, stride);
+    case CUDA_R_16F:
+      return train_from_rows(res, params, static_cast<half const*>(src_ptr), n_rows, dim, stride);
+    case CUDA_R_8I:
+      return train_from_rows(res, params, static_cast<int8_t const*>(src_ptr), n_rows, dim, stride);
+    case CUDA_R_8U:
+      return train_from_rows(
+        res, params, static_cast<uint8_t const*>(src_ptr), n_rows, dim, stride);
+    default:
+      RAFT_FAIL("make_vpq_dataset: unsupported dataset element type %d", static_cast<int>(dtype));
+  }
+}
+
+}  // namespace detail
+
+quantizer<float> build(raft::resources const& res,
+                       const params p,
+                       raft::device_matrix_view<const float, int64_t> dataset)
+{
+  return detail::build_float(res, p, dataset.data_handle(), dataset.extent(0), dataset.extent(1));
+}
+
+quantizer<float> build(raft::resources const& res,
+                       const params p,
+                       raft::host_matrix_view<const float, int64_t> dataset)
+{
+  return detail::build_float(res, p, dataset.data_handle(), dataset.extent(0), dataset.extent(1));
+}
+
+void transform(raft::resources const& res,
+               const quantizer<float>& quant,
+               raft::device_matrix_view<const float, int64_t> dataset,
+               raft::device_matrix_view<uint8_t, int64_t> codes_out,
+               std::optional<raft::device_vector_view<uint32_t, int64_t>> vq_labels)
+{
+  detail::transform_float(
+    res, quant, dataset.data_handle(), dataset.extent(0), dataset.extent(1), codes_out, vq_labels);
+}
+
+void transform(raft::resources const& res,
+               const quantizer<float>& quant,
+               raft::host_matrix_view<const float, int64_t> dataset,
+               raft::device_matrix_view<uint8_t, int64_t> codes_out,
+               std::optional<raft::device_vector_view<uint32_t, int64_t>> vq_labels)
+{
+  detail::transform_float(
+    res, quant, dataset.data_handle(), dataset.extent(0), dataset.extent(1), codes_out, vq_labels);
+}
+
+void inverse_transform(raft::resources const& res,
+                       const quantizer<float>& quant,
+                       raft::device_matrix_view<const uint8_t, int64_t> pq_codes,
+                       raft::device_matrix_view<float, int64_t> out,
+                       std::optional<raft::device_vector_view<const uint32_t, int64_t>> vq_labels)
+{
+  raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
+    "preprocessing::quantize::pq::inverse_transform(%zu, %zu, %zu)",
+    static_cast<size_t>(pq_codes.extent(0)),
+    static_cast<size_t>(pq_codes.extent(1)),
+    static_cast<size_t>(out.extent(1)));
+  RAFT_EXPECTS(out.extent(0) == pq_codes.extent(0),
+               "Output matrix must have the same number of rows as the input codes");
+  RAFT_EXPECTS(pq_codes.extent(1) == get_quantized_dim(quant.params_quantizer),
+               "Codes matrix doesn't have the correct number of columns");
+  RAFT_EXPECTS(quant.params_quantizer.pq_bits >= 4 && quant.params_quantizer.pq_bits <= 16,
+               "PQ bits must be within [4, 16]");
+
+  auto pq_centers     = quant.vpq_codebooks.const_manifest_view().pq_code_book;
+  auto vq_centers     = quant.vpq_codebooks.const_manifest_view().vq_code_book;
+  const uint32_t* lbl = vq_labels.has_value() ? vq_labels->data_handle() : nullptr;
+  RAFT_CUDA_TRY(
+    detail::launch_reconstruct_vectors(pq_codes.data_handle(),
+                                       out.extent(0),
+                                       pq_codes.extent(1),
+                                       out.data_handle(),
+                                       out.extent(1),
+                                       pq_centers.data_handle(),
+                                       pq_centers.extent(1),
+                                       vq_centers.empty() ? nullptr : vq_centers.data_handle(),
+                                       lbl,
+                                       quant.params_quantizer.pq_bits,
+                                       quant.params_quantizer.use_subspaces,
+                                       raft::resource::get_cuda_stream(res).get()));
+}
+
+#define CUVS_INST_VPQ_BUILD(T)                                                               \
+  auto vpq_build(const raft::resources& res,                                                 \
+                 const cuvs::neighbors::vpq_params& params,                                  \
+                 const raft::host_matrix_view<const T, int64_t, raft::row_major>& dataset)   \
+  {                                                                                          \
+    return detail::vpq_build_half_impl<T>(                                                   \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1));             \
+  }                                                                                          \
+  auto vpq_build(const raft::resources& res,                                                 \
+                 const cuvs::neighbors::vpq_params& params,                                  \
+                 const raft::device_matrix_view<const T, int64_t, raft::row_major>& dataset) \
+  {                                                                                          \
+    return detail::vpq_build_half_impl<T>(                                                   \
+      res, params, dataset.data_handle(), dataset.extent(0), dataset.extent(1));             \
+  }
+
+CUVS_INST_VPQ_BUILD(float);
+CUVS_INST_VPQ_BUILD(half);
+CUVS_INST_VPQ_BUILD(int8_t);
+CUVS_INST_VPQ_BUILD(uint8_t);
+
+#undef CUVS_INST_VPQ_BUILD
+
+}  // namespace cuvs::preprocessing::quantize::pq
+
+namespace cuvs::preprocessing::quantize::binary {
+namespace {
+
+template <class T>
+inline bool is_positive_host(const T& a)
+{
+  if constexpr (std::is_same_v<T, half>) {
+    return static_cast<float>(a) > 0.0f;
+  } else {
+    return a > T{0};
+  }
+}
+
+template <typename T>
+auto train_device_impl(raft::resources const& res,
+                       const params& p,
+                       raft::device_matrix_view<const T, int64_t> dataset) -> quantizer<T>
+{
+  using quantizer_t          = quantizer<T>;
+  const size_t dataset_size  = dataset.extent(0);
+  const uint32_t dataset_dim = dataset.extent(1);
+  if (p.threshold == bit_threshold::zero) { return quantizer_t(dataset_dim); }
+
+  auto stream        = raft::resource::get_cuda_stream(res);
+  auto mr            = raft::resource::get_workspace_resource_ref(res);
+  auto threshold_vec = raft::make_device_vector<T, int64_t>(res, dataset_dim);
+  auto threshold_ptr = threshold_vec.data_handle();
+
+  if (p.threshold == bit_threshold::mean) {
+    if constexpr (!std::is_same_v<T, half>) {
+      cuvs::core::detail::column_mean(res, dataset, threshold_ptr);
+    } else {
+      auto f32_result_vec = raft::make_device_mdarray<float, int64_t>(
+        res, mr, raft::make_extents<int64_t>(dataset_dim));
+      RAFT_CUDA_TRY(cudaMemsetAsync(
+        f32_result_vec.data_handle(), 0, sizeof(float) * dataset_dim, stream.get()));
+      detail::launch_col_mean_f16_in_f32(threshold_ptr,
+                                         f32_result_vec.data_handle(),
+                                         dataset.data_handle(),
+                                         dataset_dim,
+                                         dataset_dim,
+                                         dataset_size,
+                                         stream.get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+  } else if (p.threshold == bit_threshold::sampling_median) {
+    RAFT_EXPECTS(p.sampling_ratio > 0 && p.sampling_ratio <= 1,
+                 "The sampling ratio must be within the range (0, 1].");
+    const size_t num_samples =
+      std::max(
+        raft::div_rounding_up_safe(static_cast<size_t>(dataset_size * p.sampling_ratio), 2lu) * 2lu,
+        2lu) -
+      1;
+    const size_t data_size_per_vector = sizeof(T) * dataset_dim * 2;
+    const uint32_t max_dim_chunk =
+      std::min(std::max(1lu, raft::resource::get_workspace_free_bytes(res) / data_size_per_vector),
+               static_cast<std::size_t>(dataset_dim));
+
+    raft::random::RngState rng(29837lu);
+    auto sampled_dataset_chunk = raft::make_device_mdarray<T, int64_t>(
+      res, mr, raft::make_extents<int64_t>(num_samples, max_dim_chunk));
+    auto transposed_sampled_dataset_chunk = raft::make_device_mdarray<T, int64_t>(
+      res, mr, raft::make_extents<int64_t>(max_dim_chunk > 1 ? max_dim_chunk : 0u, num_samples));
+    for (uint32_t dim_offset = 0; dim_offset < dataset_dim; dim_offset += max_dim_chunk) {
+      const auto dim_chunk = std::min(max_dim_chunk, dataset_dim - dim_offset);
+
+      auto sampled_view =
+        raft::make_device_matrix_view<T, int64_t>(sampled_dataset_chunk.data_handle(),
+                                                  static_cast<int64_t>(num_samples),
+                                                  static_cast<int64_t>(dim_chunk));
+      cuvs::core::detail::sample_rows(
+        res,
+        rng,
+        raft::make_device_strided_matrix_view<const T, int64_t>(
+          dataset.data_handle() + dim_offset, dataset_size, dim_chunk, dataset_dim),
+        sampled_view);
+
+      detail::launch_column_medians<T>(sampled_dataset_chunk.data_handle(),
+                                       transposed_sampled_dataset_chunk.data_handle(),
+                                       threshold_ptr + dim_offset,
+                                       num_samples,
+                                       dim_chunk,
+                                       stream.get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+  }
+  return quantizer_t(std::move(threshold_vec));
+}
+
+template <typename T>
+auto train_host_impl(raft::resources const& res,
+                     const params& p,
+                     raft::host_matrix_view<const T, int64_t> dataset) -> quantizer<T>
+{
+  using quantizer_t          = quantizer<T>;
+  const uint32_t dataset_dim = dataset.extent(1);
+  const size_t dataset_size  = dataset.extent(0);
+  if (p.threshold == bit_threshold::zero) { return quantizer_t(dataset_dim); }
+
+  auto stream           = raft::resource::get_cuda_stream(res);
+  auto device_threshold = raft::make_device_vector<T, int64_t>(res, dataset_dim);
+
+  using compute_t = std::conditional_t<std::is_same_v<half, T>, float, T>;
+  std::vector<compute_t> host_threshold_vec(dataset_dim);
+  auto threshold_ptr = host_threshold_vec.data();
+
+  if (p.threshold == bit_threshold::mean) {
+    for (uint32_t j = 0; j < dataset_dim; j++) {
+      threshold_ptr[j] = 0;
+    }
+#pragma omp parallel for reduction(+ : threshold_ptr[ : dataset_dim])
+    for (size_t i = 0; i < dataset_size; i++) {
+      for (uint32_t j = 0; j < dataset_dim; j++) {
+        threshold_ptr[j] += static_cast<compute_t>(dataset.data_handle()[i * dataset_dim + j]);
+      }
+    }
+    for (uint32_t j = 0; j < dataset_dim; j++) {
+      threshold_ptr[j] /= dataset_size;
+    }
+  } else if (p.threshold == bit_threshold::sampling_median) {
+    RAFT_EXPECTS(p.sampling_ratio > 0 && p.sampling_ratio <= 1,
+                 "The sampling ratio must be within the range (0, 1].");
+
+    const size_t num_samples =
+      std::max(
+        raft::div_rounding_up_safe(static_cast<size_t>(dataset_size * p.sampling_ratio), 2lu) * 2lu,
+        2lu) -
+      1;
+
+    size_t stride_prime_list[] = {611323lu, 611333lu, 611389lu, 611393};
+    uint32_t prime_i           = 0;
+    while (dataset_size % stride_prime_list[prime_i] == 0) {
+      prime_i++;
+    }
+    const auto stride = stride_prime_list[prime_i];
+
+    auto sampled_dataset = raft::make_host_matrix<compute_t, int64_t>(dataset_dim, num_samples);
+#pragma omp parallel for
+    for (size_t out_i = 0; out_i < num_samples; out_i++) {
+      const auto in_i = (out_i * stride) % dataset_size;
+      for (uint32_t j = 0; j < dataset_dim; j++) {
+        sampled_dataset.data_handle()[j * num_samples + out_i] =
+          static_cast<compute_t>(dataset.data_handle()[in_i * dataset_dim + j]);
+      }
+    }
+
+#pragma omp parallel for
+    for (uint32_t j = 0; j < dataset_dim; j++) {
+      auto start_ptr = sampled_dataset.data_handle() + j * num_samples;
+      std::sort(start_ptr, start_ptr + num_samples);
+      threshold_ptr[j] = start_ptr[(num_samples - 1) / 2];
+    }
+  }
+
+  if constexpr (std::is_same_v<T, compute_t>) {
+    RAFT_CUDA_TRY(cudaMemcpyAsync(device_threshold.data_handle(),
+                                  host_threshold_vec.data(),
+                                  static_cast<size_t>(dataset_dim) * sizeof(T),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    raft::resource::sync_stream(res);
+  } else {
+    auto mr         = raft::resource::get_workspace_resource_ref(res);
+    auto casted_vec = raft::make_device_mdarray<compute_t, int64_t>(
+      res, mr, raft::make_extents<int64_t>(dataset_dim));
+    RAFT_CUDA_TRY(cudaMemcpyAsync(casted_vec.data_handle(),
+                                  host_threshold_vec.data(),
+                                  static_cast<size_t>(dataset_dim) * sizeof(compute_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    detail::launch_cast_float_to_half(
+      device_threshold.data_handle(), casted_vec.data_handle(), dataset_dim, stream.get());
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    raft::resource::sync_stream(res);
+  }
+  return quantizer_t(std::move(device_threshold));
+}
+
+template <typename T, typename QuantI>
+void transform_device_impl(raft::resources const& res,
+                           const quantizer<T>& q,
+                           raft::device_matrix_view<const T, int64_t> dataset,
+                           raft::device_matrix_view<QuantI, int64_t> out)
+{
+  const uint32_t bits_per_pack   = sizeof(QuantI) * 8;
+  const uint32_t dataset_dim     = dataset.extent(1);
+  const uint32_t out_dim         = out.extent(1);
+  const size_t dataset_size      = dataset.extent(0);
+  const size_t out_dataset_size  = out.extent(0);
+  const uint32_t minimul_out_dim = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
+  RAFT_EXPECTS(out_dim >= minimul_out_dim,
+               "The quantized dataset dimension must be larger or equal to "
+               "%u but is %u passed",
+               minimul_out_dim,
+               out_dim);
+  RAFT_EXPECTS(out_dataset_size >= dataset_size,
+               "The quantized dataset size must be larger or equal to "
+               "the input dataset size (%lu) but is %lu passed",
+               dataset_size,
+               out_dataset_size);
+  const T* threshold_ptr = nullptr;
+  if (const auto* threshold = std::get_if<1>(&q.value)) {
+    threshold_ptr = threshold->data_handle();
+  }
+
+  detail::launch_binary_quantization<T>(dataset.data_handle(),
+                                        static_cast<uint32_t>(dataset.stride(0)),
+                                        threshold_ptr,
+                                        dataset_size,
+                                        dataset_dim,
+                                        out.data_handle(),
+                                        static_cast<uint32_t>(out.stride(0)),
+                                        raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template <typename T, typename QuantI>
+void transform_host_impl(raft::resources const& res,
+                         const quantizer<T>& q,
+                         raft::host_matrix_view<const T, int64_t> dataset,
+                         raft::host_matrix_view<QuantI, int64_t> out)
+{
+  const uint32_t bits_per_pack   = sizeof(QuantI) * 8;
+  const uint32_t dataset_dim     = dataset.extent(1);
+  const uint32_t out_dim         = out.extent(1);
+  const size_t dataset_size      = dataset.extent(0);
+  const size_t out_dataset_size  = out.extent(0);
+  const uint32_t minimul_out_dim = raft::div_rounding_up_safe(dataset_dim, bits_per_pack);
+  RAFT_EXPECTS(out_dim >= minimul_out_dim,
+               "The quantized dataset dimension must be larger or equal to "
+               "%u but is %u passed",
+               minimul_out_dim,
+               out_dim);
+  RAFT_EXPECTS(out_dataset_size >= dataset_size,
+               "The quantized dataset size must be larger or equal to "
+               "the input dataset size (%lu) but is %lu passed",
+               dataset_size,
+               out_dataset_size);
+
+  using compute_t          = std::conditional_t<std::is_same_v<half, T>, float, T>;
+  auto threshold_vec       = raft::make_host_vector<compute_t, int64_t>(0);
+  compute_t* threshold_ptr = nullptr;
+
+  if (const auto* device_threshold = std::get_if<1>(&q.value)) {
+    auto stream   = raft::resource::get_cuda_stream(res);
+    threshold_vec = raft::make_host_vector<compute_t, int64_t>(dataset_dim);
+    threshold_ptr = threshold_vec.data_handle();
+
+    if constexpr (std::is_same_v<compute_t, T>) {
+      RAFT_CUDA_TRY(cudaMemcpyAsync(threshold_ptr,
+                                    device_threshold->data_handle(),
+                                    static_cast<size_t>(dataset_dim) * sizeof(T),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+    } else {
+      auto mr         = raft::resource::get_workspace_resource_ref(res);
+      auto casted_vec = raft::make_device_mdarray<float, int64_t>(
+        res, mr, raft::make_extents<int64_t>(dataset_dim));
+      detail::launch_cast_half_to_float(
+        casted_vec.data_handle(), device_threshold->data_handle(), dataset_dim, stream.get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      RAFT_CUDA_TRY(cudaMemcpyAsync(threshold_ptr,
+                                    casted_vec.data_handle(),
+                                    static_cast<size_t>(dataset_dim) * sizeof(float),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+    }
+    raft::resource::sync_stream(res);
+  }
+
+#pragma omp parallel for collapse(2)
+  for (size_t i = 0; i < dataset_size; ++i) {
+    for (uint32_t out_j = 0; out_j < out_dim; ++out_j) {
+      if (out_j >= minimul_out_dim) {
+        out(i, out_j) = 0;
+        continue;
+      }
+      QuantI pack = 0;
+      for (uint32_t pack_j = 0; pack_j < bits_per_pack; ++pack_j) {
+        const uint32_t in_j = out_j * bits_per_pack + pack_j;
+        if (in_j < dataset_dim) {
+          if (threshold_ptr == nullptr) {
+            if (is_positive_host(dataset(i, in_j))) { pack |= (1u << pack_j); }
+          } else {
+            if (is_positive_host(static_cast<compute_t>(dataset(i, in_j)) - threshold_ptr[in_j])) {
+              pack |= (1u << pack_j);
+            }
+          }
+        }
+      }
+      out(i, out_j) = pack;
+    }
+  }
+}
+
+}  // namespace
+
+#define CUVS_INST_QUANTIZATION(T, QuantI)                                                \
+  auto train(raft::resources const& res,                                                 \
+             const params params,                                                        \
+             raft::host_matrix_view<const T, int64_t> dataset) -> quantizer<T>           \
+  {                                                                                      \
+    return train_host_impl(res, params, dataset);                                        \
+  }                                                                                      \
+  auto train(raft::resources const& res,                                                 \
+             const params params,                                                        \
+             raft::device_matrix_view<const T, int64_t> dataset) -> quantizer<T>         \
+  {                                                                                      \
+    return train_device_impl(res, params, dataset);                                      \
+  }                                                                                      \
+  void transform(raft::resources const& res,                                             \
+                 const cuvs::preprocessing::quantize::binary::quantizer<T>& quantizer,   \
+                 raft::device_matrix_view<const T, int64_t> dataset,                     \
+                 raft::device_matrix_view<QuantI, int64_t> out)                          \
+  {                                                                                      \
+    transform_device_impl(res, quantizer, dataset, out);                                 \
+  }                                                                                      \
+  void transform(raft::resources const& res,                                             \
+                 const cuvs::preprocessing::quantize::binary::quantizer<T>& quantizer,   \
+                 raft::host_matrix_view<const T, int64_t> dataset,                       \
+                 raft::host_matrix_view<QuantI, int64_t> out)                            \
+  {                                                                                      \
+    transform_host_impl(res, quantizer, dataset, out);                                   \
+  }                                                                                      \
+  void transform(raft::resources const& res,                                             \
+                 raft::device_matrix_view<const T, int64_t> dataset,                     \
+                 raft::device_matrix_view<QuantI, int64_t> out)                          \
+  {                                                                                      \
+    cuvs::preprocessing::quantize::binary::params params{                                \
+      .threshold = cuvs::preprocessing::quantize::binary::bit_threshold::zero};          \
+    auto quantizer = cuvs::preprocessing::quantize::binary::train(res, params, dataset); \
+    transform_device_impl(res, quantizer, dataset, out);                                 \
+  }                                                                                      \
+  void transform(raft::resources const& res,                                             \
+                 raft::host_matrix_view<const T, int64_t> dataset,                       \
+                 raft::host_matrix_view<QuantI, int64_t> out)                            \
+  {                                                                                      \
+    cuvs::preprocessing::quantize::binary::params params{                                \
+      .threshold = cuvs::preprocessing::quantize::binary::bit_threshold::zero};          \
+    auto quantizer = cuvs::preprocessing::quantize::binary::train(res, params, dataset); \
+    transform_host_impl(res, quantizer, dataset, out);                                   \
+  }
+
+CUVS_INST_QUANTIZATION(double, uint8_t);
+CUVS_INST_QUANTIZATION(float, uint8_t);
+CUVS_INST_QUANTIZATION(half, uint8_t);
+
+#undef CUVS_INST_QUANTIZATION
+
+}  // namespace cuvs::preprocessing::quantize::binary
+
+namespace cuvs::preprocessing::quantize::scalar {
+
+#define CUVS_INST_QUANTIZATION(T, QuantI)                                         \
+  auto train(raft::resources const& res,                                          \
+             const params params,                                                 \
+             raft::device_matrix_view<const T, int64_t> dataset) -> quantizer<T>  \
+  {                                                                               \
+    return detail::train(res, params, dataset);                                   \
+  }                                                                               \
+  auto train(raft::resources const& res,                                          \
+             const params params,                                                 \
+             raft::host_matrix_view<const T, int64_t> dataset) -> quantizer<T>    \
+  {                                                                               \
+    return detail::train(res, params, dataset);                                   \
+  }                                                                               \
+  void transform(raft::resources const& res,                                      \
+                 const quantizer<T>& quantizer,                                   \
+                 raft::device_matrix_view<const T, int64_t> dataset,              \
+                 raft::device_matrix_view<QuantI, int64_t> out)                   \
+  {                                                                               \
+    detail::transform(res, quantizer, dataset, out);                              \
+  }                                                                               \
+  void transform(raft::resources const& res,                                      \
+                 const quantizer<T>& quantizer,                                   \
+                 raft::host_matrix_view<const T, int64_t> dataset,                \
+                 raft::host_matrix_view<QuantI, int64_t> out)                     \
+  {                                                                               \
+    detail::transform(res, quantizer, dataset, out);                              \
+  }                                                                               \
+  void inverse_transform(raft::resources const& res,                              \
+                         const quantizer<T>& quantizer,                           \
+                         raft::device_matrix_view<const QuantI, int64_t> dataset, \
+                         raft::device_matrix_view<T, int64_t> out)                \
+  {                                                                               \
+    detail::inverse_transform(res, quantizer, dataset, out);                      \
+  }                                                                               \
+  void inverse_transform(raft::resources const& res,                              \
+                         const quantizer<T>& quantizer,                           \
+                         raft::host_matrix_view<const QuantI, int64_t> dataset,   \
+                         raft::host_matrix_view<T, int64_t> out)                  \
+  {                                                                               \
+    detail::inverse_transform(res, quantizer, dataset, out);                      \
+  }                                                                               \
+  template struct quantizer<T>;
+
+CUVS_INST_QUANTIZATION(double, int8_t);
+CUVS_INST_QUANTIZATION(float, int8_t);
+CUVS_INST_QUANTIZATION(half, int8_t);
+
+#undef CUVS_INST_QUANTIZATION
+
+}  // namespace cuvs::preprocessing::quantize::scalar
+
 #include "../detail/jit_lto/TileAlgorithmPlanner.cpp"

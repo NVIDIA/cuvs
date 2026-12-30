@@ -1486,13 +1486,12 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}
     src/neighbors/gpipnn_build.cu
-    src/preprocessing/quantize/scalar.cu
-    src/preprocessing/quantize/binary.cu
-    src/preprocessing/quantize/pq.cu
-    src/preprocessing/quantize/bbq.cu
     src/preprocessing/preprocessing_misc.cpp
+    src/preprocessing/preprocessing_small_kernels.cu
+    src/preprocessing/quantize/bbq_kernels.cu
     src/preprocessing/quantize/detail/rabitq/quantize.cu
     src/preprocessing/quantize/detail/rabitq/rotator.cu
+    src/preprocessing/quantize/pq_kernels.cu
     src/preprocessing/spectral/spectral_embedding_f32.cu
     src/preprocessing/spectral/spectral_embedding_f64.cu
     ${select_k_inst_files}

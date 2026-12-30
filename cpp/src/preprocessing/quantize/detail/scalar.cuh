@@ -5,38 +5,41 @@
 
 #pragma once
 
+#include "../../../core/detail/shared_primitives.hpp"
+#include "scalar_kernels.hpp"
 #include <cuvs/preprocessing/quantize/scalar.hpp>
-#include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/error.hpp>
 #include <raft/core/host_mdspan.hpp>
-#include <raft/core/operators.hpp>
+#include <raft/core/logger.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/dry_run_flag.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
-#include <cub/device/device_merge_sort.cuh>
+#include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <tuple>
+#include <type_traits>
 
 namespace cuvs::preprocessing::quantize::scalar::detail {
 
 template <class T>
-_RAFT_HOST_DEVICE bool fp_lt(const T& a, const T& b)
+inline bool fp_lt(const T& a, const T& b)
 {
-  return a < b;
+  if constexpr (std::is_same_v<T, half>) {
+    return static_cast<float>(a) < static_cast<float>(b);
+  } else {
+    return a < b;
+  }
 }
-
-template <>
-_RAFT_HOST_DEVICE bool fp_lt(const half& a, const half& b)
-{
-  return static_cast<float>(a) < static_cast<float>(b);
-}
-
-template <class T>
-struct fp_lt_op {
-  _RAFT_HOST_DEVICE bool operator()(const T& a, const T& b) const { return fp_lt(a, b); }
-};
 
 template <typename T, typename QuantI, typename TempT = double>
 struct quantize_op {
@@ -47,7 +50,7 @@ struct quantize_op {
   const TempT scalar_;
   const TempT offset_;
 
-  constexpr explicit quantize_op(T min, T max)
+  explicit quantize_op(T min, T max)
     : min_(min),
       max_(max),
       scalar_(static_cast<TempT>(max_) > static_cast<TempT>(min_)
@@ -58,14 +61,14 @@ struct quantize_op {
   {
   }
 
-  constexpr RAFT_INLINE_FUNCTION QuantI operator()(const T& x) const
+  inline QuantI operator()(const T& x) const
   {
     if (!fp_lt(min_, x)) return q_type_min_;
     if (!fp_lt(x, max_)) return q_type_max_;
     return static_cast<QuantI>(lroundf(scalar_ * static_cast<TempT>(x) + offset_));
   }
 
-  constexpr RAFT_INLINE_FUNCTION T operator()(const QuantI& x) const
+  inline T operator()(const QuantI& x) const
   {
     return static_cast<T>((static_cast<TempT>(x) - offset_) / scalar_);
   }
@@ -77,54 +80,41 @@ std::tuple<T, T> quantile_min_max(
   raft::mdspan<const T, raft::matrix_extent<IdxT>, raft::row_major, accessor> dataset,
   double quantile)
 {
-  // settings for quantile approximation
   constexpr size_t max_num_samples = 1000000;
   constexpr int seed               = 137;
 
   cudaStream_t stream = raft::resource::get_cuda_stream(res).get();
 
-  // select subsample
   raft::random::RngState rng(seed);
   size_t n_rows        = dataset.extent(0);
   size_t dim           = dataset.extent(1);
   size_t n_sample_rows = std::min<size_t>(std::ceil(max_num_samples / dim), n_rows);
 
-  // select subsample rows (this returns device data for both device and host input)
-  auto subset = raft::matrix::sample_rows(res, rng, dataset, (IdxT)n_sample_rows);
+  auto subset =
+    cuvs::core::detail::sample_rows(res, rng, dataset, static_cast<IdxT>(n_sample_rows));
 
-  // quantile / sort element-wise and pick for now
   auto subset_size = static_cast<int64_t>(n_sample_rows * dim);
 
-  // Sort through CUB rather than thrust so that the sort workspace is queried and allocated
-  // explicitly: thrust::sort takes its temporary storage from the thrust policy, which the
-  // dry-run tracker would not see once the sort itself is skipped.
-  size_t sort_ws_bytes = 0;
-  RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
-    nullptr, sort_ws_bytes, subset.data_handle(), subset_size, fp_lt_op<T>{}, stream));
-  auto sort_ws = raft::make_device_vector<char, int64_t>(res, sort_ws_bytes);
+  size_t sort_ws_bytes = quantile_sort_workspace_bytes<T>(subset_size, stream);
+  auto sort_ws = raft::make_device_vector<char, int64_t>(res, static_cast<int64_t>(sort_ws_bytes));
   if (!raft::resource::get_dry_run_flag(res)) {
-    RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(sort_ws.data_handle(),
-                                                 sort_ws_bytes,
-                                                 subset.data_handle(),
-                                                 subset_size,
-                                                 fp_lt_op<T>{},
-                                                 stream));
+    launch_quantile_sort<T>(
+      sort_ws.data_handle(), sort_ws_bytes, subset.data_handle(), subset_size, stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 
   double half_quantile_pos = (0.5 + 0.5 * quantile) * subset_size;
-  int pos_max              = std::ceil(half_quantile_pos) - 1;
-  int pos_min              = subset_size - pos_max - 1;
+  int64_t pos_max          = static_cast<int64_t>(std::ceil(half_quantile_pos)) - 1;
+  int64_t pos_min          = subset_size - pos_max - 1;
 
-  // The copies below do not run in dry-run mode, so these placeholders are what the caller
-  // receives; they keep quantize_op's scale and offset finite.
   T minmax_h[2] = {T(0), T(1)};
-  raft::copy(res,
-             raft::make_host_scalar_view(&minmax_h[0]),
-             raft::make_device_scalar_view(subset.data_handle() + pos_min));
-  raft::copy(res,
-             raft::make_host_scalar_view(&minmax_h[1]),
-             raft::make_device_scalar_view(subset.data_handle() + pos_max));
-  raft::resource::sync_stream(res);
+  if (!raft::resource::get_dry_run_flag(res)) {
+    RAFT_CUDA_TRY(cudaMemcpyAsync(
+      &minmax_h[0], subset.data_handle() + pos_min, sizeof(T), cudaMemcpyDeviceToHost, stream));
+    RAFT_CUDA_TRY(cudaMemcpyAsync(
+      &minmax_h[1], subset.data_handle() + pos_max, sizeof(T), cudaMemcpyDeviceToHost, stream));
+    raft::resource::sync_stream(res);
+  }
   return {minmax_h[0], minmax_h[1]};
 }
 
@@ -139,9 +129,7 @@ cuvs::preprocessing::quantize::scalar::quantizer<T> train(
                params.quantile);
 
   auto [min, max] = detail::quantile_min_max(res, dataset, params.quantile);
-
   RAFT_LOG_DEBUG("quantizer train min=%lf max=%lf.", double(min), double(max));
-
   return cuvs::preprocessing::quantize::scalar::quantizer<T>{min, max};
 }
 
@@ -156,9 +144,7 @@ cuvs::preprocessing::quantize::scalar::quantizer<T> train(
                params.quantile);
 
   auto [min, max] = detail::quantile_min_max(res, dataset, params.quantile);
-
   RAFT_LOG_DEBUG("quantizer train min=%lf max=%lf.", double(min), double(max));
-
   return cuvs::preprocessing::quantize::scalar::quantizer<T>{min, max};
 }
 
@@ -168,10 +154,15 @@ void transform(raft::resources const& res,
                raft::device_matrix_view<const T, int64_t> dataset,
                raft::device_matrix_view<QuantI, int64_t> out)
 {
-  raft::linalg::map(res,
-                    out,
-                    quantize_op<T, QuantI>(quantizer.min_, quantizer.max_),
-                    raft::make_const_mdspan(dataset));
+  if (raft::resource::get_dry_run_flag(res)) { return; }
+  const int64_t n = dataset.extent(0) * dataset.extent(1);
+  launch_scalar_quantize<T, QuantI>(dataset.data_handle(),
+                                    out.data_handle(),
+                                    n,
+                                    quantizer.min_,
+                                    quantizer.max_,
+                                    raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 template <typename T, typename QuantI = int8_t>
@@ -183,7 +174,6 @@ void transform(raft::resources const& res,
   auto main_op      = quantize_op<T, QuantI>(quantizer.min_, quantizer.max_);
   size_t n_elements = dataset.extent(0) * dataset.extent(1);
 
-  // In dry-run mode the views may be unbacked or alias the shared probe buffer.
   if (raft::resource::get_dry_run_flag(res)) { return; }
 
 #pragma omp parallel for
@@ -198,10 +188,15 @@ void inverse_transform(raft::resources const& res,
                        raft::device_matrix_view<const QuantI, int64_t> dataset,
                        raft::device_matrix_view<T, int64_t> out)
 {
-  raft::linalg::map(res,
-                    out,
-                    quantize_op<T, QuantI>(quantizer.min_, quantizer.max_),
-                    raft::make_const_mdspan(dataset));
+  if (raft::resource::get_dry_run_flag(res)) { return; }
+  const int64_t n = dataset.extent(0) * dataset.extent(1);
+  launch_scalar_dequantize<T, QuantI>(dataset.data_handle(),
+                                      out.data_handle(),
+                                      n,
+                                      quantizer.min_,
+                                      quantizer.max_,
+                                      raft::resource::get_cuda_stream(res).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
 template <typename T, typename QuantI = int8_t>
@@ -213,7 +208,6 @@ void inverse_transform(raft::resources const& res,
   auto main_op      = quantize_op<T, QuantI>(quantizer.min_, quantizer.max_);
   size_t n_elements = dataset.extent(0) * dataset.extent(1);
 
-  // In dry-run mode the views may be unbacked or alias the shared probe buffer.
   if (raft::resource::get_dry_run_flag(res)) { return; }
 
 #pragma omp parallel for

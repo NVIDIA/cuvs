@@ -12,8 +12,10 @@
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
 #include "../../neighbors/ivf_flat/ivf_flat_helpers_kernels.hpp"
+#include "../../preprocessing/quantize/detail/binary_kernels.hpp"
 #include "../../preprocessing/quantize/detail/rabitq/reductions.cuh"
 #include "../../preprocessing/quantize/detail/rabitq/tight_start_constants.cuh"
+#include "../../preprocessing/quantize/detail/scalar_kernels.hpp"
 #include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
@@ -453,6 +455,92 @@ cudaError_t launch_top_1_nn_float_init(void* output,
 // Preprocessing Thrust/CUB entry points
 // ---------------------------------------------------------------------------
 
+namespace cuvs::preprocessing::quantize::binary::detail {
+namespace {
+
+struct segment_offset_op {
+  int64_t stride;
+  __host__ __device__ auto operator()(int64_t i) const noexcept -> int64_t { return i * stride; }
+};
+
+}  // namespace
+
+void launch_cast_half_to_float(float* dst, const half* src, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_f16_to_f32(dst, src, n, stream);
+}
+
+void launch_cast_float_to_half(half* dst, const float* src, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::cast_f32_to_f16(dst, src, n, stream);
+}
+
+template <typename T>
+void launch_column_medians(const T* sampled,
+                           T* transposed_scratch,
+                           T* out_medians,
+                           size_t num_samples,
+                           uint32_t dim_chunk,
+                           cudaStream_t stream)
+{
+  if (num_samples == 0 || dim_chunk == 0) { return; }
+  const int64_t num_items = static_cast<int64_t>(dim_chunk) * static_cast<int64_t>(num_samples);
+  const T* cols_major     = sampled;
+  if (dim_chunk > 1) {
+    thrust::tabulate(rmm::exec_policy_nosync(stream),
+                     transposed_scratch,
+                     transposed_scratch + num_items,
+                     [sampled, num_samples, dim_chunk] __device__(int64_t idx) -> T {
+                       const size_t col = static_cast<size_t>(idx) / num_samples;
+                       const size_t row = static_cast<size_t>(idx) % num_samples;
+                       return sampled[row * dim_chunk + col];
+                     });
+    cols_major = transposed_scratch;
+  }
+
+  rmm::device_uvector<T> sorted_cols(static_cast<size_t>(num_items), stream);
+  auto segment_offsets = cuda::transform_iterator(
+    cuda::counting_iterator<int64_t>(0), segment_offset_op{static_cast<int64_t>(num_samples)});
+  size_t sort_ws_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceSegmentedSort::SortKeys(nullptr,
+                                                   sort_ws_bytes,
+                                                   cols_major,
+                                                   sorted_cols.data(),
+                                                   num_items,
+                                                   static_cast<int64_t>(dim_chunk),
+                                                   segment_offsets,
+                                                   segment_offsets + 1,
+                                                   stream));
+  rmm::device_uvector<char> sort_ws(std::max<size_t>(sort_ws_bytes, 1), stream);
+  RAFT_CUDA_TRY(cub::DeviceSegmentedSort::SortKeys(sort_ws.data(),
+                                                   sort_ws_bytes,
+                                                   cols_major,
+                                                   sorted_cols.data(),
+                                                   num_items,
+                                                   static_cast<int64_t>(dim_chunk),
+                                                   segment_offsets,
+                                                   segment_offsets + 1,
+                                                   stream));
+
+  const size_t median_idx = (num_samples - 1) / 2;
+  const T* sorted_ptr     = sorted_cols.data();
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   out_medians,
+                   out_medians + dim_chunk,
+                   [sorted_ptr, num_samples, median_idx] __device__(uint32_t col) -> T {
+                     return sorted_ptr[static_cast<size_t>(col) * num_samples + median_idx];
+                   });
+}
+
+template void launch_column_medians<double>(
+  const double*, double*, double*, size_t, uint32_t, cudaStream_t);
+template void launch_column_medians<float>(
+  const float*, float*, float*, size_t, uint32_t, cudaStream_t);
+template void launch_column_medians<half>(
+  const half*, half*, half*, size_t, uint32_t, cudaStream_t);
+
+}  // namespace cuvs::preprocessing::quantize::binary::detail
+
 namespace cuvs::preprocessing::quantize::rabitq::detail {
 namespace {
 
@@ -727,6 +815,117 @@ cudaError_t launch_pipeline_subtract_row_raw(
 }
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail
+
+namespace cuvs::preprocessing::quantize::scalar::detail {
+namespace {
+
+template <class T>
+struct fp_lt_op {
+  __host__ __device__ bool operator()(const T& a, const T& b) const
+  {
+    if constexpr (std::is_same_v<T, half>) {
+      return __half2float(a) < __half2float(b);
+    } else {
+      return a < b;
+    }
+  }
+};
+
+template <typename T, typename QuantI>
+inline void compute_scale_offset(T min_val, T max_val, double& scalar, double& offset)
+{
+  double d_min, d_max;
+  if constexpr (std::is_same_v<T, half>) {
+    d_min = static_cast<double>(__half2float(min_val));
+    d_max = static_cast<double>(__half2float(max_val));
+  } else {
+    d_min = static_cast<double>(min_val);
+    d_max = static_cast<double>(max_val);
+  }
+  const double q_min = static_cast<double>(std::numeric_limits<QuantI>::min());
+  const double q_max = static_cast<double>(std::numeric_limits<QuantI>::max());
+  scalar             = (d_max > d_min) ? ((q_max - q_min) / (d_max - d_min)) : 1.0;
+  offset             = q_min - d_min * scalar;
+}
+
+}  // namespace
+
+template <typename T>
+size_t quantile_sort_workspace_bytes(int64_t n, cudaStream_t stream)
+{
+  size_t sort_ws_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
+    nullptr, sort_ws_bytes, static_cast<T*>(nullptr), n, fp_lt_op<T>{}, stream));
+  return sort_ws_bytes;
+}
+
+template <typename T>
+void launch_quantile_sort(
+  void* workspace, size_t workspace_bytes, T* data, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  RAFT_CUDA_TRY(
+    cub::DeviceMergeSort::SortKeys(workspace, workspace_bytes, data, n, fp_lt_op<T>{}, stream));
+}
+
+template <typename T, typename QuantI>
+void launch_scalar_quantize(
+  const T* in, QuantI* out, int64_t n, T min_val, T max_val, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  double scalar = 1.0, offset = 0.0;
+  compute_scale_offset<T, QuantI>(min_val, max_val, scalar, offset);
+  constexpr QuantI q_min = std::numeric_limits<QuantI>::min();
+  constexpr QuantI q_max = std::numeric_limits<QuantI>::max();
+  fp_lt_op<T> lt{};
+  thrust::transform(rmm::exec_policy_nosync(stream),
+                    in,
+                    in + n,
+                    out,
+                    [min_val, max_val, scalar, offset, lt] __device__(T x) -> QuantI {
+                      if (!lt(min_val, x)) { return q_min; }
+                      if (!lt(x, max_val)) { return q_max; }
+                      double xd;
+                      if constexpr (std::is_same_v<T, half>) {
+                        xd = static_cast<double>(__half2float(x));
+                      } else {
+                        xd = static_cast<double>(x);
+                      }
+                      return static_cast<QuantI>(lroundf(scalar * xd + offset));
+                    });
+}
+
+template <typename T, typename QuantI>
+void launch_scalar_dequantize(
+  const QuantI* in, T* out, int64_t n, T min_val, T max_val, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  double scalar = 1.0, offset = 0.0;
+  compute_scale_offset<T, QuantI>(min_val, max_val, scalar, offset);
+  thrust::transform(
+    rmm::exec_policy_nosync(stream), in, in + n, out, [scalar, offset] __device__(QuantI x) -> T {
+      const double val = (static_cast<double>(x) - offset) / scalar;
+      if constexpr (std::is_same_v<T, half>) {
+        return __float2half(static_cast<float>(val));
+      } else {
+        return static_cast<T>(val);
+      }
+    });
+}
+
+#define INST_SCALAR_KERNELS(T)                                                                     \
+  template size_t quantile_sort_workspace_bytes<T>(int64_t, cudaStream_t);                         \
+  template void launch_quantile_sort<T>(void*, size_t, T*, int64_t, cudaStream_t);                 \
+  template void launch_scalar_quantize<T, int8_t>(const T*, int8_t*, int64_t, T, T, cudaStream_t); \
+  template void launch_scalar_dequantize<T, int8_t>(const int8_t*, T*, int64_t, T, T, cudaStream_t);
+
+INST_SCALAR_KERNELS(double)
+INST_SCALAR_KERNELS(float)
+INST_SCALAR_KERNELS(half)
+
+#undef INST_SCALAR_KERNELS
+
+}  // namespace cuvs::preprocessing::quantize::scalar::detail
 
 // ---------------------------------------------------------------------------
 // Cluster Thrust/CUB entry points
