@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
+
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/brute_force.hpp>
 
@@ -21,25 +23,19 @@
 namespace cuvs::neighbors {
 namespace {
 
-__global__ void delay_default_stream(unsigned long long cycles)
-{
-  auto start = clock64();
-  while (clock64() - start < cycles) {}
-}
-
 // Make an accidental default-stream write occur after the caller has finished using the scratch
 // allocation. A finite delay avoids a deadlock even with a synchronizing memory resource.
 template <typename Work>
 void check_stream_ordering(raft::resources const& res, Work work)
 {
   auto stream = raft::resource::get_cuda_stream(res);
-  delay_default_stream<<<1, 1, 0, cudaStreamPerThread>>>(0);
+  cuvs::test_helpers::delay_stream(0, cudaStreamPerThread);
   work();
   RAFT_CUDA_TRY(
     cudaDeviceSynchronize());  // Warm up kernels, library handles, and allocation pools.
   constexpr unsigned long long cycles = 1'000'000'000;
-  delay_default_stream<<<1, 1, 0, cudaStreamPerThread>>>(cycles);
-  delay_default_stream<<<1, 1, 0, cudaStreamLegacy>>>(cycles);
+  cuvs::test_helpers::delay_stream(cycles, cudaStreamPerThread);
+  cuvs::test_helpers::delay_stream(cycles, cudaStreamLegacy);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   work();
   raft::resource::sync_stream(res);

@@ -8,10 +8,10 @@
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
-#include <raft/random/rng.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cstdint>
@@ -49,7 +49,7 @@ class cagra_graph_smaller_than_dataset_test : public ::testing::Test {
     // Build index normally
     auto dataset = raft::make_device_matrix<data_type, int64_t>(res, n_dataset, n_dim);
     raft::random::RngState r(1234ULL);
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       res, r, dataset.data_handle(), n_dataset * n_dim, data_type(-1), data_type(1));
 
     cagra::index_params index_params;
@@ -96,7 +96,7 @@ class cagra_graph_smaller_than_dataset_test : public ::testing::Test {
 
     // Create queries
     auto queries = raft::make_device_matrix<data_type, int64_t>(res, n_queries, n_dim);
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       res, r, queries.data_handle(), n_queries * n_dim, data_type(-1), data_type(1));
 
     // Allocate output

@@ -4,11 +4,10 @@
  */
 #pragma once
 
-#include "../../src/neighbors/detail/knn_brute_force.cuh"
 #include "../../src/neighbors/detail/nn_descent_gnnd.hpp"
-#include "../../src/neighbors/detail/reachability.cuh"
+#include "../cuvs_test_helpers.hpp"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
+#include "reachability_test_helper.hpp"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
@@ -118,13 +117,13 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
     rmm::device_uvector<DataT> db(static_cast<size_t>(ps.n_rows) * ps.dim, cache_stream);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(
+      cuvs::test_helpers::normal(
         cache_res, r, db.data(), static_cast<size_t>(ps.n_rows) * ps.dim, DataT(0.1), DataT(2.0));
     } else if constexpr (std::is_same<DataT, int8_t>{}) {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         cache_res, r, db.data(), static_cast<size_t>(ps.n_rows) * ps.dim, DataT(-5), DataT(5));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         cache_res, r, db.data(), static_cast<size_t>(ps.n_rows) * ps.dim, DataT(0), DataT(5));
     }
     raft::resource::sync_stream(cache_res);
@@ -174,16 +173,16 @@ class AnnNNDescentTest : public ::testing::TestWithParam<AnnNNDescentInputs> {
 
     rmm::device_uvector<DistanceT> distances_naive_dev(total, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(total, stream_);
-    naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                      distances_naive_dev.data(),
-                                      indices_naive_dev.data(),
-                                      cached_dataset()->database.data(),
-                                      cached_dataset()->database.data(),
-                                      ps.n_rows,
-                                      ps.n_rows,
-                                      ps.dim,
-                                      k_compute,
-                                      metric);
+    cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          cached_dataset()->database.data(),
+                                                          cached_dataset()->database.data(),
+                                                          ps.n_rows,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          k_compute,
+                                                          metric);
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), total, stream_);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), total, stream_);
     raft::resource::sync_stream(handle_);
@@ -346,51 +345,25 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
     {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        database.data(),
-                                        database.data(),
-                                        ps.n_rows,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.graph_degree,
-                                        ps.metric);
-      rmm::device_uvector<DistanceT> core_dists_dev(ps.n_rows, stream_);
-
-      cuvs::neighbors::detail::reachability::core_distances<IdxT, DistanceT>(
-        handle_,
-        distances_naive_dev.data(),
-        ps.graph_degree,
-        ps.graph_degree,
-        ps.n_rows,
-        core_dists_dev.data());
-      auto epilogue =
-        cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, DistanceT>{
-          core_dists_dev.data(), 1.0, static_cast<size_t>(ps.n_rows)};
-
-      cuvs::neighbors::detail::tiled_brute_force_knn<
-        DataT,
-        IdxT,
-        DistanceT,
-        cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, DistanceT>>(
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indices_naive_dev.data(),
+                                                            database.data(),
+                                                            database.data(),
+                                                            ps.n_rows,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.graph_degree,
+                                                            ps.metric);
+      cuvs::test_helpers::mutual_reachability_knn<DistanceT, DataT, IdxT>(
         handle_,
         database.data(),
-        database.data(),
-        ps.n_rows,
-        ps.n_rows,
-        ps.dim,
-        ps.graph_degree,
-        distances_naive_dev.data(),
-        indices_naive_dev.data(),
+        static_cast<std::size_t>(ps.n_rows),
+        static_cast<std::size_t>(ps.dim),
+        static_cast<uint32_t>(ps.graph_degree),
         ps.metric,
-        2.0,
-        0,
-        0,
-        nullptr,
-        nullptr,
-        nullptr,
-        epilogue);
+        distances_naive_dev.data(),
+        indices_naive_dev.data());
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -407,41 +380,17 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
         raft::make_host_matrix_view<const DataT, int64_t>(database_host.data(), ps.n_rows, ps.dim);
       auto index = nn_descent::build(handle_, index_params, database_host_view);
 
-      rmm::device_uvector<DistanceT> core_dists_dev(ps.n_rows, stream_);
-      cuvs::neighbors::detail::reachability::core_distances<IdxT, DistanceT>(
+      cuvs::test_helpers::nn_descent_mutual_reachability_build<DistanceT, DataT, IdxT>(
         handle_,
+        index_params,
+        database_host.data(),
         index.distances().value().data_handle(),
-        ps.graph_degree,
-        ps.graph_degree,
-        ps.n_rows,
-        core_dists_dev.data());
-
-      size_t extended_graph_degree, graph_degree;
-      auto build_config = nn_descent::detail::get_build_config(
-        handle_, index_params, ps.n_rows, ps.dim, ps.metric, extended_graph_degree, graph_degree);
-      auto gnnd      = nn_descent::detail::GNND<const DataT, int>(handle_, build_config);
-      auto int_graph = raft::make_host_matrix<int, IdxT, row_major>(
-        ps.n_rows, static_cast<IdxT>(extended_graph_degree));
-
-      auto dist_epilogue =
-        cuvs::neighbors::detail::reachability::ReachabilityPostProcess<int, DataT>{
-          core_dists_dev.data(), 1.0, static_cast<size_t>(ps.n_rows)};
-      rmm::device_uvector<DistanceT> distances_nnd_dev(queries_size, stream_);
-      gnnd.build(database_host.data(),
-                 static_cast<int>(ps.n_rows),
-                 int_graph.data_handle(),
-                 true,
-                 distances_nnd_dev.data(),
-                 dist_epilogue);
-
-      // copy indices and distances graph
-      for (int i = 0; i < ps.n_rows; i++) {
-        for (int j = 0; j < ps.graph_degree; j++) {
-          indices_NNDescent[i * ps.graph_degree + j] = static_cast<IdxT>(int_graph(i, j));
-        }
-      }
-      raft::copy(distances_NNDescent.data(), distances_nnd_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
+        static_cast<std::size_t>(ps.n_rows),
+        static_cast<std::size_t>(ps.dim),
+        static_cast<std::size_t>(ps.graph_degree),
+        ps.metric,
+        indices_NNDescent.data(),
+        distances_NNDescent.data());
     }
 
     double min_recall = ps.min_recall;
@@ -466,7 +415,7 @@ class AnnNNDescentDistEpiTest : public ::testing::TestWithParam<AnnNNDescentInpu
     const size_t n    = static_cast<size_t>(ps.n_rows) * ps.dim;
     rmm::device_uvector<DataT> db(n, cache_stream);
     raft::random::RngState r(1234ULL);
-    raft::random::normal(cache_res, r, db.data(), n, DataT(0.1), DataT(2.0));
+    cuvs::test_helpers::normal(cache_res, r, db.data(), n, DataT(0.1), DataT(2.0));
     std::vector<DataT> db_h(n);
     raft::copy(db_h.data(), db.data(), n, cache_stream);
     raft::resource::sync_stream(cache_res);
@@ -508,16 +457,16 @@ class AnnNNDescentBatchTest : public ::testing::TestWithParam<AnnNNDescentBatchI
     {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_naive_dev.data(),
-                                        indices_naive_dev.data(),
-                                        database.data(),
-                                        database.data(),
-                                        ps.n_rows,
-                                        ps.n_rows,
-                                        ps.dim,
-                                        ps.graph_degree,
-                                        ps.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indices_naive_dev.data(),
+                                                            database.data(),
+                                                            database.data(),
+                                                            ps.n_rows,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.graph_degree,
+                                                            ps.metric);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -584,9 +533,10 @@ class AnnNNDescentBatchTest : public ::testing::TestWithParam<AnnNNDescentBatchI
     database.resize(((size_t)ps.n_rows) * ps.dim, stream_);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::normal(
+        handle_, r, database.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, database.data(), ps.n_rows * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);

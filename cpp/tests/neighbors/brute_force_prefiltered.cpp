@@ -3,21 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "knn_utils.cuh"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/brute_force.hpp>
 
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/matrix/copy.cuh>
-#include <raft/random/make_blobs.cuh>
-#include <raft/random/rmat_rectangular_generator.cuh>
-#include <raft/random/rng.cuh>
 #include <raft/random/rng_state.hpp>
-#include <raft/util/cuda_utils.cuh>
-#include <raft/util/popc.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <cusparse.h>
 #include <gtest/gtest.h>
@@ -67,105 +63,16 @@ struct CompareApproxWithInf {
   T eps;
 };
 
-template <typename OutT, typename InT>
-RAFT_KERNEL normalize_kernel(
-  OutT* theta, const InT* in_vals, size_t max_scale, size_t r_scale, size_t c_scale)
+inline cuvs::test_helpers::BfExpandedMetric to_sddmm_metric(cuvs::distance::DistanceType m)
 {
-  size_t idx = threadIdx.x;
-  if (idx < max_scale) {
-    auto a   = OutT(in_vals[4 * idx]);
-    auto b   = OutT(in_vals[4 * idx + 1]);
-    auto c   = OutT(in_vals[4 * idx + 2]);
-    auto d   = OutT(in_vals[4 * idx + 3]);
-    auto sum = a + b + c + d;
-    a /= sum;
-    b /= sum;
-    c /= sum;
-    d /= sum;
-    theta[4 * idx]     = a;
-    theta[4 * idx + 1] = b;
-    theta[4 * idx + 2] = c;
-    theta[4 * idx + 3] = d;
+  if (m == cuvs::distance::DistanceType::L2Expanded) {
+    return cuvs::test_helpers::BfExpandedMetric::L2Expanded;
+  } else if (m == cuvs::distance::DistanceType::L2SqrtExpanded) {
+    return cuvs::test_helpers::BfExpandedMetric::L2SqrtExpanded;
+  } else if (m == cuvs::distance::DistanceType::CosineExpanded) {
+    return cuvs::test_helpers::BfExpandedMetric::CosineExpanded;
   }
-}
-
-struct float_to_half {
-  __host__ __device__ __half operator()(const float x) const { return __float2half(x); }
-};
-
-template <typename value_t, typename dist_t>
-__device__ inline dist_t sddmm_to_dist(value_t v)
-{
-  if constexpr (std::is_same_v<value_t, half>) {
-    return static_cast<dist_t>(__half2float(v));
-  } else {
-    return static_cast<dist_t>(v);
-  }
-}
-
-template <typename value_t, typename dist_t, typename index_t>
-RAFT_KERNEL sddmm_row_sq_norm_kernel(dist_t* norms,
-                                     const value_t* data,
-                                     index_t n_rows,
-                                     index_t dim)
-{
-  const index_t row =
-    static_cast<index_t>(blockIdx.x) * static_cast<index_t>(blockDim.x) + threadIdx.x;
-  if (row >= n_rows) { return; }
-  const value_t* row_ptr = data + static_cast<size_t>(row) * static_cast<size_t>(dim);
-  dist_t acc             = dist_t{0};
-  for (index_t l = 0; l < dim; ++l) {
-    const dist_t v = sddmm_to_dist<value_t, dist_t>(row_ptr[l]);
-    acc += v * v;
-  }
-  norms[row] = acc;
-}
-
-template <typename value_t, typename dist_t, typename index_t>
-RAFT_KERNEL ref_sddmm_kernel(const value_t* queries,
-                             const value_t* dataset,
-                             const dist_t* q_norms,
-                             const dist_t* d_norms,
-                             dist_t* vals,
-                             const index_t* cols,
-                             const index_t* indptr,
-                             index_t n_queries,
-                             index_t nnz,
-                             index_t dim,
-                             cuvs::distance::DistanceType metric)
-{
-  const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-  for (size_t j = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
-       j < static_cast<size_t>(nnz);
-       j += stride) {
-    index_t lo = 0;
-    index_t hi = n_queries;
-    while (lo + 1 < hi) {
-      const index_t mid = lo + (hi - lo) / 2;
-      if (indptr[mid] <= static_cast<index_t>(j)) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-    const index_t i      = lo;
-    const index_t c      = cols[j];
-    const value_t* q_row = queries + static_cast<size_t>(i) * static_cast<size_t>(dim);
-    const value_t* d_row = dataset + static_cast<size_t>(c) * static_cast<size_t>(dim);
-    dist_t dot           = dist_t{0};
-    for (index_t l = 0; l < dim; ++l) {
-      dot += sddmm_to_dist<value_t, dist_t>(q_row[l]) * sddmm_to_dist<value_t, dist_t>(d_row[l]);
-    }
-    if (metric == cuvs::distance::DistanceType::L2Expanded) {
-      vals[j] = dist_t(-2.0) * dot + q_norms[i] + d_norms[c];
-    } else if (metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-      vals[j] = raft::sqrt(dist_t(-2.0) * dot + q_norms[i] + d_norms[c]);
-    } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-      vals[j] = dist_t(1.0) - dot / raft::sqrt(q_norms[i] * d_norms[c]);
-    } else {
-      vals[j] = dot;
-    }
-  }
+  return cuvs::test_helpers::BfExpandedMetric::InnerProduct;
 }
 
 template <typename value_t, typename dist_t, typename index_t>
@@ -192,31 +99,30 @@ void gpu_sddmm(const value_t* queries_d,
   raft::update_device(cols_d.data(), cols_h.data(), cols_h.size(), stream);
   raft::update_device(indptr_d.data(), indptr_h.data(), indptr_h.size(), stream);
 
-  constexpr unsigned int kThreads = 256;
-  sddmm_row_sq_norm_kernel<value_t, dist_t, index_t>
-    <<<static_cast<unsigned int>(raft::ceildiv<size_t>(n_queries, kThreads)),
-       kThreads,
-       0,
-       stream>>>(q_norms.data(), queries_d, n_queries, dim);
-  sddmm_row_sq_norm_kernel<value_t, dist_t, index_t>
-    <<<static_cast<unsigned int>(raft::ceildiv<size_t>(n_dataset, kThreads)),
-       kThreads,
-       0,
-       stream>>>(d_norms.data(), dataset_d, n_dataset, dim);
-  const unsigned int blocks =
-    static_cast<unsigned int>(std::min<size_t>(raft::ceildiv<size_t>(nnz, kThreads), 65535));
-  ref_sddmm_kernel<value_t, dist_t, index_t><<<blocks, kThreads, 0, stream>>>(queries_d,
-                                                                              dataset_d,
-                                                                              q_norms.data(),
-                                                                              d_norms.data(),
-                                                                              vals_d.data(),
-                                                                              cols_d.data(),
-                                                                              indptr_d.data(),
-                                                                              n_queries,
-                                                                              nnz,
-                                                                              dim,
-                                                                              metric);
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  cuvs::test_helpers::bf_row_sq_norm<value_t, dist_t>(q_norms.data(),
+                                                      queries_d,
+                                                      static_cast<int64_t>(n_queries),
+                                                      static_cast<int64_t>(dim),
+                                                      true,
+                                                      stream);
+  cuvs::test_helpers::bf_row_sq_norm<value_t, dist_t>(d_norms.data(),
+                                                      dataset_d,
+                                                      static_cast<int64_t>(n_dataset),
+                                                      static_cast<int64_t>(dim),
+                                                      true,
+                                                      stream);
+  cuvs::test_helpers::ref_sddmm<value_t, dist_t, index_t>(queries_d,
+                                                          dataset_d,
+                                                          q_norms.data(),
+                                                          d_norms.data(),
+                                                          vals_d.data(),
+                                                          cols_d.data(),
+                                                          indptr_d.data(),
+                                                          n_queries,
+                                                          nnz,
+                                                          dim,
+                                                          to_sddmm_metric(metric),
+                                                          stream);
 
   raft::update_host(vals_h.data(), vals_d.data(), vals_h.size(), stream);
   RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -252,50 +158,6 @@ void bitmap_to_csr_host(const std::vector<bitmap_t>& bitmap,
   while (cur_row < rows) {
     indptr[++cur_row] = offset_values;
   }
-}
-
-template <typename OutT, typename InT>
-void normalize(OutT* theta,
-               const InT* in_vals,
-               size_t max_scale,
-               size_t r_scale,
-               size_t c_scale,
-               bool handle_rect,
-               bool theta_array,
-               cudaStream_t stream)
-{
-  normalize_kernel<OutT, InT><<<1, 256, 0, stream>>>(theta, in_vals, max_scale, r_scale, c_scale);
-  RAFT_CUDA_TRY(cudaGetLastError());
-}
-
-template <typename index_t, typename bitmap_t = uint32_t>
-RAFT_KERNEL set_bitmap_kernel(
-  const index_t* src, const index_t* dst, bitmap_t* bitmap, index_t n_edges, index_t n_cols)
-{
-  size_t idx = threadIdx.x + blockDim.x * blockIdx.x;
-  if (idx < n_edges) {
-    index_t row      = src[idx];
-    index_t col      = dst[idx];
-    index_t g_idx    = row * n_cols + col;
-    index_t item_idx = (g_idx) >> 5;
-    uint32_t bit_idx = (g_idx) & 31;
-    atomicOr(bitmap + item_idx, (uint32_t(1) << bit_idx));
-  }
-}
-
-template <typename index_t, typename bitmap_t = uint32_t>
-void set_bitmap(const index_t* src,
-                const index_t* dst,
-                bitmap_t* bitmap,
-                index_t n_edges,
-                index_t n_cols,
-                cudaStream_t stream)
-{
-  int block_size = 256;
-  int blocks     = raft::ceildiv<index_t>(n_edges, block_size);
-  set_bitmap_kernel<index_t, bitmap_t>
-    <<<blocks, block_size, 0, stream>>>(src, dst, bitmap, n_edges, n_cols);
-  RAFT_CUDA_TRY(cudaGetLastError());
 }
 
 bool isCuSparseVersionGreaterThan_12_0_1()
@@ -337,52 +199,8 @@ class PrefilteredBruteForceOnBitmapTest
                                          float sparsity,
                                          rmm::device_uvector<bitmap_t>& filter_d)
   {
-    index_t r_scale   = (index_t)std::log2(m);
-    index_t c_scale   = (index_t)std::log2(n);
-    index_t n_edges   = (index_t)(m * n * 1.0f * sparsity);
-    index_t max_scale = std::max(r_scale, c_scale);
-
-    rmm::device_uvector<index_t> out_src{(unsigned long)n_edges, stream};
-    rmm::device_uvector<index_t> out_dst{(unsigned long)n_edges, stream};
-    rmm::device_uvector<float> theta{(unsigned long)(4 * max_scale), stream};
-
-    raft::random::RngState state{2024ULL, raft::random::GeneratorType::GenPC};
-
-    raft::random::uniform<float>(handle, state, theta.data(), theta.size(), 0.0f, 1.0f);
-    normalize<float, float>(
-      theta.data(), theta.data(), max_scale, r_scale, c_scale, r_scale != c_scale, true, stream);
-    raft::random::rmat_rectangular_gen((index_t*)nullptr,
-                                       out_src.data(),
-                                       out_dst.data(),
-                                       theta.data(),
-                                       r_scale,
-                                       c_scale,
-                                       n_edges,
-                                       stream,
-                                       state);
-
-    index_t nnz_h = 0;
-    {
-      auto src     = out_src.data();
-      auto dst     = out_dst.data();
-      auto bitmap  = filter_d.data();
-      index_t zero = 0;
-      rmm::device_scalar<index_t> nnz(zero, stream);
-      auto nnz_view = raft::make_device_scalar_view<index_t>(nnz.data());
-      auto filter_view =
-        raft::make_device_vector_view<const uint32_t, index_t>(filter_d.data(), filter_d.size());
-      index_t size_h = m * n;
-      auto size_view = raft::make_host_scalar_view<const index_t, index_t>(&size_h);
-
-      set_bitmap(src, dst, bitmap, n_edges, n, stream);
-
-      raft::popc(handle, filter_view, size_view, nnz_view);
-      raft::copy(&nnz_h, nnz.data(), 1, stream);
-
-      raft::resource::sync_stream(handle, stream);
-    }
-
-    return nnz_h;
+    return cuvs::test_helpers::rmat_generate_bitmap<index_t>(
+      handle, m, n, sparsity, filter_d.data(), filter_d.size());
   }
 
   void cpu_select_k(const std::vector<index_t>& indptr_h,
@@ -440,8 +258,8 @@ class PrefilteredBruteForceOnBitmapTest
     if (std::is_same_v<value_t, half> && !isCuSparseVersionGreaterThan_12_0_1()) {
       GTEST_SKIP() << "Skipping all tests for half-float as cuSparse doesn't support it.";
     }
-    index_t element =
-      raft::ceildiv(params.n_queries * params.n_dataset, index_t(sizeof(bitmap_t) * 8));
+    index_t element = raft::div_rounding_up_safe(params.n_queries * params.n_dataset,
+                                                 index_t(sizeof(bitmap_t) * 8));
     std::vector<bitmap_t> filter_h(element);
     filter_d.resize(element, stream);
     // set_bitmap only sets bits, so the filter must start out empty
@@ -463,46 +281,28 @@ class PrefilteredBruteForceOnBitmapTest
       raft::make_device_matrix<dist_t, index_t>(handle, 1, dataset_size + queries_size);
     auto labels = raft::make_device_vector<index_t, index_t>(handle, 1);
 
-    if constexpr (!std::is_same_v<value_t, half>) {
-      raft::random::make_blobs<value_t, index_t>(blobs_in_val.data_handle(),
-                                                 labels.data_handle(),
-                                                 1,
-                                                 dataset_size + queries_size,
-                                                 1,
-                                                 stream,
-                                                 false,
-                                                 nullptr,
-                                                 nullptr,
-                                                 value_t(1.0),
-                                                 false,
-                                                 value_t(-1.0f),
-                                                 value_t(1.0f),
-                                                 uint64_t(2024));
-    } else {
-      raft::random::make_blobs<dist_t, index_t>(blobs_in_val.data_handle(),
-                                                labels.data_handle(),
-                                                1,
-                                                dataset_size + queries_size,
-                                                1,
-                                                stream,
-                                                false,
-                                                nullptr,
-                                                nullptr,
-                                                dist_t(1.0),
-                                                false,
-                                                dist_t(-1.0f),
-                                                dist_t(1.0f),
-                                                uint64_t(2024));
-    }
+    cuvs::test_helpers::make_blobs<dist_t, index_t>(handle,
+                                                    blobs_in_val.data_handle(),
+                                                    labels.data_handle(),
+                                                    index_t{1},
+                                                    dataset_size + queries_size,
+                                                    index_t{1},
+                                                    dist_t(1.0),
+                                                    false,
+                                                    dist_t(-1.0f),
+                                                    dist_t(1.0f),
+                                                    uint64_t(2024),
+                                                    false);
 
     if constexpr (std::is_same_v<value_t, half>) {
-      raft::linalg::unaryOp(
-        dataset_d.data(), blobs_in_val.data_handle(), dataset_size, float_to_half(), stream);
-      raft::linalg::unaryOp(queries_d.data(),
-                            blobs_in_val.data_handle() + dataset_size,
-                            queries_size,
-                            float_to_half(),
-                            stream);
+      cuvs::test_helpers::cast_array<half, float>(dataset_d.data(),
+                                                  blobs_in_val.data_handle(),
+                                                  static_cast<std::size_t>(dataset_size),
+                                                  stream);
+      cuvs::test_helpers::cast_array<half, float>(queries_d.data(),
+                                                  blobs_in_val.data_handle() + dataset_size,
+                                                  static_cast<std::size_t>(queries_size),
+                                                  stream);
     } else {
       raft::copy(dataset_d.data(), blobs_in_val.data_handle(), dataset_size, stream);
       raft::copy(queries_d.data(), blobs_in_val.data_handle() + dataset_size, queries_size, stream);
@@ -584,7 +384,6 @@ class PrefilteredBruteForceOnBitmapTest
                         out_idx,
                         out_val,
                         cuvs::neighbors::filtering::bitmap_filter(filter));
-
     ASSERT_TRUE(cuvs::neighbors::devArrMatchKnnPair(out_idx_expected_d.data(),
                                                     out_idx.data_handle(),
                                                     out_val_expected_d.data(),
@@ -638,52 +437,8 @@ class PrefilteredBruteForceOnBitsetTest
                                          float sparsity,
                                          rmm::device_uvector<bitset_t>& filter_d)
   {
-    index_t r_scale   = (index_t)std::log2(m);
-    index_t c_scale   = (index_t)std::log2(n);
-    index_t n_edges   = (index_t)(m * n * 1.0f * sparsity);
-    index_t max_scale = std::max(r_scale, c_scale);
-
-    rmm::device_uvector<index_t> out_src{(unsigned long)n_edges, stream};
-    rmm::device_uvector<index_t> out_dst{(unsigned long)n_edges, stream};
-    rmm::device_uvector<float> theta{(unsigned long)(4 * max_scale), stream};
-
-    raft::random::RngState state{2024ULL, raft::random::GeneratorType::GenPC};
-
-    raft::random::uniform<float>(handle, state, theta.data(), theta.size(), 0.0f, 1.0f);
-    normalize<float, float>(
-      theta.data(), theta.data(), max_scale, r_scale, c_scale, r_scale != c_scale, true, stream);
-    raft::random::rmat_rectangular_gen((index_t*)nullptr,
-                                       out_src.data(),
-                                       out_dst.data(),
-                                       theta.data(),
-                                       r_scale,
-                                       c_scale,
-                                       n_edges,
-                                       stream,
-                                       state);
-
-    index_t nnz_h = 0;
-    {
-      auto src     = out_src.data();
-      auto dst     = out_dst.data();
-      auto bitset  = filter_d.data();
-      index_t zero = 0;
-      rmm::device_scalar<index_t> nnz(zero, stream);
-      auto nnz_view = raft::make_device_scalar_view<index_t>(nnz.data());
-      auto filter_view =
-        raft::make_device_vector_view<const uint32_t, index_t>(filter_d.data(), filter_d.size());
-      index_t size_h = m * n;
-      auto size_view = raft::make_host_scalar_view<const index_t, index_t>(&size_h);
-
-      set_bitmap(src, dst, bitset, n_edges, n, stream);
-
-      raft::popc(handle, filter_view, size_view, nnz_view);
-      raft::copy(&nnz_h, nnz.data(), 1, stream);
-
-      raft::resource::sync_stream(handle, stream);
-    }
-
-    return nnz_h;
+    return cuvs::test_helpers::rmat_generate_bitmap<index_t>(
+      handle, m, n, sparsity, filter_d.data(), filter_d.size());
   }
 
   void cpu_select_k(const std::vector<index_t>& indptr_h,
@@ -741,7 +496,8 @@ class PrefilteredBruteForceOnBitsetTest
     if (std::is_same_v<value_t, half> && !isCuSparseVersionGreaterThan_12_0_1()) {
       GTEST_SKIP() << "Skipping all tests for half-float as cuSparse doesn't support it.";
     }
-    index_t element = raft::ceildiv(1 * params.n_dataset, index_t(sizeof(bitset_t) * 8));
+    index_t element =
+      raft::div_rounding_up_safe(1 * params.n_dataset, index_t(sizeof(bitset_t) * 8));
     std::vector<bitset_t> filter_h(element);
 
     filter_d.resize(element, stream);
@@ -765,46 +521,28 @@ class PrefilteredBruteForceOnBitsetTest
       raft::make_device_matrix<dist_t, index_t>(handle, 1, dataset_size + queries_size);
     auto labels = raft::make_device_vector<index_t, index_t>(handle, 1);
 
-    if constexpr (!std::is_same_v<value_t, half>) {
-      raft::random::make_blobs<value_t, index_t>(blobs_in_val.data_handle(),
-                                                 labels.data_handle(),
-                                                 1,
-                                                 dataset_size + queries_size,
-                                                 1,
-                                                 stream,
-                                                 false,
-                                                 nullptr,
-                                                 nullptr,
-                                                 value_t(1.0),
-                                                 false,
-                                                 value_t(-1.0f),
-                                                 value_t(1.0f),
-                                                 uint64_t(2024));
-    } else {
-      raft::random::make_blobs<dist_t, index_t>(blobs_in_val.data_handle(),
-                                                labels.data_handle(),
-                                                1,
-                                                dataset_size + queries_size,
-                                                1,
-                                                stream,
-                                                false,
-                                                nullptr,
-                                                nullptr,
-                                                dist_t(1.0),
-                                                false,
-                                                dist_t(-1.0f),
-                                                dist_t(1.0f),
-                                                uint64_t(2024));
-    }
+    cuvs::test_helpers::make_blobs<dist_t, index_t>(handle,
+                                                    blobs_in_val.data_handle(),
+                                                    labels.data_handle(),
+                                                    index_t{1},
+                                                    dataset_size + queries_size,
+                                                    index_t{1},
+                                                    dist_t(1.0),
+                                                    false,
+                                                    dist_t(-1.0f),
+                                                    dist_t(1.0f),
+                                                    uint64_t(2024),
+                                                    false);
 
     if constexpr (std::is_same_v<value_t, half>) {
-      raft::linalg::unaryOp(
-        dataset_d.data(), blobs_in_val.data_handle(), dataset_size, float_to_half(), stream);
-      raft::linalg::unaryOp(queries_d.data(),
-                            blobs_in_val.data_handle() + dataset_size,
-                            queries_size,
-                            float_to_half(),
-                            stream);
+      cuvs::test_helpers::cast_array<half, float>(dataset_d.data(),
+                                                  blobs_in_val.data_handle(),
+                                                  static_cast<std::size_t>(dataset_size),
+                                                  stream);
+      cuvs::test_helpers::cast_array<half, float>(queries_d.data(),
+                                                  blobs_in_val.data_handle() + dataset_size,
+                                                  static_cast<std::size_t>(queries_size),
+                                                  stream);
     } else {
       raft::copy(dataset_d.data(), blobs_in_val.data_handle(), dataset_size, stream);
       raft::copy(queries_d.data(), blobs_in_val.data_handle() + dataset_size, queries_size, stream);
@@ -893,7 +631,6 @@ class PrefilteredBruteForceOnBitsetTest
                         out_idx,
                         out_val,
                         cuvs::neighbors::filtering::bitset_filter(filter));
-
     ASSERT_TRUE(cuvs::neighbors::devArrMatchKnnPair(out_idx_expected_d.data(),
                                                     out_idx.data_handle(),
                                                     out_val_expected_d.data(),

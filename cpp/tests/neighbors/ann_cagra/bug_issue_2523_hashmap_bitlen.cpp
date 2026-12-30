@@ -8,10 +8,10 @@
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/error.hpp>
-#include <raft/random/rng.cuh>
 
 #include <cstdint>
 #include <utility>
@@ -59,9 +59,9 @@ class cagra_hashmap_bitlen_no_hang_test : public ::testing::Test {
     distances.emplace(raft::make_device_matrix<data_type, int64_t>(res, n_queries, k));
 
     raft::random::RngState r(1234ULL);
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       res, r, dataset->data_handle(), n_dataset * n_dim, data_type(-1), data_type(1));
-    raft::random::uniform(
+    cuvs::test_helpers::uniform(
       res, r, queries->data_handle(), n_queries * n_dim, data_type(-1), data_type(1));
 
     cagra::index_params index_params;

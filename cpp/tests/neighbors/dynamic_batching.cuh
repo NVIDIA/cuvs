@@ -10,9 +10,9 @@
 
 #include <cuvs/neighbors/dynamic_batching.hpp>
 
+#include "../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/rng.cuh>
 
 #include <rmm/cuda_stream_pool.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -126,9 +126,13 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
     std::map<std::pair<int64_t, int64_t>, reference_result> reference_results;
     std::unique_ptr<rmm::cuda_stream_pool> worker_streams = nullptr;
   };
-  static inline upstream_cache cache_{};
+  static upstream_cache& cache()
+  {
+    static upstream_cache c{};
+    return c;
+  }
 
-  static void TearDownTestSuite() { cache_ = upstream_cache{}; }
+  static void TearDownTestSuite() { cache() = upstream_cache{}; }
 
   void build_all()
   {
@@ -137,14 +141,14 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
     auto key = std::string{::testing::UnitTest::GetInstance()->current_test_info()->name()};
     key      = key.substr(0, key.find('/')) + "/" + std::to_string(ps.n_rows) + "x" +
           std::to_string(ps.dim) + "/" + std::to_string(static_cast<int>(ps.metric));
-    if (cache_.key != key) {
-      cache_.index.reset();
-      cache_.reference_results.clear();
-      cache_.index = std::make_shared<upstream_type>(
-        UpstreamBuildF(res, build_params_upsm, cache_.dataset->view()));
-      cache_.key = key;
+    if (cache().key != key) {
+      cache().index.reset();
+      cache().reference_results.clear();
+      cache().index = std::make_shared<upstream_type>(
+        UpstreamBuildF(res, build_params_upsm, cache().dataset->view()));
+      cache().key = key;
     }
-    index_upsm = cache_.index;
+    index_upsm = cache().index;
     index_dynb.emplace(res, build_params_dynb, *index_upsm, search_params_upsm);
   }
 
@@ -152,7 +156,7 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
   {
     // Search using upstream index - all queries at once (cached per (n_queries, k))
     const auto ref_key = std::make_pair(ps.n_queries, ps.k);
-    if (cache_.reference_results.find(ref_key) == cache_.reference_results.end()) {
+    if (cache().reference_results.find(ref_key) == cache().reference_results.end()) {
       neighbors_upsm.emplace(
         raft::make_device_matrix<index_type, int64_t>(res, ps.n_queries, ps.k));
       distances_upsm.emplace(
@@ -171,11 +175,11 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
 
     // Search with dynamic batching
     // Streaming scenario: reuse concurrent worker streams across parameterizations
-    if (!cache_.worker_streams ||
-        cache_.worker_streams->get_pool_size() < static_cast<size_t>(ps.max_concurrent_threads)) {
-      cache_.worker_streams = std::make_unique<rmm::cuda_stream_pool>(ps.max_concurrent_threads);
+    if (!cache().worker_streams ||
+        cache().worker_streams->get_pool_size() < static_cast<size_t>(ps.max_concurrent_threads)) {
+      cache().worker_streams = std::make_unique<rmm::cuda_stream_pool>(ps.max_concurrent_threads);
     }
-    auto& worker_streams = *cache_.worker_streams;
+    auto& worker_streams = *cache().worker_streams;
     std::vector<std::future<void>> futures(ps.max_concurrent_threads);
     std::vector<raft::resources> resource_pool(0);
     for (int64_t i = 0; i < ps.max_concurrent_threads; i++) {
@@ -228,18 +232,18 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
     auto stream         = raft::resource::get_cuda_stream(res);
     size_t queries_size = ps.n_queries * ps.k;
     const auto ref_key  = std::make_pair(ps.n_queries, ps.k);
-    auto ref_it         = cache_.reference_results.find(ref_key);
-    if (ref_it == cache_.reference_results.end()) {
+    auto ref_it         = cache().reference_results.find(ref_key);
+    if (ref_it == cache().reference_results.end()) {
       auto ground_truth_dev =
         raft::make_device_matrix<index_type, int64_t>(res, ps.n_queries, ps.k);
       auto ground_truth_dist =
         raft::make_device_matrix<distance_type, int64_t>(res, ps.n_queries, ps.k);
-      cuvs::neighbors::naive_knn<distance_type, data_type, index_type>(
+      cuvs::test_helpers::naive_knn<distance_type, data_type, index_type>(
         res,
         ground_truth_dist.data_handle(),
         ground_truth_dev.data_handle(),
         queries->data_handle(),
-        cache_.dataset->data_handle(),
+        cache().dataset->data_handle(),
         ps.n_queries,
         ps.n_rows,
         ps.dim,
@@ -254,7 +258,7 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
       raft::resource::sync_stream(res);
       ref.recall_upsm =
         std::get<0>(calc_recall(ref.ground_truth_host, neighbors_upsm_host, ps.n_queries, ps.k));
-      ref_it = cache_.reference_results.emplace(ref_key, std::move(ref)).first;
+      ref_it = cache().reference_results.emplace(ref_key, std::move(ref)).first;
     }
 
     std::vector<index_type> neighbors_dynb_host(queries_size);
@@ -288,37 +292,37 @@ struct dynamic_batching_test : public ::testing::TestWithParam<dynamic_batching_
       raft::make_device_matrix<distance_type, int64_t>(res, ps.n_queries, ps.k));
 
     auto dataset_key = std::to_string(ps.n_rows) + "x" + std::to_string(ps.dim);
-    if (cache_.dataset_key != dataset_key) {
-      cache_.index.reset();
-      cache_.key.clear();
-      cache_.reference_results.clear();
-      cache_.dataset.emplace(raft::make_device_matrix<data_type, int64_t>(res, ps.n_rows, ps.dim));
+    if (cache().dataset_key != dataset_key) {
+      cache().index.reset();
+      cache().key.clear();
+      cache().reference_results.clear();
+      cache().dataset.emplace(raft::make_device_matrix<data_type, int64_t>(res, ps.n_rows, ps.dim));
       raft::random::RngState rng(666ULL);
       if constexpr (std::is_same_v<data_type, float> || std::is_same_v<data_type, half>) {
-        raft::random::uniform(res,
-                              rng,
-                              cache_.dataset->data_handle(),
-                              cache_.dataset->size(),
-                              data_type(0.1),
-                              data_type(2.0));
+        cuvs::test_helpers::uniform(res,
+                                    rng,
+                                    cache().dataset->data_handle(),
+                                    cache().dataset->size(),
+                                    data_type(0.1),
+                                    data_type(2.0));
       } else {
-        raft::random::uniformInt(res,
-                                 rng,
-                                 cache_.dataset->data_handle(),
-                                 cache_.dataset->size(),
-                                 data_type(1),
-                                 data_type(20));
+        cuvs::test_helpers::uniform_int(res,
+                                        rng,
+                                        cache().dataset->data_handle(),
+                                        cache().dataset->size(),
+                                        data_type(1),
+                                        data_type(20));
       }
-      cache_.queries_rng = rng;
-      cache_.dataset_key = dataset_key;
+      cache().queries_rng = rng;
+      cache().dataset_key = dataset_key;
     }
 
-    auto rng = cache_.queries_rng;
+    auto rng = cache().queries_rng;
     if constexpr (std::is_same_v<data_type, float> || std::is_same_v<data_type, half>) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         res, rng, queries->data_handle(), queries->size(), data_type(0.1), data_type(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         res, rng, queries->data_handle(), queries->size(), data_type(1), data_type(20));
     }
     raft::resource::sync_stream(res);

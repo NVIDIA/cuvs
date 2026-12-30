@@ -12,7 +12,6 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/rng.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cstdint>
@@ -77,16 +76,18 @@ class AnnCagraBugMultiCTACrash : public ::testing::TestWithParam<cagra::search_a
     distances.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, k));
     raft::random::RngState r(1234ULL);
     InitDataset(res, dataset->data_handle(), n_samples, n_dim, metric, r);
-    raft::random::uniformInt(res,
-                             r,
-                             graph->data_handle(),
-                             n_samples * graph_degree,
-                             uint32_t{0},
-                             static_cast<uint32_t>(n_samples));
+    cuvs::test_helpers::uniform_int(res,
+                                    r,
+                                    graph->data_handle(),
+                                    static_cast<std::size_t>(n_samples * graph_degree),
+                                    uint32_t{0},
+                                    static_cast<uint32_t>(n_samples));
     // NOTE: when initializing queries with "normal" data, the bug is NOT reproducible.
     // upper_bound<half>() is +inf, so the distance from a query to any node is inf.
-    raft::linalg::map(
-      res, queries->view(), raft::const_op<data_type>{raft::upper_bound<data_type>()});
+    cuvs::test_helpers::fill_value<data_type>(queries->data_handle(),
+                                              queries->size(),
+                                              raft::upper_bound<data_type>(),
+                                              raft::resource::get_cuda_stream(res).get());
     // InitDataset(res, queries->data_handle(), n_queries, n_dim, metric, r);
     raft::resource::sync_stream(res);
   }

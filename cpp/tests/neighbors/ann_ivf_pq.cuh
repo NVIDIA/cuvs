@@ -4,19 +4,19 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_pq.hpp>
 
 #include <cuda/stream>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/matrix/gather.cuh>
+#include <raft/random/rng_state.hpp>
 #include <rmm/cuda_stream_pool.hpp>
-#include <thrust/sequence.h>
 
 #include <map>
 #include <memory>
@@ -108,25 +108,34 @@ template <typename T>
 void compare_vectors_l2(
   const raft::resources& res, T a, T b, uint32_t label, double compression_ratio, double eps)
 {
+  using ElemT = std::remove_cv_t<typename T::value_type>;
   auto n_rows = a.extent(0);
   auto dim    = a.extent(1);
-  auto dist   = raft::make_device_vector<double, uint32_t>(res, n_rows);
-  raft::linalg::map_offset(res, dist.view(), [a, b, dim] __device__(uint32_t i) {
-    cuvs::spatial::knn::detail::utils::mapping<float> f{};
-    double d = 0.0f;
+  auto stream = raft::resource::get_cuda_stream(res);
+  std::vector<ElemT> a_h(static_cast<std::size_t>(n_rows) * dim);
+  std::vector<ElemT> b_h(static_cast<std::size_t>(n_rows) * dim);
+  raft::update_host(a_h.data(), a.data_handle(), a_h.size(), stream);
+  raft::update_host(b_h.data(), b.data_handle(), b_h.size(), stream);
+  raft::resource::sync_stream(res);
+  auto map_val = [](ElemT x) -> double {
+    if constexpr (std::is_same_v<ElemT, half>) {
+      return static_cast<double>(__half2float(x));
+    } else if constexpr (std::is_same_v<ElemT, int8_t>) {
+      return static_cast<double>(static_cast<float>(x) * (1.0f / 128.0f));
+    } else if constexpr (std::is_same_v<ElemT, uint8_t>) {
+      return static_cast<double>(static_cast<float>(x) * (1.0f / 256.0f));
+    } else {
+      return static_cast<double>(x);
+    }
+  };
+  for (uint32_t i = 0; i < n_rows; i++) {
+    double d = 0.0;
     for (uint32_t j = 0; j < dim; j++) {
-      double t = f(a(i, j)) - f(b(i, j));
+      double t = map_val(a_h[static_cast<std::size_t>(i) * dim + j]) -
+                 map_val(b_h[static_cast<std::size_t>(i) * dim + j]);
       d += t * t;
     }
-    return sqrt(d / double(dim));
-  });
-  // Copy all distances at once: reading the elements of a device array on the host one by one
-  // copies and synchronizes for each of them.
-  std::vector<double> dist_host(n_rows);
-  raft::copy(dist_host.data(), dist.data_handle(), n_rows, raft::resource::get_cuda_stream(res));
-  raft::resource::sync_stream(res);
-  for (uint32_t i = 0; i < n_rows; i++) {
-    double d = dist_host[i];
+    d = std::sqrt(d / static_cast<double>(dim));
     // The theoretical estimate of the error is hard to come up with,
     // the estimate below is based on experimentation + curse of dimensionality
     ASSERT_LE(d, 1.2 * eps * std::pow(2.0, compression_ratio))
@@ -287,14 +296,14 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);
@@ -324,7 +333,7 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
     rmm::device_uvector<EvalT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-    cuvs::neighbors::naive_knn<EvalT, DataT, int64_t>(
+    cuvs::test_helpers::naive_knn<EvalT, DataT, int64_t>(
       handle_,
       distances_naive_dev.data(),
       indices_naive_dev.data(),
@@ -380,7 +389,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
   {
     auto& ds        = ensure_data();
     auto db_indices = raft::make_device_vector<IdxT>(handle_, ps.num_db_vecs);
-    raft::linalg::map_offset(handle_, db_indices.view(), raft::identity_op{});
+    cuvs::test_helpers::fill_sequence<IdxT>(
+      db_indices.data_handle(), db_indices.extent(0), IdxT{0}, stream_.get());
     raft::resource::sync_stream(handle_);
     auto size_1 = IdxT(ps.num_db_vecs) / 2;
     auto size_2 = IdxT(ps.num_db_vecs) - size_1;
@@ -453,7 +463,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     ASSERT_EQ(base_index.rotation_matrix().extents(), view_index.rotation_matrix().extents());
 
     auto db_indices = raft::make_device_vector<IdxT>(handle_, ps.num_db_vecs);
-    raft::linalg::map_offset(handle_, db_indices.view(), raft::identity_op{});
+    cuvs::test_helpers::fill_sequence<IdxT>(
+      db_indices.data_handle(), db_indices.extent(0), IdxT{0}, stream_.get());
 
     auto vecs_view = raft::make_device_matrix_view<const DataT, int64_t>(
       ds.database.data(), ps.num_db_vecs, ps.dim);
@@ -501,13 +512,12 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     ivf_pq::helpers::codepacker::reconstruct_list_data(
       handle_, index, rec_data.view(), label, n_skip);
 
-    raft::matrix::gather(ds.database.data(),
-                         IdxT{dim},
-                         IdxT{n_take},
-                         rec_list->indices.data_handle() + n_skip,
-                         IdxT{n_take},
-                         orig_data.data_handle(),
-                         stream_.get());
+    cuvs::test_helpers::gather_rows<DataT, IdxT>(orig_data.data_handle(),
+                                                 ds.database.data(),
+                                                 rec_list->indices.data_handle() + n_skip,
+                                                 n_take,
+                                                 dim,
+                                                 stream_.get());
 
     compare_vectors_l2(handle_, rec_data.view(), orig_data.view(), label, compression_ratio, 0.06);
   }
@@ -662,7 +672,8 @@ class ivf_pq_test : public ::testing::TestWithParam<ivf_pq_inputs> {
 
     // Step 3: Extend both indexes with the same data
     auto indices = raft::make_device_vector<IdxT, int64_t>(handle_, ps.num_db_vecs);
-    raft::linalg::map_offset(handle_, indices.view(), raft::identity_op{});
+    cuvs::test_helpers::fill_sequence<IdxT>(
+      indices.data_handle(), indices.extent(0), IdxT{0}, stream_.get());
     cuvs::neighbors::ivf_pq::extend(
       handle_, database_view, std::make_optional(indices.view()), &index_interleaved);
     cuvs::neighbors::ivf_pq::extend(
@@ -955,14 +966,14 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, ds->database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, ds->search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);
@@ -979,7 +990,7 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     size_t queries_size = size_t{ps.num_queries} * size_t{ps.k};
     rmm::device_uvector<EvalT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-    cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(
+    cuvs::test_helpers::naive_knn<EvalT, DataT, IdxT>(
       handle_,
       distances_naive_dev.data(),
       indices_naive_dev.data(),
@@ -990,17 +1001,15 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
       ps.dim,
       ps.k,
       static_cast<cuvs::distance::DistanceType>((int)ps.index_params.metric));
-    raft::linalg::addScalar(indices_naive_dev.data(),
-                            indices_naive_dev.data(),
-                            IdxT(test_ivf_sample_filter::offset),
-                            queries_size,
-                            stream_.get());
     ref_result<EvalT, IdxT> ref;
     ref.distances.resize(queries_size);
     raft::update_host(ref.distances.data(), distances_naive_dev.data(), queries_size, stream_);
     ref.indices.resize(queries_size);
     raft::update_host(ref.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
+    for (auto& idx : ref.indices) {
+      idx += IdxT(test_ivf_sample_filter::offset);
+    }
     return ref_cache_.emplace(key, std::move(ref)).first->second;
   }
 
@@ -1048,10 +1057,8 @@ class ivf_pq_filter_test : public ::testing::TestWithParam<ivf_pq_inputs> {
     // Create Bitset filter
     auto removed_indices =
       raft::make_device_vector<IdxT, int64_t>(handle_, test_ivf_sample_filter::offset);
-    thrust::sequence(
-      raft::resource::get_thrust_policy(handle_),
-      thrust::device_pointer_cast(removed_indices.data_handle()),
-      thrust::device_pointer_cast(removed_indices.data_handle() + test_ivf_sample_filter::offset));
+    cuvs::test_helpers::fill_sequence<IdxT>(
+      removed_indices.data_handle(), test_ivf_sample_filter::offset, IdxT{0}, stream_.get());
 
     cuvs::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
       handle_, removed_indices.view(), ps.num_db_vecs);

@@ -110,14 +110,14 @@ INSTANTIATE_TEST_CASE_P(AnnGpipnnWideRange,
 TEST(AnnGpipnnPartition, MergeStaysInsideOneBucket)
 {
   raft::resources res;
-  detail::runs r(raft::resource::get_cuda_stream(res));
-  detail::set_layout(res,
-                     r,
-                     /* offsets */ {0, 4, 8, 12, 16, 20},
-                     /* bucket  */ {0, 0, 1, 1, 1});
+  test_helpers::runs r(raft::resource::get_cuda_stream(res));
+  test_helpers::set_layout(res,
+                           r,
+                           /* offsets */ {0, 4, 8, 12, 16, 20},
+                           /* bucket  */ {0, 0, 1, 1, 1});
 
   int64_t merged = 0;
-  detail::merge_undersized(res, r, /* min_size */ 10, /* max_size */ 100, merged);
+  test_helpers::merge_undersized(res, r, /* min_size */ 10, /* max_size */ 100, merged);
 
   ASSERT_EQ(r.count(), 2) << "the two buckets should stay apart";
   EXPECT_EQ(r.size_of(0), 8);   // both runs of bucket 0, merged
@@ -160,43 +160,43 @@ TEST(AnnGpipnnFusedLeaf, MatchesBatchedPathAtEveryFusedK)
       h_norms[r] += __half2float(v) * __half2float(v);
     }
   }
-  std::vector<detail::id_t> h_ids(kRows);
-  std::iota(h_ids.begin(), h_ids.end(), detail::id_t{0});
+  std::vector<test_helpers::id_t> h_ids(kRows);
+  std::iota(h_ids.begin(), h_ids.end(), test_helpers::id_t{0});
 
   auto data  = raft::make_device_matrix<half, int64_t>(res, kRows, kDim);
   auto norms = raft::make_device_vector<float, int64_t>(res, kRows);
-  auto ids   = raft::make_device_vector<detail::id_t, int64_t>(res, kRows);
-  auto ids2  = raft::make_device_vector<detail::id_t, int64_t>(res, kRows);
+  auto ids   = raft::make_device_vector<test_helpers::id_t, int64_t>(res, kRows);
+  auto ids2  = raft::make_device_vector<test_helpers::id_t, int64_t>(res, kRows);
   raft::update_device(data.data_handle(), h_data.data(), h_data.size(), stream);
   raft::update_device(norms.data_handle(), h_norms.data(), h_norms.size(), stream);
   raft::update_device(ids.data_handle(), h_ids.data(), h_ids.size(), stream);
   raft::update_device(ids2.data_handle(), h_ids.data(), h_ids.size(), stream);
 
-  std::vector<detail::segment> segments;
+  std::vector<test_helpers::segment> segments;
   for (int64_t b = 0; b < kRows; b += kSegRows) {
-    segments.push_back(detail::segment{b, kSegRows, b, kSegRows});
+    segments.push_back(test_helpers::segment{b, kSegRows, b, kSegRows});
   }
 
   // The one argument that differs between the two paths is `cand_ids`: the same array fuses, a
   // copy does not.
-  auto run = [&](raft::device_vector_view<const detail::id_t, int64_t> cand, int64_t k) {
-    auto out_ids   = raft::make_device_matrix<detail::id_t, int64_t>(res, kRows, k);
+  auto run = [&](raft::device_vector_view<const test_helpers::id_t, int64_t> cand, int64_t k) {
+    auto out_ids   = raft::make_device_matrix<test_helpers::id_t, int64_t>(res, kRows, k);
     auto out_dists = raft::make_device_matrix<float, int64_t>(res, kRows, k);
-    auto out_slots = raft::make_device_matrix<detail::id_t, int64_t>(res, kRows, k);
-    detail::segmented_topk(res,
-                           raft::make_const_mdspan(data.view()),
-                           raft::make_const_mdspan(norms.view()),
-                           raft::make_const_mdspan(ids.view()),
-                           cand,
-                           segments,
-                           k,
-                           /* exclude_self */ true,
-                           out_ids.view(),
-                           out_dists.view(),
-                           out_slots.view());
-    std::vector<detail::id_t> h_out(kRows * k);
+    auto out_slots = raft::make_device_matrix<test_helpers::id_t, int64_t>(res, kRows, k);
+    test_helpers::segmented_topk(res,
+                                 raft::make_const_mdspan(data.view()),
+                                 raft::make_const_mdspan(norms.view()),
+                                 raft::make_const_mdspan(ids.view()),
+                                 cand,
+                                 segments,
+                                 k,
+                                 /* exclude_self */ true,
+                                 out_ids.view(),
+                                 out_dists.view(),
+                                 out_slots.view());
+    std::vector<test_helpers::id_t> h_out(kRows * k);
     std::vector<float> h_dist(kRows * k);
-    std::vector<detail::id_t> h_slot(kRows * k);
+    std::vector<test_helpers::id_t> h_slot(kRows * k);
     raft::update_host(h_out.data(), out_ids.data_handle(), h_out.size(), stream);
     raft::update_host(h_dist.data(), out_dists.data_handle(), h_dist.size(), stream);
     raft::update_host(h_slot.data(), out_slots.data_handle(), h_slot.size(), stream);
@@ -204,11 +204,11 @@ TEST(AnnGpipnnFusedLeaf, MatchesBatchedPathAtEveryFusedK)
     return std::make_tuple(h_out, h_dist, h_slot);
   };
 
-  const auto widest = run(raft::make_const_mdspan(ids.view()), detail::kFusedK);
+  const auto widest = run(raft::make_const_mdspan(ids.view()), test_helpers::kFusedK);
 
-  for (int64_t k = 1; k <= detail::kFusedK; k++) {
+  for (int64_t k = 1; k <= test_helpers::kFusedK; k++) {
     const auto plan =
-      detail::plan_fused_segments(data.data_handle(), kDim, k, /* same_ids */ true, segments);
+      test_helpers::plan_fused_segments(data.data_handle(), kDim, k, /* same_ids */ true, segments);
     ASSERT_EQ(plan.fused.size(), segments.size()) << "k=" << k << " never reached the fused kernel";
 
     const auto fused   = run(raft::make_const_mdspan(ids.view()), k);
@@ -217,7 +217,7 @@ TEST(AnnGpipnnFusedLeaf, MatchesBatchedPathAtEveryFusedK)
     for (int64_t r = 0; r < kRows; r++) {
       for (int64_t j = 0; j < k; j++) {
         const int64_t got  = r * k + j;
-        const int64_t wide = r * detail::kFusedK + j;
+        const int64_t wide = r * test_helpers::kFusedK + j;
         ASSERT_EQ(std::get<0>(fused)[got], std::get<0>(widest)[wide])
           << "k=" << k << " row " << r << " rank " << j << " is not kFusedK truncated";
         ASSERT_EQ(std::get<1>(fused)[got], std::get<1>(widest)[wide]) << "k=" << k;

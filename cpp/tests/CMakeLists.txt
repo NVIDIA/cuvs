@@ -194,14 +194,15 @@ endfunction()
 
 ConfigureTest(
   NAME NEIGHBORS_TEST
-  PATH neighbors/brute_force.cu
-       neighbors/brute_force_update.cu
-       neighbors/sparse_stream.cu
-       neighbors/brute_force_prefiltered.cu
-       neighbors/sparse_brute_force.cu
-       neighbors/refine.cu
+  PATH neighbors/brute_force.cpp
+       neighbors/brute_force_update.cpp
+       neighbors/sparse_stream.cpp
+       neighbors/brute_force_prefiltered.cpp
+       neighbors/sparse_brute_force.cpp
+       neighbors/refine.cpp
        neighbors/distance_nn.cu
-       neighbors/knn_merge_parts.cu
+       neighbors/knn_merge_parts.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 25
 )
@@ -209,7 +210,8 @@ target_compile_definitions(NEIGHBORS_TEST PRIVATE CUVS_CUTILE_ENABLED=${CUVS_CUT
 
 ConfigureTest(
   NAME NEIGHBORS_TIERED_INDEX_TEST
-  PATH neighbors/tiered_index.cu
+  PATH neighbors/tiered_index.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
@@ -282,58 +284,68 @@ endif()
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_FLAT_UDF_TEST
-  PATH neighbors/ann_ivf_flat/test_udf.cu
+  PATH neighbors/ann_ivf_flat/test_udf.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_FLAT_TEST
-  PATH neighbors/ann_ivf_flat/test_float_int64_t.cu neighbors/ann_ivf_flat/test_half_int64_t.cu
-       neighbors/ann_ivf_flat/test_int8_t_int64_t.cu neighbors/ann_ivf_flat/test_uint8_t_int64_t.cu
+  PATH neighbors/ann_ivf_flat/test_float_int64_t.cpp
+       neighbors/ann_ivf_flat/test_half_int64_t.cpp
+       neighbors/ann_ivf_flat/test_int8_t_int64_t.cpp
+       neighbors/ann_ivf_flat/test_uint8_t_int64_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 10
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
-  PATH neighbors/ann_ivf_binary.cu
+  PATH neighbors/ann_ivf_binary.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_SQ_TEST
-  PATH neighbors/ann_ivf_sq/test_float_int64_t.cu neighbors/ann_ivf_sq/test_half_int64_t.cu
+  PATH neighbors/ann_ivf_sq/test_float_int64_t.cpp neighbors/ann_ivf_sq/test_half_int64_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_PQ_TEST
-  PATH neighbors/ann_ivf_pq/test_float_int64_t.cu neighbors/ann_ivf_pq/test_int8_t_int64_t.cu
-       neighbors/ann_ivf_pq/test_uint8_t_int64_t.cu
+  PATH neighbors/ann_ivf_pq/test_float_int64_t.cpp neighbors/ann_ivf_pq/test_int8_t_int64_t.cpp
+       neighbors/ann_ivf_pq/test_uint8_t_int64_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_TEST
-  PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cu neighbors/ann_ivf_rabitq/test_exact_match.cu
+  PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cpp neighbors/ann_ivf_rabitq/test_exact_match.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_SCANN_TEST
-  PATH neighbors/ann_scann/test_float_int64_t.cu
+  PATH neighbors/ann_scann/test_float_int64_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_BRUTE_FORCE_TEST
-  PATH neighbors/ann_brute_force/test_float.cu neighbors/ann_brute_force/test_half.cu
+  PATH neighbors/ann_brute_force/test_float.cpp neighbors/ann_brute_force/test_half.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 10
 )
@@ -348,34 +360,37 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_BUGS_TEST
-  PATH neighbors/ann_cagra/bug_extreme_inputs_oob.cu
-       neighbors/ann_cagra/bug_multi_cta_crash.cu
-       neighbors/ann_cagra/bug_graph_smaller_than_dataset.cu
-       neighbors/ann_cagra/bug_iterative_cagra_build.cu
-       neighbors/ann_cagra/bug_issue_93_reproducer.cu
-       neighbors/ann_cagra/bug_issue_2523_hashmap_bitlen.cu
-       neighbors/ann_cagra/bug_nan_queries_multi_kernel.cu
+  PATH neighbors/ann_cagra/bug_extreme_inputs_oob.cpp
+       neighbors/ann_cagra/bug_multi_cta_crash.cpp
+       neighbors/ann_cagra/bug_graph_smaller_than_dataset.cpp
+       neighbors/ann_cagra/bug_iterative_cagra_build.cpp
+       neighbors/ann_cagra/bug_issue_93_reproducer.cpp
+       neighbors/ann_cagra/bug_issue_2523_hashmap_bitlen.cpp
+       neighbors/ann_cagra/bug_nan_queries_multi_kernel.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 10
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_FLOAT_UINT32_TEST
-  PATH neighbors/ann_cagra/test_float_uint32_t.cu neighbors/ann_cagra/test_iterative_cagra_q.cu
+  PATH neighbors/ann_cagra/test_float_uint32_t.cpp neighbors/ann_cagra/test_iterative_cagra_q.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_JACCARD_TEST
-  PATH neighbors/ann_cagra/test_jaccard.cu
+  PATH neighbors/ann_cagra/test_jaccard.cpp
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_FILTER_UDF_TEST
-  PATH neighbors/ann_cagra/test_filter_udf.cu
+  PATH neighbors/ann_cagra/test_filter_udf.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
@@ -384,6 +399,7 @@ ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_HELPERS_TEST
   PATH neighbors/ann_cagra/test_optimize_uint32_t.cu neighbors/ann_cagra/test_batch_load_iterator.cu
        neighbors/ann_cagra/test_serialize_dataset_layouts.cu
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
@@ -391,73 +407,109 @@ ConfigureTest(
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_MERGE_TEST
   PATH neighbors/ann_cagra/test_merge_fastener.cu
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_HALF_UINT32_TEST
-  PATH neighbors/ann_cagra/test_half_uint32_t.cu
+  PATH neighbors/ann_cagra/test_half_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_INT8_UINT32_TEST
-  PATH neighbors/ann_cagra/test_int8_t_uint32_t.cu
+  PATH neighbors/ann_cagra/test_int8_t_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_UINT8_UINT32_TEST
-  PATH neighbors/ann_cagra/test_uint8_t_uint32_t.cu
+  PATH neighbors/ann_cagra/test_uint8_t_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_BBQ_UINT32_TEST
-  PATH neighbors/ann_cagra/test_bbq_uint32_t.cu
+  PATH neighbors/ann_cagra/test_bbq_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_NN_DESCENT_TEST
-  PATH neighbors/ann_nn_descent/test_convergence.cu
-       neighbors/ann_nn_descent/test_float_uint32_t.cu
-       neighbors/ann_nn_descent/test_int8_t_uint32_t.cu
-       neighbors/ann_nn_descent/test_uint8_t_uint32_t.cu
-       neighbors/ann_nn_descent/test_bbq_uint32_t.cu
+  PATH neighbors/ann_nn_descent/test_convergence.cpp
+       neighbors/ann_nn_descent/test_float_uint32_t.cpp
+       neighbors/ann_nn_descent/test_int8_t_uint32_t.cpp
+       neighbors/ann_nn_descent/test_uint8_t_uint32_t.cpp
+       neighbors/ann_nn_descent/test_bbq_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers cuvs_reachability_test_helper
   GPUS 1
   PERCENT 5
 )
 
+add_library(ann_gpipnn_test_helpers OBJECT neighbors/ann_gpipnn/ann_gpipnn_helpers.cu)
+target_link_libraries(
+  ann_gpipnn_test_helpers
+  PRIVATE cuvs::cuvs
+          raft::raft
+          Threads::Threads
+          ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
+          $<TARGET_NAME_IF_EXISTS:conda_env>
+          $<TARGET_NAME_IF_EXISTS:nvidia::cutlass::cutlass>
+)
+set_target_properties(
+  ann_gpipnn_test_helpers
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  ann_gpipnn_test_helpers
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(ann_gpipnn_test_helpers PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_FLOAT_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_float_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_float_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_HALF_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_half_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_half_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_GPIPNN_INT8_UINT32_TEST
-  PATH neighbors/ann_gpipnn/test_int8_t_uint32_t.cu
+  PATH neighbors/ann_gpipnn/test_int8_t_uint32_t.cpp
+  ADDITIONAL_DEP ann_gpipnn_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_VAMANA_FLOAT_UINT32_TEST
-  PATH neighbors/ann_vamana/test_float_uint32_t.cu
+  PATH neighbors/ann_vamana/test_float_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
   FETCH_CODEBOOKS
@@ -465,7 +517,8 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_VAMANA_INT8_UINT32_TEST
-  PATH neighbors/ann_vamana/test_int8_t_uint32_t.cu
+  PATH neighbors/ann_vamana/test_int8_t_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
   FETCH_CODEBOOKS
@@ -473,7 +526,8 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_VAMANA_UINT8_UINT32_TEST
-  PATH neighbors/ann_vamana/test_uint8_t_uint32_t.cu
+  PATH neighbors/ann_vamana/test_uint8_t_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
   FETCH_CODEBOOKS
@@ -481,7 +535,8 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_ANN_VAMANA_HALF_UINT32_TEST
-  PATH neighbors/ann_vamana/test_half_uint32_t.cu
+  PATH neighbors/ann_vamana/test_half_uint32_t.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
   FETCH_CODEBOOKS
@@ -489,29 +544,33 @@ ConfigureTest(
 
 ConfigureTest(
   NAME NEIGHBORS_BALL_COVER_TEST
-  PATH neighbors/ball_cover.cu
+  PATH neighbors/ball_cover.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_EPSILON_NEIGHBORHOOD_TEST
-  PATH neighbors/epsilon_neighborhood.cu
+  PATH neighbors/epsilon_neighborhood.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 10
 )
 
 ConfigureTest(
   NAME NEIGHBORS_ALL_NEIGHBORS_TEST
-  PATH neighbors/all_neighbors/test_float.cu
+  PATH neighbors/all_neighbors/test_float.cpp
+  ADDITIONAL_DEP cuvs_test_helpers cuvs_reachability_test_helper
   GPUS 1
   PERCENT 5
 )
 
 ConfigureTest(
   NAME NEIGHBORS_DYNAMIC_BATCHING_TEST
-  PATH neighbors/dynamic_batching/test_brute_force.cu neighbors/dynamic_batching/test_cagra.cu
-       neighbors/dynamic_batching/test_ivf_flat.cu neighbors/dynamic_batching/test_ivf_pq.cu
+  PATH neighbors/dynamic_batching/test_brute_force.cpp neighbors/dynamic_batching/test_cagra.cpp
+       neighbors/dynamic_batching/test_ivf_flat.cpp neighbors/dynamic_batching/test_ivf_pq.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 5
 )
@@ -519,7 +578,8 @@ ConfigureTest(
 if(BUILD_CAGRA_HNSWLIB)
   ConfigureTest(
     NAME NEIGHBORS_HNSW_TEST
-    PATH neighbors/hnsw.cu
+    PATH neighbors/hnsw.cpp
+    ADDITIONAL_DEP cuvs_test_helpers
     GPUS 1
     PERCENT 5
   )
@@ -528,7 +588,8 @@ if(BUILD_CAGRA_HNSWLIB)
 
   ConfigureTest(
     NAME NEIGHBORS_ANN_HNSW_ACE_FLOAT_UINT32_TEST
-    PATH neighbors/ann_hnsw_ace/test_float_uint32_t.cu
+    PATH neighbors/ann_hnsw_ace/test_float_uint32_t.cpp
+    ADDITIONAL_DEP cuvs_test_helpers
     GPUS 1
     PERCENT 5
   )
@@ -539,7 +600,8 @@ if(BUILD_CAGRA_HNSWLIB)
 
   ConfigureTest(
     NAME NEIGHBORS_ANN_HNSW_ACE_HALF_UINT32_TEST
-    PATH neighbors/ann_hnsw_ace/test_half_uint32_t.cu
+    PATH neighbors/ann_hnsw_ace/test_half_uint32_t.cpp
+    ADDITIONAL_DEP cuvs_test_helpers
     GPUS 1
     PERCENT 5
   )
@@ -550,7 +612,8 @@ if(BUILD_CAGRA_HNSWLIB)
 
   ConfigureTest(
     NAME NEIGHBORS_ANN_HNSW_ACE_INT8_UINT32_TEST
-    PATH neighbors/ann_hnsw_ace/test_int8_t_uint32_t.cu
+    PATH neighbors/ann_hnsw_ace/test_int8_t_uint32_t.cpp
+    ADDITIONAL_DEP cuvs_test_helpers
     GPUS 1
     PERCENT 5
   )
@@ -561,7 +624,8 @@ if(BUILD_CAGRA_HNSWLIB)
 
   ConfigureTest(
     NAME NEIGHBORS_ANN_HNSW_ACE_UINT8_UINT32_TEST
-    PATH neighbors/ann_hnsw_ace/test_uint8_t_uint32_t.cu
+    PATH neighbors/ann_hnsw_ace/test_uint8_t_uint32_t.cpp
+    ADDITIONAL_DEP cuvs_test_helpers
     GPUS 1
     PERCENT 5
   )
@@ -574,10 +638,13 @@ endif()
 if(BUILD_MG_ALGOS)
   ConfigureTest(
     NAME NEIGHBORS_MG_TEST
-    PATH neighbors/mg/test_float.cu neighbors/mg/test_cagra_padded_host.cu
+    PATH neighbors/mg/test_float.cpp neighbors/mg/test_cagra_padded_host.cpp
     GPUS 1
     PERCENT 100
-    ADDITIONAL_DEP NCCL::NCCL RUN_SERIAL
+    ADDITIONAL_DEP
+      cuvs_test_helpers
+      NCCL::NCCL
+      RUN_SERIAL
   )
 
   ConfigureTest(

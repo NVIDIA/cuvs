@@ -5,13 +5,13 @@
 
 #include <gtest/gtest.h>
 
+#include "../../cuvs_test_helpers.hpp"
 #include "../cagra_padded_build_helpers.cuh"
 #include <cuvs/neighbors/cagra.hpp>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cstdint>
@@ -34,14 +34,14 @@ class cagra_nan_queries_test : public ::testing::TestWithParam<search_algo> {
     auto dataset = raft::make_device_matrix<float, int64_t>(res, n_rows, dim);
     auto queries = raft::make_device_matrix<float, int64_t>(res, n_queries, dim);
     raft::random::RngState rng(1234ULL);
-    raft::random::uniform(res, rng, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-    raft::random::uniform(res, rng, queries.data_handle(), queries.size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(res, rng, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(res, rng, queries.data_handle(), queries.size(), -1.0f, 1.0f);
     // The second half of the queries is NaN
-    raft::matrix::fill(
-      res,
-      raft::make_device_matrix_view<float, int64_t>(
-        queries.data_handle() + n_valid_queries * dim, n_queries - n_valid_queries, dim),
-      std::numeric_limits<float>::quiet_NaN());
+    cuvs::test_helpers::fill_value<float>(
+      queries.data_handle() + n_valid_queries * dim,
+      static_cast<std::size_t>(n_queries - n_valid_queries) * dim,
+      std::numeric_limits<float>::quiet_NaN(),
+      stream.get());
 
     index_params ix_ps;
     ix_ps.graph_degree              = 32;

@@ -8,10 +8,10 @@
 
 #include <cuvs/core/dataset/bbq.hpp>
 
+#include "../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
 
 #include <gtest/gtest.h>
 
@@ -111,7 +111,7 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     auto cache_stream = raft::resource::get_cuda_stream(cache_res);
     auto db           = raft::make_device_matrix<float, int64_t>(cache_res, ps.n_rows, ps.dim);
     raft::random::RngState r(1234ULL);
-    raft::random::normal(
+    cuvs::test_helpers::normal(
       cache_res, r, db.data_handle(), static_cast<size_t>(ps.n_rows) * ps.dim, 0.1f, 2.0f);
     std::vector<float> host_data(static_cast<size_t>(ps.n_rows) * ps.dim);
     raft::update_host(host_data.data(), db.data_handle(), host_data.size(), cache_stream);
@@ -148,16 +148,16 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
 
     rmm::device_uvector<float> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<uint32_t> indices_naive_dev(queries_size, stream_);
-    naive_knn<float, float, uint32_t>(handle_,
-                                      distances_naive_dev.data(),
-                                      indices_naive_dev.data(),
-                                      cached_dataset()->database.data_handle(),
-                                      cached_dataset()->database.data_handle(),
-                                      ps.n_rows,
-                                      ps.n_rows,
-                                      ps.dim,
-                                      k,
-                                      metric);
+    cuvs::test_helpers::naive_knn<float, float, uint32_t>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          cached_dataset()->database.data_handle(),
+                                                          cached_dataset()->database.data_handle(),
+                                                          ps.n_rows,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          k,
+                                                          metric);
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
@@ -181,7 +181,6 @@ class AnnNNDescentBbqTest : public ::testing::TestWithParam<AnnNNDescentBbqInput
     raft::resource::sync_stream(cached_dataset()->res);
     return *quantized_cache().emplace(key, std::move(ds)).first->second;
   }
-
   void testNNDescent()
   {
     // nn-descent rejects packed_4b below sm_75.

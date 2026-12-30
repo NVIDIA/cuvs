@@ -4,11 +4,10 @@
  */
 #pragma once
 
-#include "../../src/neighbors/detail/knn_brute_force.cuh"
-#include "../../src/neighbors/detail/reachability.cuh"
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
+#include "reachability_test_helper.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cuda/stream>
@@ -27,7 +26,6 @@
 #include <raft/core/mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/itertools.hpp>
 #include <rapids_logger/logger.hpp>
@@ -78,7 +76,7 @@ template <typename DistanceT, typename IdxT>
 struct CachedBaseGt {
   AllNeighborsGtKey key;
   std::vector<IdxT> indices;
-  std::vector<DistanceT> core_dists;
+  std::vector<DistanceT> distances;
 };
 
 template <typename IdxT>
@@ -105,25 +103,23 @@ const std::vector<IdxT>& get_cached_ground_truth(raft::resources& handle,
   if (base_it == base_cache.end()) {
     rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, cuda_stream);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, cuda_stream);
-    rmm::device_uvector<DistanceT> core_dists_dev(ps.n_rows, cuda_stream);
 
-    naive_knn<DistanceT, DataT, IdxT>(handle,
-                                      distances_naive_dev.data(),
-                                      indices_naive_dev.data(),
-                                      database.data(),
-                                      database.data(),
-                                      ps.n_rows,
-                                      ps.n_rows,
-                                      ps.dim,
-                                      ps.k,
-                                      metric);
-    cuvs::neighbors::detail::reachability::core_distances<IdxT, DistanceT>(
-      handle, distances_naive_dev.data(), ps.k, ps.k, ps.n_rows, core_dists_dev.data());
+    cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          database.data(),
+                                                          database.data(),
+                                                          ps.n_rows,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          metric);
 
     CachedBaseGt<DistanceT, IdxT> entry{
-      key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(ps.n_rows)};
+      key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(queries_size)};
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, cuda_stream);
-    raft::update_host(entry.core_dists.data(), core_dists_dev.data(), ps.n_rows, cuda_stream);
+    raft::update_host(
+      entry.distances.data(), distances_naive_dev.data(), queries_size, cuda_stream);
     raft::resource::sync_stream(handle);
     base_cache.push_back(std::move(entry));
     base_it = std::prev(base_cache.end());
@@ -135,35 +131,19 @@ const std::vector<IdxT>& get_cached_ground_truth(raft::resources& handle,
     std::find_if(mr_cache.begin(), mr_cache.end(), [&](const auto& e) { return e.key == key; });
   if (mr_it != mr_cache.end()) { return mr_it->indices; }
 
-  rmm::device_uvector<DistanceT> core_dists_dev(ps.n_rows, cuda_stream);
-  raft::update_device(core_dists_dev.data(), base_it->core_dists.data(), ps.n_rows, cuda_stream);
-
   rmm::device_uvector<DistanceT> distances_mr_dev(queries_size, cuda_stream);
   rmm::device_uvector<IdxT> indices_mr_dev(queries_size, cuda_stream);
-  auto epilogue = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, DistanceT>{
-    core_dists_dev.data(), 1.0, static_cast<size_t>(ps.n_rows)};
-  cuvs::neighbors::detail::tiled_brute_force_knn<
-    DataT,
-    IdxT,
-    DistanceT,
-    cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, DistanceT>>(
+  raft::update_device(
+    distances_mr_dev.data(), base_it->distances.data(), queries_size, cuda_stream);
+  cuvs::test_helpers::mutual_reachability_knn<DistanceT, DataT, IdxT>(
     handle,
     database.data(),
-    database.data(),
-    ps.n_rows,
-    ps.n_rows,
-    ps.dim,
-    ps.k,
-    distances_mr_dev.data(),
-    indices_mr_dev.data(),
+    static_cast<std::size_t>(ps.n_rows),
+    static_cast<std::size_t>(ps.dim),
+    static_cast<uint32_t>(ps.k),
     metric,
-    2.0,
-    0,
-    0,
-    nullptr,
-    nullptr,
-    nullptr,
-    epilogue);
+    distances_mr_dev.data(),
+    indices_mr_dev.data());
 
   CachedMrGt<IdxT> mr_entry{key, std::vector<IdxT>(queries_size)};
   raft::update_host(mr_entry.indices.data(), indices_mr_dev.data(), queries_size, cuda_stream);
@@ -213,6 +193,7 @@ void build_all_neighbors_graph(raft::resources& handle,
 
   if (ps.output_on_host) {
     // Host-output path: dataset and outputs all live in host memory (no managed memory).
+
     auto indices_allNN_view =
       raft::make_host_matrix_view<IdxT, IdxT>(indices_allNN.data(), ps.n_rows, ps.k);
     auto distances_allNN_view =
@@ -273,7 +254,7 @@ class AllNeighborsTest : public ::testing::TestWithParam<AllNeighborsInputs> {
   {
   }
 
-  static void TearDownTestSuite() { device_dataset_cache_.clear(); }
+  static void TearDownTestSuite() { device_dataset_cache().clear(); }
 
  protected:
   struct CachedHostDataset {
@@ -288,21 +269,30 @@ class AllNeighborsTest : public ::testing::TestWithParam<AllNeighborsInputs> {
   };
 
   // Host datasets survive across all INSTANTIATE_TEST_CASE_P suites (zero GPU memory).
-  inline static std::vector<CachedHostDataset> host_dataset_cache_;
+  static std::vector<CachedHostDataset>& host_dataset_cache()
+  {
+    static std::vector<CachedHostDataset> cache;
+    return cache;
+  }
+
   // Device copies are cleared at the end of each suite in TearDownTestSuite.
-  inline static std::vector<std::shared_ptr<const CachedDeviceDataset>> device_dataset_cache_;
+  static std::vector<std::shared_ptr<const CachedDeviceDataset>>& device_dataset_cache()
+  {
+    static std::vector<std::shared_ptr<const CachedDeviceDataset>> cache;
+    return cache;
+  }
 
   void ensure_datasets()
   {
     const AllNeighborsDatasetKey key{ps.n_rows, ps.dim};
-    auto dev_it  = std::find_if(device_dataset_cache_.begin(),
-                               device_dataset_cache_.end(),
+    auto dev_it  = std::find_if(device_dataset_cache().begin(),
+                               device_dataset_cache().end(),
                                [&](const auto& e) { return e->key == key; });
-    auto host_it = std::find_if(host_dataset_cache_.begin(),
-                                host_dataset_cache_.end(),
+    auto host_it = std::find_if(host_dataset_cache().begin(),
+                                host_dataset_cache().end(),
                                 [&](const auto& e) { return e.key == key; });
 
-    if (dev_it != device_dataset_cache_.end() && host_it != host_dataset_cache_.end()) {
+    if (dev_it != device_dataset_cache().end() && host_it != host_dataset_cache().end()) {
       device_dataset_ = *dev_it;
       host_dataset_   = raft::make_const_mdspan(host_it->data.view());
       return;
@@ -312,25 +302,33 @@ class AllNeighborsTest : public ::testing::TestWithParam<AllNeighborsInputs> {
     auto s = raft::resource::get_cuda_stream(res);
     rmm::device_uvector<DataT> dev_data(static_cast<size_t>(ps.n_rows) * ps.dim, s);
 
-    if (host_it != host_dataset_cache_.end()) {
+    if (host_it != host_dataset_cache().end()) {
       raft::copy(dev_data.data(), host_it->data.data_handle(), dev_data.size(), s);
       raft::resource::sync_stream(res);
     } else {
-      auto database_view =
-        raft::make_device_matrix_view<DataT, IdxT>(dev_data.data(), ps.n_rows, ps.dim);
       auto labels = raft::make_device_vector<IdxT, IdxT>(res, ps.n_rows);
-      raft::random::make_blobs(res, database_view, labels.view());
+      cuvs::test_helpers::make_blobs<DataT, IdxT>(res,
+                                                  dev_data.data(),
+                                                  labels.data_handle(),
+                                                  static_cast<IdxT>(ps.n_rows),
+                                                  static_cast<IdxT>(ps.dim),
+                                                  IdxT{5},
+                                                  DataT{1.0},
+                                                  true,
+                                                  DataT{-10.0},
+                                                  DataT{10.0},
+                                                  1234ULL);
 
       auto host_data = raft::make_host_matrix<DataT, IdxT>(ps.n_rows, ps.dim);
       raft::copy(host_data.data_handle(), dev_data.data(), dev_data.size(), s);
       raft::resource::sync_stream(res);
-      host_dataset_cache_.push_back(CachedHostDataset{key, std::move(host_data)});
-      host_it = std::prev(host_dataset_cache_.end());
+      host_dataset_cache().push_back(CachedHostDataset{key, std::move(host_data)});
+      host_it = std::prev(host_dataset_cache().end());
     }
 
     auto dev_entry = std::shared_ptr<const CachedDeviceDataset>(
       new CachedDeviceDataset{key, res, std::move(dev_data)});
-    device_dataset_cache_.push_back(dev_entry);
+    device_dataset_cache().push_back(dev_entry);
     device_dataset_ = dev_entry;
     host_dataset_   = raft::make_const_mdspan(host_it->data.view());
   }

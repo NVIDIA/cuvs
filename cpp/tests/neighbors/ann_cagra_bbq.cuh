@@ -13,7 +13,7 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 
 #include <gtest/gtest.h>
 
@@ -278,16 +278,16 @@ class AnnCagraBbqTest : public ::testing::TestWithParam<AnnCagraBbqInputs> {
     std::vector<uint32_t> indices_naive(queries_size);
     rmm::device_uvector<float> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<uint32_t> indices_naive_dev(queries_size, stream_);
-    cuvs::neighbors::naive_knn<float, float, uint32_t>(handle_,
-                                                       distances_naive_dev.data(),
-                                                       indices_naive_dev.data(),
-                                                       search_queries.data(),
-                                                       database.data(),
-                                                       ps.n_queries,
-                                                       ps.n_rows,
-                                                       ps.dim,
-                                                       ps.k,
-                                                       ps.metric);
+    cuvs::test_helpers::naive_knn<float, float, uint32_t>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          search_queries.data(),
+                                                          database.data(),
+                                                          ps.n_queries,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          ps.metric);
     raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
     return indices_naive;

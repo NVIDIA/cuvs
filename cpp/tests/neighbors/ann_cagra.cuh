@@ -4,21 +4,21 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "vpq_utils.cuh"
 #include <cuda/stream>
 #include <raft/core/resource/cuda_stream.hpp>
 
 #include "cagra_padded_build_helpers.cuh"
-#include "naive_knn.cuh"
 
+#include <cuvs/core/bitset.hpp>
 #include <cuvs/core/bloom_filter.hpp>
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/composite/index.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
-#include <raft/core/bitset.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -26,24 +26,14 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/matrix_vector_op.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/linalg/normalize.cuh>
-#include <raft/linalg/reduce.cuh>
-#include <raft/matrix/copy.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/itertools.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <gtest/gtest.h>
-
-#include <thrust/equal.h>
-#include <thrust/sequence.h>
 
 #include <algorithm>
 #include <cmath>
@@ -187,18 +177,6 @@ struct fpi_mapper<half> {
 // order of the index. To ensure the accuracy of the test, we utilize the dataset. The generation
 // method is based on the error-free transformation (EFT) method.
 template <typename T>
-RAFT_KERNEL GenerateRoundingErrorFreeDataset_kernel(T* const ptr,
-                                                    const uint32_t size,
-                                                    const typename fpi_mapper<T>::type resolution)
-{
-  const auto tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= size) { return; }
-
-  const float u32 = *reinterpret_cast<const typename fpi_mapper<T>::type*>(ptr + tid);
-  ptr[tid]        = u32 / resolution;
-}
-
-template <typename T>
 inline bool is_rounding_error_free_supported(uint32_t dim, bool diff_flag = true)
 {
   if constexpr (std::is_same_v<T, float> || std::is_same_v<T, half>) {
@@ -219,22 +197,19 @@ void GenerateRoundingErrorFreeDataset(
   const bool diff_flag  // true if compute the norm between two vectors
 )
 {
-  using mapper_type         = fpi_mapper<T>;
-  using int_type            = typename mapper_type::type;
-  auto cuda_stream          = raft::resource::get_cuda_stream(handle);
-  const uint32_t size       = n_row * dim;
-  const uint32_t block_size = 256;
-  const uint32_t grid_size  = (size + block_size - 1) / block_size;
+  using mapper_type   = fpi_mapper<T>;
+  using int_type      = typename mapper_type::type;
+  auto cuda_stream    = raft::resource::get_cuda_stream(handle);
+  const uint32_t size = n_row * dim;
 
   const auto bitshift = (mapper_type::kBitshiftBase - std::log2(dim) - (diff_flag ? 1 : 0)) / 2;
   // Skip the test when `dim` is too big for type `T` to allow rounding error-free test.
   if (bitshift <= 1) { GTEST_SKIP(); }
   const int_type resolution = int_type{1} << static_cast<unsigned>(std::floor(bitshift));
-  raft::random::uniformInt<int_type>(
+  cuvs::test_helpers::uniform_int<int_type>(
     handle, rng, reinterpret_cast<int_type*>(ptr), size, -resolution, resolution - 1);
-
-  GenerateRoundingErrorFreeDataset_kernel<T>
-    <<<grid_size, block_size, 0, cuda_stream.get()>>>(ptr, size, resolution);
+  cuvs::test_helpers::scale_int_to_float_in_place<T, int_type>(
+    ptr, size, resolution, cuda_stream.get());
 }
 
 template <class DataT>
@@ -245,55 +220,32 @@ void InitDataset(const raft::resources& handle,
                  distance::DistanceType metric,
                  raft::random::RngState& r)
 {
+  auto stream = raft::resource::get_cuda_stream(handle).get();
   if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
     GenerateRoundingErrorFreeDataset(handle, datatset_ptr, size, dim, r, true);
 
     if (metric == cuvs::distance::DistanceType::InnerProduct) {
-      auto dataset_view = raft::make_device_matrix_view(datatset_ptr, size, dim);
-      raft::linalg::row_normalize<raft::linalg::L2Norm>(
-        handle, raft::make_const_mdspan(dataset_view), dataset_view);
+      cuvs::test_helpers::row_normalize_l2<DataT>(datatset_ptr, size, dim, stream);
     }
   } else if constexpr (std::is_same_v<DataT, std::uint8_t> || std::is_same_v<DataT, std::int8_t>) {
     if constexpr (std::is_same_v<DataT, std::int8_t>) {
-      raft::random::uniformInt(handle, r, datatset_ptr, size * dim, DataT(-10), DataT(10));
+      cuvs::test_helpers::uniform_int<DataT>(
+        handle, r, datatset_ptr, static_cast<std::size_t>(size) * dim, DataT(-10), DataT(10));
     } else {
-      raft::random::uniformInt(handle, r, datatset_ptr, size * dim, DataT(1), DataT(20));
+      cuvs::test_helpers::uniform_int<DataT>(
+        handle, r, datatset_ptr, static_cast<std::size_t>(size) * dim, DataT(1), DataT(20));
     }
 
     if (metric == cuvs::distance::DistanceType::InnerProduct) {
-      // TODO (enp1s0): Change this once row_normalize supports (u)int8 matrices.
-      // https://github.com/NVIDIA/raft/issues/2291
-
-      using ComputeT    = float;
-      auto dataset_view = raft::make_device_matrix_view(datatset_ptr, size, dim);
-      auto dev_row_norm = raft::make_device_vector<ComputeT>(handle, size);
-      const auto normalized_norm =
-        (std::is_same_v<DataT, std::uint8_t> ? 40 : 20) * std::sqrt(static_cast<ComputeT>(dim));
-
-      raft::linalg::reduce<true, true>(dev_row_norm.data_handle(),
-                                       datatset_ptr,
-                                       dim,
-                                       size,
-                                       0.f,
-                                       raft::resource::get_cuda_stream(handle).get(),
-                                       false,
-                                       raft::sq_op(),
-                                       raft::add_op(),
-                                       raft::sqrt_op());
-      raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
-        handle,
-        raft::make_const_mdspan(dataset_view),
-        raft::make_const_mdspan(dev_row_norm.view()),
-        dataset_view,
-        [normalized_norm] __device__(DataT elm, ComputeT norm) {
-          const ComputeT v           = elm / norm * normalized_norm;
-          const ComputeT max_v_range = std::numeric_limits<DataT>::max();
-          const ComputeT min_v_range = std::numeric_limits<DataT>::min();
-          return static_cast<DataT>(std::min(max_v_range, std::max(min_v_range, v)));
-        });
+      const float normalized_norm =
+        (std::is_same_v<DataT, std::uint8_t> ? 40.0f : 20.0f) * std::sqrt(static_cast<float>(dim));
+      cuvs::test_helpers::row_normalize_int<DataT>(
+        datatset_ptr, size, dim, normalized_norm, stream);
     }
   }
 }
+
+}  // namespace
 
 enum class graph_build_algo {
   /* Use IVF-PQ to build all-neighbors knn graph */
@@ -310,8 +262,6 @@ enum class graph_build_algo {
   /* Choose default automatically */
   AUTO
 };
-
-}  // namespace
 
 struct AnnCagraInputs {
   int n_queries;
@@ -439,10 +389,17 @@ class test_index_cache {
                             DataT const* b,
                             std::size_t size) -> bool
   {
-    auto const* a_bytes = reinterpret_cast<std::uint8_t const*>(a);
-    auto const* b_bytes = reinterpret_cast<std::uint8_t const*>(b);
-    return thrust::equal(
-      raft::resource::get_thrust_policy(res), a_bytes, a_bytes + size * sizeof(DataT), b_bytes);
+    auto stream            = raft::resource::get_cuda_stream(res);
+    auto const* a_bytes    = reinterpret_cast<std::uint8_t const*>(a);
+    auto const* b_bytes    = reinterpret_cast<std::uint8_t const*>(b);
+    unsigned int zero_init = 0u;
+    rmm::device_scalar<unsigned int> d_mismatch(zero_init, stream);
+    cuvs::test_helpers::bytes_equal(
+      a_bytes, b_bytes, size * sizeof(DataT), d_mismatch.data(), stream.get());
+    unsigned int h_mismatch = 0u;
+    raft::update_host(&h_mismatch, d_mismatch.data(), 1, stream);
+    raft::resource::sync_stream(res);
+    return h_mismatch == 0u;
   }
 
   std::vector<std::unique_ptr<entry>> entries_;
@@ -528,26 +485,25 @@ class test_dataset_and_naive_cache {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream);
       rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream);
       auto const* db_ptr = database_ptr + static_cast<size_t>(filter_offset) * dim;
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle,
-                                                         distances_naive_dev.data(),
-                                                         indices_naive_dev.data(),
-                                                         queries_ptr,
-                                                         db_ptr,
-                                                         n_queries,
-                                                         static_cast<int>(n_rows - filter_offset),
-                                                         dim,
-                                                         k,
-                                                         metric);
-      if (shift_indices && filter_offset > 0) {
-        raft::linalg::addScalar(indices_naive_dev.data(),
-                                indices_naive_dev.data(),
-                                static_cast<IdxT>(filter_offset),
-                                queries_size,
-                                stream.get());
-      }
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(
+        handle,
+        distances_naive_dev.data(),
+        indices_naive_dev.data(),
+        queries_ptr,
+        db_ptr,
+        n_queries,
+        static_cast<int>(n_rows - filter_offset),
+        dim,
+        k,
+        metric);
       raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream);
       raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream);
       raft::resource::sync_stream(handle);
+      if (shift_indices && filter_offset > 0) {
+        for (auto& idx : entry.indices) {
+          idx += static_cast<IdxT>(filter_offset);
+        }
+      }
       it = naive_.emplace(key, std::move(entry)).first;
     }
 
@@ -804,7 +760,8 @@ class AnnCagraTest : public ::testing::TestWithParam<AnnCagraInputs> {
       if (ps.use_source_indices) {
         auto source_indices =
           raft::make_device_vector<IdxT, int64_t>(handle_, static_cast<int64_t>(c.index.size()));
-        raft::linalg::map_offset(handle_, source_indices.view(), raft::cast_op<IdxT>{});
+        cuvs::test_helpers::fill_sequence<IdxT>(
+          source_indices.data_handle(), source_indices.extent(0), IdxT{0}, stream_.get());
         c.index.update_source_indices(handle_, raft::make_const_mdspan(source_indices.view()));
       }
       return c;
@@ -1349,7 +1306,8 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
           if (ps.use_source_indices) {
             auto source_indices = raft::make_device_vector<IdxT, int64_t>(
               handle_, static_cast<int64_t>(c.index.size()));
-            raft::linalg::map_offset(handle_, source_indices.view(), raft::cast_op<IdxT>{});
+            cuvs::test_helpers::fill_sequence<IdxT>(
+              source_indices.data_handle(), source_indices.extent(0), IdxT{0}, stream_.get());
             c.index.update_source_indices(std::move(source_indices));
           }
           return c;
@@ -1373,10 +1331,8 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
           distances_dev.data(), ps.n_queries, ps.k);
         auto removed_indices =
           raft::make_device_vector<int64_t, int64_t>(handle_, test_cagra_sample_filter::offset);
-        thrust::sequence(
-          raft::resource::get_thrust_policy(handle_),
-          thrust::device_pointer_cast(removed_indices.data_handle()),
-          thrust::device_pointer_cast(removed_indices.data_handle() + removed_indices.extent(0)));
+        cuvs::test_helpers::fill_sequence<int64_t>(
+          removed_indices.data_handle(), removed_indices.extent(0), int64_t{0}, stream_.get());
         raft::resource::sync_stream(handle_);
         cuvs::core::bitset<std::uint32_t, int64_t> removed_indices_bitset(
           handle_, removed_indices.view(), ps.n_rows);
@@ -1428,10 +1384,10 @@ class AnnCagraFilterTest : public ::testing::TestWithParam<AnnCagraInputs> {
             constexpr std::size_t fpr_probe_count = 100'000;
             rmm::device_uvector<std::uint32_t> fpr_probe_ids(fpr_probe_count, stream_);
             rmm::device_uvector<std::uint8_t> fpr_probe_hits(fpr_probe_count, stream_);
-            thrust::sequence(raft::resource::get_thrust_policy(handle_),
-                             fpr_probe_ids.begin(),
-                             fpr_probe_ids.end(),
-                             static_cast<std::uint32_t>(ps.n_rows));
+            cuvs::test_helpers::fill_sequence<std::uint32_t>(fpr_probe_ids.data(),
+                                                             fpr_probe_ids.size(),
+                                                             static_cast<std::uint32_t>(ps.n_rows),
+                                                             stream_.get());
             auto fpr_probe_ids_view = raft::make_device_vector_view<const std::uint32_t, int64_t>(
               fpr_probe_ids.data(), static_cast<int64_t>(fpr_probe_count));
             auto fpr_probe_hits_view = raft::make_device_vector_view<std::uint8_t, int64_t>(
@@ -1763,10 +1719,8 @@ class AnnCagraIndexFilteredMergeTest : public ::testing::TestWithParam<AnnCagraI
         auto build_merged = [&](DataT const*) {
           auto removed_indices =
             raft::make_device_vector<int64_t, int64_t>(handle_, test_cagra_sample_filter::offset);
-          thrust::sequence(
-            raft::resource::get_thrust_policy(handle_),
-            thrust::device_pointer_cast(removed_indices.data_handle()),
-            thrust::device_pointer_cast(removed_indices.data_handle() + removed_indices.extent(0)));
+          cuvs::test_helpers::fill_sequence<int64_t>(
+            removed_indices.data_handle(), removed_indices.extent(0), int64_t{0}, stream_.get());
           cuvs::core::bitset<std::uint32_t, int64_t> removed_indices_bitset(
             handle_, removed_indices.view(), ps.n_rows);
           auto bitset_filter_obj =

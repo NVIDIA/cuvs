@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 
 #include <cuvs/core/bitset.hpp>
@@ -13,8 +14,6 @@
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/init.cuh>
 #include <raft/util/integer_utils.hpp>
 
 #include <gtest/gtest.h>
@@ -337,7 +336,10 @@ TEST(IvfBinary, ExtendAcceptsDifferentThresholds)
   raft::resources handle;
   auto data            = to_device(handle, std::vector<uint8_t>{1, 3}, 2, 1);
   auto build_threshold = raft::make_device_vector<float, int64_t>(handle, 8);
-  raft::matrix::fill(handle, build_threshold.view(), 0.0f);
+  cuvs::test_helpers::fill_value<float>(build_threshold.data_handle(),
+                                        static_cast<std::size_t>(build_threshold.size()),
+                                        0.0f,
+                                        raft::resource::get_cuda_stream(handle).get());
   const device_binary_dataset_view<float, int64_t> dataset{
     raft::make_const_mdspan(data.view()),
     binary::quantizer_view<const float>{raft::make_const_mdspan(build_threshold.view())}};
@@ -347,7 +349,10 @@ TEST(IvfBinary, ExtendAcceptsDifferentThresholds)
 
   auto more          = to_device(handle, std::vector<uint8_t>{0xf0}, 1, 1);
   auto new_threshold = raft::make_device_vector<float, int64_t>(handle, 8);
-  raft::matrix::fill(handle, new_threshold.view(), 1.0f);
+  cuvs::test_helpers::fill_value<float>(new_threshold.data_handle(),
+                                        static_cast<std::size_t>(new_threshold.size()),
+                                        1.0f,
+                                        raft::resource::get_cuda_stream(handle).get());
   const device_binary_dataset_view<float, int64_t> new_vectors{
     raft::make_const_mdspan(more.view()),
     binary::quantizer_view<const float>{raft::make_const_mdspan(new_threshold.view())}};
@@ -405,7 +410,10 @@ TEST(IvfBinary, SearchHonorsSampleFilter)
   auto idx         = build(handle, params, zero_threshold_dataset(codes));
 
   auto removed = raft::make_device_vector<int64_t, int64_t>(handle, n_removed);
-  raft::linalg::map_offset(handle, removed.view(), raft::identity_op{});
+  cuvs::test_helpers::fill_sequence<int64_t>(removed.data_handle(),
+                                             static_cast<std::size_t>(removed.size()),
+                                             int64_t{0},
+                                             raft::resource::get_cuda_stream(handle).get());
   raft::resource::sync_stream(handle);
   cuvs::core::bitset<uint32_t, int64_t> removed_bitset(handle, removed.view(), n_rows);
   auto filter = cuvs::neighbors::filtering::bitset_filter(removed_bitset.view());

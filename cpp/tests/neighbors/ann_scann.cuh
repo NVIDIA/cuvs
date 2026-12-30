@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
 #include <cuvs/neighbors/common.hpp>
@@ -14,55 +15,16 @@
 #include <cmath>
 #include <cuda/stream>
 #include <memory>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/gather.cuh>
+#include <raft/random/rng_state.hpp>
 #include <rmm/cuda_stream_pool.hpp>
 #include <rmm/mr/managed_memory_resource.hpp>
-#include <thrust/sequence.h>
 #include <vector>
 
 namespace cuvs::neighbors::experimental::scann {
-
-template <int BlockSize, typename DataT, typename IdxT>
-__launch_bounds__(BlockSize) RAFT_KERNEL
-  scann_recon_error_kernel(raft::device_matrix_view<const DataT, int64_t> database,
-                           raft::device_matrix_view<const uint8_t, int64_t> codes,
-                           raft::device_matrix_view<const float, uint32_t> codebook,
-                           raft::device_matrix_view<const float, IdxT> centers,
-                           raft::device_vector_view<const uint32_t, IdxT> labels,
-                           raft::device_vector_view<float, int64_t> errors,
-                           int64_t sub_dim)
-{
-  constexpr int kWarpSize      = 32;
-  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
-  const int lane_id            = threadIdx.x % kWarpSize;
-  const int64_t row            = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock +
-                      static_cast<int64_t>(threadIdx.x / kWarpSize);
-  if (row >= database.extent(0)) { return; }
-
-  const int64_t dim    = database.extent(1);
-  const uint32_t label = labels(row);
-  double sq_err        = 0.0;
-  double norm_sq       = 0.0;
-  for (int64_t d = lane_id; d < dim; d += kWarpSize) {
-    const uint32_t code = codes(row, d / sub_dim);
-    const float x_hat   = centers(label, d) + codebook(code, d);
-    const double x      = database(row, d);
-    const double err    = x - x_hat;
-    sq_err += err * err;
-    norm_sq += x * x;
-  }
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    sq_err += __shfl_xor_sync(0xFFFFFFFFu, sq_err, offset);
-    norm_sq += __shfl_xor_sync(0xFFFFFFFFu, norm_sq, offset);
-  }
-  if (lane_id == 0) {
-    const float norm = sqrtf(static_cast<float>(norm_sq));
-    errors(row)      = sqrtf(static_cast<float>(sq_err)) / norm;
-  }
-}
 
 struct scann_inputs {
   uint32_t num_db_vecs = 4096;
@@ -72,7 +34,7 @@ struct scann_inputs {
 
   scann_inputs()
   {
-    index_params.n_leaves            = max(32u, min(1024u, num_db_vecs / 128u));
+    index_params.n_leaves            = std::max(32u, std::min(1024u, num_db_vecs / 128u));
     index_params.kmeans_n_rows_train = num_db_vecs;
     index_params.pq_n_rows_train     = num_db_vecs;
   }
@@ -103,27 +65,27 @@ class scann_test : public ::testing::TestWithParam<scann_inputs> {
   void gen_data()
   {
     const size_t n_elems = size_t{ps.num_db_vecs} * size_t{ps.dim};
-    if (!cached_data_ || cached_data_->num_db_vecs != ps.num_db_vecs ||
-        cached_data_->dim != ps.dim) {
-      cached_data_.reset();
+    if (!cached_data() || cached_data()->num_db_vecs != ps.num_db_vecs ||
+        cached_data()->dim != ps.dim) {
+      cached_data().reset();
       auto entry        = std::make_shared<cached_dataset>(ps.num_db_vecs, ps.dim);
       auto entry_stream = raft::resource::get_cuda_stream(entry->res);
       entry->database.resize(n_elems, entry_stream);
 
       raft::random::RngState r(1234ULL);
       if constexpr (std::is_same<DataT, float>{}) {
-        raft::random::uniform(
+        cuvs::test_helpers::uniform(
           entry->res, r, entry->database.data(), n_elems, DataT(0.1), DataT(2.0));
       } else {
-        raft::random::uniformInt(
+        cuvs::test_helpers::uniform_int(
           entry->res, r, entry->database.data(), n_elems, DataT(1), DataT(20));
       }
       entry->h_database.resize(n_elems);
       raft::copy(entry->h_database.data(), entry->database.data(), n_elems, entry_stream);
       raft::resource::sync_stream(entry->res);
-      cached_data_ = std::move(entry);
+      cached_data() = std::move(entry);
     }
-    data_ = cached_data_;
+    data_ = cached_data();
   }
 
   auto build_only()
@@ -238,23 +200,24 @@ class scann_test : public ::testing::TestWithParam<scann_inputs> {
     auto codes = raft::make_device_matrix<uint8_t, int64_t>(handle_, n_rows, n_subspaces);
     raft::copy(codes.data_handle(), idx.quantized_residuals().data_handle(), codes.size(), stream_);
 
-    auto database_view =
-      raft::make_device_matrix_view<const DataT, int64_t>(data_->database.data(), n_rows, dim);
-    auto errors = raft::make_device_vector<float, int64_t>(handle_, n_rows);
+    auto codes_view    = codes.view();
+    auto codebook_view = idx.pq_codebook();
+    auto centers_view  = idx.centers();
+    auto labels_view   = idx.labels();
 
-    constexpr int kBlockSize     = 256;
-    constexpr int kWarpsPerBlock = kBlockSize / 32;
-    const int64_t n_blocks       = raft::ceildiv<int64_t>(n_rows, kWarpsPerBlock);
-    scann_recon_error_kernel<kBlockSize, DataT, IdxT>
-      <<<static_cast<uint32_t>(n_blocks), kBlockSize, 0, stream_.get()>>>(
-        database_view,
-        raft::make_const_mdspan(codes.view()),
-        idx.pq_codebook(),
-        idx.centers(),
-        idx.labels(),
-        errors.view(),
-        sub_dim);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    // Per-vector relative error ||x - x_hat|| / ||x|| of the reconstructed vector
+    auto errors = raft::make_device_vector<float, int64_t>(handle_, n_rows);
+    cuvs::test_helpers::scann_reconstruct_errors(errors.data_handle(),
+                                                 data_->database.data(),
+                                                 codes_view.data_handle(),
+                                                 codebook_view.data_handle(),
+                                                 centers_view.data_handle(),
+                                                 labels_view.data_handle(),
+                                                 n_rows,
+                                                 dim,
+                                                 sub_dim,
+                                                 n_subspaces,
+                                                 stream_.get());
 
     auto errors_host = raft::make_host_vector<float, int64_t>(handle_, n_rows);
     raft::copy(errors_host.data_handle(), errors.data_handle(), n_rows, stream_);
@@ -283,7 +246,7 @@ class scann_test : public ::testing::TestWithParam<scann_inputs> {
     data_.reset();
   }
 
-  static void TearDownTestSuite() { cached_data_.reset(); }
+  static void TearDownTestSuite() { cached_data().reset(); }
 
  private:
   struct cached_dataset {
@@ -299,7 +262,11 @@ class scann_test : public ::testing::TestWithParam<scann_inputs> {
     }
   };
 
-  inline static std::shared_ptr<cached_dataset> cached_data_;
+  static std::shared_ptr<cached_dataset>& cached_data()
+  {
+    static std::shared_ptr<cached_dataset> cache;
+    return cache;
+  }
 
   raft::resources handle_;
   cuda::stream_ref stream_;

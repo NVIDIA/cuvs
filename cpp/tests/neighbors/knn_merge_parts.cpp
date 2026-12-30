@@ -3,13 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "knn_utils.cuh"
 
 #include <cuvs/neighbors/knn_merge_parts.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <gtest/gtest.h>
@@ -66,10 +66,11 @@ void run_merge(bool select_min,
     translations_device.data_handle(), translations.data(), translations.size(), stream);
 
   if (!select_min) {
-    raft::linalg::map(res,
-                      input_distances_device.view(),
-                      raft::mul_const_op<float>(-1),
-                      raft::make_const_mdspan(input_distances_device.view()));
+    cuvs::test_helpers::scale_array<float>(input_distances_device.data_handle(),
+                                           input_distances_device.data_handle(),
+                                           static_cast<std::size_t>(input_distances_device.size()),
+                                           -1.0f,
+                                           stream.get());
   }
 
   knn_merge_parts(res,
@@ -80,10 +81,11 @@ void run_merge(bool select_min,
                   translations_device.view());
 
   if (!select_min) {
-    raft::linalg::map(res,
-                      output_distances_device.view(),
-                      raft::mul_const_op<float>(-1),
-                      raft::make_const_mdspan(output_distances_device.view()));
+    cuvs::test_helpers::scale_array<float>(output_distances_device.data_handle(),
+                                           output_distances_device.data_handle(),
+                                           static_cast<std::size_t>(output_distances_device.size()),
+                                           -1.0f,
+                                           stream.get());
   }
 
   ASSERT_TRUE(devArrMatchKnnPair(expected_neighbors_device.data_handle(),

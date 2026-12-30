@@ -4,13 +4,14 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
 #include <cuda/stream>
 #include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_rabitq.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <memory>
 #include <optional>
@@ -104,11 +105,11 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
   {
     const data_key key{ps.num_db_vecs, ps.num_queries, ps.dim, ps.k, ps.index_params.metric};
     auto it = std::find_if(
-      data_cache_.begin(), data_cache_.end(), [&key](const auto& e) { return e->key == key; });
-    if (it != data_cache_.end()) {
+      data_cache().begin(), data_cache().end(), [&key](const auto& e) { return e->key == key; });
+    if (it != data_cache().end()) {
       auto entry = *it;
-      data_cache_.erase(it);
-      data_cache_.push_back(entry);
+      data_cache().erase(it);
+      data_cache().push_back(entry);
       data_ = std::move(entry);
       return;
     }
@@ -124,14 +125,14 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         entry->res, r, entry->database.data(), db_elems, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         entry->res, r, entry->search_queries.data(), q_elems, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         entry->res, r, entry->database.data(), db_elems, DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         entry->res, r, entry->search_queries.data(), q_elems, DataT(1), DataT(20));
     }
 
@@ -168,28 +169,28 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
         cuvs::neighbors::brute_force::search(
           entry->res, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
       } else {
-        cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(entry->res,
-                                                       distances_naive_dev.data(),
-                                                       indices_naive_dev.data(),
-                                                       entry->search_queries.data(),
-                                                       entry->database.data(),
-                                                       ps.num_queries,
-                                                       ps.num_db_vecs,
-                                                       ps.dim,
-                                                       ps.k,
-                                                       metric);
+        cuvs::test_helpers::naive_knn<EvalT, DataT, IdxT>(entry->res,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          entry->search_queries.data(),
+                                                          entry->database.data(),
+                                                          ps.num_queries,
+                                                          ps.num_db_vecs,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          metric);
       }
     } else {
-      cuvs::neighbors::naive_knn<EvalT, DataT, IdxT>(entry->res,
-                                                     distances_naive_dev.data(),
-                                                     indices_naive_dev.data(),
-                                                     entry->search_queries.data(),
-                                                     entry->database.data(),
-                                                     ps.num_queries,
-                                                     ps.num_db_vecs,
-                                                     ps.dim,
-                                                     ps.k,
-                                                     metric);
+      cuvs::test_helpers::naive_knn<EvalT, DataT, IdxT>(entry->res,
+                                                        distances_naive_dev.data(),
+                                                        indices_naive_dev.data(),
+                                                        entry->search_queries.data(),
+                                                        entry->database.data(),
+                                                        ps.num_queries,
+                                                        ps.num_db_vecs,
+                                                        ps.dim,
+                                                        ps.k,
+                                                        metric);
     }
 
     entry->distances_ref.resize(queries_size);
@@ -203,14 +204,14 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
     entry->device_bytes = (db_elems + q_elems) * sizeof(DataT);
     if (entry->device_bytes <= kDataCacheBytes) {
       size_t cached_bytes = entry->device_bytes;
-      for (const auto& e : data_cache_) {
+      for (const auto& e : data_cache()) {
         cached_bytes += e->device_bytes;
       }
-      while (cached_bytes > kDataCacheBytes && !data_cache_.empty()) {
-        cached_bytes -= data_cache_.front()->device_bytes;
-        data_cache_.erase(data_cache_.begin());
+      while (cached_bytes > kDataCacheBytes && !data_cache().empty()) {
+        cached_bytes -= data_cache().front()->device_bytes;
+        data_cache().erase(data_cache().begin());
       }
-      data_cache_.push_back(entry);
+      data_cache().push_back(entry);
     }
     data_ = std::move(entry);
   }
@@ -281,11 +282,11 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
                         ps.index_params.metric};
     std::shared_ptr<cached_index> entry;
     auto it = std::find_if(
-      index_cache_.begin(), index_cache_.end(), [&key](const auto& e) { return e->key == key; });
-    if (it != index_cache_.end()) {
+      index_cache().begin(), index_cache().end(), [&key](const auto& e) { return e->key == key; });
+    if (it != index_cache().end()) {
       entry = *it;
-      index_cache_.erase(it);
-      index_cache_.push_back(entry);
+      index_cache().erase(it);
+      index_cache().push_back(entry);
     } else {
       entry = std::make_shared<cached_index>(key);
       entry->idx.emplace(build_index(entry->res));
@@ -296,14 +297,14 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
         size_t{ps.num_db_vecs} * (padded_dim * ps.index_params.bits_per_dim / 8 + sizeof(IdxT));
       if (entry->device_bytes <= kIndexCacheBytes) {
         size_t cached_bytes = entry->device_bytes;
-        for (const auto& e : index_cache_) {
+        for (const auto& e : index_cache()) {
           cached_bytes += e->device_bytes;
         }
-        while (cached_bytes > kIndexCacheBytes && !index_cache_.empty()) {
-          cached_bytes -= index_cache_.front()->device_bytes;
-          index_cache_.erase(index_cache_.begin());
+        while (cached_bytes > kIndexCacheBytes && !index_cache().empty()) {
+          cached_bytes -= index_cache().front()->device_bytes;
+          index_cache().erase(index_cache().begin());
         }
-        index_cache_.push_back(entry);
+        index_cache().push_back(entry);
       }
     }
     search_and_eval(*entry->idx);
@@ -366,8 +367,8 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
 
   static void TearDownTestSuite()
   {
-    index_cache_.clear();
-    data_cache_.clear();
+    index_cache().clear();
+    data_cache().clear();
   }
 
  private:
@@ -424,8 +425,16 @@ class ivf_rabitq_test : public ::testing::TestWithParam<ivf_rabitq_inputs> {
 
   static constexpr size_t kDataCacheBytes  = size_t{128} << 20;
   static constexpr size_t kIndexCacheBytes = size_t{64} << 20;
-  inline static std::vector<std::shared_ptr<cached_data>> data_cache_;
-  inline static std::vector<std::shared_ptr<cached_index>> index_cache_;
+  static std::vector<std::shared_ptr<cached_data>>& data_cache()
+  {
+    static std::vector<std::shared_ptr<cached_data>> cache;
+    return cache;
+  }
+  static std::vector<std::shared_ptr<cached_index>>& index_cache()
+  {
+    static std::vector<std::shared_ptr<cached_index>> cache;
+    return cache;
+  }
 
   raft::resources handle_;
   cuda::stream_ref stream_;

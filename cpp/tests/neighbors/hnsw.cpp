@@ -15,7 +15,7 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/util/itertools.hpp>
 
-#include "naive_knn.cuh"
+#include "../cuvs_test_helpers.hpp"
 
 #include <gtest/gtest.h>
 
@@ -60,8 +60,8 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
 
   static void TearDownTestSuite()
   {
-    cached_dataset_.reset();
-    naive_cache_.clear();
+    cached_dataset().reset();
+    naive_cache().clear();
   }
 
  protected:
@@ -113,65 +113,73 @@ class AnnHNSWTest : public ::testing::TestWithParam<AnnHNSWInputs> {
     std::vector<DistanceT> distances;
   };
 
-  // Single-entry dataset cache: inputs iterate (graph_degree, metric) consecutively per (n_rows,
-  // dim).
-  inline static std::shared_ptr<const CachedDataset> cached_dataset_;
-  inline static std::vector<CachedNaive> naive_cache_;
+  static std::shared_ptr<const CachedDataset>& cached_dataset()
+  {
+    static std::shared_ptr<const CachedDataset> cache;
+    return cache;
+  }
+
+  static std::vector<CachedNaive>& naive_cache()
+  {
+    static std::vector<CachedNaive> cache;
+    return cache;
+  }
 
   std::shared_ptr<const CachedDataset> get_dataset()
   {
     const DatasetKey key{ps.n_rows, ps.dim, ps.n_queries};
-    if (cached_dataset_ && cached_dataset_->key == key) { return cached_dataset_; }
+    if (cached_dataset() && cached_dataset()->key == key) { return cached_dataset(); }
 
-    naive_cache_.clear();
+    naive_cache().clear();
     raft::resources res;
     auto s = raft::resource::get_cuda_stream(res);
     rmm::device_uvector<DataT> db(static_cast<size_t>(ps.n_rows) * ps.dim, s);
     rmm::device_uvector<DataT> q(static_cast<size_t>(ps.n_queries) * ps.dim, s);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
-      raft::random::uniform(res, r, db.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(res, r, q.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::uniform(res, r, db.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::uniform(res, r, q.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(res, r, db.data(), ps.n_rows * ps.dim, DataT(1), DataT(100));
-      raft::random::uniformInt(res, r, q.data(), ps.n_queries * ps.dim, DataT(1), DataT(100));
+      cuvs::test_helpers::uniform_int(res, r, db.data(), ps.n_rows * ps.dim, DataT(1), DataT(100));
+      cuvs::test_helpers::uniform_int(
+        res, r, q.data(), ps.n_queries * ps.dim, DataT(1), DataT(100));
     }
     std::vector<DataT> q_h(static_cast<size_t>(ps.n_queries) * ps.dim);
     raft::update_host(q_h.data(), q.data(), q_h.size(), s);
     raft::resource::sync_stream(res);
 
-    cached_dataset_ =
+    cached_dataset() =
       std::make_shared<CachedDataset>(key, res, std::move(db), std::move(q), std::move(q_h));
-    return cached_dataset_;
+    return cached_dataset();
   }
 
   const CachedNaive& get_naive_knn()
   {
     const NaiveKey key{ps.n_rows, ps.dim, ps.n_queries, ps.k, ps.metric};
     auto it = std::find_if(
-      naive_cache_.begin(), naive_cache_.end(), [&](const auto& e) { return e.key == key; });
-    if (it != naive_cache_.end()) { return *it; }
+      naive_cache().begin(), naive_cache().end(), [&](const auto& e) { return e.key == key; });
+    if (it != naive_cache().end()) { return *it; }
 
     const size_t queries_size = static_cast<size_t>(ps.n_queries) * ps.k;
     CachedNaive entry{key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(queries_size)};
     rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-    naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                      distances_naive_dev.data(),
-                                      indices_naive_dev.data(),
-                                      dataset_->queries.data(),
-                                      dataset_->database.data(),
-                                      ps.n_queries,
-                                      ps.n_rows,
-                                      ps.dim,
-                                      ps.k,
-                                      ps.metric);
+    cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          dataset_->queries.data(),
+                                                          dataset_->database.data(),
+                                                          ps.n_queries,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          ps.metric);
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
 
-    naive_cache_.push_back(std::move(entry));
-    return naive_cache_.back();
+    naive_cache().push_back(std::move(entry));
+    return naive_cache().back();
   }
 
   void testHNSW()

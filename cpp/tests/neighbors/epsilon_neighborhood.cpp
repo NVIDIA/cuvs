@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 
 #include <cuvs/neighbors/ball_cover.hpp>
@@ -10,9 +11,6 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/init.cuh>
-#include <raft/random/make_blobs.cuh>
-#include <raft/sparse/convert/csr.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -56,17 +54,17 @@ class EpsNeighTest : public ::testing::TestWithParam<EpsInputs<T, IdxT>> {
     adj.resize(param.n_row * batchSize, stream);
     vd.resize(batchSize + 1, stream);
     RAFT_CUDA_TRY(cudaMemsetAsync(vd.data(), 0, vd.size() * sizeof(IdxT), stream.get()));
-    raft::random::make_blobs<T, IdxT>(data.data(),
-                                      labels.data(),
-                                      param.n_row,
-                                      param.n_col,
-                                      param.n_centers,
-                                      stream.get(),
-                                      true,
-                                      nullptr,
-                                      nullptr,
-                                      T(0.01),
-                                      false);
+    cuvs::test_helpers::make_blobs<T, IdxT>(handle,
+                                            data.data(),
+                                            labels.data(),
+                                            param.n_row,
+                                            param.n_col,
+                                            param.n_centers,
+                                            T(0.01),
+                                            false,
+                                            T(-10.0),
+                                            T(10.0),
+                                            0ULL);
   }
 
   const raft::resources handle;
@@ -267,17 +265,13 @@ TEST_P(EpsNeighRbcTestFI, SparseRbc)
         raft::make_device_vector_view<int64_t, int64_t>(vd_baseline.data_handle(), batchSize + 1),
         raft::make_device_matrix_view<float, int64_t>(query, batchSize, param.n_col),
         param.eps * param.eps);
-      thrust::exclusive_scan(raft::resource::get_thrust_policy(handle),
-                             vd_baseline.data_handle(),
-                             vd_baseline.data_handle() + batchSize + 1,
-                             adj_ia_baseline.data_handle());
-      raft::sparse::convert::adj_to_csr(handle,
-                                        adj.data(),
-                                        adj_ia_baseline.data_handle(),
-                                        batchSize,
-                                        param.n_row,
-                                        labels.data(),
-                                        adj_ja_baseline.data_handle());
+      cuvs::test_helpers::adj_to_csr_i64(adj.data(),
+                                         vd_baseline.data_handle(),
+                                         adj_ia_baseline.data_handle(),
+                                         adj_ja_baseline.data_handle(),
+                                         batchSize,
+                                         param.n_row,
+                                         stream);
     }
 
     // exact computation with 2 passes
@@ -349,17 +343,13 @@ TEST_P(EpsNeighRbcTestFI, SparseRbcMaxK)
         raft::make_device_vector_view<int64_t, int64_t>(vd_baseline.data_handle(), batchSize + 1),
         raft::make_device_matrix_view<float, int64_t>(query, batchSize, param.n_col),
         param.eps * param.eps);
-      thrust::exclusive_scan(raft::resource::get_thrust_policy(handle),
-                             vd_baseline.data_handle(),
-                             vd_baseline.data_handle() + batchSize + 1,
-                             adj_ia_baseline.data_handle());
-      raft::sparse::convert::adj_to_csr(handle,
-                                        adj.data(),
-                                        adj_ia_baseline.data_handle(),
-                                        batchSize,
-                                        param.n_row,
-                                        labels.data(),
-                                        adj_ja_baseline.data_handle());
+      cuvs::test_helpers::adj_to_csr_i64(adj.data(),
+                                         vd_baseline.data_handle(),
+                                         adj_ia_baseline.data_handle(),
+                                         adj_ja_baseline.data_handle(),
+                                         batchSize,
+                                         param.n_row,
+                                         stream);
     }
 
     // exact computation with 1 pass
@@ -432,8 +422,9 @@ TEST(EpsNeighborhood, LargeNDimension)
   auto vd  = raft::make_device_vector<int64_t, int64_t>(handle, m + 1);
 
   // fill x, y with zeros (every pair has distance 0 < eps)
-  raft::matrix::fill(handle, x.view(), 0.0f);
-  raft::matrix::fill(handle, y.view(), 0.0f);
+  auto stream = raft::resource::get_cuda_stream(handle);
+  RAFT_CUDA_TRY(cudaMemsetAsync(x.data_handle(), 0, x.size() * sizeof(float), stream.get()));
+  RAFT_CUDA_TRY(cudaMemsetAsync(y.data_handle(), 0, y.size() * sizeof(float), stream.get()));
 
   cuvs::neighbors::epsilon_neighborhood::compute(handle,
                                                  raft::make_const_mdspan(x.view()),
@@ -446,8 +437,8 @@ TEST(EpsNeighborhood, LargeNDimension)
   // Verify: with distance=0 and huge eps, every entry in adj should be true
   // and vd[0] should equal n
   auto adj_expected = raft::make_device_matrix<bool, int64_t>(handle, m, n);
-  raft::matrix::fill(handle, adj_expected.view(), true);
-  auto stream = raft::resource::get_cuda_stream(handle);
+  cuvs::test_helpers::fill_value<bool>(
+    adj_expected.data_handle(), static_cast<std::size_t>(adj_expected.size()), true, stream.get());
   ASSERT_TRUE(cuvs::devArrMatch(
     adj_expected.data_handle(), adj.data_handle(), m * n, cuvs::Compare<bool>(), stream.get()));
 

@@ -13,6 +13,7 @@
 #include <raft/core/resources.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include "../ann_utils.cuh"
 
 #include <array>
@@ -295,8 +296,7 @@ TYPED_TEST_SUITE(IvfFlatUdfTest, TestTypes);
 
 TYPED_TEST(IvfFlatUdfTest, CustomL2MatchesBuiltIn)
 {
-  using T      = TypeParam;
-  using Traits = TestDataTraits<T>;
+  using T = TypeParam;
 
   auto stream = raft::resource::get_cuda_stream(this->handle_);
 
@@ -438,16 +438,16 @@ TEST(IvfFlatUdfChebyshev, ChebyshevMatchesNaiveKnnWhenProbingAllLists)
 
   rmm::device_uvector<float> d_ref_dist(static_cast<size_t>(n_queries * k), stream);
   rmm::device_uvector<int64_t> d_ref_idx(static_cast<size_t>(n_queries * k), stream);
-  cuvs::neighbors::naive_knn<float, float, int64_t>(handle,
-                                                    d_ref_dist.data(),
-                                                    d_ref_idx.data(),
-                                                    d_q.data(),
-                                                    d_db.data(),
-                                                    static_cast<size_t>(n_queries),
-                                                    static_cast<size_t>(n_db),
-                                                    static_cast<size_t>(dim),
-                                                    static_cast<uint32_t>(k),
-                                                    cuvs::distance::DistanceType::Linf);
+  cuvs::test_helpers::naive_knn<float, float, int64_t>(handle,
+                                                       d_ref_dist.data(),
+                                                       d_ref_idx.data(),
+                                                       d_q.data(),
+                                                       d_db.data(),
+                                                       static_cast<size_t>(n_queries),
+                                                       static_cast<size_t>(n_db),
+                                                       static_cast<size_t>(dim),
+                                                       static_cast<uint32_t>(k),
+                                                       cuvs::distance::DistanceType::Linf);
 
   std::vector<int64_t> ref_idx(static_cast<size_t>(n_queries * k));
   std::vector<float> ref_dist(static_cast<size_t>(n_queries * k));

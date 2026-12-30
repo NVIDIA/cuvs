@@ -8,8 +8,7 @@
 #include "../ann_ivf_sq.cuh"
 
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/init.cuh>
-#include <raft/matrix/init.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <optional>
 
@@ -31,7 +30,7 @@ TEST(AnnIVFSQTest, ExtendInPlaceUpdatesListSizeWithinCapacity)
   constexpr int64_t dim       = 4;
 
   auto data = raft::make_device_matrix<float, int64_t>(handle, rows, dim);
-  raft::matrix::fill(handle, data.view(), 0.0f);
+  RAFT_CUDA_TRY(cudaMemsetAsync(data.data_handle(), 0, data.size() * sizeof(float), stream.get()));
 
   index_params params;
   params.n_lists                        = 1;
@@ -50,11 +49,13 @@ TEST(AnnIVFSQTest, ExtendInPlaceUpdatesListSizeWithinCapacity)
   raft::resource::sync_stream(handle);
 
   ASSERT_EQ(index.lists()[0]->get_size(), base_rows);
-  ASSERT_EQ(index.lists()[0]->indices_capacity(), raft::Pow2<kIndexGroupSize>::roundUp(rows));
+  ASSERT_EQ(index.lists()[0]->indices_capacity(),
+            raft::round_up_safe<int64_t>(rows, kIndexGroupSize));
   auto* base_list = index.lists()[0].get();
 
   auto indices = raft::make_device_vector<int64_t, int64_t>(handle, grow_rows);
-  raft::linalg::range(indices.data_handle(), base_rows, rows, stream.get());
+  cuvs::test_helpers::fill_sequence<int64_t>(
+    indices.data_handle(), static_cast<std::size_t>(rows - base_rows), base_rows, stream.get());
 
   auto grow_data_view = raft::make_device_matrix_view<const float, int64_t>(
     data.data_handle() + base_rows * dim, grow_rows, dim);

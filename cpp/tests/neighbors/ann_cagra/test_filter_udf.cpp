@@ -11,14 +11,11 @@
 #include <cuvs/core/roaring_allowlist.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
-
-#include <thrust/device_ptr.h>
-#include <thrust/sequence.h>
+#include <raft/random/rng_state.hpp>
 
 #include <algorithm>
 #include <array>
@@ -107,8 +104,8 @@ class CagraUdfFilterTest : public ::testing::TestWithParam<cagra::search_algo> {
     queries.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, n_dim));
 
     raft::random::RngState rng(1234ULL);
-    raft::random::uniform(res, rng, dataset->data_handle(), dataset->size(), -1.0f, 1.0f);
-    raft::random::uniform(res, rng, queries->data_handle(), queries->size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(res, rng, dataset->data_handle(), dataset->size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(res, rng, queries->data_handle(), queries->size(), -1.0f, 1.0f);
 
     cagra::index_params index_params;
     index_params.metric                    = cuvs::distance::DistanceType::L2Expanded;
@@ -323,9 +320,10 @@ TEST_P(CagraUdfFilterTest, InvalidSourceThrows)
 TEST_P(CagraUdfFilterTest, ThresholdMatchesEquivalentBitset)
 {
   auto removed_indices = raft::make_device_vector<int64_t, int64_t>(res, threshold);
-  thrust::sequence(raft::resource::get_thrust_policy(res),
-                   thrust::device_pointer_cast(removed_indices.data_handle()),
-                   thrust::device_pointer_cast(removed_indices.data_handle() + threshold));
+  cuvs::test_helpers::fill_sequence<int64_t>(removed_indices.data_handle(),
+                                             threshold,
+                                             int64_t{0},
+                                             raft::resource::get_cuda_stream(res).get());
   raft::resource::sync_stream(res);
 
   cuvs::core::bitset<std::uint32_t, int64_t> removed_indices_bitset(

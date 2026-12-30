@@ -16,7 +16,6 @@ namespace cuvs {
 namespace neighbors {
 
 using namespace raft;
-using namespace raft::sparse;
 
 template <typename value_idx, typename value_t>
 struct SparseKNNInputs {

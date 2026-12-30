@@ -9,15 +9,18 @@
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdarray.hpp>  // raft::make_device_matrix
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/copy.cuh>
-#include <raft/matrix/detail/select_k.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#ifdef __CUDACC__
+#include <raft/util/cuda_utils.cuh>
+#endif
 
 #include <rmm/device_uvector.hpp>
 
+#ifdef __CUDACC__
 #include "naive_knn.cuh"
+#endif
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include <algorithm>
 #include <atomic>
@@ -426,11 +429,8 @@ auto eval_distances(raft::resources const& handle,
   size_t n_dists  = n_queries * k;
   auto naive_dist = raft::make_device_vector<DistT, size_t>(handle, n_dists);
   if (n_dists > 0) {
-    constexpr int block_size = 256;
-    naive_neighbor_distance_kernel<DistT, T, IdxT>
-      <<<raft::ceildiv<size_t>(n_dists, block_size), block_size, 0, stream.get()>>>(
-        naive_dist.data_handle(), x, queries, neighbors, n_queries, k, n_cols, metric);
-    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    cuvs::test_helpers::naive_neighbor_distance<DistT, T, IdxT>(
+      handle, naive_dist.data_handle(), x, queries, neighbors, n_queries, k, n_cols, metric);
   }
 
   std::vector<DistT> dist_h(n_dists);

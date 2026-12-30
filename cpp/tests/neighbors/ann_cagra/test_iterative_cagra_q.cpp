@@ -21,11 +21,11 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 
+#include "../../cuvs_test_helpers.hpp"
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <algorithm>
@@ -128,17 +128,17 @@ class CagraQCompressedTestBase : public ::testing::Test {
   {
     dataset_.emplace(raft::make_device_matrix<float, int64_t>(res_, n_rows, dim));
     auto labels = raft::make_device_vector<int64_t, int64_t>(res_, n_rows);
-    raft::random::make_blobs<float, int64_t, raft::row_major>(res_,
-                                                              dataset_->view(),
-                                                              labels.view(),
-                                                              5,             // clusters
-                                                              std::nullopt,  // random centers
-                                                              std::nullopt,  // scalar std
-                                                              1.0F,          // cluster std
-                                                              true,          // shuffle
-                                                              -10.0F,        // center box min
-                                                              10.0F,         // center box max
-                                                              1234ULL);
+    cuvs::test_helpers::make_blobs<float, int64_t>(res_,
+                                                   dataset_->data_handle(),
+                                                   labels.data_handle(),
+                                                   n_rows,
+                                                   dim,
+                                                   int64_t{5},
+                                                   1.0F,
+                                                   true,
+                                                   -10.0F,
+                                                   10.0F,
+                                                   1234ULL);
     raft::resource::sync_stream(res_);
   }
 

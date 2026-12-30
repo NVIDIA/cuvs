@@ -6,8 +6,8 @@
 
 #include "../test_utils.cuh"
 
+#include "../cuvs_test_helpers.hpp"
 #include "knn_utils.cuh"
-#include "naive_knn.cuh"
 
 #include <cuvs/neighbors/brute_force.hpp>
 
@@ -55,16 +55,16 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
     rmm::device_uvector<T> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
 
-    cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                               distances_naive_dev.data(),
-                                               indices_naive_dev.data(),
-                                               search_queries.data(),
-                                               database.data(),
-                                               ps.num_queries,
-                                               ps.num_db_vecs,
-                                               ps.dim,
-                                               ps.k,
-                                               ps.metric);
+    cuvs::test_helpers::naive_knn<T, DataT, IdxT>(handle_,
+                                                  distances_naive_dev.data(),
+                                                  indices_naive_dev.data(),
+                                                  search_queries.data(),
+                                                  database.data(),
+                                                  ps.num_queries,
+                                                  ps.num_db_vecs,
+                                                  ps.dim,
+                                                  ps.k,
+                                                  ps.metric);
     raft::resource::sync_stream(handle_);
 
     {
@@ -137,14 +137,14 @@ class AnnBruteForceTest : public ::testing::TestWithParam<AnnBruteForceInputs<Id
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{} || std::is_same<DataT, half>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);

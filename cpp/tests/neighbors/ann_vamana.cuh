@@ -5,32 +5,30 @@
 
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
 #include <cuda/stream>
 #include <raft/core/resource/cuda_stream.hpp>
 
 #include "cagra_padded_build_helpers.cuh"
-#include "naive_knn.cuh"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/vamana.hpp>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/logger.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/itertools.hpp>
 
 #include <rmm/device_buffer.hpp>
 
 #include <gtest/gtest.h>
-
-#include <thrust/sequence.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -42,19 +40,6 @@
 #include <vector>
 
 namespace cuvs::neighbors::vamana {
-
-struct edge_op {
-  template <typename Type, typename... UnusedArgs>
-  constexpr RAFT_INLINE_FUNCTION auto operator()(const Type& in, UnusedArgs...) const
-  {
-    return in == raft::upper_bound<Type>() ? Type(0) : in;
-  }
-};
-
-// Cast fp32 -> fp16 so the half tests can reuse the fp32 data-generation path.
-struct cast_to_half_op {
-  __device__ half operator()(float x) const { return __float2half(x); }
-};
 
 struct AnnVamanaInputs {
   int n_rows;
@@ -82,7 +67,8 @@ inline void CheckGraph(vamana::index<DataT, IdxT>* index_,
                        AnnVamanaInputs inputs,
                        cudaStream_t stream)
 {
-  EXPECT_TRUE(index_->graph().size() == (inputs.n_rows * inputs.graph_degree));
+  EXPECT_TRUE(index_->graph().size() == static_cast<std::size_t>(inputs.n_rows) *
+                                          static_cast<std::size_t>(inputs.graph_degree));
   EXPECT_TRUE(index_->graph().extent(0) == inputs.n_rows);
   EXPECT_TRUE(index_->graph().extent(1) == inputs.graph_degree);
 
@@ -123,7 +109,7 @@ template <typename DistanceT, typename DataT, typename IdxT>
 class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
  public:
   AnnVamanaTest()
-    : handle_(*suite_handle_),
+    : handle_(*suite_handle()),
       stream_(raft::resource::get_cuda_stream(handle_)),
       ps(::testing::TestWithParam<AnnVamanaInputs>::GetParam())
   {
@@ -137,15 +123,15 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     }
   }
 
-  static void SetUpTestSuite() { suite_handle_ = std::make_unique<raft::resources>(); }
+  static void SetUpTestSuite() { suite_handle() = std::make_unique<raft::resources>(); }
 
   static void TearDownTestSuite()
   {
-    if (suite_handle_) { raft::resource::sync_stream(*suite_handle_); }
-    dataset_cache_.clear();
-    naive_cache_.clear();
-    codebooks_cache_.reset();
-    suite_handle_.reset();
+    if (suite_handle()) { raft::resource::sync_stream(*suite_handle()); }
+    dataset_cache().clear();
+    naive_cache().clear();
+    codebooks_cache().reset();
+    suite_handle().reset();
   }
 
  protected:
@@ -161,18 +147,18 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
 
     // use randomized codebooks to test serialization & quantization code path
     if (ps.dim == 384 && std::is_same_v<DataT, int8_t>) {
-      if (!codebooks_cache_) {
-        codebooks_cache_ = vamana::deserialize_codebooks(
+      if (!codebooks_cache()) {
+        codebooks_cache() = vamana::deserialize_codebooks(
           test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/384_int8", ps.dim);
       }
-      index_params.codebooks = codebooks_cache_;
+      index_params.codebooks = codebooks_cache();
     }
     if (ps.dim == 64 && std::is_same_v<DataT, float>) {
-      if (!codebooks_cache_) {
-        codebooks_cache_ = vamana::deserialize_codebooks(
+      if (!codebooks_cache()) {
+        codebooks_cache() = vamana::deserialize_codebooks(
           test_data_dir_ + "/neighbors/ann_vamana/randomized_codebooks/64_float", ps.dim);
       }
-      index_params.codebooks = codebooks_cache_;
+      index_params.codebooks = codebooks_cache();
     }
 
     const auto& database       = dataset_->database;
@@ -220,7 +206,10 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
       // Replace invalid edges with an edge to node 0
       auto graph_valid = raft::make_device_matrix<IdxT, int64_t>(
         handle_, index.graph().extent(0), index.graph().extent(1));
-      raft::linalg::map(handle_, graph_valid.view(), edge_op{}, index.graph());
+      cuvs::test_helpers::replace_upper_bound_with_zero<IdxT>(graph_valid.data_handle(),
+                                                              index.graph().data_handle(),
+                                                              index.graph().size(),
+                                                              stream_.get());
 
       auto cagra_index = cagra::device_padded_index<DataT, IdxT>(
         handle_, ps.metric, dataset_->cagra_base.view, raft::make_const_mdspan(graph_valid.view()));
@@ -302,18 +291,37 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     std::vector<DistanceT> distances;
   };
 
-  inline static std::unique_ptr<raft::resources> suite_handle_;
-  inline static std::vector<std::shared_ptr<const cached_dataset>> dataset_cache_;
-  inline static std::vector<cached_naive> naive_cache_;
-  inline static std::optional<vamana::codebook_params<float>> codebooks_cache_;
+  static std::unique_ptr<raft::resources>& suite_handle()
+  {
+    static std::unique_ptr<raft::resources> h;
+    return h;
+  }
+
+  static std::vector<std::shared_ptr<const cached_dataset>>& dataset_cache()
+  {
+    static std::vector<std::shared_ptr<const cached_dataset>> c;
+    return c;
+  }
+
+  static std::vector<cached_naive>& naive_cache()
+  {
+    static std::vector<cached_naive> c;
+    return c;
+  }
+
+  static std::optional<vamana::codebook_params<float>>& codebooks_cache()
+  {
+    static std::optional<vamana::codebook_params<float>> c;
+    return c;
+  }
 
   std::shared_ptr<const cached_dataset> get_dataset()
   {
     const dataset_key key{ps.n_rows, ps.dim, ps.n_queries};
-    auto it = std::find_if(dataset_cache_.begin(), dataset_cache_.end(), [&](const auto& entry) {
+    auto it = std::find_if(dataset_cache().begin(), dataset_cache().end(), [&](const auto& entry) {
       return entry->key == key;
     });
-    if (it != dataset_cache_.end()) { return *it; }
+    if (it != dataset_cache().end()) { return *it; }
 
     auto& res = handle_;
     auto s    = raft::resource::get_cuda_stream(res);
@@ -321,66 +329,56 @@ class AnnVamanaTest : public ::testing::TestWithParam<AnnVamanaInputs> {
     rmm::device_uvector<DataT> q(static_cast<size_t>(ps.n_queries) * ps.dim, s);
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::normal(res, r, db.data(), ps.n_rows * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::normal(res, r, q.data(), ps.n_queries * ps.dim, DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::normal(res, r, db.data(), db.size(), DataT(0.1), DataT(2.0));
+      cuvs::test_helpers::normal(res, r, q.data(), q.size(), DataT(0.1), DataT(2.0));
     } else if constexpr (std::is_same_v<DataT, half>) {
-      // raft::random::normal requires std::is_floating_point (excludes half), so generate
-      // the data as fp32 using the same distribution as the float path and cast to fp16.
       rmm::device_uvector<float> database_f32(static_cast<size_t>(ps.n_rows) * ps.dim, s);
       rmm::device_uvector<float> queries_f32(static_cast<size_t>(ps.n_queries) * ps.dim, s);
-      raft::random::normal(res, r, database_f32.data(), ps.n_rows * ps.dim, 0.1f, 2.0f);
-      raft::random::normal(res, r, queries_f32.data(), ps.n_queries * ps.dim, 0.1f, 2.0f);
-      raft::linalg::map(
-        res,
-        raft::make_device_vector_view<half, int64_t>(db.data(), (int64_t)ps.n_rows * ps.dim),
-        cast_to_half_op{},
-        raft::make_device_vector_view<const float, int64_t>(database_f32.data(),
-                                                            (int64_t)ps.n_rows * ps.dim));
-      raft::linalg::map(
-        res,
-        raft::make_device_vector_view<half, int64_t>(q.data(), (int64_t)ps.n_queries * ps.dim),
-        cast_to_half_op{},
-        raft::make_device_vector_view<const float, int64_t>(queries_f32.data(),
-                                                            (int64_t)ps.n_queries * ps.dim));
+      cuvs::test_helpers::normal(res, r, database_f32.data(), database_f32.size(), 0.1f, 2.0f);
+      cuvs::test_helpers::normal(res, r, queries_f32.data(), queries_f32.size(), 0.1f, 2.0f);
+      cuvs::test_helpers::cast_array<half, float>(
+        db.data(), database_f32.data(), database_f32.size(), s.get());
+      cuvs::test_helpers::cast_array<half, float>(
+        q.data(), queries_f32.data(), queries_f32.size(), s.get());
     } else {
-      raft::random::uniformInt(res, r, db.data(), ps.n_rows * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(res, r, q.data(), ps.n_queries * ps.dim, DataT(1), DataT(20));
+      cuvs::test_helpers::uniform_int(res, r, db.data(), db.size(), DataT(1), DataT(20));
+      cuvs::test_helpers::uniform_int(res, r, q.data(), q.size(), DataT(1), DataT(20));
     }
 
     auto entry = std::make_shared<cached_dataset>(key, res, std::move(db), std::move(q));
-    dataset_cache_.push_back(entry);
+    dataset_cache().push_back(entry);
     return entry;
   }
 
   const cached_naive& get_naive_knn()
   {
     const naive_key key{ps.n_rows, ps.dim, ps.n_queries, ps.k, ps.metric};
-    auto it = std::find_if(naive_cache_.begin(), naive_cache_.end(), [&](const auto& entry) {
+    auto it = std::find_if(naive_cache().begin(), naive_cache().end(), [&](const auto& entry) {
       return entry.key == key;
     });
-    if (it != naive_cache_.end()) { return *it; }
+    if (it != naive_cache().end()) { return *it; }
 
     size_t queries_size = static_cast<size_t>(ps.n_queries) * ps.k;
     cached_naive entry{key, std::vector<IdxT>(queries_size), std::vector<DistanceT>(queries_size)};
     rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
     rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
 
-    cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                       distances_naive_dev.data(),
-                                                       indices_naive_dev.data(),
-                                                       dataset_->search_queries.data(),
-                                                       dataset_->database.data(),
-                                                       ps.n_queries,
-                                                       ps.n_rows,
-                                                       ps.dim,
-                                                       ps.k,
-                                                       ps.metric);
+    cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          dataset_->search_queries.data(),
+                                                          dataset_->database.data(),
+                                                          ps.n_queries,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          ps.metric);
     raft::update_host(entry.distances.data(), distances_naive_dev.data(), queries_size, stream_);
     raft::update_host(entry.indices.data(), indices_naive_dev.data(), queries_size, stream_);
     raft::resource::sync_stream(handle_);
 
-    naive_cache_.push_back(std::move(entry));
-    return naive_cache_.back();
+    naive_cache().push_back(std::move(entry));
+    return naive_cache().back();
   }
 
   void SetUp() override { dataset_ = get_dataset(); }
