@@ -1,0 +1,146 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <selection/select_k_detail.hpp>
+
+#include <cuda_fp16.h>
+#include <raft/matrix/detail/select_warpsort.cuh>
+
+#include <algorithm>
+#include <limits>
+
+namespace {
+
+using data_t  = @data_type@;
+using index_t = @index_type@;
+
+}  // namespace
+
+namespace cuvs::selection::detail {
+
+template <typename T, typename IdxT>
+void warpsort_imm_calc_launch_params(raft::resources const& handle,
+                                     size_t batch_size,
+                                     size_t len,
+                                     int k,
+                                     int* p_num_of_block,
+                                     int* p_num_of_warp)
+{
+  namespace ws = raft::matrix::detail::select::warpsort;
+  ws::calc_launch_parameter<ws::warp_sort_immediate, T, IdxT>(
+    handle, batch_size, len, k, p_num_of_block, p_num_of_warp);
+}
+
+template <typename T, typename IdxT>
+void warpsort_imm_dense_launch(int k,
+                               bool select_min,
+                               size_t batch_size,
+                               size_t len,
+                               int num_blocks,
+                               int block_dim,
+                               size_t smem_size,
+                               const T* in_key,
+                               const IdxT* in_idx,
+                               T* out_key,
+                               IdxT* out_idx,
+                               cuda::stream_ref stream)
+{
+  using row_layout = raft::matrix::detail::select::dense_layout<IdxT>;
+  namespace ws     = raft::matrix::detail::select::warpsort;
+  ws::launch_setup<ws::warp_sort_immediate, T, IdxT, row_layout>::kernel(k,
+                                                                         select_min,
+                                                                         batch_size,
+                                                                         len,
+                                                                         num_blocks,
+                                                                         block_dim,
+                                                                         smem_size,
+                                                                         in_key,
+                                                                         in_idx,
+                                                                         nullptr,
+                                                                         out_key,
+                                                                         out_idx,
+                                                                         stream);
+}
+
+template <typename T, typename IdxT>
+void select_k_warpsort_imm_dense(raft::resources const& handle,
+                                 const T* in_val,
+                                 const IdxT* in_idx,
+                                 size_t batch_size,
+                                 size_t len,
+                                 int k,
+                                 T* out_val,
+                                 IdxT* out_idx,
+                                 bool select_min,
+                                 raft::matrix::SelectAlgo algo)
+{
+  using row_layout = raft::matrix::detail::select::dense_layout<IdxT>;
+  namespace ws     = raft::matrix::detail::select::warpsort;
+  if (algo == raft::matrix::SelectAlgo::kWarpImmediate) {
+    ws::select_k_impl<T, IdxT, ws::warp_sort_immediate, row_layout>(
+      handle, in_val, in_idx, batch_size, len, k, out_val, out_idx, select_min);
+    return;
+  }
+
+  ASSERT(k <= ws::kMaxCapacity, "Current max k is %d (requested %d)", ws::kMaxCapacity, k);
+  ASSERT(len <= size_t(std::numeric_limits<IdxT>::max()),
+         "The `len` (%zu) does not fit the indexing type",
+         len);
+
+  int capacity     = raft::bound_by_power_of_two(k);
+  int num_of_block = 0;
+  int num_of_warp  = 0;
+  ws::calc_launch_parameter<ws::warp_sort_immediate, T, IdxT>(
+    handle, batch_size, len, k, &num_of_block, &num_of_warp);
+  int len_per_thread = len / (num_of_block * num_of_warp * std::min(capacity, raft::WarpSize));
+
+  if (len_per_thread <= ws::LaunchThreshold<ws::warp_sort_immediate>::len_factor_for_choosing) {
+    ws::select_k_<ws::warp_sort_immediate, T, IdxT, row_layout>(
+      raft::resource::get_dry_run_flag(handle),
+      num_of_block,
+      num_of_warp,
+      in_val,
+      in_idx,
+      nullptr,
+      batch_size,
+      len,
+      k,
+      out_val,
+      out_idx,
+      select_min,
+      raft::resource::get_cuda_stream(handle),
+      raft::resource::get_workspace_resource_ref(handle));
+  } else {
+    select_k_warpsort_filt_dense<T, IdxT>(
+      handle, in_val, in_idx, batch_size, len, k, out_val, out_idx, select_min);
+  }
+}
+
+template void warpsort_imm_calc_launch_params<data_t, index_t>(
+  raft::resources const&, size_t, size_t, int, int*, int*);
+template void warpsort_imm_dense_launch<data_t, index_t>(int,
+                                                         bool,
+                                                         size_t,
+                                                         size_t,
+                                                         int,
+                                                         int,
+                                                         size_t,
+                                                         const data_t*,
+                                                         const index_t*,
+                                                         data_t*,
+                                                         index_t*,
+                                                         cuda::stream_ref);
+template void select_k_warpsort_imm_dense<data_t, index_t>(raft::resources const&,
+                                                           const data_t*,
+                                                           const index_t*,
+                                                           size_t,
+                                                           size_t,
+                                                           int,
+                                                           data_t*,
+                                                           index_t*,
+                                                           bool,
+                                                           raft::matrix::SelectAlgo);
+
+}  // namespace cuvs::selection::detail

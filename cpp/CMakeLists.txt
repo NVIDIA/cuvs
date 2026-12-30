@@ -1449,6 +1449,34 @@ if(NOT BUILD_CPU_ONLY)
     OUTPUT_FILE_FORMAT
       "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
+  generate_inst_matrix(
+    select_k_radix_inst_files
+    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_matrix.json"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_radix_inst.cu.in"
+    OUTPUT_FILE_FORMAT
+      "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_radix_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+  )
+  generate_inst_matrix(
+    select_k_warpsort_dist_inst_files
+    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_matrix.json"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_warpsort_dist_inst.cu.in"
+    OUTPUT_FILE_FORMAT
+      "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_warpsort_dist_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+  )
+  generate_inst_matrix(
+    select_k_warpsort_imm_inst_files
+    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_matrix.json"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_warpsort_imm_inst.cu.in"
+    OUTPUT_FILE_FORMAT
+      "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_warpsort_imm_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+  )
+  generate_inst_matrix(
+    select_k_warpsort_filt_inst_files
+    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_matrix.json"
+    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/selection/select_k_warpsort_filt_inst.cu.in"
+    OUTPUT_FILE_FORMAT
+      "${CMAKE_CURRENT_BINARY_DIR}/src/selection/select_k_warpsort_filt_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
+  )
 
   add_library(
     cuvs_objs OBJECT
@@ -1593,6 +1621,13 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
     ${select_k_inst_files}
+    ${select_k_radix_inst_files}
+    ${select_k_warpsort_dist_inst_files}
+    ${select_k_warpsort_imm_inst_files}
+    ${select_k_warpsort_filt_inst_files}
+    src/selection/select_k_csr_radix_f_i64.cu
+    src/selection/select_k_csr_warpsort_dist_f_i64.cu
+    src/selection/select_k_csr_warpsort_imm_f_i64.cu
     src/stats/silhouette_score_kernels.cu
     src/stats/trustworthiness_score_kernels.cu
     ${CUVS_MG_ALGOS}

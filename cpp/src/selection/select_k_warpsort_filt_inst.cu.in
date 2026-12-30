@@ -1,0 +1,47 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <selection/select_k_detail.hpp>
+
+#include <cuda_fp16.h>
+#include <raft/matrix/detail/select_warpsort.cuh>
+
+namespace {
+
+using data_t  = @data_type@;
+using index_t = @index_type@;
+
+}  // namespace
+
+namespace cuvs::selection::detail {
+
+template <typename T, typename IdxT>
+void select_k_warpsort_filt_dense(raft::resources const& handle,
+                                  const T* in_val,
+                                  const IdxT* in_idx,
+                                  size_t batch_size,
+                                  size_t len,
+                                  int k,
+                                  T* out_val,
+                                  IdxT* out_idx,
+                                  bool select_min)
+{
+  using row_layout = raft::matrix::detail::select::dense_layout<IdxT>;
+  namespace ws     = raft::matrix::detail::select::warpsort;
+  ws::select_k_impl<T, IdxT, ws::warp_sort_filtered, row_layout>(
+    handle, in_val, in_idx, batch_size, len, k, out_val, out_idx, select_min);
+}
+
+template void select_k_warpsort_filt_dense<data_t, index_t>(raft::resources const&,
+                                                            const data_t*,
+                                                            const index_t*,
+                                                            size_t,
+                                                            size_t,
+                                                            int,
+                                                            data_t*,
+                                                            index_t*,
+                                                            bool);
+
+}  // namespace cuvs::selection::detail
