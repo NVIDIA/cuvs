@@ -9,7 +9,7 @@ cuVS Java API provides a Java based simple, efficient, and a robust vector searc
 
 - [CuVS libraries](https://docs.nvidia.com/cuvs/installation#build-from-source)
 - [maven 3.10 or above](https://maven.apache.org/download.cgi)
-- [JDK 22](https://openjdk.org/projects/jdk/22/)
+- [JDK 22](https://openjdk.org/projects/jdk/22/) to build this API. Applications can be compiled against it with JDK 21, but need JDK 22 or newer at runtime to use the GPU; see [JDK Compatibility](https://docs.nvidia.com/cuvs/installation/java#jdk-compatibility)
 - [jextract for JDK 22](https://jdk.java.net/jextract/) (If not already installed, the build script downloads it)
 
 ## Building
