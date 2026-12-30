@@ -23,7 +23,6 @@ namespace cuvs::neighbors::ivf_rabitq::detail {
 
 // block-level sorting used if topk <= kMaxTopKBlockSort; must be power of 2; increases shared mem
 // usage
-static constexpr int kMaxTopKBlockSort = 64;
 
 class SearcherGPU {
  public:

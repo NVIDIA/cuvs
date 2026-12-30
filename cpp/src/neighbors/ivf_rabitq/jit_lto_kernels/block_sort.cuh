@@ -1,13 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
-#include "../../ivf_common.cuh"
-
-#include <raft/matrix/detail/select_warpsort.cuh>
+#include "../../detail/jit_lto_kernels/device_warpsort.cuh"
+#include "../../ivf_common_device.cuh"
 
 namespace cuvs::neighbors::ivf_rabitq::detail {
 
@@ -18,8 +17,8 @@ namespace cuvs::neighbors::ivf_rabitq::detail {
 // the shared dummy_block_sort_t.
 template <int Capacity, typename T, typename IdxT>
 struct rabitq_block_sort {
-  using type = raft::matrix::detail::select::warpsort::block_sort<
-    raft::matrix::detail::select::warpsort::warp_sort_filtered,
+  using type = cuvs::neighbors::detail::jit_device::block_sort<
+    cuvs::neighbors::detail::jit_device::warp_sort_filtered,
     Capacity,
     /*Ascending=*/true,
     T,

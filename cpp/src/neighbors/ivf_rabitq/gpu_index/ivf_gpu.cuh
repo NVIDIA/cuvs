@@ -11,9 +11,11 @@
 
 #include "../defines.hpp"
 #include "initializer_gpu.cuh"
+#include "ivf_gpu_types.hpp"
 #include "quantizer_gpu.cuh"
 #include "rotator_gpu.cuh"
 
+#include <cuvs/core/export.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/mdspan_types.hpp>
@@ -33,26 +35,11 @@ namespace cuvs::neighbors::ivf_rabitq::detail {
 
 class SearcherGPU;
 
-// Structure for cluster-query pairs
-struct ClusterQueryPair {
-  int cluster_idx;
-  int query_idx;
-};
-
 class IVFGPU {
  public:
-  class GPUClusterMeta {
+  class GPUClusterMeta : public GPUClusterMetaData {
    public:
-    size_t num;          // Number of vectors in this cluster.
-    size_t start_index;  // Combined offset: index of first vector in the flattened arrays.
-
-    __host__ __device__ GPUClusterMeta(size_t num, size_t start_idx)
-      : num(num), start_index(start_idx)
-    {
-    }
-
-    // default constructor (useful for vector initialize)
-    GPUClusterMeta() : num(0), start_index(0) {}
+    using GPUClusterMetaData::GPUClusterMetaData;
 
     // Copy constructor.
     GPUClusterMeta(const GPUClusterMeta& other) = default;
@@ -386,5 +373,10 @@ class IVFGPU {
   std::unique_ptr<DataQuantizerGPU> DQ;  // Data quantizer.
   std::unique_ptr<RotatorGPU> Rota;      // Data Rotator.
 };
+
+CUVS_EXPORT void cast_u32_to_i64(cuda::stream_ref stream,
+                                 const uint32_t* src,
+                                 int64_t* dst,
+                                 size_t n);
 
 }  // namespace cuvs::neighbors::ivf_rabitq::detail

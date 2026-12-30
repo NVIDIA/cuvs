@@ -1468,15 +1468,9 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_pq/ivf_pq_codepacker_kernels.cu
     src/neighbors/ivf_pq/ivf_pq_common_host.cpp
     src/neighbors/ivf_pq/ivf_pq_inst.cpp
-    src/neighbors/ivf_rabitq.cu
-    src/neighbors/ivf_rabitq/gpu_index/ivf_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/initializer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/quantizer_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/rotator_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_shared_mem_opt.cu
-    src/neighbors/ivf_rabitq/gpu_index/searcher_gpu_quantize_query.cu
-    src/neighbors/ivf_rabitq/utils/searcher_gpu_utils.cu
+    src/neighbors/ivf_rabitq/gpu_index/ivf_rabitq_kernels.cu
+    src/neighbors/ivf_rabitq/gpu_index/ivf_rabitq_quantizer_kernels.cu
+    src/neighbors/ivf_rabitq/ivf_rabitq_host.cpp
     src/neighbors/ivf_sq/ivf_sq_kernels.cu
     src/neighbors/nn_descent.cu
     ${nn_descent_inst_files}
@@ -1518,6 +1512,11 @@ if(NOT BUILD_CPU_ONLY)
 
   # Preserve exported weak inline virtual destructors on GramMatrixBase / Kernel subclasses
   # previously emitted by nvcc when compiled as .cu.
+  set_property(
+    SOURCE src/neighbors/ivf_rabitq/ivf_rabitq_host.cpp
+    APPEND
+    PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
+  )
   set_property(
     SOURCE src/cluster/single_linkage_mst.cpp
     APPEND
