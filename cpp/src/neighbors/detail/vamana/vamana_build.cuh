@@ -210,9 +210,6 @@ void batched_insert_vamana(
   create_insert_permutation<IdxT>(insert_order, (uint32_t)N);
 
   // Calculate the shared memory sizes of each kernel
-  int sort_smem_size = 0;
-  SELECT_SORT_SMEM_SIZE(degree, visited_size);  // Sets sort_smem_size based on dataset
-
   // GreedySearch: per-warp shared memory (4 warps): coords, neighbor_array, candidate_queue
   const int search_coords_size = (dim + align_padding) * greedy_search_query_smem_elem_size<T>(dim);
   const int coords_size        = (dim + align_padding) * static_cast<int>(sizeof(QueryCoordT));
@@ -233,10 +230,9 @@ void batched_insert_vamana(
   const int blockD_prune = robust_prune_block_dim<T>(dim, degree);
 
   RAFT_LOG_DEBUG(
-    "Dynamic shared memory usage (bytes): GreedySearch: %d, Segment Sort: %d, Robust Prune: %d, "
+    "Dynamic shared memory usage (bytes): GreedySearch: %d, Robust Prune: %d, "
     "RobustPrune blockDim: %d",
     search_smem_total_size,
-    sort_smem_size,
     prune_smem_total_size,
     blockD_prune);
 
@@ -363,8 +359,8 @@ void batched_insert_vamana(
 #endif
 
     // Segmented sort on query list
-    SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-      query_list_ptr.data_handle(), step_size, visited_size);
+    launch_sort_pairs<accT, IdxT>(
+      query_list_ptr.data_handle(), step_size, visited_size, num_blocks, stream.get());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
 #if KERNEL_TIMING
@@ -389,8 +385,8 @@ void batched_insert_vamana(
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
     // Segmented sort on query list
-    SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-      query_list_ptr.data_handle(), step_size, degree);
+    launch_sort_pairs<accT, IdxT>(
+      query_list_ptr.data_handle(), step_size, degree, num_blocks, stream.get());
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
 #if KERNEL_TIMING
@@ -544,8 +540,8 @@ void batched_insert_vamana(
       RAFT_CUDA_TRY(cudaPeekAtLastError());
 
       // Segmented sort on reverse_list
-      SortPairsKernel<T, accT, IdxT><<<num_blocks, blockD, sort_smem_size, stream.get()>>>(
-        reverse_list_ptr.data_handle(), reverse_batch, degree);
+      launch_sort_pairs<accT, IdxT>(
+        reverse_list_ptr.data_handle(), reverse_batch, degree, num_blocks, stream.get());
       RAFT_CUDA_TRY(cudaPeekAtLastError());
 
       // Write new edge lists to graph
