@@ -4,6 +4,9 @@
  */
 
 #include "../../distance/detail/kernels/distance_misc_kernels.hpp"
+#include "../../distance/top_1_nn_double_kernels.hpp"
+#include "../../distance/top_1_nn_float_internal.hpp"
+#include "../../distance/unfused_distance_nn.cuh"
 #include "shared_primitives.hpp"
 #include "shared_primitives_kernels.hpp"
 
@@ -185,7 +188,155 @@ struct unary_inplace_op {
   }
 };
 
+template <typename T>
+struct merge_scalar_min_op {
+  __device__ T operator()(T current, T candidate) const
+  {
+    return candidate < current ? candidate : current;
+  }
+};
+
+template <typename IdxT, typename T>
+struct merge_kvp_min_op {
+  IdxT offset;
+
+  __device__ raft::KeyValuePair<IdxT, T> operator()(raft::KeyValuePair<IdxT, T> current,
+                                                    raft::KeyValuePair<IdxT, T> candidate) const
+  {
+    candidate.key += offset;
+    return candidate.value < current.value ? candidate : current;
+  }
+};
+
+template <typename T>
+cudaError_t top_1_nn_merge_tile_impl(void* current,
+                                     const void* candidate,
+                                     int64_t rows,
+                                     int64_t candidate_offset,
+                                     uint8_t out_kind,
+                                     cudaStream_t stream)
+{
+  if (rows <= 0) { return cudaSuccess; }
+  if (out_kind == 0) {
+    auto* cur       = static_cast<T*>(current);
+    const auto* can = static_cast<const T*>(candidate);
+    raft::linalg::binaryOp(cur, cur, can, rows, merge_scalar_min_op<T>{}, stream);
+  } else if (out_kind == 1) {
+    auto* cur       = static_cast<raft::KeyValuePair<int, T>*>(current);
+    const auto* can = static_cast<const raft::KeyValuePair<int, T>*>(candidate);
+    raft::linalg::binaryOp(
+      cur, cur, can, rows, merge_kvp_min_op<int, T>{static_cast<int>(candidate_offset)}, stream);
+  } else {
+    auto* cur       = static_cast<raft::KeyValuePair<int64_t, T>*>(current);
+    const auto* can = static_cast<const raft::KeyValuePair<int64_t, T>*>(candidate);
+    raft::linalg::binaryOp(
+      cur, cur, can, rows, merge_kvp_min_op<int64_t, T>{candidate_offset}, stream);
+  }
+  return cudaPeekAtLastError();
+}
+
+template <typename IdxT>
+struct cagra_epilog_op {
+  const uint32_t* neighbors;
+  float* dist;
+  bool take_sqrt;
+
+  __device__ void operator()(IdxT* out, int64_t i) const
+  {
+    if (take_sqrt) { dist[i] = sqrtf(fmaxf(dist[i], 0.0f)); }
+    *out = static_cast<IdxT>(neighbors[i]);
+  }
+};
+
+template <typename T>
+cudaError_t launch_top_1_nn_reduce_min_impl(void* output,
+                                            const T* z,
+                                            const T* x_norm,
+                                            const T* y_norm,
+                                            int64_t m,
+                                            int64_t n,
+                                            uint8_t out_kind,
+                                            bool is_cosine,
+                                            bool is_sqrt,
+                                            bool init_out_buffer,
+                                            cudaStream_t stream)
+{
+  if (m <= 0) { return cudaSuccess; }
+  constexpr int kTpb = 128;
+  const unsigned blk = static_cast<unsigned>(m);
+  if (out_kind == 1) {
+    cuvs::distance::reduce_min_kernel<T, int, kTpb>
+      <<<blk, kTpb, 0, stream>>>(static_cast<raft::KeyValuePair<int, T>*>(output),
+                                 static_cast<T*>(nullptr),
+                                 z,
+                                 x_norm,
+                                 y_norm,
+                                 static_cast<int>(m),
+                                 static_cast<int>(n),
+                                 is_cosine,
+                                 is_sqrt,
+                                 init_out_buffer);
+  } else if (out_kind == 2) {
+    cuvs::distance::reduce_min_kernel<T, int64_t, kTpb>
+      <<<blk, kTpb, 0, stream>>>(static_cast<raft::KeyValuePair<int64_t, T>*>(output),
+                                 static_cast<T*>(nullptr),
+                                 z,
+                                 x_norm,
+                                 y_norm,
+                                 m,
+                                 n,
+                                 is_cosine,
+                                 is_sqrt,
+                                 init_out_buffer);
+  } else {
+    cuvs::distance::reduce_min_kernel<T, int64_t, kTpb>
+      <<<blk, kTpb, 0, stream>>>(static_cast<raft::KeyValuePair<int64_t, T>*>(nullptr),
+                                 static_cast<T*>(output),
+                                 z,
+                                 x_norm,
+                                 y_norm,
+                                 m,
+                                 n,
+                                 is_cosine,
+                                 is_sqrt,
+                                 init_out_buffer);
+  }
+  return cudaGetLastError();
+}
+
 }  // namespace
+
+cudaError_t launch_top_1_nn_double_reduce_min(void* output,
+                                              const double* z,
+                                              const double* x_norm,
+                                              const double* y_norm,
+                                              int64_t m,
+                                              int64_t n,
+                                              uint8_t out_kind,
+                                              bool is_cosine,
+                                              bool is_sqrt,
+                                              bool init_out_buffer,
+                                              cudaStream_t stream)
+{
+  return launch_top_1_nn_reduce_min_impl<double>(
+    output, z, x_norm, y_norm, m, n, out_kind, is_cosine, is_sqrt, init_out_buffer, stream);
+}
+
+cudaError_t launch_top_1_nn_float_reduce_min(void* output,
+                                             const float* z,
+                                             const float* x_norm,
+                                             const float* y_norm,
+                                             int64_t m,
+                                             int64_t n,
+                                             uint8_t out_kind,
+                                             bool is_cosine,
+                                             bool is_sqrt,
+                                             bool init_out_buffer,
+                                             cudaStream_t stream)
+{
+  return launch_top_1_nn_reduce_min_impl<float>(
+    output, z, x_norm, y_norm, m, n, out_kind, is_cosine, is_sqrt, init_out_buffer, stream);
+}
 
 template <typename DataT, typename OutT>
 void col_major_row_reduce(const DataT* x,
@@ -264,5 +415,48 @@ template void elementwise_kl_log_inplace<__half>(__half*, int64_t, cudaStream_t)
 template void elementwise_kl_exp_inplace<float>(float*, int64_t, cudaStream_t);
 template void elementwise_kl_exp_inplace<double>(double*, int64_t, cudaStream_t);
 template void elementwise_kl_exp_inplace<__half>(__half*, int64_t, cudaStream_t);
+
+cudaError_t launch_top_1_nn_double_merge_tile(void* current,
+                                              const void* candidate,
+                                              int64_t rows,
+                                              int64_t candidate_offset,
+                                              uint8_t out_kind,
+                                              cudaStream_t stream)
+{
+  return top_1_nn_merge_tile_impl<double>(
+    current, candidate, rows, candidate_offset, out_kind, stream);
+}
+
+cudaError_t launch_top_1_nn_float_merge_tile(void* current,
+                                             const void* candidate,
+                                             int64_t rows,
+                                             int64_t candidate_offset,
+                                             uint8_t out_kind,
+                                             cudaStream_t stream)
+{
+  return top_1_nn_merge_tile_impl<float>(
+    current, candidate, rows, candidate_offset, out_kind, stream);
+}
+
+cudaError_t launch_top_1_nn_float_cagra_epilog_kernel(const uint32_t* neighbors,
+                                                      float* dist,
+                                                      void* nearest_idx,
+                                                      int64_t m,
+                                                      bool idx_is_i64,
+                                                      bool sqrt,
+                                                      cudaStream_t stream)
+{
+  if (m <= 0) { return cudaSuccess; }
+  if (idx_is_i64) {
+    raft::linalg::writeOnlyUnaryOp(static_cast<int64_t*>(nearest_idx),
+                                   m,
+                                   cagra_epilog_op<int64_t>{neighbors, dist, sqrt},
+                                   stream);
+  } else {
+    raft::linalg::writeOnlyUnaryOp(
+      static_cast<int*>(nearest_idx), m, cagra_epilog_op<int>{neighbors, dist, sqrt}, stream);
+  }
+  return cudaGetLastError();
+}
 
 }  // namespace cuvs::distance::detail

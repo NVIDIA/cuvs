@@ -46,13 +46,8 @@ add_library(cuvs_test_helpers OBJECT cuvs_test_helpers.cu)
 add_library(cuvs_reachability_test_helper OBJECT neighbors/reachability_test_helper.cu)
 target_link_libraries(
   cuvs_reachability_test_helper
-  PRIVATE cuvs::cuvs
-          raft::raft
-          $<TARGET_NAME_IF_EXISTS:nvidia::cutlass::cutlass>
-          Threads::Threads
-          ${CUVS_CTK_MATH_DEPENDENCIES}
-          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
-          $<TARGET_NAME_IF_EXISTS:conda_env>
+  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
 )
 set_target_properties(
   cuvs_reachability_test_helper
@@ -200,7 +195,8 @@ ConfigureTest(
        neighbors/brute_force_prefiltered.cpp
        neighbors/sparse_brute_force.cpp
        neighbors/refine.cpp
-       neighbors/distance_nn.cu
+       neighbors/distance_nn.cpp
+       neighbors/distance_nn_helper.cu
        neighbors/knn_merge_parts.cpp
   ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1

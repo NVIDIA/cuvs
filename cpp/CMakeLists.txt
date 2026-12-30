@@ -1533,9 +1533,11 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
     src/distance/detail/pairwise_matrix/dispatch_sm80_half_double.cu
+    src/distance/detail/fused_distance_nn/cutlass_fused_distance_nn.cu
+    $<$<BOOL:${CUVS_CUTILE_ENABLED}>:src/distance/detail/cutile_distance_dispatch.cpp>
     src/distance/distance_host.cpp
     src/distance/distance_small_kernels.cu
-    src/distance/top_1_nn.cu
+    src/distance/top_1_nn_host.cpp
     src/distance/kde.cpp
     src/distance/kde_float.cu
     src/distance/kde_double.cu
@@ -1634,13 +1636,6 @@ if(NOT BUILD_CPU_ONLY)
     src/stats/trustworthiness_score_kernels.cu
     ${CUVS_MG_ALGOS}
   )
-
-  if(CUVS_CUTILE_ENABLED)
-    target_sources(
-      cuvs_objs PRIVATE src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.cu
-                        src/distance/detail/pruned_top_1_nn/cutile/fused_filter_tile.cu
-    )
-  endif()
 
   set_target_properties(
     cuvs_objs

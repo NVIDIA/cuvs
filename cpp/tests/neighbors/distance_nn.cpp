@@ -3,19 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "distance_nn_helper.cuh"
 
 #include "../../src/distance/top_1_nn.cuh"
-#include "../../src/distance/unfused_distance_nn.cuh"
 
 #include <cuda/stream>
-#include <raft/core/operators.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_properties.hpp>
-#include <raft/linalg/norm.cuh>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/matrix/init.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <algorithm>
@@ -39,16 +37,6 @@ struct NNInputs {
   cuvs::distance::detail::Top1nnTuning tuning{};
   bool accurate_distances{};
 };
-
-__global__ void fill_int8(int8_t* buff, int len, int seed_offset)
-{
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  // Fill the buffer with pseudo-random int8_t values using a simple LCG
-  for (int i = tid; i < len; i += blockDim.x * gridDim.x) {
-    int hash = (i + seed_offset) * 1103515245 + 12345;
-    buff[i]  = static_cast<int8_t>((hash >> 16) & 0xFF);
-  }
-}
 
 template <typename IdxT>
 struct RefNnKey {
@@ -108,32 +96,36 @@ class NNTest : public ::testing::TestWithParam<NNInputs<IdxT>> {
   {
     raft::random::RngState rng{params_.rng_seed};
     if constexpr (std::is_same_v<DataT, int8_t>) {
-      fill_int8<<<1000, 256, 0, stream.get()>>>(x.data_handle(), m * k, 0);
-      RAFT_CUDA_TRY(cudaGetLastError());
-      fill_int8<<<1000, 256, 0, stream.get()>>>(y.data_handle(), n * k, m * k);
-      RAFT_CUDA_TRY(cudaGetLastError());
+      fill_int8_test_data(x.data_handle(), m * k, 0, stream.get());
+      fill_int8_test_data(y.data_handle(), n * k, m * k, stream.get());
     } else {
-      raft::random::uniform(handle, rng, x.data_handle(), m * k, DataT(-1.0), DataT(1.0));
-      raft::random::uniform(handle, rng, y.data_handle(), n * k, DataT(-1.0), DataT(1.0));
+      cuvs::test_helpers::uniform(handle, rng, x.data_handle(), m * k, DataT(-1.0), DataT(1.0));
+      cuvs::test_helpers::uniform(handle, rng, y.data_handle(), n * k, DataT(-1.0), DataT(1.0));
     }
 
     // Pre-compute norms
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-      x_norm.data_handle(), x.data_handle(), k, m, stream.get());
-    raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-      y_norm.data_handle(), y.data_handle(), k, n, stream.get());
+    cuvs::test_helpers::row_l2_norm_sq<DataT, AccT>(x_norm.data_handle(),
+                                                    x.data_handle(),
+                                                    static_cast<std::size_t>(m),
+                                                    static_cast<std::size_t>(k),
+                                                    stream.get());
+    cuvs::test_helpers::row_l2_norm_sq<DataT, AccT>(y_norm.data_handle(),
+                                                    y.data_handle(),
+                                                    static_cast<std::size_t>(n),
+                                                    static_cast<std::size_t>(k),
+                                                    stream.get());
 
     // CosineExpanded expects ||x|| not ||x||^2
     if (metric == DistanceType::CosineExpanded) {
-      raft::linalg::unaryOp(
-        x_norm.data_handle(), x_norm.data_handle(), m, raft::sqrt_op{}, stream.get());
-      raft::linalg::unaryOp(
-        y_norm.data_handle(), y_norm.data_handle(), n, raft::sqrt_op{}, stream.get());
+      cuvs::test_helpers::sqrt_array<AccT>(
+        x_norm.data_handle(), x_norm.data_handle(), static_cast<std::size_t>(m), stream.get());
+      cuvs::test_helpers::sqrt_array<AccT>(
+        y_norm.data_handle(), y_norm.data_handle(), static_cast<std::size_t>(n), stream.get());
     }
 
     if constexpr (impl == ImplType::fused) {
       if (backend == cuvs::distance::detail::Top1nnBackend::Cutile &&
-          !cuvs::distance::detail::is_top_1_nn_backend_available(
+          !is_top_1_nn_backend_available_for_test(
             backend, x.data_handle(), y.data_handle(), m, n, k, metric)) {
         backend_unavailable = true;
       } else {
@@ -158,15 +150,8 @@ class NNTest : public ::testing::TestWithParam<NNInputs<IdxT>> {
     if (backend_unavailable) { GTEST_SKIP() << "Requested top_1_nn path is unavailable"; }
 
     // Reset buffer
-    if constexpr (std::is_same_v<OutT, raft::KeyValuePair<IdxT, AccT>>) {
-      // OutT is a RAFT KeyValuePair
-      raft::matrix::fill(
-        handle, raft::make_device_matrix_view(out.data_handle(), m, IdxT{1}), OutT{0, 0});
-    } else {
-      // OutT is a scalar type
-      raft::matrix::fill(
-        handle, raft::make_device_matrix_view(out.data_handle(), m, IdxT{1}), OutT{0});
-    }
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      out.data_handle(), 0, static_cast<std::size_t>(m) * sizeof(OutT), stream.get()));
     raft::resource::sync_stream(handle, stream);
   }
 
@@ -226,22 +211,21 @@ class NNTest : public ::testing::TestWithParam<NNInputs<IdxT>> {
         RAFT_FAIL("Legacy fused top_1_nn test requires FP32 data");
       }
     } else if constexpr (impl == ImplType::unfused) {
-      cuvs::distance::unfusedDistanceNNMinReduce<DataT, AccT, OutT, IdxT>(
-        handle,
-        out.data_handle(),
-        x.data_handle(),
-        y.data_handle(),
-        x_norm.data_handle(),
-        y_norm.data_handle(),
-        m,
-        n,
-        k,
-        (AccT*)workspace.data_handle(),
-        sqrt,
-        true,
-        true,
-        metric,
-        0.0);
+      run_unfused_distance_nn<DataT, AccT, OutT, IdxT>(handle,
+                                                       out.data_handle(),
+                                                       x.data_handle(),
+                                                       y.data_handle(),
+                                                       x_norm.data_handle(),
+                                                       y_norm.data_handle(),
+                                                       m,
+                                                       n,
+                                                       k,
+                                                       (AccT*)workspace.data_handle(),
+                                                       sqrt,
+                                                       true,
+                                                       true,
+                                                       metric,
+                                                       0.0);
     }
   }
 
@@ -252,8 +236,8 @@ class NNTest : public ::testing::TestWithParam<NNInputs<IdxT>> {
         // cuTile MMA arithmetic can produce a different index for nearly tied candidates.
         // Validate that the returned index selects a candidate within the same numerical tolerance
         // of the true optimum.
-        raft::linalg::unaryOp(
-          ref_dist.data_handle(), ref_out.data_handle(), m, raft::value_op{}, stream.get());
+        cuvs::test_helpers::extract_kvp_values<IdxT, AccT>(
+          ref_dist.data_handle(), ref_out.data_handle(), static_cast<std::size_t>(m), stream.get());
         ref_nn_selected<DataT, AccT, IdxT>(handle,
                                            selected_dist.data_handle(),
                                            cutile_idx.data_handle(),
@@ -557,14 +541,20 @@ TEST(Top1nnEqualNorms, SmallScale)
   auto output = raft::make_device_vector<Kvp, int>(handle, m);
   raft::update_device(x.data_handle(), h_x.data(), h_x.size(), stream.get());
   raft::update_device(y.data_handle(), h_y.data(), h_y.size(), stream.get());
-  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-    x_norm.data_handle(), x.data_handle(), k, m, stream.get());
-  raft::linalg::rowNorm<raft::linalg::L2Norm, true>(
-    y_norm.data_handle(), y.data_handle(), k, n, stream.get());
+  cuvs::test_helpers::row_l2_norm_sq<float, float>(x_norm.data_handle(),
+                                                   x.data_handle(),
+                                                   static_cast<std::size_t>(m),
+                                                   static_cast<std::size_t>(k),
+                                                   stream.get());
+  cuvs::test_helpers::row_l2_norm_sq<float, float>(y_norm.data_handle(),
+                                                   y.data_handle(),
+                                                   static_cast<std::size_t>(n),
+                                                   static_cast<std::size_t>(k),
+                                                   stream.get());
 
   cuvs::distance::detail::Top1nnTuning tuning{};
   for (auto backend : {Backend::Cutlass, Backend::Unfused}) {
-    if (!cuvs::distance::detail::is_top_1_nn_backend_available(
+    if (!is_top_1_nn_backend_available_for_test(
           backend, x.data_handle(), y.data_handle(), m, n, k, DistanceType::L2Expanded)) {
       continue;
     }

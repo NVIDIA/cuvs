@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../distance/top_1_nn_double_kernels.hpp"
+#include "../../distance/top_1_nn_float_internal.hpp"
 #include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
@@ -376,6 +378,65 @@ cudaError_t any_non_finite_f32(cudaStream_t stream,
 }
 
 }  // namespace cuvs::core::detail::shared_ops
+
+// ---------------------------------------------------------------------------
+// Distance Thrust entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::distance::detail {
+namespace {
+
+template <typename T>
+cudaError_t top_1_nn_init_impl(void* output, int64_t m, uint8_t out_kind, cudaStream_t stream)
+{
+  if (m <= 0) { return cudaSuccess; }
+  const size_t n    = static_cast<size_t>(m);
+  constexpr T kMaxV = std::numeric_limits<T>::max();
+  if constexpr (std::is_same_v<T, float>) {
+    if (out_kind == 0) {
+      cuvs::core::detail::shared_ops::fill_f32(static_cast<float*>(output), n, kMaxV, stream);
+    } else if (out_kind == 1) {
+      cuvs::core::detail::shared_ops::fill_kvp_f32_i32(output, n, 0, kMaxV, stream);
+    } else {
+      cuvs::core::detail::shared_ops::fill_kvp_f32_i64(output, n, 0, kMaxV, stream);
+    }
+  } else {
+    if (out_kind == 0) {
+      cuvs::core::detail::shared_ops::fill_f64(static_cast<double*>(output), n, kMaxV, stream);
+    } else if (out_kind == 1) {
+      cuvs::core::detail::shared_ops::fill_kvp_f64_i32(output, n, 0, kMaxV, stream);
+    } else {
+      cuvs::core::detail::shared_ops::fill_kvp_f64_i64(output, n, 0, kMaxV, stream);
+    }
+  }
+  return cudaPeekAtLastError();
+}
+
+}  // namespace
+
+void widen_i32_to_i64(int64_t* out, const int* in, int n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::cast_i32_to_i64(out, in, static_cast<size_t>(n), stream);
+}
+
+cudaError_t launch_top_1_nn_double_init(void* output,
+                                        int64_t m,
+                                        uint8_t out_kind,
+                                        cudaStream_t stream)
+{
+  return top_1_nn_init_impl<double>(output, m, out_kind, stream);
+}
+
+cudaError_t launch_top_1_nn_float_init(void* output,
+                                       int64_t m,
+                                       uint8_t out_kind,
+                                       cudaStream_t stream)
+{
+  return top_1_nn_init_impl<float>(output, m, out_kind, stream);
+}
+
+}  // namespace cuvs::distance::detail
 
 namespace cuvs::core::detail::shared_ops {
 

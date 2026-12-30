@@ -16,7 +16,6 @@
 #include <raft/core/error.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
 
 #include <algorithm>
 #include <cstddef>
@@ -39,6 +38,14 @@ namespace cuvs::distance::detail {
  * the next `build` or the destruction of this object (when their dimension does not meet CAGRA's
  * row alignment, `build` pads them into a copy it owns). The index uses squared L2 distance.
  */
+void launch_top_1_nn_cagra_epilog(raft::resources const& handle,
+                                  const uint32_t* neighbors,
+                                  float* dist,
+                                  void* nearest_idx,
+                                  int64_t m,
+                                  bool idx_is_i64,
+                                  bool sqrt);
+
 class top_1_nn_cagra_index {
  public:
   using index_type = cuvs::neighbors::cagra::device_padded_index<float, uint32_t>;
@@ -156,12 +163,13 @@ void top_1_nn_cagra(raft::resources const& handle,
     auto* dist      = output.nearest_dist;
     index.search(handle, x, static_cast<int64_t>(m), neighbors, dist);
 
-    raft::linalg::map_offset(handle,
-                             raft::make_device_vector_view<IdxT, IdxT>(output.nearest_idx, m),
-                             [=] __device__(IdxT i) {
-                               if (sqrt) { dist[i] = sqrtf(fmaxf(dist[i], 0.0f)); }
-                               return static_cast<IdxT>(neighbors[i]);
-                             });
+    launch_top_1_nn_cagra_epilog(handle,
+                                 neighbors,
+                                 dist,
+                                 static_cast<void*>(output.nearest_idx),
+                                 static_cast<int64_t>(m),
+                                 sizeof(IdxT) == sizeof(int64_t),
+                                 sqrt);
   } else {
     RAFT_FAIL("The CAGRA top_1_nn backend requires float data and index/distance output");
   }
