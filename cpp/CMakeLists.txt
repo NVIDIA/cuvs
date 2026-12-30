@@ -1312,26 +1312,6 @@ if(NOT BUILD_CPU_ONLY)
         "<cuvs/detail/jit_lto/cutile_arch_tags.hpp>" "<cuvs/detail/jit_lto/common_fragments.hpp>"
     )
   endif()
-  # Note that this matrix contains an `arch_includes` placeholder, since we don't currently have a
-  # way to do an item-wise transform on a list after computing the matrix product and before
-  # configuring the file
-  generate_inst_matrix(
-    pairwise_matrix_dispatch_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    pairwise_matrix_dispatch_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/distance/detail/pairwise_matrix/dispatch_rbf_inst_data_@data_abbrev@_acc_@acc_abbrev@_out_@out_abbrev@_index_@index_abbrev@_op_@op_abbrev@.cu"
-  )
   generate_inst_matrix(
     cagra_build_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/cagra_build_matrix.json"
@@ -1549,13 +1529,16 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/detail/kernels/gram_matrix.cu
     src/distance/detail/kernels/kernel_factory.cu
     src/distance/detail/kernels/kernel_matrices.cu
-    ${pairwise_matrix_dispatch_inst_files}
-    src/distance/distance.cu
+    src/distance/detail/pairwise_matrix/dispatch_inst.cpp
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_col.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_float_row.cu
+    src/distance/detail/pairwise_matrix/dispatch_sm80_half_double.cu
+    src/distance/distance_host.cpp
+    src/distance/distance_small_kernels.cu
     src/distance/top_1_nn.cu
     src/distance/kde.cpp
     src/distance/kde_float.cu
     src/distance/kde_double.cu
-    src/distance/pairwise_distance.cu
     src/distance/rowwise_distance.cu
     src/distance/sparse_distance.cu
     src/neighbors/all_neighbors/all_neighbors.cu

@@ -25,15 +25,6 @@
       "acc_abbrev": "d",
       "out_type": "double",
       "out_abbrev": "d"
-    },
-    {
-      "data_type": "half",
-      "data_abbrev": "h",
-      "type_abbrev": "h",
-      "acc_type": "float",
-      "acc_abbrev": "f",
-      "out_type": "float",
-      "out_abbrev": "f"
     }
   ],
   "_index": [

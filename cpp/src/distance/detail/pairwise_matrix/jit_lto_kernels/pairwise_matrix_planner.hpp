@@ -9,12 +9,41 @@
 #include <cuvs/detail/jit_lto/pairwise_matrix/pairwise_matrix_fragments.hpp>
 #include <rtcx/algorithm_planner.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <type_traits>
+#include <typeinfo>
+#include <utility>
 
 namespace cuvs::distance::detail {
 
 namespace pairwise_matrix_jit_detail {
+
+struct fatbin_ref {
+  uint8_t const* data;
+  std::size_t length;
+  char const* key;
+};
+
+struct borrowed_fatbin_fragment final : rtcx::fatbin_fragment_entry {
+  borrowed_fatbin_fragment(uint8_t const* data, std::size_t length, char const* key)
+    : data_(data), length_(length), key_(key)
+  {
+  }
+
+  uint8_t const* get_data() const override { return data_; }
+
+  std::size_t get_length() const override { return length_; }
+
+  char const* get_key() const override { return key_; }
+
+ private:
+  uint8_t const* data_;
+  std::size_t length_;
+  char const* key_;
+};
 
 template <typename DistanceTag>
 constexpr const char* distance_tag_abbrev()
@@ -90,7 +119,43 @@ constexpr const char* layout_tag_abbrev()
   }
 }
 
+inline std::string make_pairwise_matrix_entrypoint_name(const char* dist_abbrev,
+                                                        const char* data_abbrev,
+                                                        const char* acc_abbrev,
+                                                        const char* out_abbrev,
+                                                        const char* index_abbrev,
+                                                        bool is_row_major,
+                                                        int veclen)
+{
+  return std::string("pairwise_matrix_kernel_") + dist_abbrev + "_" + data_abbrev + "_" +
+         acc_abbrev + "_" + out_abbrev + "_" + index_abbrev + "_" + (is_row_major ? "row" : "col") +
+         "_" + std::to_string(veclen);
+}
+
 }  // namespace pairwise_matrix_jit_detail
+
+struct PairwiseMatrixRuntimePlanner : rtcx::algorithm_planner {
+  static rtcx::launcher_jit_cache& jit_cache()
+  {
+    static rtcx::launcher_jit_cache cache{};
+    return cache;
+  }
+
+  PairwiseMatrixRuntimePlanner(std::string entrypoint_name,
+                               pairwise_matrix_jit_detail::fatbin_ref entry_frag,
+                               pairwise_matrix_jit_detail::fatbin_ref dist_frag,
+                               pairwise_matrix_jit_detail::fatbin_ref epilog_frag)
+    : rtcx::algorithm_planner(std::move(entrypoint_name), jit_cache())
+  {
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
+    this->add_fragment(std::make_unique<pairwise_matrix_jit_detail::borrowed_fatbin_fragment>(
+      entry_frag.data, entry_frag.length, entry_frag.key));
+    this->add_fragment(std::make_unique<pairwise_matrix_jit_detail::borrowed_fatbin_fragment>(
+      dist_frag.data, dist_frag.length, dist_frag.key));
+    this->add_fragment(std::make_unique<pairwise_matrix_jit_detail::borrowed_fatbin_fragment>(
+      epilog_frag.data, epilog_frag.length, epilog_frag.key));
+  }
+};
 
 template <typename DistanceTag_,
           typename DataTag_,
@@ -111,21 +176,20 @@ struct PairwiseMatrixPlanner : rtcx::algorithm_planner {
 
   static constexpr int Veclen = Veclen_;
 
-  inline static rtcx::launcher_jit_cache launcher_jit_cache{};
-
   static std::string entrypoint_name()
   {
-    return std::string("pairwise_matrix_kernel_") +
-           pairwise_matrix_jit_detail::distance_tag_abbrev<DistanceTag>() + "_" +
-           pairwise_matrix_jit_detail::type_tag_abbrev<DataTag>() + "_" +
-           pairwise_matrix_jit_detail::type_tag_abbrev<AccTag>() + "_" +
-           pairwise_matrix_jit_detail::type_tag_abbrev<OutTag>() + "_" +
-           pairwise_matrix_jit_detail::index_tag_abbrev<IndexTag>() + "_" +
-           pairwise_matrix_jit_detail::layout_tag_abbrev<LayoutTag>() + "_" +
-           std::to_string(Veclen);
+    return pairwise_matrix_jit_detail::make_pairwise_matrix_entrypoint_name(
+      pairwise_matrix_jit_detail::distance_tag_abbrev<DistanceTag>(),
+      pairwise_matrix_jit_detail::type_tag_abbrev<DataTag>(),
+      pairwise_matrix_jit_detail::type_tag_abbrev<AccTag>(),
+      pairwise_matrix_jit_detail::type_tag_abbrev<OutTag>(),
+      pairwise_matrix_jit_detail::index_tag_abbrev<IndexTag>(),
+      std::is_same_v<LayoutTag, tag_layout_row>,
+      Veclen);
   }
 
-  PairwiseMatrixPlanner() : rtcx::algorithm_planner(entrypoint_name(), launcher_jit_cache)
+  PairwiseMatrixPlanner()
+    : rtcx::algorithm_planner(entrypoint_name(), PairwiseMatrixRuntimePlanner::jit_cache())
   {
     this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
   }

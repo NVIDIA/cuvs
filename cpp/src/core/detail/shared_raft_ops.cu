@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../distance/detail/kernels/distance_misc_kernels.hpp"
 #include "shared_primitives.hpp"
 #include "shared_primitives_kernels.hpp"
 
@@ -141,3 +142,127 @@ void sample_rows_bytes_i32(raft::resources const& handle,
 }
 
 }  // namespace cuvs::core::detail
+
+// ---------------------------------------------------------------------------
+// 2. Distance RAFT entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::distance::detail {
+namespace {
+
+// op: 0=sqrt, 1=sq, 2=kl_log, 3=kl_exp
+template <typename DataT>
+struct unary_inplace_op {
+  uint8_t op;
+
+  __device__ DataT operator()(DataT val) const
+  {
+    if constexpr (std::is_same_v<DataT, __half>) {
+      const float v = __half2float(val);
+      float out     = v;
+      if (op == 0) {
+        out = sqrtf(v);
+      } else if (op == 1) {
+        out = v * v;
+      } else if (op == 2) {
+        const bool z = (v == 0.0f);
+        out          = (!z) * logf(v + z);
+      } else {
+        const bool z = (v == 0.0f);
+        out          = (!z) * expf(v);
+      }
+      return __float2half(out);
+    } else {
+      if (op == 0) { return sqrt(val); }
+      if (op == 1) { return val * val; }
+      if (op == 2) {
+        const bool z = (val == DataT(0));
+        return (!z) * log(val + z);
+      }
+      const bool z = (val == DataT(0));
+      return (!z) * exp(val);
+    }
+  }
+};
+
+}  // namespace
+
+template <typename DataT, typename OutT>
+void col_major_row_reduce(const DataT* x,
+                          OutT* out,
+                          int64_t m,
+                          int64_t k,
+                          bool squared,
+                          bool take_sqrt,
+                          cudaStream_t stream)
+{
+  if (m <= 0) { return; }
+  if (!squared) {
+    raft::linalg::reduce<false, true>(
+      out, x, k, m, OutT(0), stream, false, raft::identity_op(), raft::add_op());
+  } else if (take_sqrt) {
+    raft::linalg::rowNorm<raft::linalg::L2Norm, false>(out, x, k, m, stream, raft::sqrt_op());
+  } else {
+    raft::linalg::rowNorm<raft::linalg::L2Norm, false>(out, x, k, m, stream, raft::identity_op());
+  }
+}
+
+template void col_major_row_reduce<float, float>(
+  const float*, float*, int64_t, int64_t, bool, bool, cudaStream_t);
+template void col_major_row_reduce<double, double>(
+  const double*, double*, int64_t, int64_t, bool, bool, cudaStream_t);
+template void col_major_row_reduce<__half, float>(
+  const __half*, float*, int64_t, int64_t, bool, bool, cudaStream_t);
+
+void row_major_half_row_sum(const __half* x, float* out, int64_t m, int64_t k, cudaStream_t stream)
+{
+  if (m <= 0) { return; }
+  raft::linalg::reduce<true, true>(
+    out, x, k, m, 0.0f, stream, false, raft::identity_op(), raft::add_op());
+}
+
+template <typename DataT>
+void elementwise_sqrt_inplace(DataT* x, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  raft::linalg::unaryOp(x, x, n, unary_inplace_op<DataT>{0}, stream);
+}
+
+template <typename DataT>
+void elementwise_sq_inplace(DataT* x, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  raft::linalg::unaryOp(x, x, n, unary_inplace_op<DataT>{1}, stream);
+}
+
+template <typename DataT>
+void elementwise_kl_log_inplace(DataT* y, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  raft::linalg::unaryOp(y, y, n, unary_inplace_op<DataT>{2}, stream);
+}
+
+template <typename DataT>
+void elementwise_kl_exp_inplace(DataT* y, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  raft::linalg::unaryOp(y, y, n, unary_inplace_op<DataT>{3}, stream);
+}
+
+template void elementwise_sqrt_inplace<float>(float*, int64_t, cudaStream_t);
+template void elementwise_sqrt_inplace<double>(double*, int64_t, cudaStream_t);
+template void elementwise_sqrt_inplace<__half>(__half*, int64_t, cudaStream_t);
+
+template void elementwise_sq_inplace<float>(float*, int64_t, cudaStream_t);
+template void elementwise_sq_inplace<double>(double*, int64_t, cudaStream_t);
+template void elementwise_sq_inplace<__half>(__half*, int64_t, cudaStream_t);
+
+template void elementwise_kl_log_inplace<float>(float*, int64_t, cudaStream_t);
+template void elementwise_kl_log_inplace<double>(double*, int64_t, cudaStream_t);
+template void elementwise_kl_log_inplace<__half>(__half*, int64_t, cudaStream_t);
+
+template void elementwise_kl_exp_inplace<float>(float*, int64_t, cudaStream_t);
+template void elementwise_kl_exp_inplace<double>(double*, int64_t, cudaStream_t);
+template void elementwise_kl_exp_inplace<__half>(__half*, int64_t, cudaStream_t);
+
+}  // namespace cuvs::distance::detail

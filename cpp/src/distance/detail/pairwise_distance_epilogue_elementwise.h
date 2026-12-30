@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,7 +16,6 @@
 
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
-#include <cutlass/epilogue/thread/activation.h>
 #include <cutlass/functional.h>
 #include <cutlass/layout/pitch_linear.h>
 #include <cutlass/numeric_conversion.h>
@@ -63,7 +62,8 @@ class PairwiseDistanceEpilogueElementwise {
 
   using FragmentOutput = FragmentZ;
 
-  static bool const kIsHeavy = false;  // ElementwiseOp::kIsHeavy;
+  // pairwise_cutlass_op includes division and sqrt; avoid 8x outer epilogue unrolling.
+  static bool const kIsHeavy = true;
 
   /// If true, the 'Z' tensor is stored
   static bool const kStoreZ = false;  // We don't store anything in Z,
