@@ -122,13 +122,19 @@ RAFT_KERNEL __launch_bounds__(BlockSize) quantize_queries_kernel(const float* __
     const float r = radii[n_radii == 1 ? 0 : q];
     // the score threshold t (score form, larger = closer): -r for squared L2, 1 - r for cosine, r
     // for the inner product. eta (range_search_params::eta, score units) moves the decision
-    // thresholds outward, rounded inward (t_in up, t_reject down); the list probe stays at t
-    const double t = l2 ? -static_cast<double>(r) : cosine ? 1.0 - static_cast<double>(r) : r;
+    // thresholds outward, rounded inward (t_in up, t_reject down); the list probe stays at t.
+    // With eta > 0, t - eta is also rounded up and t + eta down in binary64, from 1 - r rounded
+    // the same way for cosine, so t_in >= t - eta and t_reject <= t + eta exactly (a nearest
+    // rounding of t - eta onto a float below it would let in a lower bound below t - eta); at
+    // eta = 0 they keep the nearest rounding, which gives t_strict and t_out
+    const double t    = l2 ? -static_cast<double>(r) : cosine ? 1.0 - static_cast<double>(r) : r;
+    const double t_up = cosine ? __dsub_ru(1.0, static_cast<double>(r)) : t;
+    const double t_dn = cosine ? __dsub_rd(1.0, static_cast<double>(r)) : t;
     query_params p;
     p.t_strict = up(t);
     p.t_out    = down(t);
-    p.t_in     = up(t - eta);
-    p.t_reject = down(t + eta);
+    p.t_in     = eta > 0 ? up(__dsub_ru(t_up, eta)) : up(t - eta);
+    p.t_reject = eta > 0 ? down(__dadd_rd(t_dn, eta)) : down(t + eta);
     if (cosine && !(qn2[q] > 0)) {
       // a zero-norm query has no cosine: never in range, nothing probed
       p.t_in = p.t_out = p.t_strict = p.t_reject = cuda::std::numeric_limits<float>::infinity();
