@@ -24,6 +24,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 source rapids-configure-sccache
+if [[ -n "${PARALLEL_LEVEL:-}" ]]; then
+  export CMAKE_BUILD_PARALLEL_LEVEL="${PARALLEL_LEVEL}"
+fi
 source rapids-datetime-string
 source rapids-init-pip
 

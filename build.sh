@@ -119,6 +119,7 @@ LIBRAFT_LOGGING_LEVEL=INFO
 
 # Set defaults for vars that may not have been defined externally
 INSTALL_PREFIX=${INSTALL_PREFIX:=${PREFIX:=${CONDA_PREFIX:=$LIBCUVS_BUILD_DIR/install}}}
+USER_PARALLEL_LEVEL="${PARALLEL_LEVEL:-}"
 if [[ -z "${PARALLEL_LEVEL:-}" ]]; then
     PARALLEL_LEVEL=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)
 fi
@@ -652,12 +653,16 @@ if hasArg tarball; then
 
         echo "Running standalone C build in container..."
         # NOTE: the '--env-file' trick for AWS credentials keeps them out of 'ps aux' / 'docker ps' output
+        DOCKER_ENV_ARGS=()
+        if [[ -n "${USER_PARALLEL_LEVEL}" ]]; then
+            DOCKER_ENV_ARGS+=(--env PARALLEL_LEVEL="${USER_PARALLEL_LEVEL}")
+        fi
         docker run \
             --rm \
             -v "${REPODIR}:/workspace:rw" \
             -v "${BUILD_OUTPUT_DIR_ABS}:/build:rw" \
             --env CI="${CI:-false}" \
-            --env PARALLEL_LEVEL="${PARALLEL_LEVEL}" \
+            "${DOCKER_ENV_ARGS[@]}" \
             --env RAPIDS_BUILD_TYPE="${RAPIDS_BUILD_TYPE:-}" \
             --env-file <(env | grep -E '^AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)=') \
             --env-file <(env | grep -E '^SCCACHE_.*=') \

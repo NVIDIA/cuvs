@@ -19,8 +19,10 @@ if [[ "${1:-}" == "--tarball-build-tests" ]]; then
   BUILD_C_LIB_TESTS="ON"
 fi
 
+unset PARALLEL_LEVEL
 source rapids-install-sccache
 source rapids-configure-sccache
+PARALLEL_LEVEL="${PARALLEL_LEVEL:-$(nproc)}"
 
 PIP_PACKAGES=(
   'cmake>=4.3,<4.5'
