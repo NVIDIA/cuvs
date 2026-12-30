@@ -18,6 +18,10 @@ that follows it, for one query.
 * `B`      : any value such that at least `k` accepted entries (`tin ≤ lo`) have `B ≤ lo`
              (the kernel's radix selection returns the k-th largest accepted lower bound, which
              has this property; see `RangeVerify/Keys.lean` and fp/radix_select_check.py).
+             `tin` is the kernel's `qp[q].t_strict` (search.cuh:618), the threshold without the
+             decision band `range_search_params::eta` (not the `η` below); with `eta > 0` a pair
+             a level accepted below it is not a witness, which these theorems allow (the
+             witnesses need only `tin ≤ lo`).
 * `keep`   : the entries the kernel keeps; every entry it drops has `hi < tau`.
 
 Hypotheses (all explicit, no axioms beyond Lean/Mathlib's):

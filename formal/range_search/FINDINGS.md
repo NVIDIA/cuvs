@@ -6,7 +6,7 @@ kept, with the reason.
 
 IDs are local to this file: BK best-k pruning and finalize, RR the owning form's re-runs, ST statuses,
 HA host arithmetic, DW the deferred exact level's memory, SZ serialization, CA calibration, FD the
-file reader's descriptors.
+file reader's descriptors, ET the decision band `eta`.
 
 **Severity:**
 - critical: wrong results reported as correct, or a memory-safety problem;
@@ -32,6 +32,8 @@ file reader's descriptors.
 | CA-1 | code reading | calibration identity | The calibration of int8 / uint8 IVF-Flat indexes worked in other units than the planner. | major | fixed, re-verified |
 | FD-1 | host test | file reader descriptors | With per-thread descriptors and no cap, a reader opened `io_threads` descriptors until an open failed, so near `RLIMIT_NOFILE` it took every free one, and other opens in the process then failed with EMFILE. | minor | fixed, re-verified |
 | FD-2 | host test | file reader descriptors | With FD-1's cap computed by each reader on its own, readers whose first reads start together counted the same free descriptors and together took the reserve, then every descriptor. | minor | fixed, re-verified |
+| ET-1 | exact arithmetic | eta band thresholds | The lower decision threshold `t_in` rounded `t - eta` up to a float only after rounding it to nearest in binary64, so it could lie below `t - eta`, and a lower bound below `t - eta` could decide a pair in range: a contract violation by at most 2^-52 (\|t\| + eta) (half a binary64 ulp of `t - eta` for squared L2 and the inner product). | major (at most 2^-52 (\|t\| + eta)) | fixed, re-verified |
+| ET-2 | exhaustive | three-way decisions, cosine | For exactly the cosine radii `-2^-53 <= r < 0`, `r <= -2^53` and `r > 2^53`, all outside the cosine distance's range, `fl(1 - r)` rounds onto a float below `1 - r`, so `t_in = t_strict` at `eta = 0` is below `1 - r`; for `-2^-53 <= r < 0` a pair of cosine exactly 1 whose lower bound is exactly 1 is decided in range though no pair is. The code without eta does the same. | minor | open (`eta = 0` kept bit for bit) |
 
 ## BK-1: a written best row could read past its ranked pairs
 
@@ -271,3 +273,65 @@ With file rows, the exact level gathers the rows of several batches at once.
   - readers starting together hold exactly the sequential cap, and the reserve stays free;
   - the stress tests and their mutants (`sim/reader_harness/run.sh`, `mutants.sh`) pass, and
     `tla/ReaderFds.tla` models the team's descriptors (REPORT.md, target 12).
+
+## ET-1 and ET-2: the eta band's thresholds
+
+- **Context:** with the decision band `eta` (`range_search_params::eta`), a code level decides a
+  pair in range when its lower bound `lo >= t_in` and out of range when its upper bound
+  `hi < t_reject`, with `t_in` and `t_reject` the float thresholds of `t - eta` and `t + eta`
+  (`quantize_queries_kernel`, prep_kernels.cuh). The contract needs `lo >= t_in` to imply
+  `lo >= t - eta`, and `hi < t_reject` to imply `hi < t + eta`, for every float `lo` and `hi`.
+- **ET-1, found by:** `fp/eta_threshold_check.py` (F2), exact rational arithmetic on the code's
+  operations.
+  - `t_in = up(t - eta)` computed `t - eta` in binary64, rounded to nearest, and then rounded up to
+    a float. When `t - eta` is not a binary64 value and rounds down onto a float, that float is
+    `t_in`, below `t - eta`.
+  - Example: inner product, radius 1e-30, eta = 1: `t - eta = -1 + 1e-30` rounds to -1, so
+    `t_in = -1`, and a pair whose lower bound is -1 is decided in range although its score may be
+    below `t - eta`. For squared L2 and the inner product (`t` exact) this needs `|t|` and `eta`
+    more than about 2^29 apart, and the deficit is at most half a binary64 ulp of `t - eta`, at
+    most 2^-53 (|t| + eta). For cosine, `t = fl(1 - r)` is rounded too, and the deficit is at most
+    2^-52 (|t| + eta). When `t - eta` cancels, that is many binary64 ulps of `t - eta`, and a cosine
+    radius in range is affected with `|t|` and `eta` close (r = 2^-48 - 2^-60,
+    eta = 1 - 2^-24), or only 2^7 apart (r = 2^-31 - 2^-55, eta = 2^-7 - 2^-31). The check's 8,758
+    cases reach 2^-52 (|t| + eta) at r = -(2^-52 + 2^-53 - 2^-75), eta = 2^-53 + 2^-76.
+  - `t_reject = down(t + eta)` was sound: no float lies strictly between `t + eta` and its nearest
+    binary64 rounding, so a float below `t_reject` is below `t + eta`; with cosine's two roundings
+    it still is, as F2 checks (0 failures).
+- **ET-1, fix:** with `eta > 0`, `t_in = up(__dsub_ru(t_up, eta))` and
+  `t_reject = down(__dadd_rd(t_dn, eta))`, with `t_up` / `t_dn` the threshold rounded up / down in
+  binary64 (`1 - r` for cosine; exact for squared L2 and the inner product). Then
+  `t_in >= t - eta` and `t_reject <= t + eta` hold as real numbers. At `eta = 0` both thresholds keep
+  the previous expressions. For the cosine radius -FLT_MAX and eta < 2^75 the rounded-up `1 - r` exceeds
+  FLT_MAX and `t_in` becomes +inf (no finite lower bound is in, as no cosine score reaches `1 - r`),
+  which is sound.
+- **ET-1, re-verified:**
+  - Lean `Eta.thresholds_inward` and `Eta.level_sound_code`: from the rounding directions (and
+    `t_dn <= t <= t_up`, which the directed `1 - r` gives), every "in" has `s >= t - eta` and every
+    "out" has `s < t + eta`;
+  - `fp/eta_threshold_check.py`:
+    - F1: the code's thresholds are inward in every case, within the rounding slack bound;
+    - E1: at `eta = 0` they are bit-identical to the previous code for all 2^32 float radii and
+      the three metrics;
+  - `fp/eta_decide_check.py`: the decision of the replica.
+- **ET-2, found by:** `fp/eta_threshold_check.py` (E3), over all 2^32 float radii.
+  - For cosine, `t = fl(1 - r)` in binary64. For every radius in `[0, 2^53]` it never rounds onto a
+    float below `1 - r` (it is inexact only for radii below about 2^-30, and there it rounds to a
+    binary64 value above every float below `1 - r`), and there the `eta = 0` thresholds are sound
+    for every float `lo` and `hi`. For 0 < r <= 2^-54, `1 - r` rounds up to 1, so
+    `t_out = 1 > 1 - r`; no float lies in `[1 - r, 1)`, so this is still sound.
+  - For exactly the radii `-2^-53 <= r < 0` (where `1 - r` rounds to 1), `r <= -2^53` and
+    `r > 2^53`, `fl(1 - r)` rounds onto a float below `1 - r`. Then
+    `t_strict = t_in = up(fl(1 - r))` is below `1 - r`, by at most a binary64 ulp. E3 checks that
+    these radii, and no other, fail: 1,879,048,191 float patterns.
+  - Every cosine score is in `[-1, 1]`, so this decides a pair wrongly only for a radius in
+    `[-2^-53, 0)`. There no pair is in range, but a pair of cosine exactly 1 whose lower bound is
+    exactly 1 is decided in.
+  - `Decide.decision_sound` (target 2) takes the real bracket `t_out <= t <= t_in`. That bracket
+    also fails below 2^-54 (`t_out = 1`), where the decision is still sound; `Eta.lean` takes the
+    float form, which E3 checks.
+- **ET-2, status:** open.
+  - The code without eta (before this series' eta commits) computes the same thresholds.
+  - A fix (`up(__dsub_ru(1, r))` for `t_strict`) would change the `eta = 0` thresholds of these
+    radii, so it is left for a follow-up. The `eta = 0` thresholds stay bit for bit those of the
+    previous code.

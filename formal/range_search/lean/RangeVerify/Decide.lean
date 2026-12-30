@@ -17,6 +17,11 @@ used is `rd x ≤ x ≤ ru x`):
     lo  = rd(elo - hw)           hi  = ru(ehi + hw)
     in  if lo ≥ t_in;  undecided if hi ≥ t_out;  out otherwise.
 
+This is the rule at `eta = 0` (`range_search_params::eta`): the code compares `hi` with
+`t_reject`, which then equals `t_out`, and its both-band branch cannot fire. With `eta > 0` a
+pair in both bands is decided by the level's estimate; `RangeVerify/Eta.lean` models that rule and
+shows it equals this one when `t_reject ≤ t_in` (`Eta.zero_same_rule`).
+
 Hypotheses (the estimator model; the probabilistic part is `hest`):
 * `hA`    : the per-(query, list) term `A` lies in `[a_lo, a_hi]` (make_pair_terms);
 * `hfx`   : `fx ≥ 0` (codes.cuh: f_rescale = |r|^2 / <r, y> with <r, y> > 0, or 0 with f_error = ∞);
@@ -88,8 +93,13 @@ noncomputable def decision (lo hi t_in t_out : ℝ) : Int :=
   if t_in ≤ lo then 1 else if t_out ≤ hi then 0 else -1
 
 /-- **Decided pairs are decided correctly** when the interval contains the true score and the
-thresholds bracket the real threshold `t` (`t_out ≤ t ≤ t_in`; prep_kernels.cuh: L2 and IP use
-`t_in = t_out = t` exactly, cosine rounds `1 - r` up and down). -/
+thresholds bracket the real threshold `t` (`t_out ≤ t ≤ t_in`; prep_kernels.cuh: `t_in = up(t)` and
+`t_out = down(t)` at `eta = 0`, exact for L2 and IP, `1 - r` rounded to binary64 for cosine). For
+cosine radii below about 2^-54, `1 - r` rounds up to 1 and `t_out = 1 > t`; the decision stays
+correct because `hi` is a float (no float lies in `[t, 1)`), which fp/eta_threshold_check.py checks
+for every radius and `Eta.lean` takes as its hypothesis. For the cosine radii `-2^-53 ≤ r < 0`,
+`r ≤ -2^53` and `r > 2^53` (outside the cosine distance's range), `t ≤ t_in` fails (FINDINGS
+ET-2). -/
 theorem decision_sound (lo hi t_in t_out t s : ℝ) (hs : lo ≤ s ∧ s ≤ hi)
     (ht : t_out ≤ t ∧ t ≤ t_in) :
     (decision lo hi t_in t_out = 1 → t ≤ s) ∧ (decision lo hi t_in t_out = -1 → s < t) := by

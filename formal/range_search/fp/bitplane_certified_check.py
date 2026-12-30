@@ -11,7 +11,8 @@ operation (round to nearest) and every __double2float_ru / _rd evaluated exactly
   IP / cosine: reach = ru(up(c_hi) + ru(qn R_L)); slack = up(kappa (R_L + |c|)(qn + uq))
   L2:   d2_lo = max(qn2 - 2 c_hi + cn_lo^2, 0)(1 - 1e-12); gap = max(rd(rd_sqrt(-up(-d2_lo)) - R_L), 0)
         reach = -rd(gap gap); slack = up(kappa (R_L^2 + 2 (R_L + |c|)(uq + qn + |c|)))
-  probe iff ru(reach + slack) >= t_out (IP: r; cosine: rd(1 - r); L2: -r).
+  probe iff ru(reach + slack) >= t_out, t_out = down(t) with t = r (IP), 1 - r (cosine) or -r
+  (L2) in binary64; eta does not move it.
 
 No division by a bounded quantity appears, so no sign-of-numerator issue can arise;
 this script checks the bound itself on tight constructions, including negative <q, c> and
@@ -203,12 +204,12 @@ def trial(rng, metric, dim, antipodal, hard=False):
         score = sum(F(a) * F(b) for a, b in zip(x, q))
         radius = r32(score, "d")
         inside = score >= radius
-        t_out = radius
+        t_out = r32(d64(F(radius)), "d")  # down(t), t = r
     else:
         score = sum((F(a) - F(b)) ** 2 for a, b in zip(x, q))
         radius = r32(score, "u")
         inside = score <= radius
-        t_out = -radius
+        t_out = r32(d64(-F(radius)), "d")  # down(t), t = -r
     probed = certified(metric, cq, qn2, qn, cn, rmax, kappa, gamma_dim, t_out)
     neg = cq < 0
     return inside, probed, neg

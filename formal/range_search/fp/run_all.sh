@@ -17,5 +17,9 @@ mkdir -p "$out"
 "$py" -I "$here/bitplane_certified_check.py" | tee "$out/bitplane_certified_check.out"
 "$py" -I "$here/center_scale_check.py" | tee "$out/center_scale_check.out"
 "$py" -I "$here/probe_gap_fma_check.py" | tee "$out/probe_gap_fma_check.out"
+"$py" -I "$here/eta_decide_check.py" 20000 20261230 | tee "$out/eta_decide_check.out"
+# the eta = 0 thresholds over all 2^32 radii, the eta check over all 2^32 patterns, and
+# exact checks of the eta > 0 thresholds: about 3 minutes with 8 processes
+"$py" -I "$here/eta_threshold_check.py" --workers 8 | tee "$out/eta_threshold_check.out"
 # all 2^32 binary32 patterns: about 4 minutes and 2 GB
 "$py" -I "$here/float_order_exhaustive.py" | tee "$out/float_order_exhaustive.out"

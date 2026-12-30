@@ -94,7 +94,8 @@ slack `η <= e`. The theorem needs `tau + 2 e_need <= B`. `Prune.tau_margin` red
   - An in-range pair has `S <= r (1 + 2 γ64)`.
   - Its returned distance is `s32` (decided in fp32) or `fl32(d64)` (decided in fp64).
   - So `e_need = max(γ_{K+7}, u (1 + γ64) + γ64) · r (1 + 2 γ64)`.
-  - `M = r`, since `B` lies in `[t_in, 0] = [-r, 0]` under the bound hypothesis.
+  - `M = r`, since `B` lies in `[t_strict, 0] = [-r, 0]` under the bound hypothesis (`prune_kernel`
+    accepts at `t_strict`, the threshold without eta).
   - The code has `e = g r`, with `g >= γ_dim + 14u`.
 - **Inner product** (units `Q = qn · xmax`).
   - `e_need = max(γ_{K+5}, u (1 + γ64) + γ64) Σ|q_i x_i|`, with

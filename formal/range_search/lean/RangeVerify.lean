@@ -11,3 +11,4 @@ import RangeVerify.FinalizeFix
 import RangeVerify.HostArith
 import RangeVerify.Records
 import RangeVerify.RowFileArith
+import RangeVerify.Eta

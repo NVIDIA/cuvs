@@ -129,14 +129,36 @@ and models by reading, and where named with a simulation of its own; none change
   `sim/warp_aggregate_check.py` pass. The estimate counts 4 bytes per row for the id map
   (`HostArith.pinned_alloc_sizes` covers the codes and factors only).
   Targets 6 and 9.
+- `prep_kernels.cuh`, `search_kernels.cuh`, `search.cuh` and `ivf_rabitq_bitplane.hpp`: the decision
+  band `range_search_params::eta` (target 13).
+  - `query_params` holds two more thresholds, `t_strict` and `t_reject`, so it is 32 bytes (8
+    floats):
+    - the deferred window counts `4 · padded_dim + 32` bytes per query (`sim/deferred_window_check.py`
+      updated and re-run);
+    - the scan kernels' static shared memory is 4 + 32 + 16 = 52 bytes per query, within
+      `kMmaScanStaticSmemPerQuery` (64, `scan_planner.hpp`);
+    - the estimate's 64 bytes of per-query constants (`bitplane_scan.cu`) cover the 8 of `qn2` and
+      the 32 of `query_params`.
+  - `prune_kernel` takes `t_strict`, bit for bit the threshold without eta, so `Prune.lean`'s `tin` is
+    `t_strict`. With eta > 0, a pair a level accepted between `t_in` and `t_strict` is not a witness
+    there (the witnesses have `tin ≤ lo`), so target 1 carries over.
+  - The list probe keeps `t_out = down(t)`; `fp/bitplane_certified_check.py` now transcribes it the
+    same way for every metric.
+  - `decide` returns the same three outcomes, so `sim/epilogue_dispatch_check.py` and the decided-in
+    counts of `tla/StatusAny.tla` carry over; `exact_decide` and the exact stage are unchanged.
+  - `check_search_inputs` refuses a negative or non-finite eta (`fp/eta_threshold_check.py`, E5).
+  - Targets 1, 2, 10, 11 and 13.
 
-**Findings:** [FINDINGS.md](FINDINGS.md) lists seventeen:
-- BK-1 (critical), SZ-1 (major) and CA-1 (major), all fixed and re-verified;
+**Findings:** [FINDINGS.md](FINDINGS.md) lists nineteen:
+- BK-1 (critical), SZ-1 (major), CA-1 (major) and ET-1 (major, at most 2^-52 (|t| + eta) below
+  t − eta), all fixed and re-verified;
 - HA-1, theoretical and not a bug;
+- ET-2 (minor), open: the cosine radii `-2^-53 <= r < 0`, `r <= -2^53` and `r > 2^53` only, all
+  outside the cosine distance's range; the thresholds at `eta = 0` are kept bit for bit;
 - the rest minor or documentation, all fixed and re-verified.
 
 **What was used:**
-- Lean 4 + Mathlib proofs: 83 theorems in 10 modules, no `sorry`. Their axioms are a subset of propext,
+- Lean 4 + Mathlib proofs: 102 theorems in 11 modules, no `sorry`. Their axioms are a subset of propext,
   Classical.choice and Quot.sound, plus the per-theorem `bv_decide` axioms of the eight bit-level proofs
   (see the caveats).
 - Exact-rational floating-point certificates.
@@ -163,6 +185,9 @@ and models by reading, and where named with a simulation of its own; none change
 - One ESBMC harness (`staging_harness.c`, 64-bit symbolic division) did not finish; Lean covers its
   properties.
 - Kernel races and barriers are tested with compute-sanitizer racecheck and synccheck, not proved.
+- The eta band's proofs use the rounding directions of the thresholds and t_dn ≤ t ≤ t_up
+  (target 13). The `eta = 0` thresholds, rounded to nearest, are checked for every float radius by
+  enumeration, not proved in Lean.
 - The `sim/` checks are randomized (some parts exhaustive over small sizes), not proofs. Each states the
   functions it transcribes. They model sizes, orders and control flow, not the bytes the kernels compute.
 - `sim/reader_harness/` runs the reader's own code, but it is a test: it checks the interleavings and
@@ -174,6 +199,7 @@ and models by reading, and where named with a simulation of its own; none change
 | target | method | property | assumptions | result |
 |---|---|---|---|---|
 | best-k pruning | Lean 4 + Mathlib proof; fp error analysis certified in exact rational arithmetic for every dim 1..4096; bit-exact CPU replica | a pruned pair is never among a query's true best `max_k`, so best-k rows equal the unpruned search's; the fp32 margin bounds the exact level's rounding | the per-pair RaBitQ bound holds for the query's candidates; IEEE rounding, nvcc defaults | proved; margin slack ≥ 1.88 (8–60× at D ≥ 64); one critical bug found under bound failure (BK-1), fixed and re-verified |
+| decision band `eta` | Lean proof; exhaustive check of the eta = 0 thresholds over all 2^32 float radii, and of the eta check over all 2^32 eta patterns; exact-rational checks of the thresholds and a bit-exact replica of `decide` | a level's in implies s ≥ t − eta and its out s < t + eta, in every branch; the exact stage stays strict at t; a pair with s ≥ t + eta is returned and one with s < t − eta is not, each except with probability ≤ `failure_probability` (union over levels); a bracket with hi − lo ≤ 2 eta − σ always decides (proved), with the rounding slack σ ≤ (2^-22 + 2^-49)(\|t\| + eta) + 2^-148 (derived, and checked in exact arithmetic); at eta = 0 the thresholds are bit-identical to the code before the fix, and every decision is the rule without eta; the probe at t covers the band | the per-level probabilistic bound (H); IEEE rounding of the intrinsics | proved; one contract defect (ET-1) fixed and re-verified; ET-2 (pre-existing; cosine radii −2^-53 ≤ r < 0, r ≤ −2^53, r > 2^53 only) open |
 | three-way decisions, levels, failure budget | Lean proof; exact-arithmetic margin check; independent integration of δ | decided pairs are correct; the fp32 exact-level decision equals the fp64 reference; misclassification ≤ `failure_probability` (union over levels) | the per-level probabilistic bound (RaBitQ / extended RaBitQ) is a hypothesis | proved; δ numerics match to 1e-9 |
 | best-k staging bound and re-runs | Lean proof; TLC model checks (2 queries, 3 keys, ≤ 2 copies, max_k 1–2, budget 2–4), also with calls that get less staging and fewer output slots | packed-key gate never drops a best pair; re-runs make progress and terminate; residual cases throw; a halved staging or round never duplicates or corrupts a row; packing to what a call got removes the stall | batch invariance | proved and model-checked; one doc gap (RR-1), fixed |
 | owning form's packing (any) | simulation of the pending loop with a halving sink, 100,000 random calls | errors only when a row cannot fit the device on its own; no chunk of several queries past the budgets | the sink keeps pairs in any interleaving | one defect found (RR-2), fixed and re-checked |
@@ -442,6 +468,82 @@ threads read through the reader's own descriptor.
   descriptors (none for one thread), and a new reader and `open("/dev/null")` succeed (FD-1). Readers
   whose first reads start together (16 and 32 readers) together hold exactly that sequential cap, and
   the reserve stays free (FD-2).
+
+### 13. The decision band eta
+
+**Models:** `quantize_queries_kernel`'s thresholds in `prep_kernels.cuh`; `decide` in
+`search_kernels.cuh`; `check_search_inputs` and the per-level ε0 in `search.cuh`;
+`range_search_params::eta` in `ivf_rabitq_bitplane.hpp`.
+
+**Claim.** Let s be a pair's true score and t the threshold (score form, larger = closer). Then, in
+the probed lists:
+- every pair a code level decides in has s ≥ t − eta, and every pair it decides out has s < t + eta
+  (for eta = 0, except the cosine radii of ET-2). This holds in every branch: a pair in both bands is
+  decided by the level's estimate against t;
+- so a pair with s ≥ t + eta is never decided out, and one with s < t − eta never in, by any level
+  or by the exact stage, which stays strict at t (with `max_k`, the selection then keeps some of
+  the pairs decided in: targets 1 and 3). Each guarantee fails only if a level's bound fails
+  on that side, so with probability at most `failure_probability` per pair (union over the levels);
+- the estimate's errors (an in below t, an out at or above t) are of pairs with t − eta ≤ s < t + eta;
+- a bracket narrower than 2 eta is always decided, in exact reals. With the code's rounded
+  thresholds, every bracket with hi − lo ≤ 2 eta − σ is decided, with σ ≤ (2^-22 + 2^-49)(|t| + eta)
+  + 2^-148 where |t| + eta does not exceed the float range;
+- at eta = 0 the four thresholds are bit-identical to those of the code before the fix (equal, as
+  values, to those without eta), no pair is in both bands, and every decision is the rule without eta;
+- the probe stays at t, so it covers every pair with s ≥ t + eta whenever it covers every pair with
+  s ≥ t.
+
+**Lean** (`lean/RangeVerify/Eta.lean`, 19 theorems):
+- `thresholds_inward`: for eta > 0, t − eta ≤ t_in and t_reject ≤ t + eta, from the rounding
+  directions and t_dn ≤ t ≤ t_up (`1 - r` rounded down and up for cosine, the exact −r or r
+  otherwise);
+- (a) `level_sound`, and `level_sound_code` for the code's thresholds with eta > 0, with no other
+  hypothesis on the thresholds (the eta = 0 thresholds: E3 below);
+- (b) `errors_within_band`, `both_band_estimate`;
+- (c) `never_out_above`, `never_in_below`, `exact_stage_strict`, `final_returns_above`,
+  `final_excludes_below`;
+- (d) `decides_when_narrow`, `decides_within_rounded_band`;
+- (e) `zero_no_band`, `zero_same_rule`;
+- (f) `lower_failure_needs_bound_failure`, `upper_failure_needs_bound_failure`,
+  `guarantees_failure_budget` (Mathlib measure theory, with `Decide.failure_budget`),
+  `holds_with_prob`;
+- (g) `probe_covers_band`.
+
+**Exhaustive** (`fp/eta_threshold_check.py`, part 1, numpy, every comparison with the real
+threshold exact):
+- over all 2^32 float radii, the three metrics and eta = +0 and −0:
+  - E1: the thresholds are bit-identical to the previous code's (at eta = 0 the code keeps the
+    previous expressions, so this confirms the replica);
+  - E2: they equal those without eta as values (bits differ only in a zero's sign);
+  - E3: the rule is sound for every float lo and hi, except exactly the cosine radii
+    −2^-53 ≤ r < 0, r ≤ −2^53 and r > 2^53 (ET-2, outside the cosine distance's range [0, 2]);
+  - E4: a finite radius gives finite thresholds;
+- over all 2^32 eta patterns, E5: the check accepts exactly +0, −0 and the positive finite floats.
+
+**Exact arithmetic** (`fp/eta_threshold_check.py`, part 2, 62,435 adversarial and random (metric,
+radius, eta > 0) cases):
+- F1: the code's thresholds are inward in every case, and the slack is within the bound, at most
+  0.9995 of it;
+- F2: the previous code had t_in < t − eta in 8,758 of the cases (ET-1), by at most 2^-52 (|t| + eta),
+  reached by a cosine case (2^-53 (|t| + eta), half a binary64 ulp of t − eta, for squared L2 and
+  the inner product);
+- F3: a threshold is infinite only at the float range's edge, on the sound side.
+
+**Replica** (`fp/eta_decide_check.py`): `decide`'s fp32 operations exactly, with inf, NaN and signed
+zeros, on 20,000 inputs (half outside the code's domain):
+- at eta = 0 every decision equals the rule without eta;
+- for eta > 0, an in has lo ≥ t_in and an out has !(hi ≥ t_reject);
+- in the both-band branch, lo, hi and the estimate are never NaN, and the estimate lies in [lo, hi]
+  (inputs in the code's domain).
+
+**Assumptions:** the per-level probabilistic bound H (target 2); the exact stage's correctness
+(target 2); IEEE rounding of `__dsub_ru`, `__dsub_rd`, `__dadd_rd`, `__double2float_ru` / `_rd` and
+the binary64 operations, as in the replicas.
+
+**Not covered:** the pipeline theorems use target 2's `Decide.final` (the first level that decides,
+else the exact stage); `refine_accepted` and the capped selections choose among the pairs the levels
+decide (targets 1 and 3), so the per-level guarantees above apply to them. The slack bound σ is
+derived by hand and checked in exact arithmetic, not proved in Lean.
 
 ## Modeling assumptions, in one place
 

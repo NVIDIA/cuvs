@@ -17,11 +17,11 @@ needs no GPU.
 
 | path | content | tool |
 |---|---|---|
-| `lean/` | Lake project `RangeVerify`: the proofs, 83 theorems in 10 modules | Lean 4 + Mathlib |
-| `lean/check_axioms.lean` | `#print axioms` for each of the 83 theorems (and so for every lemma they use) | Lean |
+| `lean/` | Lake project `RangeVerify`: the proofs, 102 theorems in 11 modules | Lean 4 + Mathlib |
+| `lean/check_axioms.lean` | `#print axioms` for each of the 102 theorems (and so for every lemma they use) | Lean |
 | `tla/` | TLA+ specifications and TLC configurations (`BestRerun`, `BestRerunRetry`, `StatusAny`, `RowLease`, `RowIoMode`, `ReaderFds`) | TLC |
 | `esbmc/` | C harnesses of the host arithmetic (ESBMC) and the exhaustive planner and record-layout checks (C) | ESBMC, a C compiler |
-| `fp/` | the floating-point margin derivation (`MARGIN.md`) and its exact-arithmetic and replica checks | Python 3 + numpy |
+| `fp/` | the floating-point margin derivation (`MARGIN.md`) and its exact-arithmetic and replica checks, and those of the decision band `eta`'s thresholds and decision | Python 3 + numpy |
 | `sim/` | simulations of host control flow: deferred-window memory, level-file gathers, scan buckets, the owning form's packing, row order, warp appends, the scan epilogue dispatch, the radix finalization, the exact level's regroup, the best-k staging size | Python 3 |
 | `sim/reader_harness/` | host tests of the file reader's descriptors: its code extracted from the checkout, under sanitizers, with wrapped system calls, mutations and descriptor-budget probes | clang++, Python 3 |
 | `verified-code.txt` | the SHA-256 of the code and bytes of every source file the results were checked against | none |
@@ -61,14 +61,14 @@ memory.
 |---|---|---|
 | Lean proofs | `cd formal/range_search/lean && lake exe cache get && lake build && lake env lean check_axioms.lean` | about 25 s to build, plus the one-time Mathlib cache download (about 5 GB); a few GB of memory |
 | TLC models | `sh formal/range_search/tla/run.sh /path/to/tla2tools.jar` | about 46 minutes with 8 workers (`RUN_SLOW=1` adds the five larger BestRerunRetry configurations, about 1 hour more); up to a 12 GB Java heap |
-| fp checks | `sh formal/range_search/fp/run_all.sh python3` | about 10 minutes (the 2^32 exhaustive check is 4 minutes and 2 GB) |
+| fp checks | `sh formal/range_search/fp/run_all.sh python3` | about 25 minutes (the 2^32 exhaustive checks: `float_order_exhaustive.py` 4 to 15 minutes and 2 to 9 GB, depending on numpy; `eta_threshold_check.py` about 3 minutes with 8 processes) |
 | host arithmetic | `sh formal/range_search/esbmc/run.sh /path/to/esbmc` | about 3 minutes (`RUN_SLOW=1` adds one harness that did not finish within 30 minutes) |
 | simulations | `sh formal/range_search/sim/run_all.sh python3` | about 4 minutes, one core |
 | file reader | `sh formal/range_search/sim/reader_harness/run.sh <dir>`, then `mutants.sh <dir>` and `fdbudget.sh <dir>` in the same folder; `<dir>` is a scratch directory, on a file system with `O_DIRECT` for the direct mode | about 3, 4 and 1 minutes (a mutant that hangs is stopped after 5 minutes) |
 | carry-over | `sh formal/range_search/reverify.sh [commit]` | seconds |
 
 **Expected results:**
-- **Lean:** "Build completed successfully". `check_axioms.lean` lists, for each of the 83 theorems, at most
+- **Lean:** "Build completed successfully". `check_axioms.lean` lists, for each of the 102 theorems, at most
   `propext`, `Classical.choice` and `Quot.sound` (three theorems need none), plus the
   `..._native.bv_decide.ax_*` axioms of the eight `bv_decide` proofs in `Keys.lean`. No `sorryAx`.
 - **TLC:** "No error has been found" for every configuration except these, which demonstrate
@@ -84,7 +84,8 @@ memory.
   - `ReaderFds_naive` (a lazy per-slot open, the design not chosen: a leak), `ReaderFds_cas_noclose`
     and `ReaderFds_once_keep` (a descriptor not closed: a leak), `ReaderFds_cas_nolease` and
     `ReaderFds_once_nolease` (a destructor during a read).
-- **fp:** every script reports 0 failures, and `margin_check.py` "all code-path conditions hold".
+- **fp:** every script reports 0 failures, `margin_check.py` "all code-path conditions hold", and
+  `eta_threshold_check.py` and `eta_decide_check.py` "RESULT: PASS".
 - **host arithmetic:** the exhaustive planner and record-layout checks report 0 failures, and
   `staging_quick.c` "VERIFICATION SUCCESSFUL".
 - **simulations:** every script reports 0 failures for the code: the last line is "RESULT: PASS" (the

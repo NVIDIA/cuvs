@@ -8,8 +8,9 @@ note_capacity, max_window_queries) and range_search's batch loop with cap_batch,
 and "capped" (the code; DW-4: growth capped at what the budget leaves next to the other buffer's
 capacity, the other buffer shrunk to its content when the content needs it, a new window releasing
 the old window's buffers). Sizes only: a prepared query takes query_bytes()
-= 4 * padded_dim + 24 bytes; a pending pair 64 bytes as the budget counts it (kBytesPerPair), of
-which 12 are kept (rows, query ids) and 52 are the gather's sort at a decide.
+= 4 * padded_dim + sizeof(query_params) = 4 * padded_dim + 32 bytes (8 floats, search_kernels.cuh);
+a pending pair 64 bytes as the budget counts it (kBytesPerPair), of which 12 are kept (rows, query
+ids) and 52 are the gather's sort at a decide.
 
 D1 (the documented logical bound): after every append, the window and the pairs of the batches
     before the current one take at most the budget (peak_share <= 1), and a one-batch window fits
@@ -24,6 +25,9 @@ D3 (capped only, asserted): the capacities as the budget counts them (window cap
 
 import random
 import sys
+
+# sizeof(query_params) (search_kernels.cuh): t_in, t_out, t_strict, t_reject, sq, qe, qn, radius
+QUERY_PARAMS_BYTES = 32
 
 
 class Deferred:
@@ -184,7 +188,7 @@ def main():
     trials = int(sys.argv[1]) if len(sys.argv) > 1 else 50000
     rng = random.Random(20261219)
     # DW-3's example: pd 4096, band_capacity 64, max_batch 4096, 64 MiB free
-    qb = 4 * 4096 + 24
+    qb = 4 * 4096 + QUERY_PARAMS_BYTES
     budget = (64 << 20) // 4
     d = run_call(rng, budget, qb, 4096, 4096 * 3, lambda r, b: 0, "capped")
     print(
@@ -197,7 +201,7 @@ def main():
     worst_excl = 0.0
     at_worst = {}  # every version's ratio on the call where "geometric" peaks
     for _ in range(trials):
-        qb = 4 * rng.choice([32, 128, 1024, 4096]) + 24
+        qb = 4 * rng.choice([32, 128, 1024, 4096]) + QUERY_PARAMS_BYTES
         budget = rng.choice([1 << 16, 1 << 20, 16 << 20, 256 << 20])
         bq_planner = rng.choice([1, 7, 64, 1024, 65536])
         n_queries = rng.randint(1, 20) * min(bq_planner, max(1, budget // qb))
