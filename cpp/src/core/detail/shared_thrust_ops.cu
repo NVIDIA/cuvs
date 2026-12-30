@@ -1608,6 +1608,506 @@ cudaError_t launch_postprocess_distances_float(
 
 }  // namespace cuvs::neighbors::ivf_flat::detail
 
+namespace cuvs::neighbors::ivf_pq::detail {
+namespace {
+
+namespace utils = cuvs::spatial::knn::detail::utils;
+
+template <typename T>
+struct convert_from_float_op {
+  __device__ __forceinline__ T operator()(float x) const { return utils::mapping<T>{}(x); }
+};
+
+struct subtract_centers_op {
+  float* tmp;
+  const float* centers;
+  uint32_t dim;
+  uint32_t centers_ld;
+  bool has_const_label;
+  uint32_t const_label;
+  const uint32_t* labels_ptr;
+
+  __device__ __forceinline__ float operator()(size_t i) const
+  {
+    const size_t row_ix  = i / dim;
+    const size_t el_ix   = i % dim;
+    const uint32_t label = has_const_label ? const_label : labels_ptr[row_ix];
+    return tmp[i] - centers[static_cast<size_t>(label) * centers_ld + el_ix];
+  }
+};
+
+template <typename T>
+struct convert_and_subtract_centers_op {
+  const T* in;
+  const float* centers;
+  uint32_t dim;
+  uint32_t centers_ld;
+  bool has_const_label;
+  uint32_t const_label;
+  const uint32_t* labels_ptr;
+
+  __device__ __forceinline__ float operator()(size_t i) const
+  {
+    const size_t row_ix  = i / dim;
+    const size_t el_ix   = i % dim;
+    const uint32_t label = has_const_label ? const_label : labels_ptr[row_ix];
+    return utils::mapping<float>{}(in[i]) -
+           centers[static_cast<size_t>(label) * centers_ld + el_ix];
+  }
+};
+
+struct gather_and_subtract_center_f32_op {
+  const float* dataset;
+  const int64_t* row_ids;
+  const float* center;
+  uint32_t dim;
+
+  __device__ __forceinline__ float operator()(size_t i) const
+  {
+    const size_t r    = i / dim;
+    const size_t c    = i % dim;
+    const int64_t src = row_ids[r];
+    return dataset[static_cast<size_t>(src) * dim + c] - center[c];
+  }
+};
+
+struct transpose_pq_centers_op {
+  const float* src;
+  uint32_t d1;
+  uint32_t d2;
+
+  __device__ __forceinline__ float operator()(size_t i) const
+  {
+    size_t idx       = i;
+    const uint32_t k = static_cast<uint32_t>(idx % d2);
+    idx /= d2;
+    const uint32_t j = static_cast<uint32_t>(idx % d1);
+    const uint32_t p = static_cast<uint32_t>(idx / d1);
+    return src[(static_cast<size_t>(p) * d2 + k) * d1 + j];
+  }
+};
+
+struct copy_selected_f32_op {
+  size_t n_cols;
+  const float* src;
+  const uint32_t* row_ids;
+  size_t ld_src;
+  float* dst;
+  size_t ld_dst;
+
+  __device__ __forceinline__ void operator()(size_t i) const
+  {
+    const size_t r      = i / n_cols;
+    const size_t c      = i % n_cols;
+    dst[r * ld_dst + c] = src[static_cast<size_t>(row_ids[r]) * ld_src + c];
+  }
+};
+
+struct fill_identity_f32_op {
+  uint32_t n_cols;
+  __device__ __forceinline__ float operator()(size_t idx) const
+  {
+    const uint32_t r = static_cast<uint32_t>(idx / n_cols);
+    const uint32_t c = static_cast<uint32_t>(idx % n_cols);
+    return (r == c) ? 1.0f : 0.0f;
+  }
+};
+
+template <typename T>
+struct convert_queries_to_float_op {
+  const T* queries;
+  uint32_t dim;
+  uint32_t dim_ext;
+  float norm_factor;
+
+  __device__ __forceinline__ float operator()(uint32_t ix) const
+  {
+    const uint32_t col = ix % dim_ext;
+    const uint32_t row = ix / dim_ext;
+    if (col < dim) { return utils::mapping<float>{}(queries[col + dim * row]); }
+    return (col == dim) ? norm_factor : 0.0f;
+  }
+};
+
+template <typename T>
+struct convert_queries_to_int8_op {
+  const T* queries;
+  uint32_t dim;
+  uint32_t dim_ext;
+  int8_t norm_factor;
+
+  __device__ __forceinline__ int8_t operator()(uint32_t ix) const
+  {
+    const uint32_t col = ix % dim_ext;
+    const uint32_t row = ix / dim_ext;
+    const uint32_t m   = dim_ext - dim;
+    if (col < dim) { return utils::mapping<int8_t>{}(queries[col + dim * row]); }
+    if (m == 1 || col > dim) { return norm_factor; }
+    return static_cast<int8_t>(1 - m);
+  }
+};
+
+template <typename T>
+struct convert_queries_to_half_op {
+  const T* queries;
+  uint32_t dim;
+  uint32_t dim_ext;
+  half norm_factor;
+
+  __device__ __forceinline__ half operator()(uint32_t ix) const
+  {
+    const uint32_t col = ix % dim_ext;
+    const uint32_t row = ix / dim_ext;
+    if (col < dim) { return utils::mapping<half>{}(queries[col + dim * row]); }
+    return (col == dim) ? norm_factor : half(0);
+  }
+};
+
+__device__ __forceinline__ int32_t int32_to_ordered_float_bits(int32_t x)
+{
+  constexpr uint32_t kNormalMin = 0x00800000u;
+  constexpr uint32_t kMaxMag    = 0x7EFFFFFEu;
+  if (x == 0) { return 0; }
+  uint32_t sign = (x < 0) ? 0x80000000u : 0u;
+  uint32_t mag  = (x < 0) ? static_cast<uint32_t>(-(x + 1)) : static_cast<uint32_t>(x - 1);
+  if (mag > kMaxMag) { mag = kMaxMag; }
+  return static_cast<int32_t>(sign | (kNormalMin + mag));
+}
+
+struct int32_to_ordered_float_op {
+  __device__ __forceinline__ int32_t operator()(int32_t x) const
+  {
+    return int32_to_ordered_float_bits(x);
+  }
+};
+
+}  // namespace
+
+template <typename T>
+cudaError_t launch_convert_to_float_raw(
+  cudaStream_t stream, const T* in, float* out, size_t n, bool use_mapping)
+{
+  if (n == 0) { return cudaSuccess; }
+  if constexpr (std::is_same_v<T, float>) {
+    if (in == out) { return cudaSuccess; }
+    return cudaMemcpyAsync(out, in, n * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+  } else if constexpr (std::is_same_v<T, half>) {
+    (void)use_mapping;
+    cuvs::core::detail::shared_ops::cast_f16_to_f32(out, in, n, stream);
+    return cudaPeekAtLastError();
+  } else if constexpr (std::is_same_v<T, int8_t>) {
+    cuvs::core::detail::shared_ops::cast_i8_to_f32(
+      out, in, n, use_mapping ? (1.0f / 128.0f) : 1.0f, stream);
+    return cudaPeekAtLastError();
+  } else {
+    cuvs::core::detail::shared_ops::cast_u8_to_f32(
+      out, in, n, use_mapping ? (1.0f / 256.0f) : 1.0f, stream);
+    return cudaPeekAtLastError();
+  }
+}
+
+template <typename T>
+cudaError_t launch_convert_from_float_raw(cudaStream_t stream, const float* in, T* out, size_t n)
+{
+  if (n == 0) { return cudaSuccess; }
+  if constexpr (std::is_same_v<T, half>) {
+    cuvs::core::detail::shared_ops::cast_f32_to_f16(out, in, n, stream);
+  } else {
+    thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                      in,
+                      in + n,
+                      out,
+                      convert_from_float_op<T>{});
+  }
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_subtract_centers_raw(cudaStream_t stream,
+                                        float* tmp,
+                                        const float* centers,
+                                        uint32_t dim,
+                                        uint32_t centers_ld,
+                                        size_t n_rows,
+                                        bool has_const_label,
+                                        uint32_t const_label,
+                                        const uint32_t* labels_ptr)
+{
+  const size_t total = n_rows * static_cast<size_t>(dim);
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+    tmp,
+    tmp + total,
+    subtract_centers_op{tmp, centers, dim, centers_ld, has_const_label, const_label, labels_ptr});
+  return cudaPeekAtLastError();
+}
+
+template <typename T>
+cudaError_t launch_convert_and_subtract_centers_raw(cudaStream_t stream,
+                                                    const T* in,
+                                                    float* out,
+                                                    const float* centers,
+                                                    uint32_t dim,
+                                                    uint32_t centers_ld,
+                                                    size_t n_rows,
+                                                    bool has_const_label,
+                                                    uint32_t const_label,
+                                                    const uint32_t* labels_ptr)
+{
+  const size_t total = n_rows * static_cast<size_t>(dim);
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   out,
+                   out + total,
+                   convert_and_subtract_centers_op<T>{
+                     in, centers, dim, centers_ld, has_const_label, const_label, labels_ptr});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_gather_and_subtract_center_f32_raw(cudaStream_t stream,
+                                                      float* out,
+                                                      const float* dataset,
+                                                      const int64_t* row_ids,
+                                                      const float* center,
+                                                      int64_t n_rows,
+                                                      uint32_t dim)
+{
+  const size_t total = static_cast<size_t>(n_rows) * static_cast<size_t>(dim);
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   out,
+                   out + total,
+                   gather_and_subtract_center_f32_op{dataset, row_ids, center, dim});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_transpose_pq_centers_raw(
+  cudaStream_t stream, float* dst, const float* src, uint32_t d0, uint32_t d1, uint32_t d2)
+{
+  const size_t total = static_cast<size_t>(d0) * d1 * d2;
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   dst,
+                   dst + total,
+                   transpose_pq_centers_op{src, d1, d2});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_copy_selected_f32_raw(cudaStream_t stream,
+                                         size_t n_rows,
+                                         size_t n_cols,
+                                         const float* src,
+                                         const uint32_t* row_ids,
+                                         size_t ld_src,
+                                         float* dst,
+                                         size_t ld_dst)
+{
+  const size_t total = n_rows * n_cols;
+  if (total == 0) { return cudaSuccess; }
+  thrust::for_each_n(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                     cuda::counting_iterator<size_t>{0},
+                     total,
+                     copy_selected_f32_op{n_cols, src, row_ids, ld_src, dst, ld_dst});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_add_u32_inplace_raw(cudaStream_t stream,
+                                       uint32_t* dst,
+                                       const uint32_t* addend,
+                                       uint32_t n)
+{
+  cuvs::core::detail::shared_ops::add_arrays_u32(dst, dst, addend, n, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_sequence_i64_raw(cudaStream_t stream, int64_t* out, int64_t n)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::sequence_i64(out, static_cast<size_t>(n), stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_identity_f32_raw(cudaStream_t stream,
+                                         float* dst,
+                                         uint32_t n_rows,
+                                         uint32_t n_cols)
+{
+  const size_t total = static_cast<size_t>(n_rows) * n_cols;
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   dst,
+                   dst + total,
+                   fill_identity_f32_op{n_cols});
+  return cudaPeekAtLastError();
+}
+
+template <typename T>
+cudaError_t launch_convert_queries_to_float_raw(cudaStream_t stream,
+                                                float* out,
+                                                const T* queries,
+                                                uint32_t dim,
+                                                uint32_t dim_ext,
+                                                uint32_t total,
+                                                float norm_factor)
+{
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   out,
+                   out + total,
+                   convert_queries_to_float_op<T>{queries, dim, dim_ext, norm_factor});
+  return cudaPeekAtLastError();
+}
+
+template <typename T>
+cudaError_t launch_convert_queries_to_int8_raw(cudaStream_t stream,
+                                               int8_t* out,
+                                               const T* queries,
+                                               uint32_t dim,
+                                               uint32_t dim_ext,
+                                               uint32_t total,
+                                               int8_t norm_factor)
+{
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   out,
+                   out + total,
+                   convert_queries_to_int8_op<T>{queries, dim, dim_ext, norm_factor});
+  return cudaPeekAtLastError();
+}
+
+template <typename T>
+cudaError_t launch_convert_queries_to_half_raw(cudaStream_t stream,
+                                               half* out,
+                                               const T* queries,
+                                               uint32_t dim,
+                                               uint32_t dim_ext,
+                                               uint32_t total,
+                                               half norm_factor)
+{
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                   out,
+                   out + total,
+                   convert_queries_to_half_op<T>{queries, dim, dim_ext, norm_factor});
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_iota_u32_raw(cudaStream_t stream, uint32_t* out, size_t n)
+{
+  cuvs::core::detail::shared_ops::sequence_u32(out, n, stream);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_float_raw(cudaStream_t stream, float* out, size_t n, float val)
+{
+  cuvs::core::detail::shared_ops::fill_f32(out, n, val, stream);
+  return cudaPeekAtLastError();
+}
+
+template <typename ScoreInT>
+cudaError_t launch_postprocess_distances_raw(
+  cudaStream_t stream, float* out, const ScoreInT* in, size_t n, float scale, bool do_sqrt)
+{
+  if constexpr (std::is_same_v<ScoreInT, float>) {
+    cuvs::core::detail::shared_ops::postprocess_distances_f32(out, in, n, do_sqrt, scale, stream);
+  } else {
+    cuvs::core::detail::shared_ops::postprocess_distances_f16_to_f32(
+      out, in, n, do_sqrt, scale, stream);
+  }
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_int32_to_ordered_float_inplace_raw(cudaStream_t stream, int32_t* data, size_t n)
+{
+  if (n == 0) { return cudaSuccess; }
+  thrust::transform(rmm::exec_policy_nosync(cuda::stream_ref{stream}),
+                    data,
+                    data + n,
+                    data,
+                    int32_to_ordered_float_op{});
+  return cudaPeekAtLastError();
+}
+
+template cudaError_t launch_convert_to_float_raw<float>(
+  cudaStream_t, const float*, float*, size_t, bool);
+template cudaError_t launch_convert_to_float_raw<half>(
+  cudaStream_t, const half*, float*, size_t, bool);
+template cudaError_t launch_convert_to_float_raw<int8_t>(
+  cudaStream_t, const int8_t*, float*, size_t, bool);
+template cudaError_t launch_convert_to_float_raw<uint8_t>(
+  cudaStream_t, const uint8_t*, float*, size_t, bool);
+
+template cudaError_t launch_convert_and_subtract_centers_raw<float>(cudaStream_t,
+                                                                    const float*,
+                                                                    float*,
+                                                                    const float*,
+                                                                    uint32_t,
+                                                                    uint32_t,
+                                                                    size_t,
+                                                                    bool,
+                                                                    uint32_t,
+                                                                    const uint32_t*);
+template cudaError_t launch_convert_and_subtract_centers_raw<half>(cudaStream_t,
+                                                                   const half*,
+                                                                   float*,
+                                                                   const float*,
+                                                                   uint32_t,
+                                                                   uint32_t,
+                                                                   size_t,
+                                                                   bool,
+                                                                   uint32_t,
+                                                                   const uint32_t*);
+template cudaError_t launch_convert_and_subtract_centers_raw<int8_t>(cudaStream_t,
+                                                                     const int8_t*,
+                                                                     float*,
+                                                                     const float*,
+                                                                     uint32_t,
+                                                                     uint32_t,
+                                                                     size_t,
+                                                                     bool,
+                                                                     uint32_t,
+                                                                     const uint32_t*);
+template cudaError_t launch_convert_and_subtract_centers_raw<uint8_t>(cudaStream_t,
+                                                                      const uint8_t*,
+                                                                      float*,
+                                                                      const float*,
+                                                                      uint32_t,
+                                                                      uint32_t,
+                                                                      size_t,
+                                                                      bool,
+                                                                      uint32_t,
+                                                                      const uint32_t*);
+
+template cudaError_t launch_convert_from_float_raw<half>(cudaStream_t, const float*, half*, size_t);
+template cudaError_t launch_convert_from_float_raw<int8_t>(cudaStream_t,
+                                                           const float*,
+                                                           int8_t*,
+                                                           size_t);
+template cudaError_t launch_convert_from_float_raw<uint8_t>(cudaStream_t,
+                                                            const float*,
+                                                            uint8_t*,
+                                                            size_t);
+
+#define INST_CONV_Q(T)                                                      \
+  template cudaError_t launch_convert_queries_to_float_raw<T>(              \
+    cudaStream_t, float*, const T*, uint32_t, uint32_t, uint32_t, float);   \
+  template cudaError_t launch_convert_queries_to_int8_raw<T>(               \
+    cudaStream_t, int8_t*, const T*, uint32_t, uint32_t, uint32_t, int8_t); \
+  template cudaError_t launch_convert_queries_to_half_raw<T>(               \
+    cudaStream_t, half*, const T*, uint32_t, uint32_t, uint32_t, half);
+INST_CONV_Q(float)
+INST_CONV_Q(half)
+INST_CONV_Q(int8_t)
+INST_CONV_Q(uint8_t)
+#undef INST_CONV_Q
+
+template cudaError_t launch_postprocess_distances_raw<float>(
+  cudaStream_t, float*, const float*, size_t, float, bool);
+template cudaError_t launch_postprocess_distances_raw<half>(
+  cudaStream_t, float*, const half*, size_t, float, bool);
+
+}  // namespace cuvs::neighbors::ivf_pq::detail
+
 namespace cuvs::neighbors::detail {
 namespace {
 

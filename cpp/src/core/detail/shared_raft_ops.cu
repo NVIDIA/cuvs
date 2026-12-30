@@ -939,6 +939,37 @@ void launch_bitwise_decode_u8_to_f32(const uint8_t* in,
 // 4. Neighbors IVF / Brute-Force RAFT entry points
 // ---------------------------------------------------------------------------
 
+namespace cuvs::neighbors::ivf_pq::detail {
+
+cudaError_t launch_row_normalize_l2_raw(cudaStream_t stream,
+                                        float* data,
+                                        int64_t n_rows,
+                                        int64_t n_cols)
+{
+  if (n_rows <= 0 || n_cols <= 0) { return cudaSuccess; }
+  raft::linalg::detail::coalesced_normalize(data,
+                                            static_cast<const float*>(data),
+                                            n_cols,
+                                            n_rows,
+                                            0.0f,
+                                            stream,
+                                            raft::sq_op{},
+                                            raft::add_op{},
+                                            raft::sqrt_op{},
+                                            0.0f);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_fill_normal_f32_raw(cudaStream_t stream, float* dst, size_t n, uint64_t seed)
+{
+  if (n == 0) { return cudaSuccess; }
+  raft::random::RngState rng(seed);
+  raft::random::detail::normal(rng, dst, n, 0.0f, 1.0f, stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::ivf_pq::detail
+
 namespace cuvs::neighbors::detail {
 namespace {
 

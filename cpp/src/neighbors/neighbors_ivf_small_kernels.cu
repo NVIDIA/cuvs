@@ -552,6 +552,510 @@ cudaError_t launch_postprocess_neighbors_u32(uint32_t* neighbors_out,
 
 }  // namespace cuvs::neighbors::ivf_flat::detail
 
+namespace cuvs::neighbors::ivf_pq::detail {
+
+namespace {
+
+constexpr uint32_t kBatchedPqKmeansMaxDim = 16;
+
+template <uint32_t BlockSize>
+__launch_bounds__(BlockSize) __global__
+  void extract_subspace_residuals_kernel(const float* __restrict__ rot_src,
+                                         const float* __restrict__ centers_rot,
+                                         const uint32_t* __restrict__ labels,
+                                         float* __restrict__ sub_trainsets,
+                                         uint32_t n_subspaces,
+                                         uint32_t pq_n_rows,
+                                         uint32_t pq_len,
+                                         uint32_t src_stride,
+                                         uint32_t src_col_offset,
+                                         uint32_t rot_dim,
+                                         uint32_t j0)
+{
+  const uint32_t chunk_cols = n_subspaces * pq_len;
+  const size_t total        = static_cast<size_t>(pq_n_rows) * chunk_cols;
+  const size_t stride       = static_cast<size_t>(gridDim.x) * BlockSize;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * BlockSize + threadIdx.x; idx < total;
+       idx += stride) {
+    const uint32_t i   = static_cast<uint32_t>(idx / chunk_cols);
+    const uint32_t col = static_cast<uint32_t>(idx % chunk_cols);
+    const uint32_t b   = col / pq_len;
+    const uint32_t d   = col % pq_len;
+    const uint32_t lbl = labels[i];
+    const float val    = rot_src[static_cast<size_t>(i) * src_stride + src_col_offset + col] -
+                      centers_rot[static_cast<size_t>(lbl) * rot_dim + j0 * pq_len + col];
+    sub_trainsets[(static_cast<size_t>(b) * pq_n_rows + i) * pq_len + d] = val;
+  }
+}
+
+template <uint32_t BlockSize, uint32_t FixedDim>
+__launch_bounds__(BlockSize) __global__
+  void batched_pq_kmeans_kernel(const float* __restrict__ X_all,
+                                uint32_t* __restrict__ labels_all,
+                                float* __restrict__ pq_centers_out,
+                                uint32_t uniform_n_rows,
+                                const size_t* __restrict__ row_offsets,
+                                const uint32_t* __restrict__ row_counts,
+                                const uint32_t* __restrict__ codebook_ids,
+                                uint32_t K,
+                                uint32_t runtime_dim,
+                                uint32_t kmeans_n_iters)
+{
+  const uint32_t b   = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t D   = FixedDim == 0 ? runtime_dim : FixedDim;
+  const uint32_t N   = row_counts != nullptr ? row_counts[b] : uniform_n_rows;
+  if (N == 0) { return; }
+
+  const size_t row_off =
+    row_offsets != nullptr ? row_offsets[b] : static_cast<size_t>(b) * uniform_n_rows;
+  const uint32_t out_id = codebook_ids != nullptr ? codebook_ids[b] : b;
+
+  const float* __restrict__ X     = X_all + row_off * D;
+  uint32_t* __restrict__ labels   = labels_all + row_off;
+  float* __restrict__ out_centers = pq_centers_out + static_cast<size_t>(out_id) * D * K;
+
+  extern __shared__ float smem[];
+  float* s_centers  = smem;
+  float* s_sums     = s_centers + K * D;
+  uint32_t* s_sizes = reinterpret_cast<uint32_t*>(s_sums + K * D);
+  __shared__ uint32_t s_update_count;
+  __shared__ uint32_t s_random_stride;
+
+  if (tid == 0) {
+    uint32_t stride = K > 1 ? K : 1u;
+    while (true) {
+      uint32_t a = stride;
+      uint32_t m = N;
+      while (m != 0) {
+        uint32_t t = a % m;
+        a          = m;
+        m          = t;
+      }
+      if (a == 1u) { break; }
+      ++stride;
+    }
+    s_random_stride = stride;
+  }
+
+  const uint32_t KD = K * D;
+  for (uint32_t idx = tid; idx < KD; idx += BlockSize) {
+    s_sums[idx] = 0.0f;
+  }
+  if (tid < K) { s_sizes[tid] = 0u; }
+  __syncthreads();
+
+  for (uint32_t i = tid; i < N; i += BlockSize) {
+    const uint32_t k = i % K;
+    const float* xi  = X + static_cast<size_t>(i) * D;
+#pragma unroll
+    for (uint32_t d = 0; d < D; ++d) {
+      atomicAdd(&s_sums[k * D + d], xi[d]);
+    }
+    atomicAdd(&s_sizes[k], 1u);
+  }
+  __syncthreads();
+
+  for (uint32_t idx = tid; idx < KD; idx += BlockSize) {
+    const uint32_t cnt = s_sizes[idx / D];
+    s_centers[idx]     = cnt > 0 ? s_sums[idx] / static_cast<float>(cnt) : 0.0f;
+  }
+  __syncthreads();
+
+  constexpr uint32_t kBalancingPullback = 2;
+  constexpr float kLowerTol             = 0.25f;
+  constexpr float kCentroidOffset       = 0.05f;
+  const bool random_donor_active        = (K >= 2 && N > 0);
+  const float lower_threshold  = (static_cast<float>(N) / static_cast<float>(K)) * kLowerTol;
+  const uint32_t average_u     = N / K;
+  const uint32_t random_stride = s_random_stride;
+
+  uint32_t n_iters           = kmeans_n_iters;
+  uint32_t balancing_counter = kBalancingPullback;
+
+  for (uint32_t iter = 0; iter < n_iters; ++iter) {
+    if (iter > 0 && random_donor_active) {
+      if (tid == 0) { s_update_count = 0u; }
+      __syncthreads();
+
+      if (tid < K && static_cast<float>(s_sizes[tid]) < lower_threshold) {
+        constexpr uint32_t kPrimes[40] = {
+          29,   71,   113,  173,  229,  281,  349,  409,  463,  541,  601,  659,  733,  809,
+          863,  941,  1013, 1069, 1151, 1223, 1291, 1373, 1451, 1511, 1583, 1657, 1733, 1811,
+          1889, 1987, 2053, 2129, 2213, 2287, 2357, 2423, 2531, 2617, 2687, 2741};
+        uint32_t i_primes = iter;
+        uint32_t ofst;
+        do {
+          ofst = kPrimes[i_primes++ % 40u];
+        } while (N % ofst == 0);
+
+        uint32_t donor_row = N;
+        uint32_t attempt   = 0;
+        do {
+          const int64_t counter =
+            static_cast<int64_t>(attempt) * static_cast<int64_t>(random_stride) +
+            static_cast<int64_t>(tid);
+          const uint32_t candidate = static_cast<uint32_t>(
+            (static_cast<int64_t>(ofst) * (counter + 1)) % static_cast<int64_t>(N));
+          const uint32_t donor_size = s_sizes[labels[candidate]];
+          if (donor_size >= average_u && static_cast<float>(donor_size) >= lower_threshold) {
+            donor_row = candidate;
+          }
+          ++attempt;
+        } while (donor_row >= N && attempt < N);
+
+        if (donor_row < N) {
+          atomicAdd(&s_update_count, 1u);
+          const uint32_t donor_cluster = labels[donor_row];
+          const float* donor_pt        = X + static_cast<size_t>(donor_row) * D;
+#pragma unroll
+          for (uint32_t d = 0; d < D; ++d) {
+            const float dc         = s_centers[donor_cluster * D + d];
+            s_centers[tid * D + d] = dc + kCentroidOffset * (donor_pt[d] - dc);
+          }
+        }
+      }
+      __syncthreads();
+
+      if (s_update_count > 0u) {
+        if (balancing_counter++ >= kBalancingPullback) {
+          balancing_counter -= kBalancingPullback;
+          ++n_iters;
+        }
+      }
+    }
+
+    for (uint32_t idx = tid; idx < KD; idx += BlockSize) {
+      s_sums[idx] = 0.0f;
+    }
+    if (tid < K) { s_sizes[tid] = 0u; }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < N; i += BlockSize) {
+      float x_reg[FixedDim == 0 ? kBatchedPqKmeansMaxDim : FixedDim];
+      const float* xi = X + static_cast<size_t>(i) * D;
+#pragma unroll
+      for (uint32_t d = 0; d < D; ++d) {
+        x_reg[d] = xi[d];
+      }
+
+      uint32_t best_k = 0;
+      float best_dist = 0.0f;
+#pragma unroll
+      for (uint32_t d = 0; d < D; ++d) {
+        const float diff = x_reg[d] - s_centers[d];
+        best_dist += diff * diff;
+      }
+      for (uint32_t k = 1; k < K; ++k) {
+        float dist      = 0.0f;
+        const float* ck = s_centers + k * D;
+#pragma unroll
+        for (uint32_t d = 0; d < D; ++d) {
+          const float diff = x_reg[d] - ck[d];
+          dist += diff * diff;
+        }
+        if (dist < best_dist) {
+          best_dist = dist;
+          best_k    = k;
+        }
+      }
+
+      labels[i] = best_k;
+#pragma unroll
+      for (uint32_t d = 0; d < D; ++d) {
+        atomicAdd(&s_sums[best_k * D + d], x_reg[d]);
+      }
+      atomicAdd(&s_sizes[best_k], 1u);
+    }
+    __syncthreads();
+
+    for (uint32_t idx = tid; idx < KD; idx += BlockSize) {
+      const uint32_t cnt = s_sizes[idx / D];
+      s_centers[idx]     = cnt > 0 ? s_sums[idx] / static_cast<float>(cnt) : 0.0f;
+    }
+    __syncthreads();
+  }
+
+  for (uint32_t idx = tid; idx < KD; idx += BlockSize) {
+    const uint32_t d = idx / K;
+    const uint32_t k = idx % K;
+    out_centers[idx] = s_centers[k * D + d];
+  }
+}
+
+template <uint32_t BlockSize>
+__launch_bounds__(BlockSize) __global__
+  void gather_cluster_residuals_i64_kernel(const float* __restrict__ trainset,
+                                           const float* __restrict__ centers,
+                                           const int64_t* __restrict__ indices,
+                                           const int64_t* __restrict__ src_offsets,
+                                           const uint32_t* __restrict__ dst_offsets,
+                                           const uint32_t* __restrict__ vec_counts,
+                                           const uint32_t* __restrict__ cluster_ids,
+                                           float* __restrict__ out,
+                                           uint32_t dim,
+                                           uint32_t dim_ext)
+{
+  const uint32_t b       = blockIdx.x;
+  const uint32_t n_vecs  = vec_counts[b];
+  const uint32_t l       = cluster_ids[b];
+  const int64_t src_off  = src_offsets[b];
+  const uint32_t dst_off = dst_offsets[b];
+  const float* center    = centers + static_cast<size_t>(l) * dim_ext;
+  const size_t total     = static_cast<size_t>(n_vecs) * dim;
+  for (size_t idx = threadIdx.x; idx < total; idx += BlockSize) {
+    const uint32_t v      = static_cast<uint32_t>(idx / dim);
+    const uint32_t d      = static_cast<uint32_t>(idx % dim);
+    const int64_t src_row = indices[src_off + v];
+    out[static_cast<size_t>(dst_off + v) * dim + d] =
+      trainset[static_cast<size_t>(src_row) * dim + d] - center[d];
+  }
+}
+
+template <int BlockDim>
+__launch_bounds__(BlockDim) __global__
+  void postprocess_neighbors_i64_kernel(int64_t* neighbors_out,
+                                        const uint32_t* neighbors_in,
+                                        const int64_t* const* db_indices,
+                                        const uint32_t* clusters_to_probe,
+                                        const uint32_t* chunk_indices,
+                                        uint32_t n_queries,
+                                        uint32_t n_probes,
+                                        uint32_t topk)
+{
+  const uint64_t i        = threadIdx.x + BlockDim * uint64_t(blockIdx.x);
+  const uint32_t query_ix = i / uint64_t(topk);
+  if (query_ix >= n_queries) { return; }
+  const uint32_t k = i % uint64_t(topk);
+  neighbors_in += static_cast<size_t>(query_ix) * topk;
+  neighbors_out += static_cast<size_t>(query_ix) * topk;
+  chunk_indices += static_cast<size_t>(query_ix) * n_probes;
+  clusters_to_probe += static_cast<size_t>(query_ix) * n_probes;
+  uint32_t data_ix        = neighbors_in[k];
+  const uint32_t chunk_ix = ivf::detail::find_chunk_ix(data_ix, n_probes, chunk_indices);
+  const bool valid        = chunk_ix < n_probes;
+  neighbors_out[k]        = valid ? db_indices[clusters_to_probe[chunk_ix]][data_ix]
+                                  : ivf::detail::kOutOfBoundsRecord<int64_t>;
+}
+
+__global__ void quantize_centers_int8_kernel(const float* inputs,
+                                             int8_t* out,
+                                             size_t total,
+                                             uint32_t dim,
+                                             uint32_t dim_ext,
+                                             uint32_t dim_ext_int8)
+{
+  const size_t ix = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (ix >= total) { return; }
+  const uint32_t col = static_cast<uint32_t>(ix % dim_ext_int8);
+  const uint32_t row = static_cast<uint32_t>(ix / dim_ext_int8);
+  if (col < dim) {
+    out[ix] = static_cast<int8_t>(
+      fmaxf(-128.0f, fminf(127.0f, inputs[col + static_cast<size_t>(row) * dim_ext] * 128.0f)));
+    return;
+  }
+  const float x = inputs[static_cast<size_t>(row) * dim_ext + dim];
+  const float c = 64.0f / static_cast<float>(dim_ext_int8 - dim - 1);
+  const float y = fmaxf(-128.0f, fminf(127.0f, x * c));
+  const float z = fmaxf(-128.0f, fminf(127.0f, (y - roundf(y)) * 128.0f));
+  out[ix]       = (col > dim) ? static_cast<int8_t>(roundf(y)) : static_cast<int8_t>(z);
+}
+
+}  // namespace
+
+cudaError_t launch_extract_subspace_residuals_raw(cudaStream_t stream,
+                                                  const float* rot_src,
+                                                  const float* centers_rot,
+                                                  const uint32_t* labels,
+                                                  float* sub_trainsets,
+                                                  uint32_t n_subspaces,
+                                                  uint32_t pq_n_rows,
+                                                  uint32_t pq_len,
+                                                  uint32_t src_stride,
+                                                  uint32_t src_col_offset,
+                                                  uint32_t rot_dim,
+                                                  uint32_t j0)
+{
+  const size_t total = static_cast<size_t>(pq_n_rows) * n_subspaces * pq_len;
+  if (total == 0) { return cudaSuccess; }
+  constexpr uint32_t kBlockSize = 256;
+  const uint32_t blocks =
+    static_cast<uint32_t>(std::min<size_t>((total + kBlockSize - 1) / kBlockSize, 65535u));
+  extract_subspace_residuals_kernel<kBlockSize><<<blocks, kBlockSize, 0, stream>>>(rot_src,
+                                                                                   centers_rot,
+                                                                                   labels,
+                                                                                   sub_trainsets,
+                                                                                   n_subspaces,
+                                                                                   pq_n_rows,
+                                                                                   pq_len,
+                                                                                   src_stride,
+                                                                                   src_col_offset,
+                                                                                   rot_dim,
+                                                                                   j0);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_batched_pq_kmeans_raw(cudaStream_t stream,
+                                         const float* X,
+                                         uint32_t* labels,
+                                         float* pq_centers_out,
+                                         uint32_t n_problems,
+                                         uint32_t uniform_n_rows,
+                                         const size_t* row_offsets,
+                                         const uint32_t* row_counts,
+                                         const uint32_t* codebook_ids,
+                                         uint32_t pq_book_size,
+                                         uint32_t pq_len,
+                                         uint32_t kmeans_n_iters)
+{
+  if (n_problems == 0) { return cudaSuccess; }
+  constexpr uint32_t kBlockSize = 256;
+  const size_t smem_bytes =
+    (2 * static_cast<size_t>(pq_book_size) * pq_len + pq_book_size) * sizeof(float);
+  switch (pq_len) {
+    case 1:
+      batched_pq_kmeans_kernel<kBlockSize, 1>
+        <<<n_problems, kBlockSize, smem_bytes, stream>>>(X,
+                                                         labels,
+                                                         pq_centers_out,
+                                                         uniform_n_rows,
+                                                         row_offsets,
+                                                         row_counts,
+                                                         codebook_ids,
+                                                         pq_book_size,
+                                                         pq_len,
+                                                         kmeans_n_iters);
+      break;
+    case 2:
+      batched_pq_kmeans_kernel<kBlockSize, 2>
+        <<<n_problems, kBlockSize, smem_bytes, stream>>>(X,
+                                                         labels,
+                                                         pq_centers_out,
+                                                         uniform_n_rows,
+                                                         row_offsets,
+                                                         row_counts,
+                                                         codebook_ids,
+                                                         pq_book_size,
+                                                         pq_len,
+                                                         kmeans_n_iters);
+      break;
+    case 4:
+      batched_pq_kmeans_kernel<kBlockSize, 4>
+        <<<n_problems, kBlockSize, smem_bytes, stream>>>(X,
+                                                         labels,
+                                                         pq_centers_out,
+                                                         uniform_n_rows,
+                                                         row_offsets,
+                                                         row_counts,
+                                                         codebook_ids,
+                                                         pq_book_size,
+                                                         pq_len,
+                                                         kmeans_n_iters);
+      break;
+    case 8:
+      batched_pq_kmeans_kernel<kBlockSize, 8>
+        <<<n_problems, kBlockSize, smem_bytes, stream>>>(X,
+                                                         labels,
+                                                         pq_centers_out,
+                                                         uniform_n_rows,
+                                                         row_offsets,
+                                                         row_counts,
+                                                         codebook_ids,
+                                                         pq_book_size,
+                                                         pq_len,
+                                                         kmeans_n_iters);
+      break;
+    default:
+      batched_pq_kmeans_kernel<kBlockSize, 0>
+        <<<n_problems, kBlockSize, smem_bytes, stream>>>(X,
+                                                         labels,
+                                                         pq_centers_out,
+                                                         uniform_n_rows,
+                                                         row_offsets,
+                                                         row_counts,
+                                                         codebook_ids,
+                                                         pq_book_size,
+                                                         pq_len,
+                                                         kmeans_n_iters);
+      break;
+  }
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_gather_cluster_residuals_i64_raw(cudaStream_t stream,
+                                                    const float* trainset,
+                                                    const float* centers,
+                                                    const int64_t* indices,
+                                                    const int64_t* src_offsets,
+                                                    const uint32_t* dst_offsets,
+                                                    const uint32_t* vec_counts,
+                                                    const uint32_t* cluster_ids,
+                                                    float* out,
+                                                    uint32_t batch_count,
+                                                    uint32_t dim,
+                                                    uint32_t dim_ext)
+{
+  if (batch_count == 0) { return cudaSuccess; }
+  constexpr uint32_t kGatherBlockSize = 256;
+  gather_cluster_residuals_i64_kernel<kGatherBlockSize>
+    <<<batch_count, kGatherBlockSize, 0, stream>>>(trainset,
+                                                   centers,
+                                                   indices,
+                                                   src_offsets,
+                                                   dst_offsets,
+                                                   vec_counts,
+                                                   cluster_ids,
+                                                   out,
+                                                   dim,
+                                                   dim_ext);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_postprocess_neighbors_i64_raw(cudaStream_t stream,
+                                                 int64_t* neighbors_out,
+                                                 const uint32_t* neighbors_in,
+                                                 const int64_t* const* db_indices,
+                                                 const uint32_t* clusters_to_probe,
+                                                 const uint32_t* chunk_indices,
+                                                 uint32_t n_queries,
+                                                 uint32_t n_probes,
+                                                 uint32_t topk)
+{
+  constexpr int kPNThreads = 256;
+  const size_t total       = static_cast<size_t>(n_queries) * topk;
+  const uint32_t pn_blocks = static_cast<uint32_t>((total + kPNThreads - 1) / kPNThreads);
+  if (pn_blocks == 0) { return cudaSuccess; }
+  postprocess_neighbors_i64_kernel<kPNThreads>
+    <<<pn_blocks, kPNThreads, 0, stream>>>(neighbors_out,
+                                           neighbors_in,
+                                           db_indices,
+                                           clusters_to_probe,
+                                           chunk_indices,
+                                           n_queries,
+                                           n_probes,
+                                           topk);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_quantize_centers_int8_raw(cudaStream_t stream,
+                                             const float* centers,
+                                             int8_t* centers_int8,
+                                             uint32_t n_lists,
+                                             uint32_t dim,
+                                             uint32_t dim_ext,
+                                             uint32_t dim_ext_int8)
+{
+  const size_t total = static_cast<size_t>(n_lists) * dim_ext_int8;
+  if (total == 0) { return cudaSuccess; }
+  constexpr uint32_t kBlock = 256;
+  const uint32_t grid       = static_cast<uint32_t>((total + kBlock - 1) / kBlock);
+  quantize_centers_int8_kernel<<<grid, kBlock, 0, stream>>>(
+    centers, centers_int8, total, dim, dim_ext, dim_ext_int8);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::ivf_pq::detail
+
 namespace cuvs::neighbors::detail {
 namespace {
 

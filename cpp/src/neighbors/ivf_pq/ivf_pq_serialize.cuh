@@ -137,11 +137,11 @@ auto deserialize_impl(raft::resources const& handle_, Input& input) -> index<Idx
   if (ver != kSerializationVersion) {
     RAFT_FAIL("serialization version mismatch %d vs. %d", ver, kSerializationVersion);
   }
-  auto n_rows  = raft::deserialize_scalar<IdxT>(handle_, is);
-  auto dim     = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-  auto pq_bits = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-  auto pq_dim  = raft::deserialize_scalar<std::uint32_t>(handle_, is);
-  auto cma     = raft::deserialize_scalar<bool>(handle_, is);
+  [[maybe_unused]] auto n_rows = raft::deserialize_scalar<IdxT>(handle_, is);
+  auto dim                     = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+  auto pq_bits                 = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+  auto pq_dim                  = raft::deserialize_scalar<std::uint32_t>(handle_, is);
+  auto cma                     = raft::deserialize_scalar<bool>(handle_, is);
 
   auto metric        = raft::deserialize_scalar<cuvs::distance::DistanceType>(handle_, is);
   auto codebook_kind = raft::deserialize_scalar<cuvs::neighbors::ivf_pq::codebook_gen>(handle_, is);

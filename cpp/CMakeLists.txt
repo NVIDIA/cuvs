@@ -1324,49 +1324,6 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_pq_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
   generate_inst_matrix(
-    ivf_pq_build_extend_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_build_extend_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_build_extend_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_build_extend_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    ivf_pq_compute_similarity_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_select_inst_out_@out_abbrev@_lut_@lut_abbrev@_filter_@filter_name@_metric_@metric@_@increment_score_str@.cu"
-  )
-  generate_inst_matrix(
-    ivf_pq_compute_similarity_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_matrix.json"
-    INPUT_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_compute_similarity_run_inst_out_@out_abbrev@_lut_@lut_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    ivf_pq_search_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_search_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_search_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_search_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
-    ivf_pq_transform_inst_files
-    MATRIX_JSON_FILE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_transform_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_transform_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/ivf_pq/detail/ivf_pq_transform_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
     nn_descent_inst_files
     MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/nn_descent_matrix.json"
     INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/nn_descent_inst.cu.in"
@@ -1509,18 +1466,9 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_binary/ivf_binary.cu
     src/neighbors/ivf_common_kernels.cu
     src/neighbors/ivf_flat/ivf_flat_inst.cpp
-    src/neighbors/ivf_pq_index.cu
-    src/neighbors/ivf_pq/ivf_pq_build_common.cu
-    src/neighbors/ivf_pq/ivf_pq_serialize.cu
-    src/neighbors/ivf_pq/ivf_pq_deserialize.cu
-    ${ivf_pq_build_extend_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_build_precomputed_int64_t.cu
-    ${ivf_pq_compute_similarity_inst_files}
-    src/neighbors/ivf_pq/detail/ivf_pq_contiguous_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_list_data.cu
-    src/neighbors/ivf_pq/detail/ivf_pq_process_and_fill_codes.cu
-    ${ivf_pq_search_inst_files}
-    ${ivf_pq_transform_inst_files}
+    src/neighbors/ivf_pq/ivf_pq_codepacker_kernels.cu
+    src/neighbors/ivf_pq/ivf_pq_common_host.cpp
+    src/neighbors/ivf_pq/ivf_pq_inst.cpp
     src/neighbors/ivf_rabitq.cu
     src/neighbors/ivf_rabitq/gpu_index/ivf_gpu.cu
     src/neighbors/ivf_rabitq/gpu_index/initializer_gpu.cu
@@ -1584,7 +1532,8 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )
   set_property(
-    SOURCE src/neighbors/graph_optimize_scann_host.cpp
+    SOURCE src/neighbors/graph_optimize_scann_host.cpp src/neighbors/ivf_pq/ivf_pq_common_host.cpp
+           src/neighbors/ivf_pq/ivf_pq_inst.cpp
     APPEND
     PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
   )

@@ -32,6 +32,120 @@
 #include <cstdint>
 #include <type_traits>
 
+namespace cuvs::neighbors::ivf_pq::detail {
+
+cudaError_t cub_inclusive_sum_u32_to_i64_raw(void* temp_storage,
+                                             size_t& temp_storage_bytes,
+                                             const uint32_t* d_in,
+                                             int64_t* d_out,
+                                             int num_items,
+                                             cudaStream_t stream)
+{
+  return cub::DeviceScan::InclusiveSum(
+    temp_storage, temp_storage_bytes, d_in, d_out, num_items, stream);
+}
+
+cudaError_t cub_reduce_max_u32_raw(void* temp_storage,
+                                   size_t& temp_storage_bytes,
+                                   const uint32_t* d_in,
+                                   uint32_t* d_out,
+                                   int num_items,
+                                   cudaStream_t stream)
+{
+  return cub::DeviceReduce::Max(temp_storage, temp_storage_bytes, d_in, d_out, num_items, stream);
+}
+
+cudaError_t cub_radix_sort_pairs_u32_i64_raw(void* temp_storage,
+                                             size_t& temp_storage_bytes,
+                                             const uint32_t* d_keys_in,
+                                             uint32_t* d_keys_out,
+                                             const int64_t* d_values_in,
+                                             int64_t* d_values_out,
+                                             int num_items,
+                                             cudaStream_t stream)
+{
+  constexpr int kEndBit = static_cast<int>(sizeof(uint32_t) * 8);
+  if (temp_storage == nullptr) {
+    temp_storage_bytes = cuvs::cluster::kmeans::detail::radix_sort_pairs_u32_i64_workspace_bytes(
+      static_cast<int64_t>(num_items), kEndBit, stream);
+    return cudaPeekAtLastError();
+  }
+  cuvs::cluster::kmeans::detail::launch_radix_sort_pairs_u32_i64(temp_storage,
+                                                                 temp_storage_bytes,
+                                                                 d_keys_in,
+                                                                 d_keys_out,
+                                                                 d_values_in,
+                                                                 d_values_out,
+                                                                 static_cast<int64_t>(num_items),
+                                                                 kEndBit,
+                                                                 stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::ivf_pq::detail
+
+namespace cuvs::cluster::agglomerative::detail {
+
+cudaError_t cub_exclusive_sum_i64(void* temp_storage,
+                                  size_t& temp_bytes,
+                                  const int64_t* d_in,
+                                  int64_t* d_out,
+                                  size_t n,
+                                  cudaStream_t s)
+{
+  return cub::DeviceScan::ExclusiveSum(
+    temp_storage, temp_bytes, d_in, d_out, static_cast<int64_t>(n), s);
+}
+
+}  // namespace cuvs::cluster::agglomerative::detail
+
+namespace cuvs::neighbors::ball_cover::detail {
+
+cudaError_t reduce_degrees(void* workspace,
+                           size_t& bytes,
+                           const int64_t* in,
+                           int64_t* out,
+                           int items,
+                           bool maximum,
+                           cudaStream_t stream)
+{
+  if (maximum) {
+    return cub::DeviceReduce::Reduce(
+      workspace, bytes, in, out, items, cuda::maximum<int64_t>{}, int64_t{0}, stream);
+  }
+  return cub::DeviceReduce::Reduce(
+    workspace, bytes, in, out, items, cuda::std::plus<int64_t>{}, int64_t{0}, stream);
+}
+
+cudaError_t scan_degrees(
+  void* workspace, size_t& bytes, const int64_t* in, int64_t* out, int items, cudaStream_t stream)
+{
+  return cuvs::cluster::agglomerative::detail::cub_exclusive_sum_i64(
+    workspace, bytes, in, out, static_cast<size_t>(items), stream);
+}
+
+}  // namespace cuvs::neighbors::ball_cover::detail
+
+namespace cuvs::neighbors::vamana::detail {
+
+cudaError_t cub_exclusive_sum_i32_raw(void* temp_storage,
+                                      size_t& temp_storage_bytes,
+                                      const int* d_in,
+                                      int* d_out,
+                                      int num_items,
+                                      cudaStream_t stream)
+{
+  // Reuse the uint32_t ExclusiveSum instantiation (identical two's-complement 32-bit addition).
+  return cub::DeviceScan::ExclusiveSum(temp_storage,
+                                       temp_storage_bytes,
+                                       reinterpret_cast<const uint32_t*>(d_in),
+                                       reinterpret_cast<uint32_t*>(d_out),
+                                       static_cast<int64_t>(num_items),
+                                       stream);
+}
+
+}  // namespace cuvs::neighbors::vamana::detail
+
 namespace cuvs::core::detail {
 namespace {
 
@@ -368,45 +482,3 @@ cudaError_t count_memberships(void* workspace,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail::merge_scaffold
-
-namespace cuvs::neighbors::ball_cover::detail {
-
-cudaError_t reduce_degrees(void* workspace,
-                           size_t& bytes,
-                           const int64_t* in,
-                           int64_t* out,
-                           int items,
-                           bool maximum,
-                           cudaStream_t stream)
-{
-  if (maximum) {
-    return cub::DeviceReduce::Reduce(
-      workspace, bytes, in, out, items, cuda::maximum<int64_t>{}, int64_t{0}, stream);
-  }
-  return cub::DeviceReduce::Reduce(
-    workspace, bytes, in, out, items, cuda::std::plus<int64_t>{}, int64_t{0}, stream);
-}
-
-cudaError_t scan_degrees(
-  void* workspace, size_t& bytes, const int64_t* in, int64_t* out, int items, cudaStream_t stream)
-{
-  return cuvs::cluster::agglomerative::detail::cub_exclusive_sum_i64(
-    workspace, bytes, in, out, static_cast<size_t>(items), stream);
-}
-
-}  // namespace cuvs::neighbors::ball_cover::detail
-
-namespace cuvs::cluster::agglomerative::detail {
-
-cudaError_t cub_exclusive_sum_i64(void* temp_storage,
-                                  size_t& temp_bytes,
-                                  const int64_t* d_in,
-                                  int64_t* d_out,
-                                  size_t n,
-                                  cudaStream_t s)
-{
-  return cub::DeviceScan::ExclusiveSum(
-    temp_storage, temp_bytes, d_in, d_out, static_cast<int64_t>(n), s);
-}
-
-}  // namespace cuvs::cluster::agglomerative::detail
