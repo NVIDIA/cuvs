@@ -86,11 +86,8 @@ python -m cuvs_bench.get_dataset --dataset deep-image-96-angular --normalize
 # (2) Build and search index.
 python -m cuvs_bench.run --dataset deep-image-96-inner --algorithms cuvs_cagra --batch-size 10 -k 10 --build --search
 
-# (3) Export data.
-python -m cuvs_bench.run --data-export --dataset deep-image-96-inner
-
-# (4) Plot results.
-python -m cuvs_bench.plot --dataset deep-image-96-inner
+# (3) Plot the automatically exported CSV results using the same batch size and k as the search.
+python -m cuvs_bench.plot --dataset deep-image-96-inner --batch-size 10 -k 10
 ```
 
 For available built-in datasets and ground-truth details, see [Benchmark Datasets](/user-guide/benchmarking-guide/cu-vs-bench-tool/datasets#built-in-datasets).
@@ -116,11 +113,8 @@ python -m cuvs_bench.split_groundtruth --groundtruth datasets/deep-1B/deep_new_g
 # (2) Build and search index.
 python -m cuvs_bench.run --dataset deep-1B --algorithms cuvs_cagra --batch-size 10 -k 10 --build --search
 
-# (3) Export data.
-python -m cuvs_bench.run --data-export --dataset deep-1B
-
-# (4) Plot results.
-python -m cuvs_bench.plot --dataset deep-1B
+# (3) Plot the automatically exported CSV results using the same batch size and k as the search.
+python -m cuvs_bench.plot --dataset deep-1B --batch-size 10 -k 10
 ```
 
 Use `python -m cuvs_bench.split_groundtruth --help` to see the full CLI help for the ground-truth split command.
