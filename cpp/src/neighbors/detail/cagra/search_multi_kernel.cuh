@@ -93,7 +93,7 @@ auto get_value(const T* const dev_ptr, cudaStream_t stream) -> T
   return value;
 }
 
-template <class INDEX_T>
+template <class INDEX_T, class DISTANCE_T>
 RAFT_KERNEL pickup_next_parents_kernel(
   INDEX_T* const parent_candidates_ptr,        // [num_queries, lds]
   const std::size_t lds,                       // (*) lds >= parent_candidates_size
@@ -104,7 +104,10 @@ RAFT_KERNEL pickup_next_parents_kernel(
   INDEX_T* const parent_list_ptr,      // [num_queries, ldd]
   const std::size_t ldd,               // (*) ldd >= parent_list_size
   const std::size_t parent_list_size,  //
-  std::uint32_t* const terminate_flag)
+  std::uint32_t* const terminate_flag,
+  INDEX_T* const neighbor_indices_ptr,
+  DISTANCE_T* const neighbor_distances_ptr,
+  const std::size_t neighbor_size)
 {
   constexpr INDEX_T index_msb_1_mask = utils::gen_index_msb_1_mask<INDEX_T>::value;
 
@@ -141,7 +144,16 @@ RAFT_KERNEL pickup_next_parents_kernel(
       num_new_parents += __popc(ballot_mask);
       if (num_new_parents >= parent_list_size) { break; }
     }
-    if ((num_new_parents > 0) && (threadIdx.x == 0)) { *terminate_flag = 0; }
+    if ((num_new_parents > 0) && (threadIdx.x == 0) && (terminate_flag != nullptr)) {
+      *terminate_flag = 0;
+    } else if (num_new_parents == 0 && neighbor_distances_ptr != nullptr) {
+      // Clear stale child entries so any subsequent iteration for a converged query is a no-op
+      // even when distances tie at the internal top-k boundary.
+      for (std::uint32_t i = threadIdx.x; i < neighbor_size; i += 32) {
+        neighbor_indices_ptr[i + (lds * query_id)]   = utils::get_max_value<INDEX_T>();
+        neighbor_distances_ptr[i + (lds * query_id)] = utils::get_max_value<DISTANCE_T>();
+      }
+    }
   } else if (small_hash_bitlen) {
     // reset small-hash
     hashmap::init(visited_hashmap_ptr + (ldb * query_id), hash_bitlen, 32);
@@ -158,7 +170,7 @@ RAFT_KERNEL pickup_next_parents_kernel(
   }
 }
 
-template <class INDEX_T>
+template <class INDEX_T, class DISTANCE_T>
 void pickup_next_parents(INDEX_T* const parent_candidates_ptr,  // [num_queries, lds]
                          const std::size_t lds,                 // (*) lds >= parent_candidates_size
                          const std::size_t parent_candidates_size,  //
@@ -170,6 +182,9 @@ void pickup_next_parents(INDEX_T* const parent_candidates_ptr,  // [num_queries,
                          const std::size_t ldd,               // (*) ldd >= parent_list_size
                          const std::size_t parent_list_size,  //
                          std::uint32_t* const terminate_flag,
+                         INDEX_T* const neighbor_indices_ptr,
+                         DISTANCE_T* const neighbor_distances_ptr,
+                         const std::size_t neighbor_size,
                          cudaStream_t cuda_stream = 0)
 {
   std::uint32_t block_size = 32;
@@ -180,7 +195,7 @@ void pickup_next_parents(INDEX_T* const parent_candidates_ptr,  // [num_queries,
     }
     block_size = min(block_size, (uint32_t)512);
   }
-  pickup_next_parents_kernel<INDEX_T>
+  pickup_next_parents_kernel<INDEX_T, DISTANCE_T>
     <<<num_queries, block_size, 0, cuda_stream>>>(parent_candidates_ptr,
                                                   lds,
                                                   parent_candidates_size,
@@ -190,7 +205,10 @@ void pickup_next_parents(INDEX_T* const parent_candidates_ptr,  // [num_queries,
                                                   parent_list_ptr,
                                                   ldd,
                                                   parent_list_size,
-                                                  terminate_flag);
+                                                  terminate_flag,
+                                                  neighbor_indices_ptr,
+                                                  neighbor_distances_ptr,
+                                                  neighbor_size);
 }
 
 template <class INDEX_T>
@@ -540,6 +558,19 @@ struct search
         "compute_distance_to_child_nodes",
         make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
 
+    constexpr bool is_unfiltered =
+      std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>;
+    // Without a caller requesting exact iteration counts, checking `terminate_flag` every
+    // iteration forces a host-device stream sync per step and stalls concurrent GPU streams
+    // (including dynamic batching). An unfiltered query with `itopk_size` valid candidates cannot
+    // mark all of them visited in fewer than `itopk_size / search_width` steps; polling every
+    // `kTerminationCheckInterval` steps past that bound preserves early stopping for large
+    // explicit `max_iterations` while keeping default searches stream-ordered and asynchronous.
+    constexpr uint32_t kTerminationCheckInterval = 16;
+    const bool batch_termination_checks = is_unfiltered && (num_executed_iterations == nullptr);
+    const size_t min_termination_iter = std::max<size_t>(min_iterations, itopk_size / search_width);
+    const std::size_t neighbor_size   = search_width * graph_degree;
+
     unsigned iter = 0;
     while (1) {
       // Make an index list of internal top-k nodes
@@ -565,27 +596,37 @@ struct search
         break;
       }
 
-      if (iter + 1 >= min_iterations) { set_value<uint32_t>(terminate_flag.data(), 1, stream); }
+      const bool check_termination =
+        batch_termination_checks
+          ? (iter + 1 >= min_termination_iter + kTerminationCheckInterval &&
+             ((iter + 1 - min_termination_iter) % kTerminationCheckInterval == 0))
+          : (iter + 1 >= min_iterations);
+
+      if (check_termination) { set_value<uint32_t>(terminate_flag.data(), 1, stream); }
 
       // pickup parent nodes
       uint32_t _small_hash_bitlen = 0;
       if ((iter + 1) % small_hash_reset_interval == 0) { _small_hash_bitlen = small_hash_bitlen; }
 
-      pickup_next_parents(result_indices.data() + (1 - (iter & 0x1)) * result_buffer_size,
-                          result_buffer_allocation_size,
-                          itopk_size,
-                          num_queries,
-                          hashmap.data(),
-                          hash_bitlen,
-                          _small_hash_bitlen,
-                          parent_node_list.data(),
-                          search_width,
-                          search_width,
-                          terminate_flag.data(),
-                          stream);
+      pickup_next_parents(
+        result_indices.data() + (1 - (iter & 0x1)) * result_buffer_size,
+        result_buffer_allocation_size,
+        itopk_size,
+        num_queries,
+        hashmap.data(),
+        hash_bitlen,
+        _small_hash_bitlen,
+        parent_node_list.data(),
+        search_width,
+        search_width,
+        check_termination ? terminate_flag.data() : nullptr,
+        batch_termination_checks ? (result_indices.data() + itopk_size) : nullptr,
+        batch_termination_checks ? (result_distances.data() + itopk_size) : nullptr,
+        neighbor_size,
+        stream);
 
       // termination (2)
-      if (iter + 1 >= min_iterations) {
+      if (check_termination) {
         if (get_value(terminate_flag.data(), stream)) {
           iter++;
           break;
