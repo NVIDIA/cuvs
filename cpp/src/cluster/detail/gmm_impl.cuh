@@ -5,11 +5,12 @@
 
 #pragma once
 
-#include "gmm_kernels.cuh"
+#include "gmm_kernels_launch.hpp"
 
 #include <cuvs/cluster/gmm.hpp>
 #include <cuvs/cluster/kmeans.hpp>
 
+#include "../../core/detail/shared_primitives.hpp"
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -20,17 +21,11 @@
 #include <raft/linalg/detail/cusolver_wrappers.hpp>
 #include <raft/linalg/gemm.cuh>
 #include <raft/linalg/gemv.cuh>
-#include <raft/linalg/reduce.cuh>
-#include <raft/random/rng.cuh>
 #include <raft/random/rng_state.hpp>
-#include <raft/random/sample_without_replacement.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
-
-#include <thrust/execution_policy.h>
-#include <thrust/fill.h>
 
 #include <cublas_v2.h>
 #include <cusolverDn.h>
@@ -43,14 +38,8 @@
 
 namespace cuvs::cluster::gmm::detail {
 
-constexpr int E_STEP_BLOCK          = 64;
-constexpr int E_STEP_LARGE64_TILE   = 64;
-constexpr int E_STEP_THREAD64_BLOCK = 512;
 constexpr int NORMALIZE_BLOCK       = 32;
-constexpr int REDUCE_BLOCK          = 256;
 constexpr size_t DEFAULT_SMEM_LIMIT = 48 * 1024;
-
-inline size_t upper_tri_size(size_t d) { return (d * (d + 1)) / 2; }
 
 inline const char* precision_error_message()
 {
@@ -178,30 +167,6 @@ inline size_t cov_elems(covariance_type ct, int d, int K)
 // ===========================================================================
 // E-step
 // ===========================================================================
-template <typename T, int D>
-void launch_small_fixed(const T* X,
-                        const T* weights,
-                        const T* means,
-                        const T* prec_chol,
-                        const T* log_det,
-                        int n,
-                        int K,
-                        int prec_pc,
-                        T* log_prob,
-                        dim3 grid,
-                        dim3 block,
-                        cudaStream_t stream)
-{
-  size_t shmem = (D + upper_tri_size(D)) * sizeof(T);
-  if (shmem > DEFAULT_SMEM_LIMIT) {
-    RAFT_CUDA_TRY(cudaFuncSetAttribute(detail::e_step_log_prob_small_kernel<T, D>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       (int)shmem));
-  }
-  detail::e_step_log_prob_small_kernel<T, D><<<grid, block, shmem, stream>>>(
-    X, weights, means, prec_chol, log_det, n, D, K, prec_pc, log_prob);
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
-}
 
 template <typename T>
 void e_step(raft::resources const& handle,
@@ -232,12 +197,8 @@ void e_step(raft::resources const& handle,
       rmm::device_uvector<T> centered((size_t)n * d, stream);
       rmm::device_uvector<T> y((size_t)n * d, stream);
       T one = T(1), zero = T(0);
-      int threads       = 256;
-      int center_blocks = (int)(((size_t)n * d + threads - 1) / threads);
-      int row_blocks    = (n - 1) / threads + 1;  // (n + threads - 1) overflows int
       for (int k = 0; k < K; ++k) {
-        detail::e_step_center_kernel<T>
-          <<<center_blocks, threads, 0, stream>>>(X, means, n, d, k, centered.data());
+        detail::launch_e_step_center<T>(X, means, n, d, k, centered.data(), stream);
         RAFT_CUDA_TRY(cudaPeekAtLastError());
         const T* pc_k = prec_chol + (size_t)(prec_pc ? k : 0) * d * d;
         // y = (X - means_k) @ prec_chol_k. cuBLAS is column-major: the row-major
@@ -259,45 +220,17 @@ void e_step(raft::resources const& handle,
                            y.data(),
                            d,
                            stream);
-        detail::e_step_log_prob_from_y_kernel<T>
-          <<<row_blocks, threads, 0, stream>>>(y.data(), weights, log_det, n, d, K, k, log_prob);
+        detail::launch_e_step_log_prob_from_y<T>(
+          y.data(), weights, log_det, n, d, K, k, log_prob, stream);
         RAFT_CUDA_TRY(cudaPeekAtLastError());
       }
     } else if (d <= 64) {
-      dim3 block(E_STEP_BLOCK);
-      dim3 grid((n - 1) / E_STEP_BLOCK + 1, K);
-      if (d == 16) {
-        launch_small_fixed<T, 16>(
-          X, weights, means, prec_chol, log_det, n, K, prec_pc, log_prob, grid, block, stream);
-      } else if (d == 32) {
-        launch_small_fixed<T, 32>(
-          X, weights, means, prec_chol, log_det, n, K, prec_pc, log_prob, grid, block, stream);
-      } else if (d == 50) {
-        launch_small_fixed<T, 50>(
-          X, weights, means, prec_chol, log_det, n, K, prec_pc, log_prob, grid, block, stream);
-      } else if (d == 64) {
-        launch_small_fixed<T, 64>(
-          X, weights, means, prec_chol, log_det, n, K, prec_pc, log_prob, grid, block, stream);
-      } else {
-        size_t shmem = ((size_t)d + upper_tri_size(d)) * sizeof(T);
-        if (shmem > DEFAULT_SMEM_LIMIT) {
-          RAFT_CUDA_TRY(cudaFuncSetAttribute(detail::e_step_log_prob_small_kernel<T, 0>,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             (int)shmem));
-        }
-        detail::e_step_log_prob_small_kernel<T><<<grid, block, shmem, stream>>>(
-          X, weights, means, prec_chol, log_det, n, d, K, prec_pc, log_prob);
-        RAFT_CUDA_TRY(cudaPeekAtLastError());
-      }
+      detail::launch_e_step_log_prob_small<T>(
+        X, weights, means, prec_chol, log_det, n, d, K, prec_pc, log_prob, stream);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
     } else {
-      dim3 block(E_STEP_THREAD64_BLOCK);
-      dim3 grid((n - 1) / E_STEP_THREAD64_BLOCK + 1, K);
-      size_t shmem =
-        ((size_t)E_STEP_LARGE64_TILE + (size_t)E_STEP_LARGE64_TILE * E_STEP_LARGE64_TILE) *
-        sizeof(T);
-      detail::e_step_log_prob_large_d_thread64_kernel<T, E_STEP_LARGE64_TILE>
-        <<<grid, block, shmem, stream>>>(
-          X, weights, means, prec_chol, log_det, n, d, K, prec_pc, log_prob);
+      detail::launch_e_step_log_prob_large64<T>(
+        X, weights, means, prec_chol, log_det, n, d, K, prec_pc, log_prob, stream);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
     }
   } else if (ct == covariance_type::DIAG ||
@@ -305,21 +238,34 @@ void e_step(raft::resources const& handle,
     // (component-tiled in shared memory, so it scales to large K where the
     // per-mode kernels can't fit the means). Writes log_prob[n,k]; normalize below.
     rmm::device_uvector<T> const_k(K, stream);
-    detail::fused_const_kernel<T>
-      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(weights, log_det, d, K, const_k.data());
+    detail::launch_fused_const<T>(weights, log_det, d, K, const_k.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    constexpr int FEAT = 32;
-    constexpr int CELL = (sizeof(T) == 4) ? 64 : 32;
-    int tpb            = 256;
-    int gb             = (n - 1) / tpb + 1;
     if (ct == covariance_type::DIAG)
-      detail::estep_tiled_kernel<T, CELL, FEAT, /*DIAG*/ true, /*WRITE_FULL*/ true>
-        <<<gb, tpb, 0, stream>>>(
-          X, means, prec_chol, const_k.data(), n, d, K, nullptr, nullptr, log_prob);
+      detail::launch_estep_tiled<T>(X,
+                                    means,
+                                    prec_chol,
+                                    const_k.data(),
+                                    n,
+                                    d,
+                                    K,
+                                    /*DIAG*/ true,
+                                    nullptr,
+                                    nullptr,
+                                    log_prob,
+                                    stream);
     else
-      detail::estep_tiled_kernel<T, CELL, FEAT, /*DIAG*/ false, /*WRITE_FULL*/ true>
-        <<<gb, tpb, 0, stream>>>(
-          X, means, prec_chol, const_k.data(), n, d, K, nullptr, nullptr, log_prob);
+      detail::launch_estep_tiled<T>(X,
+                                    means,
+                                    prec_chol,
+                                    const_k.data(),
+                                    n,
+                                    d,
+                                    K,
+                                    /*DIAG*/ false,
+                                    nullptr,
+                                    nullptr,
+                                    log_prob,
+                                    stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   } else {  // TIED, d <= 128: shared Cholesky U -> transform X̃ = X·U, μ̃ = means·U,
             // then ‖Uᵀ(x-μ_k)‖² is Euclidean ‖x̃-μ̃_k‖² -> same register-tiled kernel.
@@ -327,28 +273,33 @@ void e_step(raft::resources const& handle,
     rmm::device_uvector<T> mut((size_t)K * d, stream);
     rmm::device_uvector<T> ones_pc(K, stream);
     rmm::device_uvector<T> const_k(K, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones_pc.data(), ones_pc.data() + K, T(1));
+    detail::launch_fill_scalar<T>(ones_pc.data(), (size_t)K, T(1), stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     T one = T(1), zero = T(0);
     raft::linalg::gemm(
       handle, false, false, d, n, d, &one, prec_chol, d, X, d, &zero, xt.data(), d, stream);
     raft::linalg::gemm(
       handle, false, false, d, K, d, &one, prec_chol, d, means, d, &zero, mut.data(), d, stream);
-    detail::fused_const_kernel<T>
-      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(weights, log_det, d, K, const_k.data());
+    detail::launch_fused_const<T>(weights, log_det, d, K, const_k.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    constexpr int FEAT = 32;
-    constexpr int CELL = (sizeof(T) == 4) ? 64 : 32;
-    int tpb            = 256;
-    int gb             = (n - 1) / tpb + 1;
-    detail::estep_tiled_kernel<T, CELL, FEAT, /*DIAG*/ false, /*WRITE_FULL*/ true>
-      <<<gb, tpb, 0, stream>>>(
-        xt.data(), mut.data(), ones_pc.data(), const_k.data(), n, d, K, nullptr, nullptr, log_prob);
+    detail::launch_estep_tiled<T>(xt.data(),
+                                  mut.data(),
+                                  ones_pc.data(),
+                                  const_k.data(),
+                                  n,
+                                  d,
+                                  K,
+                                  /*DIAG*/ false,
+                                  nullptr,
+                                  nullptr,
+                                  log_prob,
+                                  stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 
   dim3 nb(NORMALIZE_BLOCK);
   dim3 ng(n);
-  detail::e_step_normalize_kernel<T><<<ng, nb, 0, stream>>>(log_prob, n, K, resp, log_prob_norm);
+  detail::launch_e_step_normalize<T>(log_prob, n, K, resp, log_prob_norm, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -395,7 +346,8 @@ struct MStepWorkspace {
     cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
     covariance_type ct  = params.cov_type;
     ones.resize(n, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones.data(), ones.data() + n, T(1));
+    detail::launch_fill_scalar<T>(ones.data(), (size_t)n, T(1), stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     if (ct == covariance_type::FULL) {
       centered.resize((size_t)n * d, stream);
       // batched precision-Cholesky scratch
@@ -456,10 +408,7 @@ void m_accumulate(raft::resources const& handle,
     raft::linalg::gemm(
       handle, false, true, d, d, n, &one, X, d, X, d, &beta, ws.XtX.data(), d, stream);
   } else if (ct == covariance_type::DIAG || ct == covariance_type::SPHERICAL) {
-    int threads = 256;
-    int blocks  = (int)(((size_t)n * d + threads - 1) / threads);
-    detail::elementwise_square_kernel<T>
-      <<<blocks, threads, 0, stream>>>(X, (size_t)n * d, ws.Xsq.data());
+    detail::launch_elementwise_square<T>(X, (size_t)n * d, ws.Xsq.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     raft::linalg::gemm(handle,
                        false,
@@ -496,15 +445,15 @@ void m_finalize(raft::resources const& handle,
   T one = T(1), zero = T(0);
   T eps = std::numeric_limits<T>::epsilon();
 
-  detail::m_step_finalize_means_kernel<T>
-    <<<dim3(K), dim3(256), 0, stream>>>(ws.N_k.data(), ws.num.data(), weights, means, eps, n, d, K);
+  detail::launch_m_step_finalize_means<T>(
+    ws.N_k.data(), ws.num.data(), weights, means, eps, n, d, K, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // FULL: covariance is finalized after its separate centered pass; nothing here.
   if (ct == covariance_type::TIED) {
     rmm::device_uvector<T> weighted_outer((size_t)d * d, stream);
-    detail::scale_rows_by_kernel<T>
-      <<<dim3(K), dim3(256), 0, stream>>>(means, ws.N_k.data(), eps, d, K, ws.scaled_means.data());
+    detail::launch_scale_rows_by<T>(
+      means, ws.N_k.data(), eps, d, K, ws.scaled_means.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     raft::linalg::gemm(handle,
                        false,
@@ -527,21 +476,25 @@ void m_finalize(raft::resources const& handle,
     double sum_nk = 0.0;
     for (int k = 0; k < K; ++k)
       sum_nk += (double)h_Nk[k] + 10.0 * (double)eps;
-    size_t total = (size_t)d * d;
-    int threads = 256, blocks = (int)((total + threads - 1) / threads);
-    detail::m_step_finalize_tied_kernel<T><<<blocks, threads, 0, stream>>>(
-      ws.XtX.data(), weighted_outer.data(), T(sum_nk), T(params.reg_covar), d, covariances);
+    detail::launch_m_step_finalize_tied<T>(
+      ws.XtX.data(), weighted_outer.data(), T(sum_nk), T(params.reg_covar), d, covariances, stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   } else if (ct == covariance_type::DIAG || ct == covariance_type::SPHERICAL) {
     if (ct == covariance_type::DIAG) {
-      detail::m_step_finalize_diag_kernel<T><<<dim3(K), dim3(256), 0, stream>>>(
-        ws.N_k.data(), ws.num2.data(), means, T(params.reg_covar), eps, d, K, covariances);
+      detail::launch_m_step_finalize_diag<T>(
+        ws.N_k.data(), ws.num2.data(), means, T(params.reg_covar), eps, d, K, covariances, stream);
     } else {
-      detail::m_step_finalize_diag_kernel<T><<<dim3(K), dim3(256), 0, stream>>>(
-        ws.N_k.data(), ws.num2.data(), means, T(params.reg_covar), eps, d, K, ws.diag_var.data());
+      detail::launch_m_step_finalize_diag<T>(ws.N_k.data(),
+                                             ws.num2.data(),
+                                             means,
+                                             T(params.reg_covar),
+                                             eps,
+                                             d,
+                                             K,
+                                             ws.diag_var.data(),
+                                             stream);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
-      detail::m_step_spherical_from_diag_kernel<T>
-        <<<dim3(K), dim3(256), 0, stream>>>(ws.diag_var.data(), d, K, covariances);
+      detail::launch_m_step_spherical_from_diag<T>(ws.diag_var.data(), d, K, covariances, stream);
     }
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
@@ -565,11 +518,8 @@ void m_cov_full_pass(raft::resources const& handle,
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   T one               = T(1);
-  int threads         = 256;
-  int blocks          = (int)(((size_t)n * d + threads - 1) / threads);
   for (int k = 0; k < K; ++k) {
-    detail::weighted_center_kernel<T>
-      <<<blocks, threads, 0, stream>>>(X, resp, means, n, d, K, k, ws.centered.data());
+    detail::launch_weighted_center<T>(X, resp, means, n, d, K, k, ws.centered.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     raft::linalg::gemm(handle,
                        false,
@@ -600,8 +550,8 @@ void m_finalize_cov_full(raft::resources const& handle,
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   T eps               = std::numeric_limits<T>::epsilon();
-  detail::m_step_finalize_cov_full_kernel<T>
-    <<<dim3(K), dim3(256), 0, stream>>>(ws.N_k.data(), covariances, T(params.reg_covar), eps, d, K);
+  detail::launch_m_step_finalize_cov_full<T>(
+    ws.N_k.data(), covariances, T(params.reg_covar), eps, d, K, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -630,8 +580,7 @@ void precision_cholesky_one(
   raft::resource::sync_stream(handle);
   if (info != 0) throw std::runtime_error(precision_error_message());
 
-  detail::set_identity_kernel<T>
-    <<<dim3((int)(((size_t)d * d + 255) / 256)), dim3(256), 0, stream>>>(prec_chol, d);
+  detail::launch_set_identity<T>(prec_chol, d, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   T one = T(1);
   RAFT_CUBLAS_TRY(raft::linalg::detail::cublastrsm(cublas,
@@ -678,8 +627,7 @@ void precision_cholesky_full_batched(raft::resources const& handle,
 
   RAFT_CUSOLVER_TRY(potrf_batched<T>(
     solver, CUBLAS_FILL_MODE_LOWER, d, ws.dA_ptrs.data(), d, ws.devInfo.data(), K, stream));
-  detail::set_identity_batched_kernel<T>
-    <<<dim3((int)(((size_t)K * d * d + 255) / 256)), dim3(256), 0, stream>>>(prec_chol, d, K);
+  detail::launch_set_identity_batched<T>(prec_chol, d, K, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   T one = T(1);
   RAFT_CUBLAS_TRY(trsm_batched<T>(cublas,
@@ -719,36 +667,25 @@ void update_precisions(raft::resources const& handle,
   covariance_type ct  = params.cov_type;
   if (ct == covariance_type::FULL) {
     precision_cholesky_full_batched<T>(handle, covariances, prec_chol, d, K, ws);
-    detail::log_det_full_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(prec_chol, d, K, log_det);
+    detail::launch_log_det_full<T>(prec_chol, d, K, log_det, stream);
   } else if (ct == covariance_type::TIED) {
     precision_cholesky_one<T>(handle, covariances, prec_chol, d, ws);
-    detail::log_det_tied_kernel<T>
-      <<<dim3(1), dim3(REDUCE_BLOCK), 0, stream>>>(prec_chol, d, K, log_det);
+    detail::launch_log_det_tied<T>(prec_chol, d, K, log_det, stream);
   } else {
     size_t total = cov_elems(ct, d, K);
-    rmm::device_scalar<T> d_min_var(stream);
-    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-      handle,
-      raft::make_device_matrix_view<const T, int64_t>(covariances, 1, (int64_t)total),
-      raft::make_device_vector_view<T, int64_t>(d_min_var.data(), 1),
-      std::numeric_limits<T>::max(),
-      false,
-      raft::identity_op(),
-      raft::min_op());
-    T min_var = d_min_var.value(stream);
-    if (min_var <= T(0)) {
+    rmm::device_scalar<int> d_nonpos(stream);
+    RAFT_CUDA_TRY(cudaMemsetAsync(d_nonpos.data(), 0, sizeof(int), stream));
+    detail::launch_check_positive<T>(covariances, total, d_nonpos.data(), stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+    if (d_nonpos.value(stream) != 0) {
       // a non-positive variance means the covariance is ill-defined
       throw std::runtime_error(precision_error_message());
     }
-    detail::recip_sqrt_kernel<T>
-      <<<dim3((total + 255) / 256), dim3(256), 0, stream>>>(covariances, total, prec_chol);
+    detail::launch_recip_sqrt<T>(covariances, total, prec_chol, stream);
     if (ct == covariance_type::DIAG) {
-      detail::log_det_diag_kernel<T>
-        <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(prec_chol, d, K, log_det);
+      detail::launch_log_det_diag<T>(prec_chol, d, K, log_det, stream);
     } else {
-      detail::log_det_spherical_kernel<T>
-        <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(prec_chol, d, K, log_det);
+      detail::launch_log_det_spherical<T>(prec_chol, d, K, log_det, stream);
     }
   }
   RAFT_CUDA_TRY(cudaPeekAtLastError());
@@ -779,8 +716,7 @@ void compute_precisions(raft::resources const& handle,
       handle, true, false, d, d, d, &one, prec_chol, d, prec_chol, d, &zero, precisions, d, stream);
   } else {
     size_t total = cov_elems(ct, d, K);
-    detail::elementwise_square_kernel<T>
-      <<<dim3((total + 255) / 256), dim3(256), 0, stream>>>(prec_chol, total, precisions);
+    detail::launch_elementwise_square<T>(prec_chol, total, precisions, stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 }
@@ -836,14 +772,7 @@ T mean_device(raft::resources const& handle, const T* v, int n)
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   rmm::device_scalar<T> d_sum(stream);
-  raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
-    handle,
-    raft::make_device_matrix_view<const T, int64_t>(v, 1, (int64_t)n),
-    raft::make_device_vector_view<T, int64_t>(d_sum.data(), 1),
-    T(0),
-    false,
-    raft::identity_op(),
-    raft::add_op());
+  cuvs::core::detail::row_sum(handle, v, d_sum.data(), 1, static_cast<int64_t>(n));
   return d_sum.value(stream) / T(n);
 }
 
@@ -973,7 +902,7 @@ void fit_impl(raft::resources const& handle,
         kmeans_assign<T>(handle, params, X, n, d, K, init_seed, km_labels.data());
       } else if (im == init_method::RandomFromData) {
         rfd_idx.resize(K, stream);
-        auto idx = raft::random::excess_subsample<int, int>(handle, rng, n, K);
+        auto idx = cuvs::core::detail::excess_subsample_i32(handle, rng, n, K);
         raft::copy(rfd_idx.data(), idx.data_handle(), K, stream);
       }
       auto fill_init_resp = [&](int t0, int nt) {
@@ -981,19 +910,16 @@ void fit_impl(raft::resources const& handle,
           // Deterministic per-(init, tile): FULL fills the responsibilities twice
           // (means pass, then centered-covariance pass) and both must match. A
           // shared rng would advance between them and desync cov from the means.
-          raft::random::RngState tile_rng(
-            init_seed ^ (static_cast<uint64_t>(t0) * 0x9E3779B97F4A7C15ULL),
-            raft::random::GeneratorType::GenPhilox);
-          raft::random::uniform(handle, tile_rng, resp.data(), (size_t)nt * K, T(0), T(1));
-          detail::normalize_rows_kernel<T>
-            <<<dim3((nt + 255) / 256), dim3(256), 0, stream>>>(resp.data(), nt, K);
+          const uint64_t tile_seed =
+            init_seed ^ (static_cast<uint64_t>(t0) * 0x9E3779B97F4A7C15ULL);
+          const size_t total_resp = static_cast<size_t>(nt) * K;
+          detail::launch_fill_uniform_philox<T>(resp.data(), total_resp, tile_seed, stream);
+          detail::launch_normalize_rows<T>(resp.data(), nt, K, stream);
         } else if (im == init_method::RandomFromData) {
           RAFT_CUDA_TRY(cudaMemsetAsync(resp.data(), 0, sizeof(T) * (size_t)nt * K, stream));
-          detail::scatter_onehot_tile_kernel<T><<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(
-            rfd_idx.data(), K, t0, nt, resp.data());
+          detail::launch_scatter_onehot_tile<T>(rfd_idx.data(), K, t0, nt, resp.data(), stream);
         } else {
-          detail::labels_to_onehot_kernel<T><<<dim3((nt + 255) / 256), dim3(256), 0, stream>>>(
-            km_labels.data() + t0, nt, K, resp.data());
+          detail::launch_labels_to_onehot<T>(km_labels.data() + t0, nt, K, resp.data(), stream);
         }
         RAFT_CUDA_TRY(cudaPeekAtLastError());
       };
@@ -1061,17 +987,13 @@ void fit_impl(raft::resources const& handle,
 
   // recompute log_det for the best precisions_chol, derive precisions_, labels
   if (ct == covariance_type::FULL)
-    detail::log_det_full_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_full<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::TIED)
-    detail::log_det_tied_kernel<T>
-      <<<dim3(1), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_tied<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::DIAG)
-    detail::log_det_diag_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_diag<T>(precisions_chol, d, K, log_det.data(), stream);
   else
-    detail::log_det_spherical_kernel<T>
-      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_spherical<T>(precisions_chol, d, K, log_det.data(), stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   compute_precisions<T>(handle, params, precisions_chol, d, K, precisions);
@@ -1092,8 +1014,7 @@ void fit_impl(raft::resources const& handle,
               resp.data(),
               resp.data(),
               lpn.data());
-    detail::argmax_kernel<T>
-      <<<dim3((nt + 255) / 256), dim3(256), 0, stream>>>(resp.data(), nt, K, labels + t0);
+    detail::launch_argmax<T>(resp.data(), nt, K, labels + t0, stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 
@@ -1126,17 +1047,13 @@ void infer(raft::resources const& handle,
   rmm::device_uvector<T> log_det(K, stream);
 
   if (ct == covariance_type::FULL)
-    detail::log_det_full_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_full<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::TIED)
-    detail::log_det_tied_kernel<T>
-      <<<dim3(1), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_tied<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::DIAG)
-    detail::log_det_diag_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_diag<T>(precisions_chol, d, K, log_det.data(), stream);
   else
-    detail::log_det_spherical_kernel<T>
-      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_spherical<T>(precisions_chol, d, K, log_det.data(), stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   e_step<T>(handle,
@@ -1173,12 +1090,8 @@ void launch_estep_tiled(raft::resources const& handle,
                         T* log_prob = nullptr)
 {
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-  constexpr int FEAT  = 32;
-  constexpr int CELL  = (sizeof(T) == 4) ? 64 : 32;
-  constexpr int TPB   = 256;
-  int gb              = (n - 1) / TPB + 1;
-  detail::estep_tiled_kernel<T, CELL, FEAT, DIAG, WRITE_FULL><<<gb, TPB, 0, stream>>>(
-    X, means, prec_chol, const_k, n, d, K, log_prob_norm, labels, log_prob);
+  detail::launch_estep_tiled<T>(
+    X, means, prec_chol, const_k, n, d, K, DIAG, log_prob_norm, labels, log_prob, stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -1210,27 +1123,19 @@ void fused_score(raft::resources const& handle,
 
   rmm::device_uvector<T> log_det(K, stream);
   if (ct == covariance_type::FULL)
-    detail::log_det_full_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_full<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::TIED)
-    detail::log_det_tied_kernel<T>
-      <<<dim3(1), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_tied<T>(precisions_chol, d, K, log_det.data(), stream);
   else if (ct == covariance_type::DIAG)
-    detail::log_det_diag_kernel<T>
-      <<<dim3(K), dim3(REDUCE_BLOCK), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_diag<T>(precisions_chol, d, K, log_det.data(), stream);
   else
-    detail::log_det_spherical_kernel<T>
-      <<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(precisions_chol, d, K, log_det.data());
+    detail::launch_log_det_spherical<T>(precisions_chol, d, K, log_det.data(), stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   // Precompute the per-component constant once (avoids log() in the hot loop).
   rmm::device_uvector<T> const_k(K, stream);
-  detail::fused_const_kernel<T><<<dim3((K + 255) / 256), dim3(256), 0, stream>>>(
-    weights, log_det.data(), d, K, const_k.data());
+  detail::launch_fused_const<T>(weights, log_det.data(), d, K, const_k.data(), stream);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-
-  int threads = 256;
-  int rb      = (n - 1) / threads + 1;
 
   if (ct == covariance_type::SPHERICAL) {
     launch_estep_tiled<T, /* DIAG */ false>(
@@ -1245,7 +1150,8 @@ void fused_score(raft::resources const& handle,
     rmm::device_uvector<T> xt((size_t)n * d, stream);
     rmm::device_uvector<T> mut((size_t)K * d, stream);
     rmm::device_uvector<T> ones_pc(K, stream);
-    thrust::fill(thrust::cuda::par.on(stream), ones_pc.data(), ones_pc.data() + K, T(1));
+    detail::launch_fill_scalar<T>(ones_pc.data(), (size_t)K, T(1), stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
     T one = T(1), zero = T(0);
     // X̃ = X @ U  and  μ̃ = means @ U  (same GEMM convention as the E-step).
     raft::linalg::gemm(
@@ -1288,32 +1194,29 @@ void fused_score(raft::resources const& handle,
     rmm::device_uvector<T> rsum(n, stream);
     rmm::device_uvector<T> best_lp(labels ? n : 0, stream);
     T one = T(1), zero = T(0);
-    detail::fused_center_proj_kernel<T>
-      <<<(int)(((size_t)K * d + threads - 1) / threads), threads, 0, stream>>>(
-        precisions_chol, means, d, K, prec_pc, c.data());
+    detail::launch_fused_center_proj<T>(precisions_chol, means, d, K, prec_pc, c.data(), stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    detail::fused_lse_init_kernel<T><<<rb, threads, 0, stream>>>(
-      rmax.data(), rsum.data(), labels ? best_lp.data() : nullptr, labels, n);
+    detail::launch_fused_lse_init<T>(
+      rmax.data(), rsum.data(), labels ? best_lp.data() : nullptr, labels, n, stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
     for (int k = 0; k < K; ++k) {
       const T* pc_k = precisions_chol + (size_t)(prec_pc ? k : 0) * d * d;
       raft::linalg::gemm(
         handle, false, false, d, n, d, &one, pc_k, d, X, d, &zero, y.data(), d, stream);
-      detail::fused_fold_from_y_kernel<T>
-        <<<rb, threads, 0, stream>>>(y.data(),
-                                     const_k.data(),
-                                     c.data(),
-                                     n,
-                                     d,
-                                     k,
-                                     rmax.data(),
-                                     rsum.data(),
-                                     labels ? best_lp.data() : nullptr,
-                                     labels);
+      detail::launch_fused_fold_from_y<T>(y.data(),
+                                          const_k.data(),
+                                          c.data(),
+                                          n,
+                                          d,
+                                          k,
+                                          rmax.data(),
+                                          rsum.data(),
+                                          labels ? best_lp.data() : nullptr,
+                                          labels,
+                                          stream);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
     }
-    detail::fused_lse_finalize_kernel<T>
-      <<<rb, threads, 0, stream>>>(rmax.data(), rsum.data(), n, log_prob_norm);
+    detail::launch_fused_lse_finalize<T>(rmax.data(), rsum.data(), n, log_prob_norm, stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
   }
 }

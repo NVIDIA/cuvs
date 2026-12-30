@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cuda_runtime_api.h>
+#include <cuvs/core/export.hpp>
 #include <cuvs/neighbors/scann.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/mdarray.hpp>
@@ -12,7 +14,6 @@
 #include <raft/core/nvtx.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/serialize.hpp>
-#include <raft/linalg/map.cuh>
 
 #include "../../../util/kvikio_serialize.hpp"
 
@@ -47,6 +48,12 @@ void serialize_matrix(
 // When the primary and soar assignment are equal, the soar assignment should be -1
 // This is a helper for combining the primary and soar assignments into this format
 // and serializing it
+CUVS_EXPORT cudaError_t launch_interleave_scann_labels(const uint32_t* labels,
+                                                       const uint32_t* soar_labels,
+                                                       int* combined_labels,
+                                                       int64_t n_labels,
+                                                       cudaStream_t stream);
+
 template <typename IdxT>
 void save_labels(raft::resources const& res,
                  std::filesystem::path labels_path,
@@ -55,20 +62,11 @@ void save_labels(raft::resources const& res,
 {
   auto combined_labels = raft::make_device_vector<int, IdxT>(res, 2 * labels_view.extent(0));
 
-  raft::linalg::map_offset(
-    res, combined_labels.view(), [labels_view, soar_labels_view] __device__(size_t i) {
-      size_t label_type = i % 2;
-      size_t idx        = i / 2;
-
-      int label      = labels_view(idx);
-      int soar_label = soar_labels_view(idx);
-
-      if (label == soar_label) { soar_label = -1; }
-
-      if (label_type == 0) { return label; }
-
-      return soar_label;
-    });
+  RAFT_CUDA_TRY(launch_interleave_scann_labels(labels_view.data_handle(),
+                                               soar_labels_view.data_handle(),
+                                               combined_labels.data_handle(),
+                                               static_cast<int64_t>(labels_view.extent(0)),
+                                               raft::resource::get_cuda_stream(res).get()));
 
   cuvs::util::kvikio_ofstream labels_of(labels_path.string());
 

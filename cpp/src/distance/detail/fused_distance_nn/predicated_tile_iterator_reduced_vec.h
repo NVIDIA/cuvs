@@ -1,7 +1,7 @@
 // clang-format off
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2017 - 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
  */
 // clang-format on
@@ -53,10 +53,14 @@ gmem.
 
 #pragma once
 
+#include "helper_structs.cuh"
+
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
 #include <raft/core/kvp.hpp>
+
+#include <type_traits>
 
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/memory.h>
@@ -159,8 +163,19 @@ class PredicatedTileIteratorReducedVec {
     }
 
     CUTLASS_HOST_DEVICE
+    static int output_stride_bytes(EpilogueOpParams const& p)
+    {
+      if constexpr (std::is_same_v<decltype(p.red_op_),
+                                   cuvs::distance::detail::UnifiedFusedNNReduceOp<OutValT>>) {
+        return p.red_op_.output_element_bytes();
+      } else {
+        return int(sizeof(AccessType)) / kElementsPerAccess;
+      }
+    }
+
+    CUTLASS_HOST_DEVICE
     Params(Layout const& layout, EpilogueOpParams const& user_param_)
-      : PredicatedTileIteratorParams(int(sizeof(AccessType)) / kElementsPerAccess,
+      : PredicatedTileIteratorParams(output_stride_bytes(user_param_),
                                      make_OutputTileThreadMapDesc<ThreadMap>()),
         user_param(user_param_)
     {
@@ -369,7 +384,7 @@ class PredicatedTileIteratorReducedVec {
   CUTLASS_DEVICE
   PredicatedTileIteratorReducedVec(SharedStorage& shared_storage,
                                    Params const& params,
-                                   volatile Element* pointer,
+                                   volatile void* pointer,
                                    TensorCoord extent,
                                    int thread_idx,
                                    const bool do_gmem_reduction,
@@ -437,10 +452,16 @@ class PredicatedTileIteratorReducedVec {
       __syncthreads();
 
       if (row < total_rows) {
-        volatile Element* gmem_ptr = reinterpret_cast<volatile Element*>(first_tile_byte_pointer_);
-
         if ((block_start_row_first_tile_ + row) < extent_row_) {
-          user_params.red_op_(block_start_row_first_tile_ + row, (gmem_ptr + row), row_local_min);
+          if constexpr (std::is_same_v<decltype(user_params.red_op_),
+                                       cuvs::distance::detail::UnifiedFusedNNReduceOp<OutValT>>) {
+            user_params.red_op_.reduce_gmem(
+              block_start_row_first_tile_ + row, first_tile_byte_pointer_, row, row_local_min);
+          } else {
+            volatile Element* gmem_ptr =
+              reinterpret_cast<volatile Element*>(first_tile_byte_pointer_);
+            user_params.red_op_(block_start_row_first_tile_ + row, (gmem_ptr + row), row_local_min);
+          }
         }
       }
 

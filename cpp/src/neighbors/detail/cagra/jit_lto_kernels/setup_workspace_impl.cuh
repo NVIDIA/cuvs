@@ -5,11 +5,11 @@
 
 #pragma once
 
+#include "../../ann_mapping.cuh"
 #include "../../neighbors_device_intrinsics.cuh"
-#include "../compute_distance_standard-impl.cuh"
-#include "../compute_distance_standard.hpp"
-#include "../compute_distance_vpq-impl.cuh"
-#include "../compute_distance_vpq.hpp"
+#define CUVS_CAGRA_JIT_LTO_STANDALONE
+#include "../dataset_descriptor_device.cuh"
+#undef CUVS_CAGRA_JIT_LTO_STANDALONE
 #include "../device_memory_ops.hpp"
 
 #include <type_traits>
@@ -47,8 +47,9 @@ _RAFT_DEVICE __noinline__ auto setup_workspace_standard_impl(
     __syncthreads();
   }
 
-  uint32_t dim        = r->args.dim;
-  auto buf_len        = raft::round_up_safe<uint32_t>(dim, kDatasetBlockDim);
+  uint32_t dim = r->args.dim;
+  auto buf_len =
+    cuvs::neighbors::detail::jit_device::round_up_safe<uint32_t>(dim, kDatasetBlockDim);
   constexpr auto vlen = device::get_vlen<LOAD_T, DATA_T>();
   queries_ptr += dim * query_id;
   for (unsigned i = threadIdx.x; i < buf_len; i += blockDim.x) {

@@ -5,24 +5,25 @@
 
 #pragma once
 
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/nvtx.hpp"
-#include "../detail/ann_utils.cuh"
-#include "../ivf_common.cuh"                  // cuvs::neighbors::detail::ivf
+#include "../detail/ann_mapping.cuh"
+#include "ivf_flat_helpers.cuh"
 #include "ivf_flat_interleaved_scan_ext.cuh"  // interleaved_scan
+#include <cuvs/distance/distance.hpp>         // is_min_close, DistanceType
 #include <cuvs/neighbors/common.hpp>          // none_sample_filter
 #include <cuvs/neighbors/ivf_flat.hpp>        // cuvs::neighbors::ivf_flat::index
-
-#include "../detail/ann_utils.cuh"      // utils::mapping
-#include <cuvs/distance/distance.hpp>   // is_min_close, DistanceType
-#include <cuvs/selection/select_k.hpp>  // cuvs::selection::select_k
+#include <cuvs/selection/select_k.hpp>        // cuvs::selection::select_k
 #include <raft/core/error.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>  // raft::resources
-#include <raft/linalg/gemm.cuh>     // raft::linalg::gemm
-#include <raft/linalg/map.cuh>      // raft::linalg::map
-#include <raft/linalg/norm.cuh>     // raft::linalg::norm
-#include <raft/matrix/detail/select_warpsort.cuh>
+#include <raft/util/integer_utils.hpp>
+#include <rmm/device_uvector.hpp>
+
+#include <algorithm>
+#include <limits>
 
 #include <cuda/memory_resource>
 
@@ -34,7 +35,7 @@ using namespace cuvs::spatial::knn::detail;  // NOLINT
 
 auto RAFT_WEAK_FUNCTION is_local_topk_feasible(uint32_t k) -> bool
 {
-  return k <= raft::matrix::detail::select::warpsort::kMaxCapacity;
+  return k <= kMaxWarpsortCapacity;
 }
 
 template <typename T, typename AccT, typename IdxT, typename IvfSampleFilterT>
@@ -94,12 +95,8 @@ void search_impl(raft::resources const& handle,
   if constexpr (std::is_same_v<T, float>) {
     converted_queries_ptr = const_cast<float*>(queries);
   } else {
-    raft::linalg::map(
-      handle,
-      raft::make_device_vector_view<float>(converted_queries_ptr, n_queries * index.dim()),
-      utils::mapping<float>{},
-      raft::make_const_mdspan(
-        raft::make_device_vector_view<const T>(queries, n_queries * index.dim())));
+    convert_queries_to_float<T>(
+      handle, converted_queries_ptr, queries, static_cast<size_t>(n_queries) * index.dim());
   }
 
   float alpha = 1.0f;
@@ -111,30 +108,29 @@ void search_impl(raft::resources const& handle,
     case cuvs::distance::DistanceType::L2SqrtExpanded: {
       alpha = -2.0f;
       beta  = 1.0f;
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const float, IdxT, raft::row_major>(
-          converted_queries_ptr, static_cast<IdxT>(n_queries), static_cast<IdxT>(index.dim())),
-        raft::make_device_vector_view<float, IdxT>(query_norm_dev.data(),
-                                                   static_cast<IdxT>(n_queries)));
-      utils::outer_add(query_norm_dev.data(),
-                       (IdxT)n_queries,
-                       index.center_norms()->data_handle(),
-                       (IdxT)index.n_lists(),
-                       distance_buffer_dev.data(),
-                       stream);
+      cuvs::core::detail::row_l2_norm(handle,
+                                      converted_queries_ptr,
+                                      query_norm_dev.data(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(index.dim()),
+                                      false);
+      outer_add_float(query_norm_dev.data(),
+                      static_cast<int64_t>(n_queries),
+                      index.center_norms()->data_handle(),
+                      static_cast<int64_t>(index.n_lists()),
+                      distance_buffer_dev.data(),
+                      stream);
       RAFT_LOG_TRACE_VEC(index.center_norms()->data_handle(), std::min<uint32_t>(20, index.dim()));
       RAFT_LOG_TRACE_VEC(distance_buffer_dev.data(), std::min<uint32_t>(20, index.n_lists()));
       break;
     }
     case cuvs::distance::DistanceType::CosineExpanded: {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        handle,
-        raft::make_device_matrix_view<const float, IdxT, raft::row_major>(
-          converted_queries_ptr, static_cast<IdxT>(n_queries), static_cast<IdxT>(index.dim())),
-        raft::make_device_vector_view<float, IdxT>(query_norm_dev.data(),
-                                                   static_cast<IdxT>(n_queries)),
-        raft::sqrt_op{});
+      cuvs::core::detail::row_l2_norm(handle,
+                                      converted_queries_ptr,
+                                      query_norm_dev.data(),
+                                      static_cast<int64_t>(n_queries),
+                                      static_cast<int64_t>(index.dim()),
+                                      true);
       alpha = -1.0f;
       beta  = 0.0f;
       break;
@@ -145,39 +141,24 @@ void search_impl(raft::resources const& handle,
     }
   }
 
-  raft::linalg::gemm(handle,
-                     true,
-                     false,
-                     index.n_lists(),
-                     n_queries,
-                     index.dim(),
-                     &alpha,
-                     index.centers().data_handle(),
-                     index.dim(),
-                     converted_queries_ptr,
-                     index.dim(),
-                     &beta,
-                     distance_buffer_dev.data(),
-                     index.n_lists(),
-                     stream.get());
+  gemm_coarse_distances(handle,
+                        index.n_lists(),
+                        n_queries,
+                        index.dim(),
+                        alpha,
+                        index.centers().data_handle(),
+                        converted_queries_ptr,
+                        beta,
+                        distance_buffer_dev.data(),
+                        stream);
 
   if (effective_metric == cuvs::distance::DistanceType::CosineExpanded) {
-    auto n_lists                      = index.n_lists();
-    const auto* q_norm_ptr            = query_norm_dev.data();
-    const auto* index_center_norm_ptr = index.center_norms()->data_handle();
-    raft::linalg::map_offset(
-      handle,
-      distance_buffer_dev_view,
-      [=] __device__(const uint32_t idx, const float dist) {
-        const auto query   = idx / n_lists;
-        const auto cluster = idx % n_lists;
-        // A list whose k-means cluster ended up empty has a zero center. Define the cosine
-        // distance to a zero-norm vector as 1 (similarity 0), as IVF-SQ does: a NaN here is never
-        // selected, and with fewer finite lists than n_probes the probes get padded with list 0.
-        const auto denom = q_norm_ptr[query] * index_center_norm_ptr[cluster];
-        return denom > 0.0f ? dist / denom : 0.0f;
-      },
-      raft::make_const_mdspan(distance_buffer_dev_view));
+    normalize_cosine_coarse_distances(handle,
+                                      distance_buffer_dev.data(),
+                                      query_norm_dev.data(),
+                                      index.center_norms()->data_handle(),
+                                      n_queries,
+                                      index.n_lists());
   }
   RAFT_LOG_TRACE_VEC(distance_buffer_dev.data(), std::min<uint32_t>(20, index.n_lists()));
 
@@ -221,11 +202,13 @@ void search_impl(raft::resources const& handle,
   num_samples.resize(n_queries, stream);
   chunk_index.resize(n_queries_probes, stream);
 
-  ivf::detail::calc_chunk_indices::configure(n_probes, n_queries)(index.list_sizes().data_handle(),
-                                                                  coarse_indices_dev.data(),
-                                                                  chunk_index.data(),
-                                                                  num_samples.data(),
-                                                                  stream);
+  calc_chunk_indices_ivf(n_probes,
+                         n_queries,
+                         index.list_sizes().data_handle(),
+                         coarse_indices_dev.data(),
+                         chunk_index.data(),
+                         num_samples.data(),
+                         stream);
 
   auto distances_dev_ptr = distances;
 
@@ -278,12 +261,7 @@ void search_impl(raft::resources const& handle,
   // Without local top-k, the scan kernel writes cosine similarity and skips `post_process`.
   // Converting each value to 1 - similarity also maps the -inf of filtered samples to +inf.
   if (!manage_local_topk && effective_metric == cuvs::distance::DistanceType::CosineExpanded) {
-    auto distances_tmp_view = raft::make_device_vector_view<AccT, size_t>(distances_tmp_dev.data(),
-                                                                          distances_tmp_dev.size());
-    raft::linalg::map(handle,
-                      distances_tmp_view,
-                      raft::compose_op(raft::add_const_op<AccT>{1}, raft::mul_const_op<AccT>{-1}),
-                      raft::make_const_mdspan(distances_tmp_view));
+    convert_cosine_sim_to_dist(handle, distances_tmp_dev.data(), distances_tmp_dev.size());
   }
 
   // Merge topk values from different blocks
@@ -310,18 +288,30 @@ void search_impl(raft::resources const& handle,
   }
   if (!manage_local_topk) {
     // post process distances && neighbor IDs
-    ivf::detail::postprocess_distances(
+    postprocess_distances_float(
       handle, distances, distances, effective_metric, n_queries, k, 1.0, false);
   }
-  ivf::detail::postprocess_neighbors(neighbors,
-                                     neighbors_uint32,
-                                     index.inds_ptrs().data_handle(),
-                                     coarse_indices_dev.data(),
-                                     chunk_index.data(),
-                                     n_queries,
-                                     n_probes,
-                                     k,
-                                     stream);
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    postprocess_neighbors_i64(neighbors,
+                              neighbors_uint32,
+                              index.inds_ptrs().data_handle(),
+                              coarse_indices_dev.data(),
+                              chunk_index.data(),
+                              n_queries,
+                              n_probes,
+                              k,
+                              stream);
+  } else {
+    postprocess_neighbors_u32(neighbors,
+                              neighbors_uint32,
+                              index.inds_ptrs().data_handle(),
+                              coarse_indices_dev.data(),
+                              chunk_index.data(),
+                              n_queries,
+                              n_probes,
+                              k,
+                              stream);
+  }
 }
 
 /** See cuvs::neighbors::ivf_flat::search docs */
@@ -349,8 +339,8 @@ inline void search_with_filtering(raft::resources const& handle,
 
   uint32_t max_samples = 0;
   if (!manage_local_topk) {
-    IdxT ms = raft::Pow2<128 / sizeof(float)>::roundUp(
-      std::max<IdxT>(index.accum_sorted_sizes()(n_probes), k));
+    IdxT ms = raft::round_up_safe<IdxT>(std::max<IdxT>(index.accum_sorted_sizes()(n_probes), k),
+                                        128 / sizeof(float));
     RAFT_EXPECTS(ms <= IdxT(std::numeric_limits<uint32_t>::max()),
                  "The maximum sample size is too big.");
     max_samples = ms;
@@ -369,7 +359,7 @@ inline void search_with_filtering(raft::resources const& handle,
     std::min<uint32_t>(n_queries, raft::div_rounding_up_safe(max_ws_size, ws_size_per_query));
 
   for (uint32_t offset_q = 0; offset_q < n_queries; offset_q += max_queries) {
-    uint32_t queries_batch = raft::min(max_queries, n_queries - offset_q);
+    uint32_t queries_batch = std::min(max_queries, n_queries - offset_q);
 
     search_impl<T, float, IdxT, IvfSampleFilterT>(
       handle,

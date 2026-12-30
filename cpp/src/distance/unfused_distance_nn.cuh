@@ -9,10 +9,16 @@
 #pragma once
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda/std/limits>
+#include <cuda_fp16.h>
+#include <math_constants.h>
 
+#include <raft/core/kvp.hpp>
+#include <raft/core/math.hpp>
 #include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
 
 namespace cuvs {
 namespace distance {
@@ -53,19 +59,19 @@ struct Reducer {
   __device__ AccT operator()(const AccT& a, const AccT& b) { return a < b ? a : b; }
 };
 
-template <typename DataT, typename AccT, typename OutT, typename IdxT, int TPB, DistanceType metric>
-__global__ void reduce_min_kernel(OutT* out,
+template <typename AccT, typename IdxT, int TPB>
+__global__ void reduce_min_kernel(raft::KeyValuePair<IdxT, AccT>* out_kvp,
+                                  AccT* out_scalar,
                                   const AccT* z,
                                   const AccT* x_norm,
                                   const AccT* y_norm,
                                   IdxT m,
                                   IdxT n,
+                                  bool is_cosine,
                                   bool is_sqrt,
                                   bool initOutBuffer)
 {
-  IdxT tid = threadIdx.x + blockIdx.x * blockDim.x;
-  IdxT row = blockIdx.x;
-
+  IdxT row        = blockIdx.x;
   AccT x_norm_row = x_norm[row];
 
   typedef raft::KeyValuePair<IdxT, AccT> KVType;
@@ -74,21 +80,25 @@ __global__ void reduce_min_kernel(OutT* out,
   thread_min.value = max_val<AccT>();
   thread_min.key   = max_val<IdxT>();
 
-  for (IdxT col = threadIdx.x; col < n; col += TPB) {
-    AccT dist = 0.0;
-
-    if constexpr (metric == DistanceType::L2SqrtExpanded || metric == DistanceType::L2Expanded) {
-      dist = x_norm_row + y_norm[col] - AccT(2) * z[row * n + col];
+  if (!is_cosine) {
+    for (IdxT col = threadIdx.x; col < n; col += TPB) {
+      AccT dist = x_norm_row + y_norm[col] - AccT(2) * z[row * n + col];
       // GEMM round-off can produce slightly negative expanded distances; clamp to zero.
       dist = (dist > AccT(0)) ? dist : AccT(0);
-    } else if constexpr (metric == DistanceType::CosineExpanded) {
+      if (dist < thread_min.value) {
+        thread_min.value = dist;
+        thread_min.key   = col;
+      }
+    }
+  } else {
+    for (IdxT col = threadIdx.x; col < n; col += TPB) {
       // Cosine distance involving any zero-norm vector is defined as 1.
       const AccT denom = x_norm_row * y_norm[col];
-      dist             = denom > AccT(0) ? AccT(1.0) - (z[row * n + col] / denom) : AccT(1.0);
-    }
-    if (dist < thread_min.value) {
-      thread_min.value = dist;
-      thread_min.key   = col;
+      const AccT dist  = denom > AccT(0) ? AccT(1.0) - (z[row * n + col] / denom) : AccT(1.0);
+      if (dist < thread_min.value) {
+        thread_min.value = dist;
+        thread_min.key   = col;
+      }
     }
   }
 
@@ -100,17 +110,18 @@ __global__ void reduce_min_kernel(OutT* out,
     if (is_sqrt) {
       block_result.value = raft::sqrt(block_result.value > AccT(0) ? block_result.value : AccT(0));
     }
-    if constexpr (std::is_same_v<OutT, KVType>) {
-      if (initOutBuffer == true) {
-        out[row] = block_result;
+    if (out_kvp != nullptr) {
+      if (initOutBuffer) {
+        out_kvp[row] = block_result;
       } else {
-        out[row] = block_result.value < out[row].value ? block_result : out[row];
+        out_kvp[row] = block_result.value < out_kvp[row].value ? block_result : out_kvp[row];
       }
     } else {
-      if (initOutBuffer == true) {
-        out[row] = block_result.value;
+      if (initOutBuffer) {
+        out_scalar[row] = block_result.value;
       } else {
-        out[row] = block_result.value < out[row] ? block_result.value : out[row];
+        out_scalar[row] =
+          block_result.value < out_scalar[row] ? block_result.value : out_scalar[row];
       }
     }
   }
@@ -154,11 +165,19 @@ void reduce_min(raft::resources const& handle,
                 bool initOutBuffer)
 {
   const auto stream = raft::resource::get_cuda_stream(handle);
-  const int TPB     = 128;
-
-  int blocks = m;
-  reduce_min_kernel<DataT, AccT, OutT, IdxT, TPB, metric>
-    <<<blocks, TPB, 0, stream.get()>>>(out, z, x_norm, y_norm, m, n, is_sqrt, initOutBuffer);
+  constexpr int TPB = 128;
+  using KVType      = raft::KeyValuePair<IdxT, AccT>;
+  KVType* out_kvp   = nullptr;
+  AccT* out_scalar  = nullptr;
+  if constexpr (std::is_same_v<OutT, KVType>) {
+    out_kvp = out;
+  } else {
+    out_scalar = out;
+  }
+  const bool is_cosine = (metric == DistanceType::CosineExpanded);
+  int blocks           = m;
+  reduce_min_kernel<AccT, IdxT, TPB><<<blocks, TPB, 0, stream.get()>>>(
+    out_kvp, out_scalar, z, x_norm, y_norm, m, n, is_cosine, is_sqrt, initOutBuffer);
   RAFT_CUDA_TRY(cudaGetLastError());
 }
 
@@ -303,11 +322,8 @@ void unfusedDistanceNNMinReduce(raft::resources const& handle,
            (metric == DistanceType::L2SqrtExpanded),
          "Only cosine and L2 distance types are supported");
 
-  if (metric == DistanceType::L2Expanded) {
+  if (metric == DistanceType::L2Expanded || metric == DistanceType::L2SqrtExpanded) {
     reduce_min<DataT, AccT, OutT, IdxT, DistanceType::L2Expanded>(
-      handle, min, (AccT*)workspace, xn, yn, m, n, is_sqrt, initOutBuffer);
-  } else if (metric == DistanceType::L2SqrtExpanded) {
-    reduce_min<DataT, AccT, OutT, IdxT, DistanceType::L2SqrtExpanded>(
       handle, min, (AccT*)workspace, xn, yn, m, n, is_sqrt, initOutBuffer);
   } else if (metric == DistanceType::CosineExpanded) {
     reduce_min<DataT, AccT, OutT, IdxT, DistanceType::CosineExpanded>(

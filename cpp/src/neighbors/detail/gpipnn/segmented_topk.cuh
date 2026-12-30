@@ -685,14 +685,8 @@ inline void segmented_topk(
                           out_dists.has_value() ? out_dists->data_handle() : nullptr,
                           out_cand_slots.has_value() ? out_cand_slots->data_handle() : nullptr);
     };
-    if (k <= 1) {
-      select(std::integral_constant<int, 1>{});
-    } else if (k <= 2) {
-      select(std::integral_constant<int, 2>{});
-    } else if (k <= 4) {
+    if (k <= 4) {
       select(std::integral_constant<int, 4>{});
-    } else if (k <= 8) {
-      select(std::integral_constant<int, 8>{});
     } else if (k <= 16) {
       select(std::integral_constant<int, 16>{});
     } else {

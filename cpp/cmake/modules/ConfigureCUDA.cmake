@@ -43,6 +43,27 @@ list(APPEND CUVS_CUDA_FLAGS "-DCUDA_API_PER_THREAD_DEFAULT_STREAM")
 # make sure we produce smallest binary size
 include(${rapids-cmake-dir}/cuda/enable_fatbin_compression.cmake)
 rapids_cuda_enable_fatbin_compression(VARIABLE CUVS_CUDA_FLAGS TUNE_FOR rapids)
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL
+                                                13.0
+)
+  list(LENGTH CMAKE_CUDA_ARCHITECTURES _cuvs_num_cuda_archs)
+  if(_cuvs_num_cuda_archs GREATER 1)
+    list(APPEND CUVS_CUDA_FLAGS -Xfatbin=--concat)
+  endif()
+endif()
+
+if(CMAKE_CUDA_ARCHITECTURES)
+  set(_cuvs_has_pre_ampere_arch OFF)
+  foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    string(REGEX MATCH "^[0-9]+" _arch_num "${_arch}")
+    if(_arch_num STREQUAL "" OR _arch_num LESS 80)
+      set(_cuvs_has_pre_ampere_arch ON)
+    endif()
+  endforeach()
+  if(NOT _cuvs_has_pre_ampere_arch)
+    list(APPEND CUVS_CUDA_FLAGS -DCUVS_DISABLE_PRE_AMPERE_FUSED_NN)
+  endif()
+endif()
 
 # Option to enable line info in CUDA device compilation to allow introspection when profiling /
 # memchecking

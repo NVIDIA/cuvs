@@ -73,6 +73,7 @@ wheel.install-dir = "libcuvs"
 wheel.packages = ["libcuvs"]
 wheel.py-api = "py3"
 install.components = ["cuvs_cpp_headers", "cuvs", "cuvs_shared", "c_api", "hnswlib"]
+install.strip = true
 
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"

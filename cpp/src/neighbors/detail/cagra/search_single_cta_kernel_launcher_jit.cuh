@@ -14,6 +14,7 @@
 #include "hashmap.hpp"
 #include "jit_lto_kernels/cagra_jit_launcher_factory.hpp"
 #include "jit_lto_kernels/kernel_def.hpp"
+#include "jit_lto_kernels/search_single_cta_persistent_types.cuh"
 #include "multi_partition_desc.hpp"
 #include "sample_filter_utils.cuh"  // For CagraSampleFilterWithQueryIdOffset
 #include "search_plan.cuh"          // For search_params
@@ -22,7 +23,6 @@
 
 #include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
-#include <raft/util/pow2_utils.cuh>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
@@ -485,15 +485,12 @@ struct alignas(kCacheLineBytes) launcher_jit_t {
 };
 
 // JIT persistent runner - uses rtcx::algorithm_launcher instead of kernel function pointer
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          typename SourceIndexT,
-          typename SampleFilterT>
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
 struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runner_base_t {
-  using index_type    = IndexT;
-  using distance_type = DistanceT;
-  using data_type     = DataT;
+  using index_type         = IndexT;
+  using distance_type      = DistanceT;
+  using data_type          = DataT;
+  using launcher_factory_t = std::function<std::shared_ptr<rtcx::algorithm_launcher>()>;
   // Must match job_desc_t<job_desc_traits<...>> in kernel_def.hpp / persistent kernel.
   using job_desc_type = job_desc_t<job_desc_traits<DataT, IndexT, DistanceT>>;
 
@@ -512,7 +509,7 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     std::reference_wrapper<const dataset_descriptor_host<DataT, IndexT, DistanceT>> dataset_desc,
     raft::device_matrix_view<const index_type, int64_t, raft::row_major> graph,
     const SourceIndexT* source_indices_ptr,
-    uint32_t max_candidates,
+    uint32_t /* max_candidates */,
     uint32_t num_itopk_candidates,
     uint32_t block_size,
     uint32_t smem_size,
@@ -522,19 +519,20 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     uint32_t num_random_samplings,
     uint64_t rand_xor_mask,
     uint32_t num_seeds,
-    uint32_t max_itopk,
+    uint32_t /* max_itopk */,
     size_t itopk_size,
     size_t search_width,
     size_t min_iterations,
     size_t max_iterations,
-    SampleFilterT sample_filter,
+    uint64_t filter_key,
+    cagra_sample_filter<SourceIndexT> /* filter_payload */,
+    launcher_factory_t const& /* make_launcher */,
     float persistent_lifetime,
     float persistent_device_usage,
     bool topk_by_bitonic_sort,
     bool bitonic_sort_and_merge_multi_warps) -> uint64_t
   {
     (void)small_hash_bitlen;
-    const uint64_t filter_key = cagra_sample_filter_hash<SourceIndexT>(sample_filter);
     const uint64_t bitonic_key =
       (topk_by_bitonic_sort ? 1ULL : 0ULL) ^ (bitonic_sort_and_merge_multi_warps ? 2ULL : 0ULL);
     return uint64_t(graph.data_handle()) ^ uint64_t(source_indices_ptr) ^
@@ -543,26 +541,6 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
            num_seeds ^ itopk_size ^ search_width ^ min_iterations ^ max_iterations ^
            uint64_t(persistent_lifetime * 1000) ^ uint64_t(persistent_device_usage * 1000) ^
            bitonic_key ^ filter_key;
-  }
-
-  static auto make_persistent_launcher(
-    const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
-    bool topk_by_bitonic_sort,
-    bool bitonic_sort_and_merge_multi_warps,
-    SampleFilterT sample_filter) -> std::shared_ptr<rtcx::algorithm_launcher>
-  {
-    auto launcher = make_cagra_single_cta_jit_launcher<DataT,
-                                                       IndexT,
-                                                       DistanceT,
-                                                       SourceIndexT,
-                                                       sample_filter_jit_tag_t<SampleFilterT>>(
-      dataset_desc,
-      topk_by_bitonic_sort,
-      bitonic_sort_and_merge_multi_warps,
-      true /* persistent */,
-      make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
-    if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA persistent search kernel"); }
-    return launcher;
   }
 
   persistent_runner_jit_t(
@@ -584,16 +562,15 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     size_t search_width,
     size_t min_iterations,
     size_t max_iterations,
-    SampleFilterT sample_filter,
+    uint64_t filter_key,
+    cagra_sample_filter<SourceIndexT> filter_payload_arg,
+    launcher_factory_t make_launcher,
     float persistent_lifetime,
     float persistent_device_usage,
     bool topk_by_bitonic_sort,
     bool bitonic_sort_and_merge_multi_warps)
     : persistent_runner_base_t{persistent_lifetime},
-      launcher{make_persistent_launcher(dataset_desc.get(),
-                                        topk_by_bitonic_sort,
-                                        bitonic_sort_and_merge_multi_warps,
-                                        sample_filter)},
+      launcher{make_launcher()},
       block_size{block_size},
       worker_handles(0, stream, worker_handles_mr),
       job_descriptors(kMaxJobsNum, stream, job_descriptor_mr),
@@ -618,13 +595,16 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
                                           search_width,
                                           min_iterations,
                                           max_iterations,
-                                          sample_filter,
+                                          filter_key,
+                                          filter_payload_arg,
+                                          make_launcher,
                                           persistent_lifetime,
                                           persistent_device_usage,
                                           topk_by_bitonic_sort,
-                                          bitonic_sort_and_merge_multi_warps))
+                                          bitonic_sort_and_merge_multi_warps)),
+      filter_payload{filter_payload_arg}
   {
-    this->filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+    if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA persistent search kernel"); }
     const uint32_t query_id_offset = filter_payload.query_id_offset;
 
     // set kernel launch parameters
@@ -663,13 +643,7 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
       hashmap_ptr = hashmap.data();
     }
 
-    // Prepare kernel arguments
-    // Get the device descriptor pointer - kernel will use the concrete type from template
-    const auto* dev_desc = dataset_desc.get().dev_ptr(stream);
-
-    // These arguments are wider than the kernel parameters they feed; the casts record the
-    // intentional narrowing. graph.extent() and hash_bitlen are int64_t, and the iteration and
-    // hash sizes are size_t.
+    const auto* dev_desc                         = dataset_desc.get().dev_ptr(stream);
     const uint32_t graph_degree_u32              = static_cast<uint32_t>(graph.extent(1));
     const uint32_t hash_bitlen_u32               = static_cast<uint32_t>(hash_bitlen);
     const uint32_t small_hash_bitlen_u32         = static_cast<uint32_t>(small_hash_bitlen);
@@ -681,8 +655,6 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
 
     const IndexT* seed_ptr_arg            = nullptr;
     uint32_t* num_executed_iterations_arg = nullptr;
-    // The persistent kernel synchronizes across the whole grid, hence the cooperative launch; its
-    // grid size comes from the occupancy query in calc_coop_grid_size.
     raft::launch_kernel(
       {stream, static_cast<std::size_t>(smem_size), false, {raft::cooperative()}},
       gs,
@@ -784,6 +756,170 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
   }
 };
 
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
+void select_and_run_non_persistent_impl(
+  std::shared_ptr<rtcx::algorithm_launcher> const& launcher,
+  cagra_sample_filter<SourceIndexT> filter_payload,
+  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+  raft::device_matrix_view<const IndexT, int64_t, raft::row_major> graph,
+  const SourceIndexT* source_indices_ptr,
+  uintptr_t topk_indices_ptr,
+  DistanceT* topk_distances_ptr,
+  const DataT* queries_ptr,
+  uint32_t num_queries,
+  const IndexT* dev_seed_ptr,
+  uint32_t* num_executed_iterations,
+  const search_params& ps,
+  uint32_t topk,
+  uint32_t max_candidates,
+  uint32_t max_itopk,
+  uint32_t block_size,
+  uint32_t smem_size,
+  int64_t hash_bitlen,
+  IndexT* hashmap_ptr,
+  size_t small_hash_bitlen,
+  size_t small_hash_reset_interval,
+  uint32_t num_seeds,
+  cudaStream_t stream)
+{
+  if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
+
+  const auto* dev_desc                         = dataset_desc.dev_ptr(stream);
+  const uint32_t query_id_offset               = filter_payload.query_id_offset;
+  const uint32_t graph_degree_u32              = static_cast<uint32_t>(graph.extent(1));
+  const uint32_t hash_bitlen_u32               = static_cast<uint32_t>(hash_bitlen);
+  const uint32_t small_hash_bitlen_u32         = static_cast<uint32_t>(small_hash_bitlen);
+  const uint32_t small_hash_reset_interval_u32 = static_cast<uint32_t>(small_hash_reset_interval);
+  const uint32_t itopk_size_u32                = static_cast<uint32_t>(ps.itopk_size);
+  const uint32_t search_width_u32              = static_cast<uint32_t>(ps.search_width);
+  const uint32_t min_iterations_u32            = static_cast<uint32_t>(ps.min_iterations);
+  const uint32_t max_iterations_u32            = static_cast<uint32_t>(ps.max_iterations);
+
+  dim3 grid(1, num_queries, 1);
+  dim3 block(block_size, 1, 1);
+
+  RAFT_LOG_DEBUG(
+    "Launching JIT kernel with %u threads, %u blocks, %u smem", block_size, num_queries, smem_size);
+
+  using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
+  auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
+
+  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<kernel_t>(
+    smem_size,
+    [&] {
+      raft::launch_kernel({stream, static_cast<std::size_t>(smem_size)},
+                          grid,
+                          block,
+                          kernel,
+                          topk_indices_ptr,
+                          topk_distances_ptr,
+                          topk,
+                          queries_ptr,
+                          graph.data_handle(),
+                          graph_degree_u32,
+                          source_indices_ptr,
+                          ps.num_random_samplings,
+                          ps.rand_xor_mask,
+                          dev_seed_ptr,
+                          num_seeds,
+                          hashmap_ptr,
+                          max_candidates,
+                          max_itopk,
+                          itopk_size_u32,
+                          search_width_u32,
+                          min_iterations_u32,
+                          max_iterations_u32,
+                          num_executed_iterations,
+                          hash_bitlen_u32,
+                          small_hash_bitlen_u32,
+                          small_hash_reset_interval_u32,
+                          query_id_offset,
+                          dev_desc,
+                          static_cast<IndexT>(graph.extent(0)),
+                          filter_payload);
+    },
+    kernel.handle);
+}
+
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
+void select_and_run_persistent_impl(
+  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+  raft::device_matrix_view<const IndexT, int64_t, raft::row_major> graph,
+  const SourceIndexT* source_indices_ptr,
+  uintptr_t topk_indices_ptr,
+  DistanceT* topk_distances_ptr,
+  const DataT* queries_ptr,
+  uint32_t num_queries,
+  const search_params& ps,
+  uint32_t topk,
+  uint32_t max_candidates,
+  uint32_t num_itopk_candidates,
+  uint32_t max_itopk,
+  uint32_t block_size,
+  uint32_t smem_size,
+  int64_t hash_bitlen,
+  size_t small_hash_bitlen,
+  size_t small_hash_reset_interval,
+  uint32_t num_seeds,
+  bool topk_by_bitonic_sort,
+  bool bitonic_sort_and_merge_multi_warps,
+  uint64_t filter_key,
+  cagra_sample_filter<SourceIndexT> filter_payload,
+  cagra_jit_filter_kind_t filter_kind,
+  std::optional<cuvs::neighbors::filtering::udf_filter> udf_filter,
+  cudaStream_t stream)
+{
+  using runner_type = persistent_runner_jit_t<DataT, IndexT, DistanceT, SourceIndexT>;
+
+  // Ensure device descriptor is initialized on every search (including runner cache hits).
+  (void)dataset_desc.dev_ptr(stream);
+
+  const auto jit_desc = make_cagra_jit_desc<DataT, IndexT, DistanceT, SourceIndexT>(dataset_desc);
+  typename runner_type::launcher_factory_t make_launcher = [jit_desc,
+                                                            filter_kind,
+                                                            topk_by_bitonic_sort,
+                                                            bitonic_sort_and_merge_multi_warps,
+                                                            udf_filter = std::move(udf_filter)]() {
+    std::unique_ptr<rtcx::udf_fatbin_fragment> udf_frag;
+    if (udf_filter.has_value()) {
+      udf_frag = make_cagra_sample_filter_udf_fragment<SourceIndexT>(*udf_filter);
+    }
+    return make_cagra_single_cta_jit_launcher_impl(jit_desc,
+                                                   filter_kind,
+                                                   topk_by_bitonic_sort,
+                                                   bitonic_sort_and_merge_multi_warps,
+                                                   true /* persistent */,
+                                                   std::move(udf_frag));
+  };
+
+  get_runner_jit<runner_type>(std::cref(dataset_desc),
+                              graph,
+                              source_indices_ptr,
+                              max_candidates,
+                              num_itopk_candidates,
+                              block_size,
+                              smem_size,
+                              hash_bitlen,
+                              small_hash_bitlen,
+                              small_hash_reset_interval,
+                              ps.num_random_samplings,
+                              ps.rand_xor_mask,
+                              num_seeds,
+                              max_itopk,
+                              ps.itopk_size,
+                              ps.search_width,
+                              ps.min_iterations,
+                              ps.max_iterations,
+                              filter_key,
+                              filter_payload,
+                              make_launcher,
+                              ps.persistent_lifetime,
+                              ps.persistent_device_usage,
+                              topk_by_bitonic_sort,
+                              bitonic_sort_and_merge_multi_warps)
+    ->launch(topk_indices_ptr, topk_distances_ptr, queries_ptr, num_queries, topk);
+}
+
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
@@ -815,140 +951,88 @@ void select_and_run(
   const SourceIndexT* source_indices_ptr =
     source_indices.has_value() ? source_indices->data_handle() : nullptr;
 
-  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
-  const uint32_t query_id_offset = filter_payload.query_id_offset;
+  const auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
 
-  // Use common logic to compute launch config
   auto config             = compute_launch_config(num_itopk_candidates, ps.itopk_size, block_size);
   uint32_t max_candidates = config.max_candidates;
   uint32_t max_itopk      = config.max_itopk;
   bool topk_by_bitonic_sort               = config.topk_by_bitonic_sort;
   bool bitonic_sort_and_merge_multi_warps = config.bitonic_sort_and_merge_multi_warps;
 
-  // Handle persistent kernels
   if (ps.persistent) {
-    // Use persistent runner for JIT kernels
-    using runner_type =
-      persistent_runner_jit_t<DataT, IndexT, DistanceT, SourceIndexT, SampleFilterT>;
-
-    // Ensure device descriptor is initialized on every search (including runner cache hits).
-    (void)dataset_desc.dev_ptr(stream);
-
-    // Launcher is built inside persistent_runner_jit_t only on cache miss (new runner).
-    get_runner_jit<runner_type>(std::cref(dataset_desc),
-                                graph,
-                                source_indices_ptr,
-                                max_candidates,
-                                num_itopk_candidates,
-                                block_size,
-                                smem_size,
-                                hash_bitlen,
-                                small_hash_bitlen,
-                                small_hash_reset_interval,
-                                ps.num_random_samplings,
-                                ps.rand_xor_mask,
-                                num_seeds,
-                                max_itopk,
-                                ps.itopk_size,
-                                ps.search_width,
-                                ps.min_iterations,
-                                ps.max_iterations,
-                                sample_filter,
-                                ps.persistent_lifetime,
-                                ps.persistent_device_usage,
-                                topk_by_bitonic_sort,
-                                bitonic_sort_and_merge_multi_warps)
-      ->launch(topk_indices_ptr, topk_distances_ptr, queries_ptr, num_queries, topk);
-    return;
-  } else {
-    std::shared_ptr<rtcx::algorithm_launcher> launcher =
-      make_cagra_single_cta_jit_launcher<DataT,
-                                         IndexT,
-                                         DistanceT,
-                                         SourceIndexT,
-                                         sample_filter_jit_tag_t<SampleFilterT>>(
-        dataset_desc,
-        topk_by_bitonic_sort,
-        bitonic_sort_and_merge_multi_warps,
-        false /* persistent */,
-        make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
-    if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
-
-    // Get the device descriptor pointer - dev_ptr() initializes it if needed
-    const auto* dev_desc = dataset_desc.dev_ptr(stream);
-
-    // These arguments are wider than the kernel parameters they feed; the casts record the
-    // intentional narrowing. graph.extent() and hash_bitlen are int64_t, and the ps sizes and
-    // small_hash_* values are size_t.
-    const uint32_t graph_degree_u32              = static_cast<uint32_t>(graph.extent(1));
-    const uint32_t hash_bitlen_u32               = static_cast<uint32_t>(hash_bitlen);
-    const uint32_t small_hash_bitlen_u32         = static_cast<uint32_t>(small_hash_bitlen);
-    const uint32_t small_hash_reset_interval_u32 = static_cast<uint32_t>(small_hash_reset_interval);
-    const uint32_t itopk_size_u32                = static_cast<uint32_t>(ps.itopk_size);
-    const uint32_t search_width_u32              = static_cast<uint32_t>(ps.search_width);
-    const uint32_t min_iterations_u32            = static_cast<uint32_t>(ps.min_iterations);
-    const uint32_t max_iterations_u32            = static_cast<uint32_t>(ps.max_iterations);
-
-    dim3 grid(1, num_queries, 1);
-    dim3 block(block_size, 1, 1);
-
-    RAFT_LOG_DEBUG("Launching JIT kernel with %u threads, %u blocks, %u smem",
-                   block_size,
-                   num_queries,
-                   smem_size);
-
-    using kernel_t = search_single_cta_kernel_func_t<DataT, IndexT, DistanceT, SourceIndexT>;
-    auto kernel    = raft::kernel_ref<kernel_t>{launcher->get_kernel()};
-
-    cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<kernel_t>(
+    const uint64_t filter_key = cagra_sample_filter_hash<SourceIndexT>(sample_filter);
+    std::optional<cuvs::neighbors::filtering::udf_filter> udf_opt;
+    if (const auto* udf = get_cagra_udf_filter(sample_filter); udf != nullptr) { udf_opt = *udf; }
+    select_and_run_persistent_impl<DataT, IndexT, DistanceT, SourceIndexT>(
+      dataset_desc,
+      graph,
+      source_indices_ptr,
+      topk_indices_ptr,
+      topk_distances_ptr,
+      queries_ptr,
+      num_queries,
+      ps,
+      topk,
+      max_candidates,
+      num_itopk_candidates,
+      max_itopk,
+      block_size,
       smem_size,
-      [&] {
-        raft::launch_kernel({stream, static_cast<std::size_t>(smem_size)},
-                            grid,
-                            block,
-                            kernel,
-                            topk_indices_ptr,
-                            topk_distances_ptr,
-                            topk,
-                            queries_ptr,
-                            graph.data_handle(),
-                            graph_degree_u32,
-                            source_indices_ptr,
-                            ps.num_random_samplings,
-                            ps.rand_xor_mask,
-                            dev_seed_ptr,
-                            num_seeds,
-                            hashmap_ptr,
-                            max_candidates,
-                            max_itopk,
-                            itopk_size_u32,
-                            search_width_u32,
-                            min_iterations_u32,
-                            max_iterations_u32,
-                            num_executed_iterations,
-                            hash_bitlen_u32,
-                            small_hash_bitlen_u32,
-                            small_hash_reset_interval_u32,
-                            query_id_offset,
-                            dev_desc,
-                            static_cast<IndexT>(graph.extent(0)),
-                            filter_payload);
-      },
-      kernel.handle);
+      hash_bitlen,
+      small_hash_bitlen,
+      small_hash_reset_interval,
+      num_seeds,
+      topk_by_bitonic_sort,
+      bitonic_sort_and_merge_multi_warps,
+      filter_key,
+      filter_payload,
+      to_cagra_jit_filter_kind<sample_filter_jit_tag_t<SampleFilterT>>(),
+      std::move(udf_opt),
+      stream);
+    return;
   }
+
+  auto launcher = make_cagra_single_cta_jit_launcher<DataT,
+                                                     IndexT,
+                                                     DistanceT,
+                                                     SourceIndexT,
+                                                     sample_filter_jit_tag_t<SampleFilterT>>(
+    dataset_desc,
+    topk_by_bitonic_sort,
+    bitonic_sort_and_merge_multi_warps,
+    false /* persistent */,
+    make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
+
+  select_and_run_non_persistent_impl<DataT, IndexT, DistanceT, SourceIndexT>(
+    launcher,
+    filter_payload,
+    dataset_desc,
+    graph,
+    source_indices_ptr,
+    topk_indices_ptr,
+    topk_distances_ptr,
+    queries_ptr,
+    num_queries,
+    dev_seed_ptr,
+    num_executed_iterations,
+    ps,
+    topk,
+    max_candidates,
+    max_itopk,
+    block_size,
+    smem_size,
+    hash_bitlen,
+    hashmap_ptr,
+    small_hash_bitlen,
+    small_hash_reset_interval,
+    num_seeds,
+    stream);
 }
 
-// Multi-partition launcher. Drives `search_single_cta_mp` with a 3D grid
-// (1, num_queries, num_partitions). `ref_dataset_desc` is used only for JIT tag dispatch and
-// must be representative of every partition's descriptor. Per-partition device descriptors and
-// graphs are read from `partition_descs` by the kernel itself.
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          typename SourceIndexT,
-          typename SampleFilterT>
-void select_and_run_multi_partition(
-  const dataset_descriptor_host<DataT, IndexT, DistanceT>& ref_dataset_desc,
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
+void select_and_run_multi_partition_impl(
+  std::shared_ptr<rtcx::algorithm_launcher> const& launcher,
+  uint32_t query_id_offset,
   const multi_partition_desc_t<DataT, IndexT, DistanceT>* partition_descs,
   uint32_t num_partitions,
   const DataT* queries_ptr,
@@ -957,36 +1041,18 @@ void select_and_run_multi_partition(
   DistanceT* intermediate_distances_ptr,
   const search_params& ps,
   uint32_t topk,
-  uint32_t num_itopk_candidates,
+  uint32_t max_candidates,
+  uint32_t max_itopk,
   uint32_t block_size,
   uint32_t smem_size,
   int64_t hash_bitlen,
   IndexT* hashmap_ptr,
   size_t small_hash_bitlen,
   size_t small_hash_reset_interval,
-  SampleFilterT sample_filter,
   cudaStream_t stream)
 {
-  // The per-partition bitset views live in the partition descriptors (filled in cagra_search.cuh).
-  const uint32_t query_id_offset = cagra_filter_query_id_offset(sample_filter);
-
-  auto config             = compute_launch_config(num_itopk_candidates, ps.itopk_size, block_size);
-  uint32_t max_candidates = config.max_candidates;
-  uint32_t max_itopk      = config.max_itopk;
-  bool topk_by_bitonic_sort               = config.topk_by_bitonic_sort;
-  bool bitonic_sort_and_merge_multi_warps = config.bitonic_sort_and_merge_multi_warps;
-
-  std::shared_ptr<rtcx::algorithm_launcher> launcher =
-    make_cagra_single_cta_mp_jit_launcher<DataT,
-                                          IndexT,
-                                          DistanceT,
-                                          SourceIndexT,
-                                          sample_filter_jit_tag_t<SampleFilterT>>(
-      ref_dataset_desc, topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps);
   if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA mp search kernel"); }
 
-  // hash_bitlen is int64_t and the remaining values are size_t; the casts record the intentional
-  // narrowing to the kernel's uint32_t parameters.
   const uint32_t hash_bitlen_u32               = static_cast<uint32_t>(hash_bitlen);
   const uint32_t small_hash_bitlen_u32         = static_cast<uint32_t>(small_hash_bitlen);
   const uint32_t small_hash_reset_interval_u32 = static_cast<uint32_t>(small_hash_reset_interval);
@@ -1036,6 +1102,66 @@ void select_and_run_multi_partition(
                           query_id_offset);
     },
     kernel.handle);
+}
+
+// Multi-partition launcher. Drives `search_single_cta_mp` with a 3D grid
+// (1, num_queries, num_partitions). `ref_dataset_desc` is used only for JIT tag dispatch and
+// must be representative of every partition's descriptor. Per-partition device descriptors and
+// graphs are read from `partition_descs` by the kernel itself.
+template <typename DataT,
+          typename IndexT,
+          typename DistanceT,
+          typename SourceIndexT,
+          typename SampleFilterT>
+void select_and_run_multi_partition(
+  const dataset_descriptor_host<DataT, IndexT, DistanceT>& ref_dataset_desc,
+  const multi_partition_desc_t<DataT, IndexT, DistanceT>* partition_descs,
+  uint32_t num_partitions,
+  const DataT* queries_ptr,
+  uint32_t num_queries,
+  IndexT* intermediate_neighbors_ptr,
+  DistanceT* intermediate_distances_ptr,
+  const search_params& ps,
+  uint32_t topk,
+  uint32_t num_itopk_candidates,
+  uint32_t block_size,
+  uint32_t smem_size,
+  int64_t hash_bitlen,
+  IndexT* hashmap_ptr,
+  size_t small_hash_bitlen,
+  size_t small_hash_reset_interval,
+  SampleFilterT sample_filter,
+  cudaStream_t stream)
+{
+  const uint32_t query_id_offset = cagra_filter_query_id_offset(sample_filter);
+  auto config   = compute_launch_config(num_itopk_candidates, ps.itopk_size, block_size);
+  auto launcher = make_cagra_single_cta_mp_jit_launcher<DataT,
+                                                        IndexT,
+                                                        DistanceT,
+                                                        SourceIndexT,
+                                                        sample_filter_jit_tag_t<SampleFilterT>>(
+    ref_dataset_desc, config.topk_by_bitonic_sort, config.bitonic_sort_and_merge_multi_warps);
+
+  select_and_run_multi_partition_impl<DataT, IndexT, DistanceT, SourceIndexT>(
+    launcher,
+    query_id_offset,
+    partition_descs,
+    num_partitions,
+    queries_ptr,
+    num_queries,
+    intermediate_neighbors_ptr,
+    intermediate_distances_ptr,
+    ps,
+    topk,
+    config.max_candidates,
+    config.max_itopk,
+    block_size,
+    smem_size,
+    hash_bitlen,
+    hashmap_ptr,
+    small_hash_bitlen,
+    small_hash_reset_interval,
+    stream);
 }
 
 // get_runner for JIT persistent runners (similar to non-JIT version)

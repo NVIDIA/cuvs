@@ -1,7 +1,7 @@
 // clang-format off
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2017 - 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
  */
 // clang-format on
@@ -452,9 +452,8 @@ struct FusedDistanceNNPersistent {
 
       EpilogueOutputOp output_op(params.output_op);
 
-      ElementC* ptr_C = static_cast<ElementC*>(params.ptr_C);
-      typename Epilogue::ElementTensor* ptr_Tensor =
-        static_cast<typename Epilogue::ElementTensor*>(params.ptr_Tensor);
+      ElementC* ptr_C  = static_cast<ElementC*>(params.ptr_C);
+      void* ptr_Tensor = params.ptr_Tensor;
 
       // Define the reduction output pointer and move to the appropriate place
       typename Epilogue::ElementVector* ptr_Vector =

@@ -10,8 +10,10 @@
 #include "../../distance/detail/pairwise_matrix/dispatch.cuh"
 #include "../detail/ann_utils.cuh"
 #include "../ivf_common.cuh"
+#include "../ivf_flat/ivf_flat_helpers.cuh"
 #include "../ivf_flat/ivf_flat_interleaved_scan_ext.cuh"
 #include "ivf_binary_index_access.hpp"
+#include "ivf_binary_kernels.hpp"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/common.hpp>
@@ -20,9 +22,7 @@
 
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/detail/select_warpsort.cuh>
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <cuda/memory_resource>
 
@@ -37,7 +37,8 @@ constexpr auto kMetric = cuvs::distance::DistanceType::BitwiseHamming;
 
 inline auto is_local_topk_feasible(uint32_t k) -> bool
 {
-  return k <= raft::matrix::detail::select::warpsort::kMaxCapacity;
+  constexpr uint32_t kMaxLocalTopkCapacity = 256;
+  return k <= kMaxLocalTopkCapacity;
 }
 
 template <typename IvfSampleFilterT>
@@ -105,12 +106,8 @@ void search_impl(raft::resources const& handle,
                                                            raft::identity_op{},
                                                            stream.get(),
                                                            true);
-    raft::linalg::map(
-      handle,
-      distance_buffer_dev_view,
-      raft::cast_op<float>{},
-      raft::make_const_mdspan(raft::make_device_matrix_view<const uint32_t, int64_t>(
-        uint32_distances.data(), n_queries, n_lists)));
+    const size_t n_dist = size_t(n_queries) * size_t(n_lists);
+    cast_u32_to_f32(uint32_distances.data(), distance_buffer_dev.data(), n_dist, stream);
   }
 
   cuvs::selection::select_k(
@@ -219,20 +216,15 @@ void search_impl(raft::resources const& handle,
       cuvs::selection::SelectAlgo::kAuto,
       num_samples_vector);
   }
-  if (!manage_local_topk) {
-    // post process distances && neighbor IDs
-    ivf::detail::postprocess_distances(
-      handle, distances, distances, kMetric, n_queries, k, 1.0, false);
-  }
-  ivf::detail::postprocess_neighbors(neighbors,
-                                     neighbors_uint32,
-                                     lists.inds_ptrs().data_handle(),
-                                     coarse_indices_dev.data(),
-                                     chunk_index.data(),
-                                     n_queries,
-                                     n_probes,
-                                     k,
-                                     stream);
+  ivf_flat::detail::postprocess_neighbors_i64(neighbors,
+                                              neighbors_uint32,
+                                              lists.inds_ptrs().data_handle(),
+                                              coarse_indices_dev.data(),
+                                              chunk_index.data(),
+                                              n_queries,
+                                              n_probes,
+                                              k,
+                                              stream);
 }
 
 template <typename IvfSampleFilterT>
@@ -267,8 +259,8 @@ void search_with_filtering(
 
   uint32_t max_samples = 0;
   if (!manage_local_topk) {
-    int64_t ms = raft::Pow2<128 / sizeof(float)>::roundUp(
-      std::max<int64_t>(lists.accum_sorted_sizes()(n_probes), k));
+    int64_t ms = raft::round_up_safe<int64_t>(
+      std::max<int64_t>(lists.accum_sorted_sizes()(n_probes), k), 128 / sizeof(float));
     RAFT_EXPECTS(ms <= int64_t(std::numeric_limits<uint32_t>::max()),
                  "The maximum sample size is too big.");
     max_samples = ms;

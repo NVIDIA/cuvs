@@ -18,17 +18,21 @@
 // referenced by the benchmark.
 //
 
-#include "../../../../neighbors/detail/smem_utils.cuh"
-#include "quantize.cuh"
 #include "reductions.cuh"
-#include "rescale_search.cuh"
 #include "tight_start_constants.cuh"
+
+#include <raft/util/reduction.cuh>
 
 #include <cstdint>
 #include <cuda_runtime.h>
+
+#ifndef __CUDA_ARCH__
+#include "../../../../neighbors/detail/smem_utils.cuh"
+#include "quantize.cuh"
+
 #include <raft/core/error.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
-#include <raft/util/reduction.cuh>
+#endif
 
 namespace cuvs::preprocessing::quantize::rabitq::detail {
 
@@ -291,6 +295,64 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
   }
 }
 
+#ifdef __CUDA_ARCH__
+template __global__ void sa_quantize_fused_kernel<uint16_t, 256, false>(const float*,
+                                                                        uint16_t*,
+                                                                        int,
+                                                                        int,
+                                                                        int,
+                                                                        float,
+                                                                        bool,
+                                                                        int,
+                                                                        int,
+                                                                        float*,
+                                                                        float*,
+                                                                        int,
+                                                                        const float*,
+                                                                        float*);
+template __global__ void sa_quantize_fused_kernel<uint8_t, 256, false>(const float*,
+                                                                       uint8_t*,
+                                                                       int,
+                                                                       int,
+                                                                       int,
+                                                                       float,
+                                                                       bool,
+                                                                       int,
+                                                                       int,
+                                                                       float*,
+                                                                       float*,
+                                                                       int,
+                                                                       const float*,
+                                                                       float*);
+template __global__ void sa_quantize_fused_kernel<uint16_t, 256, true>(const float*,
+                                                                       uint16_t*,
+                                                                       int,
+                                                                       int,
+                                                                       int,
+                                                                       float,
+                                                                       bool,
+                                                                       int,
+                                                                       int,
+                                                                       float*,
+                                                                       float*,
+                                                                       int,
+                                                                       const float*,
+                                                                       float*);
+template __global__ void sa_quantize_fused_kernel<uint8_t, 256, true>(const float*,
+                                                                      uint8_t*,
+                                                                      int,
+                                                                      int,
+                                                                      int,
+                                                                      float,
+                                                                      bool,
+                                                                      int,
+                                                                      int,
+                                                                      float*,
+                                                                      float*,
+                                                                      int,
+                                                                      const float*,
+                                                                      float*);
+#else
 // ---------------------------------------------------------------------------
 // Launcher + free-function entry points.
 // ---------------------------------------------------------------------------
@@ -501,5 +563,7 @@ void quantize_full_on_residuals(
                        codes.data_handle(),
                        factors.data_handle());
 }
+
+#endif  // __CUDA_ARCH__
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail

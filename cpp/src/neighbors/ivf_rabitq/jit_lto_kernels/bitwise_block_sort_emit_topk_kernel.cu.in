@@ -1,12 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <neighbors/detail/smem_utils.cuh>
-#include <neighbors/ivf_rabitq/gpu_index/searcher_gpu_common.cuh>
 #include <neighbors/ivf_rabitq/jit_lto_kernels/block_sort.cuh>
 #include <neighbors/ivf_rabitq/jit_lto_kernels/device_functions.cuh>
+#include <neighbors/ivf_rabitq/jit_lto_kernels/kernel_params.cuh>
 
 #include <raft/util/cuda_dev_essentials.cuh>
 

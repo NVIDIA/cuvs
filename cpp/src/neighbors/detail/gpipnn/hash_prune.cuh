@@ -9,12 +9,10 @@
 #include "leaf.cuh"
 
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/gemm.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/linalg/detail/cublas_wrappers.hpp>
 #include <raft/util/cuda_rt_essentials.hpp>
 #include <raft/util/kernel_launch.hpp>
 
@@ -22,12 +20,10 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/util_type.cuh>
-#include <thrust/binary_search.h>
-#include <thrust/fill.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
 
+#include <random>
 #include <utility>
+#include <vector>
 
 namespace cuvs::neighbors::experimental::gpipnn::detail {
 
@@ -69,12 +65,10 @@ inline auto make_accumulator(raft::resources const& res, int64_t n_rows, int64_t
 {
   auto stream = raft::resource::get_cuda_stream(res).get();
   accumulator acc(stream, n_rows, l_max);
-  raft::matrix::fill(
-    res, raft::make_device_vector_view<uint32_t, int64_t>(acc.counts.data(), n_rows), uint32_t{0});
-  raft::matrix::fill(res,
-                     raft::make_device_vector_view<id_t, int64_t>(
-                       acc.ids.data(), static_cast<int64_t>(acc.ids.size())),
-                     kInvalidId);
+  RAFT_CUDA_TRY(
+    cudaMemsetAsync(acc.counts.data(), 0, static_cast<size_t>(n_rows) * sizeof(uint32_t), stream));
+  static_assert(kInvalidId == ~id_t{0});
+  RAFT_CUDA_TRY(cudaMemsetAsync(acc.ids.data(), 0xff, acc.ids.size() * sizeof(id_t), stream));
   return acc;
 }
 
@@ -267,31 +261,41 @@ inline auto compute_sketches(raft::resources const& res,
   const int64_t n_rows = dataset.extent(0);
   const int64_t dim    = dataset.extent(1);
 
-  rmm::device_uvector<float> planes_f(hash_bits * dim, stream);
-  raft::random::RngState rng(seed);
-  raft::random::normal(res, rng, planes_f.data(), planes_f.size(), 0.0f, 1.0f);
-
-  rmm::device_uvector<half> planes(hash_bits * dim, stream);
-  cast_to_half(res, planes_f.data(), planes.data(), static_cast<int64_t>(planes_f.size()));
+  const size_t n_plane_elems = static_cast<size_t>(hash_bits) * static_cast<size_t>(dim);
+  std::vector<half> h_planes(n_plane_elems);
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  for (size_t i = 0; i < n_plane_elems; ++i) {
+    h_planes[i] = __float2half(dist(rng));
+  }
+  rmm::device_uvector<half> planes(n_plane_elems, stream);
+  RAFT_CUDA_TRY(cudaMemcpyAsync(
+    planes.data(), h_planes.data(), n_plane_elems * sizeof(half), cudaMemcpyHostToDevice, stream));
 
   rmm::device_uvector<float> sketches(n_rows * hash_bits, stream);
   const float alpha = 1.0f;
   const float beta  = 0.0f;
-  raft::linalg::gemm(res,
-                     true,
-                     false,
-                     hash_bits,
-                     static_cast<int>(n_rows),
-                     static_cast<int>(dim),
-                     &alpha,
-                     planes.data(),
-                     static_cast<int>(dim),
-                     dataset.data_handle(),
-                     static_cast<int>(dim),
-                     &beta,
-                     sketches.data(),
-                     hash_bits,
-                     stream);
+  auto cublas       = raft::resource::get_cublas_handle(res);
+  RAFT_CUBLAS_TRY(cublasSetStream(cublas, stream));
+  RAFT_CUBLAS_TRY(cublasGemmEx(cublas,
+                               CUBLAS_OP_T,
+                               CUBLAS_OP_N,
+                               hash_bits,
+                               static_cast<int>(n_rows),
+                               static_cast<int>(dim),
+                               &alpha,
+                               planes.data(),
+                               CUDA_R_16F,
+                               static_cast<int>(dim),
+                               dataset.data_handle(),
+                               CUDA_R_16F,
+                               static_cast<int>(dim),
+                               &beta,
+                               sketches.data(),
+                               CUDA_R_32F,
+                               hash_bits,
+                               CUBLAS_COMPUTE_32F,
+                               CUBLAS_GEMM_DEFAULT));
   return sketches;
 }
 
@@ -328,14 +332,8 @@ inline void hash_prune_merge(raft::resources const& res,
 
   // Where each owner's run starts. A binary search rather than a run-length encode because owners
   // that received no records still need a row in the accumulator, and an RLE would omit them.
-  auto owner_keys =
-    thrust::make_transform_iterator(thrust::counting_iterator<int64_t>(0), owner_run_start{});
-  thrust::lower_bound(raft::resource::get_thrust_policy(res),
-                      records.keys.data(),
-                      records.keys.data() + records.n_valid,
-                      owner_keys,
-                      owner_keys + (n_rows + 1),
-                      row_begin.data());
+  lower_bound_shifted_device<uint64_t>(
+    stream, records.keys.data(), records.n_valid, n_rows + 1, 32, row_begin.data());
 
   // One hash bitmap plus the staged reservoir, per block.
   const size_t smem =

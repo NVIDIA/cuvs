@@ -5,8 +5,9 @@
 
 #pragma once
 
-#include "../sample_filter.cuh"
+#include "dynamic_batching_kernels.hpp"
 
+#include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/dynamic_batching.hpp>
 
 #include <raft/core/device_mdarray.hpp>
@@ -17,12 +18,12 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resources.hpp>
 
-#include <cooperative_groups.h>
 #include <cuda/atomic>
 #include <cuda/std/atomic>
 
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <tuple>
@@ -149,8 +150,6 @@ constexpr inline auto slice_2d(typename Source2DT::index_type i, const Source2DT
 
 // ---------------------------------------------
 
-constexpr size_t kCacheLineBytes = 64;
-
 template <typename Upstream, typename T, typename IdxT>
 using upstream_search_type_const = void(raft::resources const&,
                                         typename Upstream::search_params_type const&,
@@ -216,67 +215,7 @@ enum struct slot_state : int32_t {
   /** The rest of the values are impossible states indicating an error in the algo. */
 };
 
-/**
- * Identifies the batch and its job-commit state.
- * Should be in the pinned memory for fast shared access on CPU and GPU side.
- *
- * The batch token packs the IO buffer address (id) and a number of committed queries in a single
- * 64-bit atomic. This is to allow conflict-free atomic updates of both values.
- *
- */
-struct batch_token {
-  uint64_t value = 0;
-
-  constexpr inline batch_token() = default;
-  RAFT_INLINE_FUNCTION explicit batch_token(uint32_t buffer_id) { id() = buffer_id; }
-
-  /**
-   * Sequential id of the batch in the array of batches.
-   *
-   * The `id` field, in practice, stores not only the IO buffer address, but also an extra
-   * sequential "round" id. The latter identifies how many rounds through the batch ring buffer has
-   * already been done (computed from the the `seq_order_id` counter in the batch queue) and is used
-   * by `batch_queue_t::batch_status` below to compute the `slot_state`. This is to avoid the ABA
-   * atomic updates problem when using the ring buffer.
-   *
-   * There cannot be more IO buffers than the size of the ring buffer. The size of the ring buffer
-   * is always a power-of-two. Hence the IO buffer address needs only `log2(Size)` bits, and the
-   * rest is used for the ring buffer round id (see `batch_queue_t::make_seq_batch_id`).
-   *
-   */
-  RAFT_INLINE_FUNCTION auto id() noexcept -> uint32_t&
-  {
-    return *(reinterpret_cast<uint32_t*>(&value) + kOffsetOfId);
-  }
-  /**
-   * How many queries are promised by the participating CPU threads (requesters).
-   *
-   * The CPU threads atomically increment this counter until its size reaches `max_batch_size`.
-   *
-   * Any (CPU or GPU thread) may atomically write to the highest byte of this value, which indicates
-   * that no one can commit to this batch anymore (e.g. the wait timeout is exceeded).
-   * Hence, the actual number of committed queries is `size_committed % 0x00ffffff`.
-   *
-   * The gather kernel cannot finish while `size_committed < max_batch_size`.
-   *
-   * NB: we use the trick of writing to the highest byte to allow GPU write atomically to the pinned
-   * host memory. This way, we don't need to use device RMW atomics on host memory, which are not
-   * available on a broad class of GPUs. If not this workaround, we could simply do atomic add/or
-   * with value 0x01000000.
-   */
-  RAFT_INLINE_FUNCTION auto size_committed() noexcept -> uint32_t&
-  {
-    return *(reinterpret_cast<uint32_t*>(&value) + kOffsetOfSC);
-  }
-
- private:
-  /** Offset of the `id()` value in the token if it's interpreted as uint32_t[2]. */
-  static constexpr inline uint32_t kOffsetOfId = CUVS_SYSTEM_LITTLE_ENDIAN;
-  /** Offset of the `size_committed()` value in the token if it's interpreted as uint32_t[2]. */
-  static constexpr inline uint32_t kOffsetOfSC = 1 - kOffsetOfId;
-};
-static_assert(sizeof(batch_token) == sizeof(uint64_t));
-static_assert(cuda::std::atomic<batch_token>::is_always_lock_free);
+// batch_token is defined in dynamic_batching_kernels.hpp.
 
 /**
  * The batch queue consists of several ring buffers and two counters determining where are the head
@@ -596,262 +535,6 @@ struct batch_queue_t {
   }
 };
 
-template <typename T, typename IdxT>
-struct alignas(kCacheLineBytes) request_pointers {
-  /**
-   * A pointer to `dim` values of a single query (input).
-   *
-   * Serves as a synchronization point between the CPU thread (producer) and a GPU block in the
-   * `gather_inputs` kernel (consumer).
-   */
-  cuda::atomic<const T*, cuda::thread_scope_system> query{nullptr};
-  /** A pointer to `k` nearest neighbors (output) */
-  IdxT* neighbors{nullptr};
-  /** A pointer to distances of `k` nearest neighbors (output) */
-  float* distances{nullptr};
-};
-
-/**
- * Check the current timestamp at the moment of construction and repeatedly compare the elapsed time
- * to the timeout value provided by the host (passed via an atomic).
- *
- * This is used in the gather inputs kernel to make it stop waiting for new queries in a batch
- * once the deadline is reached.
- */
-struct gpu_time_keeper {
-  /**
-   * @param[in] cpu_provided_remaining_time_us
-   *   a pointer to a shared atomic, represent the remaining waiting time in microseconds.
-   *   Note, the remaining time is updated atomically by each participating host thread in their
-   *   "private coordinate systems". That's ok, we don't expect a single reference time for all host
-   *   and device threads.
-   *   We tolerate the errors coming from the time difference between the host thread writing their
-   *   remaining waiting time and the GPU thread reading that value.
-   */
-  RAFT_DEVICE_INLINE_FUNCTION explicit gpu_time_keeper(
-    cuda::atomic<int32_t, cuda::thread_scope_system>* cpu_provided_remaining_time_us)
-    : cpu_provided_remaining_time_us_{cpu_provided_remaining_time_us}
-  {
-    update_timestamp();
-  }
-
-  /**
-   * Check whether the deadline is not reached yet:
-   * 1) Compare the internal clock against the last-read deadline value
-   * 2) Read the deadline value from the host-visible atomic and check the internal clock again.
-   */
-  RAFT_DEVICE_INLINE_FUNCTION auto has_time() noexcept -> bool
-  {
-    if (timeout) { return false; }
-    update_local_remaining_time();
-    if (local_remaining_time_us_ <= 0) {
-      timeout = true;
-      return false;
-    }
-    update_cpu_provided_remaining_time();
-    if (local_remaining_time_us_ <= 0) {
-      timeout = true;
-      return false;
-    }
-    return true;
-  }
-
- private:
-  cuda::atomic<int32_t, cuda::thread_scope_system>* cpu_provided_remaining_time_us_;
-  uint64_t timestamp_ns_           = 0;
-  int32_t local_remaining_time_us_ = std::numeric_limits<int32_t>::max();
-  bool timeout                     = false;
-
-  RAFT_DEVICE_INLINE_FUNCTION void update_timestamp() noexcept
-  {
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(timestamp_ns_));
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION void update_local_remaining_time() noexcept
-  {
-    auto prev_timestamp = timestamp_ns_;
-    update_timestamp();
-    // subtract the time passed since the last check
-    // (assuming local time is updated every time timestamp is read)
-    local_remaining_time_us_ -= static_cast<int32_t>((timestamp_ns_ - prev_timestamp) / 1000ull);
-  }
-
-  RAFT_DEVICE_INLINE_FUNCTION void update_cpu_provided_remaining_time() noexcept
-  {
-    local_remaining_time_us_ =
-      std::min<int32_t>(local_remaining_time_us_,
-                        cpu_provided_remaining_time_us_->load(cuda::std::memory_order_relaxed));
-  }
-};
-
-/**
- * Copy the queries from the submitted pointers to the batch store, one query per block.
- * Upon completion of this kernel, the submitted queries are all in the contiguous buffer
- * `batch_queries`.
- *
- * Block size: (n, 1, 1) any number of threads copying a single row of data.
- * Grid size: (max_batch_size, 1, 1) - one block per query
- *
- * Note, we view the incoming queries and the batch as going through multiple stages:
- *   1) A host thread "commits" a query: it reserves a slot for the query in the batch and promises
- *      to fill-in the corresponding query pointer.
- *   2) A host thread "submits" the query: it fills-in the pointer to the query data in the reserved
- *      slot.
- *   3) This kernel copies the query data to the contiguous query buffer owned by the batch.
- *
- * The batch is "fully committed" when the number of committed queries reaches the maximum batch
- * size (all slots are reserved). Committing, submitting, and copying of the queries is somewhat
- * overlapped among multiple host and device threads. Only the copying happens in a CUDA stream in
- * this kernel, and the upstream search is dispatched right after this kernel (in the same stream).
- *
- */
-template <typename T, typename IdxT>
-RAFT_KERNEL gather_inputs(
-  raft::device_matrix_view<T, uint32_t, raft::row_major> batch_queries,
-  raft::pinned_vector_view<request_pointers<T, IdxT>, uint32_t> request_ptrs,
-  /* The remaining time may be updated on the host side: a thread with a tighter deadline may reduce
-     it (but not increase). */
-  cuda::atomic<int32_t, cuda::thread_scope_system>* remaining_time_us,
-  /* The token contains the current number of queries committed and is cleared in this kernel. */
-  cuda::atomic<batch_token, cuda::thread_scope_system>* batch_token_ptr,
-  /* The host-visible batch size counter (used in `conservative_dispatch`). */
-  cuda::atomic<uint32_t, cuda::thread_scope_system>* batch_size_out,
-  /**
-   * The token value considered empty depends on the round over the ring buffer
-   * (which is defined by the seq_order_id)
-   */
-  batch_token empty_token_value,
-  /**
-   * The counter is used to find the last CTA to finish and to share the batch size with the
-   * scatter_inputs kernel.
-   */
-  cuda::atomic<uint32_t, cuda::std::thread_scope_device>* kernel_progress_counter)
-{
-  const uint32_t query_id = blockIdx.x;
-  __shared__ const T* query_ptr;
-
-  if (threadIdx.x == 0) {
-    query_ptr = nullptr;
-
-    // NB: we have to read/write to `batch_token_ptr`, `bs_committed`, and `batch_fully_committed`
-    // using volatile assembly ops, because otherwise the compiler seems to fail to understand that
-    // this is the same location in memory. The order of reads in writes here is extremely
-    // important, as it involves multiple host and device threads (the host threads do RMW atomic
-    // increments on the commit counter).
-    volatile uint32_t* bs_committed =
-      reinterpret_cast<volatile uint32_t*>(batch_token_ptr) + 1 - CUVS_SYSTEM_LITTLE_ENDIAN;
-    volatile uint8_t* batch_fully_committed =
-      reinterpret_cast<volatile uint8_t*>(bs_committed) + (CUVS_SYSTEM_LITTLE_ENDIAN * 3);
-
-    gpu_time_keeper runtime{remaining_time_us};
-    bool committed          = false;  // if the query is committed, we have to wait for it to arrive
-    auto& request_query_ptr = request_ptrs(query_id).query;
-    while (true) {
-      query_ptr = request_query_ptr.load(cuda::std::memory_order_acquire);
-      if (query_ptr != nullptr) {
-        // The query is submitted to this block's slot; erase the pointer buffer for future use and
-        // exit the loop.
-        request_query_ptr.store(nullptr, cuda::std::memory_order_relaxed);
-        break;
-      }
-      // The query hasn't been submitted, but is already committed; other checks may be skipped
-      if (committed) { continue; }
-      // Check if the query is committed
-      uint32_t committed_count;
-      asm volatile("ld.volatile.global.u32 %0, [%1];"
-                   : "=r"(committed_count)
-                   : "l"(bs_committed)
-                   : "memory");
-      committed = (committed_count & 0x00ffffff) > query_id;
-      if (committed) { continue; }
-      // If the query is not committed, but the batch is past the deadline, we exit without copying
-      // the query
-      if (committed_count > 0x00ffffff) { break; }
-      // The query hasn't been submitted yet; check if we're past the deadline
-      if (runtime.has_time()) { continue; }
-      // Otherwise, let the others know time is out
-      // Set the highest byte of the commit counter to 1 (thus avoiding RMW atomic)
-      // This prevents any more CPU threads from committing to this batch.
-      asm volatile("st.volatile.global.u8 [%0], %1;"
-                   :
-                   : "l"(batch_fully_committed), "r"(1)
-                   : "memory");
-      asm volatile("ld.volatile.global.u32 %0, [%1];"
-                   : "=r"(committed_count)
-                   : "l"(bs_committed)
-                   : "memory");
-      committed = (committed_count & 0x00ffffff) > query_id;
-      if (committed) { continue; }
-      break;
-    }
-    auto progress = kernel_progress_counter->fetch_add(1, cuda::std::memory_order_acq_rel) + 1;
-    if (progress >= gridDim.x) {
-      // read the last value of the committed count to know the batch size for sure
-      uint32_t committed_count;
-      asm volatile("ld.volatile.global.u32 %0, [%1];"
-                   : "=r"(committed_count)
-                   : "l"(bs_committed)
-                   : "memory");
-      committed_count &= 0x00ffffff;  // Clear the timeout bit
-      if (batch_size_out != nullptr) {
-        // Inform the dispatcher about the final batch size if `conservative_dispatch` is enabled
-        batch_size_out->store(committed_count, cuda::std::memory_order_relaxed);
-      }
-      // store the batch size in the progress counter, so we can read it in the scatter kernel
-      kernel_progress_counter->store(committed_count, cuda::std::memory_order_relaxed);
-      // Clear the batch token slot, so it can be re-used by others
-      asm volatile("st.volatile.global.u64 [%0], %1;"
-                   :
-                   : "l"(reinterpret_cast<uint64_t*>(batch_token_ptr)),
-                     "l"(reinterpret_cast<uint64_t&>(empty_token_value))
-                   : "memory");
-    }
-  }
-  // The block waits till the leading thread gets the query pointer
-  cooperative_groups::this_thread_block().sync();
-  auto query_ptr_local = query_ptr;
-  if (query_ptr_local == nullptr) { return; }
-  // block-wide copy input query
-  auto dim = batch_queries.extent(1);
-  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
-    batch_queries(query_id, i) = query_ptr_local[i];
-  }
-}
-
-/** Copy the results of the search back to the requesters. */
-template <typename T, typename IdxT>
-RAFT_KERNEL scatter_outputs(
-  raft::pinned_vector_view<request_pointers<T, IdxT>, uint32_t> request_ptrs,
-  raft::device_matrix_view<const IdxT, uint32_t> batch_neighbors,
-  raft::device_matrix_view<const float, uint32_t> batch_distances,
-  cuda::atomic<uint32_t, cuda::std::thread_scope_device>* kernel_progress_counter,
-  cuda::atomic<batch_token, cuda::thread_scope_system>* next_token,
-  uint32_t batch_id)
-{
-  __shared__ uint32_t batch_size;
-  if (threadIdx.x == 0 && threadIdx.y == 0) {
-    batch_size = kernel_progress_counter->exchange(0, cuda::std::memory_order_relaxed);
-  }
-  // Copy output
-  cooperative_groups::this_thread_block().sync();
-  auto k = batch_neighbors.extent(1);
-  for (uint32_t i = threadIdx.y; i < batch_size; i += blockDim.y) {
-    auto* request_neighbors = request_ptrs(i).neighbors;
-    auto* request_distances = request_ptrs(i).distances;
-    for (uint32_t j = threadIdx.x; j < k; j += blockDim.x) {
-      request_neighbors[j] = batch_neighbors(i, j);
-      request_distances[j] = batch_distances(i, j);
-    }
-  }
-  // Clear the batch state after all threads copied the data, so the batch can be reused
-  cuda::atomic_thread_fence(cuda::std::memory_order_release, cuda::thread_scope_system);
-  cooperative_groups::this_thread_block().sync();
-  if (threadIdx.x != 0 || threadIdx.y != 0) { return; }
-  reinterpret_cast<cuda::atomic<uint32_t, cuda::thread_scope_system>*>(
-    &reinterpret_cast<batch_token*>(next_token)->id())
-    ->store(batch_id, cuda::std::memory_order_relaxed);
-}
-
 /**
  * Batch runner is shared among the users of the `dynamic_batching::index` (i.e. the index can be
  * copied, but the copies hold shared pointers to a single batch runner).
@@ -939,8 +622,8 @@ class batch_runner {
       kernel_progress_counters_{
         raft::make_device_vector<cuda::atomic<uint32_t, cuda::std::thread_scope_device>>(
           res_, n_queues_)},
-      request_ptrs_{raft::make_pinned_matrix<request_pointers<T, IdxT>, uint32_t>(
-        res_, n_queues_, max_batch_size_)}
+      request_ptrs_{
+        raft::make_pinned_matrix<raw_request_pointers, uint32_t>(res_, n_queues_, max_batch_size_)}
   {
     // Unless `conservative_dispatch` is set, the upstream search always runs on all
     // `max_batch_size` rows of a batch, including the rows no request has filled. Make sure these
@@ -961,7 +644,7 @@ class batch_runner {
       batch_queue_.token(seq_id).store(batch_token{batch_queue::make_seq_batch_id(seq_id, i)});
       // Make sure to initialize query pointers, because they are used for synchronization
       for (uint32_t j = 0; j < max_batch_size_; j++) {
-        new (&request_ptrs_(i, j)) request_pointers<T, IdxT>{};
+        new (&request_ptrs_(i, j)) raw_request_pointers{};
       }
     }
   }
@@ -1066,15 +749,20 @@ class batch_runner {
         rem_time_us_ref.store(static_cast<int32_t>(params.dispatch_timeout_ms * 1000),
                               cuda::std::memory_order_relaxed);
         // run the gather kernel before submitting the data to reduce the latency
-        gather_inputs<T, IdxT><<<max_batch_size_, 32, 0, stream.get()>>>(
-          slice_3d(batch_id, queries_),
-          request_ptrs,
+        auto batch_queries = slice_3d(batch_id, queries_);
+        RAFT_CUDA_TRY(launch_gather_inputs(
+          stream.get(),
+          max_batch_size_,
+          static_cast<uint32_t>(batch_queries.extent(1)),
+          sizeof(T),
+          batch_queries.data_handle(),
+          request_ptrs.data_handle(),
           &rem_time_us_ref,
           &batch_token_ref,
           batch_size_ptr,
           // This indicates the empty token slot, which can only be used in the following round
           batch_queue::make_empty_token(seq_id),
-          kernel_progress_counters_.data_handle() + batch_id);
+          kernel_progress_counters_.data_handle() + batch_id));
       }
 
       // *** Set the pointers to queries, neighbors, distances - query-by-query
@@ -1121,15 +809,16 @@ class batch_runner {
         auto& next_token_ref = batch_queue_.token(next_seq_id);
         if (dispatch_error == nullptr) {
           try {
-            auto bs = dim3(128, 8, 1);
-            scatter_outputs<T, IdxT>
-              <<<1, bs, 0, stream.get()>>>(request_ptrs,
-                                           batch_neighbors,
-                                           batch_distances,
-                                           kernel_progress_counters_.data_handle() + batch_id,
-                                           &next_token_ref,
-                                           batch_queue::make_seq_batch_id(next_seq_id, batch_id));
-            RAFT_CUDA_TRY(cudaPeekAtLastError());
+            RAFT_CUDA_TRY(
+              launch_scatter_outputs(stream.get(),
+                                     static_cast<uint32_t>(batch_neighbors.extent(1)),
+                                     sizeof(IdxT),
+                                     request_ptrs.data_handle(),
+                                     batch_neighbors.data_handle(),
+                                     batch_distances.data_handle(),
+                                     kernel_progress_counters_.data_handle() + batch_id,
+                                     &next_token_ref,
+                                     batch_queue::make_seq_batch_id(next_seq_id, batch_id)));
             RAFT_CUDA_TRY(cudaEventRecord(completion_events_[batch_id].value(), stream.get()));
           } catch (...) {
             dispatch_error = std::current_exception();
@@ -1195,7 +884,7 @@ class batch_runner {
   mutable raft::device_vector<cuda::atomic<uint32_t, cuda::std::thread_scope_device>>
     kernel_progress_counters_;
 
-  mutable raft::pinned_matrix<request_pointers<T, IdxT>, uint32_t, raft::row_major> request_ptrs_;
+  mutable raft::pinned_matrix<raw_request_pointers, uint32_t, raft::row_major> request_ptrs_;
 
   /**
    * Return the IO buffer of a batch whose dispatch failed to the queue (the scatter kernel does

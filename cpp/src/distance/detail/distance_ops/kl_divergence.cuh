@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
-#include <raft/core/operators.hpp>            // raft::log
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#include "device_math.cuh"
+#include <cstddef>
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -44,6 +49,7 @@ struct kl_divergence_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const
   {
     // TODO: make sure that these branches get hoisted out of main loop.. Could
@@ -54,19 +60,19 @@ struct kl_divergence_op {
       if (is_row_major) {
         const bool x_zero = (x_ == 0);
         const bool y_zero = (y_ == 0);
-        acc += x_ * (raft::log(x_ + x_zero) - (!y_zero) * raft::log(y_ + y_zero));
+        acc += x_ * (math::log(x_ + x_zero) - (!y_zero) * math::log(y_ + y_zero));
       } else {
         const bool y_zero = (y_ == 0);
         const bool x_zero = (x_ == 0);
-        acc += y_ * (raft::log(y_ + y_zero) - (!x_zero) * raft::log(x_ + x_zero));
+        acc += y_ * (math::log(y_ + y_zero) - (!x_zero) * math::log(x_ + x_zero));
       }
     } else {
       if (is_row_major) {
         const bool x_zero = (x_ == 0);
-        acc += x_ * (raft::log(x_ + x_zero) - y_);
+        acc += x_ * (math::log(x_ + x_zero) - y_);
       } else {
         const bool y_zero = (y_ == 0);
-        acc += y_ * (raft::log(y_ + y_zero) - x_);
+        acc += y_ * (math::log(y_ + y_zero) - x_);
       }
     }
   };
@@ -86,5 +92,6 @@ struct kl_divergence_op {
       }
     }
   }
+#endif
 };
 }  // namespace cuvs::distance::detail::ops

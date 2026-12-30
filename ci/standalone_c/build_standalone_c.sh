@@ -19,8 +19,10 @@ if [[ "${1:-}" == "--tarball-build-tests" ]]; then
   BUILD_C_LIB_TESTS="ON"
 fi
 
+unset PARALLEL_LEVEL
 source rapids-install-sccache
 source rapids-configure-sccache
+PARALLEL_LEVEL="${PARALLEL_LEVEL:-$(nproc)}"
 
 PIP_PACKAGES=(
   'cmake>=4.3,<4.5'
@@ -48,10 +50,11 @@ scl enable gcc-toolset-${TOOLSET_VERSION} -- \
             -DCMAKE_CUDA_ARCHITECTURES=RAPIDS \
             -DCUTLASS_ENABLE_TESTS=OFF \
             -DDISABLE_OPENMP=OFF \
+            -DBUILD_C_LIBRARY=OFF \
             -DBUILD_TESTS=OFF \
             -DBUILD_SHARED_LIBS=ON \
             -DCUVS_STATIC_RAPIDS_LIBRARIES=ON
-cmake --build cpp/build "-j${PARALLEL_LEVEL}"
+cmake --build cpp/build --target cuvs_static "-j${PARALLEL_LEVEL}"
 
 sccache --show-adv-stats
 sccache --stop-server >/dev/null 2>&1 || true
@@ -70,7 +73,7 @@ sccache --show-adv-stats
 sccache --stop-server >/dev/null 2>&1 || true
 
 rapids-logger "Begin c install"
-cmake --install c/build --prefix c/build/install
+cmake --install c/build --prefix c/build/install --strip
 
 # libcuvs_c contains libcuvs_static, whose ACE implementation uses the private KvikIO shared
 # library. Bundle that runtime library without adding KvikIO headers or CMake metadata to the

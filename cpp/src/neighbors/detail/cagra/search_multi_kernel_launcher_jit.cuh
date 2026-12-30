@@ -11,12 +11,12 @@
 #include "compute_distance.hpp"  // For dataset_descriptor_host
 #include "jit_lto_kernels/cagra_jit_launcher_factory.hpp"
 #include "jit_lto_kernels/kernel_def.hpp"
-#include "jit_lto_kernels/search_multi_kernel_planner.hpp"
 #include "search_plan.cuh"          // For search_params
 #include "shared_launcher_jit.hpp"  // sample-filter payload helpers and JIT tags
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/logger.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/kernel_launch.hpp>
 #include <rtcx/algorithm_launcher.hpp>
 
@@ -83,34 +83,28 @@ void random_pickup_jit(const dataset_descriptor_host<DataT, IndexT, DistanceT>& 
 }
 
 // JIT version of compute_distance_to_child_nodes
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          class SourceIndexT,
-          class SAMPLE_FILTER_T>
-void compute_distance_to_child_nodes_jit(
-  const IndexT* parent_node_list,        // [num_queries, search_width]
-  IndexT* const parent_candidates_ptr,   // [num_queries, search_width]
-  DistanceT* const parent_distance_ptr,  // [num_queries, search_width]
+template <typename DataT, typename IndexT, typename DistanceT, class SourceIndexT>
+void compute_distance_to_child_nodes_jit_payload(
+  const IndexT* parent_node_list,
+  IndexT* const parent_candidates_ptr,
+  DistanceT* const parent_distance_ptr,
   std::size_t lds,
   uint32_t search_width,
   const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
-  const IndexT* neighbor_graph_ptr,  // [dataset_size, graph_degree]
+  const IndexT* neighbor_graph_ptr,
   std::uint32_t graph_degree,
   const SourceIndexT* source_indices_ptr,
-  const DataT* query_ptr,  // [num_queries, data_dim]
+  const DataT* query_ptr,
   std::uint32_t num_queries,
-  IndexT* visited_hashmap_ptr,  // [num_queries, 1 << hash_bitlen]
+  IndexT* visited_hashmap_ptr,
   std::uint32_t hash_bitlen,
-  IndexT* result_indices_ptr,       // [num_queries, ldd]
-  DistanceT* result_distances_ptr,  // [num_queries, ldd]
-  std::uint32_t ldd,                // (*) ldd >= search_width * graph_degree
-  SAMPLE_FILTER_T sample_filter,
+  IndexT* result_indices_ptr,
+  DistanceT* result_distances_ptr,
+  std::uint32_t ldd,
+  cagra_sample_filter<SourceIndexT> filter_payload,
   cudaStream_t cuda_stream,
   std::shared_ptr<rtcx::algorithm_launcher> const& launcher)
 {
-  const auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, cuda_stream);
-
   const auto block_size      = 128;
   const auto teams_per_block = block_size / dataset_desc.team_size;
   const dim3 grid_size((search_width * graph_degree + teams_per_block - 1) / teams_per_block,
@@ -145,23 +139,23 @@ void compute_distance_to_child_nodes_jit(
 }
 
 // JIT version of apply_filter
-template <class INDEX_T, class DISTANCE_T, class SourceIndexT, class SAMPLE_FILTER_T>
-void apply_filter_jit(const SourceIndexT* source_indices_ptr,
-                      INDEX_T* const result_indices_ptr,
-                      DISTANCE_T* const result_distances_ptr,
-                      const std::size_t lds,
-                      const std::uint32_t result_buffer_size,
-                      const std::uint32_t num_queries,
-                      const std::uint32_t query_id_offset,
-                      SAMPLE_FILTER_T sample_filter,
-                      cudaStream_t cuda_stream,
-                      std::shared_ptr<rtcx::algorithm_launcher> const& launcher)
+template <class INDEX_T, class DISTANCE_T, class SourceIndexT>
+void apply_filter_jit_payload(const SourceIndexT* source_indices_ptr,
+                              INDEX_T* const result_indices_ptr,
+                              DISTANCE_T* const result_distances_ptr,
+                              const std::size_t lds,
+                              const std::uint32_t result_buffer_size,
+                              const std::uint32_t num_queries,
+                              const std::uint32_t query_id_offset,
+                              cagra_sample_filter<SourceIndexT> filter_payload,
+                              cudaStream_t cuda_stream,
+                              std::shared_ptr<rtcx::algorithm_launcher> const& launcher)
 {
-  const auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, cuda_stream);
   const auto effective_query_id_offset = query_id_offset + filter_payload.query_id_offset;
 
   const std::uint32_t block_size = 256;
-  const std::uint32_t grid_size  = raft::ceildiv(num_queries * result_buffer_size, block_size);
+  const std::uint32_t grid_size =
+    raft::div_rounding_up_safe(num_queries * result_buffer_size, block_size);
 
   raft::launch_kernel(
     cuda_stream,

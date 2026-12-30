@@ -4,8 +4,7 @@
  */
 #pragma once
 
-#include "../../../sample_filter.cuh"  // bitset_filter, none_sample_filter
-#include "../../sample_filter_data.cuh"
+#include "../../bitset_filter_data.cuh"
 
 #include <cstdint>
 #include <type_traits>

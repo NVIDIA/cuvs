@@ -21,6 +21,8 @@ struct IvfSqScanPlanner : rtcx::algorithm_planner {
   template <int Capacity>
   void add_entrypoint()
   {
+    this->entrypoint = "ivf_sq_scan_cap" + std::to_string(Capacity);
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
     this->add_static_fragment<fragment_tag_ivf_sq_scan<Capacity>>();
   }
 

@@ -5,7 +5,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import cuda.tile as ct
@@ -190,6 +194,26 @@ def _kernel_signature(
     ).with_symbol(symbol)
 
 
+def _compile_tileir_to_cubin(
+    bytecode_file: Path, output_file: Path, gpu_code: str, *, lineinfo: bool
+) -> None:
+    flags = ["--gpu-name", gpu_code, "-O3"]
+    if lineinfo:
+        flags.append("--lineinfo")
+    tileiras = shutil.which("tileiras")
+    if tileiras is not None:
+        subprocess.run(
+            [tileiras, str(bytecode_file), "-o", str(output_file), *flags],
+            check=True,
+        )
+        return
+    from cuda.tile._compile import _find_compiler_bin
+
+    _find_compiler_bin().run(
+        [str(bytecode_file), "-o", str(output_file)], flags, None
+    )
+
+
 def export_binary(
     output_file: Path,
     *,
@@ -203,6 +227,7 @@ def export_binary(
     matrix_layout: str = "strict",
     occupancy: int | None = None,
     num_ctas: int | None = None,
+    lineinfo: bool = False,
 ) -> str:
     if matrix_layout == "high_dim" and (num_ctas is None or num_ctas <= 1):
         raise ValueError("high_dim exports must specify num_ctas > 1")
@@ -231,13 +256,18 @@ def export_binary(
             num_ctas=num_ctas,
             mma_rounding=mma_rounding,
         )
-        export_kernel(
-            kernel=kernel,
-            signatures=[signature],
-            output_file=str(output_file),
-            gpu_code=gpu_code,
-            output_format="cubin",
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bytecode_file = Path(tmpdir) / "kernel.tileir"
+            export_kernel(
+                kernel=kernel,
+                signatures=[signature],
+                output_file=str(bytecode_file),
+                gpu_code=gpu_code,
+                output_format="tileir_bytecode",
+            )
+            _compile_tileir_to_cubin(
+                bytecode_file, output_file, gpu_code, lineinfo=lineinfo
+            )
 
     try:
         export(mma_rounding=True)
@@ -254,19 +284,16 @@ def export_binary(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output_file", type=Path)
+    parser.add_argument("--batch-json", type=Path)
+    parser.add_argument("output_file", type=Path, nargs="?")
     parser.add_argument("--format", choices=("cubin",), default="cubin")
-    parser.add_argument(
-        "--data-type", choices=("half", "float"), required=True
-    )
-    parser.add_argument("--metric", choices=METRICS, required=True)
-    parser.add_argument("--index-type", choices=INDEX_TYPES, required=True)
-    parser.add_argument("--tile-m", type=int, required=True)
-    parser.add_argument("--tile-n", type=int, required=True)
-    parser.add_argument("--tile-k", type=int, required=True)
-    parser.add_argument(
-        "--gpu-code", required=True, help="Target SM for cubin export"
-    )
+    parser.add_argument("--data-type", choices=("half", "float"))
+    parser.add_argument("--metric", choices=METRICS)
+    parser.add_argument("--index-type", choices=INDEX_TYPES)
+    parser.add_argument("--tile-m", type=int)
+    parser.add_argument("--tile-n", type=int)
+    parser.add_argument("--tile-k", type=int)
+    parser.add_argument("--gpu-code", help="Target SM for cubin export")
     parser.add_argument(
         "--matrix-layout",
         choices=("strict", "relaxed", "high_dim"),
@@ -274,7 +301,50 @@ def main() -> int:
     )
     parser.add_argument("--occupancy", type=int)
     parser.add_argument("--num-ctas", type=int)
+    parser.add_argument("--lineinfo", action="store_true")
     args = parser.parse_args()
+
+    if args.batch_json is not None:
+        entries = json.loads(args.batch_json.read_text(encoding="utf-8"))
+        for entry in entries:
+            export_binary(
+                Path(entry["output_file"]),
+                data_type=entry["data_type"],
+                metric=entry["metric"],
+                index_type=entry["index_type"],
+                tile_m=int(entry["tile_m"]),
+                tile_n=int(entry["tile_n"]),
+                tile_k=int(entry["tile_k"]),
+                gpu_code=entry["gpu_code"],
+                matrix_layout=entry.get("matrix_layout", "strict"),
+                occupancy=(
+                    int(entry["occupancy"])
+                    if entry.get("occupancy") is not None
+                    else None
+                ),
+                num_ctas=(
+                    int(entry["num_ctas"])
+                    if entry.get("num_ctas") is not None
+                    else None
+                ),
+                lineinfo=bool(entry.get("lineinfo", False)),
+            )
+        return 0
+
+    for name in (
+        "output_file",
+        "data_type",
+        "metric",
+        "index_type",
+        "tile_m",
+        "tile_n",
+        "tile_k",
+        "gpu_code",
+    ):
+        if getattr(args, name) is None:
+            parser.error(
+                f"--{name.replace('_', '-')} is required without --batch-json"
+            )
 
     export_binary(
         args.output_file,
@@ -288,6 +358,7 @@ def main() -> int:
         matrix_layout=args.matrix_layout,
         occupancy=args.occupancy,
         num_ctas=args.num_ctas,
+        lineinfo=args.lineinfo,
     )
     return 0
 

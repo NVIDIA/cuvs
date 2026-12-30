@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#if @topk_by_bitonic_sort@
+#define CUVS_CAGRA_SKIP_RADIX_TOPK
+#endif
 #include <neighbors/detail/cagra/jit_lto_kernels/kernel_def.hpp>
 #include <neighbors/detail/cagra/jit_lto_kernels/search_single_cta_jit.cuh>
 
@@ -23,7 +26,9 @@ using cagra_sample_filter_t = cuvs::neighbors::cagra::detail::cagra_sample_filte
 
 namespace cuvs::neighbors::cagra::detail {
 
-extern "C" __global__ __launch_bounds__(1024, 1) void search_single_cta(
+// clang-format off
+extern "C" __global__ __launch_bounds__(1024, 1) void search_single_cta_@data_abbrev@(
+  // clang-format on
   uintptr_t topk_indices_ptr,
   distance_t* const topk_distances_ptr,
   const std::uint32_t topk,
@@ -85,7 +90,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void search_single_cta(
 }
 
 static_assert(
-  std::is_same_v<decltype(search_single_cta),
+  // clang-format off
+  std::is_same_v<decltype(search_single_cta_@data_abbrev@),
+                 // clang-format on
                  search_single_cta_kernel_func_t<data_t, index_t, distance_t, source_index_t>>);
 
 }  // namespace cuvs::neighbors::cagra::detail

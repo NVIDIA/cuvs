@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,9 +7,8 @@
 
 #include <cstdint>
 
+#include "ivf_pq_device_types.cuh"
 #include <cuvs/detail/jit_lto/ivf_pq/compute_similarity_fragments.hpp>
-#include <cuvs/distance/distance.hpp>
-#include <cuvs/neighbors/ivf_pq.hpp>
 
 namespace cuvs::neighbors::ivf_pq::detail {
 

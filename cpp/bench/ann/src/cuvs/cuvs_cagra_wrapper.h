@@ -24,7 +24,6 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
-#include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <cuda/memory_resource>
@@ -322,7 +321,7 @@ void cuvs_cagra<T, IdxT>::build(const T* dataset, size_t nrow)
     }
   } else {
     IdxT rows_per_split =
-      raft::ceildiv<IdxT>(nrow, static_cast<IdxT>(index_params_.num_dataset_splits));
+      raft::div_rounding_up_safe<IdxT>(nrow, static_cast<IdxT>(index_params_.num_dataset_splits));
     detail::grow_buffers(handle_, *sub_dataset_buffers_, index_params_.num_dataset_splits);
     for (size_t i = 0; i < index_params_.num_dataset_splits; ++i) {
       IdxT start = static_cast<IdxT>(i * rows_per_split);
@@ -542,7 +541,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
       index_params_.merge_type == CagraMergeType::kLogical) {
     bool dataset_is_on_host = !detail::is_device_accessible(dataset);
     IdxT rows_per_split =
-      raft::ceildiv<IdxT>(nrow, static_cast<IdxT>(index_params_.num_dataset_splits));
+      raft::div_rounding_up_safe<IdxT>(nrow, static_cast<IdxT>(index_params_.num_dataset_splits));
     detail::grow_buffers(handle_, *sub_dataset_buffers_, sub_indices_.size());
     for (size_t i = 0; i < sub_indices_.size(); ++i) {
       IdxT start = static_cast<IdxT>(i * rows_per_split);

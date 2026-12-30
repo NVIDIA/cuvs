@@ -1,7 +1,7 @@
 // clang-format off
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2017 - 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
  */
 // clang-format on
@@ -51,7 +51,6 @@
 
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
-#include <cutlass/epilogue/thread/activation.h>
 #include <cutlass/functional.h>
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
@@ -61,9 +60,6 @@
 namespace cuvs {
 namespace epilogue {
 namespace thread {
-
-// TODO (cjnolet): We shouldn't be doing `using namespace` in this file.
-using namespace cutlass::epilogue::thread;
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 

@@ -4,9 +4,10 @@
  */
 
 #pragma once
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../core/omp_wrapper.hpp"
-#include "../detail/reachability.cuh"
 #include "all_neighbors_builder.cuh"
+#include "all_neighbors_kernels.hpp"
 #include "raft/core/logger_macros.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -14,9 +15,10 @@
 #include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/refine.hpp>
+#include <exception>
 #include <mutex>
 #include <optional>
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdarray.hpp>
@@ -24,13 +26,42 @@
 #include <raft/core/managed_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/multi_gpu.hpp>
-#include <raft/matrix/init.cuh>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/util/cudart_utils.hpp>
+#include <thread>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 namespace cuvs::neighbors::all_neighbors::detail {
+
+// Run per-rank GPU work inline for 1 rank or on dedicated std::threads for multiple ranks so
+// inner OpenMP regions (e.g. NN-Descent) stay at nesting level 0 and reuse libgomp's cached
+// thread pool instead of spawning and joining a fresh team on every iteration.
+template <typename Fn>
+void run_per_rank(int num_ranks, Fn&& fn)
+{
+  if (num_ranks <= 1) {
+    if (num_ranks == 1) { fn(0); }
+    return;
+  }
+  std::vector<std::thread> threads;
+  threads.reserve(static_cast<size_t>(num_ranks));
+  std::mutex err_mutex;
+  std::exception_ptr first_err;
+  for (int rank = 0; rank < num_ranks; ++rank) {
+    threads.emplace_back([rank, &fn, &err_mutex, &first_err]() {
+      try {
+        fn(rank);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(err_mutex);
+        if (!first_err) { first_err = std::current_exception(); }
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  if (first_err) { std::rethrow_exception(first_err); }
+}
 using namespace cuvs::neighbors;
 
 template <typename T, typename IdxT, typename NbrView, typename DistView>
@@ -57,14 +88,10 @@ void reset_global_matrices(raft::resources const& res,
               global_distances_fill_value);
   } else {
     // device or managed memory: fill on the GPU (managed is device-accessible)
-    raft::matrix::fill(
-      res,
-      raft::make_device_matrix_view<IdxT, IdxT>(global_neighbors.data_handle(), num_rows, k),
-      global_neighbors_fill_value);
-    raft::matrix::fill(
-      res,
-      raft::make_device_matrix_view<T, IdxT>(global_distances.data_handle(), num_rows, k),
-      global_distances_fill_value);
+    launch_fill_device(
+      res, global_neighbors.data_handle(), num_rows * k, global_neighbors_fill_value);
+    launch_fill_device(
+      res, global_distances.data_handle(), num_rows * k, global_distances_fill_value);
   }
 }
 
@@ -93,7 +120,7 @@ void get_centroids_on_data_subsample(raft::resources const& res,
   }
   auto dataset_subsample_d = raft::make_device_matrix<T, IdxT>(res, num_subsamples, num_cols);
 
-  raft::matrix::sample_rows<T, IdxT>(
+  cuvs::core::detail::sample_rows(
     res, raft::random::RngState{0}, dataset, dataset_subsample_d.view());
   cuvs::cluster::kmeans::balanced_params kmeans_params;
   kmeans_params.metric = metric;
@@ -189,8 +216,7 @@ void assign_clusters(raft::resources const& res,
     size_t clusters_per_rank = params.n_clusters / num_ranks;
     size_t rem               = params.n_clusters - clusters_per_rank * num_ranks;
 
-#pragma omp parallel for num_threads(num_ranks)
-    for (int rank = 0; rank < num_ranks; rank++) {
+    run_per_rank(num_ranks, [&](int rank) {
       auto dev_res = raft::resource::set_current_device_to_rank(res, rank);
 
       auto centroids_matrix =
@@ -216,7 +242,7 @@ void assign_clusters(raft::resources const& res,
                                  centroids_matrix.view(),
                                  params.metric,
                                  global_nearest_cluster);
-    }
+    });
   } else {
     single_gpu_assign_clusters(res,
                                params.overlap_factor,
@@ -306,7 +332,6 @@ void single_gpu_batch_build(const raft::resources& handle,
                             raft::host_vector_view<IdxT, IdxT, row_major> cluster_offsets,
                             raft::host_vector_view<IdxT, IdxT, row_major> inverted_indices)
 {
-  size_t num_rows = dataset.extent(0);
   size_t num_cols = dataset.extent(1);
 
   auto cluster_data =
@@ -373,7 +398,7 @@ void multi_gpu_batch_build(const raft::resources& handle,
 
   reset_global_matrices<T, IdxT>(handle, params.metric, global_neighbors, global_distances);
 
-  using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+  using ReachabilityPP         = reachability_epilogue_params<IdxT, T>;
   const bool mutual_reach_dist = std::is_same_v<DistEpilogueT, ReachabilityPP>;
 
   // Mutual-reachability core distances are staged on host to redistribute to each rank's device.
@@ -399,8 +424,7 @@ void multi_gpu_batch_build(const raft::resources& handle,
   // Ensure all async copies complete before starting parallel region
   raft::resource::sync_stream(handle);
 
-#pragma omp parallel for num_threads(num_ranks)
-  for (int rank = 0; rank < num_ranks; rank++) {
+  run_per_rank(num_ranks, [&](int rank) {
     auto dev_res = raft::resource::set_current_device_to_rank(handle, rank);
 
     // This part is to distribute clusters across ranks as equally as possible
@@ -419,7 +443,7 @@ void multi_gpu_batch_build(const raft::resources& handle,
         rank,
         num_ranks,
         params.n_clusters);
-      continue;
+      return;
     }
     for (size_t p = 0; p < num_clusters_for_this_rank; p++) {
       num_data_for_this_rank += cluster_sizes(base_cluster_idx + p);
@@ -471,7 +495,7 @@ void multi_gpu_batch_build(const raft::resources& handle,
                            cluster_sizes_for_this_rank,
                            cluster_offsets_for_this_rank,
                            inverted_indices_for_this_rank);
-  }
+  });
 }
 
 /* Holds necessary vectors to avoid recomputation when calculating mutual rechability distances */
@@ -503,11 +527,6 @@ void batch_build(const raft::resources& handle,
                  BatchBuildAux<IdxT>* aux_vectors       = nullptr,
                  DistEpilogueT dist_epilogue            = DistEpilogueT{})
 {
-  if (raft::resource::is_multi_gpu(handle)) {
-    // For efficient CPU-computation of omp parallel for regions per GPU
-    cuvs::core::omp::set_nested(1);
-  }
-
   constexpr bool host_output =
     std::is_same_v<IndicesView, raft::host_matrix_view<IdxT, IdxT, row_major>>;
 

@@ -4,23 +4,26 @@
  */
 #pragma once
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include "ann_utils.cuh"
-#include "naive_knn.cuh"
 
 #include <cuda/stream>
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
-#include <raft/linalg/normalize.cuh>
-#include <raft/stats/mean.cuh>
-#include <thrust/reduce.h>
 
+#include <raft/core/copy.hpp>
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/matrix/gather.cuh>
-#include <raft/util/fast_int_div.cuh>
+#include <raft/random/rng_state.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <rmm/cuda_stream_pool.hpp>
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <vector>
 
 namespace cuvs::neighbors::ivf_flat {
 
@@ -41,6 +44,10 @@ struct AnnIvfFlatInputs {
   bool host_dataset = false;
   // The kernel_copy_overlapping option is only applicable when host dataset is enabled.
   bool kernel_copy_overlapping = false;
+  // By default, testPacker and testFilter reuse the index trained by testIVFFlat. If set, they
+  // build their own indexes instead (kmeans_trainset_fraction = 1 and add_data_on_build = true,
+  // respectively), and the case does not use the index cache of the fixture.
+  bool independent_builds = false;
 };
 
 template <typename IdxT>
@@ -50,9 +57,64 @@ template <typename IdxT>
      << p.nprobe << ", " << p.nlist << ", "
      << cuvs::neighbors::print_metric{static_cast<cuvs::distance::DistanceType>((int)p.metric)}
      << ", " << p.adaptive_centers << "," << p.host_dataset << "," << p.kernel_copy_overlapping
-     << '}';
+     << "," << p.independent_builds << '}';
   return os;
 }
+
+/**
+ * Everything that determines the database and the indexes of a case. SetUp() draws the database
+ * first from a fixed seed, so it depends only on (num_db_vecs, dim) and DataT; each fixture
+ * instantiation has its own cache. The other parameters (num_queries, k, nprobe) only affect the
+ * queries and the searches.
+ */
+template <typename IdxT>
+struct ivf_flat_build_key {
+  IdxT num_db_vecs;
+  IdxT dim;
+  IdxT nlist;
+  cuvs::distance::DistanceType metric;
+  bool adaptive_centers;
+  bool host_dataset;
+  bool kernel_copy_overlapping;
+
+  bool operator==(const ivf_flat_build_key&) const = default;
+};
+
+template <typename IdxT>
+auto make_ivf_flat_build_key(const AnnIvfFlatInputs<IdxT>& p) -> ivf_flat_build_key<IdxT>
+{
+  return ivf_flat_build_key<IdxT>{p.num_db_vecs,
+                                  p.dim,
+                                  p.nlist,
+                                  p.metric,
+                                  p.adaptive_centers,
+                                  p.host_dataset,
+                                  p.kernel_copy_overlapping};
+}
+
+/** Everything the brute-force ground-truth reference depends on (per DataT fixture). */
+template <typename IdxT>
+struct ivf_flat_naive_key {
+  IdxT num_queries;
+  IdxT num_db_vecs;
+  IdxT dim;
+  IdxT k;
+  cuvs::distance::DistanceType metric;
+
+  bool operator==(const ivf_flat_naive_key&) const = default;
+};
+
+template <typename IdxT>
+auto make_ivf_flat_naive_key(const AnnIvfFlatInputs<IdxT>& p) -> ivf_flat_naive_key<IdxT>
+{
+  return ivf_flat_naive_key<IdxT>{p.num_queries, p.num_db_vecs, p.dim, p.k, p.metric};
+}
+
+// Defined after `inputs` so the caches skip single-use keys and evict on last use.
+template <typename IdxT>
+auto ivf_flat_build_key_uses(const ivf_flat_build_key<IdxT>& key) -> size_t;
+template <typename IdxT>
+auto ivf_flat_naive_key_uses(const ivf_flat_naive_key<IdxT>& key) -> size_t;
 
 template <typename T, typename DataT, typename IdxT>
 class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
@@ -69,9 +131,7 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
   {
     size_t queries_size = ps.num_queries * ps.k;
     std::vector<IdxT> indices_ivfflat(queries_size);
-    std::vector<IdxT> indices_naive(queries_size);
     std::vector<T> distances_ivfflat(queries_size);
-    std::vector<T> distances_naive(queries_size);
 
     if (ps.kernel_copy_overlapping) {
       size_t n_streams = 1;
@@ -79,23 +139,9 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
                                            std::make_shared<rmm::cuda_stream_pool>(n_streams));
     }
 
-    {
-      rmm::device_uvector<T> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                                 distances_naive_dev.data(),
-                                                 indices_naive_dev.data(),
-                                                 search_queries.data(),
-                                                 database.data(),
-                                                 ps.num_queries,
-                                                 ps.num_db_vecs,
-                                                 ps.dim,
-                                                 ps.k,
-                                                 ps.metric);
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    auto naive_ref              = get_naive_reference(/*filtered=*/false);
+    const auto& indices_naive   = naive_ref->indices;
+    const auto& distances_naive = naive_ref->distances;
 
     {
       // unless something is really wrong with clustering, this could serve as a lower bound on
@@ -106,78 +152,13 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
       rmm::device_uvector<IdxT> indices_ivfflat_dev(queries_size, stream_);
 
       {
-        cuvs::neighbors::ivf_flat::index_params index_params;
         cuvs::neighbors::ivf_flat::search_params search_params;
-        index_params.n_lists          = ps.nlist;
-        index_params.metric           = ps.metric;
-        index_params.adaptive_centers = ps.adaptive_centers;
-        search_params.n_probes        = ps.nprobe;
+        search_params.n_probes = ps.nprobe;
 
-        index_params.add_data_on_build        = false;
-        index_params.kmeans_trainset_fraction = 0.5;
-        index_params.metric_arg               = 0;
-
-        cuvs::neighbors::ivf_flat::index<DataT, IdxT> idx(handle_, index_params, ps.dim);
-        cuvs::neighbors::ivf_flat::index<DataT, IdxT> index_2(handle_, index_params, ps.dim);
-
-        if (!ps.host_dataset) {
-          auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
-            (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
-          idx = cuvs::neighbors::ivf_flat::build(handle_, index_params, database_view);
-          auto vector_indices = raft::make_device_vector<IdxT, IdxT>(handle_, ps.num_db_vecs);
-          raft::linalg::map_offset(handle_, vector_indices.view(), raft::identity_op{});
-          raft::resource::sync_stream(handle_);
-
-          IdxT half_of_data = ps.num_db_vecs / 2;
-
-          auto half_of_data_view = raft::make_device_matrix_view<const DataT, IdxT>(
-            (const DataT*)database.data(), half_of_data, ps.dim);
-
-          const std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
-          index_2 = cuvs::neighbors::ivf_flat::extend(handle_, half_of_data_view, no_opt, idx);
-
-          auto new_half_of_data_view = raft::make_device_matrix_view<const DataT, IdxT>(
-            database.data() + half_of_data * ps.dim, IdxT(ps.num_db_vecs) - half_of_data, ps.dim);
-
-          auto new_half_of_data_indices_view = raft::make_device_vector_view<const IdxT, IdxT>(
-            vector_indices.data_handle() + half_of_data, IdxT(ps.num_db_vecs) - half_of_data);
-
-          cuvs::neighbors::ivf_flat::extend(
-            handle_,
-            new_half_of_data_view,
-            std::make_optional<raft::device_vector_view<const IdxT, IdxT>>(
-              new_half_of_data_indices_view),
-            &index_2);
-        } else {
-          auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
-          raft::copy(
-            host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
-          idx =
-            ivf_flat::build(handle_, index_params, raft::make_const_mdspan(host_database.view()));
-
-          auto vector_indices = raft::make_host_vector<IdxT>(handle_, ps.num_db_vecs);
-          std::iota(vector_indices.data_handle(), vector_indices.data_handle() + ps.num_db_vecs, 0);
-
-          IdxT half_of_data = ps.num_db_vecs / 2;
-
-          auto half_of_data_view = raft::make_host_matrix_view<const DataT, IdxT>(
-            (const DataT*)host_database.data_handle(), half_of_data, ps.dim);
-
-          const std::optional<raft::host_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
-          index_2 = ivf_flat::extend(handle_, half_of_data_view, no_opt, idx);
-
-          auto new_half_of_data_view = raft::make_host_matrix_view<const DataT, IdxT>(
-            host_database.data_handle() + half_of_data * ps.dim,
-            IdxT(ps.num_db_vecs) - half_of_data,
-            ps.dim);
-          auto new_half_of_data_indices_view = raft::make_host_vector_view<const IdxT, IdxT>(
-            vector_indices.data_handle() + half_of_data, IdxT(ps.num_db_vecs) - half_of_data);
-          ivf_flat::extend(handle_,
-                           new_half_of_data_view,
-                           std::make_optional<raft::host_vector_view<const IdxT, IdxT>>(
-                             new_half_of_data_indices_view),
-                           &index_2);
-        }
+        // A case with the build_key of a cached case searches the cached indexes; these passed all
+        // the checks that do not depend on the search parameters.
+        if (!cached_) { ASSERT_NO_FATAL_FAILURE(buildIndexes()); }
+        const auto& index_loaded = cached_ ? cached_->loaded : *loaded_;
 
         auto search_queries_view = raft::make_device_matrix_view<const DataT, IdxT>(
           search_queries.data(), ps.num_queries, ps.dim);
@@ -185,12 +166,6 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
           indices_ivfflat_dev.data(), ps.num_queries, ps.k);
         auto dists_out_view = raft::make_device_matrix_view<T, IdxT>(
           distances_ivfflat_dev.data(), ps.num_queries, ps.k);
-        tmp_index_file index_file;
-        cuvs::neighbors::ivf_flat::serialize(handle_, index_file.filename, index_2);
-        cuvs::neighbors::ivf_flat::index<DataT, IdxT> index_loaded(handle_);
-        cuvs::neighbors::ivf_flat::deserialize(handle_, index_file.filename, &index_loaded);
-        ASSERT_EQ(index_2.size(), index_loaded.size());
-
         cuvs::neighbors::ivf_flat::search(handle_,
                                           search_params,
                                           index_loaded,
@@ -204,44 +179,8 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
           indices_ivfflat.data(), indices_ivfflat_dev.data(), queries_size, stream_);
         raft::resource::sync_stream(handle_);
 
-        // Test the centroid invariants
-        if (index_2.adaptive_centers()) {
-          // The centers must be up-to-date with the corresponding data
-          std::vector<uint32_t> list_sizes(index_2.n_lists());
-          std::vector<IdxT*> list_indices(index_2.n_lists());
-          rmm::device_uvector<float> centroid(ps.dim, stream_);
-          raft::copy(
-            list_sizes.data(), index_2.list_sizes().data_handle(), index_2.n_lists(), stream_);
-          raft::copy(
-            list_indices.data(), index_2.inds_ptrs().data_handle(), index_2.n_lists(), stream_);
-          raft::resource::sync_stream(handle_);
-          for (uint32_t l = 0; l < index_2.n_lists(); l++) {
-            if (list_sizes[l] == 0) continue;
-            rmm::device_uvector<float> cluster_data(list_sizes[l] * ps.dim, stream_);
-            cuvs::spatial::knn::detail::utils::copy_selected<float>((IdxT)list_sizes[l],
-                                                                    (IdxT)ps.dim,
-                                                                    database.data(),
-                                                                    list_indices[l],
-                                                                    (IdxT)ps.dim,
-                                                                    cluster_data.data(),
-                                                                    (IdxT)ps.dim,
-                                                                    stream_);
-            raft::stats::mean<true, float, uint32_t>(
-              centroid.data(), cluster_data.data(), ps.dim, list_sizes[l], false, stream_.get());
-            ASSERT_TRUE(cuvs::devArrMatch(index_2.centers().data_handle() + ps.dim * l,
-                                          centroid.data(),
-                                          ps.dim,
-                                          cuvs::CompareApprox<float>(0.001),
-                                          stream_.get()));
-          }
-        } else {
-          // The centers must be immutable
-          ASSERT_TRUE(cuvs::devArrMatch(index_2.centers().data_handle(),
-                                        idx.centers().data_handle(),
-                                        index_2.centers().size(),
-                                        cuvs::Compare<float>(),
-                                        stream_.get()));
-        }
+        // Keep `loaded_` for the cache only if it can be cached (see TearDown()).
+        if (loaded_ && !cacheable(device_bytes(*loaded_))) { loaded_.reset(); }
       }
       float eps = std::is_same_v<DataT, half> ? 0.005 : 0.001;
       ASSERT_TRUE(eval_neighbours(indices_naive,
@@ -255,33 +194,170 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
     }
   }
 
-  void testPacker()
+  /**
+   * Trains the index of the case (`trained_`), adds the database to a copy of it with two calls to
+   * `extend`, round-trips that through a file (`loaded_`) and checks the result. Skipped if the
+   * case reuses the indexes of an earlier case with the same build_key.
+   */
+  void buildIndexes()
   {
-    ivf_flat::index_params index_params;
-    ivf_flat::search_params search_params;
+    cuvs::neighbors::ivf_flat::index_params index_params;
     index_params.n_lists          = ps.nlist;
     index_params.metric           = ps.metric;
-    index_params.adaptive_centers = false;
-    search_params.n_probes        = ps.nprobe;
+    index_params.adaptive_centers = ps.adaptive_centers;
 
     index_params.add_data_on_build        = false;
-    index_params.kmeans_trainset_fraction = 1.0;
+    index_params.kmeans_trainset_fraction = 0.5;
     index_params.metric_arg               = 0;
 
-    auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
-      (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
+    auto& idx = trained_.emplace(handle_, index_params, ps.dim);
+    cuvs::neighbors::ivf_flat::index<DataT, IdxT> index_2(handle_, index_params, ps.dim);
 
-    auto idx = ivf_flat::build(handle_, index_params, database_view);
+    if (!ps.host_dataset) {
+      auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
+        (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
+      idx                 = cuvs::neighbors::ivf_flat::build(handle_, index_params, database_view);
+      auto vector_indices = raft::make_device_vector<IdxT, IdxT>(handle_, ps.num_db_vecs);
+      cuvs::test_helpers::fill_sequence<IdxT>(
+        vector_indices.data_handle(), vector_indices.extent(0), IdxT{0}, stream_.get());
 
-    const std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
-    index<DataT, IdxT> extend_index = ivf_flat::extend(handle_, database_view, no_opt, idx);
+      IdxT half_of_data = ps.num_db_vecs / 2;
 
-    auto list_sizes = raft::make_host_vector<uint32_t>(idx.n_lists());
+      auto half_of_data_view = raft::make_device_matrix_view<const DataT, IdxT>(
+        (const DataT*)database.data(), half_of_data, ps.dim);
+
+      const std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
+      index_2 = cuvs::neighbors::ivf_flat::extend(handle_, half_of_data_view, no_opt, idx);
+
+      auto new_half_of_data_view = raft::make_device_matrix_view<const DataT, IdxT>(
+        database.data() + half_of_data * ps.dim, IdxT(ps.num_db_vecs) - half_of_data, ps.dim);
+
+      auto new_half_of_data_indices_view = raft::make_device_vector_view<const IdxT, IdxT>(
+        vector_indices.data_handle() + half_of_data, IdxT(ps.num_db_vecs) - half_of_data);
+
+      cuvs::neighbors::ivf_flat::extend(
+        handle_,
+        new_half_of_data_view,
+        std::make_optional<raft::device_vector_view<const IdxT, IdxT>>(
+          new_half_of_data_indices_view),
+        &index_2);
+    } else {
+      auto host_database = raft::make_host_matrix<DataT, IdxT>(ps.num_db_vecs, ps.dim);
+      raft::copy(host_database.data_handle(), database.data(), ps.num_db_vecs * ps.dim, stream_);
+      idx = ivf_flat::build(handle_, index_params, raft::make_const_mdspan(host_database.view()));
+
+      auto vector_indices = raft::make_host_vector<IdxT>(handle_, ps.num_db_vecs);
+      std::iota(vector_indices.data_handle(), vector_indices.data_handle() + ps.num_db_vecs, 0);
+
+      IdxT half_of_data = ps.num_db_vecs / 2;
+
+      auto half_of_data_view = raft::make_host_matrix_view<const DataT, IdxT>(
+        (const DataT*)host_database.data_handle(), half_of_data, ps.dim);
+
+      const std::optional<raft::host_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
+      index_2 = ivf_flat::extend(handle_, half_of_data_view, no_opt, idx);
+
+      auto new_half_of_data_view = raft::make_host_matrix_view<const DataT, IdxT>(
+        host_database.data_handle() + half_of_data * ps.dim,
+        IdxT(ps.num_db_vecs) - half_of_data,
+        ps.dim);
+      auto new_half_of_data_indices_view = raft::make_host_vector_view<const IdxT, IdxT>(
+        vector_indices.data_handle() + half_of_data, IdxT(ps.num_db_vecs) - half_of_data);
+      ivf_flat::extend(
+        handle_,
+        new_half_of_data_view,
+        std::make_optional<raft::host_vector_view<const IdxT, IdxT>>(new_half_of_data_indices_view),
+        &index_2);
+    }
+
+    tmp_index_file index_file;
+    cuvs::neighbors::ivf_flat::serialize(handle_, index_file.filename, index_2);
+    auto& index_loaded = loaded_.emplace(handle_);
+    cuvs::neighbors::ivf_flat::deserialize(handle_, index_file.filename, &index_loaded);
+    ASSERT_EQ(index_2.size(), index_loaded.size());
+
+    // Test the centroid invariants
+    if (index_2.adaptive_centers()) {
+      // The centers must be up-to-date with the corresponding data. Compute all list means in
+      // one kernel launch and read them back with list_sizes and centers in a single sync.
+      rmm::device_uvector<float> centroids(size_t{index_2.n_lists()} * ps.dim, stream_);
+      if (index_2.n_lists() > 0 && ps.dim > 0) {
+        cuvs::test_helpers::ivf_flat_compute_list_means<DataT, IdxT>(
+          database.data(),
+          index_2.list_sizes().data_handle(),
+          index_2.inds_ptrs().data_handle(),
+          index_2.n_lists(),
+          static_cast<uint32_t>(ps.dim),
+          centroids.data(),
+          stream_.get());
+      }
+      std::vector<uint32_t> list_sizes(index_2.n_lists());
+      std::vector<float> centers_host(centroids.size());
+      std::vector<float> centroids_host(centroids.size());
+      raft::copy(list_sizes.data(), index_2.list_sizes().data_handle(), index_2.n_lists(), stream_);
+      raft::copy(
+        centers_host.data(), index_2.centers().data_handle(), centers_host.size(), stream_);
+      raft::copy(centroids_host.data(), centroids.data(), centroids_host.size(), stream_);
+      raft::resource::sync_stream(handle_);
+      cuvs::CompareApprox<float> eq_compare(0.001);
+      for (uint32_t l = 0; l < index_2.n_lists(); l++) {
+        if (list_sizes[l] == 0) continue;
+        for (IdxT j = 0; j < ps.dim; j++) {
+          float expected = centers_host[ps.dim * l + j];
+          float actual   = centroids_host[ps.dim * l + j];
+          ASSERT_TRUE(eq_compare(expected, actual))
+            << "actual=" << actual << " != expected=" << expected << " @" << j << " (list " << l
+            << ")";
+        }
+      }
+    } else {
+      // The centers must be immutable
+      ASSERT_TRUE(cuvs::devArrMatch(index_2.centers().data_handle(),
+                                    idx.centers().data_handle(),
+                                    index_2.centers().size(),
+                                    cuvs::Compare<float>(),
+                                    stream_.get()));
+    }
+  }
+
+  void testPacker()
+  {
+    // The packer checks depend only on the build_key; they passed for the cached indexes.
+    if (cached_) { return; }
+
+    // The reference: all database rows added to an empty, trained index with `extend`.
+    std::optional<index<DataT, IdxT>> own_extend_index;
+    if (ps.independent_builds) {
+      ivf_flat::index_params index_params;
+      index_params.n_lists          = ps.nlist;
+      index_params.metric           = ps.metric;
+      index_params.adaptive_centers = false;
+
+      index_params.add_data_on_build        = false;
+      index_params.kmeans_trainset_fraction = 1.0;
+      index_params.metric_arg               = 0;
+
+      auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
+        (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
+
+      auto trained_index = ivf_flat::build(handle_, index_params, database_view);
+
+      const std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
+      own_extend_index.emplace(ivf_flat::extend(handle_, database_view, no_opt, trained_index));
+    }
+    const auto& extend_index = own_extend_index ? *own_extend_index : full_index();
+
+    auto list_sizes = raft::make_host_vector<uint32_t>(extend_index.n_lists());
     raft::update_host(list_sizes.data_handle(),
                       extend_index.list_sizes().data_handle(),
                       extend_index.n_lists(),
                       stream_);
     raft::resource::sync_stream(handle_);
+
+    // An empty index of the same shape to pack the flat codes into.
+    index<DataT, IdxT> idx(
+      handle_, extend_index.metric(), extend_index.n_lists(), false, false, extend_index.dim());
+    ivf_flat::helpers::reset_index(handle_, &idx);
 
     auto& lists = idx.lists();
 
@@ -296,95 +372,132 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
 
     ivf_flat::helpers::recompute_internal_state(handle_, &idx);
 
-    using interleaved_group = raft::Pow2<kIndexGroupSize>;
+    // The checks of all lists are counted on the device and read back at once after the loop, so
+    // that the loop does not synchronize the stream. Per list: the number of elements of the
+    // interleaved data that hold a component of a row (`kMasked`), and the numbers of mismatches of
+    // the packed data (`kPackMismatches`) and of the unpacked rows (`kUnpackMismatches`).
+    enum : uint32_t { kMasked = 0, kPackMismatches, kUnpackMismatches, kNumCounts };
+    auto counts = raft::make_device_matrix<uint32_t, uint32_t>(handle_, idx.n_lists(), kNumCounts);
+    RAFT_CUDA_TRY(
+      cudaMemsetAsync(counts.data_handle(), 0, counts.size() * sizeof(uint32_t), stream_.get()));
+
+    uint32_t max_list_size =
+      *std::max_element(list_sizes.data_handle(), list_sizes.data_handle() + list_sizes.extent(0));
+    std::vector<uint32_t> list_offsets_host(idx.n_lists() + 1, 0);
+    for (uint32_t label = 0; label < idx.n_lists(); label++) {
+      list_offsets_host[label + 1] = list_offsets_host[label] + list_sizes.data_handle()[label];
+    }
+    const uint32_t total_rows = list_offsets_host.back();
+
+    if (total_rows > 0) {
+      auto list_offsets_dev =
+        raft::make_device_vector<uint32_t, uint32_t>(handle_, idx.n_lists() + 1);
+      raft::copy(list_offsets_dev.data_handle(),
+                 list_offsets_host.data(),
+                 list_offsets_host.size(),
+                 stream_);
+
+      // Cap staging to ~16 MiB across flat + unpacked buffers so peak RMM stays bounded on large
+      // dims.
+      constexpr size_t kMaxStagingBytes = size_t{16} << 20;
+      const size_t row_bytes       = std::max<size_t>(1, size_t{2} * idx.dim() * sizeof(DataT));
+      const uint32_t batch_row_cap = std::min<uint32_t>(
+        total_rows,
+        std::max<uint32_t>(max_list_size, static_cast<uint32_t>(kMaxStagingBytes / row_bytes)));
+
+      auto flat_codes =
+        raft::make_device_matrix<DataT, uint32_t>(handle_, batch_row_cap, idx.dim());
+      auto unpacked_flat_codes =
+        raft::make_device_matrix<DataT, uint32_t>(handle_, batch_row_cap, idx.dim());
+
+      uint32_t batch_begin = 0;
+      while (batch_begin < idx.n_lists()) {
+        const uint32_t batch_row_start = list_offsets_host[batch_begin];
+        uint32_t batch_end             = batch_begin;
+        while (batch_end < idx.n_lists()) {
+          const uint32_t next_rows = list_offsets_host[batch_end + 1] - batch_row_start;
+          if (batch_end > batch_begin && next_rows > batch_row_cap) { break; }
+          ++batch_end;
+        }
+        const uint32_t n_batch_lists = batch_end - batch_begin;
+        const uint32_t batch_rows    = list_offsets_host[batch_end] - batch_row_start;
+
+        if (batch_rows > 0) {
+          cuvs::test_helpers::ivf_flat_gather_lists_batch<DataT, IdxT>(
+            database.data(),
+            extend_index.list_sizes().data_handle(),
+            list_offsets_dev.data_handle(),
+            extend_index.inds_ptrs().data_handle(),
+            batch_begin,
+            n_batch_lists,
+            batch_row_start,
+            idx.dim(),
+            flat_codes.data_handle(),
+            stream_.get());
+
+          for (uint32_t label = batch_begin; label < batch_end; label++) {
+            uint32_t list_size = list_sizes.data_handle()[label];
+            if (list_size == 0) { continue; }
+            const size_t elem_off =
+              static_cast<size_t>(list_offsets_host[label] - batch_row_start) * idx.dim();
+            auto& list_data      = lists[label]->data;
+            auto flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
+              flat_codes.data_handle() + elem_off, list_size, idx.dim());
+            auto unpacked_flat_codes_view = raft::make_device_matrix_view<DataT, uint32_t>(
+              unpacked_flat_codes.data_handle() + elem_off, list_size, idx.dim());
+
+            helpers::codepacker::pack(
+              handle_, make_const_mdspan(flat_codes_view), idx.veclen(), 0, list_data.view());
+            helpers::codepacker::unpack(
+              handle_, list_data.view(), idx.veclen(), 0, unpacked_flat_codes_view);
+          }
+
+          cuvs::test_helpers::ivf_flat_check_unpacked_batch<DataT>(
+            flat_codes.data_handle(),
+            unpacked_flat_codes.data_handle(),
+            extend_index.list_sizes().data_handle(),
+            list_offsets_dev.data_handle(),
+            batch_begin,
+            n_batch_lists,
+            batch_row_start,
+            idx.dim(),
+            kNumCounts,
+            kUnpackMismatches,
+            counts.data_handle(),
+            stream_.get());
+        }
+        batch_begin = batch_end;
+      }
+
+      cuvs::test_helpers::ivf_flat_check_packed_lists<DataT>(
+        idx.data_ptrs().data_handle(),
+        extend_index.data_ptrs().data_handle(),
+        extend_index.list_sizes().data_handle(),
+        idx.n_lists(),
+        idx.dim(),
+        idx.veclen(),
+        kIndexGroupSize,
+        kNumCounts,
+        kMasked,
+        kPackMismatches,
+        counts.data_handle(),
+        stream_.get());
+    }
+
+    auto counts_host = raft::make_host_matrix<uint32_t, uint32_t>(idx.n_lists(), kNumCounts);
+    raft::copy(counts_host.data_handle(), counts.data_handle(), counts.size(), stream_);
+    raft::resource::sync_stream(handle_);
 
     for (uint32_t label = 0; label < idx.n_lists(); label++) {
       uint32_t list_size = list_sizes.data_handle()[label];
 
       if (list_size > 0) {
-        uint32_t padded_list_size = interleaved_group::roundUp(list_size);
-        uint32_t n_elems          = padded_list_size * idx.dim();
-        auto& list_data           = lists[label]->data;
-        auto& list_inds           = extend_index.lists()[label]->indices;
-
-        // fetch the flat codes
-        auto flat_codes = raft::make_device_matrix<DataT, uint32_t>(handle_, list_size, idx.dim());
-
-        raft::matrix::gather(
-          handle_,
-          raft::make_device_matrix_view<const DataT, uint32_t>(
-            (const DataT*)database.data(), static_cast<uint32_t>(ps.num_db_vecs), idx.dim()),
-          raft::make_device_vector_view<const IdxT, uint32_t>((const IdxT*)list_inds.data_handle(),
-                                                              list_size),
-          flat_codes.view());
-
-        helpers::codepacker::pack(
-          handle_, make_const_mdspan(flat_codes.view()), idx.veclen(), 0, list_data.view());
-
-        {
-          auto mask = raft::make_device_vector<bool>(handle_, n_elems);
-
-          raft::linalg::map_offset(
-            handle_,
-            mask.view(),
-            [dim = idx.dim(),
-             list_size,
-             padded_list_size,
-             chunk_size = raft::util::FastIntDiv<int32_t>(
-               static_cast<int32_t>(idx.veclen()))] __device__(auto i) {
-              uint32_t max_group_offset = interleaved_group::roundDown(list_size);
-              if (i < max_group_offset * dim) { return true; }
-              uint32_t surplus = (i - max_group_offset * dim);
-              uint32_t ingroup_id =
-                interleaved_group::mod(static_cast<int32_t>(surplus) / chunk_size);
-              return ingroup_id < (list_size - max_group_offset);
-            });
-
-          // ensure that the correct number of indices are masked out
-          ASSERT_TRUE(thrust::reduce(raft::resource::get_thrust_policy(handle_),
-                                     mask.data_handle(),
-                                     mask.data_handle() + n_elems,
-                                     0) == list_size * ps.dim);
-
-          auto packed_list_data = raft::make_device_vector<DataT, uint32_t>(handle_, n_elems);
-
-          raft::linalg::map_offset(handle_,
-                                   packed_list_data.view(),
-                                   [mask      = mask.data_handle(),
-                                    list_data = list_data.data_handle()] __device__(uint32_t i) {
-                                     if (mask[i]) return list_data[i];
-                                     return DataT{0};
-                                   });
-
-          auto& extend_data         = extend_index.lists()[label]->data;
-          auto extend_data_filtered = raft::make_device_vector<DataT, uint32_t>(handle_, n_elems);
-          raft::linalg::map_offset(
-            handle_,
-            extend_data_filtered.view(),
-            [mask        = mask.data_handle(),
-             extend_data = extend_data.data_handle()] __device__(uint32_t i) {
-              if (mask[i]) return extend_data[i];
-              return DataT{0};
-            });
-
-          ASSERT_TRUE(cuvs::devArrMatch(packed_list_data.data_handle(),
-                                        extend_data_filtered.data_handle(),
-                                        n_elems,
-                                        cuvs::Compare<DataT>(),
-                                        stream_.get()));
-        }
-
-        auto unpacked_flat_codes =
-          raft::make_device_matrix<DataT, uint32_t>(handle_, list_size, idx.dim());
-
-        helpers::codepacker::unpack(
-          handle_, list_data.view(), idx.veclen(), 0, unpacked_flat_codes.view());
-
-        ASSERT_TRUE(cuvs::devArrMatch(flat_codes.data_handle(),
-                                      unpacked_flat_codes.data_handle(),
-                                      list_size * ps.dim,
-                                      cuvs::Compare<DataT>(),
-                                      stream_.get()));
+        ASSERT_EQ(uint64_t{counts_host(label, kMasked)}, uint64_t{list_size} * uint64_t(ps.dim))
+          << "wrong number of masked elements in list " << label;
+        ASSERT_EQ(counts_host(label, kPackMismatches), 0u)
+          << "packed data of list " << label << " differs from the data added with extend";
+        ASSERT_EQ(counts_host(label, kUnpackMismatches), 0u)
+          << "unpacked rows of list " << label << " differ from the rows that were packed";
       }
     }
   }
@@ -393,33 +506,11 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
   {
     size_t queries_size = ps.num_queries * ps.k;
     std::vector<IdxT> indices_ivfflat(queries_size);
-    std::vector<IdxT> indices_naive(queries_size);
     std::vector<T> distances_ivfflat(queries_size);
-    std::vector<T> distances_naive(queries_size);
 
-    {
-      rmm::device_uvector<T> distances_naive_dev(queries_size, stream_);
-      rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      auto* database_filtered_ptr = database.data() + test_ivf_sample_filter::offset * ps.dim;
-      cuvs::neighbors::naive_knn<T, DataT, IdxT>(handle_,
-                                                 distances_naive_dev.data(),
-                                                 indices_naive_dev.data(),
-                                                 search_queries.data(),
-                                                 database_filtered_ptr,
-                                                 ps.num_queries,
-                                                 ps.num_db_vecs - test_ivf_sample_filter::offset,
-                                                 ps.dim,
-                                                 ps.k,
-                                                 ps.metric);
-      raft::linalg::addScalar(indices_naive_dev.data(),
-                              indices_naive_dev.data(),
-                              IdxT(test_ivf_sample_filter::offset),
-                              queries_size,
-                              stream_.get());
-      raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
-      raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
-      raft::resource::sync_stream(handle_);
-    }
+    auto naive_ref              = get_naive_reference(/*filtered=*/true);
+    const auto& indices_naive   = naive_ref->indices;
+    const auto& distances_naive = naive_ref->distances;
 
     {
       // unless something is really wrong with clustering, this could serve as a lower bound on
@@ -431,27 +522,33 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
         raft::make_device_matrix<IdxT, IdxT>(handle_, ps.num_queries, ps.k);
 
       {
-        ivf_flat::index_params index_params;
         ivf_flat::search_params search_params;
-        index_params.n_lists          = ps.nlist;
-        index_params.metric           = ps.metric;
-        index_params.adaptive_centers = ps.adaptive_centers;
-        search_params.n_probes        = ps.nprobe;
+        search_params.n_probes = ps.nprobe;
 
-        index_params.add_data_on_build        = true;
-        index_params.kmeans_trainset_fraction = 0.5;
-        index_params.metric_arg               = 0;
+        // Create IVF Flat index. By default, reuse the index trained by testIVFFlat, extended with
+        // the whole database: that is what `build` with `add_data_on_build = true` does.
+        std::optional<ivf_flat::index<DataT, IdxT>> own_index;
+        if (ps.independent_builds) {
+          ivf_flat::index_params index_params;
+          index_params.n_lists          = ps.nlist;
+          index_params.metric           = ps.metric;
+          index_params.adaptive_centers = ps.adaptive_centers;
 
-        // Create IVF Flat index
-        auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
-          (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
-        auto index = ivf_flat::build(handle_, index_params, database_view);
+          index_params.add_data_on_build        = true;
+          index_params.kmeans_trainset_fraction = 0.5;
+          index_params.metric_arg               = 0;
+
+          auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
+            (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
+          own_index.emplace(ivf_flat::build(handle_, index_params, database_view));
+        }
+        const auto& index = own_index ? *own_index : full_index();
 
         // Create Bitset filter
         auto removed_indices =
           raft::make_device_vector<IdxT, int64_t>(handle_, test_ivf_sample_filter::offset);
-        raft::linalg::map_offset(handle_, removed_indices.view(), raft::identity_op{});
-        raft::resource::sync_stream(handle_);
+        cuvs::test_helpers::fill_sequence<IdxT>(
+          removed_indices.data_handle(), removed_indices.extent(0), IdxT{0}, stream_.get());
 
         cuvs::core::bitset<std::uint32_t, IdxT> removed_indices_bitset(
           handle_, removed_indices.view(), ps.num_db_vecs);
@@ -494,32 +591,296 @@ class AnnIVFFlatTest : public ::testing::TestWithParam<AnnIvfFlatInputs<IdxT>> {
 
     raft::random::RngState r(1234ULL);
     if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(0.1), DataT(2.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(0.1), DataT(2.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, database.data(), ps.num_db_vecs * ps.dim, DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle_, r, search_queries.data(), ps.num_queries * ps.dim, DataT(1), DataT(20));
     }
     raft::resource::sync_stream(handle_);
+
+    if (!ps.independent_builds) {
+      auto key = make_ivf_flat_build_key(ps);
+      auto it = std::find_if(index_cache().begin(), index_cache().end(), [&key](const auto& entry) {
+        return entry->key == key;
+      });
+      if (it != index_cache().end()) {
+        cached_ = *it;
+        // Mark the entry as the most recently used one.
+        std::rotate(index_cache().begin(), it, std::next(it));
+      }
+    }
   }
 
   void TearDown() override
   {
     raft::resource::sync_stream(handle_);
+    if (cached_) {
+      auto key = make_ivf_flat_build_key(ps);
+      cached_.reset();
+      auto it = std::find_if(index_cache().begin(), index_cache().end(), [&key](const auto& entry) {
+        return entry->key == key;
+      });
+      if (it != index_cache().end() && (*it)->remaining_uses > 0 && --(*it)->remaining_uses == 0) {
+        index_cache().erase(it);
+      }
+    } else if (loaded_.has_value() && full_.has_value() && !::testing::Test::HasFailure()) {
+      // Only indexes that passed all checks are cached.
+      cacheIndexes();
+    }
     database.resize(0, stream_);
     search_queries.resize(0, stream_);
   }
 
+  static void TearDownTestSuite()
+  {
+    index_cache().clear();
+    naive_cache().clear();
+  }
+
  private:
+  using build_key = ivf_flat_build_key<IdxT>;
+
+  /** The indexes of a case that passed all checks. They are not modified after construction. */
+  struct built_indexes {
+    build_key key;
+    /** See `loaded_`. */
+    index<DataT, IdxT> loaded;
+    /** See `full_index()`. */
+    index<DataT, IdxT> full;
+    size_t bytes;
+    size_t remaining_uses;
+  };
+
+  /** Host-side brute-force reference shared across cases with the same naive_key. */
+  struct naive_reference {
+    ivf_flat_naive_key<IdxT> key;
+    bool filtered;
+    std::vector<IdxT> indices;
+    std::vector<T> distances;
+    size_t remaining_uses;
+  };
+
+  /**
+   * Reuse-aware LRU cache of the indexes of earlier cases. Only keys that repeat in `inputs`
+   * are cached, and entries are evicted immediately after their final use, preventing dead
+   * single-use entries from evicting repeated keys or inflating peak RMM during high-dim cases.
+   * Holds at most kIndexCacheBytes of device memory and is cleared in TearDownTestSuite().
+   */
+  static constexpr size_t kIndexCacheBytes = size_t{128} << 20;
+  static std::vector<std::shared_ptr<built_indexes>>& index_cache()
+  {
+    static std::vector<std::shared_ptr<built_indexes>> cache;
+    return cache;
+  }
+  static std::vector<std::shared_ptr<naive_reference>>& naive_cache()
+  {
+    static std::vector<std::shared_ptr<naive_reference>> cache;
+    return cache;
+  }
+
+  auto get_naive_reference(bool filtered) -> std::shared_ptr<const naive_reference>
+  {
+    const auto key  = make_ivf_flat_naive_key(ps);
+    const auto uses = ivf_flat_naive_key_uses(key);
+    if (uses > 1) {
+      auto it =
+        std::find_if(naive_cache().begin(), naive_cache().end(), [&key, filtered](const auto& e) {
+          return e->key == key && e->filtered == filtered;
+        });
+      if (it != naive_cache().end()) {
+        std::shared_ptr<const naive_reference> ref = *it;
+        if ((*it)->remaining_uses > 0 && --(*it)->remaining_uses == 0) { naive_cache().erase(it); }
+        return ref;
+      }
+    }
+
+    const size_t queries_size = static_cast<size_t>(ps.num_queries) * ps.k;
+    auto ref                  = std::make_shared<naive_reference>(naive_reference{key,
+                                                                 filtered,
+                                                                 std::vector<IdxT>(queries_size),
+                                                                 std::vector<T>(queries_size),
+                                                                 uses > 1 ? uses - 1 : 0});
+    rmm::device_uvector<T> distances_naive_dev(queries_size, stream_);
+    rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
+    const DataT* db_ptr =
+      filtered ? database.data() + test_ivf_sample_filter::offset * ps.dim : database.data();
+    const IdxT db_rows =
+      filtered ? ps.num_db_vecs - test_ivf_sample_filter::offset : ps.num_db_vecs;
+    const bool bf_metric = ps.metric == cuvs::distance::DistanceType::L2Expanded ||
+                           ps.metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+                           ps.metric == cuvs::distance::DistanceType::InnerProduct ||
+                           ps.metric == cuvs::distance::DistanceType::CosineExpanded;
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<IdxT, int64_t>) {
+      if (bf_metric) {
+        cuvs::neighbors::brute_force::index_params bf_ip;
+        bf_ip.metric = ps.metric;
+        cuvs::neighbors::brute_force::search_params bf_sp;
+        if constexpr (std::is_same_v<DataT, float> || std::is_same_v<DataT, half>) {
+          auto bf_db_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+            db_ptr, static_cast<int64_t>(db_rows), static_cast<int64_t>(ps.dim));
+          auto bf_index  = cuvs::neighbors::brute_force::build(handle_, bf_ip, bf_db_view);
+          auto bf_q_view = raft::make_device_matrix_view<const DataT, int64_t, raft::row_major>(
+            search_queries.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.dim));
+          auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+            indices_naive_dev.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.k));
+          auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+            distances_naive_dev.data(),
+            static_cast<int64_t>(ps.num_queries),
+            static_cast<int64_t>(ps.k));
+          cuvs::neighbors::brute_force::search(
+            handle_, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+        } else {
+          // Cast integral inputs with plain static_cast<float> to match naive_distance.
+          const int64_t db_elems = static_cast<int64_t>(db_rows) * static_cast<int64_t>(ps.dim);
+          rmm::device_uvector<float> db_f(db_elems, stream_);
+          cuvs::test_helpers::cast_array<float, DataT>(
+            db_f.data(), db_ptr, static_cast<std::size_t>(db_elems), stream_.get());
+          auto bf_db_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+            db_f.data(), static_cast<int64_t>(db_rows), static_cast<int64_t>(ps.dim));
+          auto bf_index = cuvs::neighbors::brute_force::build(handle_, bf_ip, bf_db_view);
+
+          constexpr size_t kMaxQueryCastBytes = size_t{16} << 20;
+          const int64_t q_batch_max           = std::max<int64_t>(
+            1, static_cast<int64_t>(kMaxQueryCastBytes / (size_t(ps.dim) * sizeof(float))));
+          const int64_t q_batch_rows =
+            std::min<int64_t>(static_cast<int64_t>(ps.num_queries), q_batch_max);
+          rmm::device_uvector<float> q_f(q_batch_rows * static_cast<int64_t>(ps.dim), stream_);
+          for (int64_t q_off = 0; q_off < static_cast<int64_t>(ps.num_queries);
+               q_off += q_batch_rows) {
+            const int64_t cur_q =
+              std::min<int64_t>(q_batch_rows, static_cast<int64_t>(ps.num_queries) - q_off);
+            const int64_t q_elems = cur_q * static_cast<int64_t>(ps.dim);
+            cuvs::test_helpers::cast_array<float, DataT>(q_f.data(),
+                                                         search_queries.data() + q_off * ps.dim,
+                                                         static_cast<std::size_t>(q_elems),
+                                                         stream_.get());
+            auto bf_q_view = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+              q_f.data(), cur_q, static_cast<int64_t>(ps.dim));
+            auto bf_idx_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
+              indices_naive_dev.data() + q_off * ps.k, cur_q, static_cast<int64_t>(ps.k));
+            auto bf_dist_view = raft::make_device_matrix_view<float, int64_t, raft::row_major>(
+              distances_naive_dev.data() + q_off * ps.k, cur_q, static_cast<int64_t>(ps.k));
+            cuvs::neighbors::brute_force::search(
+              handle_, bf_sp, bf_index, bf_q_view, bf_idx_view, bf_dist_view);
+          }
+        }
+      } else {
+        cuvs::test_helpers::naive_knn<T, DataT, IdxT>(handle_,
+                                                      distances_naive_dev.data(),
+                                                      indices_naive_dev.data(),
+                                                      search_queries.data(),
+                                                      db_ptr,
+                                                      ps.num_queries,
+                                                      db_rows,
+                                                      ps.dim,
+                                                      ps.k,
+                                                      ps.metric);
+      }
+    } else {
+      cuvs::test_helpers::naive_knn<T, DataT, IdxT>(handle_,
+                                                    distances_naive_dev.data(),
+                                                    indices_naive_dev.data(),
+                                                    search_queries.data(),
+                                                    db_ptr,
+                                                    ps.num_queries,
+                                                    db_rows,
+                                                    ps.dim,
+                                                    ps.k,
+                                                    ps.metric);
+    }
+    raft::update_host(ref->distances.data(), distances_naive_dev.data(), queries_size, stream_);
+    raft::update_host(ref->indices.data(), indices_naive_dev.data(), queries_size, stream_);
+    raft::resource::sync_stream(handle_);
+    if (filtered) {
+      for (auto& idx : ref->indices) {
+        idx += IdxT(test_ivf_sample_filter::offset);
+      }
+    }
+
+    if (uses > 1) { naive_cache().push_back(ref); }
+    return ref;
+  }
+
+  static auto device_bytes(const index<DataT, IdxT>& idx) -> size_t
+  {
+    size_t bytes = idx.centers().size() * sizeof(float);
+    for (const auto& list : idx.lists()) {
+      if (list) { bytes += list->data_byte_size() + list->indices_capacity() * sizeof(IdxT); }
+    }
+    return bytes;
+  }
+
+  /** Whether a cache entry of two indexes of `index_bytes` each should be cached. */
+  auto cacheable(size_t index_bytes) const -> bool
+  {
+    return !ps.independent_builds && ivf_flat_build_key_uses(make_ivf_flat_build_key(ps)) > 1 &&
+           2 * index_bytes <= kIndexCacheBytes;
+  }
+
+  void cacheIndexes()
+  {
+    const auto key  = make_ivf_flat_build_key(ps);
+    const auto uses = ivf_flat_build_key_uses(key);
+    if (uses <= 1) { return; }
+    size_t bytes = device_bytes(*loaded_) + device_bytes(*full_);
+    if (bytes > kIndexCacheBytes) { return; }
+    index_cache().insert(index_cache().begin(),
+                         std::make_shared<built_indexes>(built_indexes{
+                           key, std::move(*loaded_), std::move(*full_), bytes, uses - 1}));
+    loaded_.reset();
+    full_.reset();
+    // Evict the least recently used entries that do not fit anymore.
+    size_t total = 0;
+    auto it      = index_cache().begin();
+    for (; it != index_cache().end() && total + (*it)->bytes <= kIndexCacheBytes; ++it) {
+      total += (*it)->bytes;
+    }
+    index_cache().erase(it, index_cache().end());
+  }
+
+  /**
+   * The index trained by testIVFFlat (`trained_`), extended with the whole database at once. This
+   * is what `build` with `add_data_on_build = true` produces: it trains the index and then extends
+   * it with the dataset and no explicit indices.
+   */
+  auto full_index() -> const index<DataT, IdxT>&
+  {
+    if (cached_) { return cached_->full; }
+    if (!full_) {
+      RAFT_EXPECTS(trained_.has_value(),
+                   "testIVFFlat() must run before testPacker() and testFilter()");
+      auto database_view = raft::make_device_matrix_view<const DataT, IdxT>(
+        (const DataT*)database.data(), ps.num_db_vecs, ps.dim);
+      const std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
+      full_.emplace(ivf_flat::extend(handle_, database_view, no_opt, *trained_));
+    }
+    return *full_;
+  }
+
   raft::resources handle_;
   cuda::stream_ref stream_;
   AnnIvfFlatInputs<IdxT> ps;
   rmm::device_uvector<DataT> database;
   rmm::device_uvector<DataT> search_queries;
+
+  // The indexes of a case are built once and shared by its sub-tests (testIVFFlat, testPacker and
+  // testFilter), unless they are reused from an earlier case with the same build_key (`cached_`).
+  /** Trained, but empty (`add_data_on_build = false`); `extend` does not modify it. */
+  std::optional<index<DataT, IdxT>> trained_;
+  /** `trained_` extended with two halves of the database, serialized and deserialized. */
+  std::optional<index<DataT, IdxT>> loaded_;
+  /** See `full_index()`. */
+  std::optional<index<DataT, IdxT>> full_;
+  std::shared_ptr<const built_indexes> cached_;
 };
 
 const std::vector<AnnIvfFlatInputs<int64_t>> inputs = {
@@ -536,9 +897,32 @@ const std::vector<AnnIvfFlatInputs<int64_t>> inputs = {
   {1000, 10000, 8, 16, 40, 1024, cuvs::distance::DistanceType::InnerProduct, true},
   {1000, 10000, 8, 16, 40, 1024, cuvs::distance::DistanceType::CosineExpanded, true},
   {1000, 10000, 5, 16, 40, 1024, cuvs::distance::DistanceType::L2SqrtExpanded, false},
-  {1000, 10000, 5, 16, 40, 1024, cuvs::distance::DistanceType::CosineExpanded, false},
+  // The same as the {5, CosineExpanded, false} entry above, but with independent_builds:
+  // covers kmeans_trainset_fraction = 1 (testPacker) and add_data_on_build = true (testFilter).
+  {1000,
+   10000,
+   5,
+   16,
+   40,
+   1024,
+   cuvs::distance::DistanceType::CosineExpanded,
+   false,
+   false,
+   false,
+   true},
   {1000, 10000, 8, 16, 40, 1024, cuvs::distance::DistanceType::L2SqrtExpanded, true},
-  {1000, 10000, 8, 16, 40, 1024, cuvs::distance::DistanceType::CosineExpanded, true},
+  // The same as the {8, CosineExpanded, true} entry above, but with independent_builds.
+  {1000,
+   10000,
+   8,
+   16,
+   40,
+   1024,
+   cuvs::distance::DistanceType::CosineExpanded,
+   true,
+   false,
+   false,
+   true},
 
   // test dims that do not fit into kernel shared memory limits
   {1000, 10000, 2048, 16, 40, 1024, cuvs::distance::DistanceType::L2Expanded, false},
@@ -641,24 +1025,24 @@ const std::vector<AnnIvfFlatInputs<int64_t>> inputs = {
    10000,
    16,
    10,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 2,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 4,
+   int64_t{256} * 2,
+   int64_t{256} * 4,
    cuvs::distance::DistanceType::L2Expanded,
    false},
   {1000,
    10000,
    16,
    10,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 4,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 4,
+   int64_t{256} * 4,
+   int64_t{256} * 4,
    cuvs::distance::DistanceType::InnerProduct,
    false},
   {1000,
    10000,
    16,
    10,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 4,
-   raft::matrix::detail::select::warpsort::kMaxCapacity * 4,
+   int64_t{256} * 4,
+   int64_t{256} * 4,
    cuvs::distance::DistanceType::CosineExpanded,
    false},
 
@@ -666,5 +1050,33 @@ const std::vector<AnnIvfFlatInputs<int64_t>> inputs = {
   // num_queries, num_db_vecs, dim, k, nprobe, nlist, metric, adaptive_centers
   {20000, 8712, 3, 10, 51, 66, cuvs::distance::DistanceType::L2Expanded, false},
   {100000, 8712, 3, 10, 51, 66, cuvs::distance::DistanceType::L2Expanded, false}};
+
+template <typename IdxT>
+auto ivf_flat_build_key_uses(const ivf_flat_build_key<IdxT>& key) -> size_t
+{
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    size_t count = 0;
+    for (const auto& p : inputs) {
+      if (!p.independent_builds && make_ivf_flat_build_key(p) == key) { ++count; }
+    }
+    return count;
+  } else {
+    return 2;
+  }
+}
+
+template <typename IdxT>
+auto ivf_flat_naive_key_uses(const ivf_flat_naive_key<IdxT>& key) -> size_t
+{
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    size_t count = 0;
+    for (const auto& p : inputs) {
+      if (make_ivf_flat_naive_key(p) == key) { ++count; }
+    }
+    return count;
+  } else {
+    return 2;
+  }
+}
 
 }  // namespace cuvs::neighbors::ivf_flat

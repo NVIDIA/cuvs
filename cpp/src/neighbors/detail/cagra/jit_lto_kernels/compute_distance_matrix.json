@@ -59,15 +59,19 @@
         "distance_abbrev": "f"
       }
     ],
-    "team_size": [
-      "8",
-      "16",
-      "32"
-    ],
-    "dataset_block_dim": [
-      "128",
-      "256",
-      "512"
+    "_mxdim_team": [
+      {
+        "dataset_block_dim": "128",
+        "team_size": "8"
+      },
+      {
+        "dataset_block_dim": "256",
+        "team_size": "16"
+      },
+      {
+        "dataset_block_dim": "512",
+        "team_size": "32"
+      }
     ],
     "_pq": [
       {
@@ -128,15 +132,19 @@
         "distance_abbrev": "f"
       }
     ],
-    "team_size": [
-      "8",
-      "16",
-      "32"
-    ],
-    "dataset_block_dim": [
-      "128",
-      "256",
-      "512"
+    "_mxdim_team": [
+      {
+        "dataset_block_dim": "128",
+        "team_size": "8"
+      },
+      {
+        "dataset_block_dim": "256",
+        "team_size": "16"
+      },
+      {
+        "dataset_block_dim": "512",
+        "team_size": "32"
+      }
     ],
     "_pq": [
       {

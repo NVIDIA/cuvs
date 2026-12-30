@@ -4,9 +4,9 @@
  */
 #pragma once
 
-#include "../detail/knn_brute_force.cuh"
+#include "../../core/detail/shared_primitives.hpp"
 #include "../detail/nn_descent_gnnd.hpp"
-#include "../detail/reachability.cuh"
+#include "all_neighbors_kernels.hpp"
 #include "all_neighbors_merge.cuh"
 
 #include <cuvs/neighbors/all_neighbors.hpp>
@@ -15,7 +15,7 @@
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <cuvs/neighbors/refine.hpp>
 
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdarray.hpp>
@@ -25,8 +25,6 @@
 #include <raft/core/mdspan_types.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/gather.cuh>
-#include <raft/util/cudart_utils.hpp>
 
 #include <variant>
 
@@ -280,7 +278,6 @@ struct all_neighbors_builder_ivfpq : public all_neighbors_builder<T, IdxT> {
       "need valid inverted_indices for a batched (managed/host) global graph destination");
 
     size_t num_data_in_cluster = dataset_d.extent(0);
-    size_t num_cols            = dataset_d.extent(1);
 
     auto index_ivfpq = ivf_pq::build(this->res, all_ivf_pq_params.build_params, dataset_d);
 
@@ -440,9 +437,7 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
     int_graph.emplace(raft::make_host_matrix<int, IdxT, row_major>(
       this->max_cluster_size, static_cast<IdxT>(extended_graph_degree)));
 
-    if constexpr (std::is_same_v<
-                    DistEpilogueT,
-                    cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>>) {
+    if constexpr (std::is_same_v<DistEpilogueT, reachability_epilogue_params<IdxT, T>>) {
       batch_core_distances.emplace(
         raft::make_device_vector<T, IdxT>(this->res, this->max_cluster_size));
     }
@@ -466,7 +461,7 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
     RAFT_EXPECTS(global.is_full_build() || inverted_indices.has_value(),
                  "need valid inverted_indices for a batched global graph destination");
 
-    using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+    using ReachabilityPP = reachability_epilogue_params<IdxT, T>;
 
     if (!global.is_full_build()) {
       bool return_distances      = true;
@@ -479,22 +474,24 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
                    raft::make_host_vector_view<const IdxT>(inverted_indices.value().data_handle(),
                                                            num_data_in_cluster));
 
-        raft::matrix::gather(this->res,
-                             raft::make_device_matrix_view<const T, IdxT>(
-                               dist_epilogue.core_dists, dist_epilogue.n, 1),
-                             raft::make_device_vector_view<const IdxT, IdxT>(
-                               this->inverted_indices_d.value().data_handle(), num_data_in_cluster),
-                             raft::make_device_matrix_view<T, IdxT>(
-                               batch_core_distances.value().data_handle(), num_data_in_cluster, 1));
+        cuvs::core::detail::gather_rows_device(
+          this->res,
+          raft::make_device_matrix_view<const T, IdxT>(
+            dist_epilogue.core_dists, dist_epilogue.n, 1),
+          raft::make_device_vector_view<const IdxT, IdxT>(
+            this->inverted_indices_d.value().data_handle(), num_data_in_cluster),
+          raft::make_device_matrix_view<T, IdxT>(
+            batch_core_distances.value().data_handle(), num_data_in_cluster, 1));
 
-        nnd_builder.value().build(
-          dataset.data_handle(),
-          static_cast<int>(num_data_in_cluster),
-          int_graph.value().data_handle(),
-          return_distances,
-          this->batch_distances_d.value().data_handle(),
-          cuvs::neighbors::detail::reachability::ReachabilityPostProcess<int, T>{
-            batch_core_distances.value().data_handle(), dist_epilogue.alpha, num_data_in_cluster});
+        launch_nn_descent_reachability(nnd_builder.value(),
+                                       dataset.data_handle(),
+                                       static_cast<int>(num_data_in_cluster),
+                                       int_graph.value().data_handle(),
+                                       return_distances,
+                                       this->batch_distances_d.value().data_handle(),
+                                       batch_core_distances.value().data_handle(),
+                                       dist_epilogue.alpha,
+                                       num_data_in_cluster);
       } else {
         nnd_builder.value().build(dataset.data_handle(),
                                   static_cast<int>(num_data_in_cluster),
@@ -514,15 +511,17 @@ struct all_neighbors_builder_nn_descent : public all_neighbors_builder<T, IdxT> 
       size_t num_rows    = dataset.extent(0);
 
       if constexpr (std::is_same_v<DistEpilogueT, ReachabilityPP>) {
-        nnd_builder.value().build(
+        launch_nn_descent_reachability(
+          nnd_builder.value(),
           dataset.data_handle(),
           static_cast<int>(num_rows),
           int_graph.value().data_handle(),
           direct.second.has_value(),
           direct.second.value_or(raft::make_device_matrix<T, IdxT>(this->res, 0, 0).view())
             .data_handle(),
-          cuvs::neighbors::detail::reachability::ReachabilityPostProcess<int, T>{
-            dist_epilogue.core_dists, dist_epilogue.alpha, dist_epilogue.n});
+          dist_epilogue.core_dists,
+          dist_epilogue.alpha,
+          dist_epilogue.n);
       } else {
         nnd_builder.value().build(
           dataset.data_handle(),
@@ -603,9 +602,7 @@ struct all_neighbors_builder_brute_force : public all_neighbors_builder<T, IdxT>
     size_t num_cols = dataset.extent(1);
     data_d.emplace(
       raft::make_device_matrix<T, IdxT, row_major>(this->res, this->max_cluster_size, num_cols));
-    if constexpr (std::is_same_v<
-                    DistEpilogueT,
-                    cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>>) {
+    if constexpr (std::is_same_v<DistEpilogueT, reachability_epilogue_params<IdxT, T>>) {
       batch_core_distances.emplace(
         raft::make_device_vector<T, IdxT>(this->res, this->max_cluster_size));
     }
@@ -620,8 +617,7 @@ struct all_neighbors_builder_brute_force : public all_neighbors_builder<T, IdxT>
 
     if (!global.is_full_build()) {
       size_t num_data_in_cluster = dataset.extent(0);
-      using ReachabilityPP =
-        cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+      using ReachabilityPP       = reachability_epilogue_params<IdxT, T>;
 
       if constexpr (std::is_same_v<DistEpilogueT, ReachabilityPP>) {
         // gather core dists
@@ -631,33 +627,24 @@ struct all_neighbors_builder_brute_force : public all_neighbors_builder<T, IdxT>
                    raft::make_host_vector_view<const IdxT>(inverted_indices.value().data_handle(),
                                                            num_data_in_cluster));
 
-        raft::matrix::gather(this->res,
-                             raft::make_device_matrix_view<const T, IdxT>(
-                               dist_epilogue.core_dists, dist_epilogue.n, 1),
-                             raft::make_device_vector_view<const IdxT, IdxT>(
-                               this->inverted_indices_d.value().data_handle(), num_data_in_cluster),
-                             raft::make_device_matrix_view<T, IdxT>(
-                               batch_core_distances.value().data_handle(), num_data_in_cluster, 1));
-
-        cuvs::neighbors::detail::tiled_brute_force_knn<T, IdxT, T, DistEpilogueT>(
+        cuvs::core::detail::gather_rows_device(
           this->res,
-          dataset.data_handle(),
-          dataset.data_handle(),
-          dataset.extent(0),
-          dataset.extent(0),
-          dataset.extent(1),
-          this->k,
-          this->batch_distances_d.value().data_handle(),
-          this->batch_neighbors_d.value().data_handle(),
-          bf_params.build_params.metric,
-          2.0,
-          0,
-          0,
-          nullptr,
-          nullptr,
-          nullptr,
-          ReachabilityPP{
-            batch_core_distances.value().data_handle(), dist_epilogue.alpha, num_data_in_cluster});
+          raft::make_device_matrix_view<const T, IdxT>(
+            dist_epilogue.core_dists, dist_epilogue.n, 1),
+          raft::make_device_vector_view<const IdxT, IdxT>(
+            this->inverted_indices_d.value().data_handle(), num_data_in_cluster),
+          raft::make_device_matrix_view<T, IdxT>(
+            batch_core_distances.value().data_handle(), num_data_in_cluster, 1));
+
+        launch_brute_force_reachability(this->res,
+                                        dataset,
+                                        this->k,
+                                        this->batch_distances_d.value().data_handle(),
+                                        this->batch_neighbors_d.value().data_handle(),
+                                        bf_params.build_params.metric,
+                                        batch_core_distances.value().data_handle(),
+                                        dist_epilogue.alpha,
+                                        num_data_in_cluster);
       } else {
         auto idx = cuvs::neighbors::brute_force::build(this->res, bf_params.build_params, dataset);
 
@@ -698,24 +685,15 @@ struct all_neighbors_builder_brute_force : public all_neighbors_builder<T, IdxT>
         cuvs::neighbors::brute_force::search(
           this->res, bf_params.search_params, idx, dataset, direct.first, distances_view);
       } else {
-        cuvs::neighbors::detail::tiled_brute_force_knn<T, IdxT, T, DistEpilogueT>(
-          this->res,
-          dataset.data_handle(),
-          dataset.data_handle(),
-          dataset.extent(0),
-          dataset.extent(0),
-          dataset.extent(1),
-          this->k,
-          distances_view.data_handle(),
-          direct.first.data_handle(),
-          bf_params.build_params.metric,
-          2.0,
-          0,
-          0,
-          nullptr,
-          nullptr,
-          nullptr,
-          dist_epilogue);
+        launch_brute_force_reachability(this->res,
+                                        dataset,
+                                        this->k,
+                                        distances_view.data_handle(),
+                                        direct.first.data_handle(),
+                                        bf_params.build_params.metric,
+                                        dist_epilogue.core_dists,
+                                        dist_epilogue.alpha,
+                                        dist_epilogue.n);
       }
     }
   }

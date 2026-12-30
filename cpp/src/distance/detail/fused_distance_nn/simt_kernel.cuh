@@ -18,6 +18,11 @@ namespace cuvs {
 namespace distance {
 namespace detail {
 
+template <typename = void>
+RAFT_KERNEL fused_distance_nn_arch_probe_kernel()
+{
+}
+
 // TODO: specialize this function for MinAndDistanceReduceOp<int, float>
 // with atomicCAS of 64 bit which will eliminate mutex and shfls
 template <typename P, typename OutT, typename IdxT, typename KVPair, typename ReduceOpT>
@@ -40,7 +45,11 @@ DI void updateReducedVal(
           while (atomicCAS(mutex + rid, 0, 1) == 1)
             ;
           __threadfence();
-          red_op(rid, min + rid, value);
+          if constexpr (std::is_same_v<OutT, void>) {
+            red_op(rid, min, value);
+          } else {
+            red_op(rid, min + rid, value);
+          }
           __threadfence();
           atomicCAS(mutex + rid, 1, 0);
         }
@@ -48,6 +57,41 @@ DI void updateReducedVal(
     }
   }
 }
+
+enum class SimtMinOutKind : uint8_t { KvpI32, KvpI64, Scalar };
+
+// Unifies KVP<int,DataT>, KVP<int64_t,DataT>, and DataT outputs for the pre-Ampere SIMT
+// fusedDistanceNNkernel so each (DataT, Policy) compiles once instead of 3x.
+template <typename DataT>
+struct SimtUnifiedMinReduceOp {
+  SimtMinOutKind kind;
+
+  __device__ inline void operator()(int64_t rid,
+                                    void* base,
+                                    raft::KeyValuePair<int64_t, DataT> other) const
+  {
+    switch (kind) {
+      case SimtMinOutKind::KvpI32: {
+        auto* out = static_cast<raft::KeyValuePair<int, DataT>*>(base) + rid;
+        if (other.value < out->value) {
+          out->key   = static_cast<int>(other.key);
+          out->value = other.value;
+        }
+        break;
+      }
+      case SimtMinOutKind::KvpI64: {
+        auto* out = static_cast<raft::KeyValuePair<int64_t, DataT>*>(base) + rid;
+        if (other.value < out->value) { *out = other; }
+        break;
+      }
+      case SimtMinOutKind::Scalar: {
+        auto* out = static_cast<DataT*>(base) + rid;
+        if (other.value < *out) { *out = other.value; }
+        break;
+      }
+    }
+  }
+};
 
 template <typename DataT,
           typename OutT,

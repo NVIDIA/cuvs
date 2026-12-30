@@ -53,6 +53,7 @@ function(find_and_configure_raft)
               OPTIONS
               "BUILD_TESTS OFF"
               "BUILD_PRIMS_BENCH OFF"
+              "DISABLE_OPENMP ON"
               "RAFT_NVTX ${PKG_ENABLE_NVTX}"
               "RAFT_COMPILE_LIBRARY OFF"
             )

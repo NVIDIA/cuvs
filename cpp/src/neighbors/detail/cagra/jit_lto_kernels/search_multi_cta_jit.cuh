@@ -5,13 +5,13 @@
 
 #pragma once
 
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
-#include "../utils.hpp"
 
 #include <neighbors/detail/cagra/multi_partition_desc.hpp>
 #include <neighbors/detail/cagra/search_multi_cta_helpers.cuh>
 
-#include <raft/util/integer_utils.hpp>
+#include <neighbors/detail/jit_lto_kernels/device_primitives.cuh>
 
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -116,8 +116,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // | <itopk_size>   | upto 32 | <graph_degree>            |
   // +----------------+---------+---------------------------+
   // |<---        result_buffer_size_32                 --->|
-  const auto result_buffer_size    = itopk_size + buffer_graph_degree;
-  const auto result_buffer_size_32 = raft::round_up_safe<uint32_t>(result_buffer_size, 32);
+  const auto result_buffer_size = itopk_size + buffer_graph_degree;
+  const auto result_buffer_size_32 =
+    cuvs::neighbors::detail::jit_device::round_up_safe<uint32_t>(result_buffer_size, 32);
   assert(result_buffer_size_32 <= max_elements);
 
   // Get smem_ws_size_in_bytes directly from base descriptor
@@ -374,7 +375,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       ", pickup_parents, %lu"
       ", distance, %lu"
       "\n",
-      __FILE__,
+      "search_multi_cta_jit.cuh",
       __LINE__,
       query_id,
       threadIdx.x,

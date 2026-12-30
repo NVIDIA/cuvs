@@ -19,6 +19,8 @@
 #include <cooperative_groups.h>
 #include <rmm/device_uvector.hpp>
 
+#include <limits>
+
 // this is needed by cuco as key, value must be bitwise comparable.
 // compilers don't declare float/double as bitwise comparable
 // but that is too strict
@@ -107,7 +109,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
 
     auto less_rows = std::get<0>(n_rows_divided);
     if (less_rows > 0) {
-      mask_row_it<value_idx> less(this->config.a_indptr, less_rows, mask_indptr.data());
+      chunked_mask_row_it<value_idx> less(this->config.a_indptr, mask_indptr.data());
 
       auto n_less_blocks = less_rows * n_blocks_per_row;
       this->_dispatch_base(*this,
@@ -129,7 +131,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         more_rows + 1, raft::resource::get_cuda_stream(this->config.handle));
       rmm::device_uvector<value_idx> chunk_indices(
         0, raft::resource::get_cuda_stream(this->config.handle));
-      chunked_mask_row_it<value_idx>::init(
+      auto total_row_blocks = chunked_mask_row_it<value_idx>::init(
         this->config.a_indptr,
         mask_indptr.data() + less_rows,
         more_rows,
@@ -138,16 +140,13 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         chunk_indices,
         raft::resource::get_cuda_stream(this->config.handle).get());
 
-      chunked_mask_row_it<value_idx> more(
-        this->config.a_indptr,
-        more_rows,
-        mask_indptr.data() + less_rows,
-        capacity_threshold * map_size,
-        n_chunks_per_row.data(),
-        chunk_indices.data(),
-        raft::resource::get_cuda_stream(this->config.handle).get());
+      chunked_mask_row_it<value_idx> more(this->config.a_indptr,
+                                          mask_indptr.data() + less_rows,
+                                          capacity_threshold * map_size,
+                                          n_chunks_per_row.data(),
+                                          chunk_indices.data());
 
-      auto n_more_blocks = more.total_row_blocks * n_blocks_per_row;
+      auto n_more_blocks = total_row_blocks * n_blocks_per_row;
       this->_dispatch_base(*this,
                            map_size,
                            more,
@@ -183,7 +182,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
 
     auto less_rows = std::get<0>(n_rows_divided);
     if (less_rows > 0) {
-      mask_row_it<value_idx> less(this->config.b_indptr, less_rows, mask_indptr.data());
+      chunked_mask_row_it<value_idx> less(this->config.b_indptr, mask_indptr.data());
 
       auto n_less_blocks = less_rows * n_blocks_per_row;
       this->_dispatch_base_rev(*this,
@@ -205,7 +204,7 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         more_rows + 1, raft::resource::get_cuda_stream(this->config.handle));
       rmm::device_uvector<value_idx> chunk_indices(
         0, raft::resource::get_cuda_stream(this->config.handle));
-      chunked_mask_row_it<value_idx>::init(
+      auto total_row_blocks = chunked_mask_row_it<value_idx>::init(
         this->config.b_indptr,
         mask_indptr.data() + less_rows,
         more_rows,
@@ -214,16 +213,13 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
         chunk_indices,
         raft::resource::get_cuda_stream(this->config.handle).get());
 
-      chunked_mask_row_it<value_idx> more(
-        this->config.b_indptr,
-        more_rows,
-        mask_indptr.data() + less_rows,
-        capacity_threshold * map_size,
-        n_chunks_per_row.data(),
-        chunk_indices.data(),
-        raft::resource::get_cuda_stream(this->config.handle).get());
+      chunked_mask_row_it<value_idx> more(this->config.b_indptr,
+                                          mask_indptr.data() + less_rows,
+                                          capacity_threshold * map_size,
+                                          n_chunks_per_row.data(),
+                                          chunk_indices.data());
 
-      auto n_more_blocks = more.total_row_blocks * n_blocks_per_row;
+      auto n_more_blocks = total_row_blocks * n_blocks_per_row;
       this->_dispatch_base_rev(*this,
                                map_size,
                                more,
@@ -257,9 +253,6 @@ class hash_strategy : public coo_spmv_strategy<value_idx, value_t, tpb> {
   {
     map_ref.insert(cuco::pair{key, value});
   }
-
-  // Note: init_find is now merged with init_map since the new API uses the same ref for both
-  // operations
 
   __device__ inline value_t find(map_type& map_ref, const value_idx& key)
   {

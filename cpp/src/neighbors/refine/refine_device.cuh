@@ -1,13 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "../../core/nvtx.hpp"
-#include "../detail/ann_utils.cuh"
+#include "../detail/ann_mapping.cuh"
 #include "../ivf_flat/ivf_flat_build.cuh"
+#include "../ivf_flat/ivf_flat_helpers.cuh"
 #include "../ivf_flat/ivf_flat_interleaved_scan_ext.cuh"
 #include "refine_common.hpp"
 #include <cuvs/neighbors/common.hpp>
@@ -17,9 +18,6 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/matrix/detail/select_warpsort.cuh>
-#include <raft/matrix/init.cuh>
 
 namespace cuvs::neighbors {
 
@@ -43,9 +41,9 @@ void refine_device(
   uint32_t k              = static_cast<uint32_t>(indices.extent(1));
 
   // TODO: this restriction could be lifted with some effort
-  RAFT_EXPECTS(k <= raft::matrix::detail::select::warpsort::kMaxCapacity,
+  RAFT_EXPECTS(k <= cuvs::neighbors::ivf_flat::detail::kMaxWarpsortCapacity,
                "k must be less than topk::kMaxCapacity (%d).",
-               raft::matrix::detail::select::warpsort::kMaxCapacity);
+               cuvs::neighbors::ivf_flat::detail::kMaxWarpsortCapacity);
 
   cuvs::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope(
     "neighbors::refine(%zu, %u)", size_t(n_queries), uint32_t(n_candidates));
@@ -66,9 +64,8 @@ void refine_device(
   // - We run IVF flat search with n_probes=1 to select the best k elements of the candidates.
   rmm::device_uvector<uint32_t> fake_coarse_idx(n_queries, raft::resource::get_cuda_stream(handle));
 
-  raft::linalg::map_offset(handle,
-                           raft::make_device_vector_view(fake_coarse_idx.data(), n_queries),
-                           raft::cast_op<uint32_t>{});
+  cuvs::neighbors::ivf_flat::detail::fill_iota_u32(
+    handle, fake_coarse_idx.data(), static_cast<int64_t>(n_queries));
 
   cuvs::neighbors::ivf_flat::index<data_t, int64_t> refinement_index(
     handle, metric, n_queries, false, true, dim);
@@ -88,8 +85,8 @@ void refine_device(
   rmm::device_uvector<uint32_t> chunk_index(n_queries, raft::resource::get_cuda_stream(handle));
 
   // we know that each cluster has exactly n_candidates entries
-  raft::matrix::fill(
-    handle, raft::make_device_vector_view(chunk_index.data(), n_queries), uint32_t(n_candidates));
+  cuvs::neighbors::ivf_flat::detail::fill_u32(
+    handle, chunk_index.data(), static_cast<int64_t>(n_queries), uint32_t(n_candidates));
 
   uint32_t* neighbors_uint32 = nullptr;
   if constexpr (sizeof(idx_t) == sizeof(uint32_t)) {
@@ -122,15 +119,29 @@ void refine_device(
     std::nullopt);
 
   // postprocessing -- neighbors from position to actual id
-  cuvs::neighbors::ivf::detail::postprocess_neighbors(indices.data_handle(),
-                                                      neighbors_uint32,
-                                                      refinement_index.inds_ptrs().data_handle(),
-                                                      fake_coarse_idx.data(),
-                                                      chunk_index.data(),
-                                                      n_queries,
-                                                      1,
-                                                      k,
-                                                      raft::resource::get_cuda_stream(handle));
+  if constexpr (std::is_same_v<idx_t, int64_t>) {
+    cuvs::neighbors::ivf_flat::detail::postprocess_neighbors_i64(
+      indices.data_handle(),
+      neighbors_uint32,
+      refinement_index.inds_ptrs().data_handle(),
+      fake_coarse_idx.data(),
+      chunk_index.data(),
+      static_cast<uint32_t>(n_queries),
+      1,
+      k,
+      raft::resource::get_cuda_stream(handle));
+  } else {
+    cuvs::neighbors::ivf_flat::detail::postprocess_neighbors_u32(
+      indices.data_handle(),
+      neighbors_uint32,
+      refinement_index.inds_ptrs().data_handle(),
+      fake_coarse_idx.data(),
+      chunk_index.data(),
+      static_cast<uint32_t>(n_queries),
+      1,
+      k,
+      raft::resource::get_cuda_stream(handle));
+  }
 }
 
 }  // namespace detail

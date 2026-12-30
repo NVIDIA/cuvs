@@ -253,16 +253,16 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indexes_naive_dev(queries_size, stream_);
 
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indexes_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database_dev.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indexes_naive_dev.data(),
+                                                            search_queries.data(),
+                                                            database_dev.data(),
+                                                            ps.n_queries,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.k,
+                                                            ps.metric);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indexes_naive.data(), indexes_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -454,16 +454,16 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indexes_naive_dev(queries_size, stream_);
 
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indexes_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database_dev.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indexes_naive_dev.data(),
+                                                            search_queries.data(),
+                                                            database_dev.data(),
+                                                            ps.n_queries,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.k,
+                                                            ps.metric);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indexes_naive.data(), indexes_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -778,16 +778,16 @@ class AnnHnswAceTest : public ::testing::TestWithParam<AnnHnswAceInputs> {
     {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indexes_naive_dev(queries_size, stream_);
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indexes_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database_dev.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         ps.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_naive_dev.data(),
+                                                            indexes_naive_dev.data(),
+                                                            search_queries.data(),
+                                                            database_dev.data(),
+                                                            ps.n_queries,
+                                                            ps.n_rows,
+                                                            ps.dim,
+                                                            ps.k,
+                                                            ps.metric);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indexes_naive.data(), indexes_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);

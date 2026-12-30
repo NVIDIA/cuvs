@@ -9,13 +9,10 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <cuvs/neighbors/common.hpp>
-
-#include "../compute_distance.hpp"  // dataset_descriptor_base_t
+#include "../dataset_descriptor_base.hpp"  // dataset_descriptor_base_t
 #include "../multi_partition_desc.hpp"
 #include "cagra_bitset.cuh"          // multi-partition payload helpers
 #include "cagra_filter_payload.cuh"  // single-partition / UDF payload
-#include "search_single_cta_device_helpers.cuh"
 
 namespace cuvs::neighbors::cagra::detail {
 
@@ -52,6 +49,12 @@ using search_single_cta_kernel_func_t =
        cagra_sample_filter<SourceIndexT>);
 
 namespace single_cta_search {
+
+struct worker_handle_t;
+template <typename DataT, typename IndexT, typename DistanceT>
+struct job_desc_traits;
+template <typename DatasetDescriptorT>
+struct job_desc_t;
 
 template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
 using search_single_cta_mp_kernel_func_t =

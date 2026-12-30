@@ -37,11 +37,11 @@ struct fp8xN<NumPacked, 5> {
     uint_t u;
   } data;
 
-  HDI fp8xN() { data.u = 0; }
+  RAFT_INLINE_FUNCTION fp8xN() { data.u = 0; }
 
-  HDI uint_t& as_uint() { return data.u; }
-  HDI uint_t as_uint() const { return data.u; }
-  HDI half2 as_half2(const uint32_t i) const
+  RAFT_INLINE_FUNCTION uint_t& as_uint() { return data.u; }
+  RAFT_INLINE_FUNCTION uint_t as_uint() const { return data.u; }
+  RAFT_INLINE_FUNCTION half2 as_half2(const uint32_t i) const
   {
     return __nv_cvt_fp8x2_to_halfraw2(data.x2[i], __NV_E5M2);
   }

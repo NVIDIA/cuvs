@@ -64,7 +64,7 @@ Usage example:
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `dataset` |  | `raft::matrix_extent<int64_t>` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Expanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Expanded`. |
 
 **Returns**
 
@@ -237,7 +237,7 @@ This constructor creates an owning index with the given parameters.
 | Name | Direction | Type | Description |
 | --- | --- | --- | --- |
 | `handle` |  | `raft::resources const&` | RAFT resources handle |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Distance metric for clustering |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Distance metric for clustering |
 | `codebook_kind` |  | [`codebook_gen`](/api-reference/cpp-api-neighbors-ivf-pq#neighbors-ivf-pq-codebook-gen) | How PQ codebooks are created |
 | `n_lists` |  | `uint32_t` | Number of inverted lists (clusters) |
 | `dim` |  | `uint32_t` | Dimensionality of the input data |
@@ -388,7 +388,7 @@ cuvs::distance::DistanceType metric() const noexcept override;
 
 **Returns**
 
-[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype)
+[`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype)
 
 <a id="neighbors-ivf-pq-index-codebook-kind"></a>
 ### neighbors::ivf_pq::index::codebook_kind

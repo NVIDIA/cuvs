@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hashmap.hpp"
+#include "sample_filter_utils.cuh"
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -21,7 +22,7 @@
 #include <cuvs/distance/distance.hpp>
 
 #include <cuvs/neighbors/cagra.hpp>
-#include <raft/util/pow2_utils.cuh>
+#include <raft/util/integer_utils.hpp>
 
 #include <optional>
 #include <tuple>
@@ -134,12 +135,93 @@ struct search_plan_impl_base : public search_params {
   }
 };
 
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          typename SAMPLE_FILTER_T,
-          typename SourceIndexT = IndexT,
-          typename OutputIndexT = SourceIndexT>
+struct output_indices_ptr_t {
+  uint32_t* u32 = nullptr;
+  int64_t* i64  = nullptr;
+
+  static output_indices_ptr_t from(uint32_t* p) { return output_indices_ptr_t{p, nullptr}; }
+  static output_indices_ptr_t from(int64_t* p) { return output_indices_ptr_t{nullptr, p}; }
+
+  [[nodiscard]] bool is_i64() const { return i64 != nullptr; }
+  [[nodiscard]] uintptr_t raw_uintptr() const
+  {
+    return i64 != nullptr ? reinterpret_cast<uintptr_t>(i64) : reinterpret_cast<uintptr_t>(u32);
+  }
+  [[nodiscard]] output_indices_ptr_t offset(size_t n) const
+  {
+    return i64 != nullptr ? output_indices_ptr_t{nullptr, i64 + n}
+                          : output_indices_ptr_t{u32 + n, nullptr};
+  }
+};
+
+enum class cagra_filter_kind : uint8_t {
+  NONE    = 0,
+  BITSET  = 1,
+  BLOOM   = 2,
+  ROARING = 3,
+  UDF     = 4,
+};
+
+struct cagra_filter_ref {
+  cagra_filter_kind kind = cagra_filter_kind::NONE;
+  const void* ptr        = nullptr;
+  uint32_t qid_offset    = 0;
+
+  [[nodiscard]] cagra_filter_ref with_offset(uint32_t qid) const
+  {
+    return cagra_filter_ref{kind, ptr, qid_offset + qid};
+  }
+
+  template <typename FilterT>
+  static cagra_filter_ref from(const FilterT& f)
+  {
+    using Decayed = std::decay_t<FilterT>;
+    if constexpr (std::is_same_v<Decayed, cuvs::neighbors::filtering::none_sample_filter>) {
+      return cagra_filter_ref{cagra_filter_kind::NONE, nullptr, 0};
+    } else if constexpr (std::is_same_v<
+                           Decayed,
+                           cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>>) {
+      return cagra_filter_ref{cagra_filter_kind::BITSET, &f, 0};
+    } else if constexpr (std::is_same_v<Decayed, cuvs::neighbors::filtering::bloom_filter>) {
+      return cagra_filter_ref{cagra_filter_kind::BLOOM, &f, 0};
+    } else if constexpr (std::is_same_v<Decayed,
+                                        cuvs::neighbors::filtering::roaring_bitmap_filter>) {
+      return cagra_filter_ref{cagra_filter_kind::ROARING, &f, 0};
+    } else if constexpr (std::is_same_v<Decayed, cuvs::neighbors::filtering::udf_filter>) {
+      return cagra_filter_ref{cagra_filter_kind::UDF, &f, 0};
+    } else {
+      static_assert(sizeof(Decayed) == 0, "Unsupported CAGRA sample filter type");
+      return {};
+    }
+  }
+
+  template <typename Fn>
+  void visit(Fn&& fn) const
+  {
+    using namespace cuvs::neighbors::filtering;
+    switch (kind) {
+      case cagra_filter_kind::NONE: fn(none_sample_filter{}); break;
+      case cagra_filter_kind::BITSET:
+        fn(CagraSampleFilterWithQueryIdOffset<bitset_filter<uint32_t, int64_t>>{
+          qid_offset, *static_cast<const bitset_filter<uint32_t, int64_t>*>(ptr)});
+        break;
+      case cagra_filter_kind::BLOOM:
+        fn(CagraSampleFilterWithQueryIdOffset<bloom_filter>{
+          qid_offset, *static_cast<const bloom_filter*>(ptr)});
+        break;
+      case cagra_filter_kind::ROARING:
+        fn(CagraSampleFilterWithQueryIdOffset<roaring_bitmap_filter>{
+          qid_offset, *static_cast<const roaring_bitmap_filter*>(ptr)});
+        break;
+      case cagra_filter_kind::UDF:
+        fn(CagraSampleFilterWithQueryIdOffset<udf_filter>{qid_offset,
+                                                          *static_cast<const udf_filter*>(ptr)});
+        break;
+    }
+  }
+};
+
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT = IndexT>
 struct search_plan_impl : public search_plan_impl_base {
   using DATA_T     = DataT;
   using INDEX_T    = IndexT;
@@ -158,6 +240,7 @@ struct search_plan_impl : public search_plan_impl_base {
   lightweight_uvector<INDEX_T> hashmap;
   lightweight_uvector<uint32_t> num_executed_iterations;  // device or managed?
   lightweight_uvector<INDEX_T> dev_seed;
+  bool has_filter;
   dataset_descriptor_host<DataT, IndexT, DistanceT> dataset_desc;
 
   search_plan_impl(raft::resources const& res,
@@ -166,12 +249,14 @@ struct search_plan_impl : public search_plan_impl_base {
                    int64_t dim,
                    int64_t dataset_size,
                    int64_t graph_degree,
-                   uint32_t topk)
+                   uint32_t topk,
+                   bool has_filter_arg = false)
     : search_plan_impl_base(params, dim, dataset_size, graph_degree, topk),
       hashmap(res),
       num_executed_iterations(res),
       dev_seed(res),
       num_seeds(0),
+      has_filter(has_filter_arg),
       dataset_desc(dataset_desc)
   {
     adjust_search_params();
@@ -189,14 +274,14 @@ struct search_plan_impl : public search_plan_impl_base {
     raft::resources const& res,
     raft::device_matrix_view<const INDEX_T, int64_t, raft::row_major> graph,
     std::optional<raft::device_vector_view<const SourceIndexT, int64_t>> source_indices,
-    OutputIndexT* const result_indices_ptr,  // [num_queries, topk]
-    DISTANCE_T* const result_distances_ptr,  // [num_queries, topk]
-    const DATA_T* const queries_ptr,         // [num_queries, dataset_dim]
+    output_indices_ptr_t result_indices_ptr,  // [num_queries, topk]
+    DISTANCE_T* const result_distances_ptr,   // [num_queries, topk]
+    const DATA_T* const queries_ptr,          // [num_queries, dataset_dim]
     const std::uint32_t num_queries,
     const INDEX_T* dev_seed_ptr,                   // [num_queries, num_seeds]
     std::uint32_t* const num_executed_iterations,  // [num_queries]
     uint32_t topk,
-    SAMPLE_FILTER_T sample_filter) {};
+    cagra_filter_ref sample_filter) {};
 
   void adjust_search_params()
   {
@@ -217,17 +302,20 @@ struct search_plan_impl : public search_plan_impl_base {
     uint32_t _max_iterations = max_iterations;
     if (max_iterations == 0) {
       if (algo == search_algo::MULTI_CTA) {
-        constexpr size_t mc_itopk_size  = 32;
-        const size_t minimum_depth      = 16;
-        const auto effective_itopk_size = raft::ceildiv(itopk_size, mc_itopk_size) * mc_itopk_size;
+        constexpr size_t mc_itopk_size = 32;
+        const size_t minimum_depth     = 16;
+        const auto effective_itopk_size =
+          raft::div_rounding_up_safe(itopk_size, mc_itopk_size) * mc_itopk_size;
         // In multi-CTA algo, search_width and itopk are both knobs on num_ctas
-        const auto num_ctas = max(search_width, raft::ceildiv(effective_itopk_size, mc_itopk_size));
+        const auto num_ctas =
+          std::max(search_width, raft::div_rounding_up_safe(effective_itopk_size, mc_itopk_size));
 
         // Shrink max_iterations when num_ctas is large. In multi-CTA algo, larger num_ctas implies
         // both more width and depth
-        _max_iterations = minimum_depth + raft::ceildiv(mc_itopk_size - minimum_depth, num_ctas);
+        _max_iterations =
+          minimum_depth + raft::div_rounding_up_safe(mc_itopk_size - minimum_depth, num_ctas);
         // Compensate for the difficult case of large topk
-        _max_iterations += raft::ceildiv(static_cast<size_t>(topk), mc_itopk_size);
+        _max_iterations += raft::div_rounding_up_safe(static_cast<size_t>(topk), mc_itopk_size);
       } else {
         _max_iterations = itopk_size / search_width;
       }
@@ -266,7 +354,7 @@ struct search_plan_impl : public search_plan_impl_base {
     if (algo == search_algo::MULTI_CTA) {
       const uint32_t mc_itopk_size = 32;
       const uint32_t mc_num_cta_per_query =
-        max(search_width, raft::ceildiv(itopk_size, (size_t)mc_itopk_size));
+        std::max(search_width, raft::div_rounding_up_safe(itopk_size, (size_t)mc_itopk_size));
       RAFT_LOG_DEBUG("# mc_itopk_size: %u", mc_itopk_size);
       RAFT_LOG_DEBUG("# mc_num_cta_per_query: %u", mc_num_cta_per_query);
       //
@@ -428,8 +516,7 @@ struct search_plan_impl : public search_plan_impl_base {
         "`hashmap_max_fill_rate` must be equal to or greater than 0.1 and smaller than 0.9. " +
         std::to_string(hashmap_max_fill_rate) + " has been given.";
     }
-    if constexpr (!std::is_same<SAMPLE_FILTER_T,
-                                cuvs::neighbors::filtering::none_sample_filter>::value) {
+    if (has_filter) {
       if (hashmap_mode == hash_mode::SMALL) {
         error_message += "`SMALL` hash is not available when filtering";
       } else {

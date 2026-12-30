@@ -5,121 +5,61 @@
 
 #pragma once
 
-#include <cuda/std/limits>
-#include <cuda_fp16.h>
-#include <raft/core/host_mdarray.hpp>
-#include <raft/core/kvp.hpp>
-#include <raft/util/cuda_rt_essentials.hpp>
+#include "../../src/distance/detail/top_1_nn_types.hpp"
+#if CUVS_CUTILE_ENABLED
+#include "../../src/distance/detail/fused_distance_nn/cutile/fused_1nn_tile.hpp"
+#endif
 
 #include <cuvs/distance/distance.hpp>
+
+#include <raft/core/host_mdarray.hpp>
+#include <raft/core/kvp.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/util/cudart_utils.hpp>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <type_traits>
+
 using cuvs::distance::DistanceType;
 
 namespace cuvs::neighbors {
 
-template <typename T>
-_RAFT_HOST_DEVICE T max_val()
+template <typename DataT, typename IdxT>
+bool is_top_1_nn_backend_available_for_test(cuvs::distance::detail::Top1nnBackend backend,
+                                            const DataT* x,
+                                            const DataT* y,
+                                            IdxT m,
+                                            IdxT n,
+                                            IdxT k,
+                                            cuvs::distance::DistanceType metric)
 {
-  if constexpr (std::is_same<T, half>::value) {
-    return CUDART_MAX_NORMAL_FP16;
-  } else {
-    return cuda::std::numeric_limits<T>::max();
+  using cuvs::distance::detail::Top1nnBackend;
+  if (backend == Top1nnBackend::Auto) { return false; }
+  if (!cuvs::distance::detail::is_top_1_nn_metric_supported(backend, metric)) { return false; }
+  if (x == nullptr || y == nullptr || m <= IdxT{0} || n <= IdxT{0} || k <= IdxT{0}) {
+    return false;
   }
-}
-
-template <typename T>
-_RAFT_HOST_DEVICE T min_val()
-{
-  if constexpr (std::is_same<T, half>::value) {
-    return CUDART_MIN_DENORM_FP16;
-  } else {
-    return cuda::std::numeric_limits<T>::min();
-  }
-}
-
-template <typename DataT, typename AccT, typename OutT, typename IdxT>
-__device__ AccT l2_distance(const DataT* v1, const DataT* v2, IdxT K)
-{
-  AccT th_dist = AccT(0.0);
-  for (IdxT k = 0; k < K; k++) {
-    AccT diff = AccT(v1[k]) - AccT(v2[k]);
-    th_dist += (diff * diff);
-  }
-  return th_dist;
-}
-
-template <typename DataT, typename AccT, typename OutT, typename IdxT>
-__device__ AccT inner_product(const DataT* v1, const DataT* v2, IdxT K)
-{
-  AccT result = AccT(0.0);
-  for (IdxT k = 0; k < K; k++) {
-    result += AccT(v1[k]) * AccT(v2[k]);
-  }
-  return result;
-}
-
-template <typename DataT, typename AccT, typename OutT, typename IdxT>
-__device__ AccT cosine_distance(const DataT* v1, const DataT* v2, IdxT K)
-{
-  AccT v1_norm = AccT(0.0);
-  AccT v2_norm = AccT(0.0);
-  AccT v1v2    = AccT(0.0);
-
-  for (IdxT k = 0; k < K; k++) {
-    v1_norm += (AccT(v1[k]) * AccT(v1[k]));
-    v2_norm += (AccT(v2[k]) * AccT(v2[k]));
-    v1v2 += (AccT(v1[k]) * AccT(v2[k]));
-  }
-
-  v1_norm = raft::sqrt(v1_norm);
-  v2_norm = raft::sqrt(v2_norm);
-  return AccT(1.0) - (v1v2 / (v1_norm * v2_norm));
-}
-
-// This is a naive implementation of 1-NN computation
-template <typename DataT, typename AccT, typename OutT, typename IdxT>
-RAFT_KERNEL ref_nn_kernel(
-  OutT* out, const DataT* A, const DataT* B, IdxT M, IdxT N, IdxT K, bool sqrt, DistanceType metric)
-{
-  IdxT tid = threadIdx.x + blockIdx.x * IdxT(blockDim.x);
-
-  for (IdxT m = tid; m < M; m += (blockDim.x * gridDim.x)) {
-    IdxT min_index = N + 1;
-    AccT min_dist  = max_val<AccT>();
-    AccT min_score = max_val<AccT>();
-
-    for (IdxT n = 0; n < N; n++) {
-      AccT dist;
-      if (metric == DistanceType::L2SqrtExpanded || metric == DistanceType::L2Expanded) {
-        dist = l2_distance<DataT, AccT, OutT, IdxT>(&A[m * K], &B[n * K], K);
-      } else if (metric == DistanceType::CosineExpanded) {
-        dist = cosine_distance<DataT, AccT, OutT, IdxT>(&A[m * K], &B[n * K], K);
-      } else {
-        dist = inner_product<DataT, AccT, OutT, IdxT>(&A[m * K], &B[n * K], K);
-      }
-      const auto score = metric == DistanceType::InnerProduct ? -dist : dist;
-      if (score < min_score) {
-        min_score = score;
-        min_dist  = dist;
-        min_index = n;
-      }
+  if (backend == Top1nnBackend::Cutile) {
+#if CUVS_CUTILE_ENABLED
+    if constexpr (cuvs::distance::detail::is_fused_1nn_cutile_data_v<DataT>) {
+      return cuvs::distance::detail::is_fused_1nn_tile_available(x, y, m, n, k, metric);
     }
-
-    if constexpr (std::is_fundamental<OutT>::value) {
-      static_assert(std::is_same<OutT, AccT>::value, "OutT and AccT are not same type");
-      out[m] = AccT(min_dist);
-    } else {
-      // output is a raft::KeyValuePair
-      static_assert(std::is_same<OutT, raft::KeyValuePair<IdxT, AccT>>::value,
-                    "OutT is not raft::KeyValuePair<> type");
-      out[m].key = IdxT(min_index);
-      if (sqrt && metric != DistanceType::InnerProduct) {
-        out[m].value = raft::sqrt(AccT(min_dist));
-      } else {
-        out[m].value = AccT(min_dist);
-      }
-    }
+#endif
+    return false;
   }
+  constexpr bool is_legacy_data_type =
+    std::is_same_v<DataT, float> || std::is_same_v<DataT, double>;
+  if (backend == Top1nnBackend::Unfused) { return is_legacy_data_type; }
+  return backend == Top1nnBackend::Cutlass && is_legacy_data_type;
 }
+
+void fill_int8_test_data(int8_t* buff, int len, int seed_offset, cudaStream_t stream);
 
 template <typename DataT, typename AccT, typename OutT, typename IdxT>
 void ref_nn(raft::resources const& handle,
@@ -130,46 +70,7 @@ void ref_nn(raft::resources const& handle,
             IdxT n,
             IdxT k,
             bool sqrt,
-            DistanceType metric)
-{
-  const auto stream = raft::resource::get_cuda_stream(handle);
-  ref_nn_kernel<DataT, AccT, OutT, IdxT>
-    <<<(m + 127) / 128, 128, 0, stream.get()>>>(out, A, B, m, n, k, sqrt, metric);
-
-  RAFT_CUDA_TRY(cudaGetLastError());
-  return;
-}
-
-template <typename DataT, typename AccT, typename IdxT>
-RAFT_KERNEL ref_nn_selected_kernel(AccT* out,
-                                   const IdxT* selected_indices,
-                                   const DataT* A,
-                                   const DataT* B,
-                                   IdxT M,
-                                   IdxT N,
-                                   IdxT K,
-                                   bool sqrt,
-                                   DistanceType metric)
-{
-  IdxT tid = threadIdx.x + blockIdx.x * IdxT(blockDim.x);
-  for (IdxT m = tid; m < M; m += blockDim.x * gridDim.x) {
-    const auto n = selected_indices[m];
-    if (n < 0 || n >= N) {
-      out[m] = max_val<AccT>();
-      continue;
-    }
-
-    AccT dist;
-    if (metric == DistanceType::L2SqrtExpanded || metric == DistanceType::L2Expanded) {
-      dist = l2_distance<DataT, AccT, AccT, IdxT>(&A[m * K], &B[n * K], K);
-    } else if (metric == DistanceType::CosineExpanded) {
-      dist = cosine_distance<DataT, AccT, AccT, IdxT>(&A[m * K], &B[n * K], K);
-    } else {
-      dist = inner_product<DataT, AccT, AccT, IdxT>(&A[m * K], &B[n * K], K);
-    }
-    out[m] = sqrt && metric != DistanceType::InnerProduct ? raft::sqrt(dist) : dist;
-  }
-}
+            DistanceType metric);
 
 template <typename DataT, typename AccT, typename IdxT>
 void ref_nn_selected(raft::resources const& handle,
@@ -181,13 +82,24 @@ void ref_nn_selected(raft::resources const& handle,
                      IdxT n,
                      IdxT k,
                      bool sqrt,
-                     DistanceType metric)
-{
-  const auto stream = raft::resource::get_cuda_stream(handle);
-  ref_nn_selected_kernel<DataT, AccT, IdxT>
-    <<<(m + 127) / 128, 128, 0, stream.get()>>>(out, selected_indices, A, B, m, n, k, sqrt, metric);
-  RAFT_CUDA_TRY(cudaGetLastError());
-}
+                     DistanceType metric);
+
+template <typename DataT, typename AccT, typename OutT, typename IdxT>
+void run_unfused_distance_nn(raft::resources const& handle,
+                             OutT* out,
+                             const DataT* x,
+                             const DataT* y,
+                             const AccT* x_norm,
+                             const AccT* y_norm,
+                             IdxT m,
+                             IdxT n,
+                             IdxT k,
+                             AccT* workspace,
+                             bool sqrt,
+                             bool init_out,
+                             bool is_row_major,
+                             DistanceType metric,
+                             float metric_arg);
 
 // Structure to track comparison failures
 class ComparisonSummary {
@@ -246,8 +158,8 @@ void vector_compare(
   auto a_h = raft::make_host_vector<OutT, IdxT>(n);
   auto b_h = raft::make_host_vector<OutT, IdxT>(n);
 
-  raft::copy(a_h.data_handle(), a, n, raft::resource::get_cuda_stream(handle));
-  raft::copy(b_h.data_handle(), b, n, raft::resource::get_cuda_stream(handle));
+  raft::update_host(a_h.data_handle(), a, n, raft::resource::get_cuda_stream(handle));
+  raft::update_host(b_h.data_handle(), b, n, raft::resource::get_cuda_stream(handle));
   raft::resource::sync_stream(handle, raft::resource::get_cuda_stream(handle));
 
   summary.init();
@@ -256,14 +168,11 @@ void vector_compare(
     double diff, a_val, b_val;
     bool missed = false;
     if constexpr (std::is_fundamental_v<OutT> || std::is_same_v<OutT, half>) {
-      // OutT is float, half or an integer type
       a_val = double(a_h(i));
       b_val = double(b_h(i));
     } else {
-      // OutT is a raft::KeyValuePair
-      a_val = double(a_h(i).value);
-      b_val = double(b_h(i).value);
-
+      a_val  = double(a_h(i).value);
+      b_val  = double(b_h(i).value);
       missed = a_h(i).key != b_h(i).key;
     }
 

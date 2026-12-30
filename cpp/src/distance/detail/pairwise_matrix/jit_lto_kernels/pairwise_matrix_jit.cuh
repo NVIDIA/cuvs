@@ -14,7 +14,6 @@
 #include <distance/detail/pairwise_matrix/dispatch_layout.cuh>
 #include <distance/detail/pairwise_matrix/params.cuh>
 #include <raft/core/operators.hpp>
-#include <raft/linalg/contractions.cuh>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
@@ -164,6 +163,189 @@ using pairwise_distance_op_tag_t = typename pairwise_distance_op_tag<OpT>::type;
 template <typename OpT, typename IdxT, typename DataT, typename OutT, typename FinOpT>
 using pairwise_matrix_jit_kernel_t = void(OpT, pairwise_matrix_params<IdxT, DataT, OutT, FinOpT>);
 
+namespace pairwise_matrix_jit_detail {
+
+struct PairwiseMatrixGridPolicy {
+  enum {
+    Nthreads = 256,
+    Mblk     = 64,
+    Nblk     = 64,
+  };
+};
+
+template <typename DataT, bool RowMajor, int Veclen>
+struct PairwiseMatrixSmemPolicy {
+  static constexpr int kBlk = std::is_same_v<DataT, float>    ? 32
+                              : std::is_same_v<DataT, double> ? 16
+                                                              : 64;
+  enum {
+    Nthreads = 256,
+    Mblk     = 64,
+    Nblk     = 64,
+    SmemSize = RowMajor ? 2 * ((kBlk + Veclen) * Mblk + (kBlk + Veclen) * Nblk) * sizeof(DataT)
+                        : 2 * ((Mblk + Veclen) * kBlk + (Nblk + Veclen) * kBlk) * sizeof(DataT),
+  };
+};
+
+struct PairwiseMatrixLaunchConfig {
+  fatbin_ref entry_frag;
+  fatbin_ref epilog_frag;
+  int smem_size;
+};
+
+template <typename DistanceTag,
+          typename DataTag,
+          typename AccTag,
+          typename OutTag,
+          typename IndexTag,
+          typename FinOpTag,
+          typename LayoutTag,
+          typename OpT,
+          typename DataT,
+          int Veclen>
+inline PairwiseMatrixLaunchConfig make_layout_config()
+{
+  using EntryT = rtcx::static_fatbin_fragment_entry<fragment_tag_pairwise_matrix<DistanceTag,
+                                                                                 DataTag,
+                                                                                 AccTag,
+                                                                                 OutTag,
+                                                                                 IndexTag,
+                                                                                 FinOpTag,
+                                                                                 LayoutTag,
+                                                                                 Veclen>>;
+  using EpilogT =
+    rtcx::static_fatbin_fragment_entry<fragment_tag_compute_distance_epilog<DistanceTag,
+                                                                            DataTag,
+                                                                            AccTag,
+                                                                            IndexTag,
+                                                                            LayoutTag,
+                                                                            Veclen>>;
+  using Policy = PairwiseMatrixSmemPolicy<DataT, std::is_same_v<LayoutTag, tag_layout_row>, Veclen>;
+  return PairwiseMatrixLaunchConfig{
+    fatbin_ref{EntryT::data, EntryT::length, typeid(EntryT).name()},
+    fatbin_ref{EpilogT::data, EpilogT::length, typeid(EpilogT).name()},
+    static_cast<int>(OpT::template shared_mem_size<Policy>())};
+}
+
+template <typename DistanceTag,
+          typename DataTag,
+          typename AccTag,
+          typename OutTag,
+          typename IndexTag,
+          typename FinOpTag,
+          typename OpT,
+          typename DataT,
+          int MaxVeclen>
+inline PairwiseMatrixLaunchConfig select_layout_config(bool is_row_major, int veclen)
+{
+  if (is_row_major) {
+    if constexpr (MaxVeclen >= 4) {
+      if (veclen == 4) {
+        return make_layout_config<DistanceTag,
+                                  DataTag,
+                                  AccTag,
+                                  OutTag,
+                                  IndexTag,
+                                  FinOpTag,
+                                  tag_layout_row,
+                                  OpT,
+                                  DataT,
+                                  4>();
+      }
+    }
+    if constexpr (MaxVeclen >= 2) {
+      if (veclen == 2) {
+        return make_layout_config<DistanceTag,
+                                  DataTag,
+                                  AccTag,
+                                  OutTag,
+                                  IndexTag,
+                                  FinOpTag,
+                                  tag_layout_row,
+                                  OpT,
+                                  DataT,
+                                  2>();
+      }
+    }
+    return make_layout_config<DistanceTag,
+                              DataTag,
+                              AccTag,
+                              OutTag,
+                              IndexTag,
+                              FinOpTag,
+                              tag_layout_row,
+                              OpT,
+                              DataT,
+                              1>();
+  } else {
+    if constexpr (MaxVeclen >= 4) {
+      if (veclen == 4) {
+        return make_layout_config<DistanceTag,
+                                  DataTag,
+                                  AccTag,
+                                  OutTag,
+                                  IndexTag,
+                                  FinOpTag,
+                                  tag_layout_col,
+                                  OpT,
+                                  DataT,
+                                  4>();
+      }
+    }
+    if constexpr (MaxVeclen >= 2) {
+      if (veclen == 2) {
+        return make_layout_config<DistanceTag,
+                                  DataTag,
+                                  AccTag,
+                                  OutTag,
+                                  IndexTag,
+                                  FinOpTag,
+                                  tag_layout_col,
+                                  OpT,
+                                  DataT,
+                                  2>();
+      }
+    }
+    return make_layout_config<DistanceTag,
+                              DataTag,
+                              AccTag,
+                              OutTag,
+                              IndexTag,
+                              FinOpTag,
+                              tag_layout_col,
+                              OpT,
+                              DataT,
+                              1>();
+  }
+}
+
+inline std::shared_ptr<rtcx::algorithm_launcher> get_pairwise_matrix_launcher_and_grid(
+  const char* dist_abbrev,
+  const char* data_abbrev,
+  const char* acc_abbrev,
+  const char* out_abbrev,
+  const char* index_abbrev,
+  bool is_row_major,
+  int veclen,
+  fatbin_ref entry_frag,
+  fatbin_ref dist_frag,
+  fatbin_ref epilog_frag,
+  int64_t m,
+  int64_t n,
+  int smem_size,
+  dim3& grid_out)
+{
+  auto ep = make_pairwise_matrix_entrypoint_name(
+    dist_abbrev, data_abbrev, acc_abbrev, out_abbrev, index_abbrev, is_row_major, veclen);
+  PairwiseMatrixRuntimePlanner planner(std::move(ep), entry_frag, dist_frag, epilog_frag);
+  auto launcher = planner.get_launcher();
+  grid_out      = launchConfigGenerator<PairwiseMatrixGridPolicy>(
+    m, n, static_cast<std::size_t>(smem_size), launcher->get_kernel());
+  return launcher;
+}
+
+}  // namespace pairwise_matrix_jit_detail
+
 template <typename OpT, typename IdxT, typename DataT, typename OutT, typename FinOpT>
 void pairwise_matrix_jit_dispatch(OpT distance_op,
                                   pairwise_matrix_params<IdxT, DataT, OutT, FinOpT> params,
@@ -172,48 +354,59 @@ void pairwise_matrix_jit_dispatch(OpT distance_op,
   using AccT = typename OpT::AccT;
 
   int vec_len = determine_vec_len(params);
+  constexpr int max_veclen =
+    std::min(OpT::expensive_inner_loop ? 1 : 4, static_cast<int>(16 / sizeof(DataT)));
+  int veclen = 1;
+  if constexpr (max_veclen >= 4) {
+    if (vec_len == 4) { veclen = 4; }
+  }
+  if constexpr (max_veclen >= 2) {
+    if (veclen == 1 && vec_len >= 2) { veclen = 2; }
+  }
 
-  auto launch = [&](auto row_major, auto vec_len_aligned) {
-    constexpr int vec_len_op = OpT::expensive_inner_loop ? 1 : vec_len_aligned();
-    constexpr int veclen     = std::min(vec_len_op, static_cast<int>(16 / sizeof(DataT)));
+  using DistanceTag = pairwise_distance_op_tag_t<OpT>;
+  using DataTag     = decltype(get_pairwise_scalar_type_tag<DataT>());
+  using AccTag      = decltype(get_pairwise_scalar_type_tag<AccT>());
+  using OutTag      = decltype(get_pairwise_scalar_type_tag<OutT>());
+  using IndexTag    = decltype(get_pairwise_index_type_tag<IdxT>());
+  using FinOpTag    = pairwise_fin_op_tag_t<FinOpT>;
 
-    using RowPolicy = typename raft::linalg::Policy4x4<DataT, veclen>::Policy;
-    using ColPolicy = typename raft::linalg::Policy4x4<DataT, veclen>::ColPolicy;
-    using Policy    = std::conditional_t<row_major(), RowPolicy, ColPolicy>;
+  auto cfg =
+    pairwise_matrix_jit_detail::select_layout_config<DistanceTag,
+                                                     DataTag,
+                                                     AccTag,
+                                                     OutTag,
+                                                     IndexTag,
+                                                     FinOpTag,
+                                                     OpT,
+                                                     DataT,
+                                                     max_veclen>(params.is_row_major, veclen);
 
-    using DistanceTag = pairwise_distance_op_tag_t<OpT>;
-    using DataTag     = decltype(get_pairwise_scalar_type_tag<DataT>());
-    using AccTag      = decltype(get_pairwise_scalar_type_tag<AccT>());
-    using OutTag      = decltype(get_pairwise_scalar_type_tag<OutT>());
-    using IndexTag    = decltype(get_pairwise_index_type_tag<IdxT>());
-    using FinOpTag    = pairwise_fin_op_tag_t<FinOpT>;
-    using LayoutTag   = pairwise_layout_tag_t<row_major()>;
+  using DistT = rtcx::static_fatbin_fragment_entry<
+    fragment_tag_compute_distance<DistanceTag, DataTag, AccTag, IndexTag>>;
+  pairwise_matrix_jit_detail::fatbin_ref dist_frag{
+    DistT::data, DistT::length, typeid(DistT).name()};
 
-    PairwiseMatrixPlanner<DistanceTag,
-                          DataTag,
-                          AccTag,
-                          OutTag,
-                          IndexTag,
-                          FinOpTag,
-                          LayoutTag,
-                          veclen>
-      planner;
-    planner.add_entrypoint();
-    planner.add_compute_distance_function();
-    planner.add_compute_distance_epilog_function();
+  dim3 grid;
+  auto launcher = pairwise_matrix_jit_detail::get_pairwise_matrix_launcher_and_grid(
+    pairwise_matrix_jit_detail::distance_tag_abbrev<DistanceTag>(),
+    pairwise_matrix_jit_detail::type_tag_abbrev<DataTag>(),
+    pairwise_matrix_jit_detail::type_tag_abbrev<AccTag>(),
+    pairwise_matrix_jit_detail::type_tag_abbrev<OutTag>(),
+    pairwise_matrix_jit_detail::index_tag_abbrev<IndexTag>(),
+    params.is_row_major,
+    veclen,
+    cfg.entry_frag,
+    dist_frag,
+    cfg.epilog_frag,
+    static_cast<int64_t>(params.m),
+    static_cast<int64_t>(params.n),
+    cfg.smem_size,
+    grid);
 
-    auto launcher = planner.get_launcher();
-
-    dim3 block(Policy::Nthreads);
-    int smem_size = OpT::template shared_mem_size<Policy>();
-    dim3 grid =
-      launchConfigGenerator<Policy>(params.m, params.n, smem_size, launcher->get_kernel());
-
-    launcher->template dispatch<pairwise_matrix_jit_kernel_t<OpT, IdxT, DataT, OutT, FinOpT>>(
-      stream, grid, block, smem_size, distance_op, params);
-  };
-
-  dispatch_layout(params.is_row_major, vec_len, launch);
+  dim3 block(pairwise_matrix_jit_detail::PairwiseMatrixGridPolicy::Nthreads);
+  launcher->template dispatch<pairwise_matrix_jit_kernel_t<OpT, IdxT, DataT, OutT, FinOpT>>(
+    stream, grid, block, cfg.smem_size, distance_op, params);
 }
 
 }  // namespace cuvs::distance::detail

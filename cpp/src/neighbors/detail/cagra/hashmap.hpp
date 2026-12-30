@@ -1,14 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
-#include "utils.hpp"
-
-// TODO: This shouldn't be invoking anything from detail outside of neighbors/
 #include <raft/core/detail/macros.hpp>
-#include <raft/util/device_atomics.cuh>
+#ifdef __CUDACC__
+#include "device_utils.hpp"
+
+#endif
 
 #include <cstdint>
 
@@ -21,6 +21,22 @@ namespace cuvs::neighbors::cagra::detail {
 namespace hashmap {
 
 RAFT_INLINE_FUNCTION uint32_t get_size(const uint32_t bitlen) { return 1U << bitlen; }
+
+#ifdef __CUDACC__
+
+template <class IdxT>
+RAFT_DEVICE_INLINE_FUNCTION IdxT hashmap_atomic_cas(IdxT* addr, IdxT compare, IdxT val)
+{
+  if constexpr (sizeof(IdxT) == 4) {
+    return static_cast<IdxT>(atomicCAS(reinterpret_cast<unsigned int*>(addr),
+                                       static_cast<unsigned int>(compare),
+                                       static_cast<unsigned int>(val)));
+  } else {
+    return static_cast<IdxT>(atomicCAS(reinterpret_cast<unsigned long long int*>(addr),
+                                       static_cast<unsigned long long int>(compare),
+                                       static_cast<unsigned long long int>(val)));
+  }
+}
 
 template <class IdxT>
 RAFT_DEVICE_INLINE_FUNCTION void init(IdxT* const table,
@@ -53,14 +69,14 @@ RAFT_DEVICE_INLINE_FUNCTION uint32_t insert(IdxT* const table,
   constexpr IdxT hashval_empty = ~static_cast<IdxT>(0);
   const IdxT removed_key       = key | utils::gen_index_msb_1_mask<IdxT>::value;
   for (unsigned i = 0; i < size; i++) {
-    const IdxT old = atomicCAS(&table[index], hashval_empty, key);
+    const IdxT old = hashmap_atomic_cas(&table[index], hashval_empty, key);
     if (old == hashval_empty) {
       return 1;
     } else if (old == key) {
       return 0;
     } else if (SUPPORT_REMOVE) {
       // Checks if this key has been removed before.
-      const uint32_t old = atomicCAS(&table[index], removed_key, key);
+      const uint32_t old = hashmap_atomic_cas(&table[index], removed_key, key);
       if (old == removed_key) {
         return 1;
       } else if (old == key) {
@@ -121,7 +137,7 @@ RAFT_DEVICE_INLINE_FUNCTION uint32_t remove(IdxT* table, const uint32_t bitlen, 
   const IdxT removed_key       = key | utils::gen_index_msb_1_mask<IdxT>::value;
   for (unsigned i = 0; i < size; i++) {
     // To remove a key, set the MSB to 1.
-    const uint32_t old = atomicCAS(&table[index], key, removed_key);
+    const uint32_t old = hashmap_atomic_cas(&table[index], key, removed_key);
     if (old == key) {
       return 1;
     } else if (old == hashval_empty) {
@@ -143,6 +159,8 @@ insert(unsigned team_size, IdxT* const table, const uint32_t bitlen, const IdxT 
   }
   return ret;
 }
+
+#endif  // __CUDACC__
 
 }  // namespace hashmap
 }  // namespace cuvs::neighbors::cagra::detail

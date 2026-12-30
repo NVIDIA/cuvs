@@ -8,8 +8,8 @@
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <raft/core/device_mdspan.hpp>
-#include <raft/core/handle.hpp>
 #include <raft/core/host_mdspan.hpp>
+#include <raft/core/resources.hpp>
 #include <raft/util/cuda_data_type.hpp>
 
 #include <cuda_runtime.h>

@@ -1,11 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
+#include <cstddef>
 
-#include <raft/util/cuda_dev_essentials.cuh>  // DI
+#ifdef __CUDACC__
+#ifdef __CUDACC__
+#include <raft/util/cuda_dev_essentials.cuh>
+#endif  // DI
+#endif
 
 namespace cuvs::distance::detail::ops {
 
@@ -39,6 +44,7 @@ struct hamming_distance_op {
     return Policy::SmemSize;
   }
 
+#ifdef __CUDACC__
   DI void core(AccT& acc, DataT& x, DataT& y) const { acc += (x != y); };
 
   template <typename Policy>
@@ -57,6 +63,7 @@ struct hamming_distance_op {
       }
     }
   }
+#endif
 };
 
 }  // namespace cuvs::distance::detail::ops

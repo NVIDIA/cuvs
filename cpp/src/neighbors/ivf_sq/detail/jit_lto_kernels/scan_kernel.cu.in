@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,7 +14,9 @@ constexpr int capacity = @capacity@;
 
 namespace cuvs::neighbors::ivf_sq::detail {
 
-extern "C" __global__ __launch_bounds__(kSqScanThreads) void ivf_sq_scan(
+// clang-format off
+extern "C" __global__ __launch_bounds__(kSqScanThreads) void ivf_sq_scan_cap@capacity@(
+  // clang-format on
   const uint8_t* const* data_ptrs,
   const uint32_t* list_sizes,
   const uint32_t* coarse_indices,
@@ -56,6 +58,8 @@ extern "C" __global__ __launch_bounds__(kSqScanThreads) void ivf_sq_scan(
                              original_nbits);
 }
 
-static_assert(std::is_same_v<decltype(ivf_sq_scan), ivf_sq_scan_func_t<int64_t>>);
+// clang-format off
+static_assert(std::is_same_v<decltype(ivf_sq_scan_cap@capacity@), ivf_sq_scan_func_t<int64_t>>);
+// clang-format on
 
 }  // namespace cuvs::neighbors::ivf_sq::detail

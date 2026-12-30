@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "kmeans.cuh"
+#include "kmeans_small_kernels.hpp"
 #include <cuvs/cluster/kmeans.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
@@ -13,10 +14,10 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/logger.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/dry_run_flag.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/stats/dispersion.cuh>
 
-#include <thrust/host_vector.h>
+#include <cmath>
 
 namespace cuvs::cluster::kmeans::detail {
 
@@ -50,9 +51,15 @@ void compute_dispersion(raft::resources const& handle,
 
   detail::countLabels(handle, labels.data_handle(), clusterSizes.data_handle(), n, val, workspace);
 
-  resultsView[val]           = residual[0];
-  clusterDispertionView[val] = raft::stats::cluster_dispersion(
-    handle, centroids_const_view, cluster_sizes_view, std::nullopt, n);
+  resultsView[val] = residual[0];
+  static_assert(std::is_same_v<value_t, float> && std::is_same_v<idx_t, int>,
+                "find_k dispersion helper currently supports float / int");
+  if (raft::resource::get_dry_run_flag(handle)) {
+    clusterDispertionView[val] = 0.0f;
+  } else {
+    clusterDispertionView[val] = cluster_dispersion_f32_i32(
+      handle, centroids_const_view.data_handle(), cluster_sizes_view.data_handle(), val, n, d);
+  }
 }
 
 template <typename idx_t, typename value_t>
@@ -83,8 +90,6 @@ void find_k(raft::resources const& handle,
   auto labels       = raft::make_device_vector<idx_t>(handle, n);
 
   rmm::device_uvector<char> workspace(0, raft::resource::get_cuda_stream(handle));
-
-  idx_t* clusterSizes_ptr = clusterSizes.data_handle();
 
   // Host memory
   auto results           = raft::make_host_vector<value_t>(kmax + 1);

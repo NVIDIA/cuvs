@@ -9,7 +9,6 @@
 #include "detail/kmeans_balanced.cuh"
 #include <raft/core/mdarray.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/util/cuda_utils.cuh>
 
 #include <utility>
 

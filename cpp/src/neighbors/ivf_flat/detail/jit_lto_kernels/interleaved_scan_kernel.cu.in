@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -18,24 +18,27 @@ constexpr bool ascending = @ascending_value@;
 
 namespace cuvs::neighbors::ivf_flat::detail {
 
-extern "C" __global__ __launch_bounds__(kThreadsPerBlock) void interleaved_scan(
-  const uint32_t query_smem_elems,
-  const data_t* query,
-  const uint32_t* coarse_index,
-  const data_t* const* list_data_ptrs,
-  const uint32_t* list_sizes,
-  const uint32_t queries_offset,
-  const uint32_t n_probes,
-  const uint32_t k,
-  const uint32_t max_samples,
-  const uint32_t* chunk_indices,
-  const uint32_t dim,
-  index_t* const* const inds_ptrs,
-  uint32_t* bitset_ptr,
-  index_t bitset_len,
-  index_t original_nbits,
-  uint32_t* neighbors,
-  float* distances)
+// clang-format off
+extern "C" __global__ __launch_bounds__(kThreadsPerBlock) void
+interleaved_scan_@data_abbrev@_@acc_abbrev@_@index_abbrev@_cap@capacity@_@ascending_descending@(
+    // clang-format on
+    const uint32_t query_smem_elems,
+    const data_t* query,
+    const uint32_t* coarse_index,
+    const data_t* const* list_data_ptrs,
+    const uint32_t* list_sizes,
+    const uint32_t queries_offset,
+    const uint32_t n_probes,
+    const uint32_t k,
+    const uint32_t max_samples,
+    const uint32_t* chunk_indices,
+    const uint32_t dim,
+    index_t* const* const inds_ptrs,
+    uint32_t* bitset_ptr,
+    index_t bitset_len,
+    index_t original_nbits,
+    uint32_t* neighbors,
+    float* distances)
 {
   interleaved_scan_impl<data_t, acc_t, index_t, capacity, ascending>(query_smem_elems,
                                                                      query,
@@ -56,6 +59,11 @@ extern "C" __global__ __launch_bounds__(kThreadsPerBlock) void interleaved_scan(
                                                                      distances);
 }
 
-static_assert(std::is_same_v<decltype(interleaved_scan), interleaved_scan_func_t<data_t, index_t>>);
+// clang-format off
+static_assert(
+  std::is_same_v<
+    decltype(interleaved_scan_@data_abbrev@_@acc_abbrev@_@index_abbrev@_cap@capacity@_@ascending_descending@),
+    interleaved_scan_func_t<data_t, index_t>>);
+// clang-format on
 
 }  // namespace cuvs::neighbors::ivf_flat::detail

@@ -35,7 +35,7 @@ Currently, only L2Unexpanded (L2-squared) distance metric is supported, so `eps`
 | `adj` | out | `raft::device_matrix_view<bool, int64_t, raft::row_major>` | adjacency matrix [row-major] [on device] [dim = m x n] |
 | `vd` | out | `raft::device_vector_view<int64_t, int64_t>` | vertex degree array [on device] [len = m + 1] `vd[m]` stores the total number of edges in the adjacency matrix. To skip computing degrees, pass a typed empty view, e.g. `raft::device_vector_view<int64_t, int64_t>{}`. |
 | `eps` | in | `float` | squared epsilon neighborhood radius (L2Unexpanded metric) |
-| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | distance metric to use. Currently only L2Unexpanded is supported.<br />Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
+| `metric` | in | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | distance metric to use. Currently only L2Unexpanded is supported.<br />Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
 
 **Returns**
 
@@ -65,7 +65,7 @@ cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded
 | `adj` |  | `raft::device_matrix_view<bool, int64_t, raft::row_major>` |  |
 | `vd` |  | `raft::device_vector_view<int, int64_t>` |  |
 | `eps` |  | `float` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
 
 **Returns**
 
@@ -95,7 +95,7 @@ cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded
 | `adj` |  | `raft::device_matrix_view<bool, int64_t, raft::row_major>` |  |
 | `vd` |  | `raft::device_vector_view<int, int64_t>` |  |
 | `eps` |  | `double` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
 
 **Returns**
 
@@ -125,7 +125,7 @@ cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded
 | `adj` |  | `raft::device_matrix_view<bool, int64_t, raft::row_major>` |  |
 | `vd` |  | `raft::device_vector_view<int64_t, int64_t>` |  |
 | `eps` |  | `double` |  |
-| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
+| `metric` |  | [`cuvs::distance::DistanceType`](/api-reference/cpp-api-distance-distance-type#distance-distancetype) | Default: `cuvs::distance::DistanceType::L2Unexpanded`. |
 
 **Returns**
 

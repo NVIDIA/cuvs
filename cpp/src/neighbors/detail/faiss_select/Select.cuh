@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -15,20 +15,40 @@
 #include "Comparators.cuh"
 #include "MergeNetworkBlock.cuh"
 #include "MergeNetworkWarp.cuh"
-#include <raft/core/kvp.hpp>
-#include <raft/core/operators.hpp>
-#include <raft/util/cuda_utils.cuh>
 
 namespace cuvs::neighbors::detail::faiss_select {
 
 // Import raft utilities needed by this file
-using raft::KeyValuePair;
-using raft::max_op;
-using raft::min_op;
-using raft::shfl;
-using raft::warpFence;
-using raft::warpReduce;
-using raft::WarpSize;
+template <typename K, typename V>
+struct SelectKVP {
+  K key;
+  V value;
+  SelectKVP() = default;
+  __host__ __device__ SelectKVP(K k, V v) : key(k), value(v) {}
+  __host__ __device__ bool operator<(const SelectKVP& b) const
+  {
+    return (key < b.key) || ((key == b.key) && value < b.value);
+  }
+  __host__ __device__ bool operator>(const SelectKVP& b) const
+  {
+    return (key > b.key) || ((key == b.key) && value > b.value);
+  }
+};
+
+template <typename K, typename V, bool Dir>
+__device__ __forceinline__ SelectKVP<K, V> warpReduceSelectKVP(SelectKVP<K, V> pair)
+{
+#pragma unroll
+  for (int offset = WarpSize / 2; offset > 0; offset >>= 1) {
+    SelectKVP<K, V> other{shfl_xor(pair.key, offset), shfl_xor(pair.value, offset)};
+    if constexpr (Dir) {
+      if (pair < other) { pair = other; }
+    } else {
+      if (other < pair) { pair = other; }
+    }
+  }
+  return pair;
+}
 
 // Specialization for block-wide monotonic merges producing a merge sort
 // since what we really want is a constexpr loop expansion
@@ -117,7 +137,7 @@ struct BlockSelect {
       threadV[i] = initV;
     }
 
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
     int warpId = threadIdx.x / WarpSize;
     warpK      = sharedK + warpId * kTotalWarpSortSize;
     warpV      = sharedV + warpId * kTotalWarpSortSize;
@@ -148,14 +168,14 @@ struct BlockSelect {
     }
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool force_merge = false)
   {
-    bool needSort = (numVals == NumThreadQ);
+    bool needSort = force_merge || (numVals == NumThreadQ);
 
 #if CUDA_VERSION >= 9000
     needSort = __any_sync(0xffffffff, needSort);
 #else
-    needSort = __any(needSort);
+    needSort = __any_sync(0xffffffffu, needSort);
 #endif
 
     if (!needSort) {
@@ -187,7 +207,7 @@ struct BlockSelect {
   /// list across both
   __device__ inline void mergeWarpQ()
   {
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
 
     // Sort all of the per-thread queues
     warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(threadK, threadV);
@@ -228,12 +248,8 @@ struct BlockSelect {
     checkThreadQ();
   }
 
-  __device__ inline void reduce()
+  __device__ inline void finalBlockMerge()
   {
-    // Have all warps dump and merge their queues; this will produce
-    // the final per-warp results
-    mergeWarpQ();
-
     // block-wide dep; thus far, all warps have been completely
     // independent
     __syncthreads();
@@ -244,6 +260,14 @@ struct BlockSelect {
     FinalBlockMerge<kNumWarps, ThreadsPerBlock, K, V, NumWarpQ, Dir, Comp>::merge(sharedK, sharedV);
 
     // The block-wide merge has a trailing syncthreads
+  }
+
+  __device__ inline void reduce()
+  {
+    // Have all warps dump and merge their queues; this will produce
+    // the final per-warp results
+    mergeWarpQ();
+    finalBlockMerge();
   }
 
   // Default element key
@@ -292,27 +316,25 @@ struct BlockSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
     threadV   = swap ? v : threadV;
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool = false)
   {
     // We don't need to do anything here, since the warp doesn't
     // cooperate until the end
   }
+
+  __device__ inline void finalBlockMerge() { reduce(); }
 
   __device__ inline void add(K k, V v) { addThreadQ(k, v); }
 
   __device__ inline void reduce()
   {
     // Reduce within the warp
-    KeyValuePair<K, V> pair(threadK, threadV);
+    SelectKVP<K, V> pair(threadK, threadV);
 
-    if (Dir) {
-      pair = warpReduce(pair, max_op{});
-    } else {
-      pair = warpReduce(pair, min_op{});
-    }
+    pair = warpReduceSelectKVP<K, V, Dir>(pair);
 
     // Each warp writes out a single value
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
     int warpId = threadIdx.x / WarpSize;
 
     if (laneId == 0) {
@@ -361,6 +383,24 @@ struct BlockSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
 //
 // per-warp WarpSelect
 //
+
+template <typename K, typename V, int N>
+struct KVRegArray {
+  K k[N];
+  V v[N];
+};
+
+// Outlined by-value helper keeps warp/thread queues in registers (zero local-memory spill) while
+// preventing 20+ unrolled add()/reduce() sites in fusedL2kNN from duplicating the merge network.
+template <typename K, typename V, bool Dir, typename Comp, int NumWarpQRegs, int NumThreadQ>
+__device__ __noinline__ KVRegArray<K, V, NumWarpQRegs> mergeWarpQRegisters(
+  KVRegArray<K, V, NumWarpQRegs> warp_q, KVRegArray<K, V, NumThreadQ> thread_q)
+{
+  warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(thread_q.k, thread_q.v);
+  warpMergeAnyRegisters<K, V, NumWarpQRegs, NumThreadQ, !Dir, Comp, false>(
+    warp_q.k, warp_q.v, thread_q.k, thread_q.v);
+  return warp_q;
+}
 
 // `Dir` true, produce largest values.
 // `Dir` false, produce smallest values.
@@ -418,7 +458,7 @@ struct WarpSelect {
 #if CUDA_VERSION >= 9000
     needSort = __any_sync(0xffffffff, needSort);
 #else
-    needSort = __any(needSort);
+    needSort = __any_sync(0xffffffffu, needSort);
 #endif
 
     if (!needSort) {
@@ -447,14 +487,24 @@ struct WarpSelect {
   /// list across both
   __device__ inline void mergeWarpQ()
   {
-    // Sort all of the per-thread queues
-    warpSortAnyRegisters<K, V, NumThreadQ, !Dir, Comp>(threadK, threadV);
-
-    // The warp queue is already sorted, and now that we've sorted the
-    // per-thread queue, merge both sorted lists together, producing
-    // one sorted list
-    warpMergeAnyRegisters<K, V, kNumWarpQRegisters, NumThreadQ, !Dir, Comp, false>(
-      warpK, warpV, threadK, threadV);
+    KVRegArray<K, V, kNumWarpQRegisters> warp_q;
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warp_q.k[i] = warpK[i];
+      warp_q.v[i] = warpV[i];
+    }
+    KVRegArray<K, V, NumThreadQ> thread_q;
+#pragma unroll
+    for (int i = 0; i < NumThreadQ; ++i) {
+      thread_q.k[i] = threadK[i];
+      thread_q.v[i] = threadV[i];
+    }
+    warp_q = mergeWarpQRegisters<K, V, Dir, Comp, kNumWarpQRegisters, NumThreadQ>(warp_q, thread_q);
+#pragma unroll
+    for (int i = 0; i < kNumWarpQRegisters; ++i) {
+      warpK[i] = warp_q.k[i];
+      warpV[i] = warp_q.v[i];
+    }
   }
 
   /// WARNING: all threads in a warp must participate in this.
@@ -475,7 +525,7 @@ struct WarpSelect {
   /// Dump final k selected values for this warp out
   __device__ inline void writeOut(K* outK, V* outV, int k)
   {
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
 
 #pragma unroll
     for (int i = 0; i < kNumWarpQRegisters; ++i) {
@@ -539,13 +589,9 @@ struct WarpSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
   __device__ inline void reduce()
   {
     // Reduce within the warp
-    KeyValuePair<K, V> pair(threadK, threadV);
+    SelectKVP<K, V> pair(threadK, threadV);
 
-    if (Dir) {
-      pair = warpReduce(pair, max_op{});
-    } else {
-      pair = warpReduce(pair, min_op{});
-    }
+    pair = warpReduceSelectKVP<K, V, Dir>(pair);
 
     threadK = pair.key;
     threadV = pair.value;
@@ -554,7 +600,7 @@ struct WarpSelect<K, V, Dir, Comp, 1, NumThreadQ, ThreadsPerBlock> {
   /// Dump final k selected values for this warp out
   __device__ inline void writeOut(K* outK, V* outV, int k)
   {
-    if (raft::laneId() == 0) {
+    if (faiss_select::laneId() == 0) {
       *outK = threadK;
       *outV = threadV;
     }

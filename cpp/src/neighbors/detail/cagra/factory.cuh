@@ -18,53 +18,66 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
-template <typename DataT,
-          typename IndexT,
-          typename DistanceT,
-          typename CagraSampleFilterT = cuvs::neighbors::filtering::none_sample_filter,
-          typename SourceIndexT       = IndexT,
-          typename OutputIndexT       = SourceIndexT>
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT = IndexT>
 class factory {
  public:
   /**
    * Create a search structure for dataset with dim features.
    */
-  static std::unique_ptr<
-    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>
-  create(raft::resources const& res,
-         search_params const& params,
-         const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
-         int64_t dim,
-         int64_t dataset_size,
-         int64_t graph_degree,
-         uint32_t topk)
+  static std::unique_ptr<search_plan_impl<DataT, IndexT, DistanceT, SourceIndexT>> create(
+    raft::resources const& res,
+    search_params const& params,
+    const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+    int64_t dim,
+    int64_t dataset_size,
+    int64_t graph_degree,
+    uint32_t topk,
+    bool need_index_copy = false,
+    bool has_filter      = false)
   {
     search_plan_impl_base plan(params, dim, dataset_size, graph_degree, topk);
-    return dispatch_kernel(res, plan, dataset_desc);
+    return dispatch_kernel(res, plan, dataset_desc, need_index_copy, has_filter);
   }
 
  private:
-  static std::unique_ptr<
-    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>
-  dispatch_kernel(raft::resources const& res,
-                  search_plan_impl_base& plan,
-                  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc)
+  static std::unique_ptr<search_plan_impl<DataT, IndexT, DistanceT, SourceIndexT>> dispatch_kernel(
+    raft::resources const& res,
+    search_plan_impl_base& plan,
+    const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+    bool need_index_copy,
+    bool has_filter)
   {
     if (plan.algo == search_algo::SINGLE_CTA) {
-      return std::make_unique<
-        single_cta_search::
-          search<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>(
-        res, plan, dataset_desc, plan.dim, plan.dataset_size, plan.graph_degree, plan.topk);
+      return std::make_unique<single_cta_search::search<DataT, IndexT, DistanceT, SourceIndexT>>(
+        res,
+        plan,
+        dataset_desc,
+        plan.dim,
+        plan.dataset_size,
+        plan.graph_degree,
+        plan.topk,
+        has_filter);
     } else if (plan.algo == search_algo::MULTI_CTA) {
-      return std::make_unique<
-        multi_cta_search::
-          search<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>(
-        res, plan, dataset_desc, plan.dim, plan.dataset_size, plan.graph_degree, plan.topk);
+      return std::make_unique<multi_cta_search::search<DataT, IndexT, DistanceT, SourceIndexT>>(
+        res,
+        plan,
+        dataset_desc,
+        plan.dim,
+        plan.dataset_size,
+        plan.graph_degree,
+        plan.topk,
+        need_index_copy,
+        has_filter);
     } else {
-      return std::make_unique<
-        multi_kernel_search::
-          search<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>(
-        res, plan, dataset_desc, plan.dim, plan.dataset_size, plan.graph_degree, plan.topk);
+      return std::make_unique<multi_kernel_search::search<DataT, IndexT, DistanceT, SourceIndexT>>(
+        res,
+        plan,
+        dataset_desc,
+        plan.dim,
+        plan.dataset_size,
+        plan.graph_degree,
+        plan.topk,
+        has_filter);
     }
   }
 };

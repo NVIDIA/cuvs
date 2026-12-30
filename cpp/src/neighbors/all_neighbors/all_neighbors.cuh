@@ -4,12 +4,10 @@
  */
 
 #pragma once
-#include "../detail/reachability.cuh"
 #include "all_neighbors_batched.cuh"
+#include "all_neighbors_kernels.hpp"
 #include <algorithm>
 #include <cuvs/neighbors/all_neighbors.hpp>
-#include <raft/matrix/shift.cuh>
-#include <raft/util/cudart_utils.hpp>
 #include <type_traits>
 #include <unordered_set>
 
@@ -136,7 +134,6 @@ void full_build(
   DistEpilogueT dist_epilogue                                           = DistEpilogueT{})
 {
   size_t num_rows = static_cast<size_t>(dataset.extent(0));
-  size_t num_cols = static_cast<size_t>(dataset.extent(1));
 
   auto knn_builder =
     get_knn_builder<T, IdxT>(handle, params, num_rows, num_rows, indices.extent(1), dist_epilogue);
@@ -232,15 +229,13 @@ void shift_indices_distances(const raft::resources& handle,
       }
     }
   } else {
-    raft::matrix::shift(handle, indices, 1);
+    launch_shift_right_one_indices(handle, indices);
     if (distances.has_value()) {
       if (core_distances.has_value()) {
-        raft::matrix::shift(handle,
-                            distances.value(),
-                            raft::make_device_matrix_view<const T, IdxT>(
-                              core_distances.value().data_handle(), indices.extent(0), IdxT{1}));
+        launch_shift_right_one_distances(
+          handle, distances.value(), core_distances.value().data_handle(), T{0});
       } else {
-        raft::matrix::shift(handle, distances.value(), 1, std::make_optional<T>(0.0));
+        launch_shift_right_one_distances(handle, distances.value(), nullptr, T{0});
       }
     }
   }
@@ -321,17 +316,12 @@ void build(const raft::resources& handle,
         core_dists_ptr = core_dists_d.value().data_handle();
       }
     } else {
-      cuvs::neighbors::detail::reachability::core_distances<IdxT, T>(
-        handle,
-        distances.value().data_handle(),
-        k,
-        k,
-        num_rows,
-        core_distances.value().data_handle());
+      launch_core_distances(
+        handle, distances.value().data_handle(), k, num_rows, core_distances.value().data_handle());
       core_dists_ptr = core_distances.value().data_handle();
     }
 
-    using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+    using ReachabilityPP = reachability_epilogue_params<IdxT, T>;
     auto dist_epilogue   = ReachabilityPP{core_dists_ptr, alpha, num_rows};
     if (params.n_clusters == 1) {
       run_full_build(dist_epilogue);
@@ -374,15 +364,10 @@ void build(
   if (core_distances.has_value()) {
     size_t k        = indices.extent(1);
     size_t num_rows = core_distances.value().size();
-    cuvs::neighbors::detail::reachability::core_distances<IdxT, T>(
-      handle,
-      distances.value().data_handle(),
-      k,
-      k,
-      num_rows,
-      core_distances.value().data_handle());
+    launch_core_distances(
+      handle, distances.value().data_handle(), k, num_rows, core_distances.value().data_handle());
 
-    using ReachabilityPP = cuvs::neighbors::detail::reachability::ReachabilityPostProcess<IdxT, T>;
+    using ReachabilityPP = reachability_epilogue_params<IdxT, T>;
     auto dist_epilogue   = ReachabilityPP{core_distances.value().data_handle(), alpha, num_rows};
     full_build(handle, params, dataset, indices, distances, dist_epilogue);
 

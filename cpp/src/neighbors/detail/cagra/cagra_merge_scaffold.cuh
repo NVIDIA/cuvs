@@ -385,66 +385,28 @@ inline auto make_root_partition(raft::resources const& res, int64_t rows) -> par
   return root;
 }
 
-/** Copy the vectors of each tile row into a dense float buffer. Unused rows become zero. */
 template <typename T>
-__global__ void manyway_gather_tile_points_kernel(T const* dataset,
-                                                  int64_t dim,
-                                                  int64_t row_stride,
-                                                  partition_membership const* memberships,
-                                                  assignment_tile const* tiles,
-                                                  int batch_size,
-                                                  int tile_rows,
-                                                  float* output)
-{
-  int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-  int64_t total  = static_cast<int64_t>(batch_size) * tile_rows * dim;
-  for (; linear < total; linear += stride) {
-    int64_t d   = linear % dim;
-    int64_t row = (linear / dim) % tile_rows;
-    int batch   = static_cast<int>(linear / (dim * tile_rows));
-    auto tile   = tiles[batch];
-    float value = 0.0f;
-    if (row < tile.rows) {
-      uint32_t id = memberships[tile.input_start + row].id;
-      value       = static_cast<float>(dataset[static_cast<int64_t>(id) * row_stride + d]);
-    }
-    output[linear] = value;
-  }
-}
-
-/** Copy the leader vectors of each tile into a dense float buffer and record the leader IDs. */
-template <typename T>
-__global__ void manyway_gather_tile_leaders_kernel(T const* dataset,
+CUVS_EXPORT void launch_manyway_gather_tile_points(raft::resources const& res,
+                                                   T const* dataset,
                                                    int64_t dim,
                                                    int64_t row_stride,
                                                    partition_membership const* memberships,
                                                    assignment_tile const* tiles,
                                                    int batch_size,
-                                                   int padded_leaders,
-                                                   float* output,
-                                                   uint32_t* leader_ids)
-{
-  int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-  int64_t total  = static_cast<int64_t>(batch_size) * padded_leaders * dim;
-  for (; linear < total; linear += stride) {
-    int64_t d   = linear % dim;
-    int leader  = static_cast<int>((linear / dim) % padded_leaders);
-    int batch   = static_cast<int>(linear / (dim * padded_leaders));
-    auto tile   = tiles[batch];
-    float value = 0.0f;
-    if (leader < tile.leader_count) {
-      int64_t relative = (tile.leader_offset +
-                          (static_cast<int64_t>(leader) * tile.group_size) / tile.leader_count) %
-                         tile.group_size;
-      uint32_t id = memberships[tile.group_start + relative].id;
-      value       = static_cast<float>(dataset[static_cast<int64_t>(id) * row_stride + d]);
-      if (d == 0) { leader_ids[static_cast<int64_t>(batch) * padded_leaders + leader] = id; }
-    }
-    output[linear] = value;
-  }
-}
+                                                   int tile_rows,
+                                                   float* output);
+
+template <typename T>
+CUVS_EXPORT void launch_manyway_gather_tile_leaders(raft::resources const& res,
+                                                    T const* dataset,
+                                                    int64_t dim,
+                                                    int64_t row_stride,
+                                                    partition_membership const* memberships,
+                                                    assignment_tile const* tiles,
+                                                    int batch_size,
+                                                    int padded_leaders,
+                                                    float* output,
+                                                    uint32_t* leader_ids);
 
 /** Copy every carried parent's memberships unchanged. */
 inline void carry_parents(raft::resources const& res,
@@ -629,30 +591,26 @@ void assign_bucket(raft::resources const& res,
     raft::copy(device_tiles.data_handle(), tiles.data() + tile_offset, batch_size, stream);
 
     // Gather the batch's tile rows and leader vectors
-    int point_blocks = strided_grid_size(static_cast<int64_t>(batch_size * point_elements));
-    manyway_gather_tile_points_kernel<<<point_blocks, THREADS_PER_BLOCK, 0, stream.get()>>>(
-      dataset.data_handle(),
-      dim,
-      row_stride,
-      parents.memberships.data_handle(),
-      device_tiles.data_handle(),
-      static_cast<int>(batch_size),
-      tile_rows,
-      tile_points.data_handle());
-    RAFT_CUDA_TRY(cudaGetLastError());
+    launch_manyway_gather_tile_points(res,
+                                      dataset.data_handle(),
+                                      dim,
+                                      row_stride,
+                                      parents.memberships.data_handle(),
+                                      device_tiles.data_handle(),
+                                      static_cast<int>(batch_size),
+                                      tile_rows,
+                                      tile_points.data_handle());
 
-    int leader_blocks = strided_grid_size(static_cast<int64_t>(batch_size * leader_elements));
-    manyway_gather_tile_leaders_kernel<<<leader_blocks, THREADS_PER_BLOCK, 0, stream.get()>>>(
-      dataset.data_handle(),
-      dim,
-      row_stride,
-      parents.memberships.data_handle(),
-      device_tiles.data_handle(),
-      static_cast<int>(batch_size),
-      padded_leaders,
-      tile_leaders.data_handle(),
-      tile_leader_ids.data_handle());
-    RAFT_CUDA_TRY(cudaGetLastError());
+    launch_manyway_gather_tile_leaders(res,
+                                       dataset.data_handle(),
+                                       dim,
+                                       row_stride,
+                                       parents.memberships.data_handle(),
+                                       device_tiles.data_handle(),
+                                       static_cast<int>(batch_size),
+                                       padded_leaders,
+                                       tile_leaders.data_handle(),
+                                       tile_leader_ids.data_handle());
 
     // point-leader dot products for the batch
     batched_row_dot_products(res,
@@ -849,41 +807,20 @@ inline auto make_leaves(raft::resources const& res,
           std::move(strides)};
 }
 
-/** Copy the vectors of each leaf into a dense buffer of OutT, zero-padding rows past the leaf
- *  end and dimensions past `input_dim`. Every scalar type is promoted to OutT (float) as-is. */
-template <typename T, typename OutT>
-__global__ void manyway_gather_leaf_vectors_kernel(T const* dataset,
-                                                   int64_t input_dim,
-                                                   int64_t row_stride,
-                                                   int64_t output_dim,
-                                                   int leaf_size,
-                                                   partition_membership const* memberships,
-                                                   uint32_t const* leaf_starts,
-                                                   uint32_t const* leaf_counts,
-                                                   uint32_t const* leaf_strides,
-                                                   int64_t leaf_offset,
-                                                   int64_t leaf_count,
-                                                   OutT* leaf_vectors)
-{
-  int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-  int64_t total  = leaf_count * leaf_size * output_dim;
-  for (; linear < total; linear += stride) {
-    int64_t d          = linear % output_dim;
-    int64_t local_row  = (linear / output_dim) % leaf_size;
-    int64_t local_leaf = linear / (output_dim * leaf_size);
-    int64_t leaf       = leaf_offset + local_leaf;
-    int64_t leaf_n     = static_cast<int64_t>(leaf_counts[leaf]);
-    OutT value         = 0;
-    if (local_row < leaf_n && d < input_dim) {
-      uint32_t point =
-        memberships[leaf_starts[leaf] + local_row * static_cast<int64_t>(leaf_strides[leaf])].id;
-      auto input = dataset[static_cast<int64_t>(point) * row_stride + d];
-      value      = static_cast<OutT>(input);
-    }
-    leaf_vectors[linear] = value;
-  }
-}
+template <typename T>
+CUVS_EXPORT void launch_manyway_gather_leaf_vectors(raft::resources const& res,
+                                                    T const* dataset,
+                                                    int64_t input_dim,
+                                                    int64_t row_stride,
+                                                    int64_t output_dim,
+                                                    int leaf_size,
+                                                    partition_membership const* memberships,
+                                                    uint32_t const* leaf_starts,
+                                                    uint32_t const* leaf_counts,
+                                                    uint32_t const* leaf_strides,
+                                                    int64_t leaf_offset,
+                                                    int64_t leaf_count,
+                                                    float* leaf_vectors);
 
 /** Build directed cross-input nearest neighbors for every leaf occurrence. */
 template <typename T>
@@ -896,7 +833,6 @@ auto build_leaf_neighbors(raft::resources const& res,
                           int64_t base_degree,
                           build_params const& params) -> raft::device_matrix<uint32_t, int64_t>
 {
-  auto stream             = raft::resource::get_cuda_stream(res);
   int64_t rows            = dataset.extent(0);
   int leaf_size           = static_cast<int>(params.leaf_size);
   int leaf_degree         = static_cast<int>(params.leaf_degree);
@@ -952,22 +888,19 @@ auto build_leaf_neighbors(raft::resources const& res,
   for (size_t leaf_offset = 0; leaf_offset < leaves.starts_host.size();
        leaf_offset += batch_capacity) {
     size_t batch_size = std::min(batch_capacity, leaves.starts_host.size() - leaf_offset);
-    int gather_blocks =
-      strided_grid_size(static_cast<int64_t>(batch_size * vector_elements_per_leaf));
-    manyway_gather_leaf_vectors_kernel<<<gather_blocks, THREADS_PER_BLOCK, 0, stream.get()>>>(
-      dataset.data_handle(),
-      input_dimension,
-      row_stride,
-      input_dimension,
-      leaf_size,
-      memberships.data_handle(),
-      leaves.starts.data_handle(),
-      leaves.counts.data_handle(),
-      leaves.strides.data_handle(),
-      static_cast<int64_t>(leaf_offset),
-      static_cast<int64_t>(batch_size),
-      leaf_vectors.data_handle());
-    RAFT_CUDA_TRY(cudaGetLastError());
+    launch_manyway_gather_leaf_vectors(res,
+                                       dataset.data_handle(),
+                                       input_dimension,
+                                       row_stride,
+                                       input_dimension,
+                                       leaf_size,
+                                       memberships.data_handle(),
+                                       leaves.starts.data_handle(),
+                                       leaves.counts.data_handle(),
+                                       leaves.strides.data_handle(),
+                                       static_cast<int64_t>(leaf_offset),
+                                       static_cast<int64_t>(batch_size),
+                                       leaf_vectors.data_handle());
     batched_row_dot_products(res,
                              leaf_vectors.data_handle(),
                              leaf_size,
@@ -1007,27 +940,12 @@ auto build_leaf_neighbors(raft::resources const& res,
  * wider accumulator.
  */
 template <typename T>
-__global__ void manyway_l2_norms_kernel(
-  T const* dataset, int64_t rows, int64_t dim, int64_t row_stride, float* norms)
-{
-  int lane    = threadIdx.x % raft::WarpSize;
-  int warp    = threadIdx.x / raft::WarpSize;
-  int64_t row = static_cast<int64_t>(blockIdx.x) * ROW_WARPS_PER_BLOCK + warp;
-  if (row >= rows) { return; }
-
-  // Each lane accumulates a strided slice of the row's squared values.
-  float sum      = 0.0f;
-  T const* point = dataset + row * row_stride;
-  for (int64_t d = lane; d < dim; d += raft::WarpSize) {
-    float value = static_cast<float>(point[d]);
-    sum         = fmaf(value, value, sum);
-  }
-  // Shuffle-reduce the partial sums; lane 0 holds the total.
-  for (int offset = raft::WarpSize / 2; offset > 0; offset /= 2) {
-    sum += __shfl_down_sync(0xffffffffu, sum, offset);
-  }
-  if (lane == 0) { norms[row] = sum; }
-}
+CUVS_EXPORT void launch_manyway_l2_norms(raft::resources const& res,
+                                         T const* dataset,
+                                         int64_t rows,
+                                         int64_t dim,
+                                         int64_t row_stride,
+                                         float* norms);
 
 /** Build the many-way scaffold as the suffix of a candidate graph with `base_degree` columns. */
 template <typename T>
@@ -1038,7 +956,6 @@ auto build(raft::resources const& res,
            build_params const& params = {},
            int64_t base_degree        = 0) -> raft::device_matrix<uint32_t, int64_t>
 {
-  auto stream  = raft::resource::get_cuda_stream(res);
   int64_t rows = dataset.extent(0);
 
   RAFT_EXPECTS(offsets.size() >= 3, "Fastener requires at least two input datasets");
@@ -1101,10 +1018,8 @@ auto build(raft::resources const& res,
   }
 
   split_context context(res, rows, dim);
-  int norm_blocks = static_cast<int>((rows + ROW_WARPS_PER_BLOCK - 1) / ROW_WARPS_PER_BLOCK);
-  manyway_l2_norms_kernel<<<norm_blocks, ROW_WARPS_PER_BLOCK * raft::WarpSize, 0, stream.get()>>>(
-    dataset.data_handle(), rows, dim, dataset.extent(1), context.norms.data_handle());
-  RAFT_CUDA_TRY(cudaGetLastError());
+  launch_manyway_l2_norms(
+    res, dataset.data_handle(), rows, dim, dataset.extent(1), context.norms.data_handle());
 
   // the actual splitting
   auto partitions            = make_root_partition(res, rows);

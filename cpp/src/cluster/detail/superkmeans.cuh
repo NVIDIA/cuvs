@@ -11,11 +11,13 @@
  */
 #pragma once
 
-#include "../../distance/pruned_top_1_nn.cuh"
+#include "../../core/detail/shared_primitives.hpp"
 #include "../../neighbors/detail/ann_utils.cuh"
-#include "../kmeans_balanced.cuh"
+#include "superkmeans_pruned.hpp"
 
 #include <cuvs/cluster/kmeans.hpp>
+#include <cuvs/core/export.hpp>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/dry_run_resources.hpp>
 #include <raft/core/error.hpp>
@@ -23,14 +25,11 @@
 #include <raft/core/resource/device_memory_resource.hpp>
 #include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/map_then_reduce.cuh>
-#include <raft/matrix/sample_rows.cuh>
 #include <raft/random/rng_state.hpp>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
+#include <cuda/memory_resource>
 #include <rmm/error.hpp>
 
 #include <algorithm>
@@ -38,9 +37,90 @@
 #include <optional>
 #include <type_traits>
 
+namespace cuvs::cluster::kmeans::detail {
+
+template <typename MathT, typename IdxT, typename LabelT>
+void reduce_rows_by_key_direct(const raft::resources& handle,
+                               const MathT* dataset,
+                               const LabelT* labels,
+                               MathT* centers,
+                               IdxT n_rows,
+                               IdxT dim,
+                               IdxT n_clusters,
+                               bool reset_counters);
+
+extern template CUVS_EXPORT void reduce_rows_by_key_direct<float, int64_t, uint32_t>(
+  const raft::resources&, const float*, const uint32_t*, float*, int64_t, int64_t, int64_t, bool);
+
+template <typename MathT, typename IdxT, typename LabelT, typename CounterT>
+void finalize_centers_and_sizes(const raft::resources& handle,
+                                MathT* centers,
+                                CounterT* cluster_sizes,
+                                IdxT n_clusters,
+                                IdxT dim,
+                                const LabelT* labels,
+                                IdxT n_rows,
+                                bool reset_counters,
+                                cuda::mr::device_resource_ref device_memory);
+
+extern template CUVS_EXPORT void finalize_centers_and_sizes<float, int64_t, uint32_t, uint32_t>(
+  const raft::resources&,
+  float*,
+  uint32_t*,
+  int64_t,
+  int64_t,
+  const uint32_t*,
+  int64_t,
+  bool,
+  cuda::mr::device_resource_ref);
+
+template <typename T, typename MathT, typename IdxT, typename LabelT, typename MappingOpT>
+void reduce_rows_by_key_mapped(const raft::resources& handle,
+                               const T* dataset,
+                               const LabelT* labels,
+                               MathT* centers,
+                               IdxT n_rows,
+                               IdxT dim,
+                               IdxT n_clusters,
+                               bool reset_counters,
+                               MappingOpT mapping_op);
+
+extern template CUVS_EXPORT void
+reduce_rows_by_key_mapped<half,
+                          float,
+                          int64_t,
+                          uint32_t,
+                          cuvs::spatial::knn::detail::utils::mapping<float>>(
+  const raft::resources&,
+  const half*,
+  const uint32_t*,
+  float*,
+  int64_t,
+  int64_t,
+  int64_t,
+  bool,
+  cuvs::spatial::knn::detail::utils::mapping<float>);
+
+}  // namespace cuvs::cluster::kmeans::detail
+
 namespace cuvs::cluster::kmeans::detail::superkmeans {
 
-namespace pruned_nn = cuvs::distance::detail::pruned_nn;
+inline void update_nonempty_centroids(raft::resources const& handle,
+                                      float* centroids_ptr,
+                                      const float* new_centroids_ptr,
+                                      const uint32_t* cluster_sizes_ptr,
+                                      int64_t n_clusters,
+                                      int64_t dim)
+{
+  if (raft::resource::get_dry_run_flag(handle)) { return; }
+  launch_update_nonempty_centroids(centroids_ptr,
+                                   new_centroids_ptr,
+                                   cluster_sizes_ptr,
+                                   n_clusters,
+                                   dim,
+                                   raft::resource::get_cuda_stream(handle).get());
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
 
 /** Sum of squared distances of the rows to their assigned centroids. */
 template <typename T>
@@ -54,17 +134,19 @@ void inertia(const raft::resources& handle,
   auto dist =
     raft::make_device_mdarray<float, int64_t>(handle, mr, raft::make_extents<int64_t>(X.extent(0)));
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-  pruned_nn::distance_to_assigned(handle,
-                                  X.data_handle(),
-                                  X.extent(0),
-                                  centroids.data_handle(),
-                                  X.extent(1),
-                                  labels.data_handle(),
-                                  dist.data_handle());
+  pruned_distance_to_assigned<T>(handle,
+                                 X.data_handle(),
+                                 X.extent(0),
+                                 centroids.data_handle(),
+                                 X.extent(1),
+                                 labels.data_handle(),
+                                 dist.data_handle());
   auto sum = raft::make_device_mdarray<float, int64_t>(handle, mr, raft::make_extents<int64_t>());
-  raft::linalg::mapThenSumReduce(
-    sum.data_handle(), dist.size(), raft::identity_op{}, stream, dist.data_handle());
-  raft::copy(inertia_out.data_handle(), sum.data_handle(), 1, stream);
+  if (!raft::resource::get_dry_run_flag(handle)) {
+    launch_sum_f32_to_scalar(dist.data_handle(), dist.size(), sum.data_handle(), stream);
+    RAFT_CUDA_TRY(cudaPeekAtLastError());
+  }
+  raft::copy(handle, inertia_out, raft::make_const_mdspan(sum.view()));
 }
 
 template <typename T>
@@ -75,7 +157,6 @@ void validate(const cuvs::cluster::kmeans::experimental::superkmeans_params& par
 {
   RAFT_EXPECTS(params.metric == cuvs::distance::DistanceType::L2Expanded,
                "SuperKMeans supports only the L2Expanded metric");
-  // Require pruning eligibility at the training boundary. Callers can select Lloyd's explicitly.
   const auto dim = X.extent(1);
   RAFT_EXPECTS(centroids.extent(0) > 256, "SuperKMeans needs more than 256 clusters");
   RAFT_EXPECTS(dim > 1024, "SuperKMeans needs more than 1024 dimensions");
@@ -86,18 +167,17 @@ void validate(const cuvs::cluster::kmeans::experimental::superkmeans_params& par
   RAFT_EXPECTS(X.extent(0) >= centroids.extent(0),
                "SuperKMeans needs at least as many rows as clusters");
   RAFT_EXPECTS(params.n_iters > 0, "SuperKMeans needs at least one iteration");
-  RAFT_EXPECTS(dim % (pruned_nn::kAlignment / sizeof(T)) == 0,
+  RAFT_EXPECTS(dim % (kPrunedAlignment / sizeof(T)) == 0,
                "SuperKMeans pruning needs row strides divisible by 16 bytes");
   const auto aligned = [](const void* ptr) {
-    return reinterpret_cast<uintptr_t>(ptr) % pruned_nn::kAlignment == 0;
+    return reinterpret_cast<uintptr_t>(ptr) % kPrunedAlignment == 0;
   };
   RAFT_EXPECTS(aligned(X.data_handle()) && aligned(centroids.data_handle()),
                "SuperKMeans pruning needs 16-byte-aligned dataset and centroid pointers");
-  RAFT_EXPECTS(cuvs::distance::is_pruned_top_1_nn_available(dim),
+  RAFT_EXPECTS(pruned_is_available(dim),
                "SuperKMeans pruning kernel is unavailable on this build or device");
 }
 
-/** Each row's closest centroid over all dims. */
 template <typename T>
 void predict(const raft::resources& handle,
              const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
@@ -109,21 +189,9 @@ void predict(const raft::resources& handle,
                "SuperKMeans supports only the L2Expanded metric");
   cuvs::cluster::kmeans::balanced_params assign_params;
   assign_params.metric = params.metric;
-  // Balanced k-means predict already validates the input and output shapes.
-  cuvs::cluster::kmeans_balanced::predict(handle,
-                                          assign_params,
-                                          X,
-                                          centroids,
-                                          labels,
-                                          cuvs::spatial::knn::detail::utils::mapping<float>{});
+  cuvs::cluster::kmeans::predict(handle, assign_params, X, centroids, labels);
 }
 
-/**
- * The pruned assignment (cuvs::distance::pruned_top_1_nn) and what it keeps across iterations: the
- * row norms and the workspace. The filter reads FP16 copies of the centroid prefixes and, for
- * float input, FP16 copies of the row prefixes prepared per batch. With half input, the filter
- * and prune use the same FP16 centroid copy.
- */
 template <typename T>
 class pruned_assignment {
   using FilterT                   = half;
@@ -146,7 +214,7 @@ class pruned_assignment {
       n_rows_(X.extent(0)),
       dim_(X.extent(1)),
       n_clusters_(n_clusters),
-      filter_dim_(kCopyRows ? pruned_nn::kFilterCopyDim : dim_),
+      filter_dim_(kCopyRows ? kPrunedFilterCopyDim : dim_),
       row_norms_(raft::make_device_mdarray<float, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
@@ -163,52 +231,48 @@ class pruned_assignment {
       workspace_(raft::make_device_mdarray<char, int64_t>(
         handle,
         raft::resource::get_workspace_resource_ref(handle),
-        raft::make_extents<int64_t>(
-          cuvs::distance::pruned_top_1_nn_workspace_size<T, FilterT>(n_rows_, row_batch_size_))))
+        raft::make_extents<int64_t>(pruned_workspace_size<T>(n_rows_, row_batch_size_))))
   {
-    // The input rows do not change between iterations, so cache their filter norms once.
-    pruned_nn::squared_norms<FilterT>(
-      handle, X.data_handle(), n_rows_, dim_, pruned_nn::kPartialDim, row_norms_.data_handle());
+    pruned_squared_norms_half<T>(handle, X.data_handle(), n_rows_, dim_, row_norms_.data_handle());
   }
 
-  /**
-   * Updates `labels`, each row's centroid from the previous assignment, for `centroids`.
-   */
   void assign(raft::device_matrix_view<const float, int64_t> centroids,
               raft::device_vector_view<uint32_t, int64_t> labels)
   {
-    const auto* source = centroids.data_handle();
-    const auto dim     = dim_;
-    raft::linalg::map_offset(handle_, filter_centroids_.view(), [=] __device__(int64_t i) {
-      constexpr int64_t prefix = pruned_nn::kFilterCopyDim;
-      const auto offset        = kCopyRows ? (i / prefix) * dim + i % prefix : i;
-      return static_cast<FilterT>(source[offset]);
-    });
-    pruned_nn::squared_norms<FilterT>(handle_,
-                                      filter_centroids_.data_handle(),
-                                      n_clusters_,
-                                      filter_dim_,
-                                      pruned_nn::kPartialDim,
-                                      centroid_norms_.data_handle());
+    if (!raft::resource::get_dry_run_flag(handle_)) {
+      launch_copy_centroid_prefix_to_half(centroids.data_handle(),
+                                          filter_centroids_.data_handle(),
+                                          n_clusters_,
+                                          dim_,
+                                          filter_dim_,
+                                          kCopyRows,
+                                          raft::resource::get_cuda_stream(handle_).get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
+    pruned_squared_norms_half<FilterT>(handle_,
+                                       filter_centroids_.data_handle(),
+                                       n_clusters_,
+                                       filter_dim_,
+                                       centroid_norms_.data_handle());
     const T* kernel_centroids = nullptr;
     if constexpr (kCopyRows) {
       kernel_centroids = centroids.data_handle();
     } else {
       kernel_centroids = filter_centroids_.data_handle();
     }
-    cuvs::distance::pruned_top_1_nn<T>(handle_,
-                                       {labels.data_handle(), nullptr},
-                                       X_.data_handle(),
-                                       kernel_centroids,
-                                       filter_centroids_.data_handle(),
-                                       row_norms_.data_handle(),
-                                       centroid_norms_.data_handle(),
-                                       n_rows_,
-                                       n_clusters_,
-                                       dim_,
-                                       row_batch_size_,
-                                       workspace_.data_handle(),
-                                       workspace_.size());
+    pruned_assign_top_1_nn<T>(handle_,
+                              labels.data_handle(),
+                              X_.data_handle(),
+                              kernel_centroids,
+                              filter_centroids_.data_handle(),
+                              row_norms_.data_handle(),
+                              centroid_norms_.data_handle(),
+                              n_rows_,
+                              n_clusters_,
+                              dim_,
+                              row_batch_size_,
+                              workspace_.data_handle(),
+                              workspace_.size());
   }
 
  private:
@@ -217,18 +281,15 @@ class pruned_assignment {
                                 int64_t n_clusters) -> int64_t
   {
     constexpr int64_t initial_batch_size = 512 * 1024;
-    static_assert(initial_batch_size <= pruned_nn::kMaxPairRows,
+    static_assert(initial_batch_size <= kPrunedMaxPairRows,
                   "Initial SuperKMeans row batch is too large for packed pair IDs");
 
     const auto n_rows      = X.extent(0);
     int64_t rows_per_group = 1;
-#if CUVS_CUTILE_ENABLED
-    if (const auto tile = pruned_nn::filter_tile(); tile) {
+    if (const auto tile_m = pruned_filter_tile_m(); tile_m > 0) {
       const auto& device = raft::resource::get_device_properties(handle);
-      // Two CTAs per SM worth of tiles form full waves with either one or two resident CTAs.
-      rows_per_group = int64_t{2} * device.multiProcessorCount * tile->tile_m;
+      rows_per_group     = int64_t{2} * device.multiProcessorCount * tile_m;
     }
-#endif
     const auto aligned_batch_size = raft::round_down_safe(initial_batch_size, rows_per_group);
     const auto batch_size =
       std::min(n_rows, aligned_batch_size > 0 ? aligned_batch_size : initial_batch_size);
@@ -248,7 +309,7 @@ class pruned_assignment {
 
     if (fits(batch_size)) { return batch_size; }
 
-    constexpr int64_t alignment = pruned_nn::kAlignment / sizeof(float);
+    constexpr int64_t alignment = kPrunedAlignment / sizeof(float);
     int64_t lo                  = 0;
     int64_t hi                  = (batch_size - 1) / alignment;
     while (lo < hi) {
@@ -261,7 +322,6 @@ class pruned_assignment {
     }
     RAFT_EXPECTS(lo > 0, "Insufficient workspace for SuperKMeans pruned assignment");
 
-    // Prefer full waves when one fits. The filter's tile height preserves buffer alignment.
     const auto fitting_rows = lo * alignment;
     const auto wave_rows    = raft::round_down_safe(fitting_rows, rows_per_group);
     return wave_rows > 0 ? wave_rows : fitting_rows;
@@ -276,12 +336,6 @@ class pruned_assignment {
   raft::device_vector<char, int64_t> workspace_;
 };
 
-/**
- * Lloyd's iterations from rows sampled at random, a fixed number of them. Each iteration assigns
- * every row and sets each centroid to the mean of its rows. An empty cluster keeps its centroid.
- * The first assignment uses full 1-NN to seed the pruned iterations. `labels` and `inertia`,
- * when given, are for the returned centroids.
- */
 template <typename T>
 void fit(const raft::resources& handle,
          const cuvs::cluster::kmeans::experimental::superkmeans_params& params,
@@ -299,15 +353,18 @@ void fit(const raft::resources& handle,
   auto stream     = raft::resource::get_cuda_stream(handle);
   auto mapping_op = cuvs::spatial::knn::detail::utils::mapping<float>{};
 
-  // The start centroids: rows sampled at random
   raft::random::RngState random_state(params.rng_state.seed);
   if constexpr (std::is_same_v<T, float>) {
-    raft::matrix::sample_rows(handle, random_state, X, centroids);
+    cuvs::core::detail::sample_rows(handle, random_state, X, centroids);
   } else {
     auto start = raft::make_device_mdarray<T, int64_t>(
       handle, mr, raft::make_extents<int64_t>(n_clusters, dim));
-    raft::matrix::sample_rows(handle, random_state, X, start.view());
-    raft::linalg::map(handle, centroids, mapping_op, raft::make_const_mdspan(start.view()));
+    cuvs::core::detail::sample_rows(handle, random_state, X, start.view());
+    if (!raft::resource::get_dry_run_flag(handle)) {
+      launch_cast_half_to_float(
+        start.data_handle(), centroids.data_handle(), n_clusters * dim, stream.get());
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+    }
   }
 
   auto assigned =
@@ -326,19 +383,41 @@ void fit(const raft::resources& handle,
     } else {
       predict(handle, params, X, raft::make_const_mdspan(centroids), assigned.view());
     }
-    cuvs::cluster::kmeans_balanced::helpers::calc_centers_and_sizes(
+    if constexpr (std::is_same_v<T, float>) {
+      cuvs::cluster::kmeans::detail::reduce_rows_by_key_direct<float, int64_t, uint32_t>(
+        handle,
+        X.data_handle(),
+        assigned.data_handle(),
+        means.data_handle(),
+        n_rows,
+        dim,
+        n_clusters,
+        true);
+    } else {
+      cuvs::cluster::kmeans::detail::
+        reduce_rows_by_key_mapped<T, float, int64_t, uint32_t, decltype(mapping_op)>(
+          handle,
+          X.data_handle(),
+          assigned.data_handle(),
+          means.data_handle(),
+          n_rows,
+          dim,
+          n_clusters,
+          true,
+          mapping_op);
+    }
+    cuvs::cluster::kmeans::detail::finalize_centers_and_sizes<float, int64_t, uint32_t, uint32_t>(
       handle,
-      X,
-      raft::make_const_mdspan(assigned.view()),
-      means.view(),
-      sizes.view(),
+      means.data_handle(),
+      sizes.data_handle(),
+      n_clusters,
+      dim,
+      assigned.data_handle(),
+      n_rows,
       true,
-      mapping_op);
-    const float* m    = means.data_handle();
-    const float* c    = centroids.data_handle();
-    const uint32_t* z = sizes.data_handle();
-    raft::linalg::map_offset(
-      handle, centroids, [=] __device__(int64_t i) { return z[i / dim] ? m[i] : c[i]; });
+      raft::resource::get_workspace_resource_ref(handle));
+    update_nonempty_centroids(
+      handle, centroids.data_handle(), means.data_handle(), sizes.data_handle(), n_clusters, dim);
   }
 
   if (labels.has_value() || inertia_out.has_value()) {
@@ -351,7 +430,7 @@ void fit(const raft::resources& handle,
               *inertia_out);
     }
     if (labels.has_value()) {
-      raft::copy(labels->data_handle(), assigned.data_handle(), n_rows, stream);
+      raft::copy(handle, *labels, raft::make_const_mdspan(assigned.view()));
     }
   }
 }

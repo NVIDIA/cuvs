@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,7 +7,7 @@
 
 #include "extern_device_functions.cuh"
 
-#include <raft/core/operators.hpp>
+#include <cmath>
 
 namespace cuvs::neighbors::cagra::detail {
 
@@ -35,7 +35,7 @@ template <typename QUERY_T, typename DISTANCE_T>
 __device__ DISTANCE_T dist_op_l1_impl(QUERY_T a, QUERY_T b)
 {
   DISTANCE_T diff = a - b;
-  return raft::abs(diff);
+  return diff < DISTANCE_T{0} ? -diff : diff;
 }
 
 }  // namespace cuvs::neighbors::cagra::detail

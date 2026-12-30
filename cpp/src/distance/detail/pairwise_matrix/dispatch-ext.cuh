@@ -63,9 +63,7 @@ void pairwise_matrix_dispatch(OpT distance_op,
   instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
     OpT, float, float, float, FinOpT<float>, IdxT);                                          \
   instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
-    OpT, double, double, double, FinOpT<double>, IdxT);                                      \
-  instantiate_cuvs_distance_detail_pairwise_matrix_dispatch(                                 \
-    OpT, half, float, float, FinOpT<float>, IdxT);
+    OpT, double, double, double, FinOpT<double>, IdxT);
 
 #define instantiate_cuvs_distance_detail_pairwise_matrix_dispatch_by_algo_bitwise_hamming(OpT,  \
                                                                                           IdxT) \

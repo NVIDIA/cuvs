@@ -13,7 +13,6 @@
 
 #include "../../core/mnmg_comms.cuh"
 #include "../../core/omp_wrapper.hpp"
-#include "../../neighbors/detail/ann_utils.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/distance/distance.hpp>
@@ -30,13 +29,9 @@
 #include <raft/core/resource/multi_gpu.hpp>
 #include <raft/core/resource/nccl_comm.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/map.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -240,7 +235,8 @@ void mnmg_fit(
 
       auto d_part_wt = raft::make_device_scalar<DataT>(dev_res, DataT{0});
       cuvs::cluster::kmeans::detail::weightSum(dev_res, weights, d_part_wt.view(), false);
-      raft::linalg::add(d_wt.data_handle(), d_wt.data_handle(), d_part_wt.data_handle(), 1, stream);
+      cuvs::cluster::kmeans::detail::add_device_arrays(
+        d_wt.data_handle(), d_wt.data_handle(), d_part_wt.data_handle(), 1, stream);
     }
 
     comms.allreduce(d_wt.data_handle(), d_wt.data_handle(), 1);
@@ -254,15 +250,8 @@ void mnmg_fit(
                  rank,
                  static_cast<double>(h_global_wt));
 
-    const IndexT* d_global_n_ptr = d_global_n.data_handle();
-    const DataT* d_wt_ptr        = d_wt.data_handle();
-    raft::linalg::map(
-      dev_res,
-      d_weight_scale.view(),
-      [d_global_n_ptr, d_wt_ptr] __device__(DataT) {
-        return static_cast<DataT>(*d_global_n_ptr) / *d_wt_ptr;
-      },
-      raft::make_const_mdspan(d_weight_scale.view()));
+    cuvs::cluster::kmeans::detail::compute_weight_scale_device(
+      d_weight_scale.data_handle(), d_global_n.data_handle(), d_wt.data_handle(), stream);
   }
 
   auto n_init = params.n_init;
@@ -324,11 +313,11 @@ void mnmg_fit(
           (*sample_weight_parts)[p].data_handle(), part_rows);
         auto dst = raft::make_device_vector_view<DataT, IndexT>(
           d_scaled_weights.data_handle() + part_offsets[p], part_rows);
-        raft::linalg::map(
-          dev_res,
-          dst,
-          [d_weight_scale_ptr] __device__(DataT w) { return w * (*d_weight_scale_ptr); },
-          src);
+        cuvs::cluster::kmeans::detail::scale_by_device_scalar(dst.data_handle(),
+                                                              src.data_handle(),
+                                                              d_weight_scale_ptr,
+                                                              static_cast<std::size_t>(part_rows),
+                                                              stream);
       }
     }
   }
@@ -346,14 +335,14 @@ void mnmg_fit(
 
   auto batch_mr = raft::resource::get_large_workspace_resource_ref(dev_res);
   auto [batch_copy_stream, enable_prefetch] =
-    cuvs::spatial::knn::detail::utils::get_prefetch_stream(dev_res);
+    cuvs::cluster::kmeans::detail::kmeans_get_prefetch_stream(dev_res);
   const std::size_t recycle_offset = enable_prefetch ? 2 : 1;
 
   data_batch_loader_t data_batches(
     dev_res, X_parts, device_buffer_samples, batch_copy_stream, batch_mr, enable_prefetch);
   constexpr std::size_t norm_alignment = 16;
-  const auto tf32_norm_stride          = static_cast<IndexT>(
-    raft::alignTo(static_cast<std::size_t>(device_buffer_samples), norm_alignment / sizeof(DataT)));
+  const auto tf32_norm_stride          = static_cast<IndexT>(raft::round_up_safe(
+    static_cast<std::size_t>(device_buffer_samples), norm_alignment / sizeof(DataT)));
   const auto tf32_norm_cache_size =
     data_on_device ? static_cast<IndexT>(tf32_norm_stride * data_batches.num_batches()) : IndexT{0};
   auto d_norms =
@@ -396,11 +385,11 @@ void mnmg_fit(
         cuvs::cluster::kmeans::detail::compute_fp32_tf32_norms(
           dev_res, batch_view, norm_view, tf32_norm_view);
       } else {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+        cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(
           dev_res, batch_view, norm_view);
       }
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+      cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(
         dev_res, batch_view, norm_view);
     }
   };
@@ -436,13 +425,12 @@ void mnmg_fit(
       } else {
         RAFT_EXPECTS(staged_weights != nullptr, "host KMeans weights were not staged");
         raft::copy(batch_weights.data_handle(), staged_weights, cur_batch_size, stream);
-        auto batch_weights_mut =
-          raft::make_device_vector_view<DataT, IndexT>(batch_weights.data_handle(), cur_batch_size);
-        raft::linalg::map(
-          dev_res,
-          batch_weights_mut,
-          [d_weight_scale_ptr] __device__(DataT w) { return w * (*d_weight_scale_ptr); },
-          raft::make_const_mdspan(batch_weights_mut));
+        cuvs::cluster::kmeans::detail::scale_by_device_scalar(
+          batch_weights.data_handle(),
+          batch_weights.data_handle(),
+          d_weight_scale_ptr,
+          static_cast<std::size_t>(cur_batch_size),
+          stream);
       }
     }
 
@@ -471,9 +459,15 @@ void mnmg_fit(
                                                            rank,
                                                            comms);
 
-    if (!sample_weights) { raft::matrix::fill(dev_res, batch_weights.view(), DataT{1}); }
+    if (!sample_weights) {
+      cuvs::cluster::kmeans::detail::fill_device_value(
+        batch_weights.data_handle(),
+        DataT{1},
+        static_cast<std::size_t>(batch_weights.extent(0)),
+        stream);
+    }
 
-    raft::matrix::fill(dev_res, d_prior_cost.view(), DataT{0});
+    RAFT_CUDA_TRY(cudaMemsetAsync(d_prior_cost.data_handle(), 0, sizeof(DataT), stream));
     *h_done_flag.data_handle() = 0;
 
     for (local_n_iter = 1; local_n_iter <= iter_params.max_iter; ++local_n_iter) {
@@ -490,9 +484,11 @@ void mnmg_fit(
 
       RAFT_LOG_DEBUG("MNMG KMeans: iteration %d on rank %d", local_n_iter, rank);
 
-      raft::matrix::fill(dev_res, centroid_sums.view(), DataT{0});
-      raft::matrix::fill(dev_res, weight_per_cluster.view(), DataT{0});
-      raft::matrix::fill(dev_res, clustering_cost.view(), DataT{0});
+      RAFT_CUDA_TRY(cudaMemsetAsync(
+        centroid_sums.data_handle(), 0, centroid_sums.size() * sizeof(DataT), stream));
+      RAFT_CUDA_TRY(cudaMemsetAsync(
+        weight_per_cluster.data_handle(), 0, weight_per_cluster.size() * sizeof(DataT), stream));
+      RAFT_CUDA_TRY(cudaMemsetAsync(clustering_cost.data_handle(), 0, sizeof(DataT), stream));
 
       data_batches.start();
       if (weight_batches.has_value()) { weight_batches->start(); }
@@ -610,22 +606,13 @@ void mnmg_fit(
       raft::copy(
         rank_centroids.data_handle(), new_centroids.data_handle(), n_clusters * n_features, stream);
 
-      auto d_cost_view  = raft::make_device_scalar_view<const DataT>(clustering_cost.data_handle());
-      auto d_prior_view = d_prior_cost.view();
-      auto d_norm_view =
-        raft::make_device_scalar_view<const DataT>(sqrd_norm_error_dev.data_handle());
-      auto d_done_view = d_done_flag.view();
-      DataT tol        = static_cast<DataT>(params.tol);
-      int iter         = static_cast<int>(local_n_iter);
-
-      raft::linalg::map_offset(
-        dev_res,
-        raft::make_device_vector_view<int, int>(d_done_flag.data_handle(), 1),
-        [=] __device__(int) {
-          cuvs::cluster::kmeans::detail::check_convergence(
-            d_cost_view, d_prior_view, d_norm_view, tol, iter, d_done_view);
-          return *d_done_view.data_handle();
-        });
+      cuvs::cluster::kmeans::detail::check_convergence_device(clustering_cost.data_handle(),
+                                                              d_prior_cost.data_handle(),
+                                                              sqrd_norm_error_dev.data_handle(),
+                                                              static_cast<DataT>(params.tol),
+                                                              static_cast<int>(local_n_iter),
+                                                              d_done_flag.data_handle(),
+                                                              stream);
 
       raft::copy(dev_res,
                  raft::make_pinned_scalar_view(h_done_flag.data_handle()),
@@ -633,7 +620,7 @@ void mnmg_fit(
     }
     local_n_iter = std::min(local_n_iter, static_cast<IndexT>(iter_params.max_iter));
 
-    raft::matrix::fill(dev_res, clustering_cost.view(), DataT{0});
+    RAFT_CUDA_TRY(cudaMemsetAsync(clustering_cost.data_handle(), 0, sizeof(DataT), stream));
 
     data_batches.start();
     if (weight_batches.has_value()) { weight_batches->start(); }
@@ -693,11 +680,11 @@ void mnmg_fit(
                                                   iter_params.batch_samples,
                                                   iter_params.batch_centroids,
                                                   batch_sw);
-      raft::linalg::add(clustering_cost.data_handle(),
-                        clustering_cost.data_handle(),
-                        batch_cost.data_handle(),
-                        1,
-                        stream);
+      cuvs::cluster::kmeans::detail::add_device_arrays(clustering_cost.data_handle(),
+                                                       clustering_cost.data_handle(),
+                                                       batch_cost.data_handle(),
+                                                       1,
+                                                       stream);
 
       const bool needs_future_batch =
         batch_pos + recycle_offset < data_batches.num_batches() || seed_iter + 1 < n_init;

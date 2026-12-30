@@ -11,9 +11,8 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/rng.cuh>
 
-#include "naive_knn.cuh"
+#include "../cuvs_test_helpers.hpp"
 
 #include <cuda/stream>
 #include <rmm/device_uvector.hpp>
@@ -55,14 +54,14 @@ class RefineHelper {
     dataset = raft::make_device_matrix<DataT, IdxT>(handle_, p.n_rows, p.dim);
     queries = raft::make_device_matrix<DataT, IdxT>(handle_, p.n_queries, p.dim);
     if constexpr (std::is_same<DataT, float>{}) {
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle, rng, dataset.data_handle(), dataset.size(), DataT(-10.0), DataT(10.0));
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle, rng, queries.data_handle(), queries.size(), DataT(-10.0), DataT(10.0));
     } else {
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle, rng, dataset.data_handle(), dataset.size(), DataT(1), DataT(20));
-      raft::random::uniformInt(
+      cuvs::test_helpers::uniform_int(
         handle, rng, queries.data_handle(), queries.size(), DataT(1), DataT(20));
     }
 
@@ -73,16 +72,16 @@ class RefineHelper {
     {
       candidates = raft::make_device_matrix<IdxT, IdxT>(handle_, p.n_queries, p.k0);
       rmm::device_uvector<DistanceT> distances_tmp(p.n_queries * p.k0, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_tmp.data(),
-                                        candidates.data_handle(),
-                                        queries.data_handle(),
-                                        dataset.data_handle(),
-                                        p.n_queries,
-                                        p.n_rows,
-                                        p.dim,
-                                        p.k0,
-                                        p.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_tmp.data(),
+                                                            candidates.data_handle(),
+                                                            queries.data_handle(),
+                                                            dataset.data_handle(),
+                                                            p.n_queries,
+                                                            p.n_rows,
+                                                            p.dim,
+                                                            p.k0,
+                                                            p.metric);
       raft::resource::sync_stream(handle_, stream_);
     }
 
@@ -105,16 +104,16 @@ class RefineHelper {
     {
       rmm::device_uvector<DistanceT> distances_dev(p.n_queries * p.k, stream_);
       rmm::device_uvector<IdxT> indices_dev(p.n_queries * p.k, stream_);
-      naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                        distances_dev.data(),
-                                        indices_dev.data(),
-                                        queries.data_handle(),
-                                        dataset.data_handle(),
-                                        p.n_queries,
-                                        p.n_rows,
-                                        p.dim,
-                                        p.k,
-                                        p.metric);
+      cuvs::test_helpers::naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                            distances_dev.data(),
+                                                            indices_dev.data(),
+                                                            queries.data_handle(),
+                                                            dataset.data_handle(),
+                                                            p.n_queries,
+                                                            p.n_rows,
+                                                            p.dim,
+                                                            p.k,
+                                                            p.metric);
       true_refined_distances_host.resize(p.n_queries * p.k);
       true_refined_indices_host.resize(p.n_queries * p.k);
       raft::copy(true_refined_indices_host.data(), indices_dev.data(), indices_dev.size(), stream_);

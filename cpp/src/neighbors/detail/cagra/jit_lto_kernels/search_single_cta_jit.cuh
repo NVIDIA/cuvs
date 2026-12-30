@@ -9,19 +9,21 @@
 #include "search_single_cta_device_helpers.cuh"
 
 // neighbors_device_intrinsics / memory_ops come via search_single_cta_device_helpers.cuh
+#include "../device_utils.hpp"
 #include "../hashmap.hpp"
 #include "../multi_partition_desc.hpp"
+#ifndef CUVS_CAGRA_SKIP_RADIX_TOPK
 #include "../topk_by_radix.cuh"
-#include "../utils.hpp"
+#endif
 
-#include <raft/core/operators.hpp>      // For raft::shfl_xor
-#include <raft/util/integer_utils.hpp>  // For raft::round_up_safe
-#include <raft/util/pow2_utils.cuh>
+#include "../../jit_lto_kernels/device_primitives.cuh"
 
-#include <cub/warp/warp_scan.cuh>
-
+#ifdef CUVS_CAGRA_ENABLE_PERSISTENT_SEARCH
+#include "search_single_cta_persistent_types.cuh"
+#ifndef CUVS_CAGRA_JIT_LTO_STANDALONE
 #include <cuda/atomic>
-#include <cuda/std/atomic>
+#endif
+#endif
 
 #include <cassert>  // For assert()
 
@@ -111,9 +113,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   extern __shared__ uint8_t smem[];
 
   // Layout of result_buffer
-  const auto result_buffer_size    = internal_topk + (search_width * graph_degree);
-  const auto result_buffer_size_32 = raft::round_up_safe<uint32_t>(result_buffer_size, 32);
-  const auto small_hash_size       = hashmap::get_size(small_hash_bitlen);
+  const auto result_buffer_size = internal_topk + (search_width * graph_degree);
+  const auto result_buffer_size_32 =
+    cuvs::neighbors::detail::jit_device::round_up_safe<uint32_t>(result_buffer_size, 32);
+  const auto small_hash_size = hashmap::get_size(small_hash_bitlen);
 
   // Get dim and smem_ws_size directly from base descriptor
   uint32_t dim                   = dataset_desc->args.dim;
@@ -233,6 +236,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     } else {
       _CLK_START();
       // topk with radix block sort
+#ifndef CUVS_CAGRA_SKIP_RADIX_TOPK
       topk_by_radix_sort<IndexT>{}(max_itopk,
                                    internal_topk,
                                    result_buffer_size,
@@ -244,6 +248,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
                                    topk_ws,
                                    true,
                                    smem_work_ptr);
+#endif
       _CLK_REC(clk_topk);
 
       // reset small-hash table
@@ -339,9 +344,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
   __syncthreads();
   // Move invalid index items to the end of the buffer without sorting the entire buffer
-  using scan_op_t    = cub::WarpScan<unsigned>;
-  auto& temp_storage = *reinterpret_cast<typename scan_op_t::TempStorage*>(smem_work_ptr);
-
+  (void)smem_work_ptr;
   constexpr std::uint32_t warp_size = 32;
   if (threadIdx.x < warp_size) {
     std::uint32_t num_found_valid = 0;
@@ -350,8 +353,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       const auto src_position = buffer_offset + threadIdx.x;
       const std::uint32_t is_valid_index =
         (result_indices_buffer[src_position] & (~index_msb_1_mask)) == invalid_index ? 0 : 1;
-      std::uint32_t new_position;
-      scan_op_t(temp_storage).InclusiveSum(is_valid_index, new_position);
+      const std::uint32_t valid_mask = __ballot_sync(0xffffffffu, is_valid_index != 0);
+      const std::uint32_t lane_mask =
+        (threadIdx.x == 31) ? 0xffffffffu : ((1u << (threadIdx.x + 1)) - 1u);
+      const std::uint32_t new_position = static_cast<std::uint32_t>(__popc(valid_mask & lane_mask));
       if (is_valid_index) {
         const auto dst_position               = num_found_valid + (new_position - 1);
         result_indices_buffer[dst_position]   = result_indices_buffer[src_position];
@@ -360,7 +365,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
       num_found_valid += new_position;
       for (std::uint32_t offset = (warp_size >> 1); offset > 0; offset >>= 1) {
-        const auto v = raft::shfl_xor(num_found_valid, offset);
+        const auto v = cuvs::neighbors::detail::jit_device::shfl_xor(num_found_valid, offset);
         if ((threadIdx.x & offset) == 0) { num_found_valid = v; }
       }
 
@@ -439,7 +444,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       ", restore_hash, %lu"
       ", distance, %lu"
       "\n",
-      __FILE__,
+      "search_single_cta_jit.cuh",
       __LINE__,
       query_id,
       threadIdx.x,
@@ -525,6 +530,7 @@ __device__ void search_kernel_jit(
 }
 
 // JIT persistent device implementation - called from extern "C" __global__ entry in generated .cu
+#ifdef CUVS_CAGRA_ENABLE_PERSISTENT_SEARCH
 template <bool TOPK_BY_BITONIC_SORT,
           bool BITONIC_SORT_AND_MERGE_MULTI_WARPS,
           typename DataT,
@@ -562,7 +568,7 @@ __device__ void search_single_cta_p_impl(
   __shared__ typename job_desc_type::input_t job_descriptor;
   __shared__ worker_handle_t::data_t worker_data;
 
-  auto& worker_handle = worker_handles[blockIdx.y].data;
+  auto& worker_handle = worker_handles[blockIdx.y];
   uint32_t job_ix;
 
   while (true) {
@@ -570,20 +576,20 @@ __device__ void search_single_cta_p_impl(
     if (threadIdx.x == 0) {
       worker_handle_t::data_t worker_data_local;
       do {
-        worker_data_local = worker_handle.load(cuda::memory_order_relaxed);
+        worker_data_local = load_worker_handle_relaxed(worker_handle);
       } while (worker_data_local.handle == kWaitForWork);
       if (worker_data_local.handle != kNoMoreWork) {
-        worker_handle.store({kWaitForWork}, cuda::memory_order_relaxed);
+        store_worker_handle_relaxed(worker_handle, kWaitForWork);
       }
       job_ix = worker_data_local.value.desc_id;
-      cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+      sys_thread_fence_acquire();
       worker_data = worker_data_local;
     }
-    if (threadIdx.x < raft::WarpSize) {
+    if (threadIdx.x < cuvs::neighbors::detail::jit_device::kWarpSize) {
       // Sync one warp and copy descriptor data
-      static_assert(job_desc_type::kBlobSize <= raft::WarpSize);
+      static_assert(job_desc_type::kBlobSize <= cuvs::neighbors::detail::jit_device::kWarpSize);
       constexpr uint32_t kMaxJobsNum = 8192;
-      job_ix                         = raft::shfl(job_ix, 0);
+      job_ix                         = cuvs::neighbors::detail::jit_device::shfl(job_ix, 0);
       if (threadIdx.x < job_desc_type::kBlobSize && job_ix < kMaxJobsNum) {
         job_descriptor.blob[threadIdx.x] = job_descriptors[job_ix].input.blob[threadIdx.x];
       }
@@ -635,18 +641,19 @@ __device__ void search_single_cta_p_impl(
 
     // make sure all writes are visible even for the host
     //     (e.g. when result buffers are in pinned memory)
-    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+    sys_thread_fence_release();
 
     // arrive to mark the end of the work phase
     __syncthreads();
     if (threadIdx.x == 0) {
       auto completed_count = atomicInc(completion_counters + job_ix, n_queries - 1) + 1;
       if (completed_count >= n_queries) {
-        job_descriptors[job_ix].completion_flag.store(true, cuda::memory_order_relaxed);
+        store_completion_flag_relaxed(job_descriptors[job_ix], true);
       }
     }
   }
 }
+#endif  // CUVS_CAGRA_ENABLE_PERSISTENT_SEARCH
 
 // Multi-partition variant of search_kernel_jit. Grid is (1, num_queries, num_partitions); each
 // CTA handles one (query, partition) pair via search_core with that partition's dataset_desc,
@@ -701,7 +708,7 @@ __device__ void search_single_cta_mp_impl(
   IndexT* part_result_indices      = intermediate_neighbors_ptr + partition_offset;
   DistanceT* part_result_distances = intermediate_distances_ptr + partition_offset;
 
-  constexpr uintptr_t kTag           = raft::Pow2<sizeof(IndexT)>::Log2;
+  constexpr uintptr_t kTag = cuvs::neighbors::detail::jit_device::Pow2<sizeof(IndexT)>::Log2;
   const uintptr_t tagged_indices_ptr = reinterpret_cast<uintptr_t>(part_result_indices) | kTag;
 
   search_core<TOPK_BY_BITONIC_SORT,

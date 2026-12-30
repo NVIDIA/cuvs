@@ -7,7 +7,7 @@
 
 #include <cuvs/core/dataset/type.hpp>
 #include <cuvs/core/export.hpp>
-#include <cuvs/distance/distance.hpp>
+#include <cuvs/distance/distance_type.hpp>
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>

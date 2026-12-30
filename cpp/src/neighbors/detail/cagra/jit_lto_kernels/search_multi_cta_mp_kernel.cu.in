@@ -19,7 +19,9 @@ using mp_desc_t      = cuvs::neighbors::cagra::detail::multi_cta_search::
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
-extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta_mp(
+// clang-format off
+extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta_mp_@data_abbrev@(
+  // clang-format on
   const mp_desc_t* partition_descs,
   index_t* const result_indices_ptr,
   distance_t* const result_distances_ptr,
@@ -54,7 +56,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void search_multi_cta_mp(
 }
 
 static_assert(
-  std::is_same_v<decltype(search_multi_cta_mp),
+  // clang-format off
+  std::is_same_v<decltype(search_multi_cta_mp_@data_abbrev@),
+                 // clang-format on
                  search_multi_cta_mp_kernel_func_t<data_t, index_t, distance_t, source_index_t>>);
 
 }  // namespace cuvs::neighbors::cagra::detail::multi_cta_search

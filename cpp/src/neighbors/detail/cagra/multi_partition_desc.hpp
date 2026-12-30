@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <neighbors/detail/cagra/compute_distance.hpp>
+#include <neighbors/detail/cagra/dataset_descriptor_base.hpp>
 
 #include <cstdint>
 

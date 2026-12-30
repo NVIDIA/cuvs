@@ -10,8 +10,8 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 #include <raft/util/integer_utils.hpp>
 
@@ -30,6 +30,16 @@
 #include <vector>
 
 namespace cuvs::cluster::kmeans::detail {
+
+inline auto kmeans_get_prefetch_stream(raft::resources const& res)
+  -> std::pair<cuda::stream_ref, bool>
+{
+  if (res.has_resource_factory(raft::resource::resource_type::CUDA_STREAM_POOL) &&
+      raft::resource::get_stream_pool_size(res) >= 1) {
+    return {raft::resource::get_stream_from_stream_pool(res), true};
+  }
+  return {raft::resource::get_cuda_stream(res), false};
+}
 
 class kmeans_batch_descriptor {
  public:

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import datetime
@@ -99,7 +99,7 @@ types = dict(
     int64_float=("std::int64_t", "float"),
 )
 
-path = "registers_pass_one.cu"
+path = "registers_pass_one.cpp"
 with open(path, "w") as f:
     f.write(header)
     f.write(macro_pass_one)
@@ -119,9 +119,9 @@ with open(path, "w") as f:
     f.write("#undef instantiate_cuvs_neighbors_detail_rbc_low_dim_pass_two\n")
 print(f"src/neighbors/ball_cover/detail/ball_cover/{path}")
 
-path = "registers_eps_pass_euclidean.cu"
+path = "registers_eps_pass_euclidean.cpp"
 with open(path, "w") as f:
-    f.write(header)
+    f.write(header.replace("registers.cuh", "registers_eps.cuh"))
     f.write(macro_pass_eps)
     for type_path, (int_t, data_t) in types.items():
         f.write("instantiate_cuvs_neighbors_detail_rbc_eps_pass(\n")

@@ -5,10 +5,7 @@
 
 #pragma once
 
-#include <raft/util/cuda_utils.cuh>
-#include <raft/util/integer_utils.hpp>
-#include <raft/util/pow2_utils.cuh>
-
+#include <cstdint>
 #include <type_traits>
 
 namespace cuvs::preprocessing::quantize::pq::detail {
@@ -102,17 +99,16 @@ struct bitfield_view_t {
   __host__ __device__ auto operator[](uint32_t i)
     -> std::enable_if_t<!is_const_ptr_v<T>, bitfield_ref_t<PtrT>>
   {
-    uint32_t bit_offset = i * bits;
-    return bitfield_ref_t<PtrT>{
-      raw + raft::Pow2<8>::div(bit_offset), raft::Pow2<8>::mod(bit_offset), bits};
+    const uint32_t bit_offset = i * bits;
+    return bitfield_ref_t<PtrT>{raw + (bit_offset >> 3), bit_offset & 7u, bits};
   }
 
   __host__ __device__ auto operator[](uint32_t i) const
     -> bitfield_ref_t<const std::remove_pointer_t<PtrT>*>
   {
-    uint32_t bit_offset = i * bits;
+    const uint32_t bit_offset = i * bits;
     return bitfield_ref_t<const std::remove_pointer_t<PtrT>*>{
-      raw + raft::Pow2<8>::div(bit_offset), raft::Pow2<8>::mod(bit_offset), bits};
+      raw + (bit_offset >> 3), bit_offset & 7u, bits};
   }
 };
 }  // namespace cuvs::preprocessing::quantize::pq::detail

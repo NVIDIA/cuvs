@@ -5,7 +5,14 @@
 
 #pragma once
 
+#ifdef __CUDACC__
 #include <cuco/roaring_bitmap_ref.cuh>
+#else
+namespace cuco::experimental {
+template <class T>
+class roaring_bitmap_ref;
+}  // namespace cuco::experimental
+#endif
 
 #include <cstdint>
 

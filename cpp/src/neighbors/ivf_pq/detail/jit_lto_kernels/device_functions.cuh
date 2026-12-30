@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,13 +7,13 @@
 
 #include <cstdint>
 
-#include <cuvs/distance/distance.hpp>
-#include <cuvs/neighbors/ivf_pq.hpp>
-#include <neighbors/sample_filter.cuh>
+#include "../../../detail/jit_lto_kernels/device_primitives.cuh"
+#include "ivf_pq_device_types.cuh"
 
 namespace cuvs::neighbors::ivf_pq::detail {
 
-using vec_t = raft::TxN_t<uint32_t, kIndexGroupVecLen / sizeof(uint32_t)>;
+using vec_t =
+  cuvs::neighbors::detail::jit_device::vec_txn<uint32_t, kIndexGroupVecLen / sizeof(uint32_t)>;
 
 template <typename LutT>
 __device__ void prepare_lut(uint8_t* smem_buf,

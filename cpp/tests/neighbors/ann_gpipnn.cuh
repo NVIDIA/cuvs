@@ -6,11 +6,9 @@
 #pragma once
 
 #include "../test_utils.cuh"
+#include "ann_gpipnn/ann_gpipnn_helpers.hpp"
 #include "ann_utils.cuh"
 #include "cagra_padded_build_helpers.cuh"
-#include "naive_knn.cuh"
-
-#include "../../src/neighbors/detail/gpipnn/gpipnn_build.cuh"
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
@@ -20,8 +18,6 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/map.cuh>
-#include <raft/random/rng.cuh>
 #include <raft/util/itertools.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -75,84 +71,17 @@ inline auto operator<<(std::ostream& os, const AnnGpipnnInputs& p) -> std::ostre
  * would have handed them.
  */
 template <typename T>
-struct scoring_operand {
-  rmm::device_uvector<half> data;
-  rmm::device_uvector<float> norms;
-  int64_t n_rows;
-  int64_t dim;
-
+struct scoring_operand : test_helpers::scoring_operand_data {
   scoring_operand(raft::resources const& res, const T* dataset, int64_t n, int64_t d)
-    : data(n * d, raft::resource::get_cuda_stream(res)),
-      norms(n, raft::resource::get_cuda_stream(res)),
-      n_rows(n),
-      dim(d)
+    : test_helpers::scoring_operand_data(test_helpers::make_scoring_operand<T>(res, dataset, n, d))
   {
-    auto stream = raft::resource::get_cuda_stream(res).get();
-    detail::cast_to_half(res, dataset, data.data(), n * d);
-    detail::row_norms(data.data(), n, d, norms.data(), stream);
-    raft::resource::sync_stream(res);
-  }
-
-  [[nodiscard]] auto view() const
-  {
-    return raft::make_device_matrix_view<const half, int64_t, raft::row_major>(
-      data.data(), n_rows, dim);
-  }
-  [[nodiscard]] auto norms_view() const
-  {
-    return raft::make_device_vector_view<const float, int64_t>(norms.data(), n_rows);
-  }
-};
-
-/**
- * Narrows a wide uniform draw into the full range of a narrow integer type.
- *
- * `raft::random::uniformInt` computes its span in the output type, so an int8 draw cannot ask for
- * all of [-128, 127] without overflowing the computation. Drawing uint32 and narrowing here gives
- * each integer fixture its type's whole range.
- */
-template <typename T>
-struct narrow_to_int_op {
-  /** -128 for int8, 0 for uint8. */
-  int offset;
-
-  __device__ auto operator()(uint32_t v) const -> T
-  {
-    return static_cast<T>(static_cast<int>(v % 256u) + offset);
   }
 };
 
 /** Owner field of a key built by `detail::make_sort_key`. */
-inline auto key_owner(uint64_t key) -> detail::id_t { return static_cast<detail::id_t>(key >> 32); }
-
-/**
- * Whole-array HashPrune: sketch, allocate, merge once.
- *
- * `build_graph` runs the batched form instead, over one leaf range at a time. Merging a single
- * batch holding every record is by construction the same computation, and gives the tests a
- * stage boundary they can inspect.
- */
-inline auto hash_prune_all(raft::resources const& res,
-                           raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
-                           detail::edge_records& records,
-                           const index_params& params) -> detail::accumulator
+inline auto key_owner(uint64_t key) -> test_helpers::id_t
 {
-  auto stream          = raft::resource::get_cuda_stream(res).get();
-  const int64_t n_rows = dataset.extent(0);
-  const auto hash_bits = static_cast<int32_t>(params.hash_bits);
-
-  auto acc      = detail::make_accumulator(res, n_rows, params.max_candidates);
-  auto sketches = detail::compute_sketches(res, dataset, hash_bits, params.seed + 7);
-  rmm::device_uvector<int64_t> row_begin(n_rows + 1, stream);
-  detail::hash_prune_merge(
-    res,
-    raft::make_device_vector_view<const float, int64_t>(sketches.data(), n_rows * hash_bits),
-    records,
-    params,
-    row_begin,
-    acc);
-  acc.release_hashes(stream);
-  return acc;
+  return static_cast<test_helpers::id_t>(key >> 32);
 }
 
 template <typename DistanceT, typename DataT, typename IdxT>
@@ -193,8 +122,9 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
   void testCarving()
   {
     scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
-    detail::carve_stats stats;
-    auto leaves = detail::ball_carve(handle_, op.view(), op.norms_view(), make_params(), stats);
+    test_helpers::carve_stats stats;
+    auto leaves =
+      test_helpers::ball_carve(handle_, op.view(), op.norms_view(), make_params(), stats);
     ASSERT_GT(leaves.count(), 0) << "carving produced no leaves at all";
 
     std::cout << "  carve: rounds " << stats.rounds_run << ", chopped " << stats.chopped_runs
@@ -217,13 +147,13 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
       ASSERT_LE(leaves.h_bucket[i - 1], leaves.h_bucket[i]) << "bucket ids not ordered at " << i;
     }
 
-    std::vector<detail::id_t> members(leaves.total());
+    std::vector<test_helpers::id_t> members(leaves.total());
     raft::update_host(members.data(), leaves.members.data(), leaves.total(), stream_);
     raft::resource::sync_stream(handle_);
 
     std::vector<uint8_t> covered(ps.n_rows, 0);
     for (auto m : members) {
-      ASSERT_LT(m, static_cast<detail::id_t>(ps.n_rows));
+      ASSERT_LT(m, static_cast<test_helpers::id_t>(ps.n_rows));
       covered[m] = 1;
     }
     ASSERT_EQ(std::count(covered.begin(), covered.end(), uint8_t{1}), ps.n_rows)
@@ -235,14 +165,14 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
   {
     auto params = make_params();
     scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
-    detail::carve_stats stats;
-    auto leaves = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
-    auto records =
-      detail::leaf_pick_range(handle_, op.view(), op.norms_view(), leaves, 2, 0, leaves.count());
-    auto acc = hash_prune_all(handle_, op.view(), records, params);
+    test_helpers::carve_stats stats;
+    auto leaves  = test_helpers::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    auto records = test_helpers::leaf_pick_range(
+      handle_, op.view(), op.norms_view(), leaves, 2, 0, leaves.count());
+    auto acc = test_helpers::hash_prune_all(handle_, op.view(), records, params);
 
     const int64_t l_max = acc.l_max;
-    std::vector<detail::id_t> ids(ps.n_rows * l_max);
+    std::vector<test_helpers::id_t> ids(ps.n_rows * l_max);
     std::vector<float> dists(ps.n_rows * l_max);
     std::vector<uint32_t> counts(ps.n_rows);
     raft::update_host(ids.data(), acc.ids.data(), ids.size(), stream_);
@@ -257,11 +187,11 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
       ASSERT_LE(c, l_max);
       total += c;
       if (c > 0) { nonempty++; }
-      std::set<detail::id_t> seen;
+      std::set<test_helpers::id_t> seen;
       for (int64_t j = 0; j < c; j++) {
-        const detail::id_t t = ids[p * l_max + j];
-        ASSERT_LT(t, static_cast<detail::id_t>(ps.n_rows));
-        ASSERT_NE(t, static_cast<detail::id_t>(p)) << "self edge in accumulator row " << p;
+        const test_helpers::id_t t = ids[p * l_max + j];
+        ASSERT_LT(t, static_cast<test_helpers::id_t>(ps.n_rows));
+        ASSERT_NE(t, static_cast<test_helpers::id_t>(p)) << "self edge in accumulator row " << p;
         ASSERT_TRUE(seen.insert(t).second) << "duplicate target in accumulator row " << p;
         if (j > 0) {
           ASSERT_LE(dists[p * l_max + j - 1], dists[p * l_max + j])
@@ -305,14 +235,14 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     params.min_leaf_size = ps.n_rows;
 
     scoring_operand<DataT> op(handle_, database.data(), ps.n_rows, ps.dim);
-    detail::carve_stats stats;
-    auto leaves = detail::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
+    test_helpers::carve_stats stats;
+    auto leaves = test_helpers::ball_carve(handle_, op.view(), op.norms_view(), params, stats);
     ASSERT_EQ(leaves.count(), 1);
-    auto records =
-      detail::leaf_pick_range(handle_, op.view(), op.norms_view(), leaves, 2, 0, leaves.count());
+    auto records = test_helpers::leaf_pick_range(
+      handle_, op.view(), op.norms_view(), leaves, 2, 0, leaves.count());
 
     std::vector<uint64_t> keys(records.keys.size());
-    std::vector<detail::id_t> targets(records.targets.size());
+    std::vector<test_helpers::id_t> targets(records.targets.size());
     raft::update_host(keys.data(), records.keys.data(), keys.size(), stream_);
     raft::update_host(targets.data(), records.targets.data(), targets.size(), stream_);
     std::vector<float> host_data(static_cast<size_t>(ps.n_rows) * ps.dim);
@@ -332,7 +262,7 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     // Best forward pick per owner, taken from the records the leaf phase emitted.
     std::vector<double> best(ps.n_rows, std::numeric_limits<double>::infinity());
     for (size_t i = 0; i < keys.size(); i++) {
-      if (keys[i] == detail::kInvalidKey) { continue; }
+      if (keys[i] == test_helpers::kInvalidKey) { continue; }
       const auto owner = key_owner(keys[i]);
       best[owner]      = std::min(best[owner], sq_dist(owner, targets[i]));
     }
@@ -357,7 +287,7 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     auto params = make_params();
     rmm::device_uvector<half> half_data(static_cast<size_t>(ps.n_rows) * ps.dim, stream_);
     const int64_t n = static_cast<int64_t>(ps.n_rows) * ps.dim;
-    detail::cast_to_half(handle_, database.data(), half_data.data(), n);
+    test_helpers::cast_to_half(handle_, database.data(), half_data.data(), n);
 
     auto graph = raft::make_device_matrix<IdxT, int64_t>(handle_, ps.n_rows, ps.graph_degree);
     build_graph(
@@ -393,9 +323,8 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     std::vector<uint8_t> h_u8(n);
     std::vector<int8_t> h_i8(n);
 
-    raft::random::RngState r(9876ULL);
     rmm::device_uvector<uint32_t> d_raw(n, stream_);
-    raft::random::uniformInt<uint32_t>(handle_, r, d_raw.data(), n, 0u, 256u);
+    test_helpers::fill_uniform_u32(handle_, d_raw.data(), n, 0u, 256u, 9876ULL);
     std::vector<uint32_t> h_raw(n);
     raft::update_host(h_raw.data(), d_raw.data(), n, stream_);
     raft::resource::sync_stream(handle_);
@@ -527,7 +456,7 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
    */
   void testSelectKBoundEnforced()
   {
-    constexpr uint32_t kMax = static_cast<uint32_t>(detail::kMaxSelectK);
+    constexpr uint32_t kMax = static_cast<uint32_t>(test_helpers::kMaxSelectK);
     auto database_view      = raft::make_device_matrix_view<const DataT, int64_t>(
       static_cast<const DataT*>(database.data()), ps.n_rows, ps.dim);
     auto graph = raft::make_device_matrix<IdxT, int64_t>(handle_, ps.n_rows, ps.graph_degree);
@@ -724,16 +653,16 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     {
       rmm::device_uvector<DistanceT> distances_naive_dev(queries_size, stream_);
       rmm::device_uvector<IdxT> indices_naive_dev(queries_size, stream_);
-      cuvs::neighbors::naive_knn<DistanceT, DataT, IdxT>(handle_,
-                                                         distances_naive_dev.data(),
-                                                         indices_naive_dev.data(),
-                                                         search_queries.data(),
-                                                         database.data(),
-                                                         ps.n_queries,
-                                                         ps.n_rows,
-                                                         ps.dim,
-                                                         ps.k,
-                                                         metric);
+      test_helpers::run_naive_knn<DistanceT, DataT, IdxT>(handle_,
+                                                          distances_naive_dev.data(),
+                                                          indices_naive_dev.data(),
+                                                          search_queries.data(),
+                                                          database.data(),
+                                                          ps.n_queries,
+                                                          ps.n_rows,
+                                                          ps.dim,
+                                                          ps.k,
+                                                          metric);
       raft::update_host(distances_naive.data(), distances_naive_dev.data(), queries_size, stream_);
       raft::update_host(indices_naive.data(), indices_naive_dev.data(), queries_size, stream_);
       raft::resource::sync_stream(handle_);
@@ -782,44 +711,8 @@ class AnnGpipnnTest : public ::testing::TestWithParam<AnnGpipnnInputs> {
     const int64_t n_q  = static_cast<int64_t>(ps.n_queries) * ps.dim;
     database.resize(n_db, stream_);
     search_queries.resize(n_q, stream_);
-    raft::random::RngState r(1234ULL);
-    // Scaling the distribution rather than the samples keeps the default case (scale 1) drawing
-    // exactly the data it always did.
-    const auto mean   = static_cast<float>(0.1 * ps.data_scale);
-    const auto stddev = static_cast<float>(2.0 * ps.data_scale);
-    if constexpr (std::is_same_v<DataT, float>) {
-      raft::random::normal(handle_, r, database.data(), n_db, mean, stddev);
-      raft::random::normal(handle_, r, search_queries.data(), n_q, mean, stddev);
-    } else if constexpr (std::is_same_v<DataT, half>) {
-      // `raft::random::normal` requires std::is_floating_point, which excludes half, so the same
-      // distribution is drawn in fp32 and converted. The conversion is the builder's own, and is
-      // what the float path applies internally anyway, so the half fixture differs from the float
-      // one only in that it happens before `build_graph` rather than inside it.
-      rmm::device_uvector<float> db_f32(n_db, stream_);
-      rmm::device_uvector<float> q_f32(n_q, stream_);
-      raft::random::normal(handle_, r, db_f32.data(), n_db, mean, stddev);
-      raft::random::normal(handle_, r, q_f32.data(), n_q, mean, stddev);
-      detail::cast_to_half(handle_, db_f32.data(), database.data(), n_db);
-      detail::cast_to_half(handle_, q_f32.data(), search_queries.data(), n_q);
-    } else {
-      // `data_scale` has no meaning here: the range is the type's own, which is already the wide
-      // one. int8 at full range in 128 dimensions gives squared distances around 8e6, the same
-      // regime `AnnGpipnnWideRange` reaches on floats by scaling them.
-      rmm::device_uvector<uint32_t> db_raw(n_db, stream_);
-      rmm::device_uvector<uint32_t> q_raw(n_q, stream_);
-      raft::random::uniformInt<uint32_t>(handle_, r, db_raw.data(), n_db, 0u, 256u);
-      raft::random::uniformInt<uint32_t>(handle_, r, q_raw.data(), n_q, 0u, 256u);
-      const narrow_to_int_op<DataT> narrow{std::is_signed_v<DataT> ? -128 : 0};
-      raft::linalg::map(
-        handle_,
-        raft::make_device_vector_view<DataT, int64_t>(database.data(), n_db),
-        narrow,
-        raft::make_device_vector_view<const uint32_t, int64_t>(db_raw.data(), n_db));
-      raft::linalg::map(handle_,
-                        raft::make_device_vector_view<DataT, int64_t>(search_queries.data(), n_q),
-                        narrow,
-                        raft::make_device_vector_view<const uint32_t, int64_t>(q_raw.data(), n_q));
-    }
+    test_helpers::fill_test_data<DataT>(
+      handle_, database.data(), n_db, search_queries.data(), n_q, ps.data_scale);
     raft::resource::sync_stream(handle_);
   }
 

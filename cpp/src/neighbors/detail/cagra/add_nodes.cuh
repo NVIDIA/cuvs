@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "../../../core/detail/shared_primitives.hpp"
 #include "../../../core/omp_wrapper.hpp"
 #include "../ann_utils.cuh"
 #include <cuvs/neighbors/cagra.hpp>
@@ -10,8 +11,6 @@
 #include <raft/core/mdspan_types.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
-#include <raft/stats/histogram.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -40,14 +39,20 @@ void add_node_core(
   // Step 0: Calculate the number of incoming edges for each node
   auto dev_num_incoming_edges = raft::make_device_vector<int, std::uint64_t>(handle, new_size);
 
-  raft::matrix::fill(handle, dev_num_incoming_edges.view(), int(0));
-  raft::stats::histogram<IdxT, std::int64_t>(raft::stats::HistTypeAuto,
-                                             dev_num_incoming_edges.data_handle(),
-                                             old_size,
-                                             idx.graph().data_handle(),
-                                             old_size * degree,
-                                             1,
-                                             raft::resource::get_cuda_stream(handle).get());
+  RAFT_CUDA_TRY(cudaMemsetAsync(dev_num_incoming_edges.data_handle(),
+                                0,
+                                dev_num_incoming_edges.size() * sizeof(int),
+                                raft::resource::get_cuda_stream(handle).get()));
+  if constexpr (std::is_same_v<IdxT, uint32_t>) {
+    cuvs::core::detail::histogram_auto_u32(raft::resource::get_cuda_stream(handle).get(),
+                                           dev_num_incoming_edges.data_handle(),
+                                           static_cast<int64_t>(old_size),
+                                           idx.graph().data_handle(),
+                                           static_cast<int64_t>(old_size * degree),
+                                           1);
+  } else {
+    static_assert(std::is_same_v<IdxT, uint32_t>, "Non-uint32_t CAGRA extend requires CUDA TU");
+  }
 
   auto host_num_incoming_edges = raft::make_host_vector<int, std::uint64_t>(new_size);
   raft::copy(handle, host_num_incoming_edges.view(), dev_num_incoming_edges.view());
@@ -146,7 +151,15 @@ void add_node_core(
     }
 
     // Step 2: rank-based reordering
-#pragma omp parallel
+    const int omp_max = std::max(1, cuvs::core::omp::get_max_threads());
+    const int nt =
+      batch.size() < 64
+        ? 1
+        : std::min(omp_max,
+                   batch.size() < 512
+                     ? 4
+                     : (batch.size() < 2048 ? 8 : (batch.size() < 8192 ? 16 : omp_max)));
+#pragma omp parallel if (nt > 1) num_threads(nt)
     {
       std::vector<std::pair<IdxT, std::size_t>> detourable_node_count_list(base_degree);
       for (std::size_t vec_i = cuvs::core::omp::get_thread_num(); vec_i < batch.size();

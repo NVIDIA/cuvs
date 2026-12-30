@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "../detail/ann_utils.cuh"
+#include "../detail/ann_mapping.cuh"
 #include "ivf_flat_interleaved_scan_jit.cuh"
 #include <cstdint>
 #include <cuda/stream>
@@ -13,8 +13,6 @@
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/ivf_flat.hpp>
 #include <optional>
-#include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resources.hpp>
 #include <string>
 
 #define CUVS_INST_IVF_FLAT_INTERLEAVED_SCAN(T, IdxT, SampleFilterT)                        \

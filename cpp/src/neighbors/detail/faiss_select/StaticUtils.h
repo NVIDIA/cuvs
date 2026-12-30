@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -12,8 +12,8 @@
 
 #pragma once
 
-#include <cuda.h>
-#include <raft/util/cuda_dev_essentials.cuh>
+#include <cstddef>
+#include <cstdint>
 
 // allow usage for non-CUDA files
 #ifndef __host__
@@ -33,9 +33,20 @@ static_assert(isPowerOf2(2048), "isPowerOf2");
 static_assert(!isPowerOf2(3333), "isPowerOf2");
 
 template <typename T>
+constexpr __host__ __device__ int floorLog2(T v)
+{
+  int r = 0;
+  while (v > T{1}) {
+    v >>= 1;
+    ++r;
+  }
+  return r;
+}
+
+template <typename T>
 constexpr __host__ __device__ T nextHighestPowerOf2(T v)
 {
-  return (isPowerOf2(v) ? (T)2 * v : ((T)1 << (raft::log2(v) + 1)));
+  return (isPowerOf2(v) ? (T)2 * v : ((T)1 << (floorLog2(v) + 1)));
 }
 
 static_assert(nextHighestPowerOf2(1) == 2, "nextHighestPowerOf2");

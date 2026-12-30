@@ -5,18 +5,11 @@
 
 #pragma once
 
-#include "../distance_ops/l2_exp.cuh"     // ops::l2_exp_distance_op
-#include "../pairwise_distance_base.cuh"  // PairwiseDistances
-#include "cutlass_base.cuh"
-#include "simt_kernel.cuh"
-#include <raft/core/kvp.hpp>             // raft::KeyValuePair
-#include <raft/core/operators.hpp>       // raft::identity_op
-#include <raft/linalg/contractions.cuh>  // Policy
-#include <raft/util/arch.cuh>            // raft::util::arch::SM_*
-#include <raft/util/cuda_utils.cuh>      // raft::ceildiv, raft::shfl
-#include <raft/util/device_atomics.cuh>
+#include <raft/core/kvp.hpp>         // raft::KeyValuePair
+#include <raft/util/cuda_utils.cuh>  // raft::ceildiv
 
 #include <cstddef>  // size_t
+#include <cstdint>  // int64_t, uint8_t
 #include <limits>   // std::numeric_limits
 
 namespace cuvs {
@@ -137,6 +130,79 @@ struct kvp_cg_min_reduce_op {
   __host__ __device__ AccType operator()(AccType a, AccType b) const { return min(a, b); }
 
   __host__ __device__ bool isAmin(AccType a, AccType b) const { return a < b ? true : false; }
+};
+
+enum class FusedNNOutputMode : uint8_t { kScalar = 0, kKvpInt32 = 1, kKvpInt64 = 2 };
+
+// Unifies scalar, KVP<int>, and KVP<int64_t> global-memory writes so one compiled CUTLASS
+// mainloop kernel serves all three output layouts per (DataT, VecLen).
+template <typename DataT>
+struct UnifiedFusedNNReduceOp {
+  using KVP32 = raft::KeyValuePair<int, DataT>;
+  using KVP64 = raft::KeyValuePair<int64_t, DataT>;
+
+  FusedNNOutputMode mode{FusedNNOutputMode::kKvpInt32};
+
+  __host__ __device__ constexpr UnifiedFusedNNReduceOp(
+    FusedNNOutputMode m = FusedNNOutputMode::kKvpInt32) noexcept
+    : mode(m)
+  {
+  }
+
+  __host__ __device__ constexpr int output_element_bytes() const noexcept
+  {
+    switch (mode) {
+      case FusedNNOutputMode::kScalar: return static_cast<int>(sizeof(DataT));
+      case FusedNNOutputMode::kKvpInt32: return static_cast<int>(sizeof(KVP32));
+      case FusedNNOutputMode::kKvpInt64: return static_cast<int>(sizeof(KVP64));
+    }
+    return static_cast<int>(sizeof(KVP32));
+  }
+
+  DI void operator()(int rid, KVP32* out, const KVP32& other) const
+  {
+    MinAndDistanceReduceOpImpl<int, DataT>{}(rid, out, other);
+  }
+
+  DI void init(KVP32* out, DataT maxVal) const
+  {
+    MinAndDistanceReduceOpImpl<int, DataT>{}.init(out, maxVal);
+  }
+
+  DI void init_key(KVP32& out, int idx) const
+  {
+    MinAndDistanceReduceOpImpl<int, DataT>{}.init_key(out, idx);
+  }
+
+  DI DataT get_value(KVP32& out) const
+  {
+    return MinAndDistanceReduceOpImpl<int, DataT>{}.get_value(out);
+  }
+
+  DI void reduce_gmem(int row_id,
+                      volatile uint8_t* tile_base,
+                      int row_in_tile,
+                      const KVP32& other) const
+  {
+    switch (mode) {
+      case FusedNNOutputMode::kScalar: {
+        auto* out = reinterpret_cast<volatile DataT*>(tile_base) + row_in_tile;
+        MinAndDistanceReduceOpImpl<int, DataT>{}(row_id, out, other.value);
+        break;
+      }
+      case FusedNNOutputMode::kKvpInt32: {
+        auto* out = reinterpret_cast<volatile KVP32*>(tile_base) + row_in_tile;
+        MinAndDistanceReduceOpImpl<int, DataT>{}(row_id, out, other);
+        break;
+      }
+      case FusedNNOutputMode::kKvpInt64: {
+        auto* out = reinterpret_cast<volatile KVP64*>(tile_base) + row_in_tile;
+        KVP64 other64{static_cast<int64_t>(other.key), other.value};
+        MinAndDistanceReduceOpImpl<int64_t, DataT>{}(static_cast<int64_t>(row_id), out, other64);
+        break;
+      }
+    }
+  }
 };
 
 }  // namespace detail
