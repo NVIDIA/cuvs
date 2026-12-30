@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../cluster/detail/kmeans_balanced_kernels.hpp"
+#include "../../cluster/detail/kmeans_small_kernels.hpp"
 #include "../../distance/detail/kernels/distance_misc_kernels.hpp"
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
@@ -506,6 +508,413 @@ template void csr_dense_spmm<double>(raft::resources const&,
                                      dense_output_matrix_view_t<double>);
 
 }  // namespace cuvs::distance::kernels::detail
+
+// ---------------------------------------------------------------------------
+// 3. Cluster RAFT entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::cluster::kmeans::detail {
+namespace {
+
+template <typename IdxT, typename DataT>
+using KvpT = raft::KeyValuePair<IdxT, DataT>;
+
+template <typename IdxT, typename DataT>
+void rowwise_argmin_update_impl(
+  void* kvp_out, const DataT* dists, IdxT ns, IdxT nc, IdxT c_offset, cudaStream_t stream)
+{
+  if (ns <= 0 || nc <= 0) { return; }
+  auto* out = static_cast<KvpT<IdxT, DataT>*>(kvp_out);
+  raft::linalg::coalescedReduction<DataT, KvpT<IdxT, DataT>, IdxT>(
+    out,
+    dists,
+    nc,
+    ns,
+    KvpT<IdxT, DataT>{IdxT{0}, std::numeric_limits<DataT>::max()},
+    stream,
+    true,
+    [c_offset] __device__(DataT val, IdxT col) -> KvpT<IdxT, DataT> {
+      return KvpT<IdxT, DataT>{c_offset + col, val};
+    },
+    raft::argmin_op{},
+    raft::identity_op{});
+}
+
+template <typename DataT>
+void rowwise_min_update_impl(
+  DataT* min_out, const DataT* dists, int64_t ns, int64_t nc, cudaStream_t stream)
+{
+  if (ns <= 0 || nc <= 0) { return; }
+  raft::linalg::coalescedReduction<DataT, DataT, int64_t>(min_out,
+                                                          dists,
+                                                          nc,
+                                                          ns,
+                                                          std::numeric_limits<DataT>::max(),
+                                                          stream,
+                                                          true,
+                                                          raft::identity_op{},
+                                                          raft::min_op{},
+                                                          raft::identity_op{});
+}
+
+template <typename CountT>
+void scale_rows_mul_impl(
+  float* centers, const CountT* sizes, int64_t n_clusters, int64_t dim, cudaStream_t stream)
+{
+  if (n_clusters <= 0 || dim <= 0) { return; }
+  raft::resources res;
+  raft::resource::set_cuda_stream(res, stream);
+  auto centers_view = raft::make_device_matrix_view<float, int64_t>(centers, n_clusters, dim);
+  auto sizes_view   = raft::make_device_vector_view<const CountT, int64_t>(sizes, n_clusters);
+  raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
+    res, raft::make_const_mdspan(centers_view), sizes_view, centers_view, raft::mul_op{});
+}
+
+template <typename CountT>
+void scale_rows_div_checkzero_impl(
+  float* centers, const CountT* sizes, int64_t n_clusters, int64_t dim, cudaStream_t stream)
+{
+  if (n_clusters <= 0 || dim <= 0) { return; }
+  raft::resources res;
+  raft::resource::set_cuda_stream(res, stream);
+  auto centers_view = raft::make_device_matrix_view<float, int64_t>(centers, n_clusters, dim);
+  auto sizes_view   = raft::make_device_vector_view<const CountT, int64_t>(sizes, n_clusters);
+  raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
+    res, raft::make_const_mdspan(centers_view), sizes_view, centers_view, raft::div_checkzero_op{});
+}
+
+struct strided_key_u32_op {
+  const char* base;
+  std::ptrdiff_t stride;
+  bool is_64bit;
+
+  __host__ __device__ __forceinline__ uint32_t operator()(int64_t idx) const
+  {
+    const char* p = base + idx * stride;
+    if (is_64bit) { return static_cast<uint32_t>(*reinterpret_cast<const int64_t*>(p)); }
+    return *reinterpret_cast<const uint32_t*>(p);
+  }
+};
+
+template <typename DataIterT, typename SumsT>
+void dispatch_reduce_rows_with_keys(DataIterT d_A,
+                                    int64_t lda,
+                                    const void* keys_base,
+                                    std::ptrdiff_t key_stride_bytes,
+                                    bool key_is_64bit,
+                                    const SumsT* d_weights,
+                                    int64_t nrows,
+                                    int64_t ncols,
+                                    int64_t nkeys,
+                                    SumsT* d_sums,
+                                    cudaStream_t stream,
+                                    bool reset_sums)
+{
+  if (!key_is_64bit && key_stride_bytes == static_cast<std::ptrdiff_t>(sizeof(uint32_t))) {
+    raft::linalg::reduce_rows_by_key(d_A,
+                                     lda,
+                                     static_cast<const uint32_t*>(keys_base),
+                                     d_weights,
+                                     static_cast<char*>(nullptr),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     d_sums,
+                                     stream,
+                                     reset_sums);
+  } else {
+    auto key_iter = thrust::make_transform_iterator(
+      cuda::counting_iterator<int64_t>(0),
+      strided_key_u32_op{static_cast<const char*>(keys_base), key_stride_bytes, key_is_64bit});
+    raft::linalg::reduce_rows_by_key(d_A,
+                                     lda,
+                                     key_iter,
+                                     d_weights,
+                                     static_cast<char*>(nullptr),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     d_sums,
+                                     stream,
+                                     reset_sums);
+  }
+}
+
+}  // namespace
+
+void rowwise_argmin_update_f32_i32(
+  void* kvp_out, const float* dists, int ns, int nc, int c_offset, cudaStream_t stream)
+{
+  rowwise_argmin_update_impl<int, float>(kvp_out, dists, ns, nc, c_offset, stream);
+}
+
+void rowwise_argmin_update_f32_i64(
+  void* kvp_out, const float* dists, int64_t ns, int64_t nc, int64_t c_offset, cudaStream_t stream)
+{
+  rowwise_argmin_update_impl<int64_t, float>(kvp_out, dists, ns, nc, c_offset, stream);
+}
+
+void rowwise_argmin_update_f64_i32(
+  void* kvp_out, const double* dists, int ns, int nc, int c_offset, cudaStream_t stream)
+{
+  rowwise_argmin_update_impl<int, double>(kvp_out, dists, ns, nc, c_offset, stream);
+}
+
+void rowwise_argmin_update_f64_i64(
+  void* kvp_out, const double* dists, int64_t ns, int64_t nc, int64_t c_offset, cudaStream_t stream)
+{
+  rowwise_argmin_update_impl<int64_t, double>(kvp_out, dists, ns, nc, c_offset, stream);
+}
+
+void rowwise_min_update_f32(
+  float* min_out, const float* dists, int64_t ns, int64_t nc, cudaStream_t stream)
+{
+  rowwise_min_update_impl<float>(min_out, dists, ns, nc, stream);
+}
+
+void rowwise_min_update_f64(
+  double* min_out, const double* dists, int64_t ns, int64_t nc, cudaStream_t stream)
+{
+  rowwise_min_update_impl<double>(min_out, dists, ns, nc, stream);
+}
+
+float cluster_dispersion_f32_i32(raft::resources const& handle,
+                                 const float* centroids,
+                                 const int* cluster_sizes,
+                                 int n_clusters,
+                                 int n_points,
+                                 int dim)
+{
+  auto centroids_view = raft::make_device_matrix_view<const float, int>(centroids, n_clusters, dim);
+  auto sizes_view     = raft::make_device_vector_view<const int, int>(cluster_sizes, n_clusters);
+  return raft::stats::cluster_dispersion(
+    handle, centroids_view, sizes_view, std::nullopt, n_points);
+}
+
+void scale_rows_mul_f32_u32(
+  float* centers, const uint32_t* sizes, int64_t n_clusters, int64_t dim, cudaStream_t stream)
+{
+  scale_rows_mul_impl<uint32_t>(centers, sizes, n_clusters, dim, stream);
+}
+
+void scale_rows_mul_f32_u64(float* centers,
+                            const unsigned long long* sizes,
+                            int64_t n_clusters,
+                            int64_t dim,
+                            cudaStream_t stream)
+{
+  scale_rows_mul_impl<unsigned long long>(centers, sizes, n_clusters, dim, stream);
+}
+
+void scale_rows_div_checkzero_f32_u32(
+  float* centers, const uint32_t* sizes, int64_t n_clusters, int64_t dim, cudaStream_t stream)
+{
+  scale_rows_div_checkzero_impl<uint32_t>(centers, sizes, n_clusters, dim, stream);
+}
+
+void scale_rows_div_checkzero_f32_u64(float* centers,
+                                      const unsigned long long* sizes,
+                                      int64_t n_clusters,
+                                      int64_t dim,
+                                      cudaStream_t stream)
+{
+  scale_rows_div_checkzero_impl<unsigned long long>(centers, sizes, n_clusters, dim, stream);
+}
+
+void row_l2_normalize_f32(
+  float* data, int64_t n_rows, int64_t n_cols, float eps, cudaStream_t stream)
+{
+  if (n_rows <= 0 || n_cols <= 0) { return; }
+  raft::resources res;
+  raft::resource::set_cuda_stream(res, stream);
+  rmm::device_uvector<float> norms(static_cast<size_t>(n_rows), stream);
+  cuvs::core::detail::launch_row_l2_norm(stream, data, norms.data(), n_rows, n_cols, true);
+  auto data_view  = raft::make_device_matrix_view<float, int64_t>(data, n_rows, n_cols);
+  auto norms_view = raft::make_device_vector_view<const float, int64_t>(norms.data(), n_rows);
+  raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
+    res,
+    raft::make_const_mdspan(data_view),
+    norms_view,
+    data_view,
+    [eps] __device__(float x, float n) -> float { return (n > eps) ? (x / n) : x; });
+}
+
+void launch_reduce_rows_by_key_raft(int data_kind,
+                                    const void* d_A,
+                                    int64_t lda,
+                                    const void* keys_base,
+                                    std::ptrdiff_t key_stride_bytes,
+                                    bool key_is_64bit,
+                                    const void* d_weights,
+                                    int64_t nrows,
+                                    int64_t ncols,
+                                    int64_t nkeys,
+                                    void* d_sums,
+                                    cudaStream_t stream,
+                                    bool reset_sums,
+                                    bool dry_run)
+{
+  if (dry_run) { return; }
+  using map_f32 = cuvs::spatial::knn::detail::utils::mapping<float>;
+  switch (data_kind) {
+    case 0:
+      dispatch_reduce_rows_with_keys(static_cast<const float*>(d_A),
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const float*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<float*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    case 1:
+      dispatch_reduce_rows_with_keys(static_cast<const double*>(d_A),
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const double*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<double*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    case 2: {
+      thrust::transform_iterator<map_f32, const half*> iter(static_cast<const half*>(d_A),
+                                                            map_f32{});
+      dispatch_reduce_rows_with_keys(iter,
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const float*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<float*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    }
+    case 3: {
+      thrust::transform_iterator<map_f32, const int8_t*> iter(static_cast<const int8_t*>(d_A),
+                                                              map_f32{});
+      dispatch_reduce_rows_with_keys(iter,
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const float*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<float*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    }
+    case 4: {
+      thrust::transform_iterator<map_f32, const uint8_t*> iter(static_cast<const uint8_t*>(d_A),
+                                                               map_f32{});
+      dispatch_reduce_rows_with_keys(iter,
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const float*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<float*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    }
+    case 5: {
+      auto decoder = cuvs::spatial::knn::detail::utils::bitwise_decode_op<float, int64_t>(
+        static_cast<const uint8_t*>(d_A));
+      auto iter = thrust::make_transform_iterator(cuda::counting_iterator<int64_t>(0), decoder);
+      dispatch_reduce_rows_with_keys(iter,
+                                     lda,
+                                     keys_base,
+                                     key_stride_bytes,
+                                     key_is_64bit,
+                                     static_cast<const float*>(d_weights),
+                                     nrows,
+                                     ncols,
+                                     nkeys,
+                                     static_cast<float*>(d_sums),
+                                     stream,
+                                     reset_sums);
+      break;
+    }
+  }
+}
+
+void launch_reduce_cols_by_key_f32(const float* weights,
+                                   const void* keys_base,
+                                   std::ptrdiff_t key_stride_bytes,
+                                   bool key_is_64bit,
+                                   int64_t n_samples,
+                                   int64_t n_clusters,
+                                   float* out,
+                                   bool reset_sums,
+                                   cudaStream_t stream)
+{
+  auto key_iter = thrust::make_transform_iterator(
+    cuda::counting_iterator<int64_t>(0),
+    strided_key_u32_op{static_cast<const char*>(keys_base), key_stride_bytes, key_is_64bit});
+  raft::linalg::reduce_cols_by_key(
+    weights, key_iter, out, int64_t{1}, n_samples, n_clusters, stream, reset_sums);
+}
+
+void launch_reduce_cols_by_key_f64(const double* weights,
+                                   const void* keys_base,
+                                   std::ptrdiff_t key_stride_bytes,
+                                   bool key_is_64bit,
+                                   int64_t n_samples,
+                                   int64_t n_clusters,
+                                   double* out,
+                                   bool reset_sums,
+                                   cudaStream_t stream)
+{
+  auto key_iter = thrust::make_transform_iterator(
+    cuda::counting_iterator<int64_t>(0),
+    strided_key_u32_op{static_cast<const char*>(keys_base), key_stride_bytes, key_is_64bit});
+  raft::linalg::reduce_cols_by_key(
+    weights, key_iter, out, int64_t{1}, n_samples, n_clusters, stream, reset_sums);
+}
+
+void launch_rowwise_argmin_f32_u32(
+  const float* mat, int64_t n_rows, int64_t n_cols, uint32_t* out_labels, cudaStream_t stream)
+{
+  if (n_rows <= 0 || n_cols <= 0) { return; }
+  raft::resources res;
+  raft::resource::set_cuda_stream(res, stream);
+  raft::matrix::argmin(res,
+                       raft::make_device_matrix_view<const float, int64_t>(mat, n_rows, n_cols),
+                       raft::make_device_vector_view<uint32_t, int64_t>(out_labels, n_rows));
+}
+
+void launch_bitwise_decode_u8_to_f32(const uint8_t* in,
+                                     float* out,
+                                     int64_t total_bits,
+                                     cudaStream_t stream)
+{
+  if (total_bits <= 0) { return; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   out,
+                   out + total_bits,
+                   cuvs::spatial::knn::detail::utils::bitwise_decode_op<float, int64_t>(in));
+}
+
+}  // namespace cuvs::cluster::kmeans::detail
 
 // ---------------------------------------------------------------------------
 // 4. Neighbors IVF / Brute-Force RAFT entry points

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../cluster/detail/kmeans_balanced_kernels.hpp"
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
 #include "../../neighbors/ball_cover/ball_cover_kernels.hpp"
@@ -443,6 +444,361 @@ cudaError_t launch_top_1_nn_float_init(void* output,
 }
 
 }  // namespace cuvs::distance::detail
+
+// ---------------------------------------------------------------------------
+// Cluster Thrust/CUB entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::cluster::kmeans::detail {
+namespace {
+
+template <typename IdxT, typename DataT>
+using KvpT = raft::KeyValuePair<IdxT, DataT>;
+
+template <typename DataT>
+void check_convergence_impl(const DataT* clustering_cost,
+                            DataT* prior_clustering_cost,
+                            const DataT* sqrd_norm_error,
+                            DataT tol,
+                            int n_iter,
+                            int* done_flag,
+                            cudaStream_t s)
+{
+  thrust::for_each_n(
+    rmm::exec_policy_nosync(s),
+    cuda::counting_iterator<int>(0),
+    1,
+    [clustering_cost, prior_clustering_cost, sqrd_norm_error, tol, n_iter, done_flag] __device__(
+      int) {
+      const DataT cur_cost = *clustering_cost;
+      const DataT norm_err = *sqrd_norm_error;
+      int done             = 0;
+      if (cur_cost != DataT{0} && n_iter > 1) {
+        const DataT delta = cur_cost / (*prior_clustering_cost);
+        if (delta > DataT{1} - tol) { done = 1; }
+      }
+      if (norm_err < tol) { done = 1; }
+      *prior_clustering_cost = cur_cost;
+      *done_flag             = done;
+    });
+}
+
+template <typename DataT, typename IndexT>
+void compute_weight_scale_impl(DataT* out,
+                               const IndexT* d_global_n,
+                               const DataT* d_wt,
+                               cudaStream_t s)
+{
+  thrust::for_each_n(
+    rmm::exec_policy_nosync(s),
+    cuda::counting_iterator<int>(0),
+    1,
+    [out, d_global_n, d_wt] __device__(int) { *out = static_cast<DataT>(*d_global_n) / (*d_wt); });
+}
+
+}  // namespace
+
+CUVS_EXPORT void fill_value_f32(float* dst, float val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_f32(dst, n, val, stream);
+}
+
+CUVS_EXPORT void fill_value_f64(double* dst, double val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_f64(dst, n, val, stream);
+}
+
+void fill_kvp_f32_i32(void* dst, int key, float val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_kvp_f32_i32(dst, n, key, val, stream);
+}
+
+void fill_kvp_f32_i64(void* dst, int64_t key, float val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_kvp_f32_i64(dst, n, key, val, stream);
+}
+
+void fill_kvp_f64_i32(void* dst, int key, double val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_kvp_f64_i32(dst, n, key, val, stream);
+}
+
+void fill_kvp_f64_i64(void* dst, int64_t key, double val, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::fill_kvp_f64_i64(dst, n, key, val, stream);
+}
+
+CUVS_EXPORT void add_arrays_f32(
+  float* out, const float* a, const float* b, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::add_arrays_f32(out, a, b, n, stream);
+}
+
+CUVS_EXPORT void add_arrays_f64(
+  double* out, const double* a, const double* b, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::add_arrays_f64(out, a, b, n, stream);
+}
+
+CUVS_EXPORT void add_arrays_u32(
+  uint32_t* out, const uint32_t* a, const uint32_t* b, size_t n, cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::add_arrays_u32(out, a, b, n, stream);
+}
+
+CUVS_EXPORT void add_arrays_u64(unsigned long long* out,
+                                const unsigned long long* a,
+                                const unsigned long long* b,
+                                size_t n,
+                                cudaStream_t stream)
+{
+  cuvs::core::detail::shared_ops::add_arrays_u64(out, a, b, n, stream);
+}
+
+void normalize_weights_f32(
+  float* out, const float* in, int64_t n_samples, const float* d_wt_sum, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const float scale_num = static_cast<float>(n_samples);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), in, in + n, out, [scale_num, d_wt_sum] __device__(float x) {
+      return x * scale_num / (*d_wt_sum);
+    });
+}
+
+void normalize_weights_f64(double* out,
+                           const double* in,
+                           int64_t n_samples,
+                           const double* d_wt_sum,
+                           size_t n,
+                           cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const double scale_num = static_cast<double>(n_samples);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), in, in + n, out, [scale_num, d_wt_sum] __device__(double x) {
+      return x * scale_num / (*d_wt_sum);
+    });
+}
+
+void compute_weight_scale_f32_i32(float* out,
+                                  const int* d_global_n,
+                                  const float* d_wt,
+                                  cudaStream_t s)
+{
+  compute_weight_scale_impl<float, int>(out, d_global_n, d_wt, s);
+}
+
+void compute_weight_scale_f32_i64(float* out,
+                                  const int64_t* d_global_n,
+                                  const float* d_wt,
+                                  cudaStream_t s)
+{
+  compute_weight_scale_impl<float, int64_t>(out, d_global_n, d_wt, s);
+}
+
+void compute_weight_scale_f64_i32(double* out,
+                                  const int* d_global_n,
+                                  const double* d_wt,
+                                  cudaStream_t s)
+{
+  compute_weight_scale_impl<double, int>(out, d_global_n, d_wt, s);
+}
+
+void compute_weight_scale_f64_i64(double* out,
+                                  const int64_t* d_global_n,
+                                  const double* d_wt,
+                                  cudaStream_t s)
+{
+  compute_weight_scale_impl<double, int64_t>(out, d_global_n, d_wt, s);
+}
+
+void scale_by_device_scalar_f32(
+  float* out, const float* in, const float* d_scale, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(s), in, in + n, out, [d_scale] __device__(float x) {
+    return x * (*d_scale);
+  });
+}
+
+void scale_by_device_scalar_f64(
+  double* out, const double* in, const double* d_scale, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  thrust::transform(rmm::exec_policy_nosync(s), in, in + n, out, [d_scale] __device__(double x) {
+    return x * (*d_scale);
+  });
+}
+
+void check_convergence_f32(const float* clustering_cost,
+                           float* prior_clustering_cost,
+                           const float* sqrd_norm_error,
+                           float tol,
+                           int n_iter,
+                           int* done_flag,
+                           cudaStream_t s)
+{
+  check_convergence_impl<float>(
+    clustering_cost, prior_clustering_cost, sqrd_norm_error, tol, n_iter, done_flag, s);
+}
+
+void check_convergence_f64(const double* clustering_cost,
+                           double* prior_clustering_cost,
+                           const double* sqrd_norm_error,
+                           double tol,
+                           int n_iter,
+                           int* done_flag,
+                           cudaStream_t s)
+{
+  check_convergence_impl<double>(
+    clustering_cost, prior_clustering_cost, sqrd_norm_error, tol, n_iter, done_flag, s);
+}
+
+void copy_labels_from_kvp_f32_i32(int* labels, const void* kvp, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const auto* p = static_cast<const KvpT<int, float>*>(kvp);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), p, p + n, labels, [] __device__(const KvpT<int, float>& e) {
+      return e.key;
+    });
+}
+
+void copy_labels_from_kvp_f32_i64(int64_t* labels, const void* kvp, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const auto* p = static_cast<const KvpT<int64_t, float>*>(kvp);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), p, p + n, labels, [] __device__(const KvpT<int64_t, float>& e) {
+      return e.key;
+    });
+}
+
+void copy_labels_from_kvp_f64_i32(int* labels, const void* kvp, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const auto* p = static_cast<const KvpT<int, double>*>(kvp);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), p, p + n, labels, [] __device__(const KvpT<int, double>& e) {
+      return e.key;
+    });
+}
+
+void copy_labels_from_kvp_f64_i64(int64_t* labels, const void* kvp, size_t n, cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const auto* p = static_cast<const KvpT<int64_t, double>*>(kvp);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), p, p + n, labels, [] __device__(const KvpT<int64_t, double>& e) {
+      return e.key;
+    });
+}
+
+CUVS_EXPORT void copy_labels_from_kvp_f32_i64_to_u32(uint32_t* labels,
+                                                     const void* kvp,
+                                                     size_t n,
+                                                     cudaStream_t s)
+{
+  if (n == 0) { return; }
+  const auto* p = static_cast<const KvpT<int64_t, float>*>(kvp);
+  thrust::transform(
+    rmm::exec_policy_nosync(s), p, p + n, labels, [] __device__(const KvpT<int64_t, float>& e) {
+      return static_cast<uint32_t>(e.key);
+    });
+}
+
+CUVS_EXPORT void copy_labels_from_i64_to_u32(uint32_t* labels,
+                                             const int64_t* indices,
+                                             size_t n,
+                                             cudaStream_t s)
+{
+  cuvs::core::detail::launch_cast_i64_to_i32(
+    s, indices, reinterpret_cast<int*>(labels), static_cast<int64_t>(n));
+}
+
+CUVS_EXPORT void gather_1d_f32_i64(
+  float* out, const float* in, const int64_t* idx, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::gather_f32_i64(out, in, idx, static_cast<size_t>(n), stream);
+}
+
+size_t radix_sort_pairs_u32_i64_workspace_bytes(int64_t n, int end_bit, cudaStream_t stream)
+{
+  if (n <= 0) { return 0; }
+  size_t ws_bytes = 0;
+  RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                ws_bytes,
+                                                static_cast<const uint32_t*>(nullptr),
+                                                static_cast<uint32_t*>(nullptr),
+                                                static_cast<const int64_t*>(nullptr),
+                                                static_cast<int64_t*>(nullptr),
+                                                n,
+                                                0,
+                                                end_bit,
+                                                stream));
+  return ws_bytes;
+}
+
+void launch_radix_sort_pairs_u32_i64(void* workspace,
+                                     size_t workspace_bytes,
+                                     const uint32_t* keys_in,
+                                     uint32_t* keys_out,
+                                     const int64_t* vals_in,
+                                     int64_t* vals_out,
+                                     int64_t n,
+                                     int end_bit,
+                                     cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  RAFT_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
+    workspace, workspace_bytes, keys_in, keys_out, vals_in, vals_out, n, 0, end_bit, stream));
+}
+
+void launch_init_modulo_labels_u32(uint32_t* labels,
+                                   int64_t n_rows,
+                                   int64_t n_clusters,
+                                   cudaStream_t stream)
+{
+  if (n_rows <= 0) { return; }
+  cuvs::core::detail::shared_ops::fill_modulo_u32(
+    labels, static_cast<size_t>(n_rows), static_cast<size_t>(n_clusters), stream);
+}
+
+void launch_fill_iota_i64(int64_t* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::sequence_i64(out, static_cast<size_t>(n), stream);
+}
+
+void launch_cast_f32_to_f16(const float* in, half* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::cast_f32_to_f16(out, in, static_cast<size_t>(n), stream);
+}
+
+void launch_cast_f16_to_f32(const half* in, float* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::cast_f16_to_f32(out, in, static_cast<size_t>(n), stream);
+}
+
+void launch_cast_i8_to_f32(const int8_t* in, float* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::cast_i8_to_f32(
+    out, in, static_cast<size_t>(n), 1.0f / 128.0f, stream);
+}
+
+void launch_cast_u8_to_f32(const uint8_t* in, float* out, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return; }
+  cuvs::core::detail::shared_ops::cast_u8_to_f32(
+    out, in, static_cast<size_t>(n), 1.0f / 256.0f, stream);
+}
+
+}  // namespace cuvs::cluster::kmeans::detail
 
 // ---------------------------------------------------------------------------
 // Neighbors small Thrust/CUB entry points

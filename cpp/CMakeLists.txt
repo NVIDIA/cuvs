@@ -1480,32 +1480,16 @@ if(NOT BUILD_CPU_ONLY)
 
   add_library(
     cuvs_objs OBJECT
-    src/cluster/detail/minClusterDistanceCompute.cu
     src/cluster/agglomerative.cu
     ${gmm_inst_files}
-    src/cluster/kmeans_cluster_cost.cu
-    src/cluster/kmeans_fit_double.cu
-    src/cluster/kmeans_fit_float.cu
-    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_float.cu>
-    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg_double.cu>
-    src/cluster/kmeans_auto_find_k_float.cu
-    src/cluster/kmeans_fit_predict_double.cu
-    src/cluster/kmeans_fit_predict_float.cu
-    src/cluster/kmeans_predict_double.cu
-    src/cluster/kmeans_predict_float.cu
-    src/cluster/kmeans_balanced_fit_float.cu
-    src/cluster/kmeans_balanced_fit_half.cu
-    src/cluster/kmeans_balanced_fit_predict_float.cu
-    src/cluster/kmeans_balanced_predict_float.cu
-    src/cluster/kmeans_balanced_predict_half.cu
-    src/cluster/kmeans_balanced_fit_int8.cu
-    src/cluster/kmeans_balanced_fit_uint8.cu
-    src/cluster/kmeans_balanced_fit_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_int8.cu
-    src/cluster/kmeans_balanced_predict_uint8.cu
+    src/cluster/cluster_host.cpp
+    src/cluster/cluster_small_kernels.cu
+    src/cluster/detail/kmeans_balanced_kernels.cu
+    src/cluster/detail/kmeans_balanced_radix_sort.cu
+    src/cluster/detail/kmeans_common_kernels.cu
+    $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg.cpp>
+    src/cluster/kmeans_host.cpp
     src/cluster/kmeans_superkmeans.cu
-    src/cluster/kmeans_transform_double.cu
-    src/cluster/kmeans_transform_float.cu
     src/cluster/single_linkage_float.cu
     src/cluster/spectral.cu
     src/core/core_host.cpp

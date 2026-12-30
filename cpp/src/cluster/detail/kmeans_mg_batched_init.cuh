@@ -9,14 +9,13 @@
 
 #include <cuvs/cluster/kmeans.hpp>
 
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/matrix/init.cuh>
 
 #include <rmm/device_uvector.hpp>
 
@@ -215,7 +214,10 @@ raft::device_matrix<DataT, IndexT> sample_global_rows(
   }
 
   auto sampled_rows = raft::make_device_matrix<DataT, IndexT>(handle, sample_size, n_features);
-  raft::matrix::fill(handle, sampled_rows.view(), DataT{0});
+  RAFT_CUDA_TRY(cudaMemsetAsync(sampled_rows.data_handle(),
+                                0,
+                                sampled_rows.size() * sizeof(DataT),
+                                raft::resource::get_cuda_stream(handle).get()));
 
   for (auto const& owned_sample : owned_samples) {
     auto [part_idx, row_in_part] = locate_local_row(part_offsets, owned_sample.local_idx);

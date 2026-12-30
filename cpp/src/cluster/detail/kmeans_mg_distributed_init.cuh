@@ -20,10 +20,7 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/linalg/add.cuh>
-#include <raft/linalg/norm.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_scalar.hpp>
@@ -113,7 +110,7 @@ DataT compute_global_cluster_cost(
                                                                workspace);
     cuvs::cluster::kmeans::cluster_cost<DataT, IndexT>(
       handle, mcd_slice, workspace, d_part.view(), raft::add_op{});
-    raft::linalg::add(
+    cuvs::cluster::kmeans::detail::add_device_arrays(
       d_partial.data_handle(), d_partial.data_handle(), d_part.data_handle(), 1, stream);
   }
 
@@ -269,7 +266,10 @@ void initKMeansPlusPlus_distributed(
   // Per-rank "is this local row already a chosen centroid" bitmap.
   auto isSampleCentroid =
     raft::make_device_vector<std::uint8_t, IndexT>(handle, std::max(n_local, IndexT{1}));
-  if (n_local > 0) { raft::matrix::fill(handle, isSampleCentroid.view(), std::uint8_t{0}); }
+  if (n_local > 0) {
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      isSampleCentroid.data_handle(), 0, static_cast<std::size_t>(n_local), stream));
+  }
   if (rank == rp) {
     const std::uint8_t one = 1;
     raft::copy(isSampleCentroid.data_handle() + chosen_local_idx, &one, 1, stream);
@@ -292,7 +292,7 @@ void initKMeansPlusPlus_distributed(
       X_parts[p].data_handle(), part_rows, n_features);
     auto norm_slice = raft::make_device_vector_view<DataT, IndexT>(
       L2NormX.data_handle() + part_offsets[p], part_rows);
-    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(handle, x_slice, norm_slice);
+    cuvs::cluster::kmeans::detail::compute_row_l2_norms<DataT, IndexT>(handle, x_slice, norm_slice);
   }
 
   // Step 2: psi <- phi_X(C).
@@ -330,7 +330,8 @@ void initKMeansPlusPlus_distributed(
     if (n_local > 0) {
       auto rands_view =
         raft::make_device_vector_view<DataT, IndexT>(uniformRands.data_handle(), n_local);
-      raft::random::uniform(handle, rng, rands_view.data_handle(), n_local, DataT{0}, DataT{1});
+      cuvs::cluster::kmeans::detail::kmeans_uniform_random<DataT>(
+        handle, rng, rands_view.data_handle(), static_cast<int64_t>(n_local), DataT{0}, DataT{1});
     }
 
     // Sample per partition; collect into a rank-local concatenated buffer.
@@ -418,7 +419,8 @@ void initKMeansPlusPlus_distributed(
   if (static_cast<IndexT>(potentialCentroids.extent(0)) > n_clusters) {
     const auto n_candidates = static_cast<IndexT>(potentialCentroids.extent(0));
     auto weight             = raft::make_device_vector<DataT, IndexT>(handle, n_candidates);
-    raft::matrix::fill(handle, weight.view(), DataT{0});
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      weight.data_handle(), 0, static_cast<std::size_t>(n_candidates) * sizeof(DataT), stream));
 
     auto part_weight = raft::make_device_vector<DataT, IndexT>(handle, n_candidates);
     for (std::size_t p = 0; p < X_parts.size(); ++p) {
@@ -429,14 +431,18 @@ void initKMeansPlusPlus_distributed(
       auto norm_slice = raft::make_device_vector_view<DataT, IndexT>(
         L2NormX.data_handle() + part_offsets[p], part_rows);
 
-      raft::matrix::fill(handle, part_weight.view(), DataT{0});
+      RAFT_CUDA_TRY(cudaMemsetAsync(part_weight.data_handle(),
+                                    0,
+                                    static_cast<std::size_t>(n_candidates) * sizeof(DataT),
+                                    stream));
       cuvs::cluster::kmeans::count_samples_in_cluster<DataT, IndexT>(
         handle, params, x_slice, norm_slice, potentialCentroids, workspace, part_weight.view());
 
-      raft::linalg::add(handle,
-                        raft::make_const_mdspan(weight.view()),
-                        raft::make_const_mdspan(part_weight.view()),
-                        weight.view());
+      cuvs::cluster::kmeans::detail::add_device_arrays(weight.data_handle(),
+                                                       weight.data_handle(),
+                                                       part_weight.data_handle(),
+                                                       static_cast<std::size_t>(n_candidates),
+                                                       stream);
     }
 
     comms.allreduce(

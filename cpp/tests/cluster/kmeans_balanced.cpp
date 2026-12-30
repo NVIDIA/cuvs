@@ -4,24 +4,21 @@
  */
 
 #include "../../src/cluster/detail/kmeans_balanced.cuh"
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.h"
+#include "cluster_test_utils.hpp"
 
 #include <cuvs/cluster/kmeans.hpp>
 
+#include <raft/core/device_mdarray.hpp>
 #include <raft/core/handle.hpp>
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/random/make_blobs.cuh>
-#include <raft/random/rng.cuh>
-#include <raft/stats/adjusted_rand_index.cuh>
-#include <raft/util/cuda_utils.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-
-#include <thrust/fill.h>
 
 #include <gtest/gtest.h>
 
@@ -89,25 +86,32 @@ class KmeansBalancedTest : public ::testing::TestWithParam<KmeansBalancedInputs<
       blobs_ptr = X.data_handle();
     }
 
-    raft::random::make_blobs<MathT, IdxT>(blobs_ptr,
-                                          blob_labels.data_handle(),
-                                          p.n_rows,
-                                          p.n_cols,
-                                          p.n_clusters,
-                                          stream,
-                                          true,
-                                          nullptr,
-                                          nullptr,
-                                          MathT{0.1},
-                                          true,
-                                          MathT{-1},
-                                          MathT{1},
-                                          (uint64_t)1234);
+    (void)op;
+    cuvs::test_helpers::make_blobs<MathT, IdxT>(handle,
+                                                blobs_ptr,
+                                                blob_labels.data_handle(),
+                                                p.n_rows,
+                                                p.n_cols,
+                                                p.n_clusters,
+                                                MathT{0.1},
+                                                true,
+                                                MathT{-1},
+                                                MathT{1},
+                                                static_cast<std::uint64_t>(1234));
 
     // Convert blobs dataset to DataT if necessary
     if constexpr (!std::is_same_v<DataT, MathT>) {
-      raft::linalg::unaryOp(
-        X.data_handle(), blobs.data(), p.n_rows * p.n_cols, op.reverse_op, stream);
+      if constexpr (std::is_same_v<DataT, half>) {
+        cuvs::test_helpers::cast_array<half, float>(
+          X.data_handle(), blobs.data(), static_cast<std::size_t>(p.n_rows) * p.n_cols, stream);
+      } else {
+        cuvs::test_helpers::scale_and_cast<DataT, MathT>(
+          X.data_handle(),
+          blobs.data(),
+          static_cast<std::size_t>(p.n_rows) * p.n_cols,
+          MathT{42},
+          stream);
+      }
       // Free the MathT staging copy now; keeping it alive during clustering more than
       // quadruples the peak device memory for the int8 cases.
       blobs.resize(0, stream);
@@ -118,8 +122,8 @@ class KmeansBalancedTest : public ::testing::TestWithParam<KmeansBalancedInputs<
     d_labels_ref.resize(p.n_rows, stream);
     d_centroids.resize(p.n_clusters * p.n_cols, stream);
 
-    raft::linalg::unaryOp(
-      d_labels_ref.data(), blob_labels.data_handle(), p.n_rows, raft::cast_op<LabelT>(), stream);
+    cuvs::test_helpers::cast_array<LabelT, IdxT>(
+      d_labels_ref.data(), blob_labels.data_handle(), static_cast<std::size_t>(p.n_rows), stream);
 
     auto X_view =
       raft::make_device_matrix_view<const DataT, IdxT>(X.data_handle(), X.extent(0), X.extent(1));
@@ -138,10 +142,10 @@ class KmeansBalancedTest : public ::testing::TestWithParam<KmeansBalancedInputs<
 
     raft::resource::sync_stream(handle, stream);
 
-    score = raft::stats::adjusted_rand_index(d_labels_ref.data(),
-                                             d_labels.data(),
-                                             p.n_rows,
-                                             raft::resource::get_cuda_stream(handle).get());
+    score = cuvs::cluster_test::adjusted_rand_index(d_labels_ref.data(),
+                                                    d_labels.data(),
+                                                    p.n_rows,
+                                                    raft::resource::get_cuda_stream(handle).get());
 
     if (score < 1.0) {
       std::stringstream ss;
@@ -322,7 +326,7 @@ void check_adjust_centers_reproducible(cuvs::cluster::kmeans::balanced_donor_sel
   const int64_t n_lists = 200;
   auto dataset          = raft::make_device_matrix<float, int64_t>(handle, n_rows, dim);
   raft::random::RngState rng(1234ULL);
-  raft::random::uniform(handle, rng, dataset.data_handle(), n_rows * dim, -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(handle, rng, dataset.data_handle(), n_rows * dim, -1.0f, 1.0f);
   std::vector<float> h_centers(n_lists * dim);
   for (size_t i = 0; i < h_centers.size(); i++) {
     h_centers[i] = static_cast<float>(i % 97) / 97.0f;
@@ -349,22 +353,21 @@ void check_adjust_centers_reproducible(cuvs::cluster::kmeans::balanced_donor_sel
   for (int run = 0; run < 3; run++) {
     auto centers = raft::make_device_matrix<float, int64_t>(handle, n_lists, dim);
     raft::update_device(centers.data_handle(), h_centers.data(), h_centers.size(), stream);
-    bool adjusted =
-      cuvs::cluster::kmeans::detail::adjust_centers(handle,
-                                                    centers.data_handle(),
-                                                    n_lists,
-                                                    dim,
-                                                    dataset.data_handle(),
-                                                    n_rows,
-                                                    labels.data_handle(),
-                                                    sizes.data_handle(),
-                                                    lower_tol,
-                                                    upper_tol,
-                                                    offset,
-                                                    donor,
-                                                    /*balancing_step=*/3u,
-                                                    raft::identity_op{},
-                                                    rmm::mr::get_current_device_resource_ref());
+    bool adjusted = cuvs::cluster::kmeans::detail::adjust_centers_pure_cuda<0>(
+      handle,
+      centers.data_handle(),
+      n_lists,
+      dim,
+      dataset.data_handle(),
+      n_rows,
+      labels.data_handle(),
+      sizes.data_handle(),
+      lower_tol,
+      upper_tol,
+      offset,
+      donor,
+      /*balancing_step=*/3u,
+      rmm::mr::get_current_device_resource_ref());
     ASSERT_TRUE(adjusted);
     std::vector<float> h(centers.size());
     raft::update_host(h.data(), centers.data_handle(), h.size(), stream);
@@ -433,7 +436,7 @@ TEST(KmeansBalancedAdjustCenters, RandomDonorExcludesReceivers)
   for (uint32_t step = 0; step < 4; step++) {
     SCOPED_TRACE(step);
     raft::update_device(centers.data_handle(), h_centers.data(), h_centers.size(), stream);
-    ASSERT_TRUE(cuvs::cluster::kmeans::detail::adjust_centers(
+    ASSERT_TRUE(cuvs::cluster::kmeans::detail::adjust_centers_pure_cuda<0>(
       handle,
       centers.data_handle(),
       n_clusters,
@@ -447,7 +450,6 @@ TEST(KmeansBalancedAdjustCenters, RandomDonorExcludesReceivers)
       offset,
       cuvs::cluster::kmeans::balanced_donor_selection::Random,
       step,
-      raft::identity_op{},
       rmm::mr::get_current_device_resource_ref()));
     std::vector<float> h(centers.size());
     raft::update_host(h.data(), centers.data_handle(), h.size(), stream);
@@ -546,7 +548,8 @@ TEST(KmeansBalancedBinary, HierarchicalCentersPreserveEveryExpandedCoordinate)
   auto C      = raft::make_device_matrix<float, int64_t>(handle, n_clusters, dim);
   auto labels = raft::make_device_vector<uint32_t, int64_t>(handle, n_rows);
   raft::update_device(X.data_handle(), packed.data(), packed.size(), stream);
-  raft::matrix::fill(handle, C.view(), 123.0f);
+  cuvs::test_helpers::fill_value<float>(
+    C.data_handle(), static_cast<std::size_t>(C.size()), 123.0f, stream.get());
   cuvs::cluster::kmeans::balanced_params params;
   params.is_packed_binary = true;
   params.n_iters          = 1;
