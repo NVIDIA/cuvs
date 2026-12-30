@@ -5,12 +5,16 @@
 
 #include "../test_utils.cuh"
 #include <cuvs/preprocessing/quantize/scalar.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/transpose.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/stats/stddev.cuh>
-#include <thrust/execution_policy.h>
-#include <thrust/sort.h>
+#include <rmm/device_uvector.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <vector>
 
 namespace cuvs::preprocessing::quantize::scalar {
 
@@ -44,41 +48,31 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
 
   double getRelativeErrorStddev(const T* array_a, const T* array_b, size_t size, float quantile)
   {
-    // relative error elementwise
-    rmm::device_uvector<double> relative_error(size, stream);
-    raft::linalg::binaryOp(
-      relative_error.data(),
-      array_a,
-      array_b,
-      size,
-      [] __device__(double a, double b) {
-        return a != b ? (raft::abs(a - b) / raft::max(raft::abs(a), raft::abs(b))) : 0;
-      },
-      stream);
-
-    // sort by size --> remove largest errors to account for quantile chosen
-    thrust::sort(raft::resource::get_thrust_policy(handle),
-                 relative_error.data(),
-                 relative_error.data() + size);
-    int elements_to_consider =
-      std::ceil(double(params_.quantization_params.quantile) * double(size));
-
-    rmm::device_uvector<double> mu(1, stream);
-    RAFT_CUDA_TRY(cudaMemsetAsync(mu.data(), 0, sizeof(double), stream));
-
-    rmm::device_uvector<double> error_stddev(1, stream);
-    raft::stats::stddev<true>(error_stddev.data(),
-                              relative_error.data(),
-                              mu.data(),
-                              1,
-                              elements_to_consider,
-                              false,
-                              stream);
-
-    double error_stddev_h;
-    raft::update_host(&error_stddev_h, error_stddev.data(), 1, stream);
+    std::vector<T> h_a(size);
+    std::vector<T> h_b(size);
+    raft::update_host(h_a.data(), array_a, size, stream);
+    raft::update_host(h_b.data(), array_b, size, stream);
     raft::resource::sync_stream(handle, stream);
-    return error_stddev_h;
+
+    std::vector<double> relative_error(size);
+    for (size_t i = 0; i < size; ++i) {
+      const double a    = static_cast<double>(h_a[i]);
+      const double b    = static_cast<double>(h_b[i]);
+      relative_error[i] = a != b ? (std::abs(a - b) / std::max(std::abs(a), std::abs(b))) : 0.0;
+    }
+
+    const size_t elements_to_consider =
+      static_cast<size_t>(std::ceil(double(quantile) * double(size)));
+    if (elements_to_consider == 0) { return 0.0; }
+    std::nth_element(relative_error.begin(),
+                     relative_error.begin() + static_cast<std::ptrdiff_t>(elements_to_consider - 1),
+                     relative_error.end());
+
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < elements_to_consider; ++i) {
+      sum_sq += relative_error[i] * relative_error[i];
+    }
+    return std::sqrt(sum_sq / static_cast<double>(elements_to_consider));
   }
 
  protected:
@@ -139,15 +133,11 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
       {
         raft::print_device_vector("Input array: ", input_.data(), print_size, std::cerr);
 
-        rmm::device_uvector<int> quantization_for_print(print_size, stream);
-        raft::linalg::unaryOp(quantization_for_print.data(),
-                              quantized_input_d.data_handle(),
-                              print_size,
-                              raft::cast_op<int>{},
-                              stream);
+        std::vector<QuantI> q_host(print_size);
+        raft::update_host(q_host.data(), quantized_input_d.data_handle(), print_size, stream);
         raft::resource::sync_stream(handle, stream);
-        raft::print_device_vector(
-          "Quantized array 1: ", quantization_for_print.data(), print_size, std::cerr);
+        std::vector<int> q_int(q_host.begin(), q_host.end());
+        raft::print_host_vector("Quantized array 1: ", q_int.data(), print_size, std::cerr);
       }
 
       // test (inverse) transform host/device equal
@@ -222,15 +212,11 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
         handle, quantizer_2, dataset_h, quantized_input_h.view());
 
       {
-        rmm::device_uvector<int> quantization_for_print(print_size, stream);
-        raft::linalg::unaryOp(quantization_for_print.data(),
-                              quantized_input_d.data_handle(),
-                              print_size,
-                              raft::cast_op<int>{},
-                              stream);
+        std::vector<QuantI> q_host(print_size);
+        raft::update_host(q_host.data(), quantized_input_d.data_handle(), print_size, stream);
         raft::resource::sync_stream(handle, stream);
-        raft::print_device_vector(
-          "Quantized array 2: ", quantization_for_print.data(), print_size, std::cerr);
+        std::vector<int> q_int(q_host.begin(), q_host.end());
+        raft::print_host_vector("Quantized array 2: ", q_int.data(), print_size, std::cerr);
       }
 
       ASSERT_TRUE(devArrMatchHost(quantized_input_h.data_handle(),
@@ -245,17 +231,19 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
       auto quantized_input = raft::make_device_matrix<QuantI, int64_t>(handle, rows_, cols_);
       cuvs::preprocessing::quantize::scalar::transform(
         handle, quantizer_1, dataset, quantized_input.view());
-      thrust::sort_by_key(raft::resource::get_thrust_policy(handle),
-                          input_.data(),
-                          input_.data() + input_.size(),
-                          quantized_input.data_handle());
-      std::vector<QuantI> quantized_input_sorted_host(input_.size());
+      std::vector<QuantI> quantized_host(input_.size());
       raft::update_host(
-        quantized_input_sorted_host.data(), quantized_input.data_handle(), input_.size(), stream);
+        quantized_host.data(), quantized_input.data_handle(), input_.size(), stream);
       raft::resource::sync_stream(handle, stream);
 
-      for (size_t i = 0; i < input_.size() - 1; ++i) {
-        ASSERT_TRUE(quantized_input_sorted_host[i] <= quantized_input_sorted_host[i + 1]);
+      std::vector<size_t> order(input_.size());
+      std::iota(order.begin(), order.end(), size_t{0});
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return static_cast<double>(host_input_[a]) < static_cast<double>(host_input_[b]);
+      });
+
+      for (size_t i = 0; i + 1 < order.size(); ++i) {
+        ASSERT_TRUE(quantized_host[order[i]] <= quantized_host[order[i + 1]]);
       }
     }
   }
@@ -270,11 +258,14 @@ class QuantizationTest : public ::testing::TestWithParam<QuantizationInputs<T>> 
     host_input_.resize(n_elements);
 
     // random input
-    unsigned long long int seed = 1234ULL;
-    raft::random::RngState r(seed);
-    uniform(handle, r, input_.data(), input_.size(), params_.min, params_.max);
-
-    raft::update_host(host_input_.data(), input_.data(), input_.size(), stream);
+    std::mt19937_64 rng(1234ULL);
+    const double lo = static_cast<double>(params_.min);
+    const double hi = static_cast<double>(params_.max);
+    std::uniform_real_distribution<double> dist(lo, hi);
+    for (int i = 0; i < n_elements; ++i) {
+      host_input_[i] = static_cast<T>(dist(rng));
+    }
+    raft::update_device(input_.data(), host_input_.data(), input_.size(), stream);
 
     raft::resource::sync_stream(handle, stream);
   }

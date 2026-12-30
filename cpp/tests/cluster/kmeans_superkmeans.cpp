@@ -3,18 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
 
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/linalg/unary_op.cuh>
-#include <raft/matrix/sample_rows.cuh>
-#include <raft/random/make_blobs.cuh>
 #include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
@@ -117,25 +116,26 @@ auto make_data(raft::handle_t& handle, std::vector<float>& host)
   cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
   auto blobs          = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
   auto blob_labels    = raft::make_device_vector<int64_t, int64_t>(handle, kRows);
-  raft::random::make_blobs<float, int64_t>(blobs.data_handle(),
-                                           blob_labels.data_handle(),
-                                           kRows,
-                                           kDim,
-                                           kClusters,
-                                           stream,
-                                           true,
-                                           nullptr,
-                                           nullptr,
-                                           0.1f,
-                                           true,
-                                           -1.0f,
-                                           1.0f,
-                                           uint64_t{1234});
+  cuvs::test_helpers::make_blobs<float, int64_t>(handle,
+                                                 blobs.data_handle(),
+                                                 blob_labels.data_handle(),
+                                                 kRows,
+                                                 kDim,
+                                                 kClusters,
+                                                 0.1f,
+                                                 true,
+                                                 -1.0f,
+                                                 1.0f,
+                                                 uint64_t{1234});
   auto X = raft::make_device_matrix<T, int64_t>(handle, kRows, kDim);
-  raft::linalg::unaryOp(
-    X.data_handle(), blobs.data_handle(), kRows * kDim, raft::cast_op<T>(), stream);
-  raft::linalg::unaryOp(
-    blobs.data_handle(), X.data_handle(), kRows * kDim, raft::cast_op<float>(), stream);
+  if constexpr (std::is_same_v<T, float>) {
+    raft::copy(X.data_handle(), blobs.data_handle(), kRows * kDim, stream);
+  } else {
+    cuvs::test_helpers::cast_array<T, float>(
+      X.data_handle(), blobs.data_handle(), kRows * kDim, stream);
+    cuvs::test_helpers::cast_array<float, T>(
+      blobs.data_handle(), X.data_handle(), kRows * kDim, stream);
+  }
   host.resize(kRows * kDim);
   raft::copy(host.data(), blobs.data_handle(), host.size(), stream);
   raft::resource::sync_stream(handle);
@@ -152,7 +152,7 @@ std::vector<float> start_centroids(raft::handle_t& handle,
   auto X              = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
   auto start          = raft::make_device_matrix<float, int64_t>(handle, kClusters, kDim);
   raft::copy(X.data_handle(), host.data(), host.size(), stream);
-  raft::matrix::sample_rows(
+  cuvs::test_helpers::sample_rows(
     handle, raft::random::RngState(seed), raft::make_const_mdspan(X.view()), start.view());
   std::vector<float> out(kClusters * kDim);
   raft::copy(out.data(), start.data_handle(), out.size(), stream);
@@ -318,31 +318,28 @@ TEST_P(KmeansSuperKMeansPruned, Pruned)
 
   auto blobs       = raft::make_device_matrix<float, int64_t>(handle, n_rows, dim);
   auto blob_labels = raft::make_device_vector<int64_t, int64_t>(handle, n_rows);
-  raft::random::make_blobs<float, int64_t>(blobs.data_handle(),
-                                           blob_labels.data_handle(),
-                                           n_rows,
-                                           dim,
-                                           n_clusters,
-                                           stream,
-                                           true,
-                                           nullptr,
-                                           nullptr,
-                                           1.0f,
-                                           true,
-                                           -2.0f,
-                                           2.0f,
-                                           uint64_t{1234});
+  cuvs::test_helpers::make_blobs<float, int64_t>(handle,
+                                                 blobs.data_handle(),
+                                                 blob_labels.data_handle(),
+                                                 n_rows,
+                                                 dim,
+                                                 n_clusters,
+                                                 1.0f,
+                                                 true,
+                                                 -2.0f,
+                                                 2.0f,
+                                                 uint64_t{1234});
   auto X_half = raft::make_device_matrix<half, int64_t>(handle, n_rows, dim);
-  raft::linalg::unaryOp(
-    X_half.data_handle(), blobs.data_handle(), n_rows * dim, raft::cast_op<half>(), stream);
+  cuvs::test_helpers::cast_array<half, float>(
+    X_half.data_handle(), blobs.data_handle(), n_rows * dim, stream);
   // Lloyd's runs on the half values too, so both data types are compared with the same reference
-  raft::linalg::unaryOp(
-    blobs.data_handle(), X_half.data_handle(), n_rows * dim, raft::cast_op<float>(), stream);
+  cuvs::test_helpers::cast_array<float, half>(
+    blobs.data_handle(), X_half.data_handle(), n_rows * dim, stream);
   auto X = raft::make_const_mdspan(blobs.view());
 
   // Lloyd's from SuperKMeans' start rows (its own Random init draws other rows for the same seed)
   auto centroids = raft::make_device_matrix<float, int64_t>(handle, n_clusters, dim);
-  raft::matrix::sample_rows(handle, raft::random::RngState(seed), X, centroids.view());
+  cuvs::test_helpers::sample_rows(handle, raft::random::RngState(seed), X, centroids.view());
   cuvs::cluster::kmeans::params lloyd;
   lloyd.n_clusters    = n_clusters;
   lloyd.init          = cuvs::cluster::kmeans::params::Array;

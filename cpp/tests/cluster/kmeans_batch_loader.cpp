@@ -4,6 +4,7 @@
  */
 
 #include "../../src/cluster/detail/kmeans_batch_loader.cuh"
+#include "../cuvs_test_helpers.hpp"
 
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
@@ -23,21 +24,6 @@
 
 namespace cuvs::cluster::kmeans::detail {
 namespace {
-
-template <typename T>
-__global__ void consume_batch(T const* input, T* output, std::size_t elements, int pass)
-{
-  // Keep consumers in flight while the loader refills the other slot. This exposes premature
-  // device-slot reuse rather than relying on fast copies that could hide an event-ordering bug.
-  if (threadIdx.x == 0) {
-    auto const begin = clock64();
-    while (clock64() - begin < 100000) {}
-  }
-  __syncthreads();
-  for (std::size_t i = threadIdx.x; i < elements; i += blockDim.x) {
-    output[i] = input[i] + T(pass);
-  }
-}
 
 class readonly_mapping {
  public:
@@ -123,9 +109,8 @@ void check_host_pipeline(int rows, int batch_rows, bool prefetch, bool pinned, b
         auto batch = loader.acquire(pos);
         loader.prefetch((pos + 1) % loader.num_batches());
         auto offset = (offsets[batch.partition()] + batch.offset()) * features;
-        consume_batch<<<1, 128, 0, main_stream.get()>>>(
-          batch.data(), output.data() + offset, batch.size() * features, pass);
-        RAFT_CUDA_TRY(cudaGetLastError());
+        cuvs::test_helpers::kmeans_batch_loader_consume<T>(
+          batch.data(), output.data() + offset, batch.size() * features, pass, main_stream.get());
         loader.recycle(batch, (pos + (prefetch ? 2 : 1)) % loader.num_batches());
       }
       raft::update_host(actual.data(), output.data(), elements, main_stream);

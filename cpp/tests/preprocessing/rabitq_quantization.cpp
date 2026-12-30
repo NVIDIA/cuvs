@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 
 #include <cuvs/core/dataset/rabitq.hpp>
@@ -16,7 +17,8 @@
 #include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/matrix/linewise_op.cuh>
+#include <raft/random/rng_state.hpp>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/itertools.hpp>
 
 #include <rmm/cuda_stream_pool.hpp>
@@ -52,7 +54,10 @@
 namespace cuvs::preprocessing::quantize::rabitq {
 
 /** Mirrors detail::padded_dim(): the working dimension is `dim` rounded up to 32. */
-constexpr int64_t expected_padded_dim(int64_t dim) { return raft::ceildiv<int64_t>(dim, 32) * 32; }
+constexpr int64_t expected_padded_dim(int64_t dim)
+{
+  return raft::div_rounding_up_safe<int64_t>(dim, 32) * 32;
+}
 
 /** Mirrors detail::flip_bytes(): four sign-flip passes of `padded_dim` bits each. */
 constexpr int64_t expected_flip_bytes(int64_t padded_dim) { return 4 * padded_dim / 8; }
@@ -88,8 +93,8 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
   void SetUp() override
   {
     raft::random::RngState r(1234ULL);
-    raft::random::uniform(handle_, r, dataset_.data_handle(), dataset_.size(), -1.0f, 1.0f);
-    raft::random::uniform(handle_, r, centroid_.data_handle(), centroid_.size(), -0.5f, 0.5f);
+    cuvs::test_helpers::uniform(handle_, r, dataset_.data_handle(), dataset_.size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(handle_, r, centroid_.data_handle(), centroid_.size(), -0.5f, 0.5f);
     raft::resource::sync_stream(handle_, stream_);
   }
 
@@ -316,7 +321,7 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     auto in  = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
     auto out = raft::make_device_matrix<float, int64_t>(handle_, n, pd);
     raft::random::RngState r(4242ULL);
-    raft::random::uniform(handle_, r, in.data_handle(), in.size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(handle_, r, in.data_handle(), in.size(), -1.0f, 1.0f);
     RAFT_CUDA_TRY(cudaMemsetAsync(out.data_handle(), 0, out.size() * sizeof(float), stream_));
     raft::resource::sync_stream(handle_, stream_);
 
@@ -633,7 +638,7 @@ TEST(RabitqQuantizationBasicTest, CodeWidthValidation)
 
   auto dataset = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
 
   auto data  = raft::make_const_mdspan(dataset.view());
   auto delta = raft::make_device_vector<float, int64_t>(handle, kRows);
@@ -667,7 +672,7 @@ TEST(RabitqQuantizationBasicTest, MismatchedPeers)
 
   auto dataset = raft::make_device_matrix<float, int64_t>(handle, 4, 256);
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
   auto codes = raft::make_device_matrix<uint8_t, int64_t>(handle, 4, quant.padded_dim);
   auto delta = raft::make_device_vector<float, int64_t>(handle, 4);
   auto vl    = raft::make_device_vector<float, int64_t>(handle, 4);
@@ -754,8 +759,8 @@ TEST(RabitqQuantizationBasicTest, BatchedTransformMatchesUnbatched)
     auto dataset  = raft::make_device_matrix<float, int64_t>(handle, kRows, dim);
     auto centroid = raft::make_device_vector<float, int64_t>(handle, dim);
     raft::random::RngState r(99ULL);
-    raft::random::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-    raft::random::uniform(handle, r, centroid.data_handle(), centroid.size(), -0.5f, 0.5f);
+    cuvs::test_helpers::uniform(handle, r, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
+    cuvs::test_helpers::uniform(handle, r, centroid.data_handle(), centroid.size(), -0.5f, 0.5f);
     auto data = raft::make_const_mdspan(dataset.view());
 
     // Unbatched reference residuals: rotate(x) and rotate(x) - rotate(c).
@@ -769,11 +774,12 @@ TEST(RabitqQuantizationBasicTest, BatchedTransformMatchesUnbatched)
     auto rotated_c_view =
       raft::make_device_vector_view<const float, int64_t>(rotated_c.data_handle(), pd);
     auto centered = raft::make_device_matrix<float, int64_t>(handle, kRows, pd);
-    raft::matrix::linewise_op<raft::Apply::ALONG_ROWS>(handle,
-                                                       raft::make_const_mdspan(rotated.view()),
-                                                       centered.view(),
-                                                       raft::sub_op{},
-                                                       rotated_c_view);
+    cuvs::test_helpers::subtract_row_vector<float>(centered.data_handle(),
+                                                   rotated.data_handle(),
+                                                   rotated_c.data_handle(),
+                                                   static_cast<std::size_t>(kRows),
+                                                   static_cast<std::size_t>(pd),
+                                                   raft::resource::get_cuda_stream(handle).get());
 
     // The same rows in pageable and in pinned host memory.
     auto h_rows = to_host(dataset.data_handle(), dataset.size());
@@ -868,7 +874,7 @@ TEST(RabitqQuantizationBasicTest, Dataset)
 
   auto x = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
   raft::random::RngState r(1234ULL);
-  raft::random::uniform(handle, r, x.data_handle(), x.size(), -1.0f, 1.0f);
+  cuvs::test_helpers::uniform(handle, r, x.data_handle(), x.size(), -1.0f, 1.0f);
   auto codes   = raft::make_device_matrix<uint8_t, int64_t>(handle, kRows, kPadded);
   auto factors = raft::make_device_matrix<float, int64_t>(handle, kRows, 3);
   transform(handle,

@@ -8,6 +8,7 @@
 // configured with BUILD_MNMG_TESTS=ON.
 
 #include "../test_utils.cuh"
+#include "cluster_test_utils.hpp"
 #include "kmeans_test_blobs.cuh"
 
 #include <cuvs/cluster/kmeans.hpp>
@@ -17,8 +18,6 @@
 #include <raft/core/operators.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/stats/adjusted_rand_index.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -467,9 +466,9 @@ class KmeansMGNcclTest : public ::testing::TestWithParam<KmeansMGNcclInputs<T>> 
       true,
       raft::make_host_scalar_view(&pred_inertia_sg));
 
-    ari_vs_ref_ = raft::stats::adjusted_rand_index(
+    ari_vs_ref_ = cuvs::cluster_test::adjusted_rand_index(
       d_labels_ref.data(), d_labels_mg.data(), n_samples, sg_stream.get());
-    ari_vs_sg_ = raft::stats::adjusted_rand_index(
+    ari_vs_sg_ = cuvs::cluster_test::adjusted_rand_index(
       d_labels_sg.data(), d_labels_mg.data(), n_samples, sg_stream.get());
 
     mg_inertia_ = mg_inertia;

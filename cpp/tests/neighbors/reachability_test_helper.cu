@@ -247,8 +247,8 @@ int connect_knn_host_graph_n_components(raft::resources const& handle,
       metric);
   }
 
-  return cuvs::cluster::agglomerative::detail::get_n_components_i64(
-    color.data(), static_cast<size_t>(n_rows), stream.get());
+  return static_cast<int>(cuvs::sparse::neighbors::get_n_components(
+    color.data(), static_cast<size_t>(n_rows), stream.get()));
 }
 
 }  // namespace cuvs::test_helpers

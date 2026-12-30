@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include <cuvs/preprocessing/quantize/binary.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/linalg/transpose.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/stats/stddev.cuh>
+#include <raft/util/integer_utils.hpp>
 #include <raft/util/itertools.hpp>
-#include <thrust/reduce.h>
+#include <rmm/device_uvector.hpp>
 
 namespace cuvs::preprocessing::quantize::binary {
 
@@ -105,7 +106,8 @@ class BinaryQuantizationTest : public ::testing::TestWithParam<BinaryQuantizatio
     // random input
     unsigned long long int seed = 1234ULL;
     raft::random::RngState r(seed);
-    uniform(handle, r, input_.data(), input_.size(), static_cast<T>(-1), static_cast<T>(1));
+    cuvs::test_helpers::uniform(
+      handle, r, input_.data(), input_.size(), static_cast<T>(-1), static_cast<T>(1));
 
     raft::update_host(host_input_.data(), input_.data(), input_.size(), stream);
 

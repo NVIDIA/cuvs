@@ -46,8 +46,13 @@ add_library(cuvs_test_helpers OBJECT cuvs_test_helpers.cu)
 add_library(cuvs_reachability_test_helper OBJECT neighbors/reachability_test_helper.cu)
 target_link_libraries(
   cuvs_reachability_test_helper
-  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
-          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
+  PRIVATE cuvs::cuvs
+          raft::raft
+          $<TARGET_NAME_IF_EXISTS:nvidia::cutlass::cutlass>
+          Threads::Threads
+          ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX>
+          $<TARGET_NAME_IF_EXISTS:conda_env>
 )
 set_target_properties(
   cuvs_reachability_test_helper
@@ -209,19 +214,44 @@ ConfigureTest(
   PERCENT 5
 )
 
+add_library(cuvs_cluster_test_blobs OBJECT cluster/kmeans_test_blobs.cpp)
+target_link_libraries(
+  cuvs_cluster_test_blobs
+  PRIVATE cuvs::cuvs raft::raft Threads::Threads ${CUVS_CTK_MATH_DEPENDENCIES}
+          $<TARGET_NAME_IF_EXISTS:OpenMP::OpenMP_CXX> $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  cuvs_cluster_test_blobs
+  PROPERTIES CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  cuvs_cluster_test_blobs
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+target_include_directories(cuvs_cluster_test_blobs PRIVATE "${CUVS_SOURCE_DIR}/tests")
+
 ConfigureTest(
   NAME CLUSTER_TEST
-  PATH cluster/kmeans.cu
-       cluster/cluster_cost.cu
+  PATH cluster/kmeans.cpp
+       cluster/cluster_cost.cpp
        cluster/kmeans_balanced.cu
-       cluster/kmeans_superkmeans.cu
-       cluster/kmeans_find_k.cu
-       cluster/gmm.cu
-       cluster/kmeans_predict_batching.cu
-       cluster/kmeans_batch_loader.cu
+       cluster/kmeans_superkmeans.cpp
+       cluster/kmeans_find_k.cpp
+       cluster/gmm.cpp
+       cluster/kmeans_predict_batching.cpp
+       cluster/kmeans_batch_loader.cpp
        cluster/linkage.cu
-       cluster/connect_knn.cu
-       cluster/spectral.cu
+       cluster/connect_knn.cpp
+       cluster/spectral.cpp
+  ADDITIONAL_DEP
+    cuvs_cluster_test_blobs
+    cuvs_test_helpers
+    cuvs_reachability_test_helper
   GPUS 1
   PERCENT 50
 )
@@ -552,10 +582,14 @@ if(BUILD_MG_ALGOS)
 
   ConfigureTest(
     NAME CLUSTER_KMEANS_MG_TEST
-    PATH cluster/kmeans_mg.cu
+    PATH cluster/kmeans_mg.cpp
     GPUS 1
     PERCENT 100
-    ADDITIONAL_DEP NCCL::NCCL RUN_SERIAL
+    ADDITIONAL_DEP
+      cuvs_cluster_test_blobs
+      cuvs_test_helpers
+      NCCL::NCCL
+      RUN_SERIAL
   )
 
   # The MNMG (multi-node multi-GPU) kmeans test depends on the distributed (UCXX) dependencies.
@@ -570,10 +604,12 @@ if(BUILD_MG_ALGOS)
 
     ConfigureTest(
       NAME CLUSTER_KMEANS_MNMG_TEST
-      PATH cluster/kmeans_mnmg.cu
+      PATH cluster/kmeans_mnmg.cpp
       GPUS 1
       PERCENT 100
       ADDITIONAL_DEP
+        cuvs_cluster_test_blobs
+        cuvs_test_helpers
         NCCL::NCCL
         ucx::ucp
         ucx::ucs
@@ -614,20 +650,21 @@ ConfigureTest(
 
 ConfigureTest(
   NAME PREPROCESSING_TEST
-  PATH preprocessing/scalar_quantization.cu
-       preprocessing/binary_quantization.cu
-       preprocessing/spectral_embedding.cu
-       preprocessing/product_quantization.cu
-       preprocessing/rabitq_quantization.cu
-       preprocessing/pca.cu
-       preprocessing/bbq_quantization.cu
+  PATH preprocessing/scalar_quantization.cpp
+       preprocessing/binary_quantization.cpp
+       preprocessing/spectral_embedding.cpp
+       preprocessing/product_quantization.cpp
+       preprocessing/rabitq_quantization.cpp
+       preprocessing/pca.cpp
+       preprocessing/bbq_quantization.cpp
+  ADDITIONAL_DEP cuvs_test_helpers
   GPUS 1
   PERCENT 10
 )
 
 ConfigureTest(
   NAME STATS_TEST
-  PATH stats/trustworthiness.cu stats/silhouette_score.cu
+  PATH stats/trustworthiness.cpp stats/silhouette_score.cpp
   GPUS 1
   PERCENT 5
 )

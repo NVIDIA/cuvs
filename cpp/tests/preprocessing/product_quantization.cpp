@@ -3,18 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../cuvs_test_helpers.hpp"
 #include "../test_utils.cuh"
 #include <chrono>
 #include <cuvs/preprocessing/quantize/pq.hpp>
 #include <cuvs/stats/trustworthiness_score.hpp>
-#include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/matrix/gather.cuh>
-#include <raft/matrix/init.cuh>
-#include <raft/random/make_blobs.cuh>
+#include <raft/random/rng_state.hpp>
 #include <raft/util/cudart_utils.hpp>
 
+#include <cmath>
 #include <vector>
 
 namespace cuvs::preprocessing::quantize::pq {
@@ -51,25 +50,24 @@ void compare_vectors_l2(const raft::resources& res,
                         double eps,
                         bool print_data = false)
 {
-  auto n_rows = a.extent(0);
-  auto dim    = a.extent(1);
-  auto dist   = raft::make_device_vector<double, uint32_t>(res, static_cast<uint32_t>(n_rows));
-  raft::linalg::map_offset(res, dist.view(), [a, b, dim] __device__(uint32_t i) {
-    double d = 0.0f;
-    for (uint32_t j = 0; j < dim; j++) {
-      double t = static_cast<float>(a(i, j)) - static_cast<float>(b(i, j));
-      d += t * t;
-    }
-    return sqrt(d / double(dim));
-  });
-  // Copy all distances at once: reading a device mdarray element by element on the host copies
-  // and synchronizes for each element.
-  std::vector<double> dist_host(n_rows);
-  raft::copy(dist_host.data(), dist.data_handle(), n_rows, raft::resource::get_cuda_stream(res));
+  auto n_rows  = a.extent(0);
+  auto dim     = a.extent(1);
+  using elem_t = std::remove_const_t<typename T::value_type>;
+  auto stream  = raft::resource::get_cuda_stream(res);
+  std::vector<elem_t> h_a(static_cast<std::size_t>(n_rows) * dim);
+  std::vector<elem_t> h_b(static_cast<std::size_t>(n_rows) * dim);
+  raft::update_host(h_a.data(), a.data_handle(), h_a.size(), stream);
+  raft::update_host(h_b.data(), b.data_handle(), h_b.size(), stream);
   raft::resource::sync_stream(res);
   double mean_dist = 0.0;
   for (uint32_t i = 0; i < n_rows; i++) {
-    double d = dist_host[i];
+    double d = 0.0;
+    for (uint32_t j = 0; j < dim; j++) {
+      double diff = static_cast<float>(h_a[static_cast<std::size_t>(i) * dim + j]) -
+                    static_cast<float>(h_b[static_cast<std::size_t>(i) * dim + j]);
+      d += diff * diff;
+    }
+    d = std::sqrt(d / static_cast<double>(dim));
     if ((print_data && i < 5) || (dim > 5 && (d > 1.2 * eps * std::pow(2.0, compression_ratio)))) {
       auto dim_print = std::min<uint32_t>(dim, 10);
       raft::print_vector("original", a.data_handle() + i * dim, dim_print, std::cout);
@@ -112,22 +110,21 @@ class ProductQuantizationTest : public ::testing::TestWithParam<ProductQuantizat
   {
     if constexpr (std::is_same_v<T, half>) {
       raft::random::RngState r(params_.seed);
-      raft::random::uniform(
+      cuvs::test_helpers::uniform(
         handle, r, dataset_.data_handle(), n_samples_ * n_features_, T(0.1), T(2.0));
     } else {
       auto labels_ = raft::make_device_vector<int64_t, int64_t>(handle, n_samples_);
-      raft::random::make_blobs<T, int64_t, raft::row_major>(
-        handle,
-        dataset_.view(),
-        labels_.view(),
-        5,                      // Number of clusters
-        std::nullopt,           // Generate random centers
-        std::nullopt,           // Use scalar std
-        static_cast<T>(1.0),    // Cluster std
-        true,                   // Shuffle
-        static_cast<T>(-10.0),  // Center box min
-        static_cast<T>(10.0),   // Center box max
-        params_.seed);          // Random seed
+      cuvs::test_helpers::make_blobs<T, int64_t>(handle,
+                                                 dataset_.data_handle(),
+                                                 labels_.data_handle(),
+                                                 static_cast<int64_t>(n_samples_),
+                                                 static_cast<int64_t>(n_features_),
+                                                 int64_t{5},
+                                                 static_cast<T>(1.0),
+                                                 true,
+                                                 static_cast<T>(-10.0),
+                                                 static_cast<T>(10.0),
+                                                 params_.seed);
     }
     raft::copy(
       dataset_host_.data_handle(), dataset_.data_handle(), n_samples_ * n_features_, stream);
@@ -164,7 +161,6 @@ class ProductQuantizationTest : public ::testing::TestWithParam<ProductQuantizat
 
   void testProductQuantizationFromDataset()
   {
-    using LabelT                = uint32_t;
     using kmeans_params_variant = cuvs::preprocessing::quantize::pq::kmeans_params_variant;
     kmeans_params_variant kmeans_params =
       (params_.pq_kmeans_type == cuvs::cluster::kmeans::kmeans_type::KMeansBalanced)

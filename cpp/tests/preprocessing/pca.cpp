@@ -7,9 +7,9 @@
 
 #include <cuvs/preprocessing/pca.hpp>
 
+#include "../cuvs_test_helpers.hpp"
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
 
 #include <gtest/gtest.h>
 #include <test_utils.h>
@@ -156,8 +156,8 @@ class PcaTest : public ::testing::TestWithParam<PcaInputs<T>> {
 
     // --- advanced test: all components, random data ---
     {
-      raft::random::Rng r(params_.seed, raft::random::GenPC);
-      r.uniform(data2.data(), len2, T(-1.0), T(1.0), stream);
+      raft::random::RngState r(params_.seed, raft::random::GenPC);
+      cuvs::test_helpers::uniform(handle, r, data2.data(), len2, T(-1.0), T(1.0));
 
       pca_roundtrip(handle,
                     data2.data(),
@@ -176,8 +176,8 @@ class PcaTest : public ::testing::TestWithParam<PcaInputs<T>> {
       rmm::device_uvector<T> input_copy(len2, stream);
       rmm::device_uvector<T> recon(len2, stream);
 
-      raft::random::Rng rng(params_.seed + 1, raft::random::GenPC);
-      rng.uniform(input.data(), len2, T(-1.0), T(1.0), stream);
+      raft::random::RngState rng(params_.seed + 1, raft::random::GenPC);
+      cuvs::test_helpers::uniform(handle, rng, input.data(), len2, T(-1.0), T(1.0));
       raft::copy(input_copy.data(), input.data(), len2, stream);
 
       pca_roundtrip(handle,
@@ -300,8 +300,8 @@ class PcaRowMajorTest : public ::testing::TestWithParam<PcaInputs<T>> {
     rmm::device_uvector<T> data_row(len, stream);
     rmm::device_uvector<T> data_back_row(len, stream);
 
-    raft::random::Rng r(params_.seed, raft::random::GenPC);
-    r.uniform(data_col.data(), len, T(-1.0), T(1.0), stream);
+    raft::random::RngState r(params_.seed, raft::random::GenPC);
+    cuvs::test_helpers::uniform(handle, r, data_col.data(), len, T(-1.0), T(1.0));
     to_row_major(data_col.data(), data_row.data(), n_rows, n_cols);
 
     pca_roundtrip<T, raft::row_major>(
@@ -323,8 +323,8 @@ class PcaRowMajorTest : public ::testing::TestWithParam<PcaInputs<T>> {
     rmm::device_uvector<T> data_col(len, stream);
     rmm::device_uvector<T> data_row(len, stream);
 
-    raft::random::Rng r(params_.seed, raft::random::GenPC);
-    r.uniform(data_col.data(), len, T(-1.0), T(1.0), stream);
+    raft::random::RngState r(params_.seed, raft::random::GenPC);
+    cuvs::test_helpers::uniform(handle, r, data_col.data(), len, T(-1.0), T(1.0));
     to_row_major(data_col.data(), data_row.data(), n_rows, n_cols);
 
     // Run col-major path
